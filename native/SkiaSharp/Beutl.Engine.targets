@@ -1,0 +1,22 @@
+<Project>
+  <PropertyGroup>
+    <BeutlSkiaSharpNativeRoot Condition="'$(BeutlSkiaSharpNativeRoot)' == ''">$(MSBuildThisFileDirectory)native/</BeutlSkiaSharpNativeRoot>
+    <_BeutlSkiaSharpRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</_BeutlSkiaSharpRid>
+    <_BeutlSkiaSharpRid Condition="'$(_BeutlSkiaSharpRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</_BeutlSkiaSharpRid>
+    <_BeutlSkiaSharpFile Condition="$(_BeutlSkiaSharpRid.StartsWith('linux-'))">libSkiaSharp.so</_BeutlSkiaSharpFile>
+    <_BeutlSkiaSharpFile Condition="$(_BeutlSkiaSharpRid.StartsWith('win-'))">libSkiaSharp.dll</_BeutlSkiaSharpFile>
+    <_BeutlSkiaSharpFile Condition="$(_BeutlSkiaSharpRid.StartsWith('osx'))">libSkiaSharp.dylib</_BeutlSkiaSharpFile>
+    <!-- SkiaSharp ships one universal macOS library under runtimes/osx, whatever the RID's architecture. -->
+    <_BeutlSkiaSharpRuntimeDirectory>$(_BeutlSkiaSharpRid)</_BeutlSkiaSharpRuntimeDirectory>
+    <_BeutlSkiaSharpRuntimeDirectory Condition="$(_BeutlSkiaSharpRid.StartsWith('osx'))">osx</_BeutlSkiaSharpRuntimeDirectory>
+  </PropertyGroup>
+
+  <!-- Replace the source of the SDK's native assets, preserving their runtime/deps.json metadata.
+       This runs for both ordinary builds and RID publishes, and also for NuGet consumers. -->
+  <Target Name="UseBeutlSkiaSharp" AfterTargets="ResolvePackageAssets"
+          Condition="'$(DesignTimeBuild)' != 'true'">
+    <ItemGroup>
+      <!-- ResolvePackageAssets exposes both transitive source projects and NuGet assemblies.
+           Other Skia users, such as the standalone UI helpers, keep their own native closure. -->
+      <_BeutlEngineReference Include="@(ProjectReference);@(_TransitiveProjectReferences);@(ResolvedCompileFileDefinitions);@(RuntimeCopyLocalItems)"
+                             Condition="'%(Filename)' == 'Beutl.Engine'" />
