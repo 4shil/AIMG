@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <BeutlHostLibrary>true</BeutlHostLibrary>
+    <TargetFramework>net11.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Beutl" />
+    <InternalsVisibleTo Include="AIMG" />
+    <InternalsVisibleTo Include="Beutl.AgentToolkit.Tests" />
+    <InternalsVisibleTo Include="Beutl.HeadlessUITests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Installation\Assets\skills\beutl-agent-timeline-from-shotlist\SKILL.md"
+                      LogicalName="Beutl.AgentToolkit.Installation.Assets.skills.beutl-agent-timeline-from-shotlist.SKILL.md" />
+    <EmbeddedResource Include="Installation\Assets\skills\beutl-agent-look-effect-chain\SKILL.md"
+                      LogicalName="Beutl.AgentToolkit.Installation.Assets.skills.beutl-agent-look-effect-chain.SKILL.md" />
+    <EmbeddedResource Include="Installation\Assets\skills\beutl-agent-reanimate\SKILL.md"
+                      LogicalName="Beutl.AgentToolkit.Installation.Assets.skills.beutl-agent-reanimate.SKILL.md" />
+    <EmbeddedResource Include="Installation\Assets\skills\beutl-agent-sound-design\SKILL.md"
+                      LogicalName="Beutl.AgentToolkit.Installation.Assets.skills.beutl-agent-sound-design.SKILL.md" />
+    <EmbeddedResource Include="Installation\Assets\skills\beutl-agent-source-grounding\SKILL.md"
+                      LogicalName="Beutl.AgentToolkit.Installation.Assets.skills.beutl-agent-source-grounding.SKILL.md" />
+    <EmbeddedResource Include="Installation\Assets\skills\beutl-agent-source-grounding\agents\openai.yaml"
+                      LogicalName="Beutl.AgentToolkit.Installation.Assets.skills.beutl-agent-source-grounding.agents.openai.yaml" />
+    <EmbeddedResource Include="Installation\Assets\skills\media-asset-sourcing\SKILL.md"
