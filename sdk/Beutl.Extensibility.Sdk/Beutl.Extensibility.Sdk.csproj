@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <TargetFrameworks>netstandard2.0</TargetFrameworks>
+    <PackageId>Beutl.Extensibility.Sdk</PackageId>
+    <PackageType>MSBuildSdk</PackageType>
+    <Description>MSBuild SDK for building extensions for the Beutl video editor.</Description>
+    <Authors>b-editor</Authors>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+  </PropertyGroup>
+
+  <Target Name="_GenerateVersionProps" BeforeTargets="GenerateNuspec;Pack">
+    <PropertyGroup>
+      <_VersionPropsContent>
+<![CDATA[<Project>
+  <PropertyGroup>
+    <BeutlExtensibilitySdkVersion>$(Version)</BeutlExtensibilitySdkVersion>
+  </PropertyGroup>
+</Project>]]>
+      </_VersionPropsContent>
+    </PropertyGroup>
+    <WriteLinesToFile
+      File="$(IntermediateOutputPath)Sdk/Version.props"
+      Lines="$(_VersionPropsContent)"
+      Overwrite="true" />
+  </Target>
+
+  <!-- Writes the auto-references of Sdk.targets from the libraries marked BeutlSdkAutoReference (#2877). -->
+  <UsingTask TaskName="WriteBeutlAutoReferences" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Libraries ParameterType="Microsoft.Build.Framework.ITaskItem[]" Required="true" />
+      <OutputFile Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Code Type="Fragment" Language="cs"><![CDATA[
+ITaskItem[] libraries = Libraries.Where(library => library.GetMetadata("SdkAutoReference") != "").OrderBy(library => library.ItemSpec, StringComparer.Ordinal).ToArray();
+// Built from "$" and "(" because MSBuild would expand a property reference written in this code.
+string Property(string name) => "$" + "(" + name + ")";
+string OptOut(ITaskItem library) => "BeutlAutoReference" + library.GetMetadata("SdkAutoReference");
+string Enabled(ITaskItem library) => $"'{Property(OptOut(library))}' == 'true'";

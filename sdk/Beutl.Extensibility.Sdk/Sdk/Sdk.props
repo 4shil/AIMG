@@ -1,0 +1,15 @@
+<Project>
+  <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
+  <Import Project="$(MSBuildThisFileDirectory)Version.props" />
+
+  <PropertyGroup>
+    <BeutlExtensibilitySdkVersion Condition="'$(BeutlExtensibilitySdkVersion)' == ''">1.0.0</BeutlExtensibilitySdkVersion>
+    <BeutlPackagesVersion Condition="'$(BeutlPackagesVersion)' == ''">$(BeutlExtensibilitySdkVersion)</BeutlPackagesVersion>
+    <TargetFramework Condition="'$(TargetFramework)' == '' and '$(TargetFrameworks)' == ''">net11.0</TargetFramework>
+    <ImplicitUsings Condition="'$(ImplicitUsings)' == ''">enable</ImplicitUsings>
+    <Nullable Condition="'$(Nullable)' == ''">enable</Nullable>
+    <!-- Async methods use .NET 11's runtime async, as Beutl's own do. A project that appends runtime-async=off
+         to Features keeps compiler-generated state machines, since the last value wins. -->
+    <Features>$(Features);runtime-async=on</Features>
+  </PropertyGroup>
+</Project>
