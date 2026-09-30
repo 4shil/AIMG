@@ -1,0 +1,11 @@
+<Project>
+  <!-- Lists Beutl's libraries from the marks of the src projects, for the SDK, Beutl.Api and the NuGet pack (#2877). -->
+  <ItemGroup>
+    <_BeutlProject Include="$(MSBuildThisFileDirectory)../src/*/*.csproj" />
+  </ItemGroup>
+
+  <Target Name="CollectBeutlLibraries" Returns="@(BeutlLibrary)">
+    <!-- A property of its own keeps these evaluations apart from a running build of the same projects. -->
+    <MSBuild Projects="@(_BeutlProject)"
+             Targets="GetBeutlLibrary"
+             Properties="BeutlLibraryQuery=true"
