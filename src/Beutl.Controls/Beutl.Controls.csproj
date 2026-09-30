@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <BeutlPublicLibrary>true</BeutlPublicLibrary>
+    <Description>Avalonia controls of the Beutl video editor.</Description>
+    <BeutlSdkAutoReference>Controls</BeutlSdkAutoReference>
+    <TargetFramework></TargetFramework><!-- empty so the TFMs below cross-target -->
+    <TargetFrameworks>$(BeutlDesktopTargetFrameworks)</TargetFrameworks>
+    <Nullable>enable</Nullable>
+    <NoWarn>AVP1002</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
