@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Beutl.Agents/Beutl.Agents.csproj" />
+    <ProjectReference Include="../Beutl.Agents.NodeBridge/Beutl.Agents.NodeBridge.csproj" ReferenceOutputAssembly="false" />
+    <PackageReference Include="Microsoft.JavaScript.NodeApi" />
+    <PackageReference Include="Microsoft.JavaScript.LibNode" />
+    <None Include="../Beutl.Agents.NodeBridge/dist/bridge.mjs" Link="bridge.mjs"
