@@ -1,0 +1,20 @@
+app-id: net.beditor.Beutl
+# The GNOME runtime ships WebKitGTK 4.1 and libsoup 3 for the browser tab; the freedesktop runtime has neither,
+# and the sandbox cannot load the host's copies. GNOME 51 is the last runtime with WebKitGTK 4.1 (GTK 3):
+# GNOME 52 keeps only webkitgtk-6.0, which Avalonia's WebView does not use (b-editor/beutl#5481).
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+command: beutl
+
+finish-args:
+  # Avalonia has only an X11 backend on Linux, so always mount the X11 socket (--socket=fallback-x11 is
+  # suppressed on Wayland hosts); --device=dri gives Skia the GPU. --socket=wayland is kept for future
+  # Wayland support, and --share=ipc is needed by X11 MIT-SHM.
+  - --socket=x11
+  - --socket=wayland
+  - --share=ipc
+  - --device=dri
+  # Audio playback during preview/export (PulseAudio/PipeWire via the pulse socket).
+  - --socket=pulseaudio
+  # Network for the Beutl API client (extension/package manager, update check, telemetry exporter).

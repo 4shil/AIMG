@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RepositoryUrl>https://github.com/b-editor/beutl</RepositoryUrl>
+    <PackageId>Beutl.Extensions.SamplePackage</PackageId>
+    <Title>サンプルパッケージ</Title>
+    <Description>サンプル</Description>
+    <PackageTags>sample</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <Version>1.0.1</Version>
+    <AssemblyVersion>1.0.1.0</AssemblyVersion>
+    <Authors>b-editor</Authors>
+    <EnableAvaloniaXamlCompilation>false</EnableAvaloniaXamlCompilation>
+    <SideloadOutput>true</SideloadOutput>
+  </PropertyGroup>
+
+  <!-- Sideload output layout; see build/props/SideloadOutput.props. -->
+  <Import Project="$(RootDirectory)build\props\SideloadOutput.props" />
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Beutl.Extensibility\Beutl.Extensibility.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.Controls\Beutl.Controls.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.ProjectSystem\Beutl.ProjectSystem.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.Engine.SourceGenerators\Beutl.Engine.SourceGenerators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+</Project>

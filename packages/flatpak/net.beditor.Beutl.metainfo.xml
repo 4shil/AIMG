@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>net.beditor.Beutl</id>
+  <name>Beutl</name>
+  <summary>Cross-platform compositing video editor</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT AND GPL-3.0-or-later</project_license>
+  <developer id="net.beditor">
+    <name>b-editor</name>
+  </developer>
+  <description>
+    <p>
+      Beutl is a free, cross-platform video editor focused on keyframe-based
+      compositing and effect chains. It provides a plug-in based extension
+      system, GPU-accelerated rendering with Vulkan and Skia, and an FFmpeg
+      worker process for encoding and decoding.
