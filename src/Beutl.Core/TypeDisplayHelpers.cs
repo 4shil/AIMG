@@ -1,0 +1,28 @@
+﻿using System.ComponentModel.DataAnnotations;
+using System.Globalization;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+
+namespace Beutl;
+
+public static class TypeDisplayHelpers
+{
+    // The culture the name was resolved in: a name read under another culture (for example a reader that
+    // temporarily switches to the invariant culture to read the neutral text) must not stick for this one.
+    private record DisplayInfo(string Name, string? Description, CultureInfo Culture);
+
+    static TypeDisplayHelpers()
+    {
+        TypeUnloadNotifier.TypesUnloading += Unregister;
+    }
+
+    private static readonly ConditionalWeakTable<Type, DisplayInfo> s_displayCache = new();
+    private static readonly ConditionalWeakTable<MemberInfo, DisplayInfo> s_memberDisplayCache = new();
+
+    private static DisplayInfo GetDisplayInfo(Type type) => GetDisplayInfo(s_displayCache, type);
+
+    private static DisplayInfo GetDisplayInfo(MemberInfo member) => GetDisplayInfo(s_memberDisplayCache, member);
+
+    private static DisplayInfo GetDisplayInfo<TKey>(ConditionalWeakTable<TKey, DisplayInfo> cache, TKey key)
+        where TKey : MemberInfo
+    {
