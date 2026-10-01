@@ -1,0 +1,61 @@
+﻿using System.Collections;
+using System.ComponentModel;
+using System.Text.Json.Nodes;
+using Beutl.Serialization;
+
+namespace Beutl;
+
+public interface ICoreObject : INotifyPropertyChanged, INotifyDataErrorInfo, ICoreSerializable
+{
+    IProperty<Guid> Id { get; }
+
+    IProperty<string> Name { get; }
+}
+
+public abstract partial class CoreObject : ICoreObject
+{
+    // Validation errors by property name.
+    private Dictionary<string, string>? _errors;
+
+    protected CoreObject()
+    {
+        RegisterOwnField(Id, nameof(Id));
+        RegisterOwnField(Name, nameof(Name));
+        Id.Value = Guid.NewGuid();
+    }
+
+    // Every object has these, so the constructor registers them without a scan. They raise no Edited.
+    [Browsable(false)]
+    public IProperty<Guid> Id { get; } = new ValueOnlyProperty<Guid>(Guid.Empty) { AffectsRender = false };
+
+    [Browsable(false)]
+    public IProperty<string> Name { get; } = new ValueOnlyProperty<string>(string.Empty) { AffectsRender = false };
+
+    public Uri? Uri { get; set; }
+
+    // Non-null while this object stands in for a file the serializer must not regenerate:
+    // StoreToUri skips the source location and copies the raw text verbatim to any new one.
+    internal SuppressedStorageSource? SuppressedStorageSource
+    {
+        get;
+        set
+        {
+            bool wasSuppressed = field is not null;
+            field = value;
+            if (wasSuppressed != value is not null)
+            {
+                OnStorageSuppressionChanged();
+            }
+        }
+    }
+
+    // Called after SuppressedStorageSource changes between null and non-null.
+    internal virtual void OnStorageSuppressionChanged()
+    {
+    }
+
+    // The members of the JSON this object was read from that it did not read, usually ones that a newer
+    // version of Beutl or of an extension wrote. Serializing the object writes them back after its own
+    // members, so an older version keeps that data instead of dropping it on save.
+    internal JsonObject? UnknownMembers { get; private set; }
+
