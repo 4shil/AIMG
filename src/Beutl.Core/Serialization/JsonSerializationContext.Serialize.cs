@@ -1,0 +1,66 @@
+﻿using System.Collections;
+using System.Reactive;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using Beutl.IO;
+
+namespace Beutl.Serialization;
+
+public partial class JsonSerializationContext
+{
+    private static JsonNode? Serialize(
+        object value, Type actualType, Type baseType, ICoreSerializationContext? parent)
+    {
+        switch (value)
+        {
+            case string or IFileSource:
+                return SerializeWithJsonSerializer(value, baseType);
+            case ICoreSerializable coreSerializable:
+                return SerializeCoreSerializable(coreSerializable, actualType, baseType, parent);
+            case IReference reference:
+                return reference.Id;
+            case JsonNode jsonNode:
+                return jsonNode;
+            // A collection is written item by item unless its type has a JSON converter of its own. For a value
+            // declared as object, System.Text.Json uses the converter of the runtime type, so that type is checked.
+            case IEnumerable enumerable when !HasOwnJsonConverter(baseType == typeof(object) ? actualType : baseType):
+                return SerializeEnumerable(enumerable, actualType, baseType, parent);
+            default:
+                return SerializeWithJsonSerializer(value, baseType);
+        }
+    }
+
+    private static JsonNode? SerializeWithJsonSerializer(object value, Type baseType)
+    {
+        return JsonSerializer.SerializeToNode(value, baseType, JsonHelper.SerializerOptions);
+    }
+
+    // Whether System.Text.Json converts the type with a converter from the options or from [JsonConverter] on the
+    // type itself (it does not look the attribute up on base types), rather than with a built-in one.
+    internal static bool HasOwnJsonConverter(Type type)
+    {
+        return JsonHelper.SerializerOptions.Converters.Any(converter => converter.CanConvert(type))
+               || type.IsDefined(typeof(JsonConverterAttribute), inherit: false);
+    }
+
+    private static JsonNode? SerializeCoreSerializable(
+        ICoreSerializable coreSerializable, Type actualType, Type baseType, ICoreSerializationContext? parent)
+    {
+        SerializedObjectCapture.Record(coreSerializable);
+        if (coreSerializable is CoreObject { Uri: not null } coreObject && parent != null)
+        {
+            return SerializeObjectFile(coreObject, parent);
+        }
+
+        var innerContext = new JsonSerializationContext(actualType, parent);
+
+        using (ThreadLocalSerializationContext.Enter(innerContext))
+        {
+            coreSerializable.Serialize(innerContext);
+            innerContext.WriteUnknownMembers(coreSerializable);
+            if (coreSerializable is IFallback fallback)
+            {
+                innerContext.WriteFallback(fallback);
+            }
+        }
