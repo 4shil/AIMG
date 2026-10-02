@@ -1,0 +1,139 @@
+﻿using System.Diagnostics;
+using System.Globalization;
+using Beutl.Logging;
+using Microsoft.Extensions.Logging;
+
+namespace Beutl.RuntimeComponents;
+
+/// <summary>
+/// The one installer of a <see cref="RuntimeComponent"/> in a process. Everything that needs the software asks here, and one
+/// installation serves all who ask while it runs.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Who needs the software either goes on without it for now (<see cref="Start"/>), as the preview does, or waits
+/// (<see cref="EnsureInstalledAsync"/>), as a render that writes its output does. An installation goes on when a caller stops waiting for
+/// it, so the next one finds it done. After a failure, both try again only after <see cref="RetryDelay"/>, as a preview asks with every
+/// frame, and not at all once the user has stopped the installation or uninstalled the software. <see cref="InstallAsync"/> is for what
+/// the user asks for, which is tried at once.
+/// </para>
+/// <para>The events are raised on threads of the pool; what shows them moves them to its own.</para>
+/// </remarks>
+public sealed class RuntimeComponentInstaller
+{
+    private static readonly ILogger s_logger = Log.CreateLogger<RuntimeComponentInstaller>();
+
+    private readonly RuntimeComponentManager _manager;
+    private readonly Lock _lock = new();
+    // What is under way, an installation or the removal, and what stops it.
+    private Task<RuntimeComponentResult>? _running;
+    private CancellationTokenSource? _cancellation;
+    private (RuntimeComponentFailure Failure, bool IsReinstall, long Ticks)? _lastFailure;
+    private bool _isDeclined;
+    private int _waiters;
+    private string? _summary;
+    private RuntimeComponentStatus _status = RuntimeComponentStatus.Idle;
+
+    internal RuntimeComponentInstaller(RuntimeComponentManager manager, RuntimeComponent component, object? owner)
+    {
+        _manager = manager;
+        Component = component;
+        Owner = owner;
+    }
+
+    public RuntimeComponent Component { get; }
+
+    /// <summary>The extension that needs the software, or null when Beutl itself does.</summary>
+    public object? Owner { get; }
+
+    /// <summary>What the installer is doing now.</summary>
+    public RuntimeComponentStatus Status => Volatile.Read(ref _status);
+
+    /// <summary>Raised when an installation or a removal starts, makes progress, ends or fails.</summary>
+    public event Action<RuntimeComponentStatus>? StatusChanged;
+
+    /// <summary>
+    /// Raised when the software is there after someone was told that it was not, so that what could not be done for want of it is done.
+    /// </summary>
+    public event Action? Installed;
+
+    /// <summary>How long after a failure it is not tried again without the user, since a preview asks with every frame.</summary>
+    internal TimeSpan RetryDelay { get; set; } = TimeSpan.FromMinutes(5);
+
+    private enum Request
+    {
+        Needed,
+        User,
+        Reinstall,
+    }
+
+    // Either what to answer at once, or what to wait for.
+    private readonly record struct Attempt(RuntimeComponentResult Answer, Task<RuntimeComponentResult>? Pending);
+
+    /// <summary>
+    /// Has the software installed because something needs it, unless it is there, and answers at once. <see cref="Installed"/> says when it
+    /// is there.
+    /// </summary>
+    public RuntimeComponentResult Start() => Begin(Request.Needed, isWaiting: false).Answer;
+
+    /// <summary>
+    /// Has the software installed because something needs it, unless it is there, and completes when that has ended. A failure is the
+    /// result, and not an exception.
+    /// </summary>
+    /// <param name="cancellationToken">Stops the wait; the installation goes on.</param>
+    public Task<RuntimeComponentResult> EnsureInstalledAsync(CancellationToken cancellationToken)
+        => WaitAsync(Request.Needed, cancellationToken);
+
+    /// <summary>
+    /// Installs the software because the user asks for it, also after a failure and after they have uninstalled it, and completes when
+    /// that has ended. A failure is the result, and not an exception.
+    /// </summary>
+    /// <param name="reinstall">Whether to install it again when it is there, which is also how it is updated.</param>
+    /// <param name="cancellationToken">Stops the wait; the installation goes on until <see cref="Cancel"/> stops it.</param>
+    public Task<RuntimeComponentResult> InstallAsync(bool reinstall, CancellationToken cancellationToken)
+        => WaitAsync(reinstall ? Request.Reinstall : Request.User, cancellationToken);
+
+    // Tries again what failed last, for the user. After an update that failed that is the update, as the version before is still there.
+    internal Task<RuntimeComponentResult> RetryAsync()
+    {
+        bool isReinstall;
+        lock (_lock)
+            isReinstall = _lastFailure is { IsReinstall: true };
+        return InstallAsync(isReinstall, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Stops the installation that is under way, for the user. What it had written is removed, and nothing starts it again without them.
+    /// </summary>
+    public void Cancel()
+    {
+        lock (_lock)
+        {
+            if (_running is null)
+                return;
+            _isDeclined = true;
+            _cancellation?.Cancel();
+        }
+    }
+
+    /// <summary>
+    /// Removes the software for the user. It is not installed again until they ask for it, or, where it is installed only when it is
+    /// needed, until Beutl starts again and something needs it.
+    /// </summary>
+    /// <exception cref="RuntimeComponentException">It could not be removed, such as when its files are in use.</exception>
+    /// <exception cref="InvalidOperationException">It is being installed.</exception>
+    public async Task UninstallAsync(CancellationToken cancellationToken)
+    {
+        var finished = new TaskCompletionSource<RuntimeComponentResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_lock)
+        {
+            if (_running is not null)
+                throw new InvalidOperationException($"{Component.DisplayName} is being installed.");
+            // Who needs it while it is removed waits for the end of that, and is then told that the user does not want it.
+            _running = finished.Task;
+            _isDeclined = true;
+        }
+
+        try
+        {
+            Publish(new RuntimeComponentStatus(RuntimeComponentState.Uninstalling) { IsUserRequested = true });

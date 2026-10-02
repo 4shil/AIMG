@@ -1,0 +1,54 @@
+﻿using System.Diagnostics;
+using Beutl.Logging;
+using Microsoft.Extensions.Logging;
+
+namespace Beutl.RuntimeComponents;
+
+/// <summary>Works on the folders that a <see cref="RuntimeComponent"/> is installed in.</summary>
+public static class RuntimeComponentFiles
+{
+    internal const string WorkPrefix = ".install-";
+    internal const string OldPrefix = ".old-";
+    internal const string RemovedPrefix = ".removed-";
+    private const string LockName = ".install.lock";
+
+    // How long a caller waits for another one that is moving its files in; that takes seconds at most.
+    private static readonly TimeSpan s_lockTimeout = TimeSpan.FromMinutes(2);
+
+    // How long a folder is waited for that has an open file in it.
+    private static readonly TimeSpan s_inUseTimeout = TimeSpan.FromSeconds(5);
+
+    // What a program that crashed left. One that still runs has written to its folder more recently.
+    private static readonly TimeSpan s_leftoverAge = TimeSpan.FromDays(1);
+
+    // An installation of another version is one that this program does not use, but another version of Beutl may.
+    private static readonly TimeSpan s_unusedAge = TimeSpan.FromDays(14);
+
+    private static readonly ILogger s_logger = Log.CreateLogger(typeof(RuntimeComponentFiles));
+
+    /// <summary>Deletes an installed folder with everything in it, or nothing of it when files in it are in use.</summary>
+    /// <exception cref="RuntimeComponentException">Files in the folder are in use.</exception>
+    public static async Task DeleteDirectoryAsync(string directory, CancellationToken cancellationToken)
+    {
+        if (!Directory.Exists(directory))
+            return;
+        string parent = Path.GetDirectoryName(directory)!;
+        string removed = GetTemporaryPath(parent, RemovedPrefix);
+        using (await LockAsync(parent, cancellationToken).ConfigureAwait(false))
+        {
+            // Renamed first: a folder that is deleted file by file looks installed until it is found to be broken.
+            await MoveAsync(directory, removed, cancellationToken).ConfigureAwait(false);
+        }
+
+        TryDelete(removed, s_logger);
+    }
+
+    internal static string GetTemporaryPath(string parent, string prefix)
+        => Path.Combine(parent, prefix + Guid.NewGuid().ToString("N")[..8]);
+
+    // Windows refuses to rename a folder while a file in it is open, as by a virus scanner that looks at what is new or by a program that is
+    // ending, so that is tried again for a moment. A folder that a program runs from, or has loaded a library from, is renamed.
+    internal static async Task MoveAsync(string directory, string destination, CancellationToken cancellationToken)
+    {
+        var waited = Stopwatch.StartNew();
+        while (true)
