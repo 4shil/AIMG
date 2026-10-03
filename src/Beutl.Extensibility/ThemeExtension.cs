@@ -1,0 +1,16 @@
+﻿namespace Beutl.Extensibility;
+
+// Register a ThemeDescriptor into ThemeRegistry at Load; an extension ships a theme by overriding
+// GetThemeDescriptor with its id, base variant, and optional brush-override ResourceDictionary Uri.
+// OnApplied/OnReverted are invoked by the host when this theme becomes active/inactive, so an
+// extension can add apply-time side effects, and OnAccentChanged reports later accent changes.
+// The host owns FluentAvalonia's accent; declare it through ThemeDescriptor.AccentColor or override
+// SystemAccentColor* keys in ResourceUri.
+public abstract class ThemeExtension : Extension
+{
+    private ThemeDescriptor? _descriptor;
+
+    // The descriptor registered at Load, or null before Load / after Unload.
+    public ThemeDescriptor? Descriptor => _descriptor;
+
+    public abstract ThemeDescriptor GetThemeDescriptor();
