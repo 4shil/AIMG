@@ -1,0 +1,28 @@
+﻿using System.Text.Json;
+
+namespace Beutl.Extensibility;
+
+/// <summary>Describes one MCP tool contributed by a <see cref="McpToolExtension"/>.</summary>
+public sealed class McpToolDefinition
+{
+    private const int MaxNameLength = 128;
+
+    private static readonly JsonElement s_emptyObjectSchema =
+        JsonDocument.Parse("""{"type":"object","properties":{}}""").RootElement.Clone();
+
+    /// <param name="name">
+    /// The tool name the agent calls: 1 to 128 ASCII letters, digits, <c>_</c>, <c>-</c>, or <c>.</c>.
+    /// </param>
+    /// <param name="description">Tells the agent what the tool does and when to call it.</param>
+    /// <param name="inputSchema">
+    /// A JSON Schema object with <c>"type": "object"</c> that describes the arguments. Omit it for a
+    /// tool without arguments. Arguments that are neither listed under <c>properties</c> nor matched by
+    /// a <c>patternProperties</c> pattern are rejected before the tool runs, unless the schema sets
+    /// <c>additionalProperties</c> to something other than <see langword="false"/> or combines
+    /// subschemas at the top level (<c>allOf</c>, <c>anyOf</c>, <c>oneOf</c>, <c>if</c>,
+    /// <c>dependentSchemas</c>, or <c>$ref</c>). A tool that declares the reserved <c>instanceId</c>
+    /// property is skipped.
+    /// </param>
+    public McpToolDefinition(string name, string description, JsonElement? inputSchema = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(description);
