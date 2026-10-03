@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <BeutlPublicLibrary>true</BeutlPublicLibrary>
+    <Description>Rendering engine of the Beutl video editor: 2D and 3D graphics, effects, animation, audio and media.</Description>
+    <RootNameSpace>Beutl</RootNameSpace>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(RootDirectory)native/SkiaSharp/Beutl.Engine.targets" Pack="true" PackagePath="buildTransitive/Beutl.Engine.targets" />
+    <None Remove="runtimes/**/*" />
+    <None Include="$(BeutlSkiaSharpNativeRoot)runtimes/**/*" Pack="true" PackagePath="buildTransitive/native/runtimes/%(RecursiveDir)%(Filename)%(Extension)" Visible="false" />
+  </ItemGroup>
+  <Target Name="RequireSkiaSharpForPackage" BeforeTargets="GenerateNuspec">
+    <ItemGroup>
+      <_RequiredSkiaSharp Include="linux-x64/native/libSkiaSharp.so;linux-arm64/native/libSkiaSharp.so;win-x64/native/libSkiaSharp.dll;win-arm64/native/libSkiaSharp.dll;osx/native/libSkiaSharp.dylib" />
+    </ItemGroup>
+    <Error Condition="!Exists('$(BeutlSkiaSharpNativeRoot)runtimes/%(_RequiredSkiaSharp.Identity)')"
+           Text="Packing Beutl.Engine requires all supported libSkiaSharp binaries from src/Beutl.Engine/runtimes. Restore the committed files, or set BeutlSkiaSharpNativeRoot to a complete native runtime directory." />
+  </Target>
+  <ItemGroup>
+    <ProjectReference Include="..\Beutl.Core\Beutl.Core.csproj" />
+    <ProjectReference Include="..\Beutl.Configuration\Beutl.Configuration.csproj" />
+    <ProjectReference Include="..\Beutl.Language\Beutl.Language.csproj" />
+    <ProjectReference Include="..\Beutl.Threading\Beutl.Threading.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Beutl.Engine.SourceGenerators\Beutl.Engine.SourceGenerators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Clipper2" />
+    <PackageReference Include="HarfBuzzSharp" />
+    <PackageReference Include="HarfBuzzSharp.NativeAssets.Linux" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
