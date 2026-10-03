@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <BeutlHostLibrary>true</BeutlHostLibrary>
+    <TargetFramework></TargetFramework><!-- empty so the TFMs below cross-target -->
+    <TargetFrameworks>$(BeutlDesktopTargetFrameworks)</TargetFrameworks>
+    <OutputType>WinExe</OutputType>
+    <NeutralLanguage>en</NeutralLanguage>
+    <DefineConstants>$(DefineConstants);Beutl_ExceptionHandler;BEUTL_LINKED_UI_FONTS</DefineConstants>
+    <DesktopExeRids>true</DesktopExeRids>
+    <UseResXGenerator>true</UseResXGenerator>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia" />
+    <!-- FluentAvaloniaUI 3.1.0 pulls these at 12.1.0; reference them to lift them to the central Avalonia versions. -->
