@@ -83,3 +83,88 @@
     </PackageReference>
   </ItemGroup>
 
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Beutl.Api\Beutl.Api.csproj" />
+    <ProjectReference Include="..\Beutl.AgentToolkit\Beutl.AgentToolkit.csproj" />
+    <ProjectReference Include="..\Beutl.Agents\Beutl.Agents.csproj" />
+    <ProjectReference Include="..\Beutl.BundledFonts\Beutl.BundledFonts.csproj" />
+    <ProjectReference Include="..\Beutl.Controls\Beutl.Controls.csproj" />
+    <ProjectReference Include="..\Beutl.Editor\Beutl.Editor.csproj" />
+    <ProjectReference Include="..\Beutl.Editor.Components\Beutl.Editor.Components.csproj" />
+    <ProjectReference Include="..\Beutl.Html\Beutl.Html.csproj" />
+    <ProjectReference Include="..\Beutl.RemoteControl\Beutl.RemoteControl.csproj" />
+    <ProjectReference Condition="'$(NukePublish)'!='True'"
+      Include="..\Beutl.PackageTools.UI\Beutl.PackageTools.UI.csproj" />
+    <ProjectReference Condition="'$(NukePublish)'!='True'"
+      Include="..\Beutl.ExceptionHandler\Beutl.ExceptionHandler.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(FFmpegBuildIn)'=='True'">
+    <ProjectReference Include="..\Beutl.Extensions.FFmpeg\Beutl.Extensions.FFmpeg.csproj" />
+  </ItemGroup>
+
+  <!-- FFmpegBinaryLocator (WindowCapture, always compiled) needs the shared arch->win-rid mapping.
+       The helper is internal to Beutl.Extensions.FFmpeg, so link the source rather than reference it
+       (same pattern as the FFmpeg worker/benchmark/tests). -->
+  <ItemGroup>
+    <Compile Include="..\Beutl.Extensions.FFmpeg\FFmpegNativeRid.cs" Link="Linked\FFmpegNativeRid.cs" />
+  </ItemGroup>
+
+  <!-- Dev-only build of the GPL worker. ReferenceOutputAssembly=false keeps the GPL assembly out of the
+       MIT compile closure. CopyFFmpegWorkerForApp mirrors the worker's full output into FFmpegWorker/
+       next to the app. A bare `dotnet publish` omits the worker, so runnable apps are published by Nuke. -->
+  <ItemGroup Condition="'$(NukePublish)'!='True'">
+    <ProjectReference Include="..\Beutl.FFmpegWorker\Beutl.FFmpegWorker.csproj"
+                      ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\Beutl.Agents.Worker\Beutl.Agents.Worker.csproj"
+                      ReferenceOutputAssembly="false"
+                      Private="false" />
+    <!-- Draws HTML pages with CEF in a process of its own; CopyCefWorkerForApp puts it next to the app. -->
+    <ProjectReference Include="..\Beutl.CefWorker\Beutl.CefWorker.csproj"
+                      ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+  <!-- Skip the outer pass of the multi-targeting build, where TargetFramework and OutDir are empty. -->
+  <Target Name="CopyFFmpegWorkerForApp"
+          AfterTargets="Build"
+          Condition="'$(NukePublish)'!='True' And '$(TargetFramework)' != ''">
+    <PropertyGroup>
+      <!-- Like this app's, the worker's output dir gains a <RID> segment only when a RuntimeIdentifier is set. -->
+      <_FFmpegWorkerOutDir>..\Beutl.FFmpegWorker\bin\$(Configuration)\$(TargetFramework)\$(RuntimeIdentifier)\</_FFmpegWorkerOutDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <_FFmpegWorkerOutput Include="$(_FFmpegWorkerOutDir)**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_FFmpegWorkerOutput)"
+          DestinationFiles="@(_FFmpegWorkerOutput->'$(OutDir)FFmpegWorker\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true"
+          UseHardlinksIfPossible="$(BeutlLinkOutputs)" />
+  </Target>
+
+  <!-- The HTML renderer is MIT and built from the assemblies this app carries, so only its own files are added, next to
+       the app's, as the Nuke publish adds them. -->
+  <Target Name="CopyCefWorkerForApp"
+          AfterTargets="Build"
+          Condition="'$(NukePublish)'!='True' And '$(TargetFramework)' != ''">
+    <PropertyGroup>
+      <_CefWorkerOutDir>..\Beutl.CefWorker\bin\$(Configuration)\net11.0\$(RuntimeIdentifier)\</_CefWorkerOutDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <_CefWorkerOutput Include="$(_CefWorkerOutDir)Beutl.CefWorker*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_CefWorkerOutput)"
+          DestinationFolder="$(OutDir)"
+          SkipUnchangedFiles="true"
+          UseHardlinksIfPossible="$(BeutlLinkOutputs)" />
+  </Target>
+
+  <Target Name="CopyAgentWorkerForApp"
+          AfterTargets="Build"
+          Condition="'$(NukePublish)'!='True' And '$(TargetFramework)' != ''">
+    <!-- The worker targets the platform-neutral framework even when this app targets Windows. -->
+    <MSBuild Projects="..\Beutl.Agents.Worker\Beutl.Agents.Worker.csproj"
+             Targets="GetTargetPath"
