@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework></TargetFramework><!-- empty so the TFMs below cross-target -->
+    <TargetFrameworks>$(BeutlDesktopTargetFrameworks)</TargetFrameworks>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
+    <DefineConstants>$(DefineConstants);BEUTL_FFMPEG_WORKER</DefineConstants>
+    <SelfContained>false</SelfContained>
+    <DesktopExeRids>true</DesktopExeRids>
+  </PropertyGroup>
+
+  <ItemGroup>
