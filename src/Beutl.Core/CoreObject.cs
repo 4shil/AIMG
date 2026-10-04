@@ -59,3 +59,65 @@ public abstract partial class CoreObject : ICoreObject
     // members, so an older version keeps that data instead of dropping it on save.
     internal JsonObject? UnknownMembers { get; private set; }
 
+    // Adds members to UnknownMembers; a member read again replaces the one kept before.
+    internal void KeepUnknownMembers(JsonObject members)
+    {
+        if (UnknownMembers is null)
+        {
+            UnknownMembers = members;
+            return;
+        }
+
+        foreach ((string key, JsonNode? node) in members)
+        {
+            UnknownMembers[key] = node?.DeepClone();
+        }
+    }
+
+    private Dictionary<string, string> Errors => _errors ??= [];
+
+    public bool HasErrors => _errors?.Count > 0;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public event EventHandler<DataErrorsChangedEventArgs>? ErrorsChanged;
+
+    public IEnumerable GetErrors(string? propertyName)
+    {
+        if (_errors == null)
+        {
+            return Enumerable.Empty<string>();
+        }
+
+        if (string.IsNullOrEmpty(propertyName))
+        {
+            return _errors.Values;
+        }
+        else if (_errors.TryGetValue(propertyName, out string? message))
+        {
+            return Enumerable.Repeat(message, 1);
+        }
+        else
+        {
+            return Enumerable.Empty<string>();
+        }
+    }
+
+    // Records the validation error of the property named name, or clears it when message is null.
+    internal void SetPropertyError(string name, string? message)
+    {
+        if (message == null && _errors == null) return;
+
+        bool oldHasErrors = HasErrors;
+        string? oldError = _errors != null && _errors.TryGetValue(name, out string? v) ? v : null;
+        if (message != null)
+        {
+            Errors[name] = message;
+        }
+        else
+        {
+            _errors!.Remove(name);
+        }
+
+        if (ErrorsChanged != null && oldError != message)
+        {

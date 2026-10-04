@@ -35,3 +35,40 @@ public abstract partial class CoreObject : IChildObjectSource
                 .Select(info => new ScannedMember(
                     info.Name,
                     PropertyReflectionCache.GetOrCreateAccessor(type, info),
+                    PropertyReflectionCache.GetOrCreateAttributes(type, info.Name, () => [.. info.GetCustomAttributes()]))),
+        ]);
+
+        foreach (ScannedMember member in members)
+        {
+            var property = member.Accessor(this);
+            if (property == null) continue;
+
+            member.Validator ??= PropertyReflectionCache.GetOrCreateValidator(type, member.Name,
+                () => property.CreateValidator(member.Attributes));
+
+            property.SetAttributes(member.Name, member.Attributes);
+            property.SetValidator(member.Validator);
+            property.SetOwnerObject(this);
+            yield return property;
+        }
+    }
+
+    // The validator is made from the first object's property: every object of the type gets the same one.
+    private sealed class ScannedMember(string name, Func<object, IProperty?> accessor, Attribute[] attributes)
+    {
+        public string Name { get; } = name;
+
+        public Func<object, IProperty?> Accessor { get; } = accessor;
+
+        public Attribute[] Attributes { get; } = attributes;
+
+        public Validation.IValidator? Validator { get; set; }
+    }
+
+    protected void ScanProperties<T>() where T : CoreObject
+    {
+        int index = 0;
+        foreach (IProperty property in ScanPropertiesCore<T>())
+        {
+            RegisterProperty(property, index++);
+        }

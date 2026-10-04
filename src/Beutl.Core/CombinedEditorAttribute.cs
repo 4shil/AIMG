@@ -15,3 +15,20 @@ public sealed class CombinedEditorAttribute(string second) : Attribute
         : this(second)
     {
         Third = third;
+    }
+
+    public string Second { get; } = second;
+
+    public string? Third { get; }
+
+    public string? Name { get; set; }
+
+    public Type? ResourceType { get; set; }
+
+    public string? GetName() => new DisplayAttribute { Name = Name, ResourceType = ResourceType }.GetName();
+
+    // The names of the properties that this joins to the one it is on, in their order.
+    internal string[] OtherNames => Third is { } third ? [Second, third] : [Second];
+
+    // The properties of the first group in owner that names property, in the attribute's order. Null when no group names
+    // it, or that group names a property owner does not have.
