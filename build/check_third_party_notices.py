@@ -24,3 +24,29 @@ def runtime_packages(assets):
         pending = [dep.split()[0].lower() for dep in groups[framework]]
         seen = set()
         while pending:
+            package = pending.pop()
+            if package in seen or package not in by_id:
+                continue
+            seen.add(package)
+            # The CI solution restore includes this Debug-only tool in several app projects.
+            if package == "avaloniaui.diagnosticssupport":
+                continue
+            name, library = by_id[package]
+            pending.extend(dep.lower() for dep in library.get("dependencies", {}))
+            if library["type"] == "package" and any(
+                path.rsplit("/", 1)[-1] != "_._"
+                for kind in ("runtime", "native", "runtimeTargets")
+                for path in library.get(kind, {})
+            ):
+                packages.add(name)
+    return packages
+
+
+def notice_patterns(text):
+    patterns = set()
+    for line in text.splitlines():
+        heading = re.fullmatch(r"## ([\w.\-]+)(?: \(.*\))?", line)
+        if heading:
+            name = heading[1].lower()
+            patterns.update((name, name + ".*"))
+        if line.startswith("Packages:"):

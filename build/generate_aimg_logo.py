@@ -28,3 +28,34 @@ def draw_mark(size: int, *, light: bool) -> Image.Image:
 
     radius = 48 * scale
     draw.rounded_rectangle((0, 0, size - 1, size - 1), radius=radius, fill=bg)
+
+    for y, width, color in ((58, 112, bar_a), (90, 84, bar_b), (122, 56, bar_c)):
+        draw.rounded_rectangle(box(44, y, width, 14), radius=7 * scale, fill=color)
+
+    draw.polygon(
+        [
+            (118 * scale, 168 * scale),
+            (168 * scale, 78 * scale),
+            (186 * scale, 78 * scale),
+            (136 * scale, 168 * scale),
+        ],
+        fill=accent,
+    )
+    draw.polygon(
+        [
+            (150 * scale, 168 * scale),
+            (200 * scale, 78 * scale),
+            (218 * scale, 78 * scale),
+            (168 * scale, 168 * scale),
+        ],
+        fill=peak,
+    )
+
+    cx, cy, half = 177 * scale, 125 * scale, 11 * scale
+    draw.polygon(
+        [(cx, cy - half), (cx + half, cy), (cx, cy + half), (cx - half, cy)],
+        fill=accent,
+    )
+    return image
+
+
