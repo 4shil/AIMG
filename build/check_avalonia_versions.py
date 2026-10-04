@@ -10,3 +10,15 @@ PINS = "Directory.Packages.props"
 # threw TypeLoadException on the first paint. Dependabot's grouped update has left Avalonia.Desktop and
 # Avalonia.Themes.Fluent a release behind more than once, and the headless UI tests never load a backend.
 # Avalonia.Controls.DataGrid, ItemsRepeater and WebView have versions of their own and are not listed.
+CORE = "Avalonia"
+RELEASED_TOGETHER = (CORE, "Avalonia.Controls.ColorPicker", "Avalonia.Desktop", "Avalonia.Headless",
+                     "Avalonia.Headless.NUnit", "Avalonia.Skia", "Avalonia.Themes.Fluent")
+
+
+def verify(root):
+    pins = {p.attrib["Include"]: p.attrib["Version"] for p in ET.parse(root / PINS).iter("PackageVersion")}
+    if CORE not in pins:
+        return [f"{PINS} does not pin {CORE}"]
+    return [f"{name} is pinned to {pins[name]}, but {CORE} is pinned to {pins[CORE]}"
+            for name in RELEASED_TOGETHER if name in pins and pins[name] != pins[CORE]]
+

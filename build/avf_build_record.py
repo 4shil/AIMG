@@ -29,3 +29,34 @@ def sources_hash(root):
     package = root / PACKAGE
     sources = (path for path in (package / "Sources").rglob("*") if path.suffix in SOURCE_SUFFIXES and path.is_file())
     files = sorted([package / "Package.swift", *sources], key=lambda path: path.relative_to(package).as_posix())
+    digest = hashlib.sha256()
+    for file in files:
+        digest.update(file.relative_to(package).as_posix().encode() + b"\0")
+        # A Windows checkout has CRLF line endings; the sources are the same.
+        digest.update(hashlib.sha256(file.read_bytes().replace(b"\r\n", b"\n")).digest())
+    return digest.hexdigest()
+
+
+def dylib_path(root, rid):
+    return root / RUNTIMES / rid / "native" / DYLIB
+
+
+def toolchain():
+    return subprocess.run(["swift", "--version"], check=True, capture_output=True, text=True).stdout.splitlines()[0]
+
+
+def write_record(root, toolchain_version):
+    record = {
+        "sources": sources_hash(root),
+        "toolchain": toolchain_version,
+        "dylibs": {rid: hashlib.sha256(dylib_path(root, rid).read_bytes()).hexdigest() for rid in RIDS},
+    }
+    (root / RECORD).write_bytes((json.dumps(record, indent=2) + "\n").encode())
+
+
+def verify(root):
+    """Returns what no longer matches the record, so an empty list means the record still holds."""
+    try:
+        record = json.loads((root / RECORD).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return [f"{RECORD} is missing. {REBUILD}"]
