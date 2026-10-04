@@ -1,0 +1,259 @@
+﻿using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
+using Beutl.Graphics.Rendering;
+using Beutl.Media;
+using Beutl.Media.Source;
+using Reactive.Bindings;
+
+namespace Beutl.Models;
+
+public sealed partial class FrameCacheManager : IDisposable
+{
+    private const int MaxPendingBackgroundAdds = 4;
+    // How many of the latest invalidations a frame is checked against. A frame evaluated before more of them is dropped.
+    internal const int RecentInvalidationCount = 64;
+
+    private readonly SortedDictionary<int, CacheEntry> _entries = [];
+    private readonly SortedSet<(long Sequence, int Frame)> _evictionOrder = [];
+    private readonly object _lock = new();
+    private readonly Lock _pendingAddsLock = new();
+    private readonly Queue<PendingCacheAdd> _pendingAdds = new(MaxPendingBackgroundAdds);
+    private bool _backgroundWorkerRunning;
+    private readonly ReadOnlyReactivePropertySlim<long> _maxSize;
+    private readonly FrameCacheBudget? _budget;
+    private long _size;
+    private long _totalSize;
+    private FrameCacheOptions _options;
+    // How often frames were dropped because what they show has changed, and not to make room.
+    private int _invalidations;
+    // The latest invalidations, each in the slot of its count modulo the length.
+    private readonly Invalidation[] _recentInvalidations = new Invalidation[RecentInvalidationCount];
+    private long _blocksVersion;
+
+    public event Action<ImmutableArray<CacheBlock>>? BlocksUpdated;
+
+    internal event Action<BlocksUpdate>? BlocksUpdatedWithVersion;
+
+    internal readonly record struct BlocksUpdate(ImmutableArray<CacheBlock> Blocks, long Version);
+
+    /// <summary>Creates a frame cache for frames of <paramref name="frameSize"/>.</summary>
+    /// <param name="maxSize">Cache budget in bytes. Must publish a value on subscribe.</param>
+    /// <param name="budget">
+    /// The process-wide budget this cache belongs to, or <see langword="null"/> for a cache with a
+    /// budget of its own.
+    /// </param>
+    public FrameCacheManager(
+        PixelSize frameSize,
+        FrameCacheOptions options,
+        IObservable<long> maxSize,
+        FrameCacheBudget? budget = null)
+    {
+        ArgumentNullException.ThrowIfNull(maxSize);
+        FrameSize = frameSize;
+        _options = options;
+        _budget = budget;
+        _maxSize = maxSize.ToReadOnlyReactivePropertySlim();
+        budget?.Register(this);
+    }
+
+    /// <summary>
+    /// Cache-entry format. Assigning options that change the stored representation drops every entry;
+    /// mixing the two makes playback alternate between resolutions.
+    /// </summary>
+    public FrameCacheOptions Options
+    {
+        get => _options;
+        set
+        {
+            // One lock: releasing it between the assignment and the invalidation lets a concurrent
+            // TryGet return an entry encoded with the options it just replaced. The files are
+            // dropped under the lock, but notifications are raised after releasing it.
+            bool cleared = false;
+            long version = 0;
+            lock (_lock)
+            {
+                FrameCacheOptions old = _options;
+                _options = value;
+
+                if (!old.ProducesSameCacheData(value))
+                {
+                    ClearEntriesLocked();
+                    version = ++_blocksVersion;
+                    cleared = true;
+                }
+            }
+
+            if (cleared)
+            {
+                NotifyBudgetChanged();
+                PublishBlocks([], version);
+            }
+        }
+    }
+
+    // 再生中のフレーム
+    public int CurrentFrame { get; set; }
+
+    public bool IsEnabled { get; set; }
+
+    public PixelSize FrameSize { get; }
+
+    internal long TotalByteCount
+    {
+        get
+        {
+            lock (_lock)
+                return _totalSize;
+        }
+    }
+
+    internal int Invalidations
+    {
+        get
+        {
+            lock (_lock)
+                return _invalidations;
+        }
+    }
+
+    public void Add(int frame, Ref<Bitmap> bitmap)
+        => Add(frame, bitmap, default);
+
+    // invalidations is what Invalidations gave before the frame was evaluated. When an invalidation since then dropped
+    // this frame, it may show what that one replaced and is not added. Invalidations of other frames do not keep it out,
+    // here or while it is encoded.
+    internal void Add(int frame, Ref<Bitmap> bitmap, PreviewRenderDiagnostics diagnostics, int? invalidations = null)
+    {
+        if (!IsEnabled || _isDisposed) return;
+
+        FrameCacheOptions options;
+        int expectedInvalidations;
+        lock (_lock)
+        {
+            if (_isDisposed || !IsEnabled) return;
+            if (invalidations.HasValue && IsInvalidatedSince(frame, invalidations.Value)) return;
+            expectedInvalidations = invalidations ?? _invalidations;
+            options = _options;
+        }
+
+        // Run CPU format conversion and YUV compression outside _lock so TryGet/Clear/Delete never block on it.
+        CachePayload payload = CacheEntry.Encode(bitmap, options);
+        CachePayload? replacedPayload = null;
+        bool notifyBudget = false;
+        bool shouldAutoDelete = false;
+        lock (_lock)
+        {
+            if (_isDisposed
+                || !IsEnabled
+                || !_options.ProducesSameCacheData(options)
+                || IsInvalidatedSince(frame, expectedInvalidations))
+            {
+                replacedPayload = payload;
+            }
+            else if (_entries.TryGetValue(frame, out CacheEntry? old))
+            {
+                long oldBytes = old.ByteCount;
+                long oldSequence = old.AccessSequence;
+                if (old.IsLocked)
+                {
+                    // Locked pins an entry against eviction and deletion; it does not freeze the
+                    // picture. Locked entries are excluded from _size (see Lock).
+                    replacedPayload = old.ReplacePayload(payload, diagnostics);
+                }
+                else
+                {
+                    _size -= oldBytes;
+                    replacedPayload = old.ReplacePayload(payload, diagnostics);
+                    _size += old.ByteCount;
+                    _evictionOrder.Remove((oldSequence, frame));
+                    _evictionOrder.Add((old.AccessSequence, frame));
+                }
+
+                long newBytes = old.ByteCount;
+                _totalSize += newBytes - oldBytes;
+                notifyBudget = _budget is not null;
+                shouldAutoDelete = _budget is null && _size > _maxSize.Value;
+            }
+            else
+            {
+                var entry = new CacheEntry(payload, diagnostics);
+                _size += entry.ByteCount;
+                _totalSize += entry.ByteCount;
+                _entries.Add(frame, entry);
+                _evictionOrder.Add((entry.AccessSequence, frame));
+                notifyBudget = _budget is not null;
+                shouldAutoDelete = _budget is null && _size > _maxSize.Value;
+            }
+        }
+
+        replacedPayload?.Release();
+
+        if (notifyBudget)
+        {
+            _budget!.NotifyChanged(this);
+        }
+        else if (shouldAutoDelete)
+        {
+            Task.Run(AutoDelete);
+        }
+    }
+
+    /// <summary>
+    /// Enqueues cache compression onto a bounded background worker so the caller (e.g. RenderThread during playback)
+    /// does not block on CPU format conversion or YUV encoding. Takes ownership of <paramref name="bitmap"/>.
+    /// </summary>
+    internal void EnqueueAdd(int frame, Ref<Bitmap> bitmap, PreviewRenderDiagnostics diagnostics, int? invalidations = null)
+    {
+        if (!IsEnabled || _isDisposed)
+        {
+            bitmap.Dispose();
+            return;
+        }
+
+        PendingCacheAdd? dropped = null;
+        bool startWorker = false;
+        lock (_pendingAddsLock)
+        {
+            if (_isDisposed)
+            {
+                dropped = new PendingCacheAdd(frame, bitmap, diagnostics, invalidations);
+            }
+            else
+            {
+                if (_pendingAdds.Count >= MaxPendingBackgroundAdds)
+                    dropped = _pendingAdds.Dequeue();
+
+                _pendingAdds.Enqueue(new PendingCacheAdd(frame, bitmap, diagnostics, invalidations));
+                if (!_backgroundWorkerRunning)
+                {
+                    _backgroundWorkerRunning = true;
+                    startWorker = true;
+                }
+            }
+        }
+
+        dropped?.Bitmap.Dispose();
+        if (startWorker)
+        {
+            _ = Task.Run(DrainPendingAdds);
+        }
+    }
+
+    private void DrainPendingAdds()
+    {
+        const int PublishBatchSize = 15;
+        int sinceLastPublish = 0;
+
+        while (true)
+        {
+            PendingCacheAdd item = default;
+            bool hasItem = false;
+            lock (_pendingAddsLock)
+            {
+                if (_isDisposed || _pendingAdds.Count == 0)
+                {
+                    while (_pendingAdds.Count > 0)
+                        _pendingAdds.Dequeue().Bitmap.Dispose();
+                    _backgroundWorkerRunning = false;
+                }
+                else
