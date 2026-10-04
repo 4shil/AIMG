@@ -14,3 +14,20 @@
       compositing and effect chains. It provides a plug-in based extension
       system, GPU-accelerated rendering with Vulkan and Skia, and an FFmpeg
       worker process for encoding and decoding.
+    </p>
+    <p>Features:</p>
+    <ul>
+      <li>Timeline editing with keyframe animation</li>
+      <li>Composable visual effects and node graph</li>
+      <li>Hardware-accelerated rendering and encoding</li>
+      <li>Extension system with installable packages</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">net.beditor.Beutl.desktop</launchable>
+  <url type="homepage">https://github.com/b-editor/beutl</url>
+  <url type="bugtracker">https://github.com/b-editor/beutl/issues</url>
+  <url type="vcs-browser">https://github.com/b-editor/beutl</url>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/b-editor/beutl/main/assets/screenshots/screenshot-light-dark.png</image>
+      <caption>Editing timeline view</caption>

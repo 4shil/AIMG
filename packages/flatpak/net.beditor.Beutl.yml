@@ -18,3 +18,24 @@ finish-args:
   # Audio playback during preview/export (PulseAudio/PipeWire via the pulse socket).
   - --socket=pulseaudio
   # Network for the Beutl API client (extension/package manager, update check, telemetry exporter).
+  - --share=network
+  # Full host filesystem access: covers project files anywhere on disk, external
+  # drives (/run/media, /media, /mnt), and host fonts/fontconfig.
+  - --filesystem=host
+  # Install the official single-file update bundle using the host's Flatpak.
+  # flatpak-spawn --host needs this interface; the portal only updates remote refs.
+  - --talk-name=org.freedesktop.Flatpak
+
+# No top-level cleanup: the module only copies the prebuilt output.
+
+modules:
+  - name: beutl
+    buildsystem: simple
+    build-commands:
+      - mkdir -p /app/lib/beutl
+      - cp -r beutl-bin/. /app/lib/beutl/
+      - install -Dm644 beutl-bin/LICENSE "$FLATPAK_DEST/share/licenses/$FLATPAK_ID/beutl/LICENSE"
+      - install -Dm644 beutl-bin/LICENSE.GPL "$FLATPAK_DEST/share/licenses/$FLATPAK_ID/beutl/LICENSE.GPL"
+      - install -Dm644 beutl-bin/LICENSE.FFmpegWorker "$FLATPAK_DEST/share/licenses/$FLATPAK_ID/beutl/LICENSE.FFmpegWorker"
+      - install -Dm644 beutl-bin/THIRD_PARTY_NOTICES.md "$FLATPAK_DEST/share/licenses/$FLATPAK_ID/beutl/THIRD_PARTY_NOTICES.md"
+      - chmod +x /app/lib/beutl/Beutl

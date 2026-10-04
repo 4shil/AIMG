@@ -62,3 +62,67 @@ Root: HKA; Subkey: "Software\Classes\aimg\shell\open\command"; ValueType: string
 Root: HKA; Subkey: "Software\Classes\{#MyAppAssocExt}\OpenWithProgids"; ValueType: string; ValueName: "{#MyAppAssocKey}"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\{#MyAppAssocKey}"; ValueType: string; ValueName: ""; ValueData: "{#MyAppAssocName}"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\{#MyAppAssocKey}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocKey}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\SupportedTypes"; ValueType: string; ValueName: "{#MyAppAssocExt}"; ValueData: ""
+
+[Icons]
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent; Check: ShouldOfferLaunch
+; postinstall starts Beutl as the user who started Setup, not as the administrator an all-users update runs as.
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall skipifnotsilent; Check: ShouldRelaunch
+
+[Code]
+const
+  SYNCHRONIZE = $00100000;
+  WAIT_TIMEOUT = $00000102;
+  BeutlExitTimeout = 60000;
+
+var
+  GPLLicensePage: TOutputMsgMemoWizardPage;
+  GPLAcceptedRadio: TRadioButton;
+  GPLNotAcceptedRadio: TRadioButton;
+
+function OpenProcess(DesiredAccess: Cardinal; InheritHandle: Integer; ProcessId: Cardinal): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Milliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Integer;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+// Older versions of Beutl show the wizard and pass /BeutlOnQuit=1 when the user is quitting,
+// so the installer leaves it closed.
+function ShouldOfferLaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:BeutlOnQuit|0}') = '0';
+end;
+
+// Beutl updates itself silently and passes /BeutlRelaunch=1 when the user chose to restart it.
+function ShouldRelaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:BeutlRelaunch|0}') = '1';
+end;
+
+// Beutl passes its process ID with /BeutlPid and quits once the installer has started. A silent
+// install closes whatever still uses the files, so it waits for Beutl to finish quitting first.
+procedure WaitForBeutlToExit;
+var
+  ProcessId: Integer;
+  Process: THandle;
+begin
+  ProcessId := StrToIntDef(ExpandConstant('{param:BeutlPid|0}'), 0);
+  if ProcessId <= 0 then
+    Exit;
+
+  Process := OpenProcess(SYNCHRONIZE, 0, ProcessId);
+  if Process = 0 then
+    Exit;
+
+  try
+    Log(Format('Waiting for Beutl (process %d) to exit.', [ProcessId]));
+    if WaitForSingleObject(Process, BeutlExitTimeout) = WAIT_TIMEOUT then
+      Log('Beutl is still running.');
+  finally
+    CloseHandle(Process);
