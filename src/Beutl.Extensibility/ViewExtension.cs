@@ -1,0 +1,11 @@
+﻿namespace Beutl.Extensibility;
+
+public abstract class ViewExtension : Extension, IContextCommandSource
+{
+    /// <summary>
+    /// Gets the commands registered by this extension. Commands with
+    /// <see cref="ContextCommandScope.Extension"/> are handled by their definition's ExecuteAsync and are
+    /// available in the palette without an open tab. Other commands are handled by an open editor or tool context.
+    /// </summary>
+    public virtual IEnumerable<ContextCommandDefinition> ContextCommands => [];
+}
