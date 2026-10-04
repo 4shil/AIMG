@@ -70,3 +70,75 @@ BUILTIN = {
     "short": "short",
     "unsigned short": "ushort",
     "int": "int",
+    "unsigned int": "uint",
+    "long": "nint",
+    "unsigned long": "nuint",
+    "long long": "long",
+    "unsigned long long": "ulong",
+    "float": "float",
+    "double": "double",
+    "size_t": "nuint",
+    # The fixed-width types are named before their aliases are followed: a C library makes int64_t a long (glibc does), which is
+    # nint here, and CEF's callbacks are written with long.
+    "int64_t": "long",
+    "uint64_t": "ulong",
+    "char16_t": "char",
+    "wchar_t": "int",
+    "_Bool": "byte",
+    "bool": "byte",
+}
+
+
+def resolve_chain(q):
+    return q
+
+def split_params(s):
+    out, depth, cur = [], 0, ""
+    for ch in s:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+typed = set()       # structs whose pointers are typed in the output
+by_value = set()    # structs embedded by value in a selected struct
+
+
+def map_type(q, context, collect_only=False):
+    q = q.strip()
+    # A calling convention that the target has (__stdcall of CEF_CALLBACK on 32-bit Windows) is printed after the function type;
+    # every callback is called with the one convention the 64-bit targets have.
+    q = re.sub(r"\s*__attribute__\(\(.*?\)\)\s*$", "", q)
+    m = re.match(r"^(.*?)\s*\(\*\)\s*\((.*)\)$", q)
+    if m:
+        ret = map_type(m.group(1), context, collect_only)
+        params_s = m.group(2).strip()
+        params = [] if params_s in ("", "void") else [map_type(p, context, collect_only) for p in split_params(params_s)]
+        return "delegate* unmanaged[Cdecl]<" + ", ".join(params + [ret]) + ">"
+    if re.search(r"\[\d*\]$", q):
+        raise Exception(f"array type {q} in {context}")
+    q = re.sub(r"\b(const|volatile|restrict)\b", "", q)
+    q = re.sub(r"\s+", " ", q).strip()
+    stars = 0
+    while q.endswith("*"):
+        stars += 1
+        q = q[:-1].strip()
+    base = q
+    if base.startswith("struct "):
+        kind, name = "struct", base[7:]
+    elif base.startswith("enum "):
+        kind, name = "enum", base[5:]
+    elif base in BUILTIN:
+        kind, name = "builtin", base
+    elif base in typedefs:
+        if base in typedef_to_record:
+            kind, name = "struct", typedef_to_record[base]
