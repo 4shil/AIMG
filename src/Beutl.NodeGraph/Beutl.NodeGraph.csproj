@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <BeutlPublicLibrary>true</BeutlPublicLibrary>
+    <Description>Node graph of the Beutl video editor: nodes, connections and their evaluation.</Description>
+    <BeutlSdkAutoReference>NodeGraph</BeutlSdkAutoReference>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Beutl.Engine\Beutl.Engine.csproj" />
+    <ProjectReference Include="..\Beutl.Language\Beutl.Language.csproj" />
+    <ProjectReference Include="..\Beutl.ProjectSystem\Beutl.ProjectSystem.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Beutl.Engine.SourceGenerators\Beutl.Engine.SourceGenerators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="ReactiveProperty" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Beutl" />
+    <InternalsVisibleTo Include="AIMG" />
+    <InternalsVisibleTo Include="Beutl.AgentToolkit" />
+    <InternalsVisibleTo Include="Beutl.Editor" />
+    <InternalsVisibleTo Include="Beutl.Editor.Components" />
+    <InternalsVisibleTo Include="Beutl.UnitTests" />
+  </ItemGroup>
+</Project>

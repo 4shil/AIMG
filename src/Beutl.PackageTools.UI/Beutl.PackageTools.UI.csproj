@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <BeutlHostLibrary>true</BeutlHostLibrary>
+    <TargetFramework></TargetFramework><!-- empty so the TFMs below cross-target -->
+    <TargetFrameworks>$(BeutlDesktopTargetFrameworks)</TargetFrameworks>
+    <OutputType>WinExe</OutputType>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <DefineConstants>$(DefineConstants);Beutl_PackageTools</DefineConstants>
+    <ApplicationIcon>..\Beutl.Controls\Assets\logo.ico</ApplicationIcon>
+    <DesktopExeRids>true</DesktopExeRids>
+    <UseResXGenerator>true</UseResXGenerator>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Beutl.UnitTests" />
+  </ItemGroup>
