@@ -107,3 +107,112 @@ class SmokeTestOutputTests(unittest.TestCase):
         self.assertEqual(code, 0, stdout)
         lines = stdout.splitlines()
         self.assertEqual(lines[:3], [
+            "Beutl.FFmpegWorker exited with 2 (FFmpeg was not found), as expected.",
+            "Beutl.CefWorker exited with 2 (CEF is not installed), as expected.",
+            "Beutl.AgentToolkit.Mcp answered initialize: Fake 1.2, protocol 2025-06-18.",
+        ])
+        self.assertEqual(len(lines), 4)
+        self.assertRegex(lines[3], r"^Beutl\.Agents\.Worker answered ping: Node\.js 26\.13\.1, PID \d+\.$")
+
+    def test_worker_that_cannot_initialize_fails_with_its_output(self):
+        code, stdout, stderr = self.run_main(worker="""
+            print("[ffmpeg:Error] Failed to initialize FFmpeg: Could not load file or assembly 'FFmpeg.AutoGen'")
+            print("::error::from the worker")
+            raise SystemExit(4)
+        """)
+        self.assertEqual(code, 1)
+        self.assertIn("::error::Beutl.FFmpegWorker exited with 4 (FFmpeg initialization failed); "
+                      "expected exit code 2 (FFmpeg was not found).\n", stdout)
+        self.assertIn("\n    [ffmpeg:Error] Failed to initialize FFmpeg: Could not load file or assembly", stdout)
+        # The helper's lines are indented, so none of them is read as a workflow command.
+        self.assertIn("\n    ::error::from the worker\n", stdout)
+        self.assertRegex(stderr, r"^1 of 4 helpers did not come up from \S+\.\n$")
+
+    def test_worker_that_finds_ffmpeg_names_the_machine(self):
+        code, stdout, _ = self.run_main(worker="raise SystemExit(3)")
+        self.assertEqual(code, 1)
+        self.assertIn("exited with 3 (it found FFmpeg on this machine", stdout)
+
+    def test_crashed_worker_fails(self):
+        code, stdout, _ = self.run_main(worker="import os; os.abort()")
+        self.assertEqual(code, 1)
+        self.assertIn("::error::Beutl.FFmpegWorker was killed by SIGABRT; expected exit code 2", stdout)
+
+    def test_hanging_worker_times_out(self):
+        code, stdout, _ = self.run_main(worker="import time; time.sleep(30)", timeout=1)
+        self.assertEqual(code, 1)
+        self.assertIn("::error::Beutl.FFmpegWorker did not exit within 1 s.", stdout)
+
+    def test_cef_worker_that_cannot_start_fails_with_its_output(self):
+        code, stdout, _ = self.run_main(cef="""
+            print("[cef:Error] CEF did not start.")
+            raise SystemExit(4)
+        """)
+        self.assertEqual(code, 1)
+        self.assertIn("::error::Beutl.CefWorker exited with 4 (CEF did not start); expected exit code 2 "
+                      "(CEF is not installed).\n", stdout)
+        self.assertIn("\n    [cef:Error] CEF did not start.", stdout)
+
+    def test_cef_worker_that_finds_cef_in_an_empty_folder_fails(self):
+        code, stdout, _ = self.run_main(cef="raise SystemExit(3)")
+        self.assertEqual(code, 1)
+        self.assertIn("exited with 3 (it found CEF and waited for a host)", stdout)
+
+    def test_hanging_cef_worker_times_out(self):
+        code, stdout, _ = self.run_main(cef="import time; time.sleep(30)", timeout=1)
+        self.assertEqual(code, 1)
+        self.assertIn("::error::Beutl.CefWorker did not exit within 1 s.", stdout)
+
+    def test_error_response_fails(self):
+        code, stdout, _ = self.run_main(mcp=answering(
+            'print(json.dumps({"jsonrpc": "2.0", "id": request["id"], '
+            '"error": {"code": -32603, "message": "boom"}}), flush=True)'))
+        self.assertEqual(code, 1)
+        self.assertIn('::error::Beutl.AgentToolkit.Mcp answered initialize with an error: '
+                      '{"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "boom"}}', stdout)
+
+    def test_result_without_server_info_fails(self):
+        code, stdout, _ = self.run_main(mcp=answering(
+            'print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {}}), flush=True)'))
+        self.assertEqual(code, 1)
+        self.assertIn("answered initialize without a protocolVersion and serverInfo result", stdout)
+
+    def test_log_line_on_stdout_fails(self):
+        for line in ("info: Microsoft.Hosting.Lifetime[0]", '{"Level": "Information", "Message": "Started"}'):
+            # The log line comes before a valid answer, which must not hide it.
+            code, stdout, _ = self.run_main(mcp=answering(f"print({line!r}, flush=True)", after=f"""
+    print(json.dumps({{"jsonrpc": "2.0", "id": request["id"], "result": {{
+        "protocolVersion": "2025-06-18", "serverInfo": {{"name": "Fake"}}}}}}), flush=True)
+    sys.stdin.read()"""))
+            self.assertEqual(code, 1)
+            self.assertIn(f"::error::Beutl.AgentToolkit.Mcp wrote a line that is not JSON-RPC to stdout: {line}\n",
+                          stdout)
+
+    def test_log_line_after_the_answer_fails(self):
+        response = ('print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {'
+                    '"protocolVersion": "2025-06-18", "serverInfo": {"name": "Fake"}}}), flush=True)')
+        code, stdout, _ = self.run_main(mcp=answering(
+            response, after='sys.stdin.read(); print("info: Application is shutting down...", flush=True)'))
+        self.assertEqual(code, 1)
+        self.assertIn("::error::Beutl.AgentToolkit.Mcp wrote a line that is not JSON-RPC to stdout: "
+                      "info: Application is shutting down...\n", stdout)
+
+    def test_answer_without_the_json_rpc_version_fails(self):
+        code, stdout, _ = self.run_main(mcp=answering(
+            'print(json.dumps({"id": request["id"], "result": {"protocolVersion": "2025-06-18", '
+            '"serverInfo": {"name": "Fake"}}}), flush=True)'))
+        self.assertEqual(code, 1)
+        self.assertIn("::error::Beutl.AgentToolkit.Mcp wrote a line that is not JSON-RPC to stdout: "
+                      '{"id": 1, "result":', stdout)
+
+    def test_host_that_crashes_before_answering_fails_with_its_stderr(self):
+        code, stdout, _ = self.run_main(mcp="""
+            import os, sys
+            sys.stderr.write("Unhandled exception. System.IO.FileNotFoundException: ModelContextProtocol.Core\\n")
+            sys.stderr.flush()
+            os.abort()
+        """)
+        self.assertEqual(code, 1)
+        self.assertIn("::error::Beutl.AgentToolkit.Mcp was killed by SIGABRT before it answered initialize.\n"
+                      "    Unhandled exception. System.IO.FileNotFoundException: ModelContextProtocol.Core\n", stdout)
+
