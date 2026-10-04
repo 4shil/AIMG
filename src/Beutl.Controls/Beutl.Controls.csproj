@@ -11,3 +11,16 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Beutl.E2ETests" />
+    <!-- The settings sync tests give each test environment its own ColorPaletteService. -->
+    <InternalsVisibleTo Include="Beutl.UnitTests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The UI fonts live in Beutl.BundledFonts, which the host apps reference; UiFonts names them by URI. -->
+    <AvaloniaResource Include="Assets\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" />
+    <PackageReference Include="Avalonia.Controls.ItemsRepeater" />

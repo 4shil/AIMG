@@ -22,3 +22,28 @@ public partial class BeutlApplication : Hierarchical, IHierarchicalRoot
     }
 
     public static BeutlApplication Current { get; } = new();
+
+    public static string Version => s_version;
+
+    internal static ActivitySource ActivitySource { get; } = new("Beutl.Application", s_version);
+
+    [SuppressMessage("Performance", "CA1822:メンバーを static に設定します", Justification = "<保留中>")]
+    public ILoggerFactory LoggerFactory => Logging.Log.LoggerFactory;
+
+    public BeutlApplication()
+    {
+        // The active project has to be loaded: one that is not would have no parent, and its objects no root.
+        ActiveProject = new ValueOnlyProperty<Project?>(null)
+        {
+            OwnsValue = false,
+            AffectsRender = false,
+            Coerce = (_, project) => project is null || Projects.Contains(project)
+                ? project
+                : throw new InvalidOperationException("The active project must be one of the loaded projects."),
+        };
+        // Unloading the active project leaves none active.
+        Projects.Detached += project =>
+        {
+            if (ReferenceEquals(ActiveProject.Value, project))
+                ActiveProject.Value = null;
+        };
