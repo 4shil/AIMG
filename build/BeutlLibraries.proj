@@ -9,3 +9,14 @@
     <MSBuild Projects="@(_BeutlProject)"
              Targets="GetBeutlLibrary"
              Properties="BeutlLibraryQuery=true"
+             RemoveProperties="TargetFramework;RuntimeIdentifier"
+             BuildInParallel="true">
+      <Output TaskParameter="TargetOutputs" ItemName="BeutlLibrary" />
+    </MSBuild>
+
+    <ItemGroup>
+      <_BeutlPublicProject Include="@(BeutlLibrary->WithMetadataValue('Kind', 'Public')->'%(Project)')" />
+      <_BeutlPublicReference Include="%(BeutlLibrary.References)" Condition="'%(BeutlLibrary.Kind)' == 'Public'" Library="%(BeutlLibrary.Project)" />
+      <_BeutlUnpackedReference Include="@(_BeutlPublicReference)" Exclude="@(_BeutlPublicProject)" />
+      <_BeutlUnpackedAutoReference Include="@(BeutlLibrary)" Condition="'%(SdkAutoReference)' != '' and '%(Kind)' != 'Public'" />
+      <_BeutlUndescribedLibrary Include="@(BeutlLibrary)" Condition="'%(Kind)' == 'Public' and '%(Description)' == ''" />

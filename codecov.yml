@@ -13,3 +13,18 @@ coverage:
     project:
       default:
         threshold: 0.05%
+
+# The Windows shard covers new-window requests. The Linux shards cannot execute the WebView2 download handler,
+# the WebView2, WKWebView and WebKitGTK/WPE interop that needs a native web view, the macOS-only Safari version lookup,
+# the Windows-only loader for the FreeType font manager in Beutl's libSkiaSharp, the Windows-only DXGI and display
+# configuration queries for the HDR preview, the preview swapchain's Vulkan calls on a native window's surface, the
+# Windows-only XAudio2 playback sink, the Windows-only replacement of a saved sign-in that another process has open,
+# nor the macOS-only Metal/MoltenVK interop that pairs Skia's Metal queue with the engine's Vulkan one.
+ignore:
+  - "src/Beutl.Editor.Components/WebBrowserTab/WindowsBrowserDownloadHandler.cs"
+  - "src/Beutl.Editor.Components/WebBrowserTab/WindowsReferrerNavigation.cs"
+  - "src/Beutl.Editor.Components/WebBrowserTab/MacOSReferrerNavigation.cs"
+  - "src/Beutl.Editor.Components/WebBrowserTab/LinuxAdBlockBackend.cs"
+  - "src/Beutl.Editor.Components/WebBrowserTab/LinuxBrowserDownloadHandler.cs"
+  - "src/Beutl.Editor.Components/WebBrowserTab/LinuxBrowserDownloadHandler.Download.cs"
+  - "src/Beutl.Editor.Components/WebBrowserTab/LinuxReferrerNavigation.cs"
