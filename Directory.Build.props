@@ -15,3 +15,21 @@
     <Optimize>true</Optimize>
     <RootDirectory>$(MSBuildThisFileDirectory)</RootDirectory>
     <BeutlSkiaSharpNativeRoot Condition="'$(BeutlSkiaSharpNativeRoot)' == ''">$(MSBuildThisFileDirectory)src/Beutl.Engine/</BeutlSkiaSharpNativeRoot>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- Preserve reflection bindings for dynamic editor models; projects can opt into compiled bindings. -->
+    <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
+    <NoWarn>$(NoWarn);NU1507</NoWarn>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AssemblyVersion>2.99.99.0</AssemblyVersion>
+    <Version>2.99.99</Version>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <ResXGenerator_PublicClass>true</ResXGenerator_PublicClass>
+    <ResXGenerator_GenerationType>CodeGeneration</ResXGenerator_GenerationType>
+    <ResXGenerator_NullForgivingOperators>true</ResXGenerator_NullForgivingOperators>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)'=='Debug'">
+    <Optimize>false</Optimize>
+    <!-- The commit is in the informational version and in the SourceLink file, so each new commit recompiled every
