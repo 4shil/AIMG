@@ -55,3 +55,61 @@ public sealed record ColorPalette
     public ColorPalette RemoveColor(int index)
     {
         return new ColorPalette(Name, Colors.RemoveAt(index));
+    }
+
+    /// <summary>
+    /// Replaces the color at an index, as a rename or a change of its value does.
+    /// </summary>
+    public ColorPalette SetColor(int index, PaletteColor color)
+    {
+        return new ColorPalette(Name, Colors.SetItem(index, color));
+    }
+
+    /// <summary>
+    /// Writes the palette as <c>{"Name": ..., "Colors": [{"Color": "#AARRGGBB", "Name": ...}]}</c>.
+    /// </summary>
+    public JsonObject ToJson()
+    {
+        var colors = new JsonArray();
+        foreach (PaletteColor color in Colors)
+        {
+            var obj = new JsonObject { ["Color"] = FormatArgb(color.Argb) };
+            if (!string.IsNullOrEmpty(color.Name))
+            {
+                obj["Name"] = color.Name;
+            }
+
+            colors.Add(obj);
+        }
+
+        return new JsonObject
+        {
+            ["Name"] = Name,
+            ["Colors"] = colors
+        };
+    }
+
+    public static JsonArray ToJson(IEnumerable<ColorPalette> palettes)
+    {
+        var array = new JsonArray();
+        foreach (ColorPalette palette in palettes)
+        {
+            array.Add(palette.ToJson());
+        }
+
+        return array;
+    }
+
+    /// <summary>
+    /// Reads palettes that <see cref="ToJson(IEnumerable{ColorPalette})"/> wrote. A color whose value does not
+    /// read, or a member of the wrong kind, is left out rather than failing the read, so a hand-edited file
+    /// loses only that part.
+    /// </summary>
+    public static ImmutableArray<ColorPalette> ReadList(JsonNode? node)
+    {
+        if (node is not JsonArray array)
+        {
+            return [];
+        }
+
+        ImmutableArray<ColorPalette>.Builder palettes = ImmutableArray.CreateBuilder<ColorPalette>();

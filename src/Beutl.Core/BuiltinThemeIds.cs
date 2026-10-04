@@ -22,3 +22,27 @@ public static class BuiltinThemeIds
     /// never chose) and values outside 0-3. The caller picks the fallback, an app-layer id that
     /// <see cref="IsReserved"/> must not reserve.
     /// </summary>
+    public static string? TryFromLegacyEnum(int value) => value switch
+    {
+        0 => Light,
+        2 => HighContrast,
+        3 => System,
+        _ => null,
+    };
+
+    /// <summary>
+    /// The built-in id for a legacy &lt;2.0 form (0-3 or a PascalCase name), any other value trimmed as a custom id,
+    /// or null for a blank value or one <see cref="TryFromLegacyEnum"/> rejects.
+    /// </summary>
+    public static string? TryNormalize(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        raw = raw.Trim();
+
+        // A hand-edited settings.json may quote the legacy number. Ids are otherwise arbitrary
+        // strings, so one that merely looks numeric ("2026") is custom and must survive.
+        if (int.TryParse(raw, CultureInfo.InvariantCulture, out int legacyEnum)
