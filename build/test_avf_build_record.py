@@ -33,3 +33,39 @@ class VerifyTests(unittest.TestCase):
     def test_a_fresh_record_holds_and_says_what_it_recorded(self):
         written = json.loads((self.root / record.RECORD).read_text())
 
+        self.assertEqual(record.verify(self.root), [])
+        self.assertEqual(written["toolchain"], "Apple Swift version 6.4")
+        self.assertEqual(sorted(written["dylibs"]), sorted(record.RIDS))
+
+    def test_every_kind_of_source_counts(self):
+        for source in (
+            "Package.swift",
+            "Sources/BeutlAVF/Reader.swift",
+            "Sources/CBeutlAVFTypes/include/BeutlAVFTypes.h",
+            "Sources/CBeutlAVFTypes/include/module.modulemap",
+            "Sources/CBeutlAVFTypes/BeutlAVFTypes.c",
+            "Sources/CBeutlAVFShim/BeutlAVFShim.m",
+        ):
+            with self.subTest(source):
+                path = self.package / source
+                original = path.read_bytes()
+                path.write_bytes(original + b"// changed\n")
+                problems = record.verify(self.root)
+                path.write_bytes(original)
+                self.assertEqual(len(problems), 1)
+                self.assertIn("sources", problems[0])
+
+    def test_a_new_or_renamed_source_counts(self):
+        path = self.package / "Sources/BeutlAVF/Writer.swift"
+        self.write(path, "// writer\n")
+        self.assertEqual(len(record.verify(self.root)), 1)
+
+        path.unlink()
+        renamed = self.package / "Sources/BeutlAVF/Reader.swift"
+        renamed.rename(renamed.with_name("Reader2.swift"))
+        self.assertEqual(len(record.verify(self.root)), 1)
+
+    def test_what_the_dylib_is_not_built_from_does_not_count(self):
+        self.write(self.package / "Tests/BeutlAVFTests/ReaderTests.swift", "// another test\n")
+        self.write(self.package / "Sources/BeutlAVF/notes.txt", "// notes\n")
+

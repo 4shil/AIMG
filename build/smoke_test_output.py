@@ -125,3 +125,130 @@ def check_worker(path, home, timeout):
 def check_cef_worker(path, home, timeout):
     """Starts the HTML renderer on a machine without CEF and expects exit code 2, before it asks for anything."""
     try:
+        result = subprocess.run(
+            [str(path), "--pipe", f"beutl-smoke-test-cef-{os.getpid()}", "--cef-dir", str(home / "no-cef")],
+            env=helper_environment(home), cwd=home, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise Failure(f"{CEF_WORKER} did not exit within {timeout:g} s.", decode(error.stdout, error.stderr))
+    except OSError as error:
+        raise Failure(f"{CEF_WORKER} could not be started: {error}")
+    if result.returncode != CEF_NOT_INSTALLED:
+        raise Failure(f"{CEF_WORKER} {describe_exit(result.returncode, CEF_WORKER_EXIT_CODES)}; "
+                      f"expected exit code {CEF_NOT_INSTALLED} ({CEF_WORKER_EXIT_CODES[CEF_NOT_INSTALLED]}).",
+                      decode(result.stdout, result.stderr))
+    return f"{CEF_WORKER} {describe_exit(CEF_NOT_INSTALLED, CEF_WORKER_EXIT_CODES)}, as expected."
+
+
+def forward_lines(stream, lines):
+    for line in iter(stream.readline, b""):
+        lines.put(line)
+    lines.put(None)
+
+
+def is_json_rpc(message):
+    """Whether a parsed stdout line is a JSON-RPC 2.0 request, notification or response."""
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        return False
+    if "method" in message:
+        return isinstance(message["method"], str)
+    return "id" in message and ("result" in message) != ("error" in message)
+
+
+def reject_json_constant(constant):
+    raise ValueError(f"Invalid JSON constant {constant}")
+
+
+def parse_message(line, helper):
+    try:
+        message = json.loads(line.decode("utf-8"), parse_constant=reject_json_constant)
+    except ValueError:
+        message = None
+    if not is_json_rpc(message):
+        # A log line on stdout breaks protocol parsing.
+        text = line.decode("utf-8", "replace").rstrip()
+        raise Failure(f"{helper} wrote a line that is not JSON-RPC to stdout: {text[:200]}")
+    return message
+
+
+def request_response(process, lines, helper, request, timeout, grace, *, strict=False):
+    """Sends an NDJSON request and returns the matching response within the deadline."""
+    method = request["method"]
+    try:
+        process.stdin.write(json.dumps(request).encode("utf-8") + b"\n")
+        process.stdin.flush()
+    except OSError:
+        pass  # If the process already exited, stdout EOF reports how.
+
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise queue.Empty
+            line = lines.get(timeout=remaining)
+        except queue.Empty:
+            raise Failure(f"{helper} did not answer {method} within {timeout:g} s.")
+        if line is None:
+            try:
+                code = process.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                raise Failure(f"{helper} closed its stdout before it answered {method}.")
+            raise Failure(f"{helper} {describe_exit(code)} before it answered {method}.")
+        message = parse_message(line, helper)
+        if type(message.get("id")) is int and message["id"] == request["id"] and "method" not in message:
+            if strict and not line.endswith(b"\n"):
+                raise Failure(f"{helper} sent a {method} response without a newline.")
+            return message
+        if strict:
+            raise Failure(f"{helper} wrote an unexpected JSON-RPC message while waiting for {method}: "
+                          f"{json.dumps(message)[:500]}")
+
+
+def check_initialize_response(message):
+    summary = json.dumps(message)[:500]
+    if "error" in message:
+        raise Failure(f"{MCP_HOST} answered initialize with an error: {summary}")
+    result = message.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("protocolVersion"), str) \
+            or not isinstance(result.get("serverInfo"), dict):
+        raise Failure(f"{MCP_HOST} answered initialize without a protocolVersion and serverInfo result: {summary}")
+    server = result["serverInfo"]
+    return (f"{MCP_HOST} answered initialize: {server.get('name')} {server.get('version')}, "
+            f"protocol {result['protocolVersion']}.")
+
+
+def check_ping_response(message):
+    result = message.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("nodeVersion"), str) \
+            or not result["nodeVersion"].strip() or type(result.get("processId")) is not int or result["processId"] <= 0:
+        raise Failure(f"{AGENT_WORKER} answered ping without a valid nodeVersion and processId result: "
+                      f"{json.dumps(message)[:500]}")
+    return f"{AGENT_WORKER} answered ping: Node.js {result['nodeVersion']}, PID {result['processId']}."
+
+
+def close_stdin(process):
+    try:
+        process.stdin.close()
+    except OSError:
+        pass  # It already exited.
+
+
+def check_mcp_host(path, home, timeout):
+    """Starts the MCP host as an agent does, expects a result for initialize and a clean exit at the end of stdin."""
+    return check_rpc_helper(path, home, timeout, MCP_HOST, INITIALIZE, check_initialize_response)
+
+
+def find_libnode(directory):
+    """Returns the library that the application would download for the agent worker, from the packages the build restored."""
+    carried = sorted(path.name for path in directory.glob("libnode.*") if path.name != LIBNODE_PACKAGE)
+    if carried:
+        raise Failure(f"The output carries {', '.join(carried)}, which the application downloads when an agent first needs it.")
+    try:
+        package = json.loads((directory / LIBNODE_PACKAGE).read_text(encoding="utf-8"))
+        name, version, checksum = package["id"].lower(), package["version"].lower(), package["sha512"]
+    except (OSError, ValueError, KeyError) as error:
+        raise Failure(f"{LIBNODE_PACKAGE} does not name the Node.js package of {AGENT_WORKER}: {error!r}")
+    restored = nuget_packages() / name / version
+    libraries = list(restored.glob("runtimes/*/native/libnode.*"))
+    if len(libraries) != 1:
+        raise Failure(f"{restored} has no libnode; run the check on the machine that built the output.")
