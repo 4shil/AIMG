@@ -1,0 +1,29 @@
+<Project>
+
+  <PropertyGroup>
+    <SwiftPackageRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../native/BeutlAVF'))</SwiftPackageRoot>
+    <SwiftRuntimesRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../runtimes'))</SwiftRuntimesRoot>
+    <SwiftDylibName>libBeutlAVF.dylib</SwiftDylibName>
+    <SwiftBuildConfig Condition="'$(SwiftBuildConfig)' == ''">release</SwiftBuildConfig>
+    <SkipSwiftBuild Condition="'$(SkipSwiftBuild)' == ''">false</SkipSwiftBuild>
+
+    <!-- The AVF project imports this with the Swift build pipeline on; consumers that only need the
+         mirror target (the app, the AVF test project) import with BeutlAVFOwnsSwiftBuild=false. -->
+    <BeutlAVFOwnsSwiftBuild Condition="'$(BeutlAVFOwnsSwiftBuild)' == ''">true</BeutlAVFOwnsSwiftBuild>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(BeutlAVFOwnsSwiftBuild)' == 'true'">
+    <SwiftSourceFile Include="$(SwiftPackageRoot)/Package.swift" />
+    <SwiftSourceFile Include="$(SwiftPackageRoot)/Sources/**/*.swift" />
+    <!-- Track the C shim too: NativeStructs.cs mirrors BeutlAVFTypes.h byte for byte, so even a
+         header-only change must rebuild the dylib. -->
+    <SwiftSourceFile Include="$(SwiftPackageRoot)/Sources/**/*.h" />
+    <SwiftSourceFile Include="$(SwiftPackageRoot)/Sources/**/*.c" />
+    <SwiftSourceFile Include="$(SwiftPackageRoot)/Sources/**/*.m" />
+    <SwiftSourceFile Include="$(SwiftPackageRoot)/Sources/**/*.modulemap" />
+  </ItemGroup>
+
+  <!-- The dylibs under runtimes/ are checked in, so this glob also packs them on the Ubuntu runner
+       that builds the NuGet package. The same <None> copies them to the owning project's output. -->
+  <ItemGroup Condition="'$(BeutlAVFOwnsSwiftBuild)' == 'true'">
+    <None Include="$(SwiftRuntimesRoot)/**/*.dylib">
