@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <BeutlHostLibrary>true</BeutlHostLibrary>
+    <OutputType>Library</OutputType>
+    <IsPackable>false</IsPackable>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The IPC client providers (Providers/) translate frame/sample IPC messages into
+         Beutl.Media / Beutl.Extensibility types, so the transport library needs these refs. -->
+    <ProjectReference Include="..\Beutl.Engine\Beutl.Engine.csproj" />
+    <ProjectReference Include="..\Beutl.Extensibility\Beutl.Extensibility.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Beutl.FFmpegIpc.Tests" />
+    <InternalsVisibleTo Include="Beutl.Extensions.FFmpeg.Core" />
+    <!-- The GPL worker constructs the internal providers; it reaches them via IVT, not public API. -->
+    <InternalsVisibleTo Include="Beutl.FFmpegWorker" />
+    <!-- The worker's tests compile its message handlers from source, so they need the same access. -->
+    <InternalsVisibleTo Include="Beutl.FFmpegWorker.Tests" />
+    <!-- The HTML renderer: its worker, its host side, and their tests use the same transport and shared memory. -->
+    <InternalsVisibleTo Include="Beutl.CefWorker" />
+    <InternalsVisibleTo Include="Beutl.Html" />
+    <InternalsVisibleTo Include="Beutl.Html.Tests" />
+  </ItemGroup>
+
+</Project>
