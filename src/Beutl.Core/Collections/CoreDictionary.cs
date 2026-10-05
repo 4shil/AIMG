@@ -63,3 +63,68 @@ public class CoreDictionary<TKey, TValue> : IDictionary<TKey, TValue>,
             TValue? old = default;
             bool replace = key is TKey typedKey && _inner.TryGetValue(typedKey, out old);
             // Keep Dictionary's validation and exception behavior for the non-generic interface.
+            ((IDictionary)_inner)[key] = value;
+            NotifySet((TKey)key, (TValue)value!, replace, old!);
+        }
+    }
+
+    public void Add(TKey key, TValue value)
+    {
+        _inner.Add(key, value);
+        NotifyAdd(key, value);
+    }
+
+    public void Clear()
+    {
+        Dictionary<TKey, TValue> old = _inner;
+
+        _inner = [];
+
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Count)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs("Item"));
+
+
+        if (CollectionChanged != null)
+        {
+            var e = new NotifyCollectionChangedEventArgs(
+                NotifyCollectionChangedAction.Remove,
+                old.ToArray(),
+                -1);
+            CollectionChanged(this, e);
+        }
+    }
+
+    public bool ContainsKey(TKey key) => _inner.ContainsKey(key);
+
+    public void CopyTo(KeyValuePair<TKey, TValue>[] array, int arrayIndex)
+    {
+        ((IDictionary<TKey, TValue>)_inner).CopyTo(array, arrayIndex);
+    }
+
+    public IEnumerator<KeyValuePair<TKey, TValue>> GetEnumerator() => _inner.GetEnumerator();
+
+    public bool Remove(TKey key)
+    {
+        if (_inner.TryGetValue(key, out TValue? value))
+        {
+            _inner.Remove(key);
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Count)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs($"Item[{key}]"));
+
+            if (CollectionChanged != null)
+            {
+                var e = new NotifyCollectionChangedEventArgs(
+                    NotifyCollectionChangedAction.Remove,
+                    new[] { new KeyValuePair<TKey, TValue>(key, value) },
+                    -1);
+                CollectionChanged(this, e);
+            }
+
+            return true;
+        }
+        else
+        {
+            return false;
+        }
+    }
+

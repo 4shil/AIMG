@@ -97,3 +97,102 @@ internal static class TypeFormat
 
     // The former names FormerPersistedNameAttribute gives type. One that is not written as the attribute describes
     // is left out and logged.
+    internal static IReadOnlyList<FormerTypeName> GetFormerNames(Type type)
+    {
+        object[] attributes;
+        try
+        {
+            if (!type.IsDefined(typeof(FormerPersistedNameAttribute), inherit: false))
+            {
+                return [];
+            }
+
+            attributes = type.GetCustomAttributes(typeof(FormerPersistedNameAttribute), inherit: false);
+        }
+        catch (Exception ex)
+        {
+            // Another attribute of a plugin type can come from an assembly that does not load.
+            Logger.LogDebug(ex, "Could not read the attributes of {Type}.", type);
+            return [];
+        }
+
+        int arityIndex = type.Name.IndexOf('`');
+        string aritySuffix = arityIndex < 0 ? "" : type.Name[arityIndex..];
+        var names = new List<FormerTypeName>(attributes.Length);
+        foreach (FormerPersistedNameAttribute attribute in attributes.OfType<FormerPersistedNameAttribute>())
+        {
+            if (!string.IsNullOrWhiteSpace(attribute.Name)
+                && TypeNameParser.ParseFormerName(attribute.Name, aritySuffix) is { } name)
+            {
+                names.Add(name);
+            }
+            else
+            {
+                Logger.LogWarning(
+                    "The former persisted name '{Name}' of {Type} is not written as [Assembly]Namespace:Type, so it is ignored.",
+                    attribute.Name,
+                    type);
+            }
+        }
+
+        return names;
+    }
+
+    // The type that gives the type definition fullName in assemblyName as a former name, or null. TypeNameParser
+    // calls this for a definition no type has under that name.
+    internal static Type? FindAlias(string assemblyName, string fullName)
+    {
+        lock (s_sync)
+        {
+            ScanNewAssemblies();
+            return s_aliases.GetValueOrDefault(AliasKey(assemblyName, fullName));
+        }
+    }
+
+    // TypeUnloadNotifier calls this before raising its event, whether or not anything was resolved yet: the alias
+    // table can be built later, from assemblies that are still listed then.
+    internal static void ForgetUnloadedTypes(Type[] types)
+    {
+        if (types.Length == 0)
+        {
+            return;
+        }
+
+        var unloaded = new HashSet<Type>(types);
+        Func<Type, bool> isUnloaded = unloaded.Contains;
+        lock (s_sync)
+        {
+            s_unloadGeneration++;
+            foreach (Type type in types)
+            {
+                s_unloadedTypes.AddOrUpdate(type, s_marker);
+                if (type.Assembly.IsCollectible)
+                {
+                    s_unloadedAssemblies.AddOrUpdate(type.Assembly, s_marker);
+                }
+            }
+
+            foreach (KeyValuePair<string, Type> entry in s_resolved)
+            {
+                if (ContainsType(entry.Value, isUnloaded))
+                {
+                    s_resolved.TryRemove(entry);
+                }
+            }
+
+            string[] unloadedAliases = s_aliases
+                .Where(entry => unloaded.Contains(entry.Value))
+                .Select(entry => entry.Key)
+                .ToArray();
+            foreach (string key in unloadedAliases)
+            {
+                s_aliases.Remove(key);
+            }
+        }
+    }
+
+    private static string AliasKey(string assemblyName, string fullName) => $"[{assemblyName}]{fullName}";
+
+    private static bool IsUnloaded(Type type) => s_unloadedTypes.TryGetValue(type, out _);
+
+    internal static bool IsUnloadedAssembly(Assembly assembly) => s_unloadedAssemblies.TryGetValue(assembly, out _);

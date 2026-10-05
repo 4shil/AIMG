@@ -129,3 +129,134 @@ public class CircularBuffer<T> : IEnumerable<T>
     {
         get
         {
+            if (IsEmpty)
+            {
+                throw new IndexOutOfRangeException(string.Format("Cannot access index {0}. Buffer is empty", index));
+            }
+            if (index >= _size)
+            {
+                throw new IndexOutOfRangeException(string.Format("Cannot access index {0}. Buffer size is {1}", index, _size));
+            }
+            int actualIndex = InternalIndex(index);
+            return _buffer[actualIndex];
+        }
+        set
+        {
+            if (IsEmpty)
+            {
+                throw new IndexOutOfRangeException(string.Format("Cannot access index {0}. Buffer is empty", index));
+            }
+            if (index >= _size)
+            {
+                throw new IndexOutOfRangeException(string.Format("Cannot access index {0}. Buffer size is {1}", index, _size));
+            }
+            int actualIndex = InternalIndex(index);
+            _buffer[actualIndex] = value;
+        }
+    }
+
+    /// <summary>
+    /// Pushes a new element to the back of the buffer. Back()/this[Size-1]
+    /// will now return this element.
+    /// 
+    /// When the buffer is full, the element at Front()/this[0] will be 
+    /// popped to allow for this new element to fit.
+    /// </summary>
+    /// <param name="item">Item to push to the back of the buffer</param>
+    public void PushBack(T item)
+    {
+        if (IsFull)
+        {
+            _buffer[_end] = item;
+            Increment(ref _end);
+            _start = _end;
+        }
+        else
+        {
+            _buffer[_end] = item;
+            Increment(ref _end);
+            ++_size;
+        }
+    }
+
+    /// <summary>
+    /// Pushes a new element to the front of the buffer. Front()/this[0]
+    /// will now return this element.
+    /// 
+    /// When the buffer is full, the element at Back()/this[Size-1] will be 
+    /// popped to allow for this new element to fit.
+    /// </summary>
+    /// <param name="item">Item to push to the front of the buffer</param>
+    public void PushFront(T item)
+    {
+        if (IsFull)
+        {
+            Decrement(ref _start);
+            _end = _start;
+            _buffer[_start] = item;
+        }
+        else
+        {
+            Decrement(ref _start);
+            _buffer[_start] = item;
+            ++_size;
+        }
+    }
+
+    /// <summary>
+    /// Removes the element at the back of the buffer. Decreasing the 
+    /// Buffer size by 1.
+    /// </summary>
+    public void PopBack()
+    {
+        ThrowIfEmpty("Cannot take elements from an empty buffer.");
+        Decrement(ref _end);
+        _buffer[_end] = default!;
+        --_size;
+    }
+
+    /// <summary>
+    /// Removes the element at the front of the buffer. Decreasing the 
+    /// Buffer size by 1.
+    /// </summary>
+    public void PopFront()
+    {
+        ThrowIfEmpty("Cannot take elements from an empty buffer.");
+        _buffer[_start] = default!;
+        Increment(ref _start);
+        --_size;
+    }
+
+    /// <summary>
+    /// Clears the contents of the array. Size = 0, Capacity is unchanged.
+    /// </summary>
+    /// <exception cref="NotImplementedException"></exception>
+    public void Clear()
+    {
+        // to clear we just reset everything.
+        _start = 0;
+        _end = 0;
+        _size = 0;
+        Array.Clear(_buffer, 0, _buffer.Length);
+    }
+
+    /// <summary>
+    /// Copies the buffer contents to an array, according to the logical
+    /// contents of the buffer (i.e. independent of the internal 
+    /// order/contents)
+    /// </summary>
+    /// <returns>A new array with a copy of the buffer contents.</returns>
+    public T[] ToArray()
+    {
+        T[] newArray = new T[Size];
+        int newArrayOffset = 0;
+        IList<ArraySegment<T>> segments = ToArraySegments();
+        foreach (ArraySegment<T> segment in segments)
+        {
+            Array.Copy(segment.Array!, segment.Offset, newArray, newArrayOffset, segment.Count);
+            newArrayOffset += segment.Count;
+        }
+        return newArray;
+    }
+
+    /// <summary>
