@@ -11,3 +11,16 @@ internal static class ExpressionChain
         {
             if (expression is IKeyFrameExpression) return expression;
         }
+
+        return null;
+    }
+
+    // The chain with keyFrames, or none, at its bottom. An expression that cannot keep another one ends the chain.
+    public static IExpression<T>? WithKeyFrames<T>(IExpression<T>? chain, IExpression<T>? keyFrames)
+    {
+        if (chain is null or IKeyFrameExpression) return keyFrames;
+        if (chain is not IReplacingExpression<T> replacing) return chain;
+
+        IExpression<T>? below = WithKeyFrames(chain.Replaced, keyFrames);
+        return ReferenceEquals(below, chain.Replaced) ? chain : replacing.WithReplaced(below);
+    }

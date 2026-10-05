@@ -29,3 +29,34 @@ internal sealed class ExpressionEvaluationState<T>(IExpression<T> expression)
         {
             if (ec.IsEvaluating(property))
             {
+                value = property.DefaultValue;
+                return true;
+            }
+
+            expressionContext = ec;
+        }
+        else
+        {
+            expressionContext = new ExpressionContext(context.Time, property, lookup)
+            {
+                PreviewTimeRange = context.PreviewTimeRange
+            };
+        }
+
+        IProperty previousProperty = expressionContext.CurrentProperty;
+        expressionContext.CurrentProperty = property;
+        expressionContext.BeginEvaluation(property);
+        try
+        {
+            T result = RequireFinite(Expression.Evaluate(expressionContext));
+            ClearError();
+            value = coerce(property, result);
+            return true;
+        }
+        catch (ExpressionException ex)
+        {
+            ReportFailure(name, owner, ex);
+            value = default!;
+            return false;
+        }
+        finally

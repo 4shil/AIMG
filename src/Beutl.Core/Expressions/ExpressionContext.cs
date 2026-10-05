@@ -16,3 +16,22 @@ public class ExpressionContext : EvaluationContext
         PropertyLookup = propertyLookup;
         _evaluationStack = evaluationStack;
     }
+
+    public IProperty CurrentProperty { get; set; }
+
+    public PropertyLookup PropertyLookup { get; init; }
+
+    public ExpressionContext WithTime(MediaTime time)
+    {
+        return new ExpressionContext(time, CurrentProperty, PropertyLookup, _evaluationStack)
+        {
+            PreviewTimeRange = PreviewTimeRange
+        };
+    }
+
+    public bool TryGetPropertyValue<T>(string path, out T? value)
+    {
+        return PropertyLookup.TryGetPropertyValue(path, this, out value);
+    }
+
+    public bool TryGetPropertyValue<T>(Guid objectId, string propertyName, out T? value)
