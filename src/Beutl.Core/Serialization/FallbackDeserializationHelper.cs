@@ -15,3 +15,20 @@ internal static class FallbackDeserializationHelper
         if (exception != null && ExceptionHelpers.Find<UnsupportedFileVersionException>(exception) is not null) return null;
 
         if (Attribute.GetCustomAttribute(baseType, typeof(FallbackTypeAttribute))
+            is not FallbackTypeAttribute attr)
+        {
+            return null;
+        }
+
+        Type fallbackType = attr.FallbackType;
+
+        // 無限ループ防止: actualTypeが既にfallbackTypeなら再試行しない
+        if (actualType == fallbackType)
+        {
+            return null;
+        }
+
+        var fallback = Activator.CreateInstance(fallbackType) as IFallback
+            ?? throw new InvalidOperationException(
+                $"Could not create fallback instance of type {fallbackType.FullName}.");
+

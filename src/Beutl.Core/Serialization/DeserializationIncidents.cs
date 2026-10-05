@@ -36,3 +36,41 @@ internal static class DeserializationIncidents
         FallbackReason reason,
         string? typeName,
         string? message,
+        CoreObject owner)
+    {
+        Record(new DeserializationIncident(null, reason, typeName, message, Owner: owner));
+    }
+
+    private static void Record(DeserializationIncident incident)
+    {
+        if (t_sourceJson is { } source) incident = incident with { SourceJson = source };
+        for (Capture? capture = t_capture; capture != null; capture = capture.Parent)
+        {
+            capture.Record(incident);
+        }
+    }
+
+    internal readonly struct SourceScope : IDisposable
+    {
+        private readonly bool _ownsSource;
+
+        public SourceScope(JsonNode source)
+        {
+            t_sourceJson = source;
+            _ownsSource = true;
+        }
+
+        public void Dispose()
+        {
+            if (_ownsSource) t_sourceJson = null;
+        }
+    }
+
+    internal sealed class Capture : IDisposable
+    {
+        private List<DeserializationIncident>? _incidents;
+        private bool _disposed;
+
+        internal Capture(Capture? parent)
+        {
+            Parent = parent;
