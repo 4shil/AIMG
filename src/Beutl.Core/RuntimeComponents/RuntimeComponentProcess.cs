@@ -22,3 +22,27 @@ internal static partial class RuntimeComponentProcess
             await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (isInterrupted && !OperatingSystem.IsWindows())
+        {
+            if (!process.HasExited)
+                _ = SendSignal(process.Id, SigInt);
+            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException)
+            {
+                // It has just ended.
+            }
+
+            // Killing is asynchronous, and the caller deletes the folder that the program writes to as soon as this returns; on Windows a
+            // file that it still holds open cannot be deleted.
+            try
+            {
+                await process.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (TimeoutException)

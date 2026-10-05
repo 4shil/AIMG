@@ -60,3 +60,65 @@ public sealed class RuntimeComponentManager : IDisposable
     /// <exception cref="InvalidOperationException">Another component has the same <see cref="RuntimeComponent.Id"/>.</exception>
     public RuntimeComponentInstaller Register(RuntimeComponent component) => Register(component, owner: null);
 
+    /// <summary>Registers software that an extension needs. It must <see cref="Unregister"/> it when it is unloaded.</summary>
+    /// <param name="owner">The extension.</param>
+    /// <exception cref="InvalidOperationException">Another component has the same <see cref="RuntimeComponent.Id"/>.</exception>
+    public RuntimeComponentInstaller Register(RuntimeComponent component, object? owner)
+    {
+        ArgumentNullException.ThrowIfNull(component);
+        var installer = new RuntimeComponentInstaller(this, component, owner);
+        ImmutableInterlocked.Update(ref _installers, installers =>
+            installers.Any(other => other.Component.Id == component.Id)
+                ? throw new InvalidOperationException($"A component with the id '{component.Id}' is already registered.")
+                : installers.Add(installer));
+        InstallersChanged?.Invoke();
+        if (_isStarted)
+            _ = InstallAtStartupAsync(installer);
+        return installer;
+    }
+
+    /// <summary>Takes a component off the list. An installation of it that is under way is stopped.</summary>
+    public void Unregister(RuntimeComponent component)
+    {
+        if (_installers.FirstOrDefault(installer => ReferenceEquals(installer.Component, component)) is not { } removed)
+            return;
+        ImmutableInterlocked.Update(ref _installers, installers => installers.Remove(removed));
+        removed.Stop();
+        InstallersChanged?.Invoke();
+    }
+
+    /// <summary>The installer of the component with this <see cref="RuntimeComponent.Id"/>, or null when none is registered.</summary>
+    public RuntimeComponentInstaller? Find(string id) => _installers.FirstOrDefault(installer => installer.Component.Id == id);
+
+    // The host has started: what is to be there from the start is installed, and so is what is registered later. Some time after, what
+    // earlier versions left is removed.
+    internal void Start()
+    {
+        _isStarted = true;
+        foreach (RuntimeComponentInstaller installer in _installers)
+            _ = InstallAtStartupAsync(installer);
+        _ = Task.Delay(s_cleanUpDelay, Shutdown).ContinueWith(
+            _ => CleanUpAsync(Shutdown), Shutdown, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
+    }
+
+    // Whether the component comes by itself, so that nobody has to be asked to install it.
+    internal bool InstallsAtStartup(RuntimeComponent component)
+        => _isStarted && AllowsStartupInstallations
+            && component.AutoInstall == RuntimeComponentAutoInstall.AtStartup && !Records.IsRemoved(component.Id);
+
+    private async Task InstallAtStartupAsync(RuntimeComponentInstaller installer)
+    {
+        RuntimeComponent component = installer.Component;
+        if (!InstallsAtStartup(component))
+            return;
+        try
+        {
+            // Asked here first, as the installer says that it installed what it only finds after a while.
+            if (await Task.Run(() => component.FindInstalledAsync(Shutdown), Shutdown).ConfigureAwait(false) is null)
+                installer.Start();
+        }
+        catch (OperationCanceledException) when (Shutdown.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {

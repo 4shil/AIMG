@@ -137,3 +137,143 @@ public sealed class RuntimeComponentInstaller
         try
         {
             Publish(new RuntimeComponentStatus(RuntimeComponentState.Uninstalling) { IsUserRequested = true });
+            await Task.Run(() => Component.UninstallAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
+            if (Component.AutoInstall == RuntimeComponentAutoInstall.AtStartup)
+                _manager.Records.SetRemoved(Component.Id, true);
+            s_logger.LogInformation("{Component} was uninstalled", Component.Id);
+        }
+        catch (Exception ex)
+        {
+            lock (_lock)
+                _isDeclined = false;
+            s_logger.LogWarning(ex, "{Component} could not be uninstalled", Component.Id);
+            throw;
+        }
+        finally
+        {
+            lock (_lock)
+            {
+                _running = null;
+                _lastFailure = null;
+            }
+
+            finished.SetResult(new RuntimeComponentResult(false, Failure: Declined()));
+            Publish(RuntimeComponentStatus.Idle);
+        }
+    }
+
+    /// <summary>
+    /// Says, once, that the software was downloaded while something waited for it, with the size and the time it took, so that what is
+    /// reported of a render explains why it took so long. A download that nothing waited for is not said.
+    /// </summary>
+    public string? TakeSummary() => Interlocked.Exchange(ref _summary, null);
+
+    // Stops what is under way and gives it a moment to remove what it had written. The caller is on its way out.
+    internal void Stop()
+    {
+        Task? running;
+        lock (_lock)
+        {
+            _cancellation?.Cancel();
+            running = _running;
+        }
+
+        running?.Wait(TimeSpan.FromSeconds(3));
+    }
+
+    private async Task<RuntimeComponentResult> WaitAsync(Request request, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Attempt attempt = Begin(request, isWaiting: true);
+        if (attempt.Pending is not { } pending)
+            return attempt.Answer;
+        try
+        {
+            return await pending.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_lock)
+                _waiters--;
+        }
+    }
+
+    private Attempt Begin(Request request, bool isWaiting)
+    {
+        if (Component.FindObstacle() is { } obstacle)
+            return new Attempt(new RuntimeComponentResult(false, Failure: obstacle), null);
+
+        lock (_lock)
+        {
+            if (_running is { } running)
+                return Join(running, isWaiting);
+        }
+
+        Task<RuntimeComponentInfo?>? found = request == Request.Reinstall ? null : FindInstalledAsync();
+        if (found is { IsCompletedSuccessfully: true, Result: not null })
+        {
+            // Another program can have installed it since this one failed to.
+            ForgetFailure();
+            return new Attempt(new RuntimeComponentResult(true), null);
+        }
+
+        lock (_lock)
+        {
+            if (_running is { } running)
+                return Join(running, isWaiting);
+
+            if (request != Request.Needed)
+            {
+                _isDeclined = false;
+                // Also when it fails now: the user wants it, so the next start tries again.
+                _manager.Records.SetRemoved(Component.Id, false);
+            }
+            else if (_isDeclined)
+            {
+                return new Attempt(new RuntimeComponentResult(false, Failure: Declined()), null);
+            }
+            // After an update that failed, the version before is still there to be found.
+            else if (_lastFailure is { IsReinstall: false } last && Environment.TickCount64 - last.Ticks < RetryDelay.TotalMilliseconds)
+            {
+                return new Attempt(new RuntimeComponentResult(false, Failure: last.Failure), null);
+            }
+            // Where it takes a while to find out whether it is there, that comes first.
+            else if (found is { IsCompleted: true } && IsLeftToUser())
+            {
+                return new Attempt(new RuntimeComponentResult(false, Failure: Declined()), null);
+            }
+
+            // Started under the lock, so one that ends at once clears _running only after it was set.
+            var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_manager.Shutdown);
+            Task<RuntimeComponentResult> started = Task.Run(() => RunAsync(request, found, cancellation));
+            _cancellation = cancellation;
+            _running = started;
+            return Join(started, isWaiting);
+        }
+    }
+
+    // Under _lock.
+    private Attempt Join(Task<RuntimeComponentResult> running, bool isWaiting)
+    {
+        if (!isWaiting)
+            return new Attempt(new RuntimeComponentResult(false, IsInstalling: true), null);
+        _waiters++;
+        return new Attempt(default, running);
+    }
+
+    // What is installed, or null when that cannot be found out either.
+    internal async Task<RuntimeComponentInfo?> FindInstalledAsync()
+    {
+        try
+        {
+            return await Component.FindInstalledAsync(_manager.Shutdown).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // What cannot be looked at is not used either, so it is installed.
+            s_logger.LogWarning(ex, "Could not find out whether {Component} is installed", Component.Id);
+            return null;
+        }
+    }
+
+    private async Task<RuntimeComponentResult> RunAsync(
