@@ -21,3 +21,26 @@ public static class HierarchicalExtensions
             {
                 return default;
             }
+
+            obj = obj.HierarchicalParent;
+        }
+
+        return (T)obj;
+    }
+
+    public static IHierarchicalRoot? FindHierarchicalRoot(this IHierarchical self)
+    {
+        while (self != null)
+        {
+            if (self is IHierarchicalRoot root)
+            {
+                return root;
+            }
+
+            self = self.HierarchicalParent!;
+        }
+
+        return null;
+    }
+
+    public static IEnumerable<TResult> EnumerateAllChildren<TResult>(this IHierarchical self)

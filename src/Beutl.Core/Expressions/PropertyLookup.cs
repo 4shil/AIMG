@@ -24,3 +24,30 @@ public class PropertyLookup(ICoreObject root)
         objectId = default;
         propertyName = null;
 
+        int dotIndex = path.IndexOf('.');
+        if (dotIndex < 0)
+            return false;
+
+        string objectIdentifier = path[..dotIndex];
+        if (!Guid.TryParse(objectIdentifier, out objectId))
+            return false;
+
+        propertyName = path[(dotIndex + 1)..];
+        return true;
+    }
+
+    // The property of owner that a path names, whose case does not count.
+    internal static IProperty? FindProperty(CoreObject owner, string propertyName)
+        => owner.Properties.FirstOrDefault(p =>
+            string.Equals(p.Name, propertyName, StringComparison.OrdinalIgnoreCase));
+
+    public bool TryGetPropertyValue<T>(string path, ExpressionContext context, out T? value)
+    {
+        value = default;
+        return TryParsePath(path, out Guid objectId, out string? propertyName)
+            && TryGetPropertyValue(objectId, propertyName, context, out value);
+    }
+
+    public bool TryGetPropertyValue<T>(Guid id, string propertyName, ExpressionContext context, out T? value)
+    {
+        value = default;
