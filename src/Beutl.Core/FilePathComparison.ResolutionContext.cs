@@ -50,3 +50,55 @@ public static partial class FilePathComparison
         /// <param name="identity">
         /// The resolved path. It is comparable only with roots resolved by this context.
         /// </param>
+        /// <remarks>
+        /// Unlike <see cref="ResolveCanonicalPath(string)"/>, an entry beneath an ancestor that cannot be listed keeps its
+        /// supplied spelling, and symbolic links are still followed. The answer stays exact because resolving the root
+        /// verified the spelling of each of the root's existing ancestors.
+        /// </remarks>
+        public bool IsSameOrDescendantOfCanonicalRoot(
+            string canonicalRoot,
+            string path,
+            out string identity)
+            => TryResolveBelowCanonicalRoot(canonicalRoot, path, out identity);
+
+        /// <summary>
+        /// Resolves <paramref name="path"/> starting at <paramref name="canonicalRoot"/> and reports
+        /// whether the result is still inside that root, without probing the root's ancestors.
+        /// </summary>
+        /// <param name="canonicalRoot">A root returned by <see cref="ResolveCanonicalPath(string)"/>.</param>
+        /// <param name="path">The path to resolve. A spelling outside the root takes the full resolution.</param>
+        /// <param name="identity">
+        /// The resolved path. It is comparable only with roots resolved by this context.
+        /// </param>
+        /// <remarks>
+        /// A symbolic link or a <c>..</c> segment can still leave the root; the resolver follows them
+        /// with the same rules as <see cref="ResolveCanonicalPath(string)"/>, and containment is
+        /// decided on the final identity. The root itself is not re-resolved: as with every result
+        /// from this class, the answer is a point-in-time lookup and does not detect the root being
+        /// replaced after it was resolved.
+        /// </remarks>
+        internal bool TryResolveBelowCanonicalRoot(
+            string canonicalRoot,
+            string path,
+            out string identity)
+        {
+            identity = FilePathComparison.ResolveCanonicalPath(
+                path, this, requireListing: false, canonicalRoot);
+            return FilePathComparison.IsSameOrDescendantCanonicalPath(canonicalRoot, identity);
+        }
+
+        internal string SelectEntry(
+            string directory,
+            string component,
+            string candidate,
+            bool requireListing)
+        {
+            // Query only this entry on macOS. Listing every sibling here makes even an empty
+            // project's lifecycle scale with the size of unrelated ancestor/temp directories.
+            if (_useNativeEntryNames && OperatingSystem.IsMacOS()
+                && TryGetMacExistingEntry(directory, component, candidate) is { } nativeEntry)
+            {
+                return nativeEntry;
+            }
+
+            // A strict resolution retries a denial cached by a containment lookup, so it reports

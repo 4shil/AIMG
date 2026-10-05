@@ -33,3 +33,38 @@ public static partial class FilePathComparison
             string? name = DecodeMacEntryName(new ReadOnlySpan<byte>(buffer, BufferSize));
             if (name is null
                 || !string.Equals(name.Normalize(NormalizationForm.FormC),
+                    component.Normalize(NormalizationForm.FormC), StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            return Path.Combine(parent, name);
+        }
+        finally
+        {
+            CloseMacDirectory(directory);
+        }
+    }
+
+    // Darwin's attribute buffer begins with its total uint32 length, followed by an
+    // attrreference_t: a signed offset relative to the reference and a uint32 byte length.
+    internal static string? DecodeMacEntryName(ReadOnlySpan<byte> buffer)
+    {
+        if (buffer.Length < 12)
+        {
+            return null;
+        }
+
+        uint totalLength = BinaryPrimitives.ReadUInt32LittleEndian(buffer);
+        long start = 4L + BinaryPrimitives.ReadInt32LittleEndian(buffer[4..]);
+        uint length = BinaryPrimitives.ReadUInt32LittleEndian(buffer[8..]);
+        if (totalLength > buffer.Length || start < 12 || length < 2 || start + length > totalLength)
+        {
+            return null;
+        }
+
+        ReadOnlySpan<byte> name = buffer.Slice((int)start, (int)length);
+        if (name[^1] != 0 || name[..^1].IndexOfAny((byte)0, (byte)'/') >= 0)
+        {
+            return null;
+        }

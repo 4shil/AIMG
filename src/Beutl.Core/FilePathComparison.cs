@@ -143,3 +143,148 @@ public static partial class FilePathComparison
     {
         return new ResolutionContext();
     }
+
+    private static string ResolveCanonicalPath(
+        string path,
+        ResolutionContext context,
+        bool requireListing,
+        string? canonicalRoot = null)
+    {
+        ValidatePath(path, nameof(path));
+
+        (string root, IEnumerable<string> unresolvedComponents) =
+            GetUnresolvedAbsolutePath(path, canonicalRoot);
+        var components = new Queue<string>(unresolvedComponents);
+        string resolved = root;
+        int linkHops = 0;
+
+        while (components.TryDequeue(out string? component))
+        {
+            if (component == ".")
+            {
+                continue;
+            }
+
+            if (component == "..")
+            {
+                resolved = Path.GetDirectoryName(resolved) ?? resolved;
+                continue;
+            }
+
+            string candidate = Path.GetFullPath(Path.Combine(resolved, component));
+            context.RecordProbe(candidate);
+            candidate = NormalizeExistingEntrySpelling(
+                resolved,
+                component,
+                candidate,
+                context,
+                requireListing);
+            string? target = TryGetLinkTarget(candidate);
+            if (target is null)
+            {
+                resolved = candidate;
+                continue;
+            }
+
+            linkHops++;
+            if (linkHops > MaxSymbolicLinkHops)
+            {
+                throw new IOException(
+                    $"The path '{path}' exceeds the symbolic-link resolution limit.");
+            }
+
+            string targetRoot = NormalizeRoot(Path.GetPathRoot(target) ?? string.Empty);
+            if (Path.IsPathFullyQualified(target))
+            {
+                resolved = targetRoot;
+            }
+            else if (Path.IsPathRooted(target))
+            {
+                if (!OperatingSystem.IsWindows()
+                    || targetRoot.Length != 1
+                    || targetRoot[0] is not ('\\' or '/'))
+                {
+                    throw new IOException(
+                        $"The symbolic link '{candidate}' has an unsupported rooted target.");
+                }
+
+                resolved = NormalizeRoot(
+                    Path.GetPathRoot(resolved)
+                    ?? throw new IOException(
+                        $"The path '{path}' has no drive root."));
+            }
+
+            IEnumerable<string> targetComponents = SplitComponents(target, targetRoot);
+            components = new Queue<string>(targetComponents.Concat(components));
+        }
+
+        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(resolved));
+    }
+
+    private static (string Root, IEnumerable<string> Components) GetUnresolvedAbsolutePath(
+        string path,
+        string? canonicalRoot = null)
+    {
+        // A root whose canonical spelling is already known needs no ancestor probes: resolving
+        // that root once verified every existing ancestor's spelling. Only paths whose prefix
+        // matches exactly take this path; aliases, relative paths and other spellings fall back
+        // to the full resolution below, so the answer stays exact.
+        if (canonicalRoot is not null
+            && Path.IsPathFullyQualified(path)
+            && IsSameOrDescendantCanonicalPath(
+                canonicalRoot,
+                Path.TrimEndingDirectorySeparator(path)))
+        {
+            return (canonicalRoot, SplitComponents(path, canonicalRoot));
+        }
+
+        string? suppliedRoot = Path.GetPathRoot(path);
+        if (Path.IsPathFullyQualified(path))
+        {
+            string root = suppliedRoot
+                          ?? throw new IOException($"The path '{path}' has no root.");
+            return (NormalizeRoot(root), SplitComponents(path, root));
+        }
+
+        string basePath;
+        string suffix;
+        if (OperatingSystem.IsWindows()
+            && suppliedRoot is { Length: 2 }
+            && suppliedRoot[1] == Path.VolumeSeparatorChar)
+        {
+            basePath = Path.GetFullPath(suppliedRoot + ".");
+            suffix = path[suppliedRoot.Length..];
+        }
+        else if (Path.IsPathRooted(path))
+        {
+            string fullPath = Path.GetFullPath(path);
+            string root = Path.GetPathRoot(fullPath)
+                          ?? throw new IOException($"The path '{path}' has no root.");
+            return (
+                NormalizeRoot(root),
+                SplitComponents(path, suppliedRoot ?? string.Empty));
+        }
+        else
+        {
+            basePath = Path.GetFullPath(Environment.CurrentDirectory);
+            suffix = path;
+        }
+
+        string baseRoot = Path.GetPathRoot(basePath)
+                          ?? throw new IOException($"The path '{path}' has no root.");
+        return (
+            NormalizeRoot(baseRoot),
+            SplitComponents(basePath, baseRoot)
+                .Concat(SplitComponents(suffix, string.Empty)));
+    }
+
+    private static void ValidateChildName(string name, string paramName)
+    {
+        ValidatePath(name, paramName);
+        if (name is "." or ".."
+            || Path.IsPathRooted(name)
+            || name.AsSpan().IndexOfAny(
+                Path.DirectorySeparatorChar,
+                Path.AltDirectorySeparatorChar) >= 0
+            || OperatingSystem.IsWindows() && name.Contains(Path.VolumeSeparatorChar))
+        {
