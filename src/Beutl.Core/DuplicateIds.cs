@@ -21,3 +21,26 @@ internal static class DuplicateIds
         var types = new List<Type>();
         int count = 0;
         foreach (object obj in ChildObjects.Walk(root))
+        {
+            if (obj is ICoreObject { Id.Value: var id } && id != Guid.Empty && !ids.Add(id))
+            {
+                count++;
+                if (types.Count < 5 && !types.Contains(obj.GetType()))
+                    types.Add(obj.GetType());
+            }
+        }
+
+        return (count, [.. types]);
+    }
+
+    public static void Report(Project project, string occasion)
+    {
+        try
+        {
+            (int count, Type[] types) = Count(project);
+            string key = project.Uri?.AbsoluteUri ?? string.Empty;
+            lock (s_reported)
+            {
+                if (count == 0)
+                {
+                    s_reported.Remove(key);

@@ -12,3 +12,17 @@ public static class EnumExtensions
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static unsafe bool HasAnyFlag<T>(this T value, T flags) where T : unmanaged, Enum
     {
+        if (sizeof(T) == 1)
+        {
+            byte byteValue = Unsafe.As<T, byte>(ref value);
+            byte byteFlags = Unsafe.As<T, byte>(ref flags);
+            return (byteValue & byteFlags) != 0;
+        }
+        else if (sizeof(T) == 2)
+        {
+            short shortValue = Unsafe.As<T, short>(ref value);
+            short shortFlags = Unsafe.As<T, short>(ref flags);
+            return (shortValue & shortFlags) != 0;
+        }
+        else if (sizeof(T) == 4)
+        {

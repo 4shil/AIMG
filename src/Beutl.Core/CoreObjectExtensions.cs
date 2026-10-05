@@ -15,3 +15,21 @@ public static class CoreObjectExtensions
         return obj.Find(o => (o as ICoreObject)?.Id.Value == id, includeSelf) as ICoreObject;
     }
 
+    public static object? Find(this ICoreObject obj, Predicate<object?> predicate, bool includeSelf = true)
+    {
+        return obj.Find(predicate, includeSelf, new HashSet<object>(ReferenceEqualityComparer.Instance));
+    }
+
+    public static object? Find(this ICoreObject obj, Predicate<object?> predicate, bool includeSelf, HashSet<object> hashSet)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+
+        if (!hashSet.Add(obj))
+            return null;
+
+        if (includeSelf && predicate(obj))
+            return obj;
+
+        return FindBelow(obj, predicate, hashSet);
+    }
+
