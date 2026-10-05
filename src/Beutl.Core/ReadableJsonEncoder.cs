@@ -38,3 +38,43 @@ internal sealed unsafe class ReadableJsonEncoder : JavaScriptEncoder
         {
             value.WriteTo(writer);
         }
+
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
+
+    // A character outside the BMP that has to be escaped is written as two \uXXXX.
+    public override int MaxOutputCharactersPerInputCharacter => 12;
+
+    // The quote, the backslash and the controls, and the two separators a reader of the text would take as a line break.
+    public override bool WillEncode(int unicodeScalar)
+        => unicodeScalar < 0x20
+            || unicodeScalar is '"' or '\\' or (>= 0x7F and <= 0x9F) or 0x2028 or 0x2029;
+
+    public override int FindFirstCharacterToEncode(char* text, int textLength)
+    {
+        for (int i = 0; i < textLength; i++)
+        {
+            char c = text[i];
+            if (char.IsSurrogate(c))
+            {
+                // A lone surrogate is not text, so the base class replaces it.
+                if (!char.IsHighSurrogate(c) || i + 1 >= textLength || !char.IsLowSurrogate(text[i + 1]))
+                    return i;
+                i++;
+            }
+            else if (WillEncode(c))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    public override bool TryEncodeUnicodeScalar(
+        int unicodeScalar, char* buffer, int bufferLength, out int numberOfCharactersWritten)
+    {
+        Span<char> escaped = stackalloc char[12];
+        int length = unicodeScalar switch
+        {
+            '"' => Short(escaped, '"'),

@@ -27,3 +27,33 @@ public readonly struct Reference<TObject> : IEquatable<Reference<TObject>>, IRef
 
     public Reference(Guid id) : this(id, null)
     {
+    }
+
+    public Reference(TObject value) : this(value.Id.Value, value)
+    {
+    }
+
+    public Reference(Guid id, TObject? value)
+    {
+        _id = id;
+        _value = value;
+    }
+
+    public Reference()
+    {
+    }
+
+    public Guid Id => _value?.Id.Value ?? _id;
+
+    public TObject? Value => _value;
+
+    public bool IsNull => _id == Guid.Empty;
+
+    CoreObject? IReference.Value => Value;
+
+    Type IReference.ObjectType => typeof(TObject);
+
+    public Reference<TObject> Resolved(TObject obj)
+    {
+        return new Reference<TObject>(obj);
+    }

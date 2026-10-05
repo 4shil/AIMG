@@ -91,3 +91,97 @@ public readonly partial struct Rational(long numerator, long denominator)
     }
 
     public bool TryFormat(Span<char> destination, out int charsWritten, ReadOnlySpan<char> format, IFormatProvider? provider)
+    {
+        if (IsNaN(this))
+        {
+            return destination.TryWrite($"[ Indeterminate ]", out charsWritten);
+        }
+
+        if (IsPositiveInfinity(this))
+        {
+            return destination.TryWrite($"[ PositiveInfinity ]", out charsWritten);
+        }
+
+        if (IsNegativeInfinity(this))
+        {
+            return destination.TryWrite($"[ NegativeInfinity ]", out charsWritten);
+        }
+
+        if (IsZero(this))
+        {
+            return 0.TryFormat(destination, out charsWritten, format, provider);
+        }
+
+        if (Denominator == 1)
+        {
+            return Numerator.TryFormat(destination, out charsWritten, format, provider);
+        }
+
+        if (IsWhole(this))
+        {
+            return (Numerator / Denominator).TryFormat(destination, out charsWritten, format, provider);
+        }
+
+        return destination.TryWrite(provider, $"{Numerator}/{Denominator}", out charsWritten);
+    }
+
+    // Whether the numerator is a multiple of the denominator, leaving out long.MinValue / -1, which overflows.
+    private static bool IsWhole(Rational value)
+        => value.Denominator != 0
+           && (value.Denominator != -1 || value.Numerator != long.MinValue)
+           && value.Numerator % value.Denominator == 0;
+
+    public decimal ToDecimal()
+    {
+        return Numerator / (decimal)Denominator;
+    }
+
+    public double ToDouble()
+    {
+        return Numerator / (double)Denominator;
+    }
+
+    public float ToSingle()
+    {
+        return Numerator / (float)Denominator;
+    }
+
+    public static Rational FromDouble(double value, bool bestPrecision = true)
+    {
+        if (double.IsNaN(value))
+        {
+            return NaN;
+        }
+
+        if (double.IsPositiveInfinity(value))
+        {
+            return PositiveInfinity;
+        }
+
+        if (double.IsNegativeInfinity(value))
+        {
+            return NegativeInfinity;
+        }
+
+        long numerator = 1;
+        long denominator = 1;
+
+        double val = Math.Abs(value);
+        double df = numerator / (double)denominator;
+        double epsilon = bestPrecision ? double.Epsilon : .000001;
+
+        while (Math.Abs(df - val) > epsilon)
+        {
+            if (df < val)
+            {
+                numerator++;
+            }
+            else
+            {
+                denominator++;
+                numerator = (long)(val * denominator);
+            }
+
+            df = numerator / (double)denominator;
+        }
+

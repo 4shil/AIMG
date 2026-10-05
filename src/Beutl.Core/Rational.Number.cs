@@ -202,3 +202,207 @@ public readonly partial struct Rational : INumber<Rational>, IMinMaxValue<Ration
     {
         return TryParse(s, null, out result);
     }
+
+    public static Rational Parse(string s, IFormatProvider? provider)
+    {
+        return Parse(s, NumberStyles.Integer, provider);
+    }
+
+    public static bool TryParse(ReadOnlySpan<char> s, NumberStyles style, IFormatProvider? provider, [MaybeNullWhen(false)] out Rational result)
+    {
+        result = default;
+        int idx = s.IndexOf('/');
+        if (idx == 0 || s.Contains('.'))
+        {
+            return false;
+        }
+
+        if (idx > 0)
+        {
+            ReadOnlySpan<char> numStr = s.Slice(0, idx);
+            ReadOnlySpan<char> denStr = s.Slice(idx + 1);
+
+            if (long.TryParse(numStr, style, provider, out long num)
+                && long.TryParse(denStr, style, provider, out long den))
+            {
+                result = new Rational(num, den);
+                return true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        else
+        {
+            if (long.TryParse(s, style, provider, out long num))
+            {
+                result = new Rational(num);
+                return true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+    }
+
+    public static bool TryParse([NotNullWhen(true)] string? s, NumberStyles style, IFormatProvider? provider, [MaybeNullWhen(false)] out Rational result)
+    {
+        return TryParse(s.AsSpan(), style, provider, out result);
+    }
+
+    public static bool TryParse(ReadOnlySpan<char> s, IFormatProvider? provider, [MaybeNullWhen(false)] out Rational result)
+    {
+        return TryParse(s, NumberStyles.Integer, provider, out result);
+    }
+
+    public static bool TryParse([NotNullWhen(true)] string? s, IFormatProvider? provider, [MaybeNullWhen(false)] out Rational result)
+    {
+        return TryParse(s, NumberStyles.Integer, provider, out result);
+    }
+
+    public static bool IsInteger(Rational value)
+    {
+        if (IsInfinity(value))
+        {
+            return false;
+        }
+
+        if (value.Denominator == 1)
+        {
+            return true;
+        }
+
+        return double.IsInteger(value.ToDouble());
+    }
+
+    public static bool IsNegativeInfinity(Rational value) => value.Denominator == 0 && value.Numerator == -1;
+
+    public static bool IsPositiveInfinity(Rational value) => value.Denominator == 0 && value.Numerator == 1;
+
+    public static bool IsZero(Rational value) => value.Numerator == 0 && value.Denominator != 0;
+
+    static bool INumberBase<Rational>.TryConvertFromChecked<TOther>(TOther value, out Rational result)
+    {
+        return TryConvertFrom(value, out result);
+    }
+
+    static bool INumberBase<Rational>.TryConvertFromSaturating<TOther>(TOther value, out Rational result)
+    {
+        return TryConvertFrom(value, out result);
+    }
+
+    static bool INumberBase<Rational>.TryConvertFromTruncating<TOther>(TOther value, out Rational result)
+    {
+        return TryConvertFrom(value, out result);
+    }
+
+    private static bool TryConvertFrom<TOther>(TOther value, out Rational result)
+        where TOther : INumberBase<TOther>
+    {
+        if (typeof(TOther) == typeof(double))
+        {
+            double actualValue = (double)(object)value;
+            result = FromDouble(actualValue);
+            return true;
+        }
+        else if (typeof(TOther) == typeof(Half))
+        {
+            Half actualValue = (Half)(object)value;
+            result = FromDouble((double)actualValue);
+            return true;
+        }
+        else if (typeof(TOther) == typeof(short))
+        {
+            short actualValue = (short)(object)value;
+            result = new Rational(actualValue);
+            return true;
+        }
+        else if (typeof(TOther) == typeof(int))
+        {
+            int actualValue = (int)(object)value;
+            result = new Rational(actualValue);
+            return true;
+        }
+        else if (typeof(TOther) == typeof(long))
+        {
+            long actualValue = (long)(object)value;
+            result = new Rational(actualValue);
+            return true;
+        }
+        else if (typeof(TOther) == typeof(Int128))
+        {
+            Int128 actualValue = (Int128)(object)value;
+            result = new Rational((long)actualValue);
+            return true;
+        }
+        else if (typeof(TOther) == typeof(nint))
+        {
+            nint actualValue = (nint)(object)value;
+            result = new Rational(actualValue);
+            return true;
+        }
+        else if (typeof(TOther) == typeof(sbyte))
+        {
+            sbyte actualValue = (sbyte)(object)value;
+            result = new Rational(actualValue);
+            return true;
+        }
+        else
+        {
+            result = default;
+            return false;
+        }
+    }
+
+    static bool INumberBase<Rational>.TryConvertToChecked<TOther>(Rational value, [MaybeNullWhen(false)] out TOther result)
+    {
+        if (typeof(TOther) == typeof(byte))
+        {
+            byte actualResult = checked((byte)value.ToSingle());
+            result = (TOther)(object)actualResult;
+            return true;
+        }
+        else if (typeof(TOther) == typeof(char))
+        {
+            char actualResult = checked((char)value.ToSingle());
+            result = (TOther)(object)actualResult;
+            return true;
+        }
+        else if (typeof(TOther) == typeof(decimal))
+        {
+            decimal actualResult = checked(value.ToDecimal());
+            result = (TOther)(object)actualResult;
+            return true;
+        }
+        else if (typeof(TOther) == typeof(ushort))
+        {
+            ushort actualResult = checked((ushort)value.ToSingle());
+            result = (TOther)(object)actualResult;
+            return true;
+        }
+        else if (typeof(TOther) == typeof(uint))
+        {
+            uint actualResult = checked((uint)value.ToSingle());
+            result = (TOther)(object)actualResult;
+            return true;
+        }
+        else if (typeof(TOther) == typeof(ulong))
+        {
+            ulong actualResult = checked((ulong)value.ToDouble());
+            result = (TOther)(object)actualResult;
+            return true;
+        }
+        else if (typeof(TOther) == typeof(UInt128))
+        {
+            UInt128 actualResult = checked((UInt128)value.ToDecimal());
+            result = (TOther)(object)actualResult;
+            return true;
+        }
+        else if (typeof(TOther) == typeof(nuint))
+        {
+            nuint actualResult = checked((nuint)value.ToSingle());
+            result = (TOther)(object)actualResult;
+            return true;
+        }
