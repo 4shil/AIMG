@@ -41,3 +41,46 @@ internal static class AgentTime
             : TimeSpan.FromTicks((long)ticks);
         return true;
     }
+
+    // The time a text holds: seconds if it is a number, otherwise a TimeSpan string, whose hours and minutes read as
+    // TimeSpan reads them ("0:08" is 8 minutes). Any other text is not a time.
+    internal static bool TryParse(string? text, out TimeSpan value)
+    {
+        if (TryParseSeconds(text, out double seconds))
+        {
+            return TryFromSeconds(seconds, out value);
+        }
+
+        value = default;
+        return text is not null && TimeSpan.TryParse(text, CultureInfo.InvariantCulture, out value);
+    }
+
+    // The time a JSON number or text holds.
+    internal static bool TryRead(JsonNode? node, out TimeSpan value)
+    {
+        if (node is JsonValue json)
+        {
+            if (TryReadSeconds(json, out double seconds))
+            {
+                return TryFromSeconds(seconds, out value);
+            }
+
+            if (json.TryGetValue(out TimeSpan span))
+            {
+                value = span;
+                return true;
+            }
+
+            value = default;
+            return json.TryGetValue(out string? text) && TryParse(text, out value);
+        }
+
+        value = default;
+        return false;
+    }
+
+    // The seconds a JSON number holds, or a text that holds a number; whether they make a time is for TryFromSeconds.
+    internal static bool TryReadSeconds(JsonNode? node, out double seconds)
+    {
+        seconds = 0;
+        if (node is not JsonValue json)

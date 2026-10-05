@@ -16,3 +16,22 @@ public class FileSourceJsonConverter : JsonConverter<IFileSource>
     {
         return typeToConvert == typeof(IFileSource)
                 ? new BlobFileSource()
+                : Activator.CreateInstance(typeToConvert) as IFileSource;
+    }
+
+    public override IFileSource? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        var jsonNode = JsonNode.Parse(ref reader);
+        var parentContext = ThreadLocalSerializationContext.Current;
+        if (jsonNode is JsonValue jsonValue && jsonValue.TryGetValue(out string? uriString))
+        {
+            // Decoded once, as other references are: decoding first made a "#" or "?" in a name start a fragment.
+            Uri uri = UriHelper.ResolvePersistedReference(uriString, parentContext?.BaseUri);
+            IFileSource? instance = CreateInstance(typeToConvert);
+            if (instance == null)
+            {
+                throw new JsonException($"Could not create instance of type {typeToConvert.FullName}.");
+            }
+
+            ReadFrom(instance, uri);
+            return instance;

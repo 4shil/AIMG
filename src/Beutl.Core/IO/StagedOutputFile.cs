@@ -68,3 +68,73 @@ internal sealed class StagedOutputFile : IDisposable
     /// put back stays in a folder the exception names, and so do the new files when
     /// <see cref="KeepsUnpublishedOutput"/> is set.
     /// </remarks>
+    public IReadOnlyList<string> Commit(IReadOnlyList<string> files, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        (string Source, string Destination)[] moves = [.. files.Select(GetMove)];
+        // A chosen path that links to a name the encoder also wrote would lose one of the two.
+        if (moves.DistinctBy(move => move.Destination).Count() != moves.Length)
+            throw new InvalidOperationException("Several output files would be published to the same path.");
+
+        if (moves is [{ Source: var only }] && only == TemporaryPath)
+        {
+            Commit(cancellationToken);
+            return [DestinationPath];
+        }
+
+        string backups = Path.Combine(_directory, $".previous-{Guid.NewGuid():N}");
+        var started = new Stack<(string Source, string Destination, string? Backup)>();
+        try
+        {
+            Directory.CreateDirectory(backups);
+            foreach ((string source, string destination) in moves)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var existing = new FileInfo(destination);
+                if (existing.Exists || existing.LinkTarget != null)
+                {
+                    if (!OperatingSystem.IsWindows() && existing.LinkTarget == null)
+                        File.SetUnixFileMode(source, File.GetUnixFileMode(destination));
+
+                    string backup = Path.Combine(backups, Path.GetFileName(source));
+                    File.Move(destination, backup);
+                    started.Push((source, destination, backup));
+                    File.Move(source, destination);
+                }
+                else
+                {
+                    File.Move(source, destination);
+                    // Only now is the file there this one: a file that appeared since the check is not ours to delete.
+                    started.Push((source, destination, null));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            string[] stuck = [.. started
+                .Where(item => !TryRestore(item.Source, item.Destination, item.Backup))
+                .Select(item => item.Destination)];
+            if (stuck.Length == 0)
+            {
+                if (!KeepsUnpublishedOutput || ex is not (IOException or UnauthorizedAccessException))
+                    throw;
+
+                DeleteDirectory(backups);
+                throw KeepOutput(ex, _directory);
+            }
+
+            // The staging directory now holds the only copy of what could not be put back.
+            _keepDirectory = true;
+            throw new IOException(
+                $"The output could not be published, and these files could not be put back: {string.Join(", ", stuck)}. Any earlier versions are in '{backups}'.",
+                ex);
+        }
+
+        // Here and not in Dispose, which runs on the UI thread: a long sequence replaces many files.
+        DeleteDirectory(backups);
+        return [.. moves.Select(move => move.Destination)];
+    }
+
+    private (string Source, string Destination) GetMove(string file)
+    {
+        string source = Path.GetFullPath(file);
