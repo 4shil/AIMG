@@ -13,3 +13,18 @@ public class ReferenceResolver(IHierarchical anchor, Guid id)
                 anchor.AttachedToHierarchy -= OnAttachedToHierarchy;
                 tcs.SetResult(e.Root);
             }
+
+            anchor.AttachedToHierarchy += OnAttachedToHierarchy;
+            root = await tcs.Task;
+        }
+
+        var found = ReferenceScope.Find(anchor, id, root as ICoreObject);
+        if (found != null)
+        {
+            return found;
+        }
+        else
+        {
+            // Only an object that joins the anchor's project resolves it, not one of another loaded project.
+            Project? project = anchor.FindHierarchicalParent<Project>(includeSelf: true);
+            var tcs = new TaskCompletionSource<ICoreObject>();

@@ -26,3 +26,32 @@ public static class TypeDisplayHelpers
     private static DisplayInfo GetDisplayInfo<TKey>(ConditionalWeakTable<TKey, DisplayInfo> cache, TKey key)
         where TKey : MemberInfo
     {
+        CultureInfo culture = CultureInfo.CurrentUICulture;
+        if (cache.TryGetValue(key, out DisplayInfo? info) && culture.Equals(info.Culture))
+        {
+            return info;
+        }
+
+        cache.Remove(key);
+        return cache.GetOrAdd(key, CreateDisplayInfo);
+    }
+
+    private static DisplayInfo CreateDisplayInfo(MemberInfo member)
+    {
+        var displayAttribute = member.GetCustomAttribute<DisplayAttribute>();
+        var name = displayAttribute?.GetName() ?? member.Name;
+        var description = displayAttribute?.GetDescription();
+        return new DisplayInfo(name, description, CultureInfo.CurrentUICulture);
+    }
+
+    public static string GetLocalizedName(Type type)
+    {
+        ArgumentNullException.ThrowIfNull(type);
+
+        return GetDisplayInfo(type).Name;
+    }
+
+    public static string? GetLocalizedDescription(Type type)
+    {
+        ArgumentNullException.ThrowIfNull(type);
+
