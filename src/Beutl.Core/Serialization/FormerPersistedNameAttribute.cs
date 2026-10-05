@@ -45,3 +45,50 @@ public sealed class FormerPersistedNameAttribute(string name) : Attribute
 {
     /// <summary>Gets the former name.</summary>
     public string Name { get; } = name;
+}
+
+// Reads a member under a former key that FormerPersistedNameAttribute gives in a property's attributes.
+internal static class FormerPersistedNames
+{
+    // The key a member is read from: its name, or else the first of its former names that context holds.
+    internal static string ResolveMemberKey(ICoreSerializationContext context, string name, Attribute[]? attributes)
+    {
+        if (attributes is null || !HasFormerName(attributes) || context.Contains(name))
+        {
+            return name;
+        }
+
+        foreach (Attribute attribute in attributes)
+        {
+            if (attribute is FormerPersistedNameAttribute { Name: { Length: > 0 } formerName }
+                && context.Contains(formerName))
+            {
+                return formerName;
+            }
+        }
+
+        return name;
+    }
+
+    // Looks a member up by its name, or else by the first of its former names, in values keyed by member name.
+    internal static bool TryGetMember<TValue>(
+        IReadOnlyDictionary<string, TValue>? values,
+        string name,
+        Attribute[]? attributes,
+        [MaybeNullWhen(false)] out TValue value)
+    {
+        value = default;
+        if (values is null)
+        {
+            return false;
+        }
+
+        if (values.TryGetValue(name, out value))
+        {
+            return true;
+        }
+
+        if (attributes is not null)
+        {
+            foreach (Attribute attribute in attributes)
+            {

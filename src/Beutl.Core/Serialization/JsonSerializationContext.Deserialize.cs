@@ -67,3 +67,72 @@ public partial class JsonSerializationContext
         result = null;
 
         if (!baseType.IsAssignableTo(typeof(IDictionary)))
+            return false;
+
+        if (ArrayTypeHelpers.GetEntryType(baseType) is not (Type keyType, Type valueType))
+            return false;
+
+        if (keyType != typeof(string))
+            return false;
+
+        var output = new List<KeyValuePair<string, object?>>(obj.Count);
+
+        foreach (KeyValuePair<string, JsonNode?> item in obj)
+        {
+            object? value = item.Value == null
+                ? DefaultValueHelpers.GetDefault(valueType)
+                : Deserialize(item.Value, valueType, parent);
+
+            output.Add(new(item.Key, value));
+        }
+
+        result = ArrayTypeHelpers.ConvertDictionaryType(output, baseType, valueType);
+        return true;
+    }
+
+    private static bool TryDeserializeCoreSerializable(
+        JsonObject obj, Type baseType, ICoreSerializationContext? parent, out object? result)
+    {
+        result = null;
+
+        Type? actualType = CoreSerializer.ResolveActualType(obj, baseType);
+
+        if (actualType?.IsAssignableTo(typeof(ICoreSerializable)) != true) return false;
+
+        try
+        {
+            ICoreSerializable instance = CoreSerializer.InstantiateDiscriminatedType(baseType, actualType);
+            CoreSerializer.DeserializeInstance(instance, obj, actualType, parent, options: null);
+            result = instance;
+            return true;
+        }
+        catch (Exception ex) when (FallbackDeserializationHelper.TryCreateFallback(
+            baseType, actualType, obj, ex) is { } fallback)
+        {
+            result = fallback;
+            return true;
+        }
+    }
+
+    private static object? DeserializeArray(
+        JsonArray jarray, Type baseType, ICoreSerializationContext? parent)
+    {
+        Type? elementType = ArrayTypeHelpers.GetElementType(baseType);
+
+        if (elementType == null)
+        {
+            return DeserializeWithJsonSerializer(jarray, baseType);
+        }
+
+        var output = new List<object?>(jarray.Count);
+        DeserializeArrayElements(output, jarray, elementType, parent);
+
+        return ArrayTypeHelpers.ConvertArrayType(output, baseType, elementType);
+    }
+
+    private static void DeserializeArrayElements(
+        List<object?> output, JsonArray jarray, Type elementType, ICoreSerializationContext? parent)
+    {
+        foreach (JsonNode? item in jarray)
+        {
+            if (item == null)

@@ -26,3 +26,32 @@ namespace Beutl.Serialization;
 /// </para>
 /// </remarks>
 public static class FileFormat
+{
+    /// <summary>
+    /// The oldest Beutl version that can read what this build writes.
+    /// </summary>
+    /// <remarks>
+    /// Raise it only for a breaking change, in the pull request that adds that change's migration. A
+    /// breaking change changes the meaning of an existing member, changes the structure of persisted
+    /// data, or writes a type or member under a new name. New members and new types do not raise it,
+    /// except a new type of expression: an older build has nothing to keep one in, so it drops the
+    /// expression when it saves.
+    /// <para>
+    /// A migration that goes by the version a file records must give the same result when it runs twice. An
+    /// object edited back to exactly what its file says is not written, so the file keeps its lower version
+    /// and is migrated again when it is next read.
+    /// </para>
+    /// </remarks>
+    public const string Floor = "2.0.0-preview.22";
+
+    internal const string AppVersionKey = "appVersion";
+
+    internal const string MinAppVersionKey = "minAppVersion";
+
+    /// <summary>
+    /// Returns whether <paramref name="recorded"/> is a version this build can compare and is at least
+    /// <paramref name="required"/>.
+    /// </summary>
+    internal static bool IsAtLeast(string recorded, string required)
+    {
+        return Compare(recorded, required) >= 0;
