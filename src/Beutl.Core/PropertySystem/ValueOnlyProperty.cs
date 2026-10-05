@@ -55,3 +55,60 @@ public class ValueOnlyProperty<T>(T defaultValue, IValidator<T>? validator = nul
         if (ValueReplacement.RequiresReplacement(_currentValue, validatedValue, replaceEquivalent))
         {
             var oldValue = _currentValue;
+            _currentValue = validatedValue;
+            IsValueSet = true;
+
+            ValueChanged?.Invoke(this, new PropertyValueChangedEventArgs<T>(this, oldValue, validatedValue));
+            PropertyChanged?.Invoke(this, s_valueChangedArgs);
+            _owner?.OnPropertyValueChanged(this);
+            if (AffectsRender)
+                Edited?.Invoke(this, EventArgs.Empty);
+            if (OwnsValue)
+                PropertyValueOwnership.Reparent(_owner, oldValue, validatedValue);
+            if (!AffectsRender)
+                return;
+
+            if (oldValue is INotifyEdited oldEdited)
+                oldEdited.Edited -= OnChildEdited;
+            if (validatedValue is INotifyEdited newEdited)
+                newEdited.Edited += OnChildEdited;
+        }
+    }
+
+    public void SetValueEvenIfEqual(T value)
+        => SetCurrentValue(value, replaceEquivalent: true);
+
+    public void operator <<=(T value)
+    {
+        Value = value;
+    }
+
+    private void OnChildEdited(object? sender, EventArgs e)
+    {
+        Edited?.Invoke(sender, e);
+    }
+
+    IEnumerable<object?> IChildObjectSource.GetChildObjects()
+        => ChildObjects.MayHoldObjects(typeof(T)) ? [Value] : [];
+
+    public void SetAttributes(string name, Attribute[] attributes)
+    {
+        _name = name;
+        _attributes = attributes;
+    }
+
+    public Attribute[]? GetAttributes() => _attributes;
+
+    public IValidator CreateValidator(Attribute[] attributes)
+    {
+        IValidator<T>[] validations = PropertyValidators.FromAttributes<T>(attributes.OfType<ValidationAttribute>());
+
+        return new MultipleValidator<T>(validations);
+    }
+
+    public void SetValidator(IValidator validator)
+    {
+        _validator = (IValidator<T>)validator;
+    }
+
+    public IValidator? GetValidator() => _validator;

@@ -45,3 +45,50 @@ public abstract class RuntimeComponent
 
     // What it is for, in a few words, for the software of Beutl itself. That of an extension is shown with the name of the extension.
     internal virtual string? Purpose => null;
+
+    // The name of its icon among the Fluent System Icons.
+    internal virtual string IconName => "PuzzlePiece";
+
+    /// <summary>
+    /// Why it cannot be installed on this machine whatever is tried, or null when it can. Of the kind
+    /// <see cref="RuntimeComponentFailureKind.Unsupported"/> where there is no build for the operating system and processor.
+    /// </summary>
+    public virtual RuntimeComponentFailure? FindObstacle() => null;
+
+    /// <summary>When it is installed without being asked for.</summary>
+    public virtual RuntimeComponentAutoInstall AutoInstall => RuntimeComponentAutoInstall.WhenNeeded;
+
+    /// <summary>What open editors do again once it is installed.</summary>
+    public virtual RuntimeComponentRefresh Refresh => RuntimeComponentRefresh.None;
+
+    /// <summary>
+    /// Whether a notification says that an installation nobody asked for failed. Not for software whose own part of the editor says it.
+    /// </summary>
+    public virtual bool NotifiesFailure => true;
+
+    /// <summary>
+    /// What of it is installed, or null when it is not. One that can be told at once is returned as a completed task. When this fails, it
+    /// counts as not installed.
+    /// </summary>
+    public abstract Task<RuntimeComponentInfo?> FindInstalledAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// What an installation would bring now, or null when that is not known. It may ask a server, and is only asked while the settings
+    /// show the component.
+    /// </summary>
+    /// <param name="installed">What <see cref="FindInstalledAsync"/> found, to compare the version with.</param>
+    /// <param name="httpClient">A client to ask the server with.</param>
+    public virtual Task<RuntimeComponentRelease?> FindReleaseAsync(
+        RuntimeComponentInfo? installed, HttpClient httpClient, CancellationToken cancellationToken)
+        => Task.FromResult<RuntimeComponentRelease?>(null);
+
+    /// <summary>
+    /// Installs it, over what is there if there is something. When it fails or is canceled, what was there before is still there.
+    /// </summary>
+    /// <param name="context">Reports the progress, and has what an installation usually takes: downloads, archives, a folder to work in.</param>
+    public abstract Task InstallAsync(RuntimeComponentInstallContext context, CancellationToken cancellationToken);
+
+    /// <summary>Removes what <see cref="InstallAsync"/> installed.</summary>
+    public virtual Task UninstallAsync(CancellationToken cancellationToken)
+        => throw new NotSupportedException($"{DisplayName} cannot be uninstalled.");
+

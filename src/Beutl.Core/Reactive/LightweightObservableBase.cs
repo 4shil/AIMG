@@ -49,3 +49,54 @@ public abstract class LightweightObservableBase<T> : IObservable<T>
         {
             lock (this)
             {
+                List<IObserver<T>>? observers = _observers;
+
+                if (observers != null)
+                {
+                    observers.Remove(observer);
+
+                    if (observers.Count == 0)
+                    {
+                        observers.TrimExcess();
+                        Deinitialize();
+                    }
+                }
+            }
+        }
+    }
+
+    sealed class RemoveObserver : IDisposable
+    {
+        LightweightObservableBase<T>? _parent;
+
+        IObserver<T>? _observer;
+
+        public RemoveObserver(LightweightObservableBase<T> parent, IObserver<T> observer)
+        {
+            _parent = parent;
+            Volatile.Write(ref _observer, observer);
+        }
+
+        public void Dispose()
+        {
+            IObserver<T>? observer = _observer;
+            Interlocked.Exchange(ref _parent, null)?.Remove(observer!);
+            _observer = null;
+        }
+    }
+
+    protected abstract void Initialize();
+    protected abstract void Deinitialize();
+
+    protected void PublishNext(T value)
+    {
+        if (Volatile.Read(ref _observers) != null)
+        {
+            IObserver<T>[]? observers = null;
+            IObserver<T>? singleObserver = null;
+            lock (this)
+            {
+                if (_observers == null)
+                {
+                    return;
+                }
