@@ -31,3 +31,36 @@ internal sealed class ProjectFileGuard(string path, string? expected, Action<str
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
             return null;
+        }
+    }
+
+    internal bool Check()
+    {
+        string? current;
+        lock (_gate)
+        {
+            current = Fingerprint(path);
+            if (current == expected) return true;
+        }
+
+        report(current);
+        return false;
+    }
+
+    // Check at publication too: serializing a project can itself write many files.
+    // Serialize in-process writers to the same project file across the check and atomic replacement.
+    internal void Publish(string temporary, string destination)
+    {
+        lock (PublishLockFor(destination))
+            lock (_gate)
+            {
+                if (!s_pathComparer.Equals(Path.GetFullPath(destination), Path.GetFullPath(path)))
+                {
+                    StorageWriteTransaction.MoveIntoPlace(temporary, destination, overwrite: true, isCompatibilityGate: true);
+                    return;
+                }
+
+                string? written = Fingerprint(temporary);
+                if (!Check()) throw new ProjectFileConflictException(path);
+                StorageWriteTransaction.MoveIntoPlace(temporary, destination, overwrite: true, isCompatibilityGate: true);
+                string? previous = expected;

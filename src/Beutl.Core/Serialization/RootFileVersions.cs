@@ -70,3 +70,76 @@ internal static class RootFileVersions
         }
 
         lock (entry)
+        {
+            return entry.KeptUnknownData;
+        }
+    }
+
+    /// <summary>
+    /// Records that the read of the project on this flow, if any, kept data this build does not know.
+    /// </summary>
+    internal static void RecordKeptUnknownData()
+    {
+        if (s_readingProject.Value is not { } project)
+        {
+            return;
+        }
+
+        Entry entry = s_entries.GetValue(project, static _ => new Entry());
+        lock (entry)
+        {
+            entry.KeptUnknownData = true;
+        }
+    }
+
+    /// <summary>
+    /// Records the <c>minAppVersion</c> <paramref name="obj"/>'s file recorded when it was read, and the
+    /// project being read around it, if any, whose requirement it raises.
+    /// </summary>
+    internal static void RecordRead(ICoreSerializable obj, string? minAppVersion)
+    {
+        Project? project = obj is Project ? null : s_readingProject.Value;
+        Entry entry = s_entries.GetValue(obj, static _ => new Entry());
+        lock (entry)
+        {
+            entry.MinAppVersion = minAppVersion;
+            entry.Project = project;
+        }
+
+        if (project is not null && minAppVersion is not null)
+        {
+            RaiseMinAppVersion(project, minAppVersion);
+        }
+    }
+
+    /// <summary>
+    /// Raises what <paramref name="obj"/> records to at least <paramref name="minAppVersion"/> and returns it.
+    /// </summary>
+    internal static string RaiseMinAppVersion(ICoreSerializable obj, string minAppVersion)
+    {
+        Entry entry = s_entries.GetValue(obj, static _ => new Entry());
+        lock (entry)
+        {
+            entry.MinAppVersion = FileFormat.Max(entry.MinAppVersion, minAppVersion);
+            return entry.MinAppVersion;
+        }
+    }
+
+    /// <summary>
+    /// Records the <c>appVersion</c> the file of <paramref name="project"/> holds, as read or as written.
+    /// </summary>
+    internal static void RecordAppVersion(Project project, string? appVersion)
+    {
+        Entry entry = s_entries.GetValue(project, static _ => new Entry());
+        lock (entry)
+        {
+            entry.AppVersion = appVersion;
+        }
+    }
+
+    internal static ProjectFileState? GetProjectFileState(Project project)
+    {
+        if (!s_entries.TryGetValue(project, out Entry? entry))
+        {
+            return null;
+        }
