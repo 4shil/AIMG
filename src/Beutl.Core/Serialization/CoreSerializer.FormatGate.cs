@@ -82,3 +82,87 @@ public static partial class CoreSerializer
         }
     }
 
+    [GeneratedRegex(@"(?<=[<,])\[System\.Private\.CoreLib\]System:TimeSpan(?=[>,])")]
+    private static partial Regex TimeSpanTypeArgument();
+
+    private static void RecordRead(ICoreSerializable obj, StoredVersion version, Uri uri)
+    {
+        RootFileVersions.RecordRead(obj, version.MinAppVersion);
+        // Another file read with an appVersion, which earlier development builds wrote, loses it on its next save.
+        if (obj is Project project)
+        {
+            RootFileVersions.RecordAppVersion(project, version.AppVersion);
+            if (uri.IsFile && version.MinAppVersion is { } minAppVersion)
+            {
+                RememberProjectFile(project, uri.LocalPath, minAppVersion);
+            }
+        }
+    }
+
+    // Whether obj's file is a root file, which carries the version fields: the file of a project, a scene or an
+    // element, the objects of the project hierarchy. Another file-backed object keeps the format it defines; a
+    // scene's media fingerprint file, for example, states a format version of its own.
+    private static bool IsRootFile(ICoreSerializable obj)
+    {
+        return obj is IHierarchical;
+    }
+
+    // What a save writes as minAppVersion into obj's root file: the higher of what obj's file recorded
+    // when it was read, or what an earlier save of obj wrote, and this build's floor.
+    private static string GetMinAppVersionToWrite(ICoreSerializable obj)
+    {
+        return FileFormat.Max(RootFileVersions.GetMinAppVersion(obj), FileFormat.Floor);
+    }
+
+    // The project obj's file belongs to: obj's nearest project ancestor, or, outside the hierarchy, the
+    // project obj was read with.
+    private static Project? FindProject(ICoreSerializable obj)
+    {
+        return obj is IHierarchical hierarchical && hierarchical.FindHierarchicalParent<Project>() is { } project
+            ? project
+            : RootFileVersions.GetProject(obj);
+    }
+
+    // Writes minAppVersion, and appVersion when one is given, which only a project file records. A field
+    // the file already has stays where it is; a new one goes at the end. Every build reads them by name.
+    private static void WriteVersionFields(JsonObject json, string? appVersion, string minAppVersion)
+    {
+        if (appVersion is not null)
+        {
+            json[FileFormat.AppVersionKey] = appVersion;
+        }
+
+        json[FileFormat.MinAppVersionKey] = minAppVersion;
+    }
+
+    /// <summary>
+    /// Makes the file of <paramref name="project"/> record at least <paramref name="minAppVersion"/>
+    /// before another file of the project, which this build writes, reaches the disk.
+    /// </summary>
+    /// <remarks>
+    /// Only the two version fields are rewritten: the save that follows can still fail, and the project file
+    /// must not then point at files that were never written. A project without a file yet is left alone,
+    /// because the save that writes it records the version; so is a file no build can open. A file that cannot
+    /// be read stops the write, because a save must not walk past a gate it could not establish.
+    /// </remarks>
+    private static void RaiseProjectFile(Project project, string minAppVersion)
+    {
+        // Recorded even when nothing is on disk yet, so the save that writes the project file later does
+        // not record less than the files written before it.
+        string required = RootFileVersions.RaiseMinAppVersion(project, minAppVersion);
+        RaiseProjectFile(project, project.Uri, required);
+    }
+
+    // The URI and requirement can be captured with a save snapshot. Background writes only use
+    // that storage identity and the thread-safe version cache, never the live project graph.
+    private static void RaiseProjectFile(Project project, Uri? uri, string required)
+    {
+        if (uri is not { IsFile: true } projectUri)
+        {
+            return;
+        }
+
+        string path = projectUri.LocalPath;
+        lock (s_projectFileSync)
+        {
+            var info = new FileInfo(path);

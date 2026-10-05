@@ -178,3 +178,184 @@ public static partial class CoreSerializer
             {
                 DuplicateIds.Report(projectWithFiles, "save");
             }
+        }
+        else
+        {
+            throw new JsonException();
+        }
+    }
+
+    private static JsonObject CreateStoredJson(ICoreSerializable obj, CoreSerializerOptions options, out string? minAppVersion)
+    {
+        Project? project = obj as Project ?? FindProject(obj);
+        using (project?.UseSharedMediaFolders() ?? default)
+        {
+            JsonObject json = SerializeToJsonObject(obj, options);
+            // Read after serializing: a project records what the files it wrote meanwhile require.
+            minAppVersion = IsRootFile(obj) ? GetMinAppVersionToWrite(obj) : null;
+            if (minAppVersion != null)
+                WriteVersionFields(json, obj is Project ? BeutlApplication.Version : null, minAppVersion);
+            return json;
+        }
+    }
+
+    private static void RecordStoredVersion(ICoreSerializable obj, Uri uri, string? minAppVersion)
+    {
+        if (obj is ProjectItem { HasUnpersistedLegacyRates: true } item)
+        {
+            if (StorageWriteTransaction.Current is { } transaction)
+            {
+                transaction.OnCommit(() => item.HasUnpersistedLegacyRates = false);
+            }
+            else
+            {
+                item.HasUnpersistedLegacyRates = false;
+            }
+        }
+
+        if (minAppVersion is null) return;
+        RootFileVersions.RaiseMinAppVersion(obj, minAppVersion);
+        if (obj is Project savedProject)
+        {
+            RootFileVersions.RecordAppVersion(savedProject, BeutlApplication.Version);
+            RememberProjectFile(savedProject, uri.LocalPath, minAppVersion);
+        }
+    }
+
+    // A recovered object keeps its retained bytes on disk: saving it restores or rehomes them verbatim
+    // instead of serializing it.
+    private static void StoreSuppressedSource(
+        SuppressedStorageSource suppressed,
+        CoreObject suppressedObj,
+        Uri uri,
+        string? authorizedRootPath)
+    {
+        // What a batch has queued for the file is no longer what the object holds.
+        StorageWriteTransaction.CurrentBatch?.RemoveFromBatch(uri.LocalPath);
+
+        if (uri == suppressed.SourceUri)
+        {
+            // An undone repair (WasReinstated) writes the retained bytes back, so the next open sees what the undo
+            // restored. A record held all along leaves a changed file alone: that is the user's repair.
+            string sourcePath = uri.LocalPath;
+            if (suppressed.WasReinstated)
+                CopyReferencedStorageSources(suppressed, uri, suppressed.SourceRootPath, restore: true);
+            RestoreReinstatedBytes(suppressed, sourcePath);
+            return;
+        }
+
+        if (suppressed.WasReinstated && uri == suppressedObj.Uri)
+        {
+            CopyReferencedStorageSources(suppressed, uri, authorizedRootPath, restore: true);
+            RestoreReinstatedBytes(suppressed, uri.LocalPath);
+            return;
+        }
+
+        if (uri.Scheme != "file")
+        {
+            throw new JsonException();
+        }
+
+        // Rehomed (save-as): the retained bytes move verbatim so the new project copy keeps the
+        // element. SourceUri stays unchanged so the source location remains skip-protected if a
+        // failed multi-file save rolls Uri back afterwards.
+        string rehomedPath = uri.LocalPath;
+        if (File.Exists(rehomedPath))
+        {
+            EnsureExistingBytesMatch(rehomedPath, suppressed.RawBytes);
+        }
+
+        CopyReferencedStorageSources(suppressed, uri, authorizedRootPath);
+        WriteBytesAtomicallyIfMatchingOrMissing(rehomedPath, suppressed.RawBytes);
+        ClearReinstatement(suppressed);
+        suppressedObj.Uri = uri;
+    }
+
+    // Writes a project, scene or element file atomically, recorded in the active storage write transaction.
+    private static void WriteJsonAtomically(string path, ICoreSerializable obj, Action<Utf8JsonWriter> write)
+    {
+        string? directory = Path.GetDirectoryName(path);
+        if (directory != null)
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        if (obj is Project project)
+        {
+            // File sessions use the project's timestamp to detect changes to its referenced files.
+            // Preserve that signal even when only scene/element contents changed during the save.
+            JsonHelper.WriteAtomically(path, write, journal: true, isCompatibilityGate: true, projectGuard: project.FileGuard);
+            return;
+        }
+
+        // A project close saves every element, including those already saved by auto-save. Serialize
+        // once and compare the actual bytes before creating/flushing a temporary file or journaling
+        // a replacement. Referenced objects are still saved by the serialization callback.
+        using var buffer = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(buffer, JsonHelper.WriterOptions))
+        {
+            write(writer);
+            writer.Flush();
+        }
+
+        // What decides is the file as it is now, not one a batch has yet to move into place.
+        StorageWriteTransaction.CurrentBatch?.RemoveFromBatch(path);
+
+        ReadOnlyMemory<byte> content = buffer.GetBuffer().AsMemory(0, checked((int)buffer.Length));
+        try
+        {
+            if (File.Exists(path))
+            {
+                byte[] existing = File.ReadAllBytes(path);
+                if (existing.AsSpan().SequenceEqual(content.Span)
+                    || (IsRootFile(obj) && RecordsOnlyALowerMinAppVersion(existing, content.Span)))
+                {
+                    return;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Comparing is only an optimization; a missing or unreadable destination still follows
+            // the normal atomic write path and its existing permission/error handling.
+        }
+
+        JsonHelper.WriteAtomically(path, writer => writer.WriteRawValue(content.Span, skipInputValidation: true),
+            journal: true);
+    }
+
+    // Whether existing is content with a lower minAppVersion. It is left as it is, so that raising the floor does
+    // not rewrite every file whose content did not change.
+    private static bool RecordsOnlyALowerMinAppVersion(ReadOnlySpan<byte> existing, ReadOnlySpan<byte> content)
+    {
+        try
+        {
+            return FindMinAppVersion(existing, out Range recorded) is { } before
+                && FindMinAppVersion(content, out Range written) is { } after
+                && existing[..recorded.Start].SequenceEqual(content[..written.Start])
+                && existing[recorded.End..].SequenceEqual(content[written.End..])
+                && FileFormat.Compare(before, after) < 0;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            // A file that does not parse is written again.
+            return false;
+        }
+    }
+
+    // The root object's minAppVersion and where its value is in json.
+    private static string? FindMinAppVersion(ReadOnlySpan<byte> json, out Range value)
+    {
+        var reader = new Utf8JsonReader(json);
+        while (reader.Read())
+        {
+            if (reader.CurrentDepth == 1
+                && reader.TokenType == JsonTokenType.PropertyName
+                && reader.ValueTextEquals(FileFormat.MinAppVersionKey)
+                && reader.Read()
+                && reader.TokenType == JsonTokenType.String)
+            {
+                value = (int)reader.TokenStartIndex..(int)reader.BytesConsumed;
+                return reader.GetString();
+            }
+        }
