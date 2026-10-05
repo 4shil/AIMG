@@ -123,3 +123,128 @@ internal class TypeNameParser
     private string? ParseNamespace(Token[] tokens)
     {
         if (tokens.Length == 0)
+        {
+            return _assemblyName;
+        }
+
+        if (tokens.Length >= 2)
+        {
+            if (tokens[^1].Type == TokenType.Colon
+                && tokens[^2] is { Text: "global" })
+            {
+                if (tokens.Length > 2)
+                    throw new InvalidOperationException($"Invalid Tokens: {ConcatTokens(tokens)}");
+
+                return null;
+            }
+            else if (tokens[0].Type == TokenType.Period)
+            {
+                return $"{_assemblyName}{ConcatTokens(tokens)}";
+            }
+        }
+
+        return ConcatTokens(tokens);
+    }
+
+    private static void TakeGenericArguments(Span<Token> tokens, out Span<Token> genericArgs)
+    {
+        // リストパターンにするとNestedTypeの親にGeneric引数がある場合、壊れる
+        if (tokens[^1].Type == TokenType.EndGenericArguments)
+        {
+            // 解析中の型はジェネリック型
+            var genericRange = new Range(Index.End, tokens.Length);
+            int innerGenericCount = 0;
+
+            for (int i = tokens.Length - 2; i >= 0; i--)
+            {
+                TokenType type = tokens[i].Type;
+                if (type == TokenType.EndGenericArguments)
+                {
+                    innerGenericCount++;
+                }
+                else if (type == TokenType.BeginGenericArguments)
+                {
+                    if (innerGenericCount == 0)
+                    {
+                        // 内側にジェネリック引数が無くて、'<'に到達した
+                        genericRange = new Range(i, genericRange.End);
+                        break;
+                    }
+                    else
+                    {
+                        innerGenericCount--;
+                    }
+                }
+            }
+
+            if (genericRange.Start.IsFromEnd)
+                throw new InvalidOperationException($"Invalid Tokens: {ConcatTokens(tokens)}");
+
+            genericArgs = tokens[genericRange];
+        }
+        else
+        {
+            genericArgs = default;
+        }
+    }
+
+    private Type[] ParseGenericTypes(Span<Token> tokens)
+    {
+        if (tokens.Length == 0)
+            return [];
+
+        var list = new List<Type?>();
+
+        if (tokens is [{ Type: TokenType.BeginGenericArguments }, .. var generics, { Type: TokenType.EndGenericArguments }])
+        {
+            int start = 0;
+            int innerGenericCount = 0;
+            for (int i = 0; i < generics.Length;)
+            {
+                Token item = generics[i];
+                TokenType type = item.Type;
+                if (type == TokenType.BeginGenericArguments)
+                {
+                    innerGenericCount++;
+                }
+                else if (type == TokenType.EndGenericArguments)
+                {
+                    innerGenericCount--;
+                }
+
+                if (++i == generics.Length || (innerGenericCount == 0 && item.Type is TokenType.Comma))
+                {
+                    int end = item.Type == TokenType.Comma ? i - 1 : i;
+                    Span<Token> genericType = generics[start..end];
+                    start = i;
+                    var parser = new TypeNameParser(
+                        [.. genericType.ToArray().Where(t => t.Type != TokenType.Part || !string.IsNullOrWhiteSpace(t.Text))],
+                        _aliasResolver);
+                    list.Add(parser.Parse());
+                    UsedFormerName |= parser.UsedFormerName;
+                }
+            }
+        }
+
+        if (list.Any(x => x == null))
+            throw new InvalidOperationException($"Invalid Tokens: {ConcatTokens(tokens)}");
+
+        return list.ToArray()!;
+    }
+
+    // ":List<[System.Runtime]:Int32>"を解析
+    private static string TakeTypeNameTokens(Span<Token> tokens, out Span<Token> genericTokens, out Span<Token> parents)
+    {
+        TakeGenericArguments(tokens, out genericTokens);
+
+        Span<Token> nokoriToken = tokens.Slice(0, tokens.Length - genericTokens.Length);
+
+        if (nokoriToken is [.. var parentTokens, { Type: TokenType.Colon }, { Type: TokenType.Part, Text: string typeName }])
+        {
+            parents = parentTokens;
+            return typeName;
+        }
+        else
+        {
+            throw new InvalidOperationException($"Invalid Tokens: {ConcatTokens(tokens)}");
+        }
