@@ -30,3 +30,35 @@ internal static class ProjectColorPaletteFile
         canWrite = false;
         try
         {
+            if (!File.Exists(path))
+            {
+                canWrite = true;
+                return [];
+            }
+
+            // A duplicate key throws only when the object is first read, so the reads stay inside the guard.
+            if (JsonNode.Parse(File.ReadAllText(path)) is not JsonObject obj
+                || obj[VersionProperty] is not JsonValue version
+                || version.GetValueKind() != JsonValueKind.Number
+                || !version.TryGetValue(out long number)
+                || number != CurrentVersion)
+            {
+                return [];
+            }
+
+            ImmutableArray<ColorPalette> palettes = ColorPalette.ReadList(obj[PalettesProperty]);
+            canWrite = true;
+            return palettes;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException
+                                      or ArgumentException or InvalidOperationException)
+        {
+            return [];
+        }
+    }
+
+    // Writes the palettes, or removes the file when there are none.
+    internal static void Write(string path, ImmutableArray<ColorPalette> palettes)
+    {
+        if (palettes.IsDefaultOrEmpty)
+        {

@@ -26,3 +26,31 @@ public sealed class OptionalJsonConverter : JsonConverter<IOptional>
         if (typeToConvert.IsGenericType
             && typeToConvert.GetGenericArguments()[0] is Type valueType)
         {
+            object? instance;
+            if (jsonNode is JsonObject jsonObject && CanHoldCoreSerializable(valueType))
+            {
+                instance = CoreSerializer.DeserializeFromJsonObject(jsonObject, valueType);
+                goto Return;
+            }
+
+            instance = typeof(ICoreSerializable).IsAssignableFrom(valueType) || HoldsCoreSerializableItems(valueType)
+                ? CoreSerializer.DeserializeFromJsonNode(jsonNode, valueType)
+                : JsonSerializer.Deserialize(jsonNode, valueType, options);
+
+        Return:
+            var o = (IOptional?)Activator.CreateInstance(typeToConvert, instance);
+            return o;
+        }
+
+        throw new Exception("Invalid Optional<T>");
+    }
+
+    // A list of core objects, such as FFmpegVideoEncoderSettings.Options, was written item by item as core objects.
+    private static bool HoldsCoreSerializableItems(Type valueType)
+    {
+        return valueType.IsAssignableTo(typeof(IEnumerable))
+               && ArrayTypeHelpers.GetElementType(valueType)?.IsAssignableTo(typeof(ICoreSerializable)) == true;
+    }
+
+    // Write stores a core-serializable value as a core object and anything else, such as an easing, with
+    // its type's own JSON converter. A type that cannot hold a core-serializable value was written by

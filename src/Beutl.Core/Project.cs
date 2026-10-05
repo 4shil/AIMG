@@ -84,3 +84,89 @@ public sealed partial class Project : Hierarchical
     internal SharedMediaFolders.Scope ReadWithSharedMediaFolders()
         => Beutl.Serialization.SharedMediaFolders.UseForReading(SharedMediaFolders, SharedMediaFolderUsage);
 
+    private static LegacyRatesScope PushLegacyRates(LegacyProjectRates? rates)
+    {
+        LegacyProjectRates? previous = s_legacyRates.Value;
+        s_legacyRates.Value = rates;
+        return new LegacyRatesScope(previous);
+    }
+
+    private readonly struct LegacyRatesScope(LegacyProjectRates? previous) : IDisposable
+    {
+        public void Dispose()
+        {
+            s_legacyRates.Value = previous;
+        }
+    }
+
+    public override void Deserialize(ICoreSerializationContext context)
+    {
+        using Activity? activity = BeutlApplication.ActivitySource.StartActivity("Project.Deserialize");
+        base.Deserialize(context);
+
+        if (context.GetValue<Dictionary<string, string>>("variables") is { } vars)
+        {
+            Variables.Value.Clear();
+            foreach (KeyValuePair<string, string> item in vars)
+            {
+                Variables.Value.Add(item.Key, item.Value);
+            }
+        }
+
+        ListedSharedMediaFolders = ReadListedSharedMediaFolders(context);
+
+        // Earlier versions kept audio/video settings on the project (as variables before 2.0.0-preview.9,
+        // then as project members through 2.0.0-preview.16). Read them once and pass them to the scenes
+        // restored below so scenes that do not record their own settings inherit them.
+        bool hasFrameRateMember = ReadLegacyMember(context, LegacyFrameRateKey, out Rational? legacyFrameRate);
+        bool hasSampleRateMember = ReadLegacyMember(context, LegacySampleRateKey, out int? legacySampleRate);
+        ReadLegacyMember(context, LegacyChannelLayoutKey, out SpeakerLayout? legacyChannelLayout);
+
+        if (Variables.Value.Remove(ProjectVariableKeys.FrameRate, out string? frameRate) && !hasFrameRateMember
+            && Rational.TryParse(frameRate, CultureInfo.InvariantCulture, out Rational rate))
+        {
+            legacyFrameRate = rate;
+        }
+
+        if (Variables.Value.Remove(ProjectVariableKeys.SampleRate, out string? sampleRate) && !hasSampleRateMember
+            && int.TryParse(sampleRate, NumberStyles.Integer, CultureInfo.InvariantCulture, out int samples))
+        {
+            legacySampleRate = samples;
+        }
+
+        LegacyProjectRates? legacyRates = legacyFrameRate.HasValue || legacySampleRate.HasValue || legacyChannelLayout.HasValue
+            ? new LegacyProjectRates(legacyFrameRate, legacySampleRate, legacyChannelLayout)
+            : null;
+
+        using (PushLegacyRates(legacyRates))
+        using (MediaTimeJsonConverter.ReadOnFrameGrid(
+            IFrameRateSource.Normalize(legacyFrameRate ?? IFrameRateSource.DefaultFrameRate)))
+        {
+            if (context.GetValue<ProjectItem[]>("items") is { } items)
+            {
+                Items.Replace(items);
+            }
+        }
+
+        _unpersistedLegacyRates = legacyRates.HasValue && Items.Any(static item => item.HasUnpersistedLegacyRates)
+            ? legacyRates
+            : null;
+
+        activity?.SetTag("appVersion", AppVersion);
+        activity?.SetTag("minAppVersion", MinAppVersion);
+        activity?.SetTag("itemsCount", Items.Count);
+    }
+
+    // Whether the project has the member, and its value when it holds one.
+    private static bool ReadLegacyMember<T>(ICoreSerializationContext context, string key, out T? value)
+        where T : struct
+    {
+        value = null;
+        if (!context.Contains(key))
+            return false;
+
+        Optional<T> read = context.GetValue<Optional<T>>(key);
+        if (read.HasValue)
+            value = read.Value;
+        return true;
+    }
