@@ -48,3 +48,53 @@ internal static class ArrayTypeHelpers
             var array = Array.CreateInstance(kvpType, output.Count);
             for (int i = 0; i < output.Count; i++)
             {
+                KeyValuePair<string, object?> item = output[i];
+                array.SetValue(Activator.CreateInstance(kvpType, item.Key, item.Value), i);
+            }
+
+            return array;
+        }
+        else if (Activator.CreateInstance(type) is IDictionary dict)
+        {
+            foreach (KeyValuePair<string, object?> item in output)
+            {
+                dict.Add(item.Key, item.Value);
+            }
+
+            return dict;
+        }
+        else
+        {
+            return default!;
+        }
+    }
+
+    public static Type? GetElementType(Type arrayType)
+    {
+        Type? elementType = null;
+        if (arrayType.IsArray)
+        {
+            elementType = arrayType.GetElementType();
+        }
+        else
+        {
+            lock (s_elementTypes)
+            {
+                if (!s_elementTypes.TryGetValue(arrayType, out elementType))
+                {
+                    Type[] interfaces = arrayType.GetInterfaces();
+                    if (interfaces.FirstOrDefault(x => x.IsGenericType && x.GetGenericTypeDefinition() == typeof(IEnumerable<>))
+                         is { } interfaceType)
+                    {
+                        elementType = interfaceType.GetGenericArguments()[0];
+                        s_elementTypes.Add(arrayType, elementType);
+                    }
+                }
+            }
+        }
+
+        return elementType;
+    }
+
+    public static (Type? Key, Type? Value) GetEntryType(Type dictType)
+    {
