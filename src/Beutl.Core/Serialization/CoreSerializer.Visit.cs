@@ -45,3 +45,51 @@ public static partial class CoreSerializer
             if (value is string or IFileSource or IReference or JsonNode) return false;
             if (!value.GetType().IsValueType && !visited.Add(value)) return false;
 
+            if (value is ICoreSerializable serializable)
+            {
+                if (value is IFallback { Json: not null } fallback && !fallback.SavesItsMembers()) return false;
+                var context = new VisitorContext(value.GetType(), (value as CoreObject)?.Uri ?? baseUri);
+                using (ThreadLocalSerializationContext.Enter(context))
+                    serializable.Serialize(context);
+                foreach ((string name, (object? child, Type childType)) in context.Members)
+                {
+                    if (Walk(child, childType, visit, name, null, null, context.BaseUri)) return true;
+                }
+
+                return false;
+            }
+
+            Type actualType = value.GetType();
+            Type contractType = type == typeof(object) ? actualType : type;
+            if (value is IEnumerable items && !JsonSerializationContext.HasOwnJsonConverter(contractType))
+            {
+                if (value is IDictionary dictionary
+                    && ArrayTypeHelpers.GetEntryType(actualType) is (var keyType, { } valueType)
+                    && keyType == typeof(string))
+                {
+                    if (!ItemsMayHoldObjects(valueType)) return false;
+                    foreach (DictionaryEntry entry in dictionary)
+                    {
+                        if (Walk(entry.Value, valueType, visit, null, null, (string)entry.Key, baseUri)) return true;
+                    }
+                }
+                else
+                {
+                    Type itemType = ArrayTypeHelpers.GetElementType(actualType) ?? typeof(object);
+                    if (!ItemsMayHoldObjects(itemType)) return false;
+                    int itemIndex = 0;
+                    foreach (object? item in items)
+                    {
+                        if (Walk(item, itemType, visit, null, itemIndex++, null, baseUri)) return true;
+                    }
+                }
+
+                return false;
+            }
+
+            JsonHelper.SerializerOptions.MakeReadOnly(populateMissingResolver: true);
+            JsonTypeInfo contract = JsonHelper.SerializerOptions.GetTypeInfo(contractType);
+            if (contract.Kind == JsonTypeInfoKind.Object)
+            {
+                foreach (JsonPropertyInfo property in contract.Properties)
+                {

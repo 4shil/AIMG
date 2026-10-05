@@ -166,3 +166,172 @@ public static partial class CoreSerializer
             return obj;
         }
         catch (Exception ex) when (FallbackDeserializationHelper.TryCreateFallback(
+            baseType, actualType, json, ex) is { } fallback)
+        {
+            return fallback;
+        }
+    }
+
+    // Decides the type that a node read as baseType is created as.
+    internal static Type? ResolveActualType(JsonObject json, Type baseType)
+    {
+        // A sealed baseType deliberately ignores any present discriminator: sealed wrapper types
+        // (e.g. Optional<T>) legitimately carry the wrapped payload's $type on their own node and
+        // interpret it themselves during Deserialize.
+        if (baseType.IsSealed)
+        {
+            return baseType;
+        }
+
+        // $type is written only for a declared type that is not sealed, so a node without one was written
+        // while its declared type was sealed. Reading it as that type lets a type be unsealed without breaking
+        // the files that hold it. A node that has a discriminator, even one that cannot be resolved, is not
+        // read this way.
+        if (!json.ContainsKey("$type") && CanReadAsDeclaredType(baseType))
+        {
+            return baseType;
+        }
+
+        return json.GetDiscriminator(baseType);
+    }
+
+    // Whether a node without a discriminator is created as baseType itself. That needs a concrete
+    // ICoreSerializable, and not one whose own fallback can take its place, such as EngineObject: such a type
+    // cannot be sealed, so its nodes are written with $type, and one without stays the fallback, which writes
+    // it back unchanged instead of dropping every member the type does not know.
+    private static bool CanReadAsDeclaredType(Type baseType)
+    {
+        if (baseType.IsAbstract || !baseType.IsAssignableTo(typeof(ICoreSerializable)))
+        {
+            return false;
+        }
+
+        return Attribute.GetCustomAttribute(baseType, typeof(FallbackTypeAttribute)) is not FallbackTypeAttribute attribute
+               || !baseType.IsAssignableFrom(attribute.FallbackType);
+    }
+
+    // Creates the type a discriminator names once it is known to stand in for baseType.
+    internal static ICoreSerializable InstantiateDiscriminatedType(Type baseType, Type actualType)
+    {
+        if (!baseType.IsAssignableFrom(actualType))
+        {
+            throw new InvalidCastException(
+                $"Discriminator type '{actualType}' is not assignable to the expected type '{baseType}'.");
+        }
+
+        return Activator.CreateInstance(actualType) as ICoreSerializable
+               ?? throw new InvalidOperationException($"Could not create instance of type {actualType.FullName}.");
+    }
+
+    // Deserializes a newly created instance under a child of parent. Callers read parent themselves, so
+    // each keeps its own order between creating the instance and reading the ambient context.
+    internal static void DeserializeInstance(
+        ICoreSerializable obj,
+        JsonObject json,
+        Type actualType,
+        ICoreSerializationContext? parent,
+        CoreSerializerOptions? options)
+    {
+        ReflectUri(json, obj, parent, ref options);
+
+        var context = new JsonSerializationContext(actualType, parent, json, options);
+        using (ThreadLocalSerializationContext.Enter(context))
+        {
+            obj.Deserialize(context);
+            context.KeepUnknownMembers(obj);
+            context.AfterDeserialized(obj);
+        }
+
+        MarkFallbackInstance(obj);
+    }
+
+    private static void MarkFallbackInstance(ICoreSerializable obj)
+    {
+        if (obj is IFallback fallbackObj)
+        {
+            fallbackObj.Reason = FallbackReason.TypeNotFound;
+            DeserializationIncidents.RecordFallback(fallbackObj);
+        }
+    }
+
+    // CoreObjectにUriを反映させ，CoreSerializerOptionsのBaseUriも更新する
+    internal static void ReflectUri(JsonObject json, ICoreSerializable obj, ICoreSerializationContext? parent, ref CoreSerializerOptions? options)
+    {
+        var baseUri = options?.BaseUri ?? parent?.BaseUri;
+        if (json["Uri"] is JsonValue uriValue && uriValue.TryGetValue(out string? uriString))
+        {
+            Uri uri = UriHelper.ResolvePersistedReference(uriString, baseUri, allowRelative: true);
+            if (obj is CoreObject coreObj)
+            {
+                coreObj.Uri = uri;
+            }
+            options ??= new CoreSerializerOptions { BaseUri = uri };
+        }
+    }
+
+    public static object? DeserializeFromJsonNode(JsonNode json, Type type, CoreSerializerOptions? options = null)
+    {
+        var ownerJson = new JsonObject { ["Value"] = json.DeepClone() };
+        var context = new JsonSerializationContext(type, ThreadLocalSerializationContext.Current, ownerJson, options);
+        using (ThreadLocalSerializationContext.Enter(context))
+        {
+            return context.GetValue("Value", type);
+        }
+    }
+
+    public static void PopulateFromJsonObject<T>(T obj, JsonObject json, CoreSerializerOptions? options = null)
+        where T : ICoreSerializable
+    {
+        PopulateFromJsonObject(obj, typeof(T), json, options);
+    }
+
+    public static void PopulateFromJsonObject(ICoreSerializable obj, Type type, JsonObject json,
+        CoreSerializerOptions? options = null)
+    {
+        AddLegacyTypeDiscriminator(json, obj.GetType());
+        PopulateFromJsonObjectCore(obj, type, json, options);
+    }
+
+    private static void PopulateFromJsonObjectCore(ICoreSerializable obj, Type type, JsonObject json,
+        CoreSerializerOptions? options, bool fromStorage = false)
+    {
+        var parentContext = ThreadLocalSerializationContext.Current;
+        ReflectUri(json, obj, parentContext, ref options);
+
+        var context = new JsonSerializationContext(type, parentContext, json, options)
+        {
+            IsReadingFromStorage = fromStorage
+        };
+        if (options?.PreserveUnchangedValues == true && obj is not IFallback
+            && json.Any(pair => pair.Value is JsonObject or JsonArray))
+        {
+            var capturedValues = new Dictionary<string, JsonSerializationContext.CapturedValue>();
+            JsonObject current = SerializeToJsonObject(obj, new CoreSerializerOptions
+            {
+                BaseUri = context.BaseUri,
+                Mode = context.Mode & ~CoreSerializationMode.SaveReferencedObjects,
+                // Like json: JSON without the unknown members, such as an agent document, must find a value
+                // that differs only in them unchanged, or the value is replaced by one without them.
+                KeepUnknownMembers = context.KeepsUnknownMembers
+            }, capturedValues);
+            context.PreserveUnchangedValues(current, capturedValues);
+        }
+        using (ThreadLocalSerializationContext.Enter(context))
+        {
+            obj.Deserialize(context);
+            context.KeepUnknownMembers(obj);
+            context.AfterDeserialized(obj);
+        }
+    }
+
+    public static T RestoreFromUri<T>(Uri uri)
+        where T : ICoreSerializable
+    {
+        return (T)RestoreFromUri(uri, typeof(T));
+    }
+
+    public static object RestoreFromUri(Uri uri, Type type)
+    {
+        using var stream = UriHelper.ResolveStream(uri);
+        JsonObject jsonObject = ParseStoredObject(stream, uri);
+        StoredVersion version = TakeVersionFields(jsonObject, uri);
