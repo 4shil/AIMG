@@ -64,3 +64,69 @@ public partial class JsonSerializationContext
                 innerContext.WriteFallback(fallback);
             }
         }
+
+        JsonObject obj = innerContext.GetJsonObject();
+
+        if (coreSerializable is not IFallback && !baseType.IsSealed)
+        {
+            obj.WriteDiscriminator(actualType);
+        }
+
+        return obj;
+    }
+
+    private static JsonNode? SerializeEnumerable(
+        IEnumerable enumerable, Type actualType, Type baseType, ICoreSerializationContext? parent)
+    {
+        Type elementType = ArrayTypeHelpers.GetElementType(actualType) ?? typeof(object);
+
+        if (TrySerializeDictionary(enumerable, actualType, baseType, parent, out JsonNode? result))
+        {
+            return result;
+        }
+
+        return SerializeArray(enumerable, elementType, parent);
+    }
+
+    private static bool TrySerializeDictionary(
+        IEnumerable enumerable,
+        Type actualType,
+        Type baseType,
+        ICoreSerializationContext? parent,
+        out JsonNode? result)
+    {
+        result = null;
+
+        if (!actualType.IsAssignableTo(typeof(IDictionary)))
+        {
+            return false;
+        }
+
+        if (ArrayTypeHelpers.GetEntryType(actualType) is not (Type keyType, Type valueType))
+        {
+            return false;
+        }
+
+        if (keyType != typeof(string))
+        {
+            return false;
+        }
+
+        if (valueType.IsValueType)
+        {
+            result = SerializeWithJsonSerializer(enumerable, baseType);
+            return true;
+        }
+
+        var jobj = new JsonObject();
+        foreach (DictionaryEntry entry in (IDictionary)enumerable)
+        {
+            jobj[(string)entry.Key] = Serialize(entry.Value!, entry.Value!.GetType(), valueType, parent);
+        }
+
+        result = jobj;
+        return true;
+    }
+
+    private static JsonArray SerializeArray(
+        IEnumerable enumerable, Type elementType, ICoreSerializationContext? parent)

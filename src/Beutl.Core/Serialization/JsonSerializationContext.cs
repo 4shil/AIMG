@@ -78,3 +78,83 @@ public partial class JsonSerializationContext(
 
     private void RegisterPreservedObjects(CapturedValue captured)
     {
+        // Only register a member once its reader actually reuses it. Indexing the whole snapshot
+        // would let references resolve to objects that the desired document removes or replaces.
+        if (captured.Value is CoreObject coreObject)
+        {
+            SetObjectAndId(coreObject);
+        }
+
+        foreach (CoreObject obj in captured.Objects)
+        {
+            SetObjectAndId(obj);
+        }
+    }
+
+    public ICoreSerializationContext? Parent { get; } = parent;
+
+    public JsonSerializationContext Root => IsRoot ? this : (Parent as JsonSerializationContext)!.Root;
+
+    public CoreSerializationMode Mode => options?.Mode ?? Parent?.Mode ?? CoreSerializationMode.ReadWrite;
+
+    public Uri? BaseUri => options?.BaseUri ?? Parent?.BaseUri;
+
+    // Nested members share their document's origin. In-memory snapshots can have the same BaseUri as the file.
+    internal bool IsReadingFromStorage { get; init; } = parent is JsonSerializationContext { IsReadingFromStorage: true };
+
+    internal bool EmbedsCopy => options?.EmbedsCopy ?? (Parent as JsonSerializationContext)?.EmbedsCopy ?? false;
+
+    internal IReadOnlySet<string>? PendingFileChanges
+        => options?.PendingFileChanges ?? (Parent as JsonSerializationContext)?.PendingFileChanges;
+
+    public Type OwnerType { get; } = ownerType;
+
+    [MemberNotNullWhen(false, nameof(Parent))]
+    public bool IsRoot => Parent == null;
+
+    public JsonObject GetJsonObject()
+    {
+        // The caller can read any key, so none of them is an unknown member.
+        _readsAllKeys = true;
+        return _json;
+    }
+
+    public void SetJsonObject(JsonObject obj)
+    {
+        CapturedValues?.Clear();
+        _json.Clear();
+        foreach (KeyValuePair<string, JsonNode?> item in obj)
+        {
+            _json[item.Key] = item.Value?.DeepClone();
+        }
+    }
+
+    public JsonNode? GetNode(string name)
+    {
+        MarkRead(name);
+        return _json[name];
+    }
+
+    public void SetNode(string name, Type definedType, Type actualType, JsonNode? node)
+    {
+        CapturedValues?.Remove(name);
+        _json[name] = node;
+    }
+
+    public void Populate(string name, ICoreSerializable obj)
+    {
+        MarkRead(name);
+        if (_json[name] is JsonObject jobj)
+        {
+            var context = new JsonSerializationContext(
+                ownerType: obj.GetType(),
+                parent: this,
+                json: jobj);
+
+            using (ThreadLocalSerializationContext.Enter(context))
+            {
+                obj.Deserialize(context);
+                context.KeepUnknownMembers(obj);
+                context.AfterDeserialized(obj);
+            }
+        }
