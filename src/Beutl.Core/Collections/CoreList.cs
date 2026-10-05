@@ -246,3 +246,251 @@ public class CoreList<T> : ICoreList<T>
     public IEnumerable<T> GetRange(int index, int count)
     {
         return Inner.GetRange(index, count);
+    }
+
+    public int IndexOf(T item)
+    {
+        return Inner.IndexOf(item);
+    }
+
+    public virtual void Insert(int index, T item)
+    {
+        VerifyWriter();
+        VerifyInsert(item);
+        Inner.Insert(index, item);
+        NotifyAdd(item, index);
+    }
+
+    public virtual void InsertRange(int index, IEnumerable<T> items)
+    {
+        _ = items ?? throw new ArgumentNullException(nameof(items));
+        VerifyWriter();
+
+        bool willNotify = CollectionChanged != null || Attached != null || PropertyChanged != null;
+        if (items.TryGetNonEnumeratedCount(out int count))
+        {
+            EnsureCapacity(Inner.Count + count);
+        }
+
+        if (items is IList list && items is ICollection<T> collection)
+        {
+            if (list.Count > 0)
+            {
+                foreach (T item in collection) VerifyInsert(item);
+                Inner.InsertRange(index, collection);
+                NotifyAdd(list, index);
+            }
+        }
+        else
+        {
+            // An IList that is not an ICollection<T> also inserts by enumeration.
+            // Keep the committed prefix rather than reporting the source's uninserted items.
+            List<T>? notificationItems = willNotify ? [] : null;
+            ExceptionDispatchInfo? failure = null;
+            try
+            {
+                using IEnumerator<T> en = items.GetEnumerator();
+                int insertIndex = index;
+                while (en.MoveNext())
+                {
+                    T item = en.Current;
+                    VerifyInsert(item);
+                    Inner.Insert(insertIndex++, item);
+                    notificationItems?.Add(item);
+                }
+            }
+            catch (Exception ex)
+            {
+                failure = ExceptionDispatchInfo.Capture(ex);
+            }
+
+            if (notificationItems is { Count: > 0 })
+            {
+                T[] insertedItems = notificationItems.ToArray();
+                InvokeEach(attached: true, insertedItems, ref failure);
+                RaiseEach(new NotifyCollectionChangedEventArgs(
+                    NotifyCollectionChangedAction.Add, insertedItems, index), ref failure);
+            }
+            failure?.Throw();
+        }
+    }
+
+    public virtual void InsertRange(int index, ReadOnlySpan<T> items)
+    {
+        VerifyWriter();
+        if (items.Length > 0)
+        {
+            foreach (T item in items) VerifyInsert(item);
+            EnsureCapacity(Inner.Count + items.Length);
+
+            ReadOnlySpan<T>.Enumerator en = items.GetEnumerator();
+            int insertIndex = index;
+
+            while (en.MoveNext())
+            {
+                Inner.Insert(insertIndex++, en.Current);
+            }
+
+            NotifyAdd(items, index);
+        }
+    }
+
+    public virtual void InsertRange(int index, T[] items)
+    {
+        VerifyWriter();
+        if (items.Length > 0)
+        {
+            foreach (T item in items) VerifyInsert(item);
+            EnsureCapacity(Inner.Count + items.Length);
+
+            int insertIndex = index;
+
+            // Inner.InsertRangeを使わない理由:
+            // CoreList<object[]> のとき、items に string[] が指定されるとArrayTypeMismatchExceptionが発生するから
+            for (int i = 0; i < items.Length; i++)
+            {
+                Inner.Insert(insertIndex++, items[i]);
+            }
+
+            NotifyAdd((IList)items, index);
+        }
+    }
+
+    public void Move(int oldIndex, int newIndex)
+    {
+        VerifyWriter();
+        T item = this[oldIndex];
+        Inner.RemoveAt(oldIndex);
+        Inner.Insert(newIndex, item);
+
+        PropertyChanged?.Invoke(this, s_indexerPropertyChanged);
+        CollectionChanged?.Invoke(this, new NotifyCollectionChangedEventArgs(
+            NotifyCollectionChangedAction.Move,
+            item,
+            newIndex,
+            oldIndex));
+    }
+
+    public void MoveRange(int oldIndex, int count, int newIndex)
+    {
+        VerifyWriter();
+        List<T> items = Inner.GetRange(oldIndex, count);
+        Inner.RemoveRange(oldIndex, count);
+
+        if (newIndex > oldIndex)
+        {
+            newIndex -= count;
+        }
+
+        Inner.InsertRange(newIndex, items);
+
+        PropertyChanged?.Invoke(this, s_indexerPropertyChanged);
+        CollectionChanged?.Invoke(this, new NotifyCollectionChangedEventArgs(
+            NotifyCollectionChangedAction.Move,
+            items,
+            newIndex,
+            oldIndex));
+    }
+
+    public void EnsureCapacity(int capacity)
+    {
+        int currentCapacity = Inner.Capacity;
+
+        if (currentCapacity < capacity)
+        {
+            int newCapacity = currentCapacity == 0 ? 4 : currentCapacity * 2;
+
+            if (newCapacity < capacity)
+            {
+                newCapacity = capacity;
+            }
+
+            Inner.Capacity = newCapacity;
+        }
+    }
+
+    public virtual bool Remove(T item)
+    {
+        VerifyWriter();
+        int index = Inner.IndexOf(item);
+
+        if (index != -1)
+        {
+            Inner.RemoveAt(index);
+            NotifyRemove(item, index);
+            return true;
+        }
+
+        return false;
+    }
+
+    public virtual void RemoveAll(IEnumerable<T> items)
+    {
+        _ = items ?? throw new ArgumentNullException(nameof(items));
+
+        var hItems = new HashSet<T>(items);
+
+        int counter = 0;
+        for (int i = Inner.Count - 1; i >= 0; --i)
+        {
+            if (hItems.Contains(Inner[i]))
+            {
+                counter += 1;
+            }
+            else if (counter > 0)
+            {
+                RemoveRange(i + 1, counter);
+                counter = 0;
+            }
+        }
+
+        if (counter > 0)
+            RemoveRange(0, counter);
+    }
+
+    public virtual void RemoveAt(int index)
+    {
+        VerifyWriter();
+        T item = Inner[index];
+        Inner.RemoveAt(index);
+        NotifyRemove(item, index);
+    }
+
+    public virtual void RemoveRange(int index, int count)
+    {
+        VerifyWriter();
+        if (count > 0)
+        {
+            List<T> list = Inner.GetRange(index, count);
+            Inner.RemoveRange(index, count);
+            NotifyRemove(list, index);
+        }
+    }
+
+    [Conditional("DEBUG")]
+    private void VerifyWriter() => DocumentWriteCheck.Verify(WriteOwner, "Items");
+
+    // Lets a derived list reject an item before the list changes.
+    private protected virtual void VerifyInsert(T item)
+    {
+    }
+
+    // For in-repo loops: unlike the enumerator, the span does not throw when the list changes.
+    internal Span<T> AsSpan()
+    {
+        return CollectionsMarshal.AsSpan(Inner);
+    }
+
+    int IList.Add(object? value)
+    {
+        int index = Count;
+        Add((T)value!);
+        return index;
+    }
+
+    bool IList.Contains(object? value)
+    {
+        return Contains((T)value!);
+    }
+
+    void IList.Clear()
