@@ -11,3 +11,17 @@ internal sealed record SuppressedStorageSource(
     bool HasNonFallbackIncidents = false,
     SuppressedReferencedStorageSource[]? ReferencedStorageSources = null,
     string? SourceRootPath = null,
+    SuppressedRecoveryIncident[]? RecoveryIncidents = null)
+{
+    /// <summary>
+    /// True when this suppression record was put back by undoing an in-process repair. Only a
+    /// reinstated record may restore the retained bytes over a mismatched sidecar; a continuously
+    /// held record treats a mismatch as an external repair and leaves the changed file alone.
+    /// Cleared once the retained bytes have been restored.
+    /// </summary>
+    public bool WasReinstated { get; set; }
+}
+
+internal sealed record SuppressedReferencedStorageSource(
+    byte[] RawBytes,
+    string RelativePath,

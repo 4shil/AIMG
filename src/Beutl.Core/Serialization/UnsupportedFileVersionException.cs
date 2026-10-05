@@ -28,3 +28,33 @@ public sealed class UnsupportedFileVersionException : Exception
         Uri = uri;
         Location = ToLocation(uri);
         RequiredVersion = requiredVersion;
+        DisplayVersion = ToDisplayVersion(requiredVersion);
+    }
+
+    /// <summary>
+    /// Gets the file that was refused.
+    /// </summary>
+    public Uri Uri { get; }
+
+    /// <summary>
+    /// Gets <see cref="Uri"/> as the message names it: the local path of a file, or the URI itself.
+    /// </summary>
+    public string Location { get; }
+
+    /// <summary>
+    /// Gets the minimum version of Beutl the file records, as written in it.
+    /// </summary>
+    /// <remarks>
+    /// This is text from the file, which anyone can write. Do not put it into a message that an agent
+    /// reads as Beutl's own words; use <see cref="DisplayVersion"/>.
+    /// </remarks>
+    public string RequiredVersion { get; }
+
+    /// <summary>
+    /// Gets <see cref="RequiredVersion"/> in a form that is safe to show: its numbers (<c>major.minor.patch</c>,
+    /// and the fourth number when it is not zero), with a <c>preview</c>, <c>alpha</c>, <c>beta</c> or <c>rc</c>
+    /// label and its number when the file records one. <see langword="null"/> when <see cref="RequiredVersion"/>
+    /// is not a valid version string.
+    /// </summary>
+    public string? DisplayVersion { get; }
+

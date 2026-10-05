@@ -207,3 +207,212 @@ internal sealed class StorageWriteTransaction : IDisposable
         TryDeleteTemporaryFile(temporary);
     }
 
+    internal static void FlushAheadOfBatch(FileStream stream)
+    {
+        if (OperatingSystem.IsMacOS())
+        {
+            stream.Flush(flushToDisk: false);
+            // .NET's flush to disk also flushes the device's cache, which the end of the batch does once for all files.
+            if (MacFSync(stream.SafeFileHandle) == 0)
+            {
+                return;
+            }
+        }
+
+        stream.Flush(flushToDisk: true);
+    }
+
+    private static void FlushDeviceCaches(Dictionary<string, (string Temporary, byte[]? PreviousBytes)> batch)
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        // One per folder rather than per device, which .NET does not tell: a batch rarely spans more than one.
+        var folders = new HashSet<string?>(StringComparer.Ordinal);
+        foreach ((string temporary, _) in batch.Values)
+        {
+            if (folders.Add(Path.GetDirectoryName(temporary)))
+            {
+                InjectFault(StorageWriteStep.FlushDevice, temporary);
+                using var stream = new FileStream(temporary, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                stream.Flush(flushToDisk: true);
+            }
+        }
+    }
+
+    private static void TryDeleteTemporaryFile(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            s_logger.LogWarning(ex, "Could not remove the temporary file {Path} of a failed save.", path);
+        }
+    }
+
+    [DllImport("libSystem.B.dylib", EntryPoint = "fsync", SetLastError = true)]
+    private static extern int MacFSync(SafeHandle file);
+
+    internal static FileStream CreateTemporaryFile(string temporaryPath, string destinationPath, bool privateContents = false)
+    {
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+        };
+        // Keep replacement bytes private for the entire write, not only after publication.
+        // Brand-new files retain the normal creation permissions subject to the user's umask.
+        if (!OperatingSystem.IsWindows() && (privateContents || File.Exists(destinationPath)))
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        return new FileStream(temporaryPath, options);
+    }
+
+    private static UnixFileMode? MovePreservingPermissions(string temporaryPath, string destinationPath, bool overwrite)
+    {
+        UnixFileMode? previousMode = null;
+        if (!OperatingSystem.IsWindows() && overwrite && File.Exists(destinationPath))
+        {
+            previousMode = File.GetUnixFileMode(destinationPath);
+            File.SetUnixFileMode(temporaryPath, previousMode.Value);
+        }
+
+        // A move keeps the file's length and last write, and another writer may replace the destination right after it.
+        FileStamp published = FileStamp.Of(temporaryPath);
+        File.Move(temporaryPath, destinationPath, overwrite);
+        OwnFileWrites.Record(destinationPath, published);
+        return previousMode;
+    }
+
+    /// <summary>
+    /// Invokes <paramref name="injector"/> with the full path before each replacement and restoration on the
+    /// current flow. A test fails the chosen step by throwing from it.
+    /// </summary>
+    internal static IDisposable InjectFaultsForTesting(Action<StorageWriteStep, string> injector)
+    {
+        ArgumentNullException.ThrowIfNull(injector);
+        var scope = new FaultInjectionScope(s_faultInjector.Value);
+        s_faultInjector.Value = injector;
+        return scope;
+    }
+
+    /// <summary>Runs <paramref name="compensation"/> if this transaction rolls back.</summary>
+    /// <remarks>Use it for in-memory state that records a journaled write as done.</remarks>
+    internal void OnRollback(Action compensation)
+    {
+        ArgumentNullException.ThrowIfNull(compensation);
+        lock (_sync)
+        {
+            ThrowIfCompleted();
+            _journal.Add(compensation);
+        }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="compensation"/> if this transaction rolls back and restores the compatibility gate at
+    /// <paramref name="path"/>. Not run when rollback retains the written gate because another file could not be restored.
+    /// </summary>
+    internal void OnCompatibilityGateRestored(string path, Action compensation)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        ArgumentNullException.ThrowIfNull(compensation);
+        string fullPath = Path.GetFullPath(path);
+        lock (_sync)
+        {
+            ThrowIfCompleted();
+            _journal.Add(new CompatibilityGateCompensation(fullPath, compensation));
+        }
+    }
+
+    /// <summary>Runs <paramref name="action"/> once this transaction commits.</summary>
+    /// <remarks>Use it for in-memory state that must not appear persisted while the transaction can still roll back.</remarks>
+    internal void OnCommit(Action action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        lock (_sync)
+        {
+            ThrowIfCompleted();
+            _onCommit.Add(action);
+        }
+    }
+
+    internal void Commit()
+    {
+        Action[] onCommit;
+        lock (_sync)
+        {
+            ThrowIfCompleted();
+            _state = State.Committed;
+            onCommit = [.. _onCommit];
+            _onCommit.Clear();
+            _journal.Clear();
+            _files.Clear();
+        }
+
+        EndScope();
+        foreach (Action action in onCommit)
+        {
+            action();
+        }
+    }
+
+    /// <summary>
+    /// Restores every journaled file and runs the compensations, newest first. Failures are logged rather than
+    /// thrown, so the caller can rethrow the failure that caused the rollback.
+    /// </summary>
+    /// <returns>Whether every journaled file was restored.</returns>
+    internal bool Rollback()
+    {
+        object[] journal;
+        lock (_sync)
+        {
+            ThrowIfCompleted();
+            _state = State.RolledBack;
+            journal = [.. _journal];
+            _onCommit.Clear();
+            _journal.Clear();
+            _files.Clear();
+        }
+
+        EndScope();
+
+        var gates = new List<FileEntry>();
+        var gateCompensations = new List<CompatibilityGateCompensation>();
+        bool restoredAll = true;
+        for (int i = journal.Length - 1; i >= 0; i--)
+        {
+            switch (journal[i])
+            {
+                case FileEntry { IsCompatibilityGate: true } gate:
+                    gates.Add(gate);
+                    break;
+                case CompatibilityGateCompensation gateCompensation:
+                    gateCompensations.Add(gateCompensation);
+                    break;
+                case FileEntry file:
+                    restoredAll &= TryRestore(file);
+                    break;
+                case Action compensation:
+                    RunCompensation(compensation);
+                    break;
+            }
+        }
+
+        if (!restoredAll)
+        {
+            foreach (FileEntry gate in gates)
+            {
+                s_logger.LogWarning(
+                    "Kept the compatibility metadata written to {Path} because the failed save could not restore every file it covers.",
+                    gate.FullPath);
+            }
+
+            return false;
+        }
+
+        var restoredGates = new HashSet<string>(StringComparer.Ordinal);
+        foreach (FileEntry gate in gates)
