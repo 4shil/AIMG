@@ -51,3 +51,56 @@ public interface IProperty : INotifyEdited
 
     /// <summary>
     /// Gets the validator currently attached to this property.
+    /// </summary>
+    /// <remarks>
+    /// This can differ from <see cref="CreateValidator"/> when a library or plugin supplies a custom validator.
+    /// </remarks>
+    IValidator? GetValidator();
+}
+
+public interface IProperty<T> : IProperty
+{
+    new T DefaultValue { get; }
+
+    new T Value { get; set; }
+
+    void SetValueEvenIfEqual(T value);
+
+    object? IProperty.DefaultValue => DefaultValue;
+
+    object? IProperty.Value
+    {
+        get => Value;
+        set
+        {
+            if (value is T tValue)
+            {
+                Value = tValue;
+            }
+            else if (value == null && (!typeof(T).IsValueType || Nullable.GetUnderlyingType(typeof(T)) is not null))
+            {
+                Value = default!;
+            }
+            else
+            {
+                throw new InvalidCastException();
+            }
+        }
+    }
+
+    void IProperty.SetValueEvenIfEqual(object? value)
+    {
+        if (value is T typed)
+        {
+            SetValueEvenIfEqual(typed);
+        }
+        else if (value is null && (!typeof(T).IsValueType || Nullable.GetUnderlyingType(typeof(T)) is not null))
+        {
+            SetValueEvenIfEqual(default!);
+        }
+        else
+        {
+            throw new InvalidCastException();
+        }
+    }
+

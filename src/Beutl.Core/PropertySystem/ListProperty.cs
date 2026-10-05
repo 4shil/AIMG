@@ -101,3 +101,106 @@ public class ListProperty<T> : IListProperty<T>
     }
 
     public void SetAttributes(string name, Attribute[] attributes)
+    {
+        _name = name;
+        _attributes = attributes;
+    }
+
+    public Attribute[]? GetAttributes() => _attributes;
+
+    public void SetOwnerObject(CoreObject? owner)
+    {
+        if (_owner == owner) return;
+
+        if (owner is IModifiableHierarchical ownerHierarchical)
+        {
+            foreach (var item in _items)
+            {
+                if (item is IHierarchical hierarchical)
+                    ownerHierarchical.AddChild(hierarchical);
+            }
+        }
+        else if (_owner is IModifiableHierarchical oldOwnerHierarchical)
+        {
+            foreach (var item in _items)
+            {
+                if (item is IHierarchical hierarchical)
+                    oldOwnerHierarchical.RemoveChild(hierarchical);
+            }
+        }
+
+        _owner = owner;
+        _items.WriteOwner = owner as IHierarchical;
+    }
+
+    public void DeserializeValue(ICoreSerializationContext context)
+    {
+        string name = FormerPersistedNames.ResolveMemberKey(context, Name, _attributes);
+        if (!context.Contains(name)) return;
+        T[]? list = context.GetValue<T[]>(name);
+        if (list == null) return;
+        Value.Replace(list);
+    }
+
+    public void SerializeValue(ICoreSerializationContext context)
+    {
+        context.SetValue(Name, Value);
+    }
+
+    public CoreObject? GetOwnerObject()
+    {
+        return _owner;
+    }
+
+    public CoreList<T>.Enumerator GetEnumerator()
+    {
+        return Items.GetEnumerator();
+    }
+
+    internal Span<T> AsSpan() => Items.AsSpan();
+
+    public IValidator CreateValidator(Attribute[] attributes)
+    {
+        return new MultipleValidator<CoreList<T>>([]);
+    }
+
+    public void SetValidator(IValidator validator)
+    {
+    }
+
+    public IValidator? GetValidator() => null;
+
+    #region ICoreList<T> Members
+
+    IEnumerator<T> IEnumerable<T>.GetEnumerator() => Items.GetEnumerator();
+
+    IEnumerator IEnumerable.GetEnumerator() => ((IEnumerable)Items).GetEnumerator();
+
+    public void CopyTo(Array array, int index) => ((ICollection)Items).CopyTo(array, index);
+
+    public bool Remove(T item) => Items.Remove(item);
+
+    public int Count => ((ICollection)Items).Count;
+
+    public void Replace(IList<T> source) => Items.Replace(source);
+
+    void ICoreList<T>.Move(int oldIndex, int newIndex) => Items.Move(oldIndex, newIndex);
+
+    void ICoreList<T>.MoveRange(int oldIndex, int count, int newIndex) => Items.MoveRange(oldIndex, count, newIndex);
+
+    void ICoreList<T>.RemoveRange(int index, int count) => Items.RemoveRange(index, count);
+
+    void ICoreList<T>.RemoveAt(int index) => Items.RemoveAt(index);
+
+    void ICoreList<T>.Clear() => Items.Clear();
+
+    void ICoreList.Move(int oldIndex, int newIndex) => Items.Move(oldIndex, newIndex);
+
+    void ICoreList.MoveRange(int oldIndex, int count, int newIndex) => Items.MoveRange(oldIndex, count, newIndex);
+
+    void ICoreList.RemoveRange(int index, int count) => Items.RemoveRange(index, count);
+
+    public int IndexOf(T item) => Items.IndexOf(item);
+
+    public void Insert(int index, T item) => Items.Insert(index, item);
+
