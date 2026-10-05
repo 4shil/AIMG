@@ -64,3 +64,69 @@ public readonly struct MediaTime(long flicks)
         Int128 flicks = RoundDivide(
             (Int128)value.Ticks * FlicksPerTickNumerator, FlicksPerTickDenominator, MidpointRounding.AwayFromZero);
         return new MediaTime(checked((long)flicks));
+    }
+
+    public TimeSpan ToTimeSpan()
+    {
+        Int128 ticks = RoundDivide(
+            (Int128)Flicks * FlicksPerTickDenominator, FlicksPerTickNumerator, MidpointRounding.AwayFromZero);
+        return TimeSpan.FromTicks((long)ticks);
+    }
+
+    // Directed conversions for TimeSpan strings, of earlier files and agent documents; a tick outside the range of
+    // MediaTime is clamped.
+    internal static MediaTime FromTicks(long ticks, MidpointRounding rounding)
+    {
+        Int128 flicks = RoundDivide((Int128)ticks * FlicksPerTickNumerator, FlicksPerTickDenominator, rounding);
+        return new MediaTime((long)Int128.Clamp(flicks, long.MinValue, long.MaxValue));
+    }
+
+    internal long ToTicks(MidpointRounding rounding)
+        => (long)RoundDivide((Int128)Flicks * FlicksPerTickDenominator, FlicksPerTickNumerator, rounding);
+
+    public static MediaTime FromSeconds(double seconds)
+    {
+        if (double.IsNaN(seconds))
+            throw new ArgumentException("The value is not a number.", nameof(seconds));
+
+        double flicks = Math.Round(seconds * FlicksPerSecond, MidpointRounding.AwayFromZero);
+        // 2^63, the first double past long.MaxValue.
+        if (flicks < long.MinValue || flicks >= 9_223_372_036_854_775_808d)
+            throw new OverflowException("The value is outside the range of MediaTime.");
+
+        return new MediaTime((long)flicks);
+    }
+
+    public double ToSeconds() => (double)Flicks / FlicksPerSecond;
+
+    public static MediaTime operator +(MediaTime left, MediaTime right) => new(checked(left.Flicks + right.Flicks));
+
+    public static MediaTime operator -(MediaTime left, MediaTime right) => new(checked(left.Flicks - right.Flicks));
+
+    public static MediaTime operator -(MediaTime value) => new(checked(-value.Flicks));
+
+    public static bool operator ==(MediaTime left, MediaTime right) => left.Flicks == right.Flicks;
+
+    public static bool operator !=(MediaTime left, MediaTime right) => left.Flicks != right.Flicks;
+
+    public static bool operator <(MediaTime left, MediaTime right) => left.Flicks < right.Flicks;
+
+    public static bool operator >(MediaTime left, MediaTime right) => left.Flicks > right.Flicks;
+
+    public static bool operator <=(MediaTime left, MediaTime right) => left.Flicks <= right.Flicks;
+
+    public static bool operator >=(MediaTime left, MediaTime right) => left.Flicks >= right.Flicks;
+
+    public bool Equals(MediaTime other) => Flicks == other.Flicks;
+
+    public override bool Equals(object? obj) => obj is MediaTime other && Equals(other);
+
+    public override int GetHashCode() => Flicks.GetHashCode();
+
+    public int CompareTo(MediaTime other) => Flicks.CompareTo(other.Flicks);
+
+    public int CompareTo(object? obj) => obj switch
+    {
+        null => 1,
+        MediaTime other => CompareTo(other),
+        _ => throw new ArgumentException($"The object is not a {nameof(MediaTime)}.", nameof(obj)),

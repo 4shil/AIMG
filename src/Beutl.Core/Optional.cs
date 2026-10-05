@@ -25,3 +25,30 @@ public readonly struct Optional<T>(T value) : IEquatable<Optional<T>>, IOptional
     {
         return HasValue ? new Optional<object?>(value) : default;
     }
+
+    public override string ToString()
+    {
+        return HasValue ? value?.ToString() ?? "(null)" : "(empty)";
+    }
+
+    public T? GetValueOrDefault()
+    {
+        return HasValue ? value : default;
+    }
+
+    public T? GetValueOrDefault(T defaultValue)
+    {
+        return HasValue ? value : defaultValue;
+    }
+
+    public TResult? GetValueOrDefault<TResult>()
+    {
+        return HasValue ?
+            value is TResult result ? result : default
+            : default;
+    }
+
+    public TResult? GetValueOrDefault<TResult>(TResult defaultValue)
+    {
+        return HasValue ?
+            value is TResult result ? result : default
