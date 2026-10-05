@@ -52,3 +52,57 @@ public static class RuntimeComponentFiles
     {
         var waited = Stopwatch.StartNew();
         while (true)
+        {
+            try
+            {
+                Directory.Move(directory, destination);
+                return;
+            }
+            catch (Exception ex) when (OperatingSystem.IsWindows() && ex is IOException or UnauthorizedAccessException)
+            {
+                if (waited.Elapsed > s_inUseTimeout)
+                    throw new RuntimeComponentException($"{directory} is in use: {ex.Message}", ex) { Kind = RuntimeComponentFailureKind.InUse };
+            }
+
+            await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    // A file that the caller holds open without sharing it: the operating system gives it up when the process ends, however it ends, so
+    // a caller that crashed cannot keep the others waiting. It is not deleted afterwards; deleting a lock that others may be about to
+    // take would let two of them hold it.
+    internal static async Task<FileStream> LockAsync(string directory, CancellationToken cancellationToken)
+    {
+        string path = Path.Combine(directory, LockName);
+        var waited = Stopwatch.StartNew();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None);
+            }
+            catch (IOException) when (waited.Elapsed < s_lockTimeout)
+            {
+                await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+            }
+            catch (IOException ex)
+            {
+                throw new RuntimeComponentException("Another installation did not finish in time.", ex) { Kind = RuntimeComponentFailureKind.InUse };
+            }
+        }
+    }
+
+    internal static void DeleteLeftovers(string parent, ILogger logger)
+    {
+        foreach (string directory in Directory.EnumerateDirectories(parent, ".*", s_withHidden))
+        {
+            string name = Path.GetFileName(directory);
+            // What was removed is of no use to anybody. Windows keeps the library in it that was loaded then until the program ends.
+            if (name.StartsWith(RemovedPrefix, StringComparison.Ordinal)
+                || ((name.StartsWith(WorkPrefix, StringComparison.Ordinal) || name.StartsWith(OldPrefix, StringComparison.Ordinal))
+                    && Directory.GetLastWriteTimeUtc(directory) < DateTime.UtcNow - s_leftoverAge))
+            {
+                TryDelete(directory, logger);
+            }
+        }

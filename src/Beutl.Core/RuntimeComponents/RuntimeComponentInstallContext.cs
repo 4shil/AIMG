@@ -122,3 +122,128 @@ public sealed class RuntimeComponentInstallContext : IDisposable
             using var request = new HttpRequestMessage(HttpMethod.Get, download.Url);
             if (download.Accept is { } accept)
                 request.Headers.Accept.ParseAdd(accept);
+            using HttpResponseMessage response = await HttpClient
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stall.Token).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                throw new RuntimeComponentException($"The download failed with HTTP {(int)response.StatusCode} from {download.Url}.")
+                {
+                    Kind = RuntimeComponentFailureKind.ServerError,
+                    Host = host,
+                    StatusCode = response.StatusCode,
+                };
+            }
+
+            long? announced = response.Content.Headers.ContentLength;
+            if (download.Size is { } expected && announced is { } length && length != expected)
+            {
+                // The checksum belongs to another file, so there is no point in downloading this one.
+                throw Damaged($"The server announces {length} bytes for {download.Url}, but {expected} were expected.");
+            }
+
+            using IncrementalHash? hash = download.Checksum is { } checksum ? IncrementalHash.CreateHash(checksum.Algorithm) : null;
+            long? size = announced ?? download.Size;
+            ReportDownload(before, 0, size);
+            await using (Stream source = await response.Content.ReadAsStreamAsync(stall.Token).ConfigureAwait(false))
+            await using (var destination = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None, 1, useAsync: true))
+            {
+                byte[] buffer = new byte[1 << 17];
+                long done = 0;
+                long reportedAt = Stopwatch.GetTimestamp();
+                int read;
+                while ((read = await source.ReadAsync(buffer, stall.Token).ConfigureAwait(false)) > 0)
+                {
+                    stall.CancelAfter(StallTimeout);
+                    hash?.AppendData(buffer, 0, read);
+                    await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                    done += read;
+                    DownloadedBytes = before + done;
+                    if (Stopwatch.GetElapsedTime(reportedAt) > s_reportInterval)
+                    {
+                        reportedAt = Stopwatch.GetTimestamp();
+                        ReportDownload(before, done, size);
+                    }
+                }
+
+                ReportDownload(before, done, size);
+            }
+
+            // A server that does not say how much it sends can stop early without anyone noticing.
+            if (download.Size is { } whole && DownloadedBytes - before != whole)
+                throw Damaged($"{DownloadedBytes - before} bytes arrived from {download.Url}, but {whole} were expected.");
+
+            if (hash is not null)
+            {
+                // One of several files is checked while the display goes on with the next.
+                if (TotalDownloadSize is null)
+                    Report(RuntimeComponentInstallStage.Verifying);
+                byte[] actual = hash.GetHashAndReset();
+                if (!download.Checksum!.Matches(actual))
+                {
+                    throw Damaged(
+                        $"The checksum of the file from {download.Url} is {Convert.ToHexStringLower(actual)}, not the expected {download.Checksum}. The file was discarded.");
+                }
+            }
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            DownloadedBytes = before;
+            throw Stalled(ex);
+        }
+        catch (IOException ex) when (ex is HttpIOException or { InnerException: SocketException })
+        {
+            // The connection broke in the middle of the file.
+            DownloadedBytes = before;
+            throw Stalled(ex);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw new RuntimeComponentException($"{download.Url} could not be downloaded: {ex.Message}", ex)
+            {
+                Kind = RuntimeComponentFailure.IsOffline(ex) ? RuntimeComponentFailureKind.Offline : RuntimeComponentFailureKind.Other,
+                Host = host,
+            };
+        }
+        catch (RuntimeComponentException)
+        {
+            DownloadedBytes = before;
+            throw;
+        }
+
+        RuntimeComponentException Damaged(string message)
+            => new(message) { Kind = RuntimeComponentFailureKind.Damaged, Host = host };
+
+        RuntimeComponentException Stalled(Exception inner)
+            => new($"The server stopped sending {download.Url}.", inner) { Kind = RuntimeComponentFailureKind.Stalled, Host = host };
+    }
+
+    private void ReportDownload(long before, long done, long? size)
+        => _report(TotalDownloadSize is { } all
+            ? new RuntimeComponentProgress(RuntimeComponentInstallStage.Downloading, before + done, all)
+            : new RuntimeComponentProgress(RuntimeComponentInstallStage.Downloading, done, size));
+
+    /// <summary>
+    /// Unpacks a <c>.zip</c>, <c>.nupkg</c>, <c>.tar.gz</c>, <c>.tgz</c> or <c>.tar.xz</c> into a folder, which is made if it is not
+    /// there. The last one is unpacked by the <c>tar</c> of the operating system.
+    /// </summary>
+    /// <exception cref="RuntimeComponentException">The archive could not be unpacked.</exception>
+    public async Task ExtractAsync(string archivePath, string directory, CancellationToken cancellationToken)
+    {
+        if (TotalDownloadSize is null)
+            Report(RuntimeComponentInstallStage.Extracting);
+        Directory.CreateDirectory(directory);
+        string name = Path.GetFileName(archivePath);
+        try
+        {
+            if (Ends(".zip") || Ends(".nupkg"))
+            {
+                await ZipFile.ExtractToDirectoryAsync(archivePath, directory, overwriteFiles: true, cancellationToken).ConfigureAwait(false);
+            }
+            else if (Ends(".tar.gz") || Ends(".tgz"))
+            {
+                await using FileStream file = File.OpenRead(archivePath);
+                await using var tar = new GZipStream(file, CompressionMode.Decompress);
+                await TarFile.ExtractToDirectoryAsync(tar, directory, overwriteFiles: true, cancellationToken).ConfigureAwait(false);
+            }
+            else if (Ends(".tar.xz"))
+            {

@@ -12,3 +12,17 @@ public sealed record RuntimeComponentDownload(string Url)
     /// <summary>The checksum of the file, where it is known. A file with another one is refused.</summary>
     public RuntimeComponentChecksum? Checksum { get; init; }
 
+    /// <summary>The media type to ask the server for, where it has more than one to give.</summary>
+    public string? Accept { get; init; }
+
+    /// <summary>Where else the same file is, for when it cannot be had here.</summary>
+    public RuntimeComponentDownload? Fallback { get; init; }
+}
+
+/// <summary>The checksum that a downloaded file must have.</summary>
+public sealed class RuntimeComponentChecksum
+{
+    private readonly byte[] _value;
+
+    private RuntimeComponentChecksum(HashAlgorithmName algorithm, byte[] value)
+    {
