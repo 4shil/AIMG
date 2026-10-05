@@ -20,3 +20,26 @@ public static class Property
         params ValidationAttribute[] validationAttributes)
     {
         var validator = validationAttributes.Length > 0
+            ? new MultipleValidator<T>(PropertyValidators.FromAttributes<T>(validationAttributes))
+            : null;
+
+        return CreateExpression(defaultValue, validator);
+    }
+
+    /// <summary>
+    /// Creates a property that takes no expression, for a value that has no meaning that varies with time,
+    /// such as one that lays out a structure once.
+    /// </summary>
+    public static IProperty<T> CreateValue<T>(
+        T defaultValue = default(T)!,
+        IValidator<T>? validator = null)
+    {
+        return new ValueOnlyProperty<T>(defaultValue, validator);
+    }
+
+    /// <inheritdoc cref="CreateValue{T}(T, IValidator{T})"/>
+    public static IProperty<T> CreateValue<T>(
+        T defaultValue,
+        params ValidationAttribute[] validationAttributes)
+    {
+        var validator = validationAttributes.Length > 0

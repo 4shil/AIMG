@@ -17,3 +17,23 @@ internal static class PropertyValidators
     {
         switch (att)
         {
+            case RangeAttribute rangeAttribute:
+                Type propType = typeof(T);
+                Type[] interfaces = propType.GetInterfaces();
+                if (propType.IsValueType)
+                {
+                    if (interfaces.Any(x => x.IsGenericType && x.GetGenericTypeDefinition() == typeof(INumber<>))
+                        && interfaces.Any(x => x.IsGenericType && x.GetGenericTypeDefinition() == typeof(IMinMaxValue<>)))
+                    {
+                        Type validatorType = typeof(RangeDataAnnotationValidater<>).MakeGenericType(propType);
+                        if (Activator.CreateInstance(validatorType, rangeAttribute) is IValidator<T> validator)
+                        {
+                            return validator;
+                        }
+                    }
+                    else if (interfaces.FirstOrDefault(x => x.IsGenericType && x.GetGenericTypeDefinition() == typeof(ITupleConvertible<,>)) is { } interfaceType)
+                    {
+                        Type validatorType = typeof(TupleRangeDataAnnotationValidater<,>);
+                        validatorType = validatorType.MakeGenericType(interfaceType.GetGenericArguments());
+                        if (Activator.CreateInstance(validatorType, rangeAttribute) is IValidator<T> validator)
+                        {
