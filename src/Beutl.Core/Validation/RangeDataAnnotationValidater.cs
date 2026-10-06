@@ -20,3 +20,25 @@ public sealed class RangeDataAnnotationValidater<TNumber> : RangeValidator<TNumb
             Minimum = TNumber.CreateTruncating((double)attribute.Minimum);
         }
         else if (Attribute.OperandType == typeof(int))
+        {
+            Maximum = TNumber.CreateTruncating((int)attribute.Maximum);
+            Minimum = TNumber.CreateTruncating((int)attribute.Minimum);
+        }
+        else if (Attribute.OperandType == typeof(TNumber)
+            && Attribute.Maximum is string maximumStr
+            && Attribute.Minimum is string minimumStr)
+        {
+            TypeConverter converter = TypeDescriptor.GetConverter(Attribute.OperandType);
+            Maximum = (TNumber)converter.ConvertFromInvariantString(maximumStr)!;
+            Minimum = (TNumber)converter.ConvertFromInvariantString(minimumStr)!;
+        }
+    }
+
+    public RangeAttribute? Attribute { get; set; }
+
+    public override bool TryCoerce(ValidationContext context, ref TNumber value)
+    {
+        switch ((Attribute?.MaximumIsExclusive, Attribute?.MinimumIsExclusive))
+        {
+            case (true, true):
+                return false;

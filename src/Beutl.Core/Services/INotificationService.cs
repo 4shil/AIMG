@@ -48,3 +48,53 @@ public sealed class NotificationService(INotificationServiceHandler? handler = n
         }
         catch (Exception e)
         {
+            Logger.LogError(
+                e,
+                "Notification handler failed (Type={Type}, Title={Title})",
+                notification.Type, notification.Title);
+            ReportShowFailure();
+        }
+    }
+}
+
+public static class NotificationServiceExtensions
+{
+    public static void Show(this INotificationService notifications, string title, string message,
+        NotificationType type = NotificationType.Information,
+        TimeSpan? expiration = null,
+        Action? onClose = null,
+        IReadOnlyList<NotificationAction>? actions = null,
+        bool isClosable = true,
+        Action? onShowFailed = null)
+    {
+        notifications.Show(new Notification(
+            title, message, type,
+            expiration, onClose, actions, isClosable, onShowFailed));
+    }
+
+    public static void ShowInformation(this INotificationService notifications, string title, string message,
+        TimeSpan? expiration = null,
+        Action? onClose = null,
+        IReadOnlyList<NotificationAction>? actions = null,
+        bool isClosable = true,
+        Action? onShowFailed = null)
+    {
+        notifications.Show(title, message, NotificationType.Information, expiration, onClose, actions, isClosable, onShowFailed);
+    }
+
+    public static void ShowSuccess(this INotificationService notifications, string title, string message,
+        TimeSpan? expiration = null,
+        Action? onClose = null,
+        IReadOnlyList<NotificationAction>? actions = null,
+        bool isClosable = true,
+        Action? onShowFailed = null)
+    {
+        notifications.Show(title, message, NotificationType.Success, expiration, onClose, actions, isClosable, onShowFailed);
+    }
+
+    public static void ShowWarning(this INotificationService notifications, string title, string message,
+        TimeSpan? expiration = null,
+        Action? onClose = null,
+        IReadOnlyList<NotificationAction>? actions = null,
+        bool isClosable = true,
+        Action? onShowFailed = null)
