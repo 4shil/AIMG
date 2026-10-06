@@ -9,3 +9,14 @@ namespace Beutl.Extensibility;
 /// software of Beutl itself, where users install, update and remove it, and the title bar shows its installation.
 /// </summary>
 /// <remarks>
+/// What needs the software asks its <see cref="RuntimeComponentInstaller"/> for it, which <see cref="RuntimeComponentManager.Find"/>
+/// gives. The manager is one of the services of the host.
+/// </remarks>
+public abstract class RuntimeComponentExtension : Extension
+{
+    private readonly ConditionalWeakTable<IExtensionContext, RuntimeComponent> _components = new();
+
+    /// <summary>Creates the software for a host that loads the extension.</summary>
+    public abstract RuntimeComponent GetComponent();
+
+    public override void Load(IExtensionContext context)

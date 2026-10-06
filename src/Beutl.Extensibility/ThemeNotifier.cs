@@ -17,3 +17,23 @@ public static class ThemeNotifier
     private static readonly ILogger s_logger = Log.CreateLogger(nameof(ThemeNotifier));
 
     public static void NotifyApplied(ThemeDescriptor descriptor, ThemeExtension? extension, Color? accent = null)
+    {
+        Notify(descriptor, extension, "ThemeExtension.OnApplied for '{Id}' threw; continuing.",
+            e => e.OnApplied(new ThemeApplyContext { Descriptor = descriptor, Accent = accent }));
+    }
+
+    public static void NotifyAccentChanged(ThemeDescriptor descriptor, ThemeExtension? extension, Color? accent)
+    {
+        Notify(descriptor, extension, "ThemeExtension.OnAccentChanged for '{Id}' threw; continuing.",
+            e => e.OnAccentChanged(new ThemeApplyContext { Descriptor = descriptor, Accent = accent }));
+    }
+
+    public static void NotifyReverted(ThemeDescriptor descriptor, ThemeExtension? extension)
+    {
+        Notify(descriptor, extension, "ThemeExtension.OnReverted for '{Id}' threw; continuing.",
+            e => e.OnReverted());
+    }
+
+    // Each caller passes its own message template, keeping one constant template per callback.
+    private static void Notify(
+        ThemeDescriptor descriptor,
