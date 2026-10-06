@@ -94,3 +94,52 @@
           "description": "List of targets to be invoked. Default is '{default_target}'",
           "items": {
             "$ref": "#/definitions/ExecutableTarget"
+          }
+        },
+        "Verbosity": {
+          "description": "Logging verbosity during build execution. Default is 'Normal'",
+          "$ref": "#/definitions/Verbosity"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "properties": {
+        "AssemblyVersion": {
+          "type": "string"
+        },
+        "Configuration": {
+          "type": "string",
+          "enum": [
+            "Debug",
+            "Release"
+          ]
+        },
+        "InformationalVersion": {
+          "type": "string"
+        },
+        "Runtime": {
+          "type": "string",
+          "enum": [
+            "linux_arm64",
+            "linux_x64",
+            "osx_arm64",
+            "osx_x64",
+            "win_arm64",
+            "win_x64"
+          ]
+        },
+        "SelfContained": {
+          "type": "boolean"
+        },
+        "Version": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "$ref": "#/definitions/NukeBuild"
+    }
+  ]
+}
