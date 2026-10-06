@@ -12,3 +12,18 @@ namespace Beutl.Extensibility;
 /// </summary>
 public static partial class ContextCommandInput
 {
+    /// <summary>
+    /// Marks a control and its descendants as a text-entry surface. Context command handlers use
+    /// <see cref="IsFromTextInput(KeyEventArgs?)"/> to skip plain-key gestures whose source lies inside it.
+    /// <see cref="TextBox"/> is always treated as text input; use this for custom editors such as a terminal.
+    /// </summary>
+    [GeneratedAttachedProperty]
+    public static partial bool GetIsTextInput(Visual element);
+
+    /// <summary>
+    /// Returns <see langword="true"/> when the key event originates from a control that accepts typed text:
+    /// a <see cref="TextBox"/>, or any control at or below one marked with <see cref="IsTextInputProperty"/>.
+    /// </summary>
+    public static bool IsFromTextInput(KeyEventArgs? args)
+    {
+        if (args?.Source is not Visual source)

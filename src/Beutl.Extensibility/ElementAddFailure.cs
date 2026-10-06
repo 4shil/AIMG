@@ -17,3 +17,22 @@ public readonly struct ElementAddFailureId : IEquatable<ElementAddFailureId>
 
     public override bool Equals(object? obj)
         => obj is ElementAddFailureId other && Equals(other);
+
+    public override int GetHashCode() => StringComparer.Ordinal.GetHashCode(Value);
+
+    public override string ToString() => Value;
+
+    public static bool operator ==(ElementAddFailureId left, ElementAddFailureId right)
+        => left.Equals(right);
+
+    public static bool operator !=(ElementAddFailureId left, ElementAddFailureId right)
+        => !left.Equals(right);
+}
+
+/// <summary>
+/// Base type for failures returned by the element-add pipeline. Source handlers may expose
+/// their own typed failures with an open identifier.
+/// </summary>
+public abstract record ElementAddFailure
+{
+    protected ElementAddFailure(
