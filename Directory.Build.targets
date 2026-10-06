@@ -54,3 +54,32 @@
   <!-- Aigamo.ResXGenerator reference, opted into with <UseResXGenerator>true</UseResXGenerator>. -->
   <ItemGroup Condition="'$(UseResXGenerator)' == 'true'">
     <PackageReference Include="Aigamo.ResXGenerator">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <!-- Beutl.Analyzers for the src and test projects without the generator as an analyzer, which carries the same warnings.
+       Build-only, so packages do not carry it, and left out of the library query of build/BeutlLibraries.proj. -->
+  <PropertyGroup>
+    <_BeutlTakesAnalyzers Condition="'$(IsRoslynComponent)' != 'true' and '$(BeutlLibraryQuery)' != 'true' and ($(MSBuildProjectDirectory.StartsWith('$(MSBuildThisFileDirectory)src')) or $(MSBuildProjectDirectory.StartsWith('$(MSBuildThisFileDirectory)tests')))">true</_BeutlTakesAnalyzers>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(_BeutlTakesAnalyzers)' == 'true' and '@(ProjectReference->WithMetadataValue('Filename', 'Beutl.Engine.SourceGenerators')->WithMetadataValue('OutputItemType', 'Analyzer'))' == ''">
+    <ProjectReference Include="$(MSBuildThisFileDirectory)src/Beutl.Analyzers/Beutl.Analyzers.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!-- APIs code under src must not call; tests still may, to test them. Build-only, so packages do not carry it. -->
+  <PropertyGroup>
+    <_BeutlBansApis>$(MSBuildProjectDirectory.StartsWith('$(MSBuildThisFileDirectory)src'))</_BeutlBansApis>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(_BeutlBansApis)' == 'true'">
+    <WarningsAsErrors>$(WarningsAsErrors);RS0030</WarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(_BeutlBansApis)' == 'true'">
+    <PackageReference Include="Microsoft.CodeAnalysis.BannedApiAnalyzers">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+    <AdditionalFiles Include="$(MSBuildThisFileDirectory)build/BannedSymbols.txt" />
+  </ItemGroup>
+</Project>
