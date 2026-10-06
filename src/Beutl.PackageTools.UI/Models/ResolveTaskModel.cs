@@ -27,3 +27,32 @@ public class ResolveTaskModel : NuGet.Common.LoggerBase, ITaskStepModel
     public ReactiveProperty<bool> IsRunning { get; } = new();
 
     public ReactiveProperty<bool> Succeeded { get; } = new();
+
+    public ReactiveProperty<bool> Failed { get; } = new();
+
+    public async Task<bool> Run(CancellationToken token)
+    {
+        PackageInstaller installer = _app.GetResource<PackageInstaller>();
+        IsRunning.Value = true;
+        _logger.LogInformation("Starting dependency resolution.");
+
+        try
+        {
+            IsProgressBarVisible.Value = true;
+
+            await installer.ResolveDependencies(_context, this, token);
+            Succeeded.Value = true;
+            _logger.LogInformation("Dependency resolution succeeded.");
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            ErrorMessage.Value = Strings.Operation_canceled;
+            Failed.Value = true;
+            _logger.LogWarning("Dependency resolution was canceled.");
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "An exception occurred while resolving dependencies.");
+            ErrorMessage.Value = ex.Message;

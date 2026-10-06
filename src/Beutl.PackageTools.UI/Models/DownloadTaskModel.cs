@@ -50,3 +50,56 @@ public class DownloadTaskModel : ITaskStepModel
     }
 
     public async Task<bool> Run(CancellationToken token)
+    {
+        PackageInstaller installer = _app.GetResource<PackageInstaller>();
+        DiscoverService discover = _app.GetResource<DiscoverService>();
+        IsRunning.Value = true;
+        _logger.LogInformation("Download task started for package {PackageId} version {Version}.", _model.Id, _model.Version);
+
+        try
+        {
+            if (!_model.IsRemote || Conflict)
+            {
+                if (_model.IsRemote && !PreferLocalSourceAnswer.Value.Value.HasValue)
+                {
+                    _logger.LogInformation("Waiting for user input to resolve conflict for package {PackageId}.", _model.Id);
+                }
+
+                if (!_model.IsRemote || await PreferLocalSourceAnswer.WaitAsync(token))
+                {
+                    if (!_model.AllowUnsupportedVersion)
+                    {
+                        using var stream = File.OpenRead(Helper.GetNupkgFilePath(_model.Id, _model.Version.ToString()));
+                        LocalPackage? local = Helper.ReadLocalPackageFromNupkgFile(stream);
+                        if (!PackageCompatibility.SupportsCurrentBeutlVersion(local?.TargetVersion))
+                            return UnsupportedVersion();
+                    }
+
+                    DownloadSkipped.Value = true;
+                    Context = installer.PrepareForInstall(_model.Id, _model.Version.ToString(), true, token);
+                    Succeeded.Value = true;
+                    _logger.LogInformation("Download skipped for package {PackageId} version {Version}.", _model.Id, _model.Version);
+                    return true;
+                }
+            }
+
+            IsProgressBarVisible.Value = true;
+            Progress.IsIndeterminate.Value = true;
+
+            Package package = await discover.GetPackage(_model.Id, token);
+            Release release = await package.GetReleaseAsync(_model.Version.ToString(), token);
+            if (!_model.AllowUnsupportedVersion && !release.CanInstall())
+                return UnsupportedVersion();
+
+            Context = await installer.PrepareForInstall(release, true, token);
+            DownloadMessage.Value = string.Format(Strings.Downloading_XXX, _model.DisplayName);
+            _logger.LogInformation("Downloading package file {PackageFileName}.", PackageFileName);
+            await installer.DownloadPackageFile(Context, Progress, token);
+            DownloadMessage.Value = string.Format(Strings.Downloaded_XXX, _model.DisplayName);
+            _logger.LogInformation("Downloaded package file {PackageFileName}.", PackageFileName);
+
+            Succeeded.Value = true;
+            return true;
+        }
+        catch (ApiException apiEx)
+        {
