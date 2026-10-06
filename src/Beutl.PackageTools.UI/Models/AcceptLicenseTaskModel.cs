@@ -39,3 +39,44 @@ public class AcceptLicenseTaskModel : ITaskStepModel
     {
         _app = app;
         _context = context;
+        _acceptedLicenseManager = _app.GetResource<AcceptedLicenseManager>();
+
+        var licensesRequiringApproval = _context.LicensesRequiringApproval
+            .Where(x => !_acceptedLicenseManager.Accepted.ContainsKey(x.Item1))
+            .Select(x => new LicenseItem(x.Item1, x.Item2))
+            .ToArray();
+        if (licensesRequiringApproval.Length > 0)
+        {
+            Licenses.Value = licensesRequiringApproval;
+            RequireAccept.Value = true;
+        }
+    }
+
+    public ReactiveProperty<bool> ShowDetails { get; } = new(false);
+
+    public ReactiveProperty<bool> RequireAccept { get; } = new();
+
+    public ReactiveProperty<LicenseItem[]?> Licenses { get; } = new();
+
+    public ReactiveProperty<bool> IsRunning { get; } = new();
+
+    public UserAnswer AcceptAnswer { get; } = new();
+
+    public ReactiveProperty<bool> Succeeded { get; } = new();
+
+    public ReactiveProperty<bool> Failed { get; } = new();
+
+    public void AcceptAll(bool value)
+    {
+        AcceptAnswer.Answer(value);
+        _logger.LogInformation("User accepted all licenses: {Accepted}", value);
+    }
+
+    public async Task<bool> Run(CancellationToken token)
+    {
+        _logger.LogInformation("License acceptance task started.");
+        IsRunning.Value = true;
+
+        try
+        {
+            if (RequireAccept.Value)
