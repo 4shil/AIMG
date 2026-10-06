@@ -65,3 +65,70 @@ internal static class ModelSceneItems
             float constant = modelLight.Attenuation.X;
             float linear = modelLight.Attenuation.Y;
             float quadratic = modelLight.Attenuation.Z;
+            float attenuation = constant + linear * d + quadratic * d * d;
+            if (!float.IsFinite(attenuation) || attenuation <= 0f)
+            {
+                constant = 1f;
+                linear = 0f;
+                quadratic = 0f;
+                attenuation = 1f;
+            }
+
+            float maxComponent = MathF.Max(modelLight.Color.X, MathF.Max(modelLight.Color.Y, modelLight.Color.Z));
+            bool hasColor = float.IsFinite(maxComponent) && maxComponent > 0f;
+            float brightness = hasColor
+                ? modelLight.Type == LightType.Directional
+                    ? maxComponent
+                    : maxComponent / attenuation
+                : 0f;
+            if (!float.IsFinite(brightness)) brightness = 0f;
+
+            Vector3 direction = NormalizeOrKeep(Vector3.TransformNormal(modelLight.Direction, world));
+            Light3D light = modelLight.Type switch
+            {
+                LightType.Directional => new DirectionalLight3D { Direction = { Value = direction } },
+                LightType.Point => new PointLight3D { Position = { Value = position } },
+                _ => new SpotLight3D
+                {
+                    Position = { Value = position },
+                    Direction = { Value = direction },
+                    InnerConeAngle = { Value = modelLight.InnerConeAngle },
+                    OuterConeAngle = { Value = modelLight.OuterConeAngle },
+                },
+            };
+
+            if (!string.IsNullOrWhiteSpace(modelLight.Name)) light.Name.Value = modelLight.Name;
+            light.Color.Value = hasColor ? ToColor(modelLight.Color / maxComponent) : Colors.Black;
+
+            float constantAttenuation = constant / attenuation;
+            float linearAttenuation = linear / (attenuation * scale);
+            float quadraticAttenuation = quadratic / (attenuation * scale * scale);
+            float range = modelLight.Range is { } fileRange
+                ? fileRange * scale
+                : MathF.Max(5000f, 2f * (Vector3.Distance(position, center) + radius));
+            switch (light)
+            {
+                case PointLight3D point:
+                    point.ConstantAttenuation.Value = constantAttenuation;
+                    point.LinearAttenuation.Value = linearAttenuation;
+                    point.QuadraticAttenuation.Value = quadraticAttenuation;
+                    point.Range.Value = range;
+                    break;
+                case SpotLight3D spot:
+                    spot.ConstantAttenuation.Value = constantAttenuation;
+                    spot.LinearAttenuation.Value = linearAttenuation;
+                    spot.QuadraticAttenuation.Value = quadraticAttenuation;
+                    spot.Range.Value = range;
+                    break;
+            }
+
+            items.Add((brightness, light));
+        }
+
+        float maxBrightness = 0f;
+        foreach (var item in items)
+            maxBrightness = MathF.Max(maxBrightness, item.Brightness);
+        foreach (var (brightness, light) in items)
+            light.Intensity.Value = maxBrightness > 0f ? brightness / maxBrightness : 0f;
+
+        return items.OrderByDescending(item => item.Brightness).Select(item => item.Light).ToList();
