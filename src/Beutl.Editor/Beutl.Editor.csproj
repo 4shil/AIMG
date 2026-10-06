@@ -12,3 +12,18 @@
         <InternalsVisibleTo Include="Beutl" />
     <InternalsVisibleTo Include="AIMG" />
         <InternalsVisibleTo Include="Beutl.AgentToolkit" />
+        <InternalsVisibleTo Include="Beutl.AgentToolkit.Tests" />
+        <InternalsVisibleTo Include="Beutl.Editor.Components" />
+        <InternalsVisibleTo Include="Beutl.E2ETests" />
+        <InternalsVisibleTo Include="Beutl.HeadlessUITests" />
+        <InternalsVisibleTo Include="Beutl.Html.Tests" />
+        <InternalsVisibleTo Include="Beutl.UnitTests" />
+        <InternalsVisibleTo Include="DynamicProxyGenAssembly2" />
+    </ItemGroup>
+
+    <ItemGroup>
+      <ProjectReference Include="..\Beutl.Configuration\Beutl.Configuration.csproj" />
+      <ProjectReference Include="..\Beutl.Core\Beutl.Core.csproj" />
+      <ProjectReference Include="..\Beutl.Engine\Beutl.Engine.csproj" />
+      <ProjectReference Include="..\Beutl.Api\Beutl.Api.csproj" />
+      <ProjectReference Include="..\Beutl.Extensibility\Beutl.Extensibility.csproj" />

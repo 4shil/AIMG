@@ -16,3 +16,21 @@ public sealed class TupleRangeDataAnnotationValidater<TTuple, TNumber> : RangeVa
         Attribute = attribute;
         if (Attribute.OperandType == typeof(TTuple)
             && Attribute.Maximum is string maximumStr
+            && Attribute.Minimum is string minimumStr)
+        {
+            TypeConverter converter = TypeDescriptor.GetConverter(Attribute.OperandType);
+            Maximum = (TTuple)converter.ConvertFromInvariantString(maximumStr)!;
+            Minimum = (TTuple)converter.ConvertFromInvariantString(minimumStr)!;
+        }
+    }
+
+    public RangeAttribute? Attribute { get; set; }
+
+    public override bool TryCoerce(ValidationContext context, ref TTuple value)
+    {
+        int length = TTuple.TupleLength;
+        Span<TNumber> max = stackalloc TNumber[length];
+        Span<TNumber> min = stackalloc TNumber[length];
+        Span<TNumber> tuple = stackalloc TNumber[length];
+
+        TTuple.ConvertTo(Maximum, max);
