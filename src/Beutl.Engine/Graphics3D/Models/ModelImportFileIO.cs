@@ -51,3 +51,56 @@ internal sealed unsafe class ModelImportFileIO : IDisposable
             {
                 UserData = (byte*)GCHandle.ToIntPtr(handle),
                 ReadProc = (delegate* unmanaged[Cdecl]<AssimpFile*, byte*, nuint, nuint, nuint>)&Read,
+                WriteProc = (delegate* unmanaged[Cdecl]<AssimpFile*, byte*, nuint, nuint, nuint>)&Write,
+                TellProc = (delegate* unmanaged[Cdecl]<AssimpFile*, nuint>)&Tell,
+                FileSizeProc = (delegate* unmanaged[Cdecl]<AssimpFile*, nuint>)&Size,
+                SeekProc = (delegate* unmanaged[Cdecl]<AssimpFile*, nuint, Origin, Return>)&Seek,
+                FlushProc = (delegate* unmanaged[Cdecl]<AssimpFile*, void>)&Flush,
+            };
+            owner.Paths.Add(path);
+            owner._openFiles.Add((nint)file, (stream, handle));
+            return file;
+        }
+        catch (Exception ex)
+        {
+            if ((ex is FileNotFoundException or DirectoryNotFoundException) && path != null)
+                owner?.MissingPaths.Add(path);
+            try { stream?.Dispose(); }
+            catch { }
+            if (handle.IsAllocated) handle.Free();
+            NativeMemory.Free(file);
+            return null;
+        }
+    }
+
+    private static FileStream Stream(AssimpFile* file)
+        => (FileStream)GCHandle.FromIntPtr((nint)file->UserData).Target!;
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static nuint Read(AssimpFile* file, byte* buffer, nuint size, nuint count)
+    {
+        if (size == 0) return 0;
+        nuint read = 0;
+        try
+        {
+            nuint length = checked(size * count);
+            FileStream stream = Stream(file);
+            while (read < length)
+            {
+                int chunk = (int)Math.Min(length - read, (nuint)int.MaxValue);
+                int bytes = stream.Read(new Span<byte>(buffer + read, chunk));
+                if (bytes == 0) break;
+                read += (nuint)bytes;
+            }
+        }
+        catch { }
+        return read / size;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static nuint Write(AssimpFile* file, byte* buffer, nuint size, nuint count) => 0;
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static nuint Tell(AssimpFile* file)
+    {
+        try { return (nuint)Stream(file).Position; }

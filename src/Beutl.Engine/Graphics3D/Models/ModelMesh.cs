@@ -20,3 +20,25 @@ public sealed partial class ModelMesh : Mesh
     // The vertices are in the space of the object. Otherwise the transforms of the file are baked into them, as in
     // projects saved before the nodes were imported.
     internal bool IsLocal { get; set; }
+
+    public override void Serialize(ICoreSerializationContext context)
+    {
+        base.Serialize(context);
+        if (SourceChildId != Guid.Empty)
+        {
+            context.SetValue(nameof(SourceChildId), SourceChildId);
+            context.SetValue(nameof(SourceMeshIndex), SourceMeshIndex);
+            if (SourceNode != null)
+                context.SetValue(nameof(SourceNode), SourceNode);
+        }
+        if (IsLocal)
+            context.SetValue(nameof(IsLocal), IsLocal);
+    }
+
+    public override void Deserialize(ICoreSerializationContext context)
+    {
+        base.Deserialize(context);
+        SourceChildId = context.GetValue<Guid>(nameof(SourceChildId));
+        SourceMeshIndex = context.GetValue<Optional<int>>(nameof(SourceMeshIndex)).GetValueOrDefault(-1);
+        SourceNode = context.GetValue<string?>(nameof(SourceNode));
+        IsLocal = context.GetValue<Optional<bool>>(nameof(IsLocal)).GetValueOrDefault(false);
