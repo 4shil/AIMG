@@ -26,3 +26,32 @@ public sealed class McpToolDefinition
     public McpToolDefinition(string name, string description, JsonElement? inputSchema = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(description);
+        if (!IsValidName(name))
+        {
+            throw new ArgumentException(
+                $"'{name}' is not a valid MCP tool name. Use 1 to {MaxNameLength} ASCII letters, digits, '_', '-', or '.'.",
+                nameof(name));
+        }
+
+        JsonElement schema = inputSchema ?? s_emptyObjectSchema;
+        if (schema.ValueKind != JsonValueKind.Object
+            || !schema.TryGetProperty("type", out JsonElement type)
+            || type.ValueKind != JsonValueKind.String
+            || !type.ValueEquals("object"))
+        {
+            throw new ArgumentException(
+                "An MCP tool input schema must be a JSON object with \"type\": \"object\".",
+                nameof(inputSchema));
+        }
+
+        Name = name;
+        Description = description;
+        InputSchema = schema.Clone();
+    }
+
+    public string Name { get; }
+
+    public string Description { get; }
+
+    public JsonElement InputSchema { get; }
+

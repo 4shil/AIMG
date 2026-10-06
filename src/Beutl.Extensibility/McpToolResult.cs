@@ -28,3 +28,34 @@ public sealed class McpToolResult
         StructuredContent = structuredContent?.Clone();
         IsError = isError;
     }
+
+    public IReadOnlyList<McpToolContent> Content { get; }
+
+    public JsonElement? StructuredContent { get; }
+
+    public bool IsError { get; }
+
+    public static McpToolResult Text(string text) => new([new McpTextContent(text)]);
+
+    /// <summary>
+    /// Returns <paramref name="value"/> as text and, when it is a JSON object, also as structured
+    /// content.
+    /// </summary>
+    public static McpToolResult Json(JsonElement value)
+        => new(
+            // The text block is read by the agent and the user, so it keeps non-ASCII text as it is.
+            [new McpTextContent(ReadableJsonEncoder.Write(value))],
+            value.ValueKind == JsonValueKind.Object ? value : null);
+
+    public static McpToolResult Image(ReadOnlyMemory<byte> data, string mimeType)
+        => new([new McpImageContent(data, mimeType)]);
+
+    public static McpToolResult Error(string message) => new([new McpTextContent(message)], isError: true);
+}
+
+/// <summary>One content block of an <see cref="McpToolResult"/>.</summary>
+public abstract class McpToolContent
+{
+    private protected McpToolContent()
+    {
+    }
