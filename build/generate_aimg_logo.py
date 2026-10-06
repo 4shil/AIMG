@@ -59,3 +59,34 @@ def draw_mark(size: int, *, light: bool) -> Image.Image:
     return image
 
 
+def save_png(image: Image.Image, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(path, format="PNG")
+
+
+def main() -> None:
+    dark_256 = draw_mark(256, light=False)
+    light_256 = draw_mark(256, light=True)
+    dark_512 = draw_mark(512, light=False)
+    light_512 = draw_mark(512, light=True)
+
+    save_png(dark_512, LOGO_DIR / "logo.png")
+    save_png(light_512, LOGO_DIR / "logo-light.png")
+    save_png(dark_512, LOGO_DIR / "rounded-logo.png")
+    save_png(light_512, LOGO_DIR / "rounded-logo-light.png")
+    save_png(dark_256, LOGO_DIR / "aimg-logo-256.png")
+    save_png(light_256, LOGO_DIR / "aimg-logo-light-256.png")
+
+    save_png(dark_512, CONTROL_DIR / "logo.png")
+    save_png(light_512, CONTROL_DIR / "logo-light.png")
+
+    ico_sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
+    dark_256.save(LOGO_DIR / "logo.ico", format="ICO", sizes=ico_sizes)
+    light_256.save(LOGO_DIR / "logo-light.ico", format="ICO", sizes=ico_sizes)
+    dark_256.save(CONTROL_DIR / "logo.ico", format="ICO", sizes=ico_sizes)
+    light_256.save(CONTROL_DIR / "logo-light.ico", format="ICO", sizes=ico_sizes)
+    print("Wrote AIMG logo assets")
+
+
+if __name__ == "__main__":
+    main()

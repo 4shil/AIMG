@@ -252,3 +252,130 @@ def find_libnode(directory):
     libraries = list(restored.glob("runtimes/*/native/libnode.*"))
     if len(libraries) != 1:
         raise Failure(f"{restored} has no libnode; run the check on the machine that built the output.")
+    if (restored / f"{name}.{version}.nupkg.sha512").read_text(encoding="utf-8").strip() != checksum:
+        raise Failure(f"{LIBNODE_PACKAGE} has another checksum than {restored}.")
+    return libraries[0]
+
+
+def nuget_packages():
+    """Returns the folder that NuGet restores packages to, which a NuGet.Config can move."""
+    if folder := os.environ.get("NUGET_PACKAGES"):
+        return Path(folder)
+    try:
+        listed = subprocess.run(["dotnet", "nuget", "locals", "global-packages", "--list"],
+                                capture_output=True, text=True, timeout=60, check=True).stdout
+        return Path(listed.split("global-packages:", 1)[1].strip())
+    except (OSError, subprocess.SubprocessError, IndexError) as error:
+        raise Failure(f"dotnet did not say where NuGet keeps its packages: {error!r}")
+
+
+def check_agent_worker(path, home, timeout):
+    """Checks that the agent worker loads Node.js, answers ping, and shuts down cleanly."""
+    arguments = ["--libnode", str(find_libnode(path.parent))]
+    return check_rpc_helper(path, home, timeout, AGENT_WORKER, PING, check_ping_response, arguments=arguments, shutdown=SHUTDOWN)
+
+
+def check_rpc_helper(path, home, timeout, helper, request, check_response, *, arguments=(), shutdown=None):
+    grace = min(SHUTDOWN_SECONDS, timeout)
+    method = request["method"]
+    with tempfile.TemporaryFile() as stderr:
+        try:
+            process = subprocess.Popen(
+                [str(path), *arguments], env=helper_environment(home), cwd=home,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
+        except OSError as error:
+            raise Failure(f"{helper} could not be started: {error}")
+        lines = queue.Queue()
+        reader = threading.Thread(target=forward_lines, args=(process.stdout, lines), daemon=True)
+        reader.start()
+        try:
+            summary = check_response(request_response(process, lines, helper, request, timeout, grace,
+                                                       strict=shutdown is not None))
+            if shutdown is not None:
+                response = request_response(process, lines, helper, shutdown, grace, grace, strict=True)
+                if "error" in response or response["result"] is not None:
+                    raise Failure(f"{helper} did not acknowledge shutdown: {json.dumps(response)[:500]}")
+            close_stdin(process)
+            try:
+                code = process.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                raise Failure(f"{helper} answered {method} but did not exit within {grace:g} s "
+                              "after its stdin closed.")
+            if code != 0:
+                raise Failure(f"{helper} answered {method} but {describe_exit(code)} after its stdin closed.")
+            # What it wrote after the answer, up to its exit, reaches the client as well.
+            reader.join(grace)
+            if shutdown is not None and reader.is_alive():
+                raise Failure(f"{helper} did not close stdout after shutdown.")
+            while True:
+                try:
+                    line = lines.get_nowait()
+                except queue.Empty:
+                    break
+                if line is None:
+                    break
+                message = parse_message(line, helper)
+                if shutdown is not None:
+                    raise Failure(f"{helper} wrote an unexpected JSON-RPC message after shutdown: "
+                                  f"{json.dumps(message)[:500]}")
+            return summary
+        except Failure as failure:
+            close_stdin(process)
+            try:
+                process.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                process.kill()
+            stderr.seek(0)
+            failure.output = stderr.read().decode("utf-8", "replace")
+            raise
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            close_stdin(process)
+            reader.join(grace)
+            if not reader.is_alive():  # A child of the host could still hold stdout open.
+                process.stdout.close()
+
+
+def print_output(output):
+    # Indented so that no line of the helper's output reads as a workflow command.
+    for line in output.splitlines()[-200:]:
+        print(f"    {line}")
+
+
+def main(arguments=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--timeout", type=float, default=60,
+                        help="seconds each helper may take to exit or to answer (default: 60)")
+    parser.add_argument("directory", type=Path, help="publish output that holds the helpers, e.g. output/Beutl")
+    args = parser.parse_args(arguments)
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+
+    directory = args.directory.resolve()
+    missing = [name for name in (WORKER, CEF_WORKER, MCP_HOST, AGENT_WORKER) if not executable(directory, name).is_file()]
+    if missing:
+        print(f"::error::{args.directory} has no {' or '.join(missing)}; expected the publish output.")
+        parser.exit(1)
+
+    failures = 0
+    checks = [(check_worker, executable(directory, WORKER)), (check_cef_worker, executable(directory, CEF_WORKER)),
+              (check_mcp_host, executable(directory, MCP_HOST)),
+              (check_agent_worker, executable(directory, AGENT_WORKER))]
+    for check, path in checks:
+        # Each helper gets a profile of its own, empty as on a first start.
+        with tempfile.TemporaryDirectory(prefix="beutl-home-") as home:
+            try:
+                print(check(path, Path(home), args.timeout))
+            except Failure as failure:
+                failures += 1
+                print(f"::error::{failure}")
+                print_output(failure.output)
+    if failures:
+        sys.stdout.flush()  # Keep the summary on stderr after the report above.
+        parser.exit(1, f"{failures} of {len(checks)} helpers did not come up from {args.directory}.\n")
+
+
+if __name__ == "__main__":
+    main()

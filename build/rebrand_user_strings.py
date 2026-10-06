@@ -45,3 +45,27 @@ def rebrand_value(text: str) -> str:
     return protected
 
 
+def process(path: Path) -> bool:
+    original = path.read_text(encoding="utf-8")
+
+    def replace(match: re.Match[str]) -> str:
+        return match.group(1) + rebrand_value(match.group(2)) + match.group(3)
+
+    updated = VALUE_RE.sub(replace, original)
+    if updated != original:
+        path.write_text(updated, encoding="utf-8")
+        return True
+    return False
+
+
+def main() -> None:
+    changed = 0
+    for path in sorted(LANG.glob("*.resx")):
+        if process(path):
+            changed += 1
+            print(path.name)
+    print(f"Updated {changed} resource files")
+
+
+if __name__ == "__main__":
+    main()
