@@ -22,3 +22,16 @@ def verify(root):
     return [f"{name} is pinned to {pins[name]}, but {CORE} is pinned to {pins[CORE]}"
             for name in RELEASED_TOGETHER if name in pins and pins[name] != pins[CORE]]
 
+
+def main():
+    problems = verify(ROOT)
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    if problems:
+        return 1
+    print(f"Every Avalonia package of one release is pinned to the version of {CORE}.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

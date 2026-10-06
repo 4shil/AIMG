@@ -60,3 +60,35 @@ def verify(root):
         record = json.loads((root / RECORD).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return [f"{RECORD} is missing. {REBUILD}"]
+
+    problems = []
+    if not record.get("toolchain"):
+        problems.append(f"{RECORD} does not say which toolchain built the dylibs. {REBUILD}")
+    if record.get("sources") != sources_hash(root):
+        problems.append(f"The sources in {PACKAGE} changed after {DYLIB} was built. {REBUILD}")
+    for rid in RIDS:
+        path = dylib_path(root, rid)
+        if not path.is_file():
+            problems.append(f"{path.relative_to(root)} is missing. {REBUILD}")
+        elif record.get("dylibs", {}).get(rid) != hashlib.sha256(path.read_bytes()).hexdigest():
+            problems.append(f"{path.relative_to(root)} is not the file {RECORD} records. {REBUILD}")
+    return problems
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--write", action="store_true", help="record the sources, toolchain and dylibs as they are now")
+    args = parser.parse_args()
+    if args.write:
+        write_record(ROOT, toolchain())
+        return
+    problems = verify(ROOT)
+    for problem in problems:
+        print(f"::error::{problem}")
+    if problems:
+        parser.exit(1)
+    print(f"{DYLIB} matches {RECORD}.")
+
+
+if __name__ == "__main__":
+    main()
