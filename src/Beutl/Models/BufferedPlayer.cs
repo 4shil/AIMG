@@ -196,3 +196,202 @@ internal sealed class BufferedPlayer : IDisposable
             if (_loop != null ? !_loop.TryGetPass(position, out pass) : position >= _endFrame)
             {
                 _logger.LogInformation("Rendering completed.");
+                stop = false;
+                Park(WaitingAtEnd);
+                return;
+            }
+
+            if (_loop != null) frame = pass.GetFrame(position);
+
+            // A rendered frame is queued as a full-size snapshot (one from the frame cache is smaller), so
+            // the lead is bounded by memory rather than by a fixed frame count.
+            if (IsQueueFull(activeRenderer))
+            {
+                stop = false;
+                Park(WaitingForRoom);
+                return;
+            }
+
+            MediaTime time = MediaTime.FromFrames(frame, _rate);
+            int htmlPrefetchAhead = _loop != null
+                ? Math.Clamp(pass.EndPosition - position - 1, 0, 3)
+                : Math.Clamp(_endFrame - position - 1, 0, 3);
+
+            EnqueueResult result = TryEnqueueFrame(activeRenderer, activeCacheManager, frame, position, time, editVersion, htmlPrefetchAhead);
+            if (result == EnqueueResult.Canceled)
+                return;
+
+            stop = false;
+            if (result == EnqueueResult.Dropped)
+            {
+                Schedule();
+                return;
+            }
+
+            _waitRenderGate.Cancel();
+            if (position == _firstPosition) _firstFrameReady?.TrySetResult();
+            if (!ShouldStopProducing)
+            {
+                if (_loop != null && position == pass.Position)
+                    _editViewModel.BufferStatus.StartTime.Value = time;
+                _editViewModel.BufferStatus.EndTime.Value = time;
+            }
+
+            int? requestedFrame = _requestedFrame;
+            if (requestedFrame > position)
+            {
+                _logger.LogDebug(
+                    "Frame delay detected. Requested frame {RequestedFrame} is greater than current frame {Frame}",
+                    requestedFrame, position);
+                int skipTo = requestedFrame.Value + (requestedFrame.Value - position) * 2;
+                // Keep the first and last frames even if the producer has to skip inside a pass.
+                position = _loop == null ? skipTo : Math.Max(position, Math.Min(skipTo, pass.EndPosition - 2));
+                _requestedFrame = null;
+            }
+
+            _frame = position + 1;
+            Schedule();
+        }
+        catch (ObjectDisposedException ex) when (
+            _isDisposed
+            || activeRenderer?.IsDisposed == true
+            || activeCacheManager?.IsDisposed == true)
+        {
+            // A concurrent rebuild disposed the renderer or cache mid-frame. That is not a drawing failure, so
+            // log it and let the producer stop instead of surfacing a FrameDrawingException.
+            _logger.LogWarning(ex, "Renderer disposed mid-frame by a concurrent rebuild; stopping the playback producer.");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "An exception occurred while drawing frame {Frame}.", frame);
+            if (!ShouldStopProducing)
+            {
+                Volatile.Write(ref _renderFailure, new RenderFailure(ex, frame));
+            }
+        }
+        finally
+        {
+            if (stop)
+                StopProducer();
+        }
+    }
+
+    private void Schedule() => RenderThread.Dispatcher.Dispatch(RenderNextFrame, Threading.DispatchPriority.Medium);
+
+    private void OnPassAdded() => Wake();
+
+    // Waits without a job. Exchange fences against the wakers', so the re-check sees a wake that came before it.
+    private void Park(int reason)
+    {
+        Interlocked.Exchange(ref _parked, reason);
+        bool wake;
+        lock (_queue)
+        {
+            wake = _restartFrame.HasValue
+                || Volatile.Read(ref _loopRenderFrom) > _frame
+                || (reason == WaitingAtEnd && _loop?.TryGetPass(_frame, out _) == true)
+                || (reason == WaitingForRoom && !IsQueueFull(_editViewModel.Renderer.Value));
+        }
+
+        if (wake || ShouldStopProducing)
+            Wake();
+    }
+
+    // A taken frame wakes only a producer that waits for room.
+    private void Wake(bool forRoom = false)
+    {
+        int parked = forRoom
+            ? Interlocked.CompareExchange(ref _parked, Running, WaitingForRoom)
+            : Interlocked.Exchange(ref _parked, Running);
+        if (forRoom ? parked == WaitingForRoom : parked != Running)
+            Schedule();
+    }
+
+    // Record the stop before waking the consumer, so a consumer reaching WaitRender after this point sees it
+    // through its post-publish re-check instead of waiting for a wakeup that never comes.
+    private void StopProducer()
+    {
+        _producerStopped = true;
+        _firstFrameReady?.TrySetResult();
+        _waitRenderGate.Cancel();
+        if (_isDisposed)
+            DisposeQueuedFrames();
+    }
+
+    private void DisposeQueuedFrames()
+    {
+        Frame[] frames;
+        lock (_queue)
+        {
+            frames = [.. _queue];
+            _queue.Clear();
+        }
+
+        foreach (Frame frame in frames)
+            frame.Dispose();
+    }
+
+    private void OnPreviewFrameRequirementsChanged(object? sender, EventArgs e)
+        => InvalidateQueuedFrames([(int.MinValue, int.MaxValue)], invalidateCache: false);
+
+    // Comparison frames are already consistent. Keep the short queue and render subsequent pairs from the edit.
+    private void OnSceneEdited(object? sender, EventArgs e)
+    {
+        if (_editViewModel.Player.ComparisonTarget is { } target)
+            _editViewModel.Player.RequestPlaybackComparisonCapture(target);
+
+        // Without a range, as a replace or reset of the elements sends, the edit may change any frame.
+        (int Start, int End)[] ranges = e is ElementEditedEventArgs { AffectedRange.IsDefaultOrEmpty: false } edited
+            ? [.. WithTransitionRegions(edited.AffectedRange).Select(range => FrameCacheRanges.ToFrameRange(range, _rate))]
+            : [(int.MinValue, int.MaxValue)];
+        InvalidateQueuedFrames(ranges, invalidateCache: true, keepComparisonFrames: true);
+    }
+
+    private void InvalidateQueuedFrames((int Start, int End)[] ranges, bool invalidateCache, bool keepComparisonFrames = false)
+    {
+        if (_isDisposed || _producerStopped)
+            return;
+
+        var dropped = new List<Frame>();
+        lock (_queue)
+        {
+            _editVersion++;
+            for (int count = _queue.Count; count > 0; count--)
+            {
+                Frame queued = _queue.Dequeue();
+                if (dropped.Count > 0 || (queued.Comparison is null || !keepComparisonFrames)
+                    && ranges.Any(range => range.Start <= queued.Time && queued.Time < range.End))
+                    dropped.Add(queued);
+                else
+                    _queue.Enqueue(queued);
+            }
+
+            if (dropped.Count > 0)
+                _restartFrame = Math.Min(_restartFrame ?? int.MaxValue, dropped[0].Position);
+
+            // Under the lock, so a frame job that sees the new count also finds these frames gone from the cache.
+            FrameCacheManager cacheManager = _editViewModel.FrameCacheManager.Value;
+            if (invalidateCache && !cacheManager.IsDisposed)
+                cacheManager.DeleteAndUpdateBlocks(ranges);
+        }
+
+        foreach (Frame frame in dropped)
+            frame.Dispose();
+
+        if (dropped.Count > 0)
+            Wake();
+    }
+
+    // A transition draws its elements past their own ranges, so the frames of one near an edit change too.
+    private IEnumerable<TimeRange> WithTransitionRegions(ImmutableArray<TimeRange> ranges)
+        => ranges.Concat(ElementTransitions.GetRegionsNear(_scene, ranges));
+
+    // Leave room for the next frame and any separate clean image. A comparison keeps a shorter lead.
+    private bool IsQueueFull(SceneRenderer renderer)
+    {
+        lock (_queue)
+        {
+            if (_editViewModel.Player.ComparisonTarget is not null)
+                return _queue.Count >= MaxComparisonReadAheadFrames;
+            if (_queue.Count >= MaxReadAheadFrames)
+                return true;

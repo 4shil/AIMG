@@ -34,3 +34,39 @@ public class VerifyTaskModel : ITaskStepModel
 
     public ReactiveProperty<bool> Skipped { get; } = new();
 
+    public ReactiveProperty<bool> Succeeded { get; } = new();
+
+    public ReactiveProperty<bool> Failed { get; } = new();
+
+    public void Continue(bool value)
+    {
+        ContinueAnswer.Answer(value);
+    }
+
+    public async Task<bool> Run(CancellationToken token)
+    {
+        PackageInstaller installer = _app.GetResource<PackageInstaller>();
+        IsRunning.Value = true;
+        _logger.LogInformation("Verification process started.");
+
+        try
+        {
+            if (_context.Asset is not null
+                && _context.NuGetPackageFile != null)
+            {
+                IsProgressBarVisible.Value = true;
+                Progress.IsIndeterminate.Value = true;
+
+                VerifyMessage.Value = Strings.VerifyingHashCode;
+                _logger.LogInformation("Verifying hash code for package: {PackageName}, version: {Version}", _context.PackageName, _context.Version);
+                await installer.VerifyPackageFile(_context, Progress, token);
+                VerifyMessage.Value = Strings.Verified;
+
+                FailedToVerify.Value = !_context.HashVerified;
+                if (!_context.HashVerified)
+                {
+                    _logger.LogWarning("Hash verification failed for package: {PackageName}, version: {Version}", _context.PackageName, _context.Version);
+
+                    if (!await ContinueAnswer.WaitAsync(token))
+                    {
+                        _logger.LogInformation("User chose not to continue after verification failure.");

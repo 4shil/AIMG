@@ -112,3 +112,117 @@ public sealed class FrameCacheBudget : IDisposable
         {
             _registrations.RemoveAll(registration => ReferenceEquals(registration.Manager, manager));
         }
+    }
+
+    /// <summary>
+    /// Tells the budget whether an editor is on screen. Moving an editor to the background drops its
+    /// frames immediately, and during eviction the frames of background editors are dropped first.
+    /// </summary>
+    public void SetOnScreen(FrameCacheManager manager, bool onScreen)
+    {
+        ArgumentNullException.ThrowIfNull(manager);
+        bool clear = false;
+        lock (_lock)
+        {
+            if (_disposed || Find(manager) is not { } registration)
+                return;
+            if (registration.OnScreen == onScreen)
+                return;
+
+            registration.OnScreen = onScreen;
+            clear = !onScreen;
+        }
+
+        if (clear && !manager.IsDisposed)
+            manager.Clear();
+    }
+
+    public void NotifyChanged(FrameCacheManager manager)
+    {
+        ArgumentNullException.ThrowIfNull(manager);
+        var changed = new List<FrameCacheManager>();
+        bool completed;
+        lock (_lock)
+        {
+            if (_disposed || Find(manager) is null)
+                return;
+
+            completed = EnforceUnderLock(changed);
+        }
+
+        Publish(changed);
+        if (!completed)
+            ScheduleEnforcementRetry();
+    }
+
+    public void ClearAllEditorCaches()
+    {
+        FrameCacheManager[] managers;
+        lock (_lock)
+        {
+            managers = [.. _registrations.Select(static registration => registration.Manager)];
+        }
+
+        foreach (FrameCacheManager manager in managers)
+        {
+            if (!manager.IsDisposed)
+                manager.Clear();
+        }
+    }
+
+    public void ClearAll() => ClearAllEditorCaches();
+
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            _disposed = true;
+            _registrations.Clear();
+        }
+
+        _maxSizeSubscription?.Dispose();
+    }
+
+    private Registration? Find(FrameCacheManager manager)
+    {
+        foreach (Registration registration in _registrations)
+        {
+            if (ReferenceEquals(registration.Manager, manager))
+                return registration;
+        }
+
+        return null;
+    }
+
+    private void OnMaxSizeChanged(long maxSizeBytes)
+    {
+        lock (_lock)
+            _limit = Math.Max(0, maxSizeBytes);
+        Enforce();
+    }
+
+    private void Enforce()
+    {
+        var changed = new List<FrameCacheManager>();
+        bool completed;
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+
+            completed = EnforceUnderLock(changed);
+        }
+
+        Publish(changed);
+        if (!completed)
+            ScheduleEnforcementRetry();
+    }
+
+    // Under _lock. Managers are locked one at a time inside their methods, never the other way around.
+    // Returns false when concurrent accesses kept invalidating candidates and another pass is needed.
+    private bool EnforceUnderLock(List<FrameCacheManager> changed)
+    {
+        long total = CalculateByteCountUnderLock();
+        if (total <= _limit)
+            return true;
+
