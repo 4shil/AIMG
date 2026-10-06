@@ -71,3 +71,77 @@ public sealed class SampleProviderImpl : ISampleProvider, IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         long offset = _nextSample;
+        if (offset >= _sampleCount)
+            return null;
+
+        _progress.OnNext(MediaTime.FromSamples(Math.Min(offset + length, _sampleCount), (int)_sampleRate));
+
+        // Past the end the samples stay zero.
+        var audio = new AudioBuffer((int)_sampleRate, ChannelLayout.ChannelCount, length);
+        int available = (int)Math.Min(length, _sampleCount - offset);
+        try
+        {
+            for (int written = 0; written < available;)
+            {
+                if (_chunk == null || _chunkPosition == _chunk.SampleCount)
+                {
+                    AudioBuffer next = await ReadChunk();
+                    _chunk?.Dispose();
+                    _chunk = next;
+                    _chunkPosition = 0;
+                }
+
+                int copyLength = Math.Min(available - written, _chunk.SampleCount - _chunkPosition);
+                for (int channel = 0; channel < ChannelLayout.ChannelCount; channel++)
+                {
+                    _chunk.GetChannelData(channel).Slice(_chunkPosition, copyLength)
+                        .CopyTo(audio.GetChannelData(channel)[written..]);
+                }
+
+                _chunkPosition += copyLength;
+                written += copyLength;
+            }
+        }
+        catch
+        {
+            audio.Dispose();
+            throw;
+        }
+
+        _nextSample = offset + length;
+        return audio;
+    }
+
+    private async ValueTask<AudioBuffer> ReadChunk()
+    {
+        // WaitToReadAsync rethrows the producer's own error, which the export reports.
+        while (await _channel.Reader.WaitToReadAsync(_cts.Token))
+        {
+            if (_channel.Reader.TryRead(out AudioBuffer? chunk))
+                return chunk;
+        }
+
+        throw new InvalidOperationException($"Composing stopped before sample {_nextSample}.");
+    }
+
+    private async Task ComposeSamplesAsync()
+    {
+        try
+        {
+            for (long offset = 0; offset < _sampleCount && !_cts.Token.IsCancellationRequested; offset += _chunkSize)
+            {
+                var chunk = await ComposeChunk(offset, _cts.Token);
+                try
+                {
+                    await _channel.Writer.WriteAsync(chunk, _cts.Token);
+                }
+                catch
+                {
+                    chunk.Dispose();
+                    throw;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
