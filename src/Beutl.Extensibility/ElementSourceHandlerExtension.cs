@@ -72,3 +72,77 @@ public sealed class ElementMaterializationResource : IAsyncDisposable
 
     public static ElementMaterializationResource Temporary(IDisposable resource)
     {
+        ArgumentNullException.ThrowIfNull(resource);
+        return new ElementMaterializationResource(
+            () =>
+            {
+                resource.Dispose();
+                return ValueTask.CompletedTask;
+            });
+    }
+
+    public ValueTask DisposeAsync()
+        => Interlocked.Exchange(ref _disposeAsync, null)?.Invoke() ?? ValueTask.CompletedTask;
+}
+
+public sealed class ElementMaterialization
+{
+    public ElementMaterialization(
+        Element primaryElement,
+        IEnumerable<Element>? companionElements = null,
+        IEnumerable<IReadOnlySet<Guid>>? groups = null,
+        IEnumerable<ElementMaterializationResource>? resources = null)
+    {
+        ArgumentNullException.ThrowIfNull(primaryElement);
+        Element[] companions = companionElements?.ToArray() ?? [];
+        IReadOnlySet<Guid>[] suppliedGroups = groups?.ToArray() ?? [];
+        ElementMaterializationResource[] resourceArray = resources?.ToArray() ?? [];
+        if (companions.Any(element => element is null))
+            throw new ArgumentException("Companion elements cannot contain null.", nameof(companionElements));
+        if (suppliedGroups.Any(group => group is null))
+            throw new ArgumentException("Groups cannot contain null.", nameof(groups));
+        if (resourceArray.Any(resource => resource is null))
+            throw new ArgumentException("Resources cannot contain null.", nameof(resources));
+
+        PrimaryElement = primaryElement;
+        CompanionElements = Array.AsReadOnly(companions);
+        Elements = Array.AsReadOnly(new[] { primaryElement }.Concat(companions).ToArray());
+        Groups = Array.AsReadOnly<IReadOnlySet<Guid>>(
+            suppliedGroups.Select(group => group.ToImmutableHashSet(
+                EqualityComparer<Guid>.Default)).ToArray());
+        Resources = Array.AsReadOnly(resourceArray);
+    }
+
+    public Element PrimaryElement { get; }
+
+    public IReadOnlyList<Element> CompanionElements { get; }
+
+    public IReadOnlyList<Element> Elements { get; }
+
+    public IReadOnlyList<IReadOnlySet<Guid>> Groups { get; }
+
+    /// <summary>
+    /// Whether the elements keep where they start and lie relative to each other. The host then moves them together
+    /// to the free place nearest where they are, clear of the scene and of the earlier items of the same batch, and
+    /// adds them as they are; otherwise it fits each element on its own around whatever it overlaps.
+    /// </summary>
+    public bool KeepsArrangement { get; init; }
+
+    /// <summary>
+    /// Resource leases acquired during materialization. The host releases every lease after the
+    /// materialization pipeline finishes. A handler that needs a resource to outlive materialization
+    /// must attach it to the returned element graph itself.
+    /// </summary>
+    public IReadOnlyList<ElementMaterializationResource> Resources { get; }
+}
+
+public sealed class ElementSourceMaterializationResult
+{
+    private ElementSourceMaterializationResult(
+        ElementMaterialization? materialization,
+        ElementAddFailure? failure)
+    {
+        Materialization = materialization;
+        Failure = failure;
+    }
+

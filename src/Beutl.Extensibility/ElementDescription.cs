@@ -50,3 +50,55 @@ public abstract record ElementSource
         {
             ArgumentNullException.ThrowIfNull(factory);
             Factory = factory;
+        }
+
+        public Func<Element> Factory { get; }
+    }
+
+    /// <summary>
+    /// Creates several complete elements, with the groups among them, from a template saved from them.
+    /// </summary>
+    /// <remarks>
+    /// The elements keep their names, lengths and transforms, and where each starts and lies relative to the
+    /// others; a description that asks for a name, a length or a position is refused. Like pasted elements, they go
+    /// together to the free place nearest the requested start and layer.
+    /// </remarks>
+    public sealed record ElementSetTemplate : ElementSource
+    {
+        public ElementSetTemplate(Func<ElementSet> factory)
+        {
+            ArgumentNullException.ThrowIfNull(factory);
+            Factory = factory;
+        }
+
+        public Func<ElementSet> Factory { get; }
+    }
+}
+
+/// <summary>
+/// Describes how to create and place new timeline content from exactly one source.
+/// </summary>
+public sealed record ElementDescription
+{
+    /// <summary>
+    /// Initializes an immutable element-add request.
+    /// </summary>
+    /// <param name="Length">
+    /// The requested length. <see langword="null"/> lets the selected source handler preserve or
+    /// choose the materialized length; handlers that require an explicit value reject it during
+    /// preflight. Any value, including zero, explicitly requests that length.
+    /// </param>
+    public ElementDescription(
+        MediaTime Start,
+        MediaTime? Length,
+        int Layer,
+        ElementSource Source,
+        string Name = "",
+        Point? Position = null)
+    {
+        ArgumentNullException.ThrowIfNull(Source);
+        ArgumentNullException.ThrowIfNull(Name);
+
+        this.Start = Start;
+        this.Length = Length;
+        this.Layer = Layer;
