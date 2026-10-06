@@ -239,3 +239,244 @@ public partial class ModelSource : EngineObject, IFileSource
 
             if (scene == null ||
                 (scene->MFlags & (uint)SceneFlags.Incomplete) != 0 ||
+                scene->MRootNode == null)
+            {
+                var error = assimp.GetErrorStringS();
+                if (fileSystem.MissingPaths.Count > 0)
+                    throw new InvalidOperationException($"Failed to load model: {error}",
+                        new FileNotFoundException("A required model file is missing.", fileSystem.MissingPaths.First()));
+                throw new InvalidOperationException($"Failed to load model: {error}");
+            }
+
+            // Process materials first
+            _toYUp = GetRotationToYUp(path);
+            string extension = System.IO.Path.GetExtension(path);
+            bool isGltf = extension.Equals(".gltf", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".glb", StringComparison.OrdinalIgnoreCase);
+            ProcessMaterials(assimp, scene, isGltf);
+
+            var sceneItems = new ModelSceneItemReader(scene, path, isGltf);
+            FbxCentimetersPerUnit = sceneItems.FbxCentimetersPerUnit;
+            bool expressible = true;
+            NodeSourceInfo root = ReadNode(scene->MRootNode, scene, sceneItems, path, parentPath: null, parentMirrored: false,
+                Matrix4x4.Identity, Matrix4x4.Identity, ref expressible);
+            AnimationNames = ReadAnimationNames(scene);
+            RootNode = expressible ? ReadNodeAnimations(assimp, scene, root) : null;
+            NumberMeshNodes();
+            _dependencies.UnionWith(fileSystem.Paths);
+        }
+        finally
+        {
+            if (scene != null)
+                assimp.ReleaseImport(scene);
+            assimp.ReleasePropertyStore(properties);
+        }
+    }
+
+    // Assimp turns the up axis of every format to +Y but Blender's.
+    private static Matrix4x4 GetRotationToYUp(string path)
+        => Path.GetExtension(path).Equals(".blend", StringComparison.OrdinalIgnoreCase)
+            ? Matrix4x4.CreateRotationX(-MathF.PI / 2)
+            : Matrix4x4.Identity;
+
+    private unsafe void ProcessMaterials(Assimp assimp, Scene* scene, bool isGltf)
+    {
+        for (uint i = 0; i < scene->MNumMaterials; i++)
+        {
+            var material = scene->MMaterials[i];
+            ProcessMaterial(assimp, scene, material, isGltf);
+        }
+    }
+
+    private unsafe void ProcessMaterial(Assimp assimp, Scene* scene, Material* material, bool isGltf)
+    {
+        Vector4 diffuseColor = new(1, 1, 1, 1);
+        assimp.GetMaterialColor(material, Assimp.MatkeyColorDiffuse, 0, 0, ref diffuseColor);
+
+        Vector4 emissiveColor = new(0, 0, 0, 1);
+        assimp.GetMaterialColor(material, Assimp.MatkeyColorEmissive, 0, 0, ref emissiveColor);
+
+        float shininess = 0f;
+        uint max = 1;
+        assimp.GetMaterialFloatArray(material, Assimp.MatkeyShininess, 0, 0, ref shininess, ref max);
+        // Convert shininess to roughness: roughness = 1 - sqrt(shininess / 256)
+        float roughness = shininess > 0 ? 1f - MathF.Sqrt(MathF.Min(shininess, 256f) / 256f) : 0.5f;
+
+        float opacity = 1f;
+        max = 1;
+        assimp.GetMaterialFloatArray(material, Assimp.MatkeyOpacity, 0, 0, ref opacity, ref max);
+
+        float metallic = 0f;
+        max = 1;
+        if (assimp.GetMaterialFloatArray(material, Assimp.MatkeyMetallicFactor, 0, 0, ref metallic, ref max) != Return.Success)
+        {
+            // Fall back to reflectivity as a proxy for metallic
+            assimp.GetMaterialFloatArray(material, Assimp.MatkeyReflectivity, 0, 0, ref metallic, ref max);
+        }
+
+        float pbrRoughness = roughness;
+        max = 1;
+        if (assimp.GetMaterialFloatArray(material, Assimp.MatkeyRoughnessFactor, 0, 0, ref pbrRoughness, ref max) == Return.Success)
+        {
+            roughness = pbrRoughness;
+        }
+
+        string? albedoMapPath = GetTexturePath(assimp, scene, material, TextureType.Diffuse, TextureType.BaseColor);
+        string? normalMapPath = GetTexturePath(assimp, scene, material, TextureType.Normals, TextureType.Height);
+        string? metallicRoughnessMapPath = GetTexturePath(assimp, scene, material, TextureType.Unknown, TextureType.Metalness);
+        string? emissiveMapPath = GetTexturePath(assimp, scene, material, TextureType.Emissive, TextureType.EmissionColor);
+        string? aoMapPath = GetTexturePath(assimp, scene, material, TextureType.AmbientOcclusion, TextureType.Lightmap);
+
+        int twoSided = 0;
+        max = 1;
+        assimp.GetMaterialIntegerArray(material, Assimp.MatkeyTwosided, 0, 0, ref twoSided, ref max);
+
+        // Other formats have no mode, and some exporters write opacity 0 for opaque materials.
+        float alpha = isGltf ? diffuseColor.W : opacity;
+        string alphaMode = isGltf ? GetGltfAlphaMode(assimp, material) : opacity is > 0f and < 1f ? "BLEND" : "OPAQUE";
+        bool isTransparent = alphaMode == "BLEND" && alpha < 1f;
+        float alphaCutoff = 0f;
+        if (alphaMode == "MASK")
+        {
+            alphaCutoff = 0.5f;
+            max = 1;
+            assimp.GetMaterialFloatArray(material, "$mat.gltf.alphaCutoff", 0, 0, ref alphaCutoff, ref max);
+        }
+        else if (alphaMode == "BLEND" && !isTransparent)
+        {
+            // The alpha is in the map, if there is any: exporters write BLEND for opaque parts too. A cut-out keeps
+            // the lighting and the depth that blending would lose.
+            alphaCutoff = 0.5f;
+        }
+
+        _materialDataList.Add(new MaterialData(
+            Color.FromArgb(
+                // Rounded up, so that an alpha that just reaches the cutoff still does in 8 bits.
+                alphaMode == "MASK" ? (byte)MathF.Ceiling(Math.Clamp(alpha, 0f, 1f) * 255) : (byte)255,
+                (byte)(diffuseColor.X * 255),
+                (byte)(diffuseColor.Y * 255),
+                (byte)(diffuseColor.Z * 255)),
+            Color.FromArgb(
+                255,
+                (byte)(emissiveColor.X * 255),
+                (byte)(emissiveColor.Y * 255),
+                (byte)(emissiveColor.Z * 255)),
+            metallic,
+            roughness,
+            albedoMapPath,
+            normalMapPath,
+            metallicRoughnessMapPath,
+            emissiveMapPath,
+            aoMapPath,
+            alphaCutoff,
+            twoSided != 0,
+            isTransparent ? alpha : null));
+    }
+
+    private static unsafe string GetGltfAlphaMode(Assimp assimp, Material* material)
+    {
+        AssimpString mode = default;
+        return assimp.GetMaterialString(material, "$mat.gltf.alphaMode", 0, 0, ref mode) == Return.Success
+            ? mode.AsString
+            : "OPAQUE";
+    }
+
+    /// <summary>
+    /// Gets the texture path for <paramref name="type"/>, or for <paramref name="fallback"/> when the material has
+    /// none of the first type.
+    /// </summary>
+    private unsafe string? GetTexturePath(
+        Assimp assimp, Scene* scene, Material* material, TextureType type, TextureType fallback)
+    {
+        return GetTexturePath(assimp, scene, material, type) ?? GetTexturePath(assimp, scene, material, fallback);
+    }
+
+    private unsafe string? GetTexturePath(Assimp assimp, Scene* scene, Material* material, TextureType type)
+    {
+        uint textureCount = assimp.GetMaterialTextureCount(material, type);
+        if (textureCount == 0)
+            return null;
+
+        AssimpString pathStr = default;
+        var result = assimp.GetMaterialTexture(
+            material, type, 0, ref pathStr,
+            null, null, null, null, null, null);
+
+        if (result != Return.Success || pathStr.Length == 0)
+            return null;
+
+        // Embedded textures use keys such as "*0", not filesystem paths. Keep the
+        // encoded image in a data URI so it survives scene release, save and export.
+        Texture* embedded = FindEmbeddedTexture(scene, pathStr.AsString);
+        if (embedded != null)
+        {
+            if (!_embeddedTextures.TryGetValue((nint)embedded, out string? dataUri))
+            {
+                dataUri = EncodeEmbeddedTexture(embedded);
+                _embeddedTextures.Add((nint)embedded, dataUri);
+            }
+            return dataUri;
+        }
+
+        string texturePath = pathStr.AsString.Replace('\\', Path.DirectorySeparatorChar);
+
+        if (!Path.IsPathRooted(texturePath) && _basePath != null)
+        {
+            texturePath = Path.Combine(_basePath, texturePath);
+        }
+
+        if (!System.IO.File.Exists(texturePath))
+        {
+            if (_missingTextures.Add(texturePath))
+                s_logger.LogWarning("Texture {Texture} of model {Model} was not found.", texturePath, Uri.LocalPath);
+            return null;
+        }
+
+        texturePath = Path.GetFullPath(texturePath);
+        _dependencies.Add(texturePath);
+        return texturePath;
+    }
+
+    internal static unsafe string EncodeEmbeddedTexture(Texture* texture)
+    {
+        if (texture->MHeight == 0)
+        {
+            byte[] encoded = new ReadOnlySpan<byte>(texture->PcData, checked((int)texture->MWidth)).ToArray();
+            return UriHelper.CreateBase64DataUri("application/octet-stream", encoded).AbsoluteUri;
+        }
+
+        // aiTexel stores BGRA bytes; encode raw embedded images once for persistence.
+        int width = checked((int)texture->MWidth);
+        int height = checked((int)texture->MHeight);
+        using var bitmap = new Bitmap(width, height);
+        for (int y = 0; y < height; y++)
+            new ReadOnlySpan<byte>(texture->PcData + checked(y * width), checked(width * 4)).CopyTo(bitmap.GetRow(y));
+        using var stream = new MemoryStream();
+        if (!bitmap.Save(stream, Graphics.EncodedImageFormat.Png))
+            throw new InvalidOperationException("Failed to encode an embedded model texture.");
+        return UriHelper.CreateBase64DataUri("image/png", stream.ToArray()).AbsoluteUri;
+    }
+
+    private static unsafe Texture* FindEmbeddedTexture(Scene* scene, string key)
+    {
+        // Mirror Assimp's scene lookup. Some bundled builds do not export its C helper.
+        if (key.StartsWith('*') && uint.TryParse(key.AsSpan(1), out uint index))
+            return index < scene->MNumTextures ? scene->MTextures[index] : null;
+
+        string name = Path.GetFileName(key.Replace('\\', '/'));
+        for (uint i = 0; i < scene->MNumTextures; i++)
+        {
+            Texture* texture = scene->MTextures[i];
+            if (Path.GetFileName(texture->MFilename.AsString.Replace('\\', '/')) == name)
+                return texture;
+        }
+        return null;
+    }
+
+    // Several meshes can have the same node, and several nodes the same name or none.
+    private void NumberMeshNodes()
+    {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (int i = 0; i < _meshes.Count; i++)
+        {
+            string node = _meshes[i].Node;

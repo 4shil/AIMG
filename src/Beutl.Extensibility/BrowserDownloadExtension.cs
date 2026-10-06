@@ -46,3 +46,51 @@ public sealed record BrowserDownloadOffer
 
 /// <summary>
 /// What a <see cref="BrowserDownloadExtension"/> asks of the browser for a download it takes over.
+/// </summary>
+public sealed record BrowserDownloadClaim
+{
+    /// <summary>
+    /// A JavaScript expression the browser evaluates in the offering page as soon as the page offers the file, while
+    /// the page still shows what produced it, such as <c>JSON.stringify({ text: ... })</c> or an immediately invoked
+    /// function. <see cref="BrowserDownloadImportContext.PageData"/> passes its value on exactly when it is a string,
+    /// on every platform. <see langword="null"/> runs nothing.
+    /// </summary>
+    public string? PageScript { get; init; }
+
+    /// <summary>
+    /// Tells the user what confirming the download does, in the browser's download prompt. It takes the place of
+    /// the file name there. <see langword="null"/> shows the file name.
+    /// </summary>
+    public string? Description { get; init; }
+}
+
+/// <summary>
+/// A download a <see cref="BrowserDownloadExtension"/> took over, saved and ready to add to the editor.
+/// </summary>
+public sealed class BrowserDownloadImportContext
+{
+    public BrowserDownloadImportContext(
+        IEditorContext editorContext,
+        string fileName,
+        BrowserDownloadOffer offer,
+        string? pageData)
+    {
+        ArgumentNullException.ThrowIfNull(editorContext);
+        ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
+        ArgumentNullException.ThrowIfNull(offer);
+        EditorContext = editorContext;
+        FileName = fileName;
+        Offer = offer;
+        PageData = pageData;
+    }
+
+    /// <summary>The editor that hosts the browser tab.</summary>
+    public IEditorContext EditorContext { get; }
+
+    /// <summary>The full path of the saved file, in the project's download folder.</summary>
+    public string FileName { get; }
+
+    /// <summary>The offer the extension claimed.</summary>
+    public BrowserDownloadOffer Offer { get; }
+
+    /// <summary>

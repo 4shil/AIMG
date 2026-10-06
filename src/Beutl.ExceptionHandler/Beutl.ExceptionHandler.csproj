@@ -12,3 +12,18 @@
   <ItemGroup>
     <PackageReference Include="Avalonia" />
     <!-- FluentAvaloniaUI 3.1.0 pulls these at 12.1.0; reference them to lift them to the central Avalonia versions. -->
+    <PackageReference Include="Avalonia.Controls.ColorPicker" />
+    <PackageReference Include="Avalonia.Controls.DataGrid" />
+    <PackageReference Include="Avalonia.Desktop" />
+    <PackageReference Include="Avalonia.Skia" />
+    <PackageReference Condition="'$(Configuration)' == 'Debug'" Include="AvaloniaUI.DiagnosticsSupport" />
+    <PackageReference Include="FluentAvaloniaUI" />
+    <PackageReference Include="HarfBuzzSharp" />
+    <!-- Neither SkiaSharp nor HarfBuzzSharp depends on its Linux natives. Without these two references, the older
+         ones Avalonia.Skia asks for (3.119.4 and 8.3.1.3) are restored next to the newer managed assemblies. -->
+    <PackageReference Include="HarfBuzzSharp.NativeAssets.Linux" />
+    <PackageReference Include="ReactiveProperty" />
+    <PackageReference Include="SkiaSharp" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" />
+    <PackageReference Include="Tmds.DBus.Protocol" />
+  </ItemGroup>
