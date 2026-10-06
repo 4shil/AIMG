@@ -87,3 +87,48 @@ def verify(root):
         problems.append(f"{I18N / extra}: not a UI language ({LOCALIZE_SERVICE})")
 
     for document in DOCUMENTS:
+        stem = Path(document).stem
+        for stray in sorted(root.glob(f"{stem}.*.md")):
+            problems.append(f"{stray.name}: translations belong in {I18N}/<culture>/{document}")
+
+        for culture in document_cultures(cultures, document):
+            path = document_path(culture, document)
+            if not (root / path).is_file():
+                problems.append(f"{path}: missing")
+                continue
+            expected = switcher(cultures, culture, document)
+            lines = (root / path).read_text(encoding="utf-8-sig").splitlines()
+            if expected not in lines[:5]:
+                problems.append(f"{path}: the language switcher near the top must read: {expected}")
+    return problems
+
+
+def fix_switchers(root):
+    """Replaces or inserts the switcher, as the third line, after the heading and a blank line."""
+    cultures = ui_cultures(root)
+    for document in DOCUMENTS:
+        for culture in document_cultures(cultures, document):
+            path = root / document_path(culture, document)
+            if not path.is_file():
+                continue
+            lines = path.read_text(encoding="utf-8").split("\n")
+            expected = switcher(cultures, culture, document)
+            existing = next((i for i, line in enumerate(lines[:5]) if " / __" in line or line.startswith("__")), None)
+            if existing is not None:
+                lines[existing] = expected
+            else:
+                lines[1:1] = ["", expected]
+            path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def main(argv):
+    if "--fix-switchers" in argv:
+        fix_switchers(ROOT)
+    problems = verify(ROOT)
+    for problem in problems:
+        print(problem)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

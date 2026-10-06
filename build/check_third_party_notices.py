@@ -50,3 +50,30 @@ def notice_patterns(text):
             name = heading[1].lower()
             patterns.update((name, name + ".*"))
         if line.startswith("Packages:"):
+            patterns.update(p.lower() for p in re.findall(r"`([^`]+)`", line))
+    return patterns
+
+
+def main():
+    patterns = notice_patterns((ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8-sig"))
+    missing = {}
+    packages = set()
+    for project in PROJECTS:
+        path = ROOT / "src" / project / "obj/project.assets.json"
+        if not path.is_file():
+            sys.exit(f"Missing {path}. Restore Beutl.slnx before checking notices.")
+        shipped = runtime_packages(json.loads(path.read_bytes()))
+        packages.update(shipped)
+        for name in shipped:
+            if not any(fnmatch.fnmatchcase(name.lower(), pattern) for pattern in patterns):
+                missing.setdefault(name, []).append(project)
+    if missing:
+        for name, projects in sorted(missing.items()):
+            print(f"Missing third-party notice for {name} ({', '.join(projects)})", file=sys.stderr)
+        return 1
+    print(f"Notices cover {len(packages)} runtime packages across {len(PROJECTS)} distributed projects.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
