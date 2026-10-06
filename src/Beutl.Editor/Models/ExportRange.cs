@@ -15,3 +15,21 @@ internal static class ExportRange
 {
     public static TimeRange From(Scene scene)
     {
+        ArgumentNullException.ThrowIfNull(scene);
+
+        // The scene's own rate, as the preview's: an export at another rate still begins on the same picture.
+        Rational rate = scene.GetFrameRate();
+        MediaTime start = scene.Start.Value;
+        MediaTime duration = scene.Duration.Value;
+        PlaybackRange preview = PlaybackRange.From(start, start, duration, rate);
+
+        // A scene shorter than a frame can have none left after rounding, and then keeps the frame it has.
+        if (preview.EndFrame <= preview.StartFrame)
+            return new TimeRange(start, duration);
+
+        MediaTime first = MediaTime.FromFrames(preview.StartFrame, rate);
+        return new TimeRange(first, start + duration - first);
+    }
+
+    /// <summary>
+    /// The number of frames that an export of <paramref name="range"/>, which <see cref="From"/> gave for

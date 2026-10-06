@@ -46,3 +46,51 @@ internal sealed class ExportMediaProviders : IDisposable
         float renderScale,
         Rational frameRate,
         int sampleRate,
+        AudioChannelLayout channelLayout,
+        DecoderRegistry decoders,
+        Action<Scene>? onFrameRendered,
+        BitmapColorSpace? sdrOutputColorSpace)
+    {
+        ArgumentNullException.ThrowIfNull(scene);
+
+        var providers = new ExportMediaProviders();
+        try
+        {
+            if (videoEnabled)
+            {
+                providers._renderer = ExportRendererFactory.Create(scene, fonts, decoders, renderScale);
+                providers._frameProvider = new FrameProviderImpl(
+                    scene,
+                    frameRate,
+                    providers._renderer,
+                    providers._frameProgress,
+                    onFrameRendered: onFrameRendered,
+                    sdrOutputColorSpace: sdrOutputColorSpace);
+            }
+
+            if (audioEnabled)
+            {
+                providers._composer = ExportRendererFactory.CreateComposer(scene, fonts, decoders, sampleRate);
+                providers._sampleProvider = new SampleProviderImpl(
+                    scene, providers._composer, sampleRate, providers._sampleProgress, channelLayout);
+            }
+
+            return providers;
+        }
+        catch
+        {
+            providers.Dispose();
+            throw;
+        }
+    }
+
+    public void Dispose()
+    {
+        // The providers read from the renderer and the composer on their own tasks, so they stop first.
+        DisposeInOrder(
+            () => Release(ref _sampleProvider),
+            () => Release(ref _composer),
+            () => Release(ref _frameProvider),
+            () => Release(ref _renderer),
+            _sampleProgress.Dispose,
+            _frameProgress.Dispose);

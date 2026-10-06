@@ -33,3 +33,38 @@ internal sealed class ExportJob(Scene scene, FontManager fonts, DecoderRegistry 
     /// </summary>
     public Func<EncodingController, CancellationToken, ValueTask>? PrepareAsync { get; init; }
 
+    /// <summary>Starts watching progress while the encoder runs; the result is disposed once encoding ends.</summary>
+    public Func<ExportMediaProviders, EncodingController, IDisposable>? ObserveProgress { get; init; }
+
+    /// <summary>Called after encoding with the staged file, before it is published.</summary>
+    public Action<EncodingController, string>? AfterEncode { get; init; }
+
+    public async Task<ExportJobResult> RunAsync(
+        ControllableEncodingExtension encoder,
+        string destinationPath,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(encoder);
+        ArgumentException.ThrowIfNullOrWhiteSpace(destinationPath);
+
+        using var output = new StagedOutputFile(destinationPath) { KeepsUnpublishedOutput = true };
+        EncodingController controller = encoder.CreateController(output.TemporaryPath);
+        if (PrepareAsync is not null)
+        {
+            await PrepareAsync(controller, cancellationToken).ConfigureAwait(false);
+        }
+
+        // Write only what the format holds: an audio-only file (.mp3, .wav) renders no frames.
+        bool videoEnabled = controller.IsVideoEnabled;
+        bool audioEnabled = controller.IsAudioEnabled;
+        if (videoEnabled)
+        {
+            // The pages of HTML clips are not left empty for want of their browser: the export waits for it here, off the render thread,
+            // and not on the first frame, which would hold up the preview that draws there.
+            await HtmlOutputPreparation.PrepareAsync(
+                Scene, ExportRange.From(Scene), FrameRate, decoders, cancellationToken).ConfigureAwait(false);
+        }
+
+        using var providers = ExportMediaProviders.Create(
+            Scene,
+            fonts,
