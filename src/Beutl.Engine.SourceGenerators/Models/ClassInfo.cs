@@ -12,3 +12,18 @@ public readonly record struct ClassInfo(
     INamedTypeSymbol? BaseResourceOwner,
     ImmutableArray<ValuePropertyInfo> ValueProperties,
     ImmutableArray<ObjectPropertyInfo> ObjectProperties,
+    ImmutableArray<ListPropertyInfo> ListProperties,
+    ImmutableArray<NodePortPropertyInfo> NodePortProperties,
+    ImmutableArray<object> OrderedProperties,
+    bool SuppressedResourceGeneration)
+{
+    public bool ShouldGenerate()
+    {
+        if (!IsEngineObject)
+            return !OrderedProperties.IsEmpty;
+
+        return !SuppressedResourceGeneration
+            || !OrderedProperties.IsEmpty
+            || NodePortProperties.Length > 0;
+    }
+}

@@ -41,3 +41,46 @@ public sealed partial class Model3D
             ImmutableArray<ModelNodeAnimation?> animations,
             Func<ModelNodeAnimation, ImmutableArray<ModelAnimationKey>> getKeys)
         {
+            ImmutableArray<ModelAnimationKey> keys = animations[index] is { } chosen ? getKeys(chosen) : [];
+            if (!keys.IsEmpty)
+            {
+                var animation = new KeyFrameAnimation<Vector3>();
+                foreach (ModelAnimationKey key in keys)
+                {
+                    animation.KeyFrames.Add(new KeyFrame<Vector3>
+                    {
+                        KeyTime = { Value = MediaTime.FromSeconds(key.Time) },
+                        Value = { Value = key.Value },
+                    });
+                }
+
+                property.SetKeyFrameAnimation(animation);
+            }
+            else if (property.GetKeyFrameAnimation() is { } current
+                && animations.Any(animation => animation != null && IsMadeFrom(current, getKeys(animation))))
+            {
+                property.SetKeyFrameAnimation<Vector3>(null);
+            }
+        }
+    }
+
+    // Key frames that the user made or changed do not match any animation of the file.
+    private static bool IsMadeFrom(KeyFrameAnimation<Vector3> animation, ImmutableArray<ModelAnimationKey> keys)
+        => !animation.UseGlobalClock.Value
+            && animation.KeyFrames.OfType<KeyFrame<Vector3>>().All(keyFrame => keyFrame.Easing.Value is LinearEasing)
+            && animation.KeyFrames.OfType<KeyFrame<Vector3>>()
+            .Select(keyFrame => (keyFrame.KeyTime.Value, keyFrame.Value.Value))
+            .SequenceEqual(keys.Select(key => (MediaTime.FromSeconds(key.Time), key.Value)));
+
+    // The objects of the animated nodes. Only meshes know their node, so the groups are found as their parents.
+    private Dictionary<ModelNode, Object3D> FindAnimationTargets()
+    {
+        var targets = new Dictionary<ModelNode, Object3D>(ReferenceEqualityComparer.Instance);
+        if (Source.Value is not { RootNode: { } root, AnimationNames: not null } source)
+            return targets;
+
+        var groups = new List<Group3D>();
+        var entries = new List<(MeshObject3D Child, Group3D Owner)>();
+        CollectDescendants(this, groups, entries);
+        var owners = new Dictionary<Object3D, Group3D>(ReferenceEqualityComparer.Instance);
+        foreach (Group3D group in groups)
