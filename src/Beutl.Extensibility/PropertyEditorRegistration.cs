@@ -13,3 +13,18 @@ internal sealed class PropertyEditorRegistration
     // Picks the properties a match-tier registration takes from those left.
     public Func<IReadOnlyList<IPropertyAdapter>, IReadOnlyList<IPropertyAdapter>>? Match { get; init; }
 
+    // Null when the editor turns the properties down, as a file source editor does a type it cannot create.
+    public required Func<IReadOnlyList<IPropertyAdapter>, IPropertyEditorContext?> CreateContext { get; init; }
+
+    public required Func<IPropertyEditorContext, PropertyEditorSurface, Control?> CreateControl { get; init; }
+
+    // Connects a value editor's control to its context, once the host has set the control up.
+    public Action<IPropertyEditorContext, Control>? Connect { get; init; }
+
+    // Set for RegisterValue and the built-in editors: the host binds the header, adds the menu and fits the surface.
+    public bool IsStandard { get; init; }
+
+    // A list item looks at these first: a built-in editor used only in lists, or one with its own list item control.
+    public bool HasListItemControl { get; init; }
+
+    // Set for a built-in editor used only in lists, such as a path segment's.
