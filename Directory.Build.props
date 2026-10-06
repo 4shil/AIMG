@@ -33,3 +33,21 @@
   <PropertyGroup Condition="'$(Configuration)'=='Debug'">
     <Optimize>false</Optimize>
     <!-- The commit is in the informational version and in the SourceLink file, so each new commit recompiled every
+         project. A debug build finds its sources on this machine; releases pass their version in. -->
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <EnableSourceLink>false</EnableSourceLink>
+  </PropertyGroup>
+
+  <!-- CI's test builds pass BeutlTestBuild=true. Their outputs only run the tests, on the platform that built them. -->
+  <PropertyGroup Condition="'$(BeutlTestBuild)' == 'true'">
+    <!-- The full-build job compiles the Windows target and runs the analyzers. -->
+    <BeutlDesktopTargetFrameworks>net11.0</BeutlDesktopTargetFrameworks>
+    <RunAnalyzers>false</RunAnalyzers>
+    <!-- About 50 projects copy the same packages, workers and native libraries to their outputs, which took as long as
+         compiling. Not for other builds: an edit of one of these files changes it in every output. -->
+    <BeutlLinkOutputs>true</BeutlLinkOutputs>
+    <CreateHardLinksForCopyLocalIfPossible>true</CreateHardLinksForCopyLocalIfPossible>
+    <CreateHardLinksForCopyFilesToOutputDirectoryIfPossible>true</CreateHardLinksForCopyFilesToOutputDirectoryIfPossible>
+    <CreateHardLinksForAdditionalFilesIfPossible>true</CreateHardLinksForAdditionalFilesIfPossible>
+  </PropertyGroup>
+</Project>

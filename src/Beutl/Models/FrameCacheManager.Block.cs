@@ -25,3 +25,30 @@ public partial class FrameCacheManager
         var list = new List<CacheBlock>();
         int blockStart = -1;
         int expect = 0;
+        int count = 0;
+        bool isLocked = false;
+        IEnumerable<KeyValuePair<int, CacheEntry>> items
+            = start == int.MinValue && end == int.MaxValue
+                ? _entries
+                : GetRange(_entries, start, end);
+
+        foreach ((int key, CacheEntry item) in items)
+        {
+            if (blockStart == -1)
+            {
+                blockStart = key;
+                isLocked = item.IsLocked;
+                expect = key;
+            }
+
+            if (expect == key && isLocked == item.IsLocked)
+            {
+                count++;
+                expect = key + 1;
+            }
+            else
+            {
+                list.Add(new(blockStart, count, isLocked));
+
+                blockStart = key;
+                isLocked = item.IsLocked;

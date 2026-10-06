@@ -257,3 +257,262 @@ public sealed partial class FrameCacheManager : IDisposable
                     _backgroundWorkerRunning = false;
                 }
                 else
+                {
+                    item = _pendingAdds.Dequeue();
+                    hasItem = true;
+                }
+            }
+
+            if (!hasItem)
+            {
+                if (sinceLastPublish > 0 && !_isDisposed)
+                {
+                    UpdateBlocks();
+                }
+
+                return;
+            }
+
+            try
+            {
+                if (!_isDisposed && IsEnabled)
+                {
+                    Add(item.Frame, item.Bitmap, item.Diagnostics, item.Invalidations);
+                    sinceLastPublish++;
+                    if (sinceLastPublish >= PublishBatchSize)
+                    {
+                        sinceLastPublish = 0;
+                        UpdateBlocks();
+                    }
+                }
+            }
+            catch
+            {
+                // Best-effort background caching; never crash the thread pool on a dropped/disposed frame.
+            }
+            finally
+            {
+                item.Bitmap.Dispose();
+            }
+        }
+    }
+
+    private readonly record struct PendingCacheAdd(
+        int Frame,
+        Ref<Bitmap> Bitmap,
+        PreviewRenderDiagnostics Diagnostics,
+        int? Invalidations);
+
+    public bool TryGet(int frame, [MaybeNullWhen(false)] out Ref<Bitmap> bitmap)
+        => TryGetWithDiagnostics(frame, out bitmap, out _);
+
+    internal bool TryGetWithDiagnostics(
+        int frame, [MaybeNullWhen(false)] out Ref<Bitmap> bitmap, out PreviewRenderDiagnostics diagnostics)
+    {
+        diagnostics = default;
+        if (!IsEnabled || _isDisposed)
+        {
+            bitmap = null;
+            return false;
+        }
+
+        CachePayload? payload = null;
+        lock (_lock)
+        {
+            if (_entries.TryGetValue(frame, out CacheEntry? e))
+            {
+                long oldSequence = e.AccessSequence;
+                payload = e.AcquirePayload();
+                if (payload is not null)
+                {
+                    diagnostics = e.Diagnostics;
+                    if (!e.IsLocked)
+                    {
+                        _evictionOrder.Remove((oldSequence, frame));
+                        _evictionOrder.Add((e.AccessSequence, frame));
+                    }
+                }
+            }
+        }
+
+        if (payload is null)
+        {
+            bitmap = null;
+            return false;
+        }
+
+        try
+        {
+            // Decode BGRA/YUV outside _lock so concurrent cache readers and writers do not serialize.
+            bitmap = Ref<Bitmap>.Create(payload.DecodeBitmap());
+            return true;
+        }
+        finally
+        {
+            payload.Release();
+        }
+    }
+
+    public bool DeleteRange(int start, int end) => DeleteRange(start, end, invalidateLocked: false);
+
+    private bool DeleteRange(int start, int end, bool invalidateLocked)
+    {
+        long removedBytes = 0;
+        bool removedAny;
+        lock (_lock)
+        {
+            removedAny = DeleteRangeLocked(start, end, invalidateLocked, out removedBytes);
+        }
+
+        if (removedBytes != 0)
+            NotifyBudgetChanged();
+        return removedAny;
+    }
+
+    // Under _lock.
+    private bool DeleteRangeLocked(int start, int end, bool invalidateLocked, out long removedBytes)
+    {
+        removedBytes = 0;
+        var items = GetRange(_entries, start, end).ToArray();
+        bool removedAny = false;
+        foreach ((int key, CacheEntry e) in items)
+        {
+            if (e.IsLocked)
+            {
+                // Keep the pin (and its timeline block), but do not use an invalidated picture.
+                // Add replaces this payload in place without dropping the lock.
+                if (invalidateLocked)
+                    e.IsStale = true;
+                continue;
+            }
+
+            long bytes = e.ByteCount;
+            _entries.Remove(key);
+            _evictionOrder.Remove((e.AccessSequence, key));
+            _size -= bytes;
+            _totalSize -= bytes;
+            removedBytes += bytes;
+            e.Dispose();
+            removedAny = true;
+        }
+
+        return removedAny;
+    }
+
+    public void Lock(int start, int end)
+    {
+        lock (_lock)
+        {
+            foreach (KeyValuePair<int, CacheEntry> item in GetRange(_entries, start, end))
+            {
+                if (!item.Value.IsLocked)
+                {
+                    _size -= item.Value.ByteCount;
+                    _evictionOrder.Remove((item.Value.AccessSequence, item.Key));
+                }
+
+                item.Value.IsLocked = true;
+            }
+        }
+    }
+
+    public void Unlock(int start, int end)
+    {
+        bool unlockedAny = false;
+        lock (_lock)
+        {
+            foreach (KeyValuePair<int, CacheEntry> item in GetRange(_entries, start, end))
+            {
+                if (item.Value.IsLocked)
+                {
+                    _size += item.Value.ByteCount;
+                    _evictionOrder.Add((item.Value.AccessSequence, item.Key));
+                    unlockedAny = true;
+                }
+
+                item.Value.IsLocked = false;
+            }
+        }
+
+        if (unlockedAny)
+            NotifyBudgetChanged();
+    }
+
+    public long CalculateByteCount(int start, int end)
+    {
+        lock (_lock)
+        {
+            return GetRange(_entries, start, end).Sum(t => (long)t.Value.ByteCount);
+        }
+    }
+
+    public void DeleteAndUpdateBlocks(IEnumerable<(int Start, int End)> timeRanges)
+        => DeleteAndUpdateBlocks(timeRanges, invalidateLocked: false);
+
+    internal void InvalidateAndUpdateBlocks(IEnumerable<(int Start, int End)> timeRanges)
+        => DeleteAndUpdateBlocks(timeRanges, invalidateLocked: true);
+
+    private void DeleteAndUpdateBlocks(IEnumerable<(int Start, int End)> timeRanges, bool invalidateLocked)
+    {
+        ImmutableArray<CacheBlock>? blocks = null;
+        long version = 0;
+        long removedBytes = 0;
+        lock (_lock)
+        {
+            (int Start, int End)[] ranges = [.. timeRanges];
+            RecordInvalidation(ranges);
+            bool removedAnyCache = false;
+
+            foreach ((int Start, int End) in ranges)
+            {
+                removedAnyCache |= DeleteRangeLocked(Start, End, invalidateLocked, out long removed);
+                removedBytes += removed;
+            }
+
+            if (removedAnyCache)
+            {
+                blocks = CalculateBlocksCore(int.MinValue, int.MaxValue);
+                version = ++_blocksVersion;
+            }
+        }
+
+        if (removedBytes != 0)
+            NotifyBudgetChanged();
+        if (blocks is { } updated)
+            PublishBlocks(updated, version);
+    }
+
+    // Under _lock. ranges is null when every frame was dropped.
+    private void RecordInvalidation((int Start, int End)[]? ranges)
+    {
+        _invalidations++;
+        _recentInvalidations[_invalidations % RecentInvalidationCount] = new Invalidation(_invalidations, ranges);
+    }
+
+    // Under _lock. Whether a frame evaluated when Invalidations gave the given count may show what an invalidation since
+    // then replaced: one that dropped every frame or a range holding this one, or one too old to tell.
+    private bool IsInvalidatedSince(int frame, int invalidations)
+    {
+        if (invalidations > _invalidations)
+            return true;
+
+        for (int count = invalidations + 1; count <= _invalidations; count++)
+        {
+            // A later invalidation takes the slot of one that is too old to tell.
+            Invalidation invalidation = _recentInvalidations[count % RecentInvalidationCount];
+            if (invalidation.Count != count || invalidation.Ranges is not { } ranges)
+                return true;
+
+            foreach ((int start, int end) in ranges)
+            {
+                // Half-open, as DeleteRange deletes them.
+                if (start <= frame && frame < end)
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Ranges is null when every frame was dropped.
+    private readonly record struct Invalidation(int Count, (int Start, int End)[]? Ranges);
