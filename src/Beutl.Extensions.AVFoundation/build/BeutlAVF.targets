@@ -27,3 +27,32 @@
        that builds the NuGet package. The same <None> copies them to the owning project's output. -->
   <ItemGroup Condition="'$(BeutlAVFOwnsSwiftBuild)' == 'true'">
     <None Include="$(SwiftRuntimesRoot)/**/*.dylib">
+      <Link>runtimes/%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Pack>true</Pack>
+      <PackagePath>runtimes/%(RecursiveDir)%(Filename)%(Extension)</PackagePath>
+      <Visible>false</Visible>
+    </None>
+  </ItemGroup>
+
+  <!-- Build the Swift package (incremental on source changes) and publish the dylib into the
+       per-rid runtimes folder. Only runs on macOS; elsewhere the committed dylib is reused. -->
+  <Target Name="BuildSwiftDylib"
+          Condition="'$(BeutlAVFOwnsSwiftBuild)' == 'true' and '$([MSBuild]::IsOSPlatform(OSX))' == 'true' and '$(SkipSwiftBuild)' != 'true'"
+          Inputs="@(SwiftSourceFile)"
+          Outputs="$(SwiftRuntimesRoot)/osx-arm64/native/$(SwiftDylibName);$(SwiftRuntimesRoot)/osx-x64/native/$(SwiftDylibName);$(SwiftRuntimesRoot)/build.json">
+
+    <Message Importance="high" Text="Building Swift native library at $(SwiftPackageRoot) ($(SwiftBuildConfig))" />
+
+    <Exec Command="swift build -c $(SwiftBuildConfig) --arch arm64 --arch x86_64"
+          WorkingDirectory="$(SwiftPackageRoot)" />
+
+    <!-- SwiftPM build systems use different output layouts; query the one used above. -->
+    <Exec Command="swift build -c $(SwiftBuildConfig) --arch arm64 --arch x86_64 --show-bin-path"
+          WorkingDirectory="$(SwiftPackageRoot)"
+          ConsoleToMSBuild="true"
+          StandardOutputImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="SwiftBuildOutputDir" />
+    </Exec>
+
+    <Copy SourceFiles="$(SwiftBuildOutputDir)/$(SwiftDylibName)"

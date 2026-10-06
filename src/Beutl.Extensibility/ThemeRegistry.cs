@@ -49,3 +49,54 @@ public static class ThemeRegistry
 
     /// <summary>
     /// Removes <paramref name="descriptor"/> only when it is still the instance registered under its
+    /// id, so an extension unloading after another one overwrote its id cannot evict the replacement.
+    /// Identity is reference equality, not the record's structural equality: two owners may supply
+    /// equal-valued descriptors, and only the one that registered may remove it.
+    /// </summary>
+    public static bool Unregister(ThemeDescriptor descriptor)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        bool removed;
+        lock (s_lock)
+        {
+            removed = IsRegisteredInstance(descriptor, out _)
+                      && s_themes.Remove(descriptor.Id);
+        }
+
+        if (removed)
+            RaiseChanged();
+
+        return removed;
+    }
+
+    public static ThemeDescriptor? Resolve(string? id)
+    {
+        if (string.IsNullOrEmpty(id))
+            return null;
+
+        lock (s_lock)
+        {
+            return s_themes.TryGetValue(id, out var entry) ? entry.Descriptor : null;
+        }
+    }
+
+    /// <summary>
+    /// The <see cref="ThemeExtension"/> that registered this exact <paramref name="descriptor"/>, or
+    /// null when it is a host-registered built-in or no longer the registration under its id.
+    /// Matching the instance rather than the id keeps it from handing back the owner of a
+    /// replacement registered since the descriptor was resolved.
+    /// </summary>
+    public static ThemeExtension? GetOwner(ThemeDescriptor descriptor)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        lock (s_lock)
+        {
+            return IsRegisteredInstance(descriptor, out var entry)
+                ? entry.Extension
+                : null;
+        }
+    }
+
+    // Called with s_lock held.
+    private static bool IsRegisteredInstance(
+        ThemeDescriptor descriptor,

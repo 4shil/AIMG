@@ -19,3 +19,24 @@ public interface IToolContext : IDisposable, IJsonSerializable, IServiceProvider
     IReadOnlyReactiveProperty<string> Header { get; }
 }
 
+public abstract class ToolTabExtension : ViewExtension
+{
+    public abstract bool CanMultiple { get; }
+
+    /// <summary>
+    /// Gets whether the host reuses the same content control when this tool is deactivated and
+    /// activated again.
+    /// </summary>
+    /// <remarks>
+    /// Reused controls can still be unloaded from and loaded into the visual tree. State and
+    /// resources that must survive those transitions and require deterministic cleanup should be
+    /// owned by the control or the <see cref="IToolContext"/>. When its dockable closes, a reused
+    /// control that implements <see cref="IDisposable"/> is disposed before its context.
+    /// </remarks>
+    public virtual bool ReuseContentAcrossActivation => false;
+
+    /// <summary>Gets the label in the tool pickers, or <see langword="null"/> to hide the tool from them.</summary>
+    /// <remarks>Open tab titles come from <see cref="IToolContext.Header"/>.</remarks>
+    public virtual string? Header => null;
+
+    public virtual DockAnchor DefaultAnchor => DockAnchor.None;
