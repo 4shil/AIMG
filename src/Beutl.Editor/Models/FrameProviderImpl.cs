@@ -99,3 +99,104 @@ public sealed class FrameProviderImpl : IFrameProvider, IDisposable
             throw;
         }
     }
+
+    private MediaTime FrameToTime(long frame) => MediaTime.FromFrames(frame, _rate);
+
+    // The number of frames in duration, rounded to the nearest frame. A scene length written by hand can fall
+    // just short of its frame count, so truncating here would drop the last frame
+    internal static long ToFrameCount(MediaTime duration, Rational rate)
+    {
+        bool positiveRate = rate.Numerator != 0 && rate.Denominator != 0
+            && long.IsNegative(rate.Numerator) == long.IsNegative(rate.Denominator);
+        if (duration <= MediaTime.Zero || !positiveRate)
+            return 0;
+
+        return duration.ToFrame(rate, MidpointRounding.AwayFromZero);
+    }
+
+    private async ValueTask<(Task<Bitmap> ReadbackTask, bool ShouldReleaseRetained)> RenderFrameCore(
+        long frame, CancellationToken cancellationToken)
+    {
+        var time = FrameToTime(frame);
+        int htmlPrefetchAhead = (int)Math.Clamp(_frameCount - 1 - frame, 0, 4);
+
+        if (RenderThread.Dispatcher.CheckAccess())
+        {
+            return RenderCore(time, htmlPrefetchAhead, cancellationToken);
+        }
+        else
+        {
+            return await RenderThread.Dispatcher.InvokeAsync(
+                () => RenderCore(time, htmlPrefetchAhead, cancellationToken), ct: cancellationToken);
+        }
+    }
+
+    private async Task RenderFramesAsync()
+    {
+        var inFlight = new Queue<Task<Bitmap>>(MaxInFlightReadbacks);
+        try
+        {
+            for (long frame = 0; frame < _frameCount && !_cts.Token.IsCancellationRequested; frame++)
+            {
+                (Task<Bitmap> readbackTask, bool shouldReleaseRetained) = await RenderFrameCore(frame, _cts.Token);
+                inFlight.Enqueue(readbackTask);
+
+                if (shouldReleaseRetained)
+                {
+                    // Drain all pending readbacks, release retained targets BEFORE publishing the checkpoint frame
+                    // so callers observing retention after reading the checkpoint frame see the purged state.
+                    var checkpointFrames = new List<Bitmap>(inFlight.Count);
+                    try
+                    {
+                        while (inFlight.Count > 0)
+                        {
+                            // Keep the task queued until WaitAsync succeeds so finally still awaits and disposes it on cancellation.
+                            Bitmap completed = await inFlight.Peek().WaitAsync(_cts.Token);
+                            _ = inFlight.Dequeue();
+                            checkpointFrames.Add(completed);
+                        }
+
+                        await RenderThread.Dispatcher.InvokeAsync(
+                            () => _renderer.ReleaseRetainedRenderTargets(), ct: _cts.Token);
+
+                        for (int i = 0; i < checkpointFrames.Count; i++)
+                        {
+                            Bitmap completed = checkpointFrames[i];
+                            checkpointFrames[i] = null!;
+                            await WriteFrameAsync(_channel.Writer, completed, _cts.Token);
+                        }
+                    }
+                    catch
+                    {
+                        foreach (Bitmap? pending in checkpointFrames)
+                        {
+                            pending?.Dispose();
+                        }
+
+                        throw;
+                    }
+
+                    continue;
+                }
+
+                if (inFlight.Count >= MaxInFlightReadbacks)
+                {
+                    Bitmap completed = await inFlight.Peek().WaitAsync(_cts.Token);
+                    _ = inFlight.Dequeue();
+                    await WriteFrameAsync(_channel.Writer, completed, _cts.Token);
+                }
+            }
+
+            while (inFlight.Count > 0 && !_cts.Token.IsCancellationRequested)
+            {
+                Bitmap completed = await inFlight.Peek().WaitAsync(_cts.Token);
+                _ = inFlight.Dequeue();
+                await WriteFrameAsync(_channel.Writer, completed, _cts.Token);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "An error occurred while rendering frames.");

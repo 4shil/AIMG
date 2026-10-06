@@ -22,3 +22,28 @@ public static class ExportRendererFactory
     /// <param name="scene">The scene to render.</param>
     /// <param name="renderScale">Output scale in device px per logical unit.</param>
     public static SceneRenderer Create(Scene scene, FontManager fonts, DecoderRegistry decoders, float renderScale = 1f)
+    {
+        ArgumentNullException.ThrowIfNull(scene);
+
+        var renderer = new SceneRenderer(
+            scene, new SceneRenderServices(fonts, decoders),
+            RenderIntent.Delivery,
+            renderScale,
+            disableResourceShare: true,
+            maxWorkingScale: WorkingScaleCeiling.Export(),
+            forceOriginalSource: true);
+        try
+        {
+            renderer.CacheOptions = RenderCacheOptions.Disabled;
+        }
+        catch
+        {
+            DisposePreservingPrimaryFailure(renderer);
+            throw;
+        }
+
+        return renderer;
+    }
+
+    /// <summary>
+    /// Creates a composer configured for final output: audio must never read proxy media, even though
