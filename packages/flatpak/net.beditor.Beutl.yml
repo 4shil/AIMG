@@ -39,3 +39,24 @@ modules:
       - install -Dm644 beutl-bin/LICENSE.FFmpegWorker "$FLATPAK_DEST/share/licenses/$FLATPAK_ID/beutl/LICENSE.FFmpegWorker"
       - install -Dm644 beutl-bin/THIRD_PARTY_NOTICES.md "$FLATPAK_DEST/share/licenses/$FLATPAK_ID/beutl/THIRD_PARTY_NOTICES.md"
       - chmod +x /app/lib/beutl/Beutl
+      - chmod +x /app/lib/beutl/Beutl.ExceptionHandler
+      - chmod +x /app/lib/beutl/Beutl.PackageTools.UI
+      - chmod +x /app/lib/beutl/Beutl.FFmpegWorker
+      - chmod +x /app/lib/beutl/Beutl.CefWorker
+      - chmod +x /app/lib/beutl/Beutl.CefWorker.Helper
+      - install -Dm755 beutl-launcher.sh /app/bin/beutl
+      - install -Dm644 net.beditor.Beutl.desktop /app/share/applications/net.beditor.Beutl.desktop
+      - install -Dm644 net.beditor.Beutl.metainfo.xml /app/share/metainfo/net.beditor.Beutl.metainfo.xml
+      - install -Dm644 net.beditor.Beutl.png /app/share/icons/hicolor/256x256/apps/net.beditor.Beutl.png
+    sources:
+      - type: dir
+        path: sources/Beutl-linux-standalone
+        dest: beutl-bin
+      - type: file
+        path: beutl-launcher.sh
+      - type: file
+        path: net.beditor.Beutl.desktop
+      - type: file
+        path: net.beditor.Beutl.metainfo.xml
+      - type: file
+        path: net.beditor.Beutl.png
