@@ -23,3 +23,16 @@
       <ResolvedFileToPublish Remove="@(_LibNode)" />
     </ItemGroup>
     <PropertyGroup>
+      <_LibNodeId>%(_LibNode.NuGetPackageId)</_LibNodeId>
+      <_LibNodeVersion>%(_LibNode.NuGetPackageVersion)</_LibNodeVersion>
+      <_LibNodeChecksumFile>$([System.IO.Path]::GetFullPath('%(_LibNode.RootDir)%(_LibNode.Directory)../../../$(_LibNodeId.ToLowerInvariant()).$(_LibNodeVersion).nupkg.sha512'))</_LibNodeChecksumFile>
+      <_LibNodePackageFile>$(IntermediateOutputPath)libnode.json</_LibNodePackageFile>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(_LibNodeChecksumFile)')" Text="The checksum of libnode is missing: $(_LibNodeChecksumFile)" />
+    <WriteLinesToFile File="$(_LibNodePackageFile)" Overwrite="true" WriteOnlyWhenDifferent="true"
+                      Lines="{ &quot;id&quot;: &quot;$(_LibNodeId)&quot;, &quot;version&quot;: &quot;$(_LibNodeVersion)&quot;, &quot;sha512&quot;: &quot;$([System.IO.File]::ReadAllText('$(_LibNodeChecksumFile)').Trim())&quot; }" />
+    <ItemGroup>
+      <ResolvedFileToPublish Include="$(_LibNodePackageFile)" RelativePath="libnode.json" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+</Project>

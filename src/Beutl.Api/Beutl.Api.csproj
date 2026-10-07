@@ -38,3 +38,24 @@
     <PackageReference Include="System.Security.Cryptography.Pkcs" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" />
   </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Beutl.Core\Beutl.Core.csproj" />
+    <ProjectReference Include="..\Beutl.Configuration\Beutl.Configuration.csproj" />
+    <ProjectReference Include="..\Beutl.Extensibility\Beutl.Extensibility.csproj" />
+    <ProjectReference Include="..\Beutl.Language\Beutl.Language.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Allow package lifecycle tests to exercise internal load/rollback seams without
+         widening the extension API surface. -->
+    <InternalsVisibleTo Include="Beutl.UnitTests" />
+    <InternalsVisibleTo Include="Beutl.Editor" />
+    <!-- The MCP server agents install loads the packages' tool extensions without an editor, through HeadlessExtensionLoader. -->
+    <InternalsVisibleTo Include="Beutl.AgentToolkit" />
+    <InternalsVisibleTo Include="Beutl.AgentToolkit.Tests" />
+    <!-- Headless integration tests exercise the internal authenticated retry seam. -->
+    <InternalsVisibleTo Include="Beutl.HeadlessUITests" />
+  </ItemGroup>
+
+</Project>
