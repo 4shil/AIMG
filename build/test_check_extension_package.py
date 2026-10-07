@@ -49,3 +49,29 @@ class CheckPackageTests(unittest.TestCase):
                     self.check(dependencies))
 
     def test_reports_a_build_only_or_unpacked_dependency(self):
+        problems = self.check([("Beutl.Extensibility", VERSION), ("Beutl.Engine.SourceGenerators", VERSION), ("Other", "1.0.0")])
+
+        self.assertEqual(problems, [
+            "a dependency on Beutl.Engine.SourceGenerators, which only runs at build time",
+            "a dependency on Other 1.0.0, which is not a packed Beutl package",
+        ])
+
+    def test_reports_a_missing_extension_assembly_and_copies_of_host_libraries(self):
+        problems = self.check([("Beutl.Extensibility", VERSION)], files=("lib/net11.0/Beutl.Engine.dll",))
+
+        self.assertEqual(problems, [
+            f"no lib/*/{check.NAME}.dll",
+            "lib/net11.0/Beutl.Engine.dll, a copy of a library that the host provides",
+        ])
+
+    def test_reports_a_state_machine_that_runtime_async_would_have_removed(self):
+        dependencies = [("Beutl.Extensibility", VERSION)]
+
+        self.assertEqual(self.check(dependencies, assembly=b"\0Waits\0YieldAsync\0"), [])
+        self.assertEqual(self.check(dependencies, assembly=b"\0Waits\0YieldAsync\0<YieldAsync>d__0\0"), [
+            "a state machine for YieldAsync, so the SDK did not turn on runtime async",
+        ])
+
+
+if __name__ == "__main__":
+    unittest.main()

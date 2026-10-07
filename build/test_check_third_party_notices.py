@@ -17,3 +17,13 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             "Tool/1": {"type": "package", "runtime": {"lib/tool.dll": {}}},
         }
         portable = dict(packages, **{"Native/1": {"type": "package", "dependencies": {"AndroidOnly": "1"}},
+                                     "AndroidOnly/1": {"type": "package", "native": {"android.so": {}}}})
+        assets = {"projectFileDependencyGroups": {"net11.0": ["App.Library >= 1", "AvaloniaUI.DiagnosticsSupport >= 1"]},
+                  "targets": {"net11.0": portable, "net11.0/linux-x64": packages}}
+        self.assertEqual(runtime_packages(assets), {"Managed", "Native", "RidAsset"})
+
+    def test_notice_family_and_explicit_patterns_respect_package_boundaries(self):
+        patterns = notice_patterns("## Example (worker only)\nPackages: `Other.Native.*`, `Single`\n")
+        for package in ("Example", "Example.Child", "Other.Native.linux", "Single"):
+            self.assertTrue(any(fnmatch.fnmatchcase(package.lower(), pattern) for pattern in patterns))
+        self.assertFalse(any(fnmatch.fnmatchcase("exampleextra", pattern) for pattern in patterns))

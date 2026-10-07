@@ -216,3 +216,112 @@ class SmokeTestOutputTests(unittest.TestCase):
         self.assertIn("::error::Beutl.AgentToolkit.Mcp was killed by SIGABRT before it answered initialize.\n"
                       "    Unhandled exception. System.IO.FileNotFoundException: ModelContextProtocol.Core\n", stdout)
 
+    def test_host_that_never_answers_times_out(self):
+        code, stdout, _ = self.run_main(mcp="import time; time.sleep(30)", timeout=1)
+        self.assertEqual(code, 1)
+        self.assertIn("::error::Beutl.AgentToolkit.Mcp did not answer initialize within 1 s.", stdout)
+
+        # Notifications do not extend the deadline.
+        code, stdout, _ = self.run_main(mcp=answering("""while True:
+        print(json.dumps({"jsonrpc": "2.0", "method": "notifications/message", "params": {}}), flush=True)
+        __import__("time").sleep(0.01)
+        """), timeout=1)
+        self.assertEqual(code, 1)
+        self.assertIn("::error::Beutl.AgentToolkit.Mcp did not answer initialize within 1 s.", stdout)
+
+    def test_host_must_exit_cleanly_at_the_end_of_stdin(self):
+        response = ('print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {'
+                    '"protocolVersion": "2025-06-18", "serverInfo": {"name": "Fake"}}}), flush=True)')
+        code, stdout, _ = self.run_main(mcp=answering(response, after="sys.stdin.read(); sys.exit(3)"))
+        self.assertEqual(code, 1)
+        self.assertIn("::error::Beutl.AgentToolkit.Mcp answered initialize but exited with 3 "
+                      "after its stdin closed.", stdout)
+
+        code, stdout, _ = self.run_main(
+            mcp=answering(response, after="sys.stdin.read(); import time; time.sleep(30)"), timeout=1)
+        self.assertEqual(code, 1)
+        self.assertIn("::error::Beutl.AgentToolkit.Mcp answered initialize but did not exit within 1 s "
+                      "after its stdin closed.", stdout)
+
+    def test_missing_helpers_are_named(self):
+        code, stdout, _ = self.run_main(worker=None, mcp=None)
+        self.assertEqual(code, 1)
+        self.assertRegex(stdout, r"^::error::\S+ has no Beutl\.FFmpegWorker or Beutl\.AgentToolkit\.Mcp; "
+                                 r"expected the publish output\.\n$")
+        code, stdout, _ = self.run_main(mcp=None)
+        self.assertEqual(code, 1)
+        self.assertRegex(stdout, r"^::error::\S+ has no Beutl\.AgentToolkit\.Mcp; expected the publish output\.\n$")
+        code, stdout, _ = self.run_main(agent=None)
+        self.assertEqual(code, 1)
+        self.assertIn("has no Beutl.Agents.Worker; expected the publish output.", stdout)
+        code, stdout, _ = self.run_main(cef=None)
+        self.assertEqual(code, 1)
+        self.assertIn("has no Beutl.CefWorker; expected the publish output.", stdout)
+
+    def test_timeout_must_be_positive(self):
+        code, _, stderr = self.run_main(timeout=0)
+        self.assertEqual(code, 2)
+        self.assertIn("--timeout must be positive", stderr)
+
+
+class AgentWorkerSmokeTests(unittest.TestCase):
+    def check_worker(self, body, change_output=lambda directory, restored: None):
+        # Launch a real subprocess on Windows as well as Unix without a platform-specific stub executable.
+        from subprocess import Popen
+
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory, "worker.py")
+            script.write_text(textwrap.dedent(body), encoding="utf-8")
+            change_output(Path(directory), restore_libnode(directory))
+            with mock.patch.dict(os.environ, {"NUGET_PACKAGES": str(Path(directory, "packages"))}), \
+                    mock.patch.object(smoke.subprocess, "Popen", side_effect=lambda command, **kw: Popen(
+                        [sys.executable, str(script), *command[1:]], **kw)):
+                return smoke.check_agent_worker(script, Path(directory), 5)
+
+    def test_agent_worker_answers_and_shuts_down(self):
+        self.assertRegex(self.check_worker(AGENT_WORKER), r"answered ping: Node\.js 26\.13\.1, PID \d+\.")
+
+    def test_output_must_not_carry_node(self):
+        with self.assertRaisesRegex(smoke.Failure, r"carries libnode\.so, which the application downloads"):
+            self.check_worker(AGENT_WORKER, lambda directory, _: (directory / "libnode.so").touch())
+
+    def test_output_must_name_the_package_with_node(self):
+        with self.assertRaisesRegex(smoke.Failure, r"libnode\.json does not name the Node\.js package"):
+            self.check_worker(AGENT_WORKER, lambda directory, _: (directory / "libnode.json").unlink())
+        with self.assertRaisesRegex(smoke.Failure, "has no libnode; run the check on the machine that built the output"):
+            self.check_worker(AGENT_WORKER, lambda _, restored: (restored / "runtimes/linux-x64/native/libnode.so").unlink())
+        with self.assertRaisesRegex(smoke.Failure, "has another checksum"):
+            self.check_worker(AGENT_WORKER, lambda _, restored: next(restored.glob("*.sha512")).write_text("b3RoZXI="))
+
+    def test_packages_are_where_nuget_says(self):
+        with mock.patch.dict(os.environ), mock.patch.object(smoke.subprocess, "run") as run:
+            os.environ.pop("NUGET_PACKAGES", None)
+            run.return_value.stdout = "global-packages: /moved/packages/\n"
+            self.assertEqual(smoke.nuget_packages(), Path("/moved/packages"))
+            run.side_effect = FileNotFoundError("dotnet")
+            with self.assertRaisesRegex(smoke.Failure, "dotnet did not say where NuGet keeps its packages"):
+                smoke.nuget_packages()
+
+    def test_agent_worker_stdout_is_only_json_rpc(self):
+        for body in (
+            "print('log before ping', flush=True)\n" + textwrap.dedent(AGENT_WORKER),
+            AGENT_WORKER + "\n    print('log after shutdown', flush=True)\n",
+            AGENT_WORKER.replace("os.getpid()", "float('nan')"),
+        ):
+            with self.subTest(body=body), self.assertRaisesRegex(smoke.Failure, "not JSON-RPC to stdout"):
+                self.check_worker(body)
+
+    def test_agent_worker_ping_requires_a_node_version_and_process_id(self):
+        for result in ('{"processId": 1}', '{"nodeVersion": "26.13.1", "processId": true}'):
+            body = AGENT_WORKER.replace('{"nodeVersion": "26.13.1", "processId": os.getpid()}',
+                                        f"json.loads({result!r})")
+            with self.subTest(result=result), self.assertRaisesRegex(smoke.Failure, "valid nodeVersion and processId"):
+                self.check_worker(body)
+
+    def test_agent_worker_must_exit_with_zero(self):
+        with self.assertRaisesRegex(smoke.Failure, "exited with 7 after its stdin closed"):
+            self.check_worker(AGENT_WORKER + "\n    sys.exit(7)\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
