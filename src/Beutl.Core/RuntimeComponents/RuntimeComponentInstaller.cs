@@ -277,3 +277,143 @@ public sealed class RuntimeComponentInstaller
     }
 
     private async Task<RuntimeComponentResult> RunAsync(
+        Request request, Task<RuntimeComponentInfo?>? found, CancellationTokenSource cancellation)
+    {
+        CancellationToken token = cancellation.Token;
+        bool isUserRequested = request != Request.Needed;
+        RuntimeComponentResult result;
+        string? summary = null;
+        string? host = null;
+        try
+        {
+            if (found is not null && await found.ConfigureAwait(false) is not null)
+            {
+                result = new RuntimeComponentResult(true);
+            }
+            else if (request == Request.Needed && IsLeftToUser())
+            {
+                result = new RuntimeComponentResult(false, Failure: Declined());
+            }
+            else
+            {
+                Report(new RuntimeComponentProgress(RuntimeComponentInstallStage.Preparing));
+                s_logger.LogInformation("Installing {Component}", Component.Id);
+                var watch = Stopwatch.StartNew();
+                long downloaded;
+                // Its folders are gone before the end is said.
+                using (RuntimeComponentInstallContext context = _manager.CreateContext(Report, isReinstall: request == Request.Reinstall))
+                {
+                    try
+                    {
+                        await Component.InstallAsync(context, token).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        host = context.LastHost;
+                        downloaded = context.DownloadedBytes;
+                    }
+                }
+
+                s_logger.LogInformation("Installed {Component} in {Seconds:0} s", Component.Id, watch.Elapsed.TotalSeconds);
+                summary = downloaded == 0 ? null : string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{Component.DisplayName} was not installed, so it was downloaded ({downloaded / 1048576.0:0.#} MB) and installed in {watch.Elapsed.TotalSeconds:0} s; it is kept for later.");
+                result = new RuntimeComponentResult(true);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            s_logger.LogInformation("The installation of {Component} was canceled", Component.Id);
+            result = new RuntimeComponentResult(false, Failure: Declined());
+        }
+        catch (Exception ex)
+        {
+            var failure = RuntimeComponentFailure.From(ex, host);
+            // A connection that is missing is nothing that Beutl could do better.
+            s_logger.Log(
+                failure.Kind is RuntimeComponentFailureKind.Other or RuntimeComponentFailureKind.Damaged ? LogLevel.Error : LogLevel.Warning,
+                ex, "{Component} could not be installed", Component.Id);
+            result = new RuntimeComponentResult(false, Failure: failure);
+        }
+
+        bool isFailed = result.Failure is { Kind: not RuntimeComponentFailureKind.Declined } && !token.IsCancellationRequested;
+        lock (_lock)
+        {
+            _running = null;
+            _cancellation = null;
+            // Who stops an update wants to go on with the version before.
+            if (request == Request.Reinstall)
+                _isDeclined = false;
+            _lastFailure = isFailed ? (result.Failure!, request == Request.Reinstall, Environment.TickCount64) : null;
+            if (_waiters > 0 && summary is not null)
+                _summary = summary;
+        }
+
+        cancellation.Dispose();
+        Publish(isFailed
+            ? new RuntimeComponentStatus(RuntimeComponentState.Failed, Failure: result.Failure) { IsUserRequested = isUserRequested }
+            : RuntimeComponentStatus.Idle);
+        if (result.IsInstalled)
+            RaiseInstalled();
+        return result;
+
+        void Report(RuntimeComponentProgress progress)
+            => Publish(new RuntimeComponentStatus(RuntimeComponentState.Installing, progress) { IsUserRequested = isUserRequested });
+    }
+
+    // Whether it is not installed because something needs it: only the user installs it, or they uninstalled what would come by itself.
+    private bool IsLeftToUser() => Component.AutoInstall switch
+    {
+        RuntimeComponentAutoInstall.Never => true,
+        RuntimeComponentAutoInstall.AtStartup => _manager.Records.IsRemoved(Component.Id),
+        _ => false,
+    };
+
+    private RuntimeComponentFailure Declined()
+        => new(
+            RuntimeComponentFailureKind.Declined,
+            Component.AutoInstall == RuntimeComponentAutoInstall.Never
+                ? $"{Component.DisplayName} is not installed. It is only installed when the user asks for it."
+                : $"{Component.DisplayName} is not installed, because its installation was canceled or it was uninstalled. It can be installed in Beutl's settings.");
+
+    private void ForgetFailure()
+    {
+        lock (_lock)
+        {
+            _lastFailure = null;
+            if (Status.State != RuntimeComponentState.Failed)
+                return;
+        }
+
+        Publish(RuntimeComponentStatus.Idle);
+    }
+
+    private void Publish(RuntimeComponentStatus status)
+    {
+        Volatile.Write(ref _status, status);
+        try
+        {
+            StatusChanged?.Invoke(status);
+        }
+        catch (Exception ex)
+        {
+            s_logger.LogError(ex, "Something that shows the installation of {Component} failed", Component.Id);
+        }
+
+        _manager.OnStatusChanged(this);
+    }
+
+    private void RaiseInstalled()
+    {
+        try
+        {
+            Installed?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            s_logger.LogError(ex, "Something that was told that {Component} is installed failed", Component.Id);
+        }
+
+        _manager.OnInstalled(this);
+    }
+}

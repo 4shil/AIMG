@@ -247,3 +247,128 @@ public sealed class RuntimeComponentInstallContext : IDisposable
             }
             else if (Ends(".tar.xz"))
             {
+                await ExtractWithTarAsync(archivePath, directory, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                throw new NotSupportedException($"{name} is not an archive that can be unpacked.");
+            }
+        }
+        catch (InvalidDataException ex)
+        {
+            throw new RuntimeComponentException($"{name} could not be unpacked: {ex.Message}", ex) { Kind = RuntimeComponentFailureKind.Damaged };
+        }
+
+        bool Ends(string extension) => name.EndsWith(extension, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static async Task ExtractWithTarAsync(string archivePath, string directory, CancellationToken cancellationToken)
+    {
+        var info = new ProcessStartInfo("tar")
+        {
+            ArgumentList = { "-xJf", archivePath, "-C", directory },
+            RedirectStandardError = true,
+            RedirectStandardOutput = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        (int exitCode, _, string error) = await RuntimeComponentProcess.RunAsync(info, cancellationToken).ConfigureAwait(false);
+        if (exitCode != 0)
+        {
+            throw new RuntimeComponentException(
+                $"tar could not unpack {Path.GetFileName(archivePath)} (exit code {exitCode}): {error.Trim()}");
+        }
+    }
+
+    /// <summary>
+    /// Moves a finished folder to its place in one step, in place of the one that is there. When it cannot be moved, the one that was
+    /// there is there again.
+    /// </summary>
+    /// <param name="source">The finished folder, below a folder of <see cref="CreateWorkDirectory"/>.</param>
+    /// <param name="destination">Where it is to be.</param>
+    /// <exception cref="RuntimeComponentException">Files of the folder that is there are in use.</exception>
+    public Task MoveIntoPlaceAsync(string source, string destination, CancellationToken cancellationToken)
+        => MoveIntoPlaceAsync(source, destination, keepExisting: null, verify: null, cancellationToken);
+
+    /// <inheritdoc cref="MoveIntoPlaceAsync(string, string, CancellationToken)"/>
+    /// <param name="verify">
+    /// Tries the software out where it is now. When it throws, the folder that was there before is put back. It must have stopped what it
+    /// started by then.
+    /// </param>
+    public Task MoveIntoPlaceAsync(string source, string destination, Func<Task> verify, CancellationToken cancellationToken)
+        => MoveIntoPlaceAsync(source, destination, keepExisting: null, verify, cancellationToken);
+
+    // keepExisting says whether what is there by now, put there by another program meanwhile, is to stay. Another program may be
+    // running from it. So this checks and moves for one caller at a time, across processes.
+    internal async Task MoveIntoPlaceAsync(
+        string source, string destination, Func<bool>? keepExisting, Func<Task>? verify, CancellationToken cancellationToken)
+    {
+        string parent = Path.GetDirectoryName(destination)!;
+        Directory.CreateDirectory(parent);
+        using FileStream _ = await RuntimeComponentFiles.LockAsync(parent, cancellationToken).ConfigureAwait(false);
+        if (keepExisting?.Invoke() == true)
+        {
+            _logger.LogInformation("{Directory} was installed by another caller meanwhile", destination);
+            return;
+        }
+
+        string? previous = null;
+        if (Directory.Exists(destination))
+        {
+            previous = RuntimeComponentFiles.GetTemporaryPath(parent, RuntimeComponentFiles.OldPrefix);
+            // It keeps this date, and another installation deletes what is old, as a program that crashed left it.
+            Directory.SetLastWriteTimeUtc(destination, DateTime.UtcNow);
+            await RuntimeComponentFiles.MoveAsync(destination, previous, cancellationToken).ConfigureAwait(false);
+        }
+
+        try
+        {
+            await RuntimeComponentFiles.MoveAsync(source, destination, cancellationToken).ConfigureAwait(false);
+            if (verify is not null)
+                await verify().ConfigureAwait(false);
+        }
+        catch
+        {
+            await PutBackAsync(destination, previous).ConfigureAwait(false);
+            throw;
+        }
+
+        if (previous is not null)
+            RuntimeComponentFiles.TryDelete(previous, _logger);
+    }
+
+    // The new one is moved out of the way first, as Windows does not delete a library in it that is still loaded.
+    private async Task PutBackAsync(string destination, string? previous)
+    {
+        try
+        {
+            string removed = RuntimeComponentFiles.GetTemporaryPath(Path.GetDirectoryName(destination)!, RuntimeComponentFiles.RemovedPrefix);
+            if (Directory.Exists(destination))
+                await RuntimeComponentFiles.MoveAsync(destination, removed, CancellationToken.None).ConfigureAwait(false);
+            if (previous is not null)
+                await RuntimeComponentFiles.MoveAsync(previous, destination, CancellationToken.None).ConfigureAwait(false);
+            RuntimeComponentFiles.TryDelete(removed, _logger);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Could not put back what was in {Directory}", destination);
+        }
+    }
+
+    public void Dispose()
+    {
+        HttpClient.Dispose();
+        foreach (string directory in _workDirectories)
+            RuntimeComponentFiles.TryDelete(directory, _logger);
+    }
+
+    private sealed class HostNotingHandler(RuntimeComponentInstallContext context, HttpMessageHandler innerHandler)
+        : DelegatingHandler(innerHandler)
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            context.LastHost = request.RequestUri?.Host;
+            return base.SendAsync(request, cancellationToken);
+        }
+    }
+}

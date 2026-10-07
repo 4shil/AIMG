@@ -122,3 +122,65 @@ public sealed class RuntimeComponentManager : IDisposable
         }
         catch (Exception ex)
         {
+            s_logger.LogWarning(ex, "Could not find out whether {Component} is installed", component.Id);
+        }
+    }
+
+    internal async Task CleanUpAsync(CancellationToken cancellationToken)
+    {
+        // Most of the software is in a folder of the home itself.
+        if (Directory.Exists(_homeDirectory))
+            RuntimeComponentFiles.DeleteLeftovers(_homeDirectory, s_logger);
+        foreach (RuntimeComponentInstaller installer in _installers)
+        {
+            try
+            {
+                await installer.Component.CleanUpAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                s_logger.LogWarning(ex, "Could not remove what earlier versions of {Component} left", installer.Component.Id);
+            }
+        }
+    }
+
+    internal HttpMessageHandler CreateHandler() => _createHandler();
+
+    internal RuntimeComponentInstallContext CreateContext(Action<RuntimeComponentProgress> report, bool isReinstall)
+        => new(CreateHandler(), report, isReinstall, s_logger) { StallTimeout = StallTimeout };
+
+    internal void OnStatusChanged(RuntimeComponentInstaller installer)
+    {
+        try
+        {
+            StatusChanged?.Invoke(installer);
+        }
+        catch (Exception ex)
+        {
+            s_logger.LogError(ex, "Something that shows the installation of {Component} failed", installer.Component.Id);
+        }
+    }
+
+    internal void OnInstalled(RuntimeComponentInstaller installer)
+    {
+        try
+        {
+            Installed?.Invoke(installer);
+        }
+        catch (Exception ex)
+        {
+            s_logger.LogError(ex, "Something that was told that {Component} is installed failed", installer.Component.Id);
+        }
+    }
+
+    /// <summary>
+    /// Stops the installations that are under way. They remove what they had written, so the caller, which is on its way out, is held up
+    /// for a moment to let them.
+    /// </summary>
+    public void Dispose()
+    {
+        _shutdown.Cancel();
+        foreach (RuntimeComponentInstaller installer in _installers)
+            installer.Stop();
+    }
+}
