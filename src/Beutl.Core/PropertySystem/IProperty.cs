@@ -104,3 +104,56 @@ public interface IProperty<T> : IProperty
         }
     }
 
+    event EventHandler<PropertyValueChangedEventArgs<T>>? ValueChanged;
+
+    void operator <<=(T value);
+}
+
+// A property that also takes an expression: a user expression, a reference, a node connection or keyframes.
+public interface IExpressionProperty : IProperty
+{
+    // The top of the expression chain; setting one without keyframes keeps the property's keyframes below it.
+    IExpression? Expression { get; set; }
+
+    bool IsAnimatable { get; }
+
+    // Whether the expression slot holds a reference to another object, as Property.CreateReference<T>() declares.
+    bool IsReference { get; }
+
+    // Whether an expression other than keyframes is on top.
+    bool HasExpression { get; }
+
+    /// <summary>
+    /// Gets the latest expression evaluation error, cleared after a successful evaluation or
+    /// when the expression changes. This transient diagnostic is not a document edit.
+    /// </summary>
+    string? ExpressionError => null;
+
+    void DeserializeExpression(JsonNode expressionNode);
+
+    JsonNode? SerializeExpression();
+}
+
+public interface IExpressionProperty<T> : IExpressionProperty, IProperty<T>
+{
+    new IExpression<T>? Expression { get; set; }
+
+    IExpression? IExpressionProperty.Expression
+    {
+        get => Expression;
+        set => Expression = (IExpression<T>?)value;
+    }
+
+    T Evaluate(EvaluationContext context);
+
+    event Action<IExpression<T>?>? ExpressionChanged;
+}
+
+public class PropertyValueChangedEventArgs<T>(IProperty<T> property, T oldValue, T newValue) : EventArgs
+{
+    public IProperty<T> Property { get; } = property;
+
+    public T OldValue { get; } = oldValue;
+
+    public T NewValue { get; } = newValue;
+}

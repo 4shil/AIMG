@@ -46,3 +46,28 @@ internal class TypeNameTokenizer(string s)
                     {
                         list.Add(new(TokenType.Part, s.Substring(start, i - start)));
                         i--;
+                        break;
+                    }
+
+                    i++;
+                    if (i >= s.Length)
+                    {
+                        list.Add(new(TokenType.Part, s.Substring(start, i - start)));
+                        break;
+                    }
+                }
+            }
+        }
+
+        return list;
+    }
+
+    private static bool IsKigou(char c)
+    {
+        return c switch
+        {
+            '[' or ']' or ':' or '<' or '>' or '.' or ',' => true,
+            _ => false,
+        };
+    }
+}
