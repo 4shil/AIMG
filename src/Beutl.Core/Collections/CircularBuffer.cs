@@ -260,3 +260,134 @@ public class CircularBuffer<T> : IEnumerable<T>
     }
 
     /// <summary>
+    /// Get the contents of the buffer as 2 ArraySegments.
+    /// Respects the logical contents of the buffer, where
+    /// each segment and items in each segment are ordered
+    /// according to insertion.
+    ///
+    /// Fast: does not copy the array elements.
+    /// Useful for methods like <c>Send(IList&lt;ArraySegment&lt;Byte&gt;&gt;)</c>.
+    /// 
+    /// <remarks>Segments may be empty.</remarks>
+    /// </summary>
+    /// <returns>An IList with 2 segments corresponding to the buffer content.</returns>
+    public IList<ArraySegment<T>> ToArraySegments()
+    {
+        return [ArrayOne(), ArrayTwo()];
+    }
+
+    #region IEnumerable<T> implementation
+    /// <summary>
+    /// Returns an enumerator that iterates through this buffer.
+    /// </summary>
+    /// <returns>An enumerator that can be used to iterate this collection.</returns>
+    public IEnumerator<T> GetEnumerator()
+    {
+        IList<ArraySegment<T>> segments = ToArraySegments();
+        foreach (ArraySegment<T> segment in segments)
+        {
+            for (int i = 0; i < segment.Count; i++)
+            {
+                yield return segment.Array![segment.Offset + i];
+            }
+        }
+    }
+    #endregion
+    #region IEnumerable implementation
+    IEnumerator IEnumerable.GetEnumerator()
+    {
+        return GetEnumerator();
+    }
+    #endregion
+
+    private void ThrowIfEmpty(string message = "Cannot access an empty buffer.")
+    {
+        if (IsEmpty)
+        {
+            throw new InvalidOperationException(message);
+        }
+    }
+
+    /// <summary>
+    /// Increments the provided index variable by one, wrapping
+    /// around if necessary.
+    /// </summary>
+    /// <param name="index"></param>
+    private void Increment(ref int index)
+    {
+        if (++index == Capacity)
+        {
+            index = 0;
+        }
+    }
+
+    /// <summary>
+    /// Decrements the provided index variable by one, wrapping
+    /// around if necessary.
+    /// </summary>
+    /// <param name="index"></param>
+    private void Decrement(ref int index)
+    {
+        if (index == 0)
+        {
+            index = Capacity;
+        }
+        index--;
+    }
+
+    /// <summary>
+    /// Converts the index in the argument to an index in <code>_buffer</code>
+    /// </summary>
+    /// <returns>
+    /// The transformed index.
+    /// </returns>
+    /// <param name='index'>
+    /// External index.
+    /// </param>
+    private int InternalIndex(int index)
+    {
+        return _start + (index < (Capacity - _start) ? index : index - Capacity);
+    }
+
+    // doing ArrayOne and ArrayTwo methods returning ArraySegment<T> as seen here: 
+    // http://www.boost.org/doc/libs/1_37_0/libs/circular_buffer/doc/circular_buffer.html#classboost_1_1circular__buffer_1957cccdcb0c4ef7d80a34a990065818d
+    // http://www.boost.org/doc/libs/1_37_0/libs/circular_buffer/doc/circular_buffer.html#classboost_1_1circular__buffer_1f5081a54afbc2dfc1a7fb20329df7d5b
+    // should help a lot with the code.
+
+    #region Array items easy access.
+    // The array is composed by at most two non-contiguous segments, 
+    // the next two methods allow easy access to those.
+
+    private ArraySegment<T> ArrayOne()
+    {
+        if (IsEmpty)
+        {
+            return new ArraySegment<T>([]);
+        }
+        else if (_start < _end)
+        {
+            return new ArraySegment<T>(_buffer, _start, _end - _start);
+        }
+        else
+        {
+            return new ArraySegment<T>(_buffer, _start, _buffer.Length - _start);
+        }
+    }
+
+    private ArraySegment<T> ArrayTwo()
+    {
+        if (IsEmpty)
+        {
+            return new ArraySegment<T>([]);
+        }
+        else if (_start < _end)
+        {
+            return new ArraySegment<T>(_buffer, _end, 0);
+        }
+        else
+        {
+            return new ArraySegment<T>(_buffer, 0, _end);
+        }
+    }
+    #endregion
+}

@@ -196,3 +196,102 @@ internal static class TypeFormat
     private static bool IsUnloaded(Type type) => s_unloadedTypes.TryGetValue(type, out _);
 
     internal static bool IsUnloadedAssembly(Assembly assembly) => s_unloadedAssemblies.TryGetValue(assembly, out _);
+
+    // Whether type, its generic type definition or one of its type arguments matches.
+    private static bool ContainsType(Type type, Func<Type, bool> match)
+    {
+        if (match(type))
+        {
+            return true;
+        }
+
+        if (type.HasElementType && ContainsType(type.GetElementType()!, match))
+            return true;
+
+        if (type.IsGenericType && !type.IsGenericTypeDefinition)
+        {
+            if (match(type.GetGenericTypeDefinition()))
+            {
+                return true;
+            }
+
+            foreach (Type argument in type.GetGenericArguments())
+            {
+                if (ContainsType(argument, match))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // Adds the former names of the types in each assembly loaded since the last scan.
+    private static void ScanNewAssemblies()
+    {
+        Assembly core = typeof(FormerPersistedNameAttribute).Assembly;
+        string? coreName = core.GetName().Name;
+        foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (s_scannedAssemblies.TryGetValue(assembly, out _))
+            {
+                continue;
+            }
+
+            s_scannedAssemblies.AddOrUpdate(assembly, s_marker);
+            try
+            {
+                ScanAssembly(assembly, core, coreName);
+            }
+            catch (Exception ex)
+            {
+                // A plugin assembly that cannot be read must not stop other names from resolving.
+                Logger.LogWarning(ex, "Could not read the former persisted names in {Assembly}.", assembly.FullName);
+            }
+        }
+    }
+
+    private static void ScanAssembly(Assembly assembly, Assembly core, string? coreName)
+    {
+        // Only an assembly that references Beutl.Core can apply the attribute.
+        if (assembly.IsDynamic
+            || (assembly != core && !assembly.GetReferencedAssemblies().Any(name => name.Name == coreName)))
+        {
+            return;
+        }
+
+        foreach (Type type in GetLoadableTypes(assembly))
+        {
+            if (IsUnloaded(type))
+            {
+                continue;
+            }
+
+            foreach (FormerTypeName name in GetFormerNames(type))
+            {
+                string key = AliasKey(name.AssemblyName, name.FullName);
+                if (!s_aliases.TryAdd(key, type) && s_aliases[key] != type)
+                {
+                    Logger.LogWarning(
+                        "Ignoring the former persisted name {Name} of {Type}: {Other} gives it too.",
+                        key,
+                        type,
+                        s_aliases[key]);
+                }
+            }
+        }
+    }
+
+    private static Type[] GetLoadableTypes(Assembly assembly)
+    {
+        try
+        {
+            return assembly.GetTypes();
+        }
+        catch (ReflectionTypeLoadException ex)
+        {
+            return ex.Types.OfType<Type>().ToArray();
+        }
+    }
+}

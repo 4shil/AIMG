@@ -55,3 +55,32 @@ public static class TypeDisplayHelpers
     {
         ArgumentNullException.ThrowIfNull(type);
 
+        return GetDisplayInfo(type).Description;
+    }
+
+    public static string GetLocalizedName(MemberInfo member)
+    {
+        ArgumentNullException.ThrowIfNull(member);
+
+        return GetDisplayInfo(member).Name;
+    }
+
+    public static string? GetLocalizedDescription(MemberInfo member)
+    {
+        ArgumentNullException.ThrowIfNull(member);
+
+        return GetDisplayInfo(member).Description;
+    }
+
+    private static void Unregister(Type[] types)
+    {
+        foreach (Type type in types)
+        {
+            s_displayCache.Remove(type);
+            foreach (var kvp in s_memberDisplayCache.Where(kvp => kvp.Key.DeclaringType == type))
+            {
+                s_memberDisplayCache.Remove(kvp.Key);
+            }
+        }
+    }
+}
