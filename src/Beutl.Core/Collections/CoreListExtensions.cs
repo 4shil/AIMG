@@ -91,3 +91,50 @@ public static class CoreListExtensions
                     AddItems(added, e.NewStartingIndex, e.NewItems!);
                     break;
 
+                case NotifyCollectionChangedAction.Remove:
+                    RemoveItems(removed, e.OldStartingIndex, e.OldItems!);
+                    break;
+
+                case NotifyCollectionChangedAction.Reset:
+                    reset();
+                    addAll();
+                    break;
+            }
+        };
+    }
+
+    private static void AddItems<T>(Action<int, T> added, int index, IList items)
+    {
+        foreach (T item in items)
+        {
+            added(index++, item);
+        }
+    }
+
+    private static void AddItems<T, TCollection>(Action<int, T> added, int index, TCollection items)
+        where TCollection : IReadOnlyList<T>
+    {
+        foreach (T item in items)
+        {
+            added(index++, item);
+        }
+    }
+
+    private static void RemoveItems<T>(Action<int, T> removed, int index, IList items)
+    {
+        for (int i = items.Count - 1; i >= 0; --i)
+        {
+            removed(index + i, (T)items[i]!);
+        }
+    }
+
+    private static IDisposable Subscribe<TCollection>(
+        TCollection collection,
+        NotifyCollectionChangedEventHandler handler)
+        where TCollection : INotifyCollectionChanged
+    {
+        collection.CollectionChanged += handler;
+
+        return Disposable.Create(() => collection.CollectionChanged -= handler);
+    }
+}

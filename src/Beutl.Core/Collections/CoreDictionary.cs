@@ -128,3 +128,69 @@ public class CoreDictionary<TKey, TValue> : IDictionary<TKey, TValue>,
         }
     }
 
+    public bool TryGetValue(TKey key, [MaybeNullWhen(false)] out TValue value) => _inner.TryGetValue(key, out value);
+
+    IEnumerator IEnumerable.GetEnumerator() => _inner.GetEnumerator();
+
+    void ICollection.CopyTo(Array array, int index) => ((ICollection)_inner).CopyTo(array, index);
+
+    void ICollection<KeyValuePair<TKey, TValue>>.Add(KeyValuePair<TKey, TValue> item)
+    {
+        Add(item.Key, item.Value);
+    }
+
+    bool ICollection<KeyValuePair<TKey, TValue>>.Contains(KeyValuePair<TKey, TValue> item)
+    {
+        return _inner.Contains(item);
+    }
+
+    bool ICollection<KeyValuePair<TKey, TValue>>.Remove(KeyValuePair<TKey, TValue> item)
+    {
+        return _inner.Contains(item) && Remove(item.Key);
+    }
+
+    void IDictionary.Add(object key, object? value) => Add((TKey)key, (TValue)value!);
+
+    bool IDictionary.Contains(object key) => ((IDictionary)_inner).Contains(key);
+
+    IDictionaryEnumerator IDictionary.GetEnumerator() => ((IDictionary)_inner).GetEnumerator();
+
+    void IDictionary.Remove(object key) => Remove((TKey)key);
+
+    private void NotifySet(TKey key, TValue value, bool replace, TValue old)
+    {
+        if (replace)
+        {
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs($"Item[{key}]"));
+
+            if (CollectionChanged != null)
+            {
+                var e = new NotifyCollectionChangedEventArgs(
+                    NotifyCollectionChangedAction.Replace,
+                    new KeyValuePair<TKey, TValue>(key, value),
+                    new KeyValuePair<TKey, TValue>(key, old));
+                CollectionChanged(this, e);
+            }
+        }
+        else
+        {
+            NotifyAdd(key, value);
+        }
+    }
+
+    private void NotifyAdd(TKey key, TValue value)
+    {
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Count)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs($"Item[{key}]"));
+
+
+        if (CollectionChanged != null)
+        {
+            var e = new NotifyCollectionChangedEventArgs(
+                NotifyCollectionChangedAction.Add,
+                new[] { new KeyValuePair<TKey, TValue>(key, value) },
+                -1);
+            CollectionChanged(this, e);
+        }
+    }
+}

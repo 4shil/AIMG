@@ -494,3 +494,251 @@ public class CoreList<T> : ICoreList<T>
     }
 
     void IList.Clear()
+    {
+        Clear();
+    }
+
+    int IList.IndexOf(object? value)
+    {
+        return IndexOf((T)value!);
+    }
+
+    void IList.Insert(int index, object? value)
+    {
+        Insert(index, (T)value!);
+    }
+
+    void IList.Remove(object? value)
+    {
+        Remove((T)value!);
+    }
+
+    void IList.RemoveAt(int index)
+    {
+        RemoveAt(index);
+    }
+
+    void ICollection.CopyTo(Array array, int index)
+    {
+        ArgumentNullException.ThrowIfNull(array);
+
+        if (array.Rank != 1)
+        {
+            throw new ArgumentException("Multi-dimensional arrays are not supported.");
+        }
+
+        if (array.GetLowerBound(0) != 0)
+        {
+            throw new ArgumentException("Non-zero lower bounds are not supported.");
+        }
+
+        if (index < 0)
+        {
+            throw new ArgumentException("Invalid index.");
+        }
+
+        if (array.Length - index < Count)
+        {
+            throw new ArgumentException("The target array is too small.");
+        }
+
+        if (array is T[] tArray)
+        {
+            Inner.CopyTo(tArray, index);
+        }
+        else
+        {
+            Type targetType = array.GetType().GetElementType()!;
+            Type sourceType = typeof(T);
+            if (!(targetType.IsAssignableFrom(sourceType) || sourceType.IsAssignableFrom(targetType)))
+            {
+                throw new ArgumentException("Invalid array type");
+            }
+
+            if (array is not object?[] objects)
+            {
+                throw new ArgumentException("Invalid array type");
+            }
+
+            int count = Inner.Count;
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    objects[index++] = Inner[i];
+                }
+            }
+            catch (ArrayTypeMismatchException)
+            {
+                throw new ArgumentException("Invalid array type");
+            }
+        }
+    }
+
+    private void NotifyAdd(IList t, int index)
+    {
+        for (int i = 0; i < t.Count; i++)
+        {
+            if (t[i] is T item)
+            {
+                Attached?.Invoke(item);
+            }
+        }
+
+        PropertyChanged?.Invoke(this, s_indexerPropertyChanged);
+        if (CollectionChanged != null)
+        {
+            var e = new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Add, t, index);
+            CollectionChanged(this, e);
+        }
+
+        NotifyCountChanged();
+    }
+
+    private void NotifyAdd(ReadOnlySpan<T> t, int index)
+    {
+        for (int i = 0; i < t.Length; i++)
+        {
+            Attached?.Invoke(t[i]);
+        }
+
+        PropertyChanged?.Invoke(this, s_indexerPropertyChanged);
+        if (CollectionChanged != null)
+        {
+            // Handlers may keep NewItems, so it gets an array of its own holding exactly t's items.
+            var e = new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Add, t.ToArray(), index);
+            CollectionChanged(this, e);
+        }
+
+        NotifyCountChanged();
+    }
+
+    private void NotifyAdd(T item, int index)
+    {
+        Attached?.Invoke(item);
+
+        PropertyChanged?.Invoke(this, s_indexerPropertyChanged);
+        if (CollectionChanged != null)
+        {
+            var e = new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Add, new[] { item }, index);
+            CollectionChanged(this, e);
+        }
+
+        NotifyCountChanged();
+    }
+
+    private void NotifyCountChanged()
+    {
+        PropertyChanged?.Invoke(this, s_countPropertyChanged);
+    }
+
+    private void NotifyRemove(IList t, int index)
+    {
+        for (int i = 0; i < t.Count; i++)
+        {
+            if (t[i] is T item)
+            {
+                Detached?.Invoke(item);
+            }
+        }
+
+        PropertyChanged?.Invoke(this, s_indexerPropertyChanged);
+        if (CollectionChanged != null)
+        {
+            var e = new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Remove, t, index);
+            CollectionChanged(this, e);
+        }
+
+        NotifyCountChanged();
+    }
+
+    private void NotifyRemove(T item, int index)
+    {
+        Detached?.Invoke(item);
+
+        PropertyChanged?.Invoke(this, s_indexerPropertyChanged);
+        if (CollectionChanged != null)
+        {
+            var e = new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Remove, new[] { item }, index);
+            CollectionChanged(this, e);
+        }
+
+        NotifyCountChanged();
+    }
+
+    // The helpers below call every handler even if one throws, keeping the first failure for Replace.
+    private void InvokeEach(bool attached, T[] items, ref ExceptionDispatchInfo? failure)
+    {
+        foreach (T item in items)
+        {
+            foreach (Action<T> handler in Delegate.EnumerateInvocationList(attached ? Attached : Detached))
+            {
+                try
+                {
+                    handler(item);
+                }
+                catch (Exception ex)
+                {
+                    failure ??= ExceptionDispatchInfo.Capture(ex);
+                }
+            }
+        }
+    }
+
+    private void RaiseEach(NotifyCollectionChangedEventArgs e, ref ExceptionDispatchInfo? failure)
+    {
+        RaiseEach(s_indexerPropertyChanged, ref failure);
+        foreach (NotifyCollectionChangedEventHandler handler in Delegate.EnumerateInvocationList(CollectionChanged))
+        {
+            try
+            {
+                handler(this, e);
+            }
+            catch (Exception ex)
+            {
+                failure ??= ExceptionDispatchInfo.Capture(ex);
+            }
+        }
+
+        RaiseEach(s_countPropertyChanged, ref failure);
+    }
+
+    private void RaiseEach(PropertyChangedEventArgs e, ref ExceptionDispatchInfo? failure)
+    {
+        foreach (PropertyChangedEventHandler handler in Delegate.EnumerateInvocationList(PropertyChanged))
+        {
+            try
+            {
+                handler(this, e);
+            }
+            catch (Exception ex)
+            {
+                failure ??= ExceptionDispatchInfo.Capture(ex);
+            }
+        }
+    }
+
+    public struct Enumerator(List<T> inner) : IEnumerator<T>
+    {
+        private List<T>.Enumerator _innerEnumerator = inner.GetEnumerator();
+
+        public bool MoveNext()
+        {
+            return _innerEnumerator.MoveNext();
+        }
+
+        readonly void IEnumerator.Reset()
+        {
+            ((IEnumerator)_innerEnumerator).Reset();
+        }
+
+        public T Current => _innerEnumerator.Current;
+
+        object? IEnumerator.Current => Current;
+
+        public void Dispose()
+        {
+            _innerEnumerator.Dispose();
+        }
+    }
+}
