@@ -170,3 +170,89 @@ public sealed partial class Project : Hierarchical
             value = read.Value;
         return true;
     }
+
+    private static IReadOnlyDictionary<string, string?> ReadListedSharedMediaFolders(
+        ICoreSerializationContext context)
+    {
+        var listed = new Dictionary<string, string?>(StringComparer.Ordinal);
+        if (context is IJsonSerializationContext jsonContext
+            && jsonContext.GetNode(SharedMediaFoldersKey) is JsonObject folders)
+        {
+            foreach (KeyValuePair<string, JsonNode?> pair in folders)
+            {
+                if (!Beutl.Serialization.SharedMediaFolders.IsValidName(pair.Key))
+                {
+                    continue;
+                }
+
+                listed[pair.Key] = pair.Value is JsonValue value
+                                   && value.TryGetValue(out string? remote)
+                    ? remote
+                    : null;
+            }
+        }
+
+        return listed;
+    }
+
+    // This computer's folder wins over the remote the project file lists.
+    private string? ResolveSharedMediaFolderRemote(string name, string? listedRemote)
+        => SharedMediaFolders.GetRemote(name) ?? listedRemote;
+
+    private JsonObject? SerializeListedSharedMediaFolders()
+    {
+        var names = new SortedSet<string>(SharedMediaFolderUsage.Names, StringComparer.Ordinal);
+        foreach (string name in ListedSharedMediaFolders.Keys)
+        {
+            names.Add(name);
+        }
+
+        if (names.Count == 0)
+        {
+            return null;
+        }
+
+        var folders = new JsonObject();
+        foreach (string name in names)
+        {
+            string? listedRemote = ListedSharedMediaFolders.TryGetValue(name, out string? value) ? value : null;
+            folders[name] = ResolveSharedMediaFolderRemote(name, listedRemote);
+        }
+
+        return folders;
+    }
+
+    // The project file's appVersion and minAppVersion are not members: the save that writes the file
+    // writes them (see FileFormat).
+    public override void Serialize(ICoreSerializationContext context)
+    {
+        using Activity? activity = BeutlApplication.ActivitySource.StartActivity("Project.Serialize");
+        activity?.SetTag("itemsCount", Items.Count);
+
+        base.Serialize(context);
+
+        // When saving only the project file (such as an auto-save after editing one scene), retain
+        // legacy project-level rates while any migrated scene still has unpersisted legacy rates.
+        if (_unpersistedLegacyRates is { } legacy
+            && !context.Mode.HasFlag(CoreSerializationMode.SaveReferencedObjects)
+            && !context.Mode.HasFlag(CoreSerializationMode.EmbedReferencedObjects)
+            && Items.Any(static item => item.HasUnpersistedLegacyRates))
+        {
+            if (legacy.FrameRate is { } frameRate)
+                context.SetValue(LegacyFrameRateKey, frameRate);
+            if (legacy.SampleRate is { } sampleRate)
+                context.SetValue(LegacySampleRateKey, sampleRate);
+            if (legacy.ChannelLayout is { } channelLayout)
+                context.SetValue(LegacyChannelLayoutKey, channelLayout);
+        }
+
+        context.SetValue("items", Items);
+
+        context.SetValue("variables", Variables.Value);
+
+        if (SerializeListedSharedMediaFolders() is { } sharedMediaFolders)
+        {
+            context.SetValue(SharedMediaFoldersKey, sharedMediaFolders);
+        }
+    }
+}

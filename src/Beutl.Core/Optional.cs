@@ -52,3 +52,30 @@ public readonly struct Optional<T>(T value) : IEquatable<Optional<T>>, IOptional
     {
         return HasValue ?
             value is TResult result ? result : default
+            : defaultValue;
+    }
+
+    Type IOptional.GetValueType() => typeof(T);
+
+    public static implicit operator Optional<T>(T value) => new(value);
+
+    public static bool operator !=(Optional<T> x, Optional<T> y) => !(x == y);
+
+    public static bool operator ==(Optional<T> x, Optional<T> y)
+    {
+        if (!x.HasValue && !y.HasValue)
+        {
+            return true;
+        }
+        else if (x.HasValue && y.HasValue)
+        {
+            return EqualityComparer<T>.Default.Equals(x.Value, y.Value);
+        }
+        else
+        {
+            return false;
+        }
+    }
+
+    public static Optional<T> Empty => default;
+}
