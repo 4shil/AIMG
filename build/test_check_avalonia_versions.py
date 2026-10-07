@@ -26,3 +26,18 @@ class VerifyTests(unittest.TestCase):
     def test_a_package_left_a_release_behind_is_named(self):
         self.assertEqual(
             self.verify(Avalonia="12.2.1", Avalonia_Desktop="12.2.0", Avalonia_Themes_Fluent="12.2.0",
+                        Avalonia_Skia="12.2.1"),
+            ["Avalonia.Desktop is pinned to 12.2.0, but Avalonia is pinned to 12.2.1",
+             "Avalonia.Themes.Fluent is pinned to 12.2.0, but Avalonia is pinned to 12.2.1"])
+
+    def test_a_package_with_versions_of_its_own_does_not_count(self):
+        self.assertEqual(self.verify(Avalonia="12.2.1", Avalonia_Controls_DataGrid="12.1.2", Dock_Avalonia="12.2.0"),
+                         [])
+
+    def test_a_file_without_the_core_package_is_reported(self):
+        self.assertEqual(self.verify(Avalonia_Desktop="12.2.1"), ["Directory.Packages.props does not pin Avalonia"])
+
+
+class CommittedPinsTests(unittest.TestCase):
+    def test_the_committed_pins_share_one_version(self):
+        self.assertEqual(check.verify(check.ROOT), [])

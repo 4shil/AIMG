@@ -45,3 +45,27 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(lines[2], "[English](../../../CONTRIBUTING.md) / __日本語__")
 
     def test_a_missing_translation_is_reported(self):
+        (self.root / "docs/i18n/ja-JP/CONTRIBUTING.md").unlink()
+        self.assertEqual(check.verify(self.root), ["docs/i18n/ja-JP/CONTRIBUTING.md: missing"])
+
+    def test_a_language_the_ui_lacks_is_reported(self):
+        shutil.copytree(self.root / "docs/i18n/ja-JP", self.root / "docs/i18n/de")
+        self.assertIn("docs/i18n/de: not a UI language (src/Beutl.Language/LocalizeService.cs)", check.verify(self.root))
+
+    def test_a_translation_at_the_root_is_reported(self):
+        self.write("README.de.md", "# Title\n")
+        self.assertIn("README.de.md: translations belong in docs/i18n/<culture>/README.md", check.verify(self.root))
+
+    def test_a_stale_switcher_is_reported(self):
+        self.write("README.md", "# Title\n\n__English__ / [Japanese](README.ja.md)\n")
+        problems = check.verify(self.root)
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("README.md: the language switcher"))
+
+    def test_a_culture_without_a_native_name_is_reported(self):
+        self.write(check.LOCALIZE_SERVICE, 's_supported = [ "en-US", "xx-YY" ];')
+        self.assertEqual(len(check.verify(self.root)), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

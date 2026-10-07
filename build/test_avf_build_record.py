@@ -69,3 +69,39 @@ class VerifyTests(unittest.TestCase):
         self.write(self.package / "Tests/BeutlAVFTests/ReaderTests.swift", "// another test\n")
         self.write(self.package / "Sources/BeutlAVF/notes.txt", "// notes\n")
 
+        self.assertEqual(record.verify(self.root), [])
+
+    def test_a_checkout_with_crlf_line_endings_is_the_same_source(self):
+        path = self.package / "Sources/BeutlAVF/Reader.swift"
+        path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+
+        self.assertEqual(record.verify(self.root), [])
+
+    def test_a_dylib_that_is_not_the_recorded_one_is_named(self):
+        self.write(record.dylib_path(self.root, "osx-x64"), "another binary")
+
+        problems = record.verify(self.root)
+
+        self.assertEqual(len(problems), 1)
+        self.assertIn("osx-x64", problems[0])
+
+    def test_a_missing_dylib_or_record_is_reported(self):
+        record.dylib_path(self.root, "osx-arm64").unlink()
+        self.assertIn("osx-arm64", record.verify(self.root)[0])
+
+        (self.root / record.RECORD).unlink()
+        self.assertIn("missing", record.verify(self.root)[0])
+
+    def test_a_record_that_does_not_name_a_toolchain_is_reported(self):
+        record.write_record(self.root, "")
+
+        self.assertIn("toolchain", record.verify(self.root)[0])
+
+
+class CommittedRecordTests(unittest.TestCase):
+    def test_the_committed_dylibs_match_the_committed_sources(self):
+        self.assertEqual(record.verify(record.ROOT), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
