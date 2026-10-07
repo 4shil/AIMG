@@ -92,3 +92,50 @@ public abstract class RuntimeComponent
     public virtual Task UninstallAsync(CancellationToken cancellationToken)
         => throw new NotSupportedException($"{DisplayName} cannot be uninstalled.");
 
+    /// <summary>
+    /// Removes what earlier versions left behind and nothing uses any more. Beutl calls it once, some time after it started.
+    /// </summary>
+    public virtual Task CleanUpAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+
+/// <summary>Who installed a <see cref="RuntimeComponent"/>.</summary>
+public enum RuntimeComponentOrigin
+{
+    /// <summary>Beutl did, in a folder of its own. It can install it again and remove it.</summary>
+    Beutl,
+
+    /// <summary>
+    /// A package manager did, such as Homebrew. Beutl can have it install the software again, but does not remove it, as other programs
+    /// can use it too.
+    /// </summary>
+    PackageManager,
+
+    /// <summary>It belongs to the operating system, or to a folder the user chose. An installation puts one of Beutl's own beside it.</summary>
+    External,
+
+    /// <summary>It came with this build of Beutl, so there is nothing to install or to remove.</summary>
+    Bundled,
+}
+
+/// <summary>A <see cref="RuntimeComponent"/> that is installed.</summary>
+/// <param name="Version">Its version as people write it, such as <c>8.1.4</c>, or null when it is not known.</param>
+/// <param name="Directory">The folder it is in, which the settings open and measure, or null when there is none to show.</param>
+/// <param name="Origin">Who installed it.</param>
+public sealed record RuntimeComponentInfo(
+    string? Version, string? Directory, RuntimeComponentOrigin Origin = RuntimeComponentOrigin.Beutl)
+{
+    /// <summary>The name of the package manager that installed it.</summary>
+    public string? Provider { get; init; }
+
+    /// <summary>Whether an installation would change which one is used. Not where the user has named another folder for it.</summary>
+    public bool CanInstall { get; init; } = true;
+
+    // Whether nothing needs it any more, so that it is only offered to be removed.
+    internal bool IsUnused { get; init; }
+}
+
+/// <summary>What an installation of a <see cref="RuntimeComponent"/> would bring.</summary>
+/// <param name="Version">Its version, or null when it is not known.</param>
+/// <param name="DownloadSize">How many bytes it downloads, or null when that is not known.</param>
+/// <param name="IsUpdate">Whether it is newer than what is installed.</param>
+public sealed record RuntimeComponentRelease(string? Version, long? DownloadSize, bool IsUpdate = false);

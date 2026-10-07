@@ -26,3 +26,17 @@ public sealed class RuntimeComponentChecksum
 
     private RuntimeComponentChecksum(HashAlgorithmName algorithm, byte[] value)
     {
+        Algorithm = algorithm;
+        _value = value;
+    }
+
+    public HashAlgorithmName Algorithm { get; }
+
+    public static RuntimeComponentChecksum FromHex(HashAlgorithmName algorithm, string value) => new(algorithm, Convert.FromHexString(value));
+
+    public static RuntimeComponentChecksum FromBase64(HashAlgorithmName algorithm, string value) => new(algorithm, Convert.FromBase64String(value));
+
+    internal bool Matches(ReadOnlySpan<byte> hash) => hash.SequenceEqual(_value);
+
+    public override string ToString() => $"{Algorithm.Name} {Convert.ToHexStringLower(_value)}";
+}

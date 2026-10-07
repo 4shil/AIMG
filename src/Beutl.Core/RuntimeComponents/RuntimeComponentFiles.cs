@@ -106,3 +106,58 @@ public static class RuntimeComponentFiles
                 TryDelete(directory, logger);
             }
         }
+    }
+
+    // A name with a dot is hidden on Unix, and hidden folders are left out by default.
+    private static readonly EnumerationOptions s_withHidden = new() { AttributesToSkip = 0 };
+
+    /// <summary>
+    /// Deletes the installed versions below <paramref name="parent"/> other than <paramref name="current"/> that nothing has used for two
+    /// weeks: several versions of Beutl can share a home, and each may need another one.
+    /// </summary>
+    /// <param name="markerName">The file in each of them that <see cref="MarkUsed"/> is given.</param>
+    internal static void DeleteUnusedVersions(string parent, string current, string markerName, ILogger logger)
+    {
+        if (!Directory.Exists(parent))
+            return;
+        DeleteLeftovers(parent, logger);
+        foreach (string directory in Directory.EnumerateDirectories(parent))
+        {
+            if (Path.GetFileName(directory).StartsWith('.') || Path.GetFullPath(directory) == Path.GetFullPath(current))
+                continue;
+            string marker = Path.Combine(directory, markerName);
+            DateTime used = File.Exists(marker) ? File.GetLastWriteTimeUtc(marker) : Directory.GetLastWriteTimeUtc(directory);
+            if (used < DateTime.UtcNow - s_unusedAge)
+            {
+                logger.LogInformation("Deleting {Directory}, which nothing has used since {Used:d}", directory, used);
+                TryDelete(directory, logger);
+            }
+        }
+    }
+
+    // Best effort: an installation that cannot be written to is only deleted sooner than it could be, and then installed again.
+    internal static void MarkUsed(string marker)
+    {
+        try
+        {
+            if (File.GetLastWriteTimeUtc(marker) < DateTime.UtcNow.AddDays(-1))
+                File.SetLastWriteTimeUtc(marker, DateTime.UtcNow);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    internal static void TryDelete(string directory, ILogger logger)
+    {
+        try
+        {
+            if (Directory.Exists(directory))
+                Directory.Delete(directory, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            logger.LogWarning(ex, "Could not delete {Directory}", directory);
+        }
+    }
+}
