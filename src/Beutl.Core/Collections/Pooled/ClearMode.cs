@@ -18,3 +18,14 @@ public enum ClearMode
     /// This is the default behavior on .NET Standard.</para><para>You might want to turn this on in a .NET Core project
     /// if you were concerned about sensitive data stored in value types leaking to other pars of your application.</para> 
     /// </summary>
+    Always = 1,
+    /// <summary>
+    /// <para><code>Never</code> will cause pooled collections to never clear user types before returning them to the pool.</para>
+    /// <para>You might want to use this setting in a .NET Standard project when you know that a particular collection stores
+    /// only value types and you want the performance benefit of not taking time to reset array items to their default value.</para>
+    /// <para>Be careful with this setting: if used for a collection that contains reference types, or value types that contain
+    /// reference types, this setting could cause memory issues by making the garbage collector unable to clean up instances
+    /// that are still being referenced by arrays sitting in the ArrayPool.</para>
+    /// </summary>
+    Never = 2
+}

@@ -84,3 +84,47 @@ public struct PooledArray<T> : IDisposable, IEnumerable<T>
     public struct ArrayEnumerator(PooledArray<T> array) : IEnumerator<T>
     {
         private int _index = -1;
+
+        public ref T Current
+        {
+            get
+            {
+                if (_index == -1)
+                    throw new InvalidOperationException();
+                if (_index >= array.Length)
+                    throw new InvalidOperationException();
+                return ref array[_index];
+            }
+        }
+
+        T IEnumerator<T>.Current => Current;
+
+        object? IEnumerator.Current => Current;
+
+        public bool MoveNext()
+        {
+            if (_index < (array.Length - 1))
+            {
+                _index++;
+                return true;
+            }
+            else
+            {
+                _index = array.Length;
+            }
+
+            return false;
+        }
+
+        public void Dispose()
+        {
+            _index = array.Length;
+            array = default;
+        }
+
+        public void Reset()
+        {
+            _index = -1;
+        }
+    }
+}

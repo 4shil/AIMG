@@ -1000,3 +1000,504 @@ public class PooledList<T> : IList<T>, IReadOnlyList<T>, IList, IDisposable, IDe
     }
 
     /// <summary>
+    /// Inserts the elements of the given collection at a given index. If
+    /// required, the capacity of the list is increased to twice the previous
+    /// capacity or the new size, whichever is larger.  Ranges may be added
+    /// to the end of the list by setting index to the List's size.
+    /// </summary>
+    public void InsertRange(int index, ReadOnlySpan<T> span)
+    {
+        Span<T> newSpan = InsertSpan(index, span.Length, false);
+        span.CopyTo(newSpan);
+    }
+
+    /// <summary>
+    /// Inserts the elements of the given collection at a given index. If
+    /// required, the capacity of the list is increased to twice the previous
+    /// capacity or the new size, whichever is larger.  Ranges may be added
+    /// to the end of the list by setting index to the List's size.
+    /// </summary>
+    public void InsertRange(int index, T[] array)
+    {
+        if (array is null)
+            ThrowHelper.ThrowArgumentNullException(ExceptionArgument.array);
+        InsertRange(index, array.AsSpan());
+    }
+
+    /// <summary>
+    /// Advances the <see cref="Count"/> by the number of items specified,
+    /// increasing the capacity if required, then returns a Span representing
+    /// the set of items to be added, allowing direct writes to that section
+    /// of the collection.
+    /// </summary>
+    public Span<T> InsertSpan(int index, int count)
+        => InsertSpan(index, count, true);
+
+    private Span<T> InsertSpan(int index, int count, bool clearOutput)
+    {
+        EnsureCapacity(_size + count);
+
+        if (index < _size)
+        {
+            Array.Copy(_items, index, _items, index + count, _size - index);
+        }
+
+        _size += count;
+        _version++;
+
+        Span<T> output = _items.AsSpan(index, count);
+
+        if (clearOutput && _clearOnFree)
+        {
+            output.Clear();
+        }
+
+        return output;
+    }
+
+    /// <summary>
+    /// Returns the index of the last occurrence of a given value in a range of
+    /// this list. The list is searched backwards, starting at the end 
+    /// and ending at the first element in the list.
+    /// </summary>
+    public int LastIndexOf(T item)
+    {
+        if (_size == 0)
+        {  // Special case for empty list
+            return -1;
+        }
+        else
+        {
+            return LastIndexOf(item, _size - 1, _size);
+        }
+    }
+
+    /// <summary>
+    /// Returns the index of the last occurrence of a given value in a range of
+    /// this list. The list is searched backwards, starting at index
+    /// index and ending at the first element in the list.
+    /// </summary>
+    public int LastIndexOf(T item, int index)
+    {
+        if (index >= _size)
+            ThrowHelper.ThrowArgumentOutOfRange_IndexException();
+        return LastIndexOf(item, index, index + 1);
+    }
+
+    /// <summary>
+    /// Returns the index of the last occurrence of a given value in a range of
+    /// this list. The list is searched backwards, starting at index
+    /// index and upto count elements
+    /// </summary>
+    public int LastIndexOf(T item, int index, int count)
+    {
+        if (Count != 0 && index < 0)
+        {
+            ThrowHelper.ThrowIndexArgumentOutOfRange_NeedNonNegNumException();
+        }
+
+        if (Count != 0 && count < 0)
+        {
+            ThrowHelper.ThrowArgumentOutOfRangeException(ExceptionArgument.count, ExceptionResource.ArgumentOutOfRange_NeedNonNegNum);
+        }
+
+        if (_size == 0)
+        {
+            // Special case for empty list
+            return -1;
+        }
+
+        if (index >= _size)
+        {
+            ThrowHelper.ThrowArgumentOutOfRangeException(ExceptionArgument.index, ExceptionResource.ArgumentOutOfRange_BiggerThanCollection);
+        }
+
+        if (count > index + 1)
+        {
+            ThrowHelper.ThrowArgumentOutOfRangeException(ExceptionArgument.count, ExceptionResource.ArgumentOutOfRange_BiggerThanCollection);
+        }
+
+        return Array.LastIndexOf(_items, item, index, count);
+    }
+
+    // Removes the element at the given index. The size of the list is
+    // decreased by one.
+    public bool Remove(T item)
+    {
+        int index = IndexOf(item);
+        if (index >= 0)
+        {
+            RemoveAt(index);
+            return true;
+        }
+
+        return false;
+    }
+
+    void IList.Remove(object? item)
+    {
+        if (IsCompatibleObject(item))
+        {
+            Remove((T)item!);
+        }
+    }
+
+    /// <summary>
+    /// This method removes all items which match the predicate.
+    /// The complexity is O(n).
+    /// </summary>
+    public int RemoveAll(Func<T, bool> match)
+    {
+        if (match == null)
+            ThrowHelper.ThrowArgumentNullException(ExceptionArgument.match);
+
+        int freeIndex = 0;   // the first free slot in items array
+
+        // Find the first item which needs to be removed.
+        while (freeIndex < _size && !match(_items[freeIndex]))
+            freeIndex++;
+        if (freeIndex >= _size)
+            return 0;
+
+        int current = freeIndex + 1;
+        while (current < _size)
+        {
+            // Find the first item which needs to be kept.
+            while (current < _size && match(_items[current]))
+                current++;
+
+            if (current < _size)
+            {
+                // copy item to the free slot.
+                _items[freeIndex++] = _items[current++];
+            }
+        }
+
+        if (_clearOnFree)
+        {
+            // Clear the removed elements so that the gc can reclaim the references.
+            Array.Clear(_items, freeIndex, _size - freeIndex);
+        }
+
+        int result = _size - freeIndex;
+        _size = freeIndex;
+        _version++;
+        return result;
+    }
+
+    /// <summary>
+    /// Removes the element at the given index. The size of the list is
+    /// decreased by one.
+    /// </summary>
+    public void RemoveAt(int index)
+    {
+        if ((uint)index >= (uint)_size)
+            ThrowHelper.ThrowArgumentOutOfRange_IndexException();
+
+        _size--;
+        if (index < _size)
+        {
+            Array.Copy(_items, index + 1, _items, index, _size - index);
+        }
+        _version++;
+
+        if (_clearOnFree)
+        {
+            // Clear the removed element so that the gc can reclaim the reference.
+            _items[_size] = default!;
+        }
+    }
+
+    /// <summary>
+    /// Removes a range of elements from this list.
+    /// </summary>
+    public void RemoveRange(int index, int count)
+    {
+        if (index < 0)
+            ThrowHelper.ThrowIndexArgumentOutOfRange_NeedNonNegNumException();
+
+        if (count < 0)
+            ThrowHelper.ThrowArgumentOutOfRangeException(ExceptionArgument.count, ExceptionResource.ArgumentOutOfRange_NeedNonNegNum);
+
+        if (_size - index < count)
+            ThrowHelper.ThrowArgumentException(ExceptionResource.Argument_InvalidOffLen);
+
+        if (count > 0)
+        {
+            _size -= count;
+            if (index < _size)
+            {
+                Array.Copy(_items, index + count, _items, index, _size - index);
+            }
+
+            _version++;
+
+            if (_clearOnFree)
+            {
+                // Clear the removed elements so that the gc can reclaim the references.
+                Array.Clear(_items, _size, count);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Reverses the elements in this list.
+    /// </summary>
+    public void Reverse()
+        => Reverse(0, _size);
+
+    /// <summary>
+    /// Reverses the elements in a range of this list. Following a call to this
+    /// method, an element in the range given by index and count
+    /// which was previously located at index i will now be located at
+    /// index + (index + count - i - 1).
+    /// </summary>
+    public void Reverse(int index, int count)
+    {
+        if (index < 0)
+            ThrowHelper.ThrowIndexArgumentOutOfRange_NeedNonNegNumException();
+
+        if (count < 0)
+            ThrowHelper.ThrowArgumentOutOfRangeException(ExceptionArgument.count, ExceptionResource.ArgumentOutOfRange_NeedNonNegNum);
+
+        if (_size - index < count)
+            ThrowHelper.ThrowArgumentException(ExceptionResource.Argument_InvalidOffLen);
+
+        if (count > 1)
+        {
+            Array.Reverse(_items, index, count);
+        }
+        _version++;
+    }
+
+    /// <summary>
+    /// Sorts the elements in this list.  Uses the default comparer and 
+    /// Array.Sort.
+    /// </summary>
+    public void Sort()
+        => Sort(0, Count, null);
+
+    /// <summary>
+    /// Sorts the elements in this list.  Uses Array.Sort with the
+    /// provided comparer.
+    /// </summary>
+    /// <param name="comparer"></param>
+    public void Sort(IComparer<T> comparer)
+        => Sort(0, Count, comparer);
+
+    /// <summary>
+    /// Sorts the elements in a section of this list. The sort compares the
+    /// elements to each other using the given IComparer interface. If
+    /// comparer is null, the elements are compared to each other using
+    /// the IComparable interface, which in that case must be implemented by all
+    /// elements of the list.
+    /// 
+    /// This method uses the Array.Sort method to sort the elements.
+    /// </summary>
+    public void Sort(int index, int count, IComparer<T>? comparer)
+    {
+        if (index < 0)
+            ThrowHelper.ThrowIndexArgumentOutOfRange_NeedNonNegNumException();
+
+        if (count < 0)
+            ThrowHelper.ThrowArgumentOutOfRangeException(ExceptionArgument.count, ExceptionResource.ArgumentOutOfRange_NeedNonNegNum);
+
+        if (_size - index < count)
+            ThrowHelper.ThrowArgumentException(ExceptionResource.Argument_InvalidOffLen);
+
+        if (count > 1)
+        {
+            Array.Sort(_items, index, count, comparer);
+        }
+        _version++;
+    }
+
+    public void Sort(Func<T?, T?, int> comparison)
+    {
+        if (comparison == null)
+        {
+            ThrowHelper.ThrowArgumentNullException(ExceptionArgument.comparison);
+        }
+
+        if (_size > 1)
+        {
+            // List<T> uses ArraySortHelper here but since it's an internal class,
+            // we're creating an IComparer<T> using the comparison function to avoid
+            // duplicating all that code.
+            Array.Sort(_items, 0, _size, new Comparer(comparison));
+        }
+        _version++;
+    }
+
+    /// <summary>
+    /// ToArray returns an array containing the contents of the List.
+    /// This requires copying the List, which is an O(n) operation.
+    /// </summary>
+    public T[] ToArray()
+    {
+        if (_size == 0)
+        {
+            return s_emptyArray;
+        }
+
+        return Span.ToArray();
+    }
+
+    /// <summary>
+    /// Sets the capacity of this list to the size of the list. This method can
+    /// be used to minimize a list's memory overhead once it is known that no
+    /// new elements will be added to the list. To completely clear a list and
+    /// release all memory referenced by the list, execute the following
+    /// statements:
+    /// <code>
+    /// list.Clear();
+    /// list.TrimExcess();
+    /// </code>
+    /// </summary>
+    public void TrimExcess()
+    {
+        int threshold = (int)(_items.Length * 0.9);
+        if (_size < threshold)
+        {
+            Capacity = _size;
+        }
+    }
+
+    public bool TrueForAll(Func<T, bool> match)
+    {
+        if (match == null)
+        {
+            ThrowHelper.ThrowArgumentNullException(ExceptionArgument.match);
+        }
+
+        for (int i = 0; i < _size; i++)
+        {
+            if (!match(_items[i]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void ReturnArray()
+    {
+        if (_items.Length == 0)
+            return;
+
+        try
+        {
+            // Clear the elements so that the gc can reclaim the references.
+            _pool.Return(_items, clearArray: _clearOnFree);
+        }
+        catch (ArgumentException)
+        {
+            // oh well, the array pool didn't like our array
+        }
+
+        _items = s_emptyArray;
+    }
+
+    private static bool ShouldClear(ClearMode mode)
+    {
+#if NETCOREAPP2_1_OR_GREATER
+        return mode == ClearMode.Always
+            || mode == ClearMode.Auto && RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+#else
+        return mode != ClearMode.Never;
+#endif
+    }
+
+    /// <summary>
+    /// Returns the internal buffers to the ArrayPool.
+    /// </summary>
+    public virtual void Dispose()
+    {
+        ReturnArray();
+        _size = 0;
+        _version++;
+    }
+
+    void IDeserializationCallback.OnDeserialization(object? sender)
+    {
+        // We can't serialize array pools, so deserialized PooledLists will
+        // have to use the shared pool, even if they were using a custom pool
+        // before serialization.
+        _pool = ArrayPool<T>.Shared;
+    }
+
+    public struct Enumerator : IEnumerator<T>, IEnumerator
+    {
+        private readonly PooledList<T> _list;
+        private int _index;
+        private readonly int _version;
+        private T? _current;
+
+        internal Enumerator(PooledList<T> list)
+        {
+            _list = list;
+            _index = 0;
+            _version = list._version;
+            _current = default;
+        }
+
+        public readonly void Dispose()
+        {
+        }
+
+        public bool MoveNext()
+        {
+            PooledList<T> localList = _list;
+
+            if (_version == localList._version && (uint)_index < (uint)localList._size)
+            {
+                _current = localList._items[_index];
+                _index++;
+                return true;
+            }
+            return MoveNextRare();
+        }
+
+        private bool MoveNextRare()
+        {
+            if (_version != _list._version)
+            {
+                ThrowHelper.ThrowInvalidOperationException_InvalidOperation_EnumFailedVersion();
+            }
+
+            _index = _list._size + 1;
+            _current = default;
+            return false;
+        }
+
+        public readonly T Current => _current!;
+
+        readonly object? IEnumerator.Current
+        {
+            get
+            {
+                if (_index == 0 || _index == _list._size + 1)
+                {
+                    ThrowHelper.ThrowInvalidOperationException_InvalidOperation_EnumOpCantHappen();
+                }
+                return Current;
+            }
+        }
+
+        void IEnumerator.Reset()
+        {
+            if (_version != _list._version)
+            {
+                ThrowHelper.ThrowInvalidOperationException_InvalidOperation_EnumFailedVersion();
+            }
+
+            _index = 0;
+            _current = default;
+        }
+    }
+
+    private readonly struct Comparer(Func<T?, T?, int> comparison) : IComparer<T>
+    {
+        public int Compare(T? x, T? y) => comparison(x, y);
+    }
+}
