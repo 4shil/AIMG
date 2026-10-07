@@ -60,3 +60,34 @@ internal sealed class ExpressionEvaluationState<T>(IExpression<T> expression)
             return false;
         }
         finally
+        {
+            expressionContext.EndEvaluation(property);
+            expressionContext.CurrentProperty = previousProperty;
+        }
+    }
+
+    private void ClearError() => Volatile.Write(ref _error, null);
+
+    // A script can return NaN or infinity without throwing, as a division by zero does. Neither is a value a
+    // property can mean, and a range validator would turn infinity into a bound that looks valid.
+    public static T RequireFinite(T value)
+    {
+        if (value is float single && !float.IsFinite(single) || value is double number && !double.IsFinite(number))
+        {
+            throw new ExpressionException($"The expression returned {value}, which is not a finite number.");
+        }
+
+        return value;
+    }
+
+    private void ReportFailure(string? propertyName, CoreObject? owner, ExpressionException exception)
+    {
+        Volatile.Write(ref _error, exception.Message);
+        if (Interlocked.Exchange(ref _reported, 1) == 0)
+        {
+            Log.CreateLogger("PropertyExpression").LogWarning(exception,
+                "Expression for {OwnerType} ({OwnerId}).{PropertyName} failed; using the animation or current value.",
+                owner?.GetType().Name, owner?.Id.Value, propertyName);
+        }
+    }
+}

@@ -51,3 +51,30 @@ public class PropertyLookup(ICoreObject root)
     public bool TryGetPropertyValue<T>(Guid id, string propertyName, ExpressionContext context, out T? value)
     {
         value = default;
+
+        if (FindById(id) is not CoreObject coreObject)
+            return false;
+
+        IProperty? property = FindProperty(coreObject, propertyName);
+
+        if (property is IProperty<T> typedProperty)
+        {
+            value = typedProperty is IExpressionProperty<T> expressionProperty
+                ? expressionProperty.Evaluate(context)
+                : typedProperty.Value;
+            return true;
+        }
+
+        // Expressions saved before #2885 read times as TimeSpan.
+        if (typeof(T) == typeof(TimeSpan) && property is IProperty<MediaTime> timeProperty)
+        {
+            MediaTime time = timeProperty is IExpressionProperty<MediaTime> expressionTime
+                ? expressionTime.Evaluate(context)
+                : timeProperty.Value;
+            value = (T)(object)time.ToTimeSpan();
+            return true;
+        }
+
+        return false;
+    }
+}

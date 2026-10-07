@@ -128,3 +128,68 @@ public abstract class Hierarchical : CoreObject, IHierarchical, IModifiableHiera
             (item as IModifiableHierarchical)?.NotifyAttachedToHierarchy(new(e.Root, this));
         }
     }
+
+    private void OnDetachedFromHierarchyCore(in HierarchyAttachmentEventArgs e)
+    {
+        if (_root != null)
+        {
+            _root = null;
+            OnDetachedFromHierarchy(e);
+            DetachedFromHierarchy?.Invoke(this, e);
+            e.Root.OnDescendantDetached(this);
+
+            foreach (IHierarchical item in _hierarchicalChildren.AsSpan())
+            {
+                (item as IModifiableHierarchical)?.NotifyDetachedFromHierarchy(new(e.Root, this));
+            }
+        }
+    }
+
+    void IModifiableHierarchical.NotifyAttachedToHierarchy(in HierarchyAttachmentEventArgs e)
+    {
+        OnAttachedToHierarchyCore(e);
+    }
+
+    void IModifiableHierarchical.NotifyDetachedFromHierarchy(in HierarchyAttachmentEventArgs e)
+    {
+        OnDetachedFromHierarchyCore(e);
+    }
+
+    void IModifiableHierarchical.SetParent(IHierarchical? parent)
+    {
+        IHierarchical? old = _parent;
+
+        if (parent != old)
+        {
+            if (old != null && parent != null)
+            {
+                throw new InvalidOperationException("This logical element already has a parent.");
+            }
+
+            IHierarchicalRoot? newRoot = parent?.FindHierarchicalRoot() ?? (this as IHierarchicalRoot);
+            HierarchicalParent = parent;
+
+            if (_root != null)
+            {
+                var e = new HierarchyAttachmentEventArgs(_root, old);
+                OnDetachedFromHierarchyCore(e);
+            }
+
+            if (newRoot != null)
+            {
+                var e = new HierarchyAttachmentEventArgs(newRoot, parent);
+                OnAttachedToHierarchyCore(e);
+            }
+        }
+    }
+
+    void IModifiableHierarchical.AddChild(IHierarchical child)
+    {
+        HierarchicalChildren.Add(child);
+    }
+
+    void IModifiableHierarchical.RemoveChild(IHierarchical child)
+    {
+        HierarchicalChildren.Remove(child);
+    }
+}
