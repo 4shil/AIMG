@@ -26,3 +26,18 @@ internal static class ReferenceScope
     public static ICoreObject? SearchScope(IHierarchical anchor, ICoreObject? root)
     {
         if (root is null || anchor.FindHierarchicalParent<Project>(includeSelf: true) is not { } project)
+            return root;
+
+        for (IHierarchical? current = project; current is not null; current = current.HierarchicalParent)
+        {
+            if (ReferenceEquals(current, root))
+                return project;
+        }
+
+        return root;
+    }
+
+    // Skips what visited already holds, so the second search does not walk the scene again.
+    private static ICoreObject? Find(ICoreObject scope, Guid id, HashSet<object> visited)
+        => scope.Find(obj => (obj as ICoreObject)?.Id.Value == id, includeSelf: true, visited) as ICoreObject;
+}

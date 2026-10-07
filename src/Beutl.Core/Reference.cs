@@ -57,3 +57,33 @@ public readonly struct Reference<TObject> : IEquatable<Reference<TObject>>, IRef
     {
         return new Reference<TObject>(obj);
     }
+
+    IReference IReference.Resolved(CoreObject obj)
+    {
+        return Resolved((TObject)obj);
+    }
+
+    public void Deconstruct(out Guid Id, out TObject? Value)
+    {
+        Id = this.Id;
+        Value = this.Value;
+    }
+
+    public bool Equals(Reference<TObject> other) => Id.Equals(other.Id) && EqualityComparer<TObject?>.Default.Equals(_value, other._value);
+
+    public override bool Equals(object? obj) => obj is Reference<TObject> other && Equals(other);
+
+    public override int GetHashCode() => HashCode.Combine(_value, _id);
+
+    public static implicit operator Guid(Reference<TObject> reference) => reference.Id;
+
+    public static implicit operator Reference<TObject>(Guid id) => new(id);
+
+    public static implicit operator TObject?(Reference<TObject> reference) => reference.Value;
+
+    public static implicit operator Reference<TObject>(TObject? value) => new(value?.Id.Value ?? default, value);
+
+    public static bool operator ==(Reference<TObject> left, Reference<TObject> right) => left.Equals(right);
+
+    public static bool operator !=(Reference<TObject> left, Reference<TObject> right) => !left.Equals(right);
+}

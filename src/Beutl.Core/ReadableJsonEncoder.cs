@@ -78,3 +78,44 @@ internal sealed unsafe class ReadableJsonEncoder : JavaScriptEncoder
         int length = unicodeScalar switch
         {
             '"' => Short(escaped, '"'),
+            '\\' => Short(escaped, '\\'),
+            '\b' => Short(escaped, 'b'),
+            '\f' => Short(escaped, 'f'),
+            '\n' => Short(escaped, 'n'),
+            '\r' => Short(escaped, 'r'),
+            '\t' => Short(escaped, 't'),
+            _ => Hex(escaped, unicodeScalar)
+        };
+        if (length > bufferLength)
+        {
+            numberOfCharactersWritten = 0;
+            return false;
+        }
+
+        escaped[..length].CopyTo(new Span<char>(buffer, bufferLength));
+        numberOfCharactersWritten = length;
+        return true;
+    }
+
+    private static int Short(Span<char> destination, char name)
+    {
+        destination[0] = '\\';
+        destination[1] = name;
+        return 2;
+    }
+
+    private static int Hex(Span<char> destination, int unicodeScalar)
+    {
+        Span<char> units = stackalloc char[2];
+        int count = new Rune(unicodeScalar).EncodeToUtf16(units);
+        for (int i = 0; i < count; i++)
+        {
+            Span<char> unit = destination.Slice(i * 6, 6);
+            unit[0] = '\\';
+            unit[1] = 'u';
+            ((int)units[i]).TryFormat(unit[2..], out _, "X4");
+        }
+
+        return count * 6;
+    }
+}
