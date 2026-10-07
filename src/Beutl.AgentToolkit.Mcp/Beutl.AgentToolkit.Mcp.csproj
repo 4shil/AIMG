@@ -39,3 +39,24 @@
     </PropertyGroup>
     <ItemGroup>
       <_CefWorkerOutput Include="$(_CefWorkerOutDir)Beutl.CefWorker*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_CefWorkerOutput)"
+          DestinationFolder="$(OutDir)"
+          SkipUnchangedFiles="true"
+          UseHardlinksIfPossible="$(BeutlLinkOutputs)" />
+  </Target>
+
+  <Target Name="CopyFFmpegWorkerForMcp" AfterTargets="Build">
+    <PropertyGroup>
+      <_FFmpegWorkerOutDir>..\Beutl.FFmpegWorker\bin\$(Configuration)\$(TargetFramework)\$(RuntimeIdentifier)\</_FFmpegWorkerOutDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <_FFmpegWorkerOutput Include="$(_FFmpegWorkerOutDir)**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_FFmpegWorkerOutput)"
+          DestinationFiles="@(_FFmpegWorkerOutput->'$(OutDir)FFmpegWorker\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true"
+          UseHardlinksIfPossible="$(BeutlLinkOutputs)" />
+  </Target>
+
+</Project>

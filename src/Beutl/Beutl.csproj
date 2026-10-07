@@ -168,3 +168,88 @@
     <!-- The worker targets the platform-neutral framework even when this app targets Windows. -->
     <MSBuild Projects="..\Beutl.Agents.Worker\Beutl.Agents.Worker.csproj"
              Targets="GetTargetPath"
+             Properties="Configuration=$(Configuration);RuntimeIdentifier=$(RuntimeIdentifier)"
+             RemoveProperties="TargetFramework">
+      <Output TaskParameter="TargetOutputs" PropertyName="_AgentWorkerTargetPath" />
+    </MSBuild>
+    <PropertyGroup>
+      <_AgentWorkerOutDir>$([System.IO.Path]::GetDirectoryName('$(_AgentWorkerTargetPath)'))</_AgentWorkerOutDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <_AgentWorkerOutput Include="$(_AgentWorkerOutDir)\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_AgentWorkerOutput)"
+          DestinationFiles="@(_AgentWorkerOutput->'$(OutDir)Beutl.Agents.Worker\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true"
+          UseHardlinksIfPossible="$(BeutlLinkOutputs)" />
+  </Target>
+
+  <ItemGroup Condition="'$(MFBuildIn)'=='True'">
+    <ProjectReference
+      Include="..\Beutl.Extensions.MediaFoundation\Beutl.Extensions.MediaFoundation.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(AVFBuildIn)'=='True'">
+    <ProjectReference
+      Include="..\Beutl.Extensions.AVFoundation\Beutl.Extensions.AVFoundation.csproj" />
+  </ItemGroup>
+
+  <!-- ProjectReferences don't copy native runtime assets, so mirror the AVF Swift dylib into the output.
+       BeutlAVFOwnsSwiftBuild=false keeps the Swift build off here; the mirror runs only with AVFBuildIn. -->
+  <PropertyGroup>
+    <BeutlAVFOwnsSwiftBuild>false</BeutlAVFOwnsSwiftBuild>
+    <CopyBeutlAVFDylibsToOutput Condition="'$(AVFBuildIn)'=='True'">true</CopyBeutlAVFDylibsToOutput>
+  </PropertyGroup>
+  <Import Project="..\Beutl.Extensions.AVFoundation\build\BeutlAVF.targets" />
+
+  <!-- The NuGet launcher is executable only by its owner. Shared macOS installs need it runnable by every user. -->
+  <Target Name="MakeTerminalLauncherExecutable" AfterTargets="Publish"
+          Condition="$(RuntimeIdentifier.StartsWith('osx-')) And '$(OS)' != 'Windows_NT'">
+    <Exec Command="chmod a+x &quot;$(PublishDir)/royalterminal-pty-spawn&quot;" />
+  </Target>
+
+  <Target Name="CopyBeutlAVFDylibForPublish"
+          AfterTargets="Publish"
+          Condition="'$(AVFBuildIn)'=='True' And '$(RuntimeIdentifier)' != '' And $(RuntimeIdentifier.StartsWith('osx'))">
+    <PropertyGroup>
+      <_BeutlAVFPublishSource>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../Beutl.Extensions.AVFoundation/runtimes/$(RuntimeIdentifier)/native/libBeutlAVF.dylib'))</_BeutlAVFPublishSource>
+    </PropertyGroup>
+    <Copy SourceFiles="$(_BeutlAVFPublishSource)"
+          DestinationFolder="$(PublishDir)"
+          SkipUnchangedFiles="true"
+          Condition="Exists('$(_BeutlAVFPublishSource)')" />
+
+    <!-- Build mirrors libBeutlAVF.dylib into runtimes/ for every RID. Once the dylib is in the publish
+         root those copies are redundant, so remove them and any folders the cleanup leaves empty. -->
+    <ItemGroup>
+      <_BeutlAVFPublishStaleDylib Include="$(PublishDir)runtimes/**/libBeutlAVF.dylib" />
+    </ItemGroup>
+    <Delete Files="@(_BeutlAVFPublishStaleDylib)" />
+    <ItemGroup>
+      <_BeutlAVFPublishRuntimesRemain Include="$(PublishDir)runtimes/**" />
+    </ItemGroup>
+    <RemoveDir Directories="$(PublishDir)runtimes"
+               Condition="Exists('$(PublishDir)runtimes') And '@(_BeutlAVFPublishRuntimesRemain)' == ''" />
+  </Target>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Resources\osx-update.sh" />
+    <EmbeddedResource Include="Resources\linux-update.sh" />
+    <!-- The light macOS tile that MacOSAppIconIntegration shows in the Dock while Beutl runs. -->
+    <AvaloniaResource Include="..\..\assets\logos\rounded-logo-light.png" Link="Assets\rounded-logo-light.png" />
+  </ItemGroup>
+  <ItemGroup Condition="$(TargetFramework.Contains('windows'))">
+    <!-- The light icon that WindowsAppIconIntegration points the user's shortcuts at. It ships next to Beutl.exe, so the
+         installer installs it and uninstalling removes it. -->
+    <None Include="..\Beutl.Controls\Assets\logo-light.ico" Link="AppIcons\logo-light.ico" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Beutl.Configuration\Beutl.Configuration.csproj" />
+    <ProjectReference Include="..\Beutl.Core\Beutl.Core.csproj" />
+    <ProjectReference Include="..\Beutl.Extensibility\Beutl.Extensibility.csproj" />
+    <ProjectReference Include="..\Beutl.Engine\Beutl.Engine.csproj" />
+    <ProjectReference Include="..\Beutl.ProjectSystem\Beutl.ProjectSystem.csproj" />
+    <ProjectReference Include="..\Beutl.Utilities\Beutl.Utilities.csproj" />
+  </ItemGroup>
+  <Import Project="PreviewStreaming/PreviewTransport.targets" />
+</Project>
