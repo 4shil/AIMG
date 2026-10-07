@@ -43,3 +43,26 @@
            Text="Update native/SkiaSharp/source.json and rebuild libSkiaSharp together with the SkiaSharp packages." />
     <ItemGroup Condition="'@(_BeutlSkiaRuntime)' != '' Or '@(_BeutlSkiaNative)' != ''">
       <_BeutlSkiaRuntime Remove="@(_BeutlSkiaRuntime)" Condition="!Exists('$(BeutlSkiaSharpNativeRoot)%(_BeutlSkiaRuntime.PathInPackage)')" />
+      <_BeutlSkiaNative Remove="@(_BeutlSkiaNative)" Condition="!Exists('$(BeutlSkiaSharpNativeRoot)%(_BeutlSkiaNative.PathInPackage)')" />
+      <RuntimeTargetsCopyLocalItems Remove="@(_BeutlSkiaRuntime)" />
+      <RuntimeTargetsCopyLocalItems Include="@(_BeutlSkiaRuntime->'$(BeutlSkiaSharpNativeRoot)%(PathInPackage)')" />
+      <NativeCopyLocalItems Remove="@(_BeutlSkiaNative)" />
+      <NativeCopyLocalItems Include="@(_BeutlSkiaNative->'$(BeutlSkiaSharpNativeRoot)%(PathInPackage)')" />
+      <!-- Upstream PDBs do not describe the rebuilt DLL. -->
+      <RuntimeTargetsCopyLocalItems Remove="@(RuntimeTargetsCopyLocalItems)"
+          Condition="'%(Filename)' == 'libSkiaSharp' And '%(Extension)' == '.pdb' And Exists('$(BeutlSkiaSharpNativeRoot)runtimes/%(RuntimeIdentifier)/native/libSkiaSharp.dll')" />
+      <NativeCopyLocalItems Remove="@(NativeCopyLocalItems)"
+          Condition="'%(Filename)' == 'libSkiaSharp' And '%(Extension)' == '.pdb' And Exists('$(BeutlSkiaSharpNativeRoot)runtimes/$(_BeutlSkiaSharpRuntimeDirectory)/native/libSkiaSharp.dll')" />
+    </ItemGroup>
+  </Target>
+
+  <!-- RID-neutral references select the host's notices. Publish only the current project's
+       selection so cross-RID publishes cannot merge different notices at the same path. -->
+  <Target Name="PublishBeutlSkiaSharpNotices" AfterTargets="ComputeResolvedFilesToPublishList">
+    <ItemGroup>
+      <ResolvedFileToPublish Include="@(_BeutlSkiaSharpNotice)"
+                             RelativePath="%(_BeutlSkiaSharpNotice.TargetPath)"
+                             CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+</Project>

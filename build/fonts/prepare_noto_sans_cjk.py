@@ -24,3 +24,16 @@ REGULAR, BOLD = 400, 700
 def prepare(source: Path, destination: Path) -> None:
     family = destination.name.split("-")[0]
     if hashlib.sha256(source.read_bytes()).hexdigest() != SOURCE_SHA256[family]:
+        raise ValueError(f"Expected the pinned {family}[wght].ttf")
+
+    font = TTFont(source, recalcTimestamp=False)
+    instancer.instantiateVariableFont(font, {"wght": (REGULAR, REGULAR, BOLD)}, inplace=True, updateFontNames=True)
+    font.save(destination)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("destination", type=Path, help="for example NotoSansJP-Variable.ttf")
+    args = parser.parse_args()
+    prepare(args.source, args.destination)

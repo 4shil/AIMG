@@ -60,3 +60,35 @@ def prepare(source: Path, destination: Path) -> None:
                 (round(x * scale), round(y * scale)),
                 (round((x + metrics.width) * scale), round((y + metrics.height) * scale)),
             ])
+            glyph.endPtsOfContours = [0, 1]
+            glyph.flags = array("B", [1, 1])
+            glyph.program = Program()
+            outlines[name] = glyph
+        sbix.strikes[ppem] = strike
+
+    font["sbix"] = sbix
+    font["glyf"] = newTable("glyf")
+    font["glyf"].glyphs = outlines
+    font["glyf"].glyphOrder = glyph_order
+    font["loca"] = newTable("loca")
+    font["maxp"].tableVersion = 0x00010000
+    for field in (
+        "maxPoints", "maxContours", "maxCompositePoints", "maxCompositeContours",
+        "maxTwilightPoints", "maxStorage", "maxFunctionDefs", "maxInstructionDefs",
+        "maxStackElements", "maxSizeOfInstructions", "maxComponentElements", "maxComponentDepth",
+    ):
+        setattr(font["maxp"], field, 0)
+    font["maxp"].maxZones = 1
+    del font["CBDT"]
+    del font["CBLC"]
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    font.save(destination)
+    font.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("destination", type=Path)
+    args = parser.parse_args()
+    prepare(args.source, args.destination)
