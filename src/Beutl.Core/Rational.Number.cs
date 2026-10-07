@@ -406,3 +406,208 @@ public readonly partial struct Rational : INumber<Rational>, IMinMaxValue<Ration
             result = (TOther)(object)actualResult;
             return true;
         }
+        else
+        {
+            result = default;
+            return false;
+        }
+    }
+
+    static bool INumberBase<Rational>.TryConvertToSaturating<TOther>(Rational value, [MaybeNullWhen(false)] out TOther result)
+    {
+        return TryConvertTo(value, out result);
+    }
+
+    static bool INumberBase<Rational>.TryConvertToTruncating<TOther>(Rational value, [MaybeNullWhen(false)] out TOther result)
+    {
+        return TryConvertTo(value, out result);
+    }
+
+    private static bool TryConvertTo<TOther>(Rational value, [MaybeNullWhen(false)] out TOther result)
+        where TOther : INumberBase<TOther>
+    {
+        if (typeof(TOther) == typeof(byte))
+        {
+            float valueF = value.ToSingle();
+            byte actualResult = (valueF >= byte.MaxValue) ? byte.MaxValue :
+                                (valueF <= byte.MinValue) ? byte.MinValue : (byte)valueF;
+            result = (TOther)(object)actualResult;
+            return true;
+        }
+        else if (typeof(TOther) == typeof(char))
+        {
+            float valueF = value.ToSingle();
+            char actualResult = (valueF >= char.MaxValue) ? char.MaxValue :
+                                (valueF <= char.MinValue) ? char.MinValue : (char)valueF;
+            result = (TOther)(object)actualResult;
+            return true;
+        }
+        else if (typeof(TOther) == typeof(decimal))
+        {
+            decimal actualResult = IsNaN(value) ? 0.0m : value.ToDecimal();
+            result = (TOther)(object)actualResult;
+            return true;
+        }
+        else if (typeof(TOther) == typeof(ushort))
+        {
+            float valueF = value.ToSingle();
+            ushort actualResult = (valueF >= ushort.MaxValue) ? ushort.MaxValue :
+                                  (valueF <= ushort.MinValue) ? ushort.MinValue : (ushort)valueF;
+            result = (TOther)(object)actualResult;
+            return true;
+        }
+        else if (typeof(TOther) == typeof(uint))
+        {
+            float valueF = value.ToSingle();
+            uint actualResult = (valueF >= uint.MaxValue) ? uint.MaxValue :
+                                (valueF <= uint.MinValue) ? uint.MinValue : (uint)valueF;
+            result = (TOther)(object)actualResult;
+            return true;
+        }
+        else if (typeof(TOther) == typeof(ulong))
+        {
+            double valueD = value.ToDouble();
+            ulong actualResult = (valueD >= ulong.MaxValue) ? ulong.MaxValue :
+                                 (valueD <= ulong.MinValue) ? ulong.MinValue :
+                                 IsNaN(value) ? 0 : (ulong)valueD;
+            result = (TOther)(object)actualResult;
+            return true;
+        }
+        else if (typeof(TOther) == typeof(UInt128))
+        {
+            UInt128 actualResult = (IsPositiveInfinity(value)) ? UInt128.MaxValue :
+                                   (IsNegative(value) || IsZero(value)) ? UInt128.MinValue : (UInt128)value.Numerator / (UInt128)value.Denominator;
+            result = (TOther)(object)actualResult;
+            return true;
+        }
+        else if (typeof(TOther) == typeof(nuint))
+        {
+            float valueF = value.ToSingle();
+            nuint actualResult = (valueF >= nuint.MaxValue) ? unchecked(nuint.MaxValue) :
+                                 (valueF <= nuint.MinValue) ? unchecked(nuint.MinValue) : (nuint)valueF;
+            result = (TOther)(object)actualResult;
+            return true;
+        }
+        else
+        {
+            result = default;
+            return false;
+        }
+    }
+
+    public int CompareTo(object? value)
+    {
+        if (value == null)
+        {
+            return 1;
+        }
+
+        if (value is Rational f)
+        {
+            return CompareTo(f);
+        }
+
+        throw new ArgumentException();
+    }
+
+    public int CompareTo(Rational value)
+    {
+        if (this < value) return -1;
+        if (this > value) return 1;
+        if (this == value) return 0;
+
+        // At least one of the values is NaN.
+        if (IsNaN(this))
+            return IsNaN(value) ? 0 : -1;
+        else // f is NaN.
+            return 1;
+    }
+
+    public static Rational operator +(Rational value) => value;
+
+    public static Rational operator ++(Rational value)
+    {
+        long num = value.Numerator + value.Denominator;
+        return new Rational(num, value.Denominator);
+    }
+
+    public static Rational operator --(Rational value)
+    {
+        long num = value.Numerator - value.Denominator;
+        return new Rational(num, value.Denominator);
+    }
+
+    public static Rational operator %(Rational left, Rational right)
+    {
+        Reduce(ref left, ref right);
+
+        long remainder = left.Numerator % right.Numerator;
+        return new Rational(remainder, left.Denominator);
+    }
+
+    public static Rational operator %(Rational left, int right)
+    {
+        long remainder = left.Numerator % right;
+        return new Rational(remainder, left.Denominator);
+    }
+
+    public static bool operator <(Rational left, Rational right)
+    {
+        if (IsNaN(left) || IsNaN(right))
+        {
+            return false;
+        }
+
+        if (IsInteger(left) && IsInteger(right))
+        {
+            return left.Numerator < right.Numerator;
+        }
+
+        return left.ToDouble() < right.ToDouble();
+    }
+
+    public static bool operator >(Rational left, Rational right)
+    {
+        if (IsNaN(left) || IsNaN(right))
+        {
+            return false;
+        }
+
+        if (IsInteger(left) && IsInteger(right))
+        {
+            return left.Numerator > right.Numerator;
+        }
+
+        return left.ToDouble() > right.ToDouble();
+    }
+
+    public static bool operator <=(Rational left, Rational right)
+    {
+        if (IsNaN(left) || IsNaN(right))
+        {
+            return false;
+        }
+
+        if (IsInteger(left) && IsInteger(right))
+        {
+            return left.Numerator <= right.Numerator;
+        }
+
+        return left.ToDouble() <= right.ToDouble();
+    }
+
+    public static bool operator >=(Rational left, Rational right)
+    {
+        if (IsNaN(left) || IsNaN(right))
+        {
+            return false;
+        }
+
+        if (IsInteger(left) && IsInteger(right))
+        {
+            return left.Numerator >= right.Numerator;
+        }
+
+        return left.ToDouble() >= right.ToDouble();
+    }
+}

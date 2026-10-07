@@ -185,3 +185,97 @@ public readonly partial struct Rational(long numerator, long denominator)
             df = numerator / (double)denominator;
         }
 
+        if (value < 0.0)
+        {
+            numerator *= -1;
+        }
+
+        return new Rational(numerator, denominator).Simplify();
+    }
+
+    public static void Reduce(ref Rational left, ref Rational right)
+    {
+        long lcd = LeastCommonDenominator(left.Denominator, right.Denominator);
+
+        long leftNum = left.Numerator * (lcd / left.Denominator);
+        long rightNum = right.Numerator * (lcd / right.Denominator);
+
+        left = new Rational(leftNum, lcd);
+        right = new Rational(rightNum, lcd);
+    }
+
+    public Rational Simplify()
+    {
+        if (IsNaN(this) ||
+            IsNegativeInfinity(this) ||
+            IsPositiveInfinity(this) ||
+            IsInteger(this) ||
+            IsZero(this))
+        {
+            return this;
+        }
+
+        long gcd = GreatestCommonDivisor(Math.Abs(Numerator), Math.Abs(Denominator));
+
+        if (gcd > 1)
+        {
+            return new Rational(Numerator / gcd, Denominator / gcd);
+        }
+
+        return this;
+    }
+
+    public static bool operator ==(Rational left, Rational right) => left.Equals(right);
+
+    public static bool operator !=(Rational left, Rational right) => !(left == right);
+
+    public static Rational operator *(Rational left, Rational right)
+    {
+        return new Rational(left.Numerator * right.Numerator, left.Denominator * right.Denominator);
+    }
+
+    public static Rational operator *(Rational left, int right)
+    {
+        return new Rational(left.Numerator * right, left.Denominator);
+    }
+
+    public static Rational operator *(Rational left, long right)
+    {
+        return new Rational(left.Numerator * right, left.Denominator);
+    }
+
+    public static Rational operator /(Rational left, Rational right)
+    {
+        if (right.Numerator == 0)
+        {
+            throw new DivideByZeroException();
+        }
+
+        return new Rational(left.Numerator * right.Denominator, left.Denominator * right.Numerator);
+    }
+
+    public static Rational operator -(Rational value)
+    {
+        return new Rational(-value.Numerator, value.Denominator);
+    }
+
+    public static Rational operator +(Rational left, Rational right)
+    {
+        long lcd = LeastCommonDenominator(left.Denominator, right.Denominator);
+
+        long leftNum = left.Numerator * (lcd / left.Denominator);
+        long rightNum = right.Numerator * (lcd / right.Denominator);
+
+        return new Rational(leftNum + rightNum, lcd);
+    }
+
+    public static Rational operator -(Rational left, Rational right)
+    {
+        long lcd = LeastCommonDenominator(left.Denominator, right.Denominator);
+
+        long leftNum = left.Numerator * (lcd / left.Denominator);
+        long rightNum = right.Numerator * (lcd / right.Denominator);
+
+        return new Rational(leftNum - rightNum, lcd);
+    }
+}

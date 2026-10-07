@@ -62,3 +62,35 @@ internal static class ProjectColorPaletteFile
     {
         if (palettes.IsDefaultOrEmpty)
         {
+            File.Delete(path);
+            return;
+        }
+
+        new JsonObject
+        {
+            [VersionProperty] = CurrentVersion,
+            [PalettesProperty] = ColorPalette.ToJson(palettes)
+        }.JsonSave(path);
+    }
+
+    // Gives a project saved under another name the palettes of the one it was saved from, as they are on disk, so the
+    // copy keeps palettes of its own. A copy of a project without palettes gets none, even where a file is left.
+    internal static void CopyForSaveAs(string sourceProjectPath, string targetProjectPath)
+    {
+        string source = GetPath(sourceProjectPath);
+        string target = GetPath(targetProjectPath);
+        if (string.Equals(Path.GetFullPath(source), Path.GetFullPath(target), PathBoundary.Comparison))
+        {
+            return;
+        }
+
+        if (File.Exists(source))
+        {
+            File.Copy(source, target, overwrite: true);
+        }
+        else
+        {
+            File.Delete(target);
+        }
+    }
+}
