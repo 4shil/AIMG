@@ -72,3 +72,41 @@ public abstract partial class CoreObject : IChildObjectSource
         {
             RegisterProperty(property, index++);
         }
+    }
+
+    protected void RegisterProperty(IProperty property)
+    {
+        RegisterProperty(property, RegisteredProperties.Count);
+    }
+
+    protected virtual void RegisterProperty(IProperty property, int index)
+    {
+        _properties ??= [];
+        if (!_properties.Contains(property))
+        {
+            _properties.Insert(Math.Min(index, _properties.Count), property);
+            PropertyRegistered?.Invoke(this, property);
+        }
+    }
+
+    /// <summary>Whether <paramref name="property"/> is saved with this object.</summary>
+    /// <remarks>
+    /// <see cref="NotAutoSerializedAttribute"/> marks state outside the document, such as an editor's, so the value
+    /// is neither written nor read back.
+    /// </remarks>
+    internal static bool IsAutoSerialized(IProperty property)
+        => property.GetAttributes()?.Any(static attribute => attribute is NotAutoSerializedAttribute) != true;
+
+    // A base field is saved before Id and Name; an object without panels has each value-only property as one.
+    internal virtual bool IsBaseField(IProperty property) => property is not (IExpressionProperty or IListProperty);
+
+    // Id and Name, which come after the base fields when saved and shown.
+    internal bool IsOwnField(IProperty property) => ReferenceEquals(property, Id) || ReferenceEquals(property, Name);
+
+    private void RegisterOwnField(IProperty property, string name)
+    {
+        property.SetAttributes(name, []);
+        property.SetOwnerObject(this);
+        RegisterProperty(property);
+    }
+}

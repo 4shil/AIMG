@@ -32,3 +32,20 @@ public sealed class CombinedEditorAttribute(string second) : Attribute
 
     // The properties of the first group in owner that names property, in the attribute's order. Null when no group names
     // it, or that group names a property owner does not have.
+    internal static IProperty[]? FindMembers(CoreObject owner, IProperty property)
+    {
+        IReadOnlyList<IProperty> properties = owner.Properties;
+        foreach (IProperty first in properties)
+        {
+            if (first.GetAttributes()?.OfType<CombinedEditorAttribute>().FirstOrDefault() is not { } attribute) continue;
+
+            string[] others = attribute.OtherNames;
+            if (!ReferenceEquals(first, property) && !others.Contains(property.Name)) continue;
+
+            IProperty?[] members = [first, .. others.Select(name => properties.FirstOrDefault(other => other.Name == name))];
+            return members.Contains(null) ? null : members!;
+        }
+
+        return null;
+    }
+}

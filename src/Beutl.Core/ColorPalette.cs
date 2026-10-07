@@ -113,3 +113,61 @@ public sealed record ColorPalette
         }
 
         ImmutableArray<ColorPalette>.Builder palettes = ImmutableArray.CreateBuilder<ColorPalette>();
+        foreach (JsonNode? item in array)
+        {
+            if (item is JsonObject obj)
+            {
+                obj.TryGetPropertyValueAsJsonValue("Name", out string? name);
+                palettes.Add(new ColorPalette(name ?? string.Empty, ReadColors(obj["Colors"])));
+            }
+        }
+
+        return palettes.ToImmutable();
+    }
+
+    /// <summary>
+    /// Formats a color as <c>#AARRGGBB</c>.
+    /// </summary>
+    public static string FormatArgb(uint argb)
+    {
+        return "#" + argb.ToString("X8", CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Reads <c>#AARRGGBB</c>, or <c>#RRGGBB</c> as an opaque color.
+    /// </summary>
+    public static bool TryParseArgb(string? s, out uint argb)
+    {
+        argb = 0;
+        if (s is not ['#', .. var hex] || hex.Length is not (6 or 8)
+            || !uint.TryParse(hex, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out uint value))
+        {
+            return false;
+        }
+
+        argb = hex.Length == 6 ? 0xFF000000 | value : value;
+        return true;
+    }
+
+    private static ImmutableArray<PaletteColor> ReadColors(JsonNode? node)
+    {
+        if (node is not JsonArray array)
+        {
+            return [];
+        }
+
+        ImmutableArray<PaletteColor>.Builder colors = ImmutableArray.CreateBuilder<PaletteColor>();
+        foreach (JsonNode? item in array)
+        {
+            if (item is JsonObject obj
+                && obj.TryGetPropertyValueAsJsonValue("Color", out string? hex)
+                && TryParseArgb(hex, out uint argb))
+            {
+                obj.TryGetPropertyValueAsJsonValue("Name", out string? name);
+                colors.Add(new PaletteColor(argb, string.IsNullOrEmpty(name) ? null : name));
+            }
+        }
+
+        return colors.ToImmutable();
+    }
+}
