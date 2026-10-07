@@ -55,3 +55,32 @@ internal static class ChildObjects
         yield return root;
         pending.Push(Of(root).GetEnumerator());
         while (pending.TryPeek(out IEnumerator<object>? children))
+        {
+            if (!children.MoveNext())
+            {
+                pending.Pop().Dispose();
+                continue;
+            }
+
+            object child = children.Current;
+            if (skip?.Invoke(child) == true)
+                continue;
+
+            if (child.GetType().IsValueType || visited.Add(child))
+            {
+                yield return child;
+                pending.Push(Of(child).GetEnumerator());
+            }
+        }
+    }
+
+    // A value type holds no object to walk into, unless it is an Optional around one.
+    public static bool MayHoldObjects(Type type) => !type.IsValueType || type.IsAssignableTo(typeof(IOptional));
+
+    // A list of values, such as a float[], holds nothing to walk into however long it is.
+    private static bool ItemsMayHoldObjects(IEnumerable items)
+        => ArrayTypeHelpers.GetElementType(items.GetType()) is not { } type || MayHoldObjects(type);
+
+    public static object? Unwrap(object? value)
+        => value is IOptional optional ? optional.ToObject().GetValueOrDefault() : value;
+}

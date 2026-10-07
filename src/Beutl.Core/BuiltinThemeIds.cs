@@ -46,3 +46,27 @@ public static class BuiltinThemeIds
         // A hand-edited settings.json may quote the legacy number. Ids are otherwise arbitrary
         // strings, so one that merely looks numeric ("2026") is custom and must survive.
         if (int.TryParse(raw, CultureInfo.InvariantCulture, out int legacyEnum)
+            && legacyEnum is >= 0 and <= 3)
+        {
+            return TryFromLegacyEnum(legacyEnum);
+        }
+
+        return raw.ToLowerInvariant() switch
+        {
+            Light => Light,
+            Dark => Dark,
+            HighContrast => HighContrast,
+            System => System,
+            _ => raw,
+        };
+    }
+
+    /// <summary>
+    /// True for a built-in id and any value settings normalization would not keep as it is, such as "Dark", "2", "1"
+    /// or an untrimmed id. An extension must not register such an id: the next load would rewrite the user's choice.
+    /// </summary>
+    public static bool IsReserved(string? id) =>
+        TryNormalize(id) is not { } normalized
+        || !StringComparer.Ordinal.Equals(normalized, id)
+        || All.Contains(normalized);
+}
