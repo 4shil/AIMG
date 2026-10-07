@@ -35,3 +35,22 @@ public class FileSourceJsonConverter : JsonConverter<IFileSource>
 
             ReadFrom(instance, uri);
             return instance;
+        }
+        else
+        {
+            throw new JsonException();
+        }
+    }
+
+    protected virtual void ReadFrom(IFileSource instance, Uri uri) => instance.ReadFrom(uri);
+
+    public override void Write(Utf8JsonWriter writer, IFileSource value, JsonSerializerOptions options)
+    {
+        var parentContext = ThreadLocalSerializationContext.Current;
+        if (parentContext == null) throw new JsonException("Cannot serialize IFileSource without a parent context.");
+
+        var serializedUri = UriHelper.ToSerializedUri(value.Uri, parentContext.BaseUri);
+
+        writer.WriteStringValue(UriHelper.ToPersistedReference(serializedUri));
+    }
+}

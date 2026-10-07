@@ -138,3 +138,73 @@ internal sealed class StagedOutputFile : IDisposable
     private (string Source, string Destination) GetMove(string file)
     {
         string source = Path.GetFullPath(file);
+        if (Path.GetDirectoryName(source) != _directory)
+            throw new InvalidOperationException($"'{file}' is not in the output's staging directory, so it cannot be published.");
+        if (!File.Exists(source))
+            throw new FileNotFoundException("An output file was not written.", source);
+
+        // Only the path the user chose follows a link. The others are names an encoder made up, so one that
+        // happens to be a link is replaced rather than written through to wherever it points.
+        return (source, source == TemporaryPath
+            ? DestinationPath
+            : Path.Combine(Path.GetDirectoryName(DestinationPath)!, Path.GetFileName(source)));
+    }
+
+    // Another program holding a published file open is what makes this fail in practice, which a test cannot arrange.
+    internal Action<string, string, string?> RestoreFile { private get; init; } = static (source, destination, backup) =>
+    {
+        var published = new FileInfo(destination);
+        if (published.Exists || published.LinkTarget != null)
+            File.Move(destination, source);
+
+        if (backup != null)
+            File.Move(backup, destination, overwrite: true);
+    };
+
+    private bool TryRestore(string source, string destination, string? backup)
+    {
+        try
+        {
+            RestoreFile(source, destination, backup);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Trace.TraceWarning("Failed to restore output {0}: {1}", destination, ex.Message);
+            return false;
+        }
+    }
+
+    private UnpublishedOutputException KeepOutput(Exception failure, string location)
+    {
+        _keepDirectory = true;
+        return new UnpublishedOutputException(location, failure);
+    }
+
+    // Callers that hide exception messages, such as the agent tools, still report where the output is.
+    internal sealed class UnpublishedOutputException(string keptPath, Exception failure)
+        : IOException($"The output could not be published and is kept in '{keptPath}'. {failure.Message}", failure)
+    {
+        public string KeptPath { get; } = keptPath;
+    }
+
+    public void Dispose()
+    {
+        if (!_keepDirectory)
+            DeleteDirectory(_directory);
+    }
+
+    private static void DeleteDirectory(string directory)
+    {
+        try
+        {
+            if (Directory.Exists(directory))
+                Directory.Delete(directory, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Cleanup must not mask the original failure or turn a published output into a failure.
+            Trace.TraceWarning("Failed to remove output staging directory {0}: {1}", directory, ex.Message);
+        }
+    }
+}

@@ -44,3 +44,26 @@ public static class HierarchicalExtensions
     }
 
     public static IEnumerable<TResult> EnumerateAllChildren<TResult>(this IHierarchical self)
+    {
+        foreach (IHierarchical? item in self.HierarchicalChildren)
+        {
+            foreach (TResult? innerItem in EnumerateAllChildren<TResult>(item))
+            {
+                yield return innerItem;
+            }
+
+            if (item is TResult t) yield return t;
+        }
+    }
+
+    public static IEnumerable<TResult> EnumerateAncestors<TResult>(this IHierarchical self)
+    {
+        IHierarchical? parent = self;
+
+        while (parent != null)
+        {
+            if (parent is TResult t) yield return t;
+            parent = parent.HierarchicalParent;
+        }
+    }
+}
