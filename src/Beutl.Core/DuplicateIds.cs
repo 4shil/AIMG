@@ -44,3 +44,26 @@ internal static class DuplicateIds
                 if (count == 0)
                 {
                     s_reported.Remove(key);
+                    return;
+                }
+
+                if (s_reported.TryGetValue(key, out int reported) && reported == count)
+                    return;
+
+                s_reported[key] = count;
+            }
+
+            Logger.LogWarning(
+                "Duplicate Ids on {Occasion}: {Count} object(s) share their Id with another object in the project. "
+                + "Types: {Types}",
+                occasion,
+                count,
+                string.Join(", ", types.Select(TypeFormat.ToString)));
+        }
+        catch (Exception ex) when (!ExceptionHelpers.ContainsFatalFailure(ex))
+        {
+            // The count is a diagnostic, so it never fails the load, save or close it runs in.
+            Logger.LogWarning(ex, "Could not count the duplicate Ids of the project on {Occasion}.", occasion);
+        }
+    }
+}

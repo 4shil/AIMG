@@ -121,3 +121,65 @@ public abstract partial class CoreObject : ICoreObject
 
         if (ErrorsChanged != null && oldError != message)
         {
+            ErrorsChanged.Invoke(this, new DataErrorsChangedEventArgs(name));
+        }
+
+        if (oldHasErrors != HasErrors)
+        {
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasErrors)));
+        }
+    }
+
+    // Called after a value-only property this object registered changed its value.
+    internal virtual void OnPropertyValueChanged(IProperty property)
+    {
+    }
+
+    protected virtual void OnPropertyChanged(PropertyChangedEventArgs args)
+    {
+        PropertyChanged?.Invoke(this, args);
+    }
+
+    public virtual void Serialize(ICoreSerializationContext context)
+    {
+        IProperty[] saved = [.. RegisteredProperties.Where(SavesProperty)];
+        // Base fields come first, then Id and Name, as files have them.
+        foreach (IProperty property in saved)
+        {
+            if (IsBaseField(property) && !IsOwnField(property))
+                property.SerializeValue(context);
+        }
+
+        Id.SerializeValue(context);
+        Name.SerializeValue(context);
+        SerializeMembers(context, saved);
+        foreach (IProperty property in saved)
+        {
+            if (!IsBaseField(property) && !IsOwnField(property))
+                property.SerializeValue(context);
+        }
+    }
+
+    public virtual void Deserialize(ICoreSerializationContext context)
+    {
+        foreach (IProperty property in RegisteredProperties)
+        {
+            // A list saved as a base field, like Scene.Layers, is read by its owner.
+            if (IsAutoSerialized(property) && !(IsBaseField(property) && property is IListProperty))
+                property.DeserializeValue(context);
+        }
+
+        DeserializeMembers(context);
+    }
+
+    // What a kind of object saves besides property values, such as EngineObject's animations and expressions.
+    internal virtual void SerializeMembers(ICoreSerializationContext context, IProperty[] saved)
+    {
+    }
+
+    internal virtual bool SavesProperty(IProperty property) => IsAutoSerialized(property);
+
+    internal virtual void DeserializeMembers(ICoreSerializationContext context)
+    {
+    }
+}

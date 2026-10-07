@@ -33,3 +33,21 @@ public static class CoreObjectExtensions
         return FindBelow(obj, predicate, hashSet);
     }
 
+    // The first match below obj, which stays below it rather than searching through its parent.
+    private static object? FindBelow(object obj, Predicate<object?> predicate, HashSet<object> hashSet)
+    {
+        foreach (object child in ChildObjects.Of(obj))
+        {
+            if (!child.GetType().IsValueType && !hashSet.Add(child))
+                continue;
+
+            if (predicate(child))
+                return child;
+
+            if (FindBelow(child, predicate, hashSet) is { } match)
+                return match;
+        }
+
+        return null;
+    }
+}
