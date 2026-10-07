@@ -164,3 +164,86 @@ public class SimpleProperty<T>(T defaultValue, IValidator<T>? validator = null)
         {
             if (Value is IHierarchical hierarchical)
                 oldOwnerHierarchical.RemoveChild(hierarchical);
+        }
+
+        _owner = owner;
+    }
+
+    public CoreObject? GetOwnerObject()
+    {
+        return _owner;
+    }
+
+
+    private T ValidateAndCoerce(T value)
+    {
+        if (_validator == null)
+            return value;
+
+        var context = new ValidationContext(this, null);
+        if (_validator.TryCoerce(context, ref value!))
+        {
+            return value;
+        }
+
+        // Coerceできなかった場合、Validateを試みる
+        if (_validator.Validate(context, value) == null)
+        {
+            return value;
+        }
+
+        return DefaultValue;
+    }
+
+    public void ResetToDefault()
+    {
+        Value = DefaultValue;
+        IsValueSet = false;
+        Expression = null;
+    }
+
+    public bool HasValidator => _validator != null;
+
+    public override string ToString() =>
+        Expression is { } expression
+            ? $"{Name}: {_currentValue} (Default: {DefaultValue}, Simple, Expression: {expression.ExpressionString})"
+            : $"{Name}: {_currentValue} (Default: {DefaultValue}, Simple)";
+
+    public void DeserializeValue(ICoreSerializationContext context)
+    {
+        if (context is JsonSerializationContext jsonContext
+            && jsonContext.TryGetPreservedValue(Name, typeof(T), out _, allowCollections: true))
+        {
+            return;
+        }
+
+        var optional = context.GetValue<Optional<T>>(FormerPersistedNames.ResolveMemberKey(context, Name, _attributes));
+        if (optional.HasValue)
+        {
+            if (optional.Value is IReference { IsNull: false } reference)
+            {
+                context.Resolve(reference.Id,
+                    resolved => Value = (T)reference.Resolved((CoreObject)resolved));
+            }
+
+            Value = optional.Value;
+        }
+    }
+
+    public void SerializeValue(ICoreSerializationContext context)
+    {
+        context.SetValue(Name, Value);
+    }
+
+    public void DeserializeExpression(JsonNode expressionNode)
+    {
+        if (_owner is not IExpressionJsonCodec codec) return;
+
+        Expression = codec.Read<T>(expressionNode);
+    }
+
+    public JsonNode? SerializeExpression()
+    {
+        return Expression is { } expression && _owner is IExpressionJsonCodec codec ? codec.Write(expression) : null;
+    }
+}

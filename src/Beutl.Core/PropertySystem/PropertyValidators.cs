@@ -37,3 +37,23 @@ internal static class PropertyValidators
                         validatorType = validatorType.MakeGenericType(interfaceType.GetGenericArguments());
                         if (Activator.CreateInstance(validatorType, rangeAttribute) is IValidator<T> validator)
                         {
+                            return validator;
+                        }
+                    }
+                }
+
+                goto default;
+
+            case DataTypeAttribute dataTypeAttribute:
+                if (dataTypeAttribute.DataType == DataType.MultilineText || dataTypeAttribute.IsCode())
+                {
+                    // MultilineTextとコードの場合はバリデーションを行わない
+                    return new DataAnnotationValidater<T>(null);
+                }
+                goto default;
+
+            default:
+                return new DataAnnotationValidater<T>(att);
+        }
+    }
+}

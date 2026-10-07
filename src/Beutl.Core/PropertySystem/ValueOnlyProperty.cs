@@ -112,3 +112,61 @@ public class ValueOnlyProperty<T>(T defaultValue, IValidator<T>? validator = nul
     }
 
     public IValidator? GetValidator() => _validator;
+
+    public void SetOwnerObject(CoreObject? owner)
+    {
+        if (_owner == owner) return;
+
+        if (OwnsValue && _currentValue is IHierarchical hierarchical)
+        {
+            if (owner is IModifiableHierarchical ownerHierarchical)
+                ownerHierarchical.AddChild(hierarchical);
+            else if (_owner is IModifiableHierarchical oldOwnerHierarchical)
+                oldOwnerHierarchical.RemoveChild(hierarchical);
+        }
+
+        _owner = owner;
+    }
+
+    public CoreObject? GetOwnerObject() => _owner;
+
+    private T ValidateAndCoerce(T value)
+    {
+        if (_validator == null)
+            return value;
+
+        // An error names the property, and the owner keeps it by that name.
+        var context = new ValidationContext(this, this);
+        string? error = _validator.TryCoerce(context, ref value!) ? null : _validator.Validate(context, value);
+        if (_owner != null && _name != null)
+            _owner.SetPropertyError(_name, error);
+
+        return error == null ? value : DefaultValue;
+    }
+
+    public void DeserializeValue(ICoreSerializationContext context)
+    {
+        if (context is JsonSerializationContext jsonContext
+            && jsonContext.TryGetPreservedValue(Name, typeof(T), out _, allowCollections: true))
+        {
+            return;
+        }
+
+        var optional = context.GetValue<Optional<T>>(FormerPersistedNames.ResolveMemberKey(context, Name, _attributes));
+        if (optional.HasValue)
+        {
+            if (optional.Value is IReference { IsNull: false } reference)
+            {
+                context.Resolve(reference.Id,
+                    resolved => Value = (T)reference.Resolved((CoreObject)resolved));
+            }
+
+            Value = optional.Value;
+        }
+    }
+
+    public void SerializeValue(ICoreSerializationContext context)
+    {
+        context.SetValue(Name, Value);
+    }
+}

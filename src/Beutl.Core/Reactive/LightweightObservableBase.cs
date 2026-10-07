@@ -100,3 +100,55 @@ public abstract class LightweightObservableBase<T> : IObservable<T>
                 {
                     return;
                 }
+                if (_observers.Count == 1)
+                {
+                    singleObserver = _observers[0];
+                }
+                else
+                {
+                    observers = [.. _observers];
+                }
+            }
+            if (singleObserver != null)
+            {
+                singleObserver.OnNext(value);
+            }
+            else
+            {
+                foreach (IObserver<T>? observer in observers!)
+                {
+                    observer.OnNext(value);
+                }
+            }
+        }
+    }
+
+    protected void PublishCompleted()
+    {
+        if (Volatile.Read(ref _observers) != null)
+        {
+            IObserver<T>[] observers;
+
+            lock (this)
+            {
+                if (_observers == null)
+                {
+                    return;
+                }
+                observers = [.. _observers];
+                Volatile.Write(ref _observers, null);
+            }
+
+            foreach (IObserver<T>? observer in observers)
+            {
+                observer.OnCompleted();
+            }
+
+            Deinitialize();
+        }
+    }
+
+    protected virtual void Subscribed(IObserver<T> observer, bool first)
+    {
+    }
+}
