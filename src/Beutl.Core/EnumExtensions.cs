@@ -26,3 +26,17 @@ public static class EnumExtensions
         }
         else if (sizeof(T) == 4)
         {
+            int intValue = Unsafe.As<T, int>(ref value);
+            int intFlags = Unsafe.As<T, int>(ref flags);
+            return (intValue & intFlags) != 0;
+        }
+        else if (sizeof(T) == 8)
+        {
+            long longValue = Unsafe.As<T, long>(ref value);
+            long longFlags = Unsafe.As<T, long>(ref flags);
+            return (longValue & longFlags) != 0;
+        }
+        else
+            throw new NotSupportedException("Enum with size of " + Unsafe.SizeOf<T>() + " are not supported");
+    }
+}

@@ -68,3 +68,38 @@ public static partial class FilePathComparison
         {
             return null;
         }
+
+        try
+        {
+            string decoded = s_strictFileNameUtf8.GetString(name[..^1]);
+            return decoded is "." or ".." ? null : decoded;
+        }
+        catch (DecoderFallbackException)
+        {
+            return null;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MacAttributeList
+    {
+        public ushort BitmapCount;
+        public ushort Reserved;
+        public uint CommonAttributes;
+        public uint VolumeAttributes;
+        public uint DirectoryAttributes;
+        public uint FileAttributes;
+        public uint ForkAttributes;
+    }
+
+    [DllImport("libSystem.B.dylib", EntryPoint = "getattrlist", SetLastError = true)]
+    private static extern unsafe int GetMacAttributes(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+        ref MacAttributeList attributes, byte* buffer, nuint bufferSize, nuint options);
+
+    [DllImport("libSystem.B.dylib", EntryPoint = "opendir", SetLastError = true)]
+    private static extern nint OpenMacDirectory([MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+
+    [DllImport("libSystem.B.dylib", EntryPoint = "closedir", SetLastError = true)]
+    private static extern int CloseMacDirectory(nint directory);
+}

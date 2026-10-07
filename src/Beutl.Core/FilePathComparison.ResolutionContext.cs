@@ -102,3 +102,56 @@ public static partial class FilePathComparison
             }
 
             // A strict resolution retries a denial cached by a containment lookup, so it reports
+            // the filesystem error instead of accepting an unverified spelling.
+            if (!_directoryEntries.TryGetValue(directory, out DirectoryEntries? entries)
+                || entries is null && requireListing)
+            {
+                entries = ListEntries(directory, requireListing);
+                _directoryEntries[directory] = entries;
+            }
+
+            return entries?.Select(component, candidate) ?? candidate;
+        }
+
+        private DirectoryEntries? ListEntries(string directory, bool requireListing)
+        {
+            try
+            {
+                return new DirectoryEntries(_listDirectory(directory));
+            }
+            catch (Exception ex) when (!requireListing && IsListingDenied(ex))
+            {
+                return null;
+            }
+        }
+
+        // Only a refusal to list counts. Other failures, such as a sharing violation, a network
+        // error, or a directory that vanished, still abort the lookup.
+        private static bool IsListingDenied(Exception exception)
+            => exception is UnauthorizedAccessException
+                or IOException { HResult: NetworkAccessDeniedHResult };
+
+        internal sealed class DirectoryEntries(string[] paths)
+        {
+            private readonly Dictionary<string, string> _exact = IndexByName(paths);
+
+            public string Select(string component, string candidate)
+                => _exact.TryGetValue(component, out string? exact)
+                    ? exact
+                    : SelectCanonicalExistingEntry(component, candidate, paths);
+
+            // A directory that changes while it is being listed can report one name twice;
+            // both reports carry the same path, so the first one is kept.
+            private static Dictionary<string, string> IndexByName(string[] entries)
+            {
+                var exact = new Dictionary<string, string>(entries.Length, StringComparer.Ordinal);
+                foreach (string entry in entries)
+                {
+                    exact.TryAdd(Path.GetFileName(entry), entry);
+                }
+
+                return exact;
+            }
+        }
+    }
+}
