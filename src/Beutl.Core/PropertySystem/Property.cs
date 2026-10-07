@@ -43,3 +43,26 @@ public static class Property
         params ValidationAttribute[] validationAttributes)
     {
         var validator = validationAttributes.Length > 0
+            ? new MultipleValidator<T>(PropertyValidators.FromAttributes<T>(validationAttributes))
+            : null;
+
+        return CreateValue(defaultValue, validator);
+    }
+
+    // A property whose expression slot holds a reference to another object; it takes no keyframes.
+    public static IExpressionProperty<T> CreateReference<T>()
+    {
+        return new SimpleProperty<T>(default!) { IsReference = true };
+    }
+
+    public static IListProperty<T> CreateList<T>()
+    {
+        return new ListProperty<T>();
+    }
+
+    public static string GetLocalizedName(IProperty property)
+    {
+        var displayAttr = property.GetAttributes()?.OfType<DisplayAttribute>().FirstOrDefault();
+        return displayAttr?.GetName() ?? property.Name;
+    }
+}

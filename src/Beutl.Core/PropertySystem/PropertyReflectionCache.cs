@@ -43,3 +43,26 @@ public static class PropertyReflectionCache
     {
         var attrs = Cache.GetValue(type, _ => new PropertyCacheEntry()).Attributes;
         return attrs.GetOrAdd(name, _ => factory());
+    }
+
+    public static IValidator GetOrCreateValidator(Type type, string name, Func<IValidator> factory)
+    {
+        var validators = Cache.GetValue(type, _ => new PropertyCacheEntry()).Validators;
+        return validators.GetOrAdd(name, _ => factory());
+    }
+
+    private static void Unregister(Type[] types)
+    {
+        foreach (KeyValuePair<Type, PropertyCacheEntry> kvp in Cache.ToArray())
+        {
+            foreach (Type t in types)
+            {
+                if (TypeUnloadNotifier.ContainsTypeRecursive(kvp.Key, t))
+                {
+                    Cache.Remove(kvp.Key);
+                    break;
+                }
+            }
+        }
+    }
+}
