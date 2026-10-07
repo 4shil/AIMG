@@ -24,3 +24,16 @@ internal static class ExpressionChain
         IExpression<T>? below = WithKeyFrames(chain.Replaced, keyFrames);
         return ReferenceEquals(below, chain.Replaced) ? chain : replacing.WithReplaced(below);
     }
+}
+
+// Marks keyframes, which Beutl.Engine implements, as the bottom of an expression chain.
+internal interface IKeyFrameExpression : IExpression;
+
+// Implemented by the properties that hold an expression chain.
+internal interface IExpressionChainHost
+{
+    // Sets the chain as it is, as history replay must, without keeping the keyframes below a chain that has none.
+    void SetExpressionChain(IExpression? chain);
+
+    void SetKeyFrames(IExpression? keyFrames);
+}

@@ -285,3 +285,147 @@ internal static class ThrowHelper
                 return "Invalid offset length.";
             case ExceptionResource.ArgumentOutOfRange_BiggerThanCollection:
                 return "The given value was larger than the size of the collection.";
+            case ExceptionResource.Serialization_MissingKeys:
+                return "Serialization error: missing keys.";
+            case ExceptionResource.Serialization_NullKey:
+                return "Serialization error: null key.";
+            case ExceptionResource.NotSupported_KeyCollectionSet:
+                return "The KeyCollection does not support modification.";
+            case ExceptionResource.NotSupported_ValueCollectionSet:
+                return "The ValueCollection does not support modification.";
+            case ExceptionResource.InvalidOperation_NullArray:
+                return "Null arrays are not supported.";
+            case ExceptionResource.InvalidOperation_HSCapacityOverflow:
+                return "Set hash capacity overflow. Cannot increase size.";
+            case ExceptionResource.NotSupported_StringComparison:
+                return "String comparison not supported.";
+            case ExceptionResource.ConcurrentCollection_SyncRoot_NotSupported:
+                return "SyncRoot not supported.";
+            case ExceptionResource.ArgumentException_OtherNotArrayOfCorrectLength:
+                return "The other array is not of the correct length.";
+            case ExceptionResource.ArgumentOutOfRange_EndIndexStartIndex:
+                return "The end index does not come after the start index.";
+            case ExceptionResource.ArgumentOutOfRange_HugeArrayNotSupported:
+                return "Huge arrays are not supported.";
+            case ExceptionResource.Argument_AddingDuplicate:
+                return "Duplicate item added.";
+            case ExceptionResource.Argument_InvalidArgumentForComparison:
+                return "Invalid argument for comparison.";
+            case ExceptionResource.Arg_LowerBoundsMustMatch:
+                return "Array lower bounds must match.";
+            case ExceptionResource.Arg_MustBeType:
+                return "Argument must be of type: ";
+            case ExceptionResource.InvalidOperation_IComparerFailed:
+                return "IComparer failed.";
+            case ExceptionResource.NotSupported_FixedSizeCollection:
+                return "This operation is not suppored on a fixed-size collection.";
+            case ExceptionResource.Rank_MultiDimNotSupported:
+                return "Multi-dimensional arrays are not supported.";
+            default:
+                Debug.Assert(false,
+                    "The enum value is not defined, please check the ExceptionResource Enum.");
+                return resource.ToString();
+        }
+    }
+}
+
+//
+// The convention for this enum is using the argument name as the enum name
+//
+internal enum ExceptionArgument
+{
+    obj,
+    dictionary,
+    array,
+    info,
+    key,
+    text,
+    values,
+    value,
+    startIndex,
+    task,
+    ch,
+    s,
+    input,
+    list,
+    index,
+    capacity,
+    collection,
+    item,
+    converter,
+    match,
+    count,
+    action,
+    comparison,
+    exceptions,
+    exception,
+    enumerable,
+    start,
+    format,
+    culture,
+    comparer,
+    comparable,
+    source,
+    state,
+    comparisonType,
+    manager,
+    sourceBytesToCopy,
+    callBack,
+    creationOptions,
+    function,
+    delay,
+    millisecondsDelay,
+    millisecondsTimeout,
+    timeout,
+    type,
+    sourceIndex,
+    sourceArray,
+    destinationIndex,
+    destinationArray,
+    other,
+    newSize,
+    lowerBounds,
+    lengths,
+    len,
+    keys,
+    indices,
+    endIndex,
+    elementType,
+    arrayIndex
+}
+
+//
+// The convention for this enum is using the resource name as the enum name
+//
+internal enum ExceptionResource
+{
+    ArgumentOutOfRange_Index,
+    ArgumentOutOfRange_Count,
+    Arg_ArrayPlusOffTooSmall,
+    NotSupported_ReadOnlyCollection,
+    Arg_RankMultiDimNotSupported,
+    Arg_NonZeroLowerBound,
+    ArgumentOutOfRange_ListInsert,
+    ArgumentOutOfRange_NeedNonNegNum,
+    ArgumentOutOfRange_SmallCapacity,
+    Argument_InvalidOffLen,
+    ArgumentOutOfRange_BiggerThanCollection,
+    Serialization_MissingKeys,
+    Serialization_NullKey,
+    NotSupported_KeyCollectionSet,
+    NotSupported_ValueCollectionSet,
+    InvalidOperation_NullArray,
+    InvalidOperation_HSCapacityOverflow,
+    NotSupported_StringComparison,
+    ConcurrentCollection_SyncRoot_NotSupported,
+    ArgumentException_OtherNotArrayOfCorrectLength,
+    ArgumentOutOfRange_EndIndexStartIndex,
+    ArgumentOutOfRange_HugeArrayNotSupported,
+    Argument_AddingDuplicate,
+    Argument_InvalidArgumentForComparison,
+    Arg_LowerBoundsMustMatch,
+    Arg_MustBeType,
+    InvalidOperation_IComparerFailed,
+    NotSupported_FixedSizeCollection,
+    Rank_MultiDimNotSupported,
+}

@@ -35,3 +35,22 @@ public class ExpressionContext : EvaluationContext
     }
 
     public bool TryGetPropertyValue<T>(Guid objectId, string propertyName, out T? value)
+    {
+        return PropertyLookup.TryGetPropertyValue(objectId, propertyName, this, out value);
+    }
+
+    public bool IsEvaluating(IProperty property)
+    {
+        return _evaluationStack.Contains(property);
+    }
+
+    public void BeginEvaluation(IProperty property)
+    {
+        _evaluationStack.Add(property);
+    }
+
+    public void EndEvaluation(IProperty property)
+    {
+        _evaluationStack.Remove(property);
+    }
+}
