@@ -31,3 +31,20 @@
     <screenshot type="default">
       <image>https://raw.githubusercontent.com/b-editor/beutl/main/assets/screenshots/screenshot-light-dark.png</image>
       <caption>Editing timeline view</caption>
+    </screenshot>
+  </screenshots>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Video</category>
+    <category>AudioVideoEditing</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="VERSION_PLACEHOLDER" date="DATE_PLACEHOLDER">
+      <description>
+        <p>See the GitHub release page for the full changelog.</p>
+      </description>
+      <url>https://github.com/b-editor/beutl/releases/tag/vVERSION_PLACEHOLDER</url>
+    </release>
+  </releases>
+</component>

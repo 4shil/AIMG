@@ -126,3 +126,68 @@ begin
       Log('Beutl is still running.');
   finally
     CloseHandle(Process);
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  WaitForBeutlToExit;
+  Result := '';
+end;
+
+procedure CheckGPLAccepted(Sender: TObject);
+begin
+  WizardForm.NextButton.Enabled := GPLAcceptedRadio.Checked;
+end;
+
+function CloneLicenseRadioButton(Source: TRadioButton): TRadioButton;
+begin
+  Result := TRadioButton.Create(WizardForm);
+  Result.Parent := GPLLicensePage.Surface;
+  Result.Caption := Source.Caption;
+  Result.Left := Source.Left;
+  Result.Top := Source.Top;
+  Result.Width := Source.Width;
+  Result.Height := Source.Height;
+  Result.Anchors := Source.Anchors;
+  Result.OnClick := @CheckGPLAccepted;
+end;
+
+procedure InitializeWizard();
+var
+  GPLLicenseFileName: string;
+  GPLLicenseFilePath: string;
+begin
+  GPLLicensePage := CreateOutputMsgMemoPage(
+    wpLicense,
+    SetupMessage(msgWizardLicense),
+    'Beutl.FFmpegWorker - GNU General Public License v3',
+    SetupMessage(msgLicenseLabel3),
+    '');
+
+  GPLLicensePage.RichEditViewer.Height := WizardForm.LicenseMemo.Height;
+
+  GPLLicenseFileName := ExtractFileName('{#MyGPLLicenseFile}');
+  ExtractTemporaryFile(GPLLicenseFileName);
+  GPLLicenseFilePath := ExpandConstant('{tmp}\' + GPLLicenseFileName);
+  GPLLicensePage.RichEditViewer.Lines.LoadFromFile(GPLLicenseFilePath);
+  DeleteFile(GPLLicenseFilePath);
+
+  GPLAcceptedRadio := CloneLicenseRadioButton(WizardForm.LicenseAcceptedRadio);
+  GPLNotAcceptedRadio := CloneLicenseRadioButton(WizardForm.LicenseNotAcceptedRadio);
+  GPLNotAcceptedRadio.Checked := True;
+end;
+
+// A silent install skips the license page, and Next could never leave this one without the user.
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (PageID = GPLLicensePage.ID) and WizardSilent;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = GPLLicensePage.ID then
+  begin
+    CheckGPLAccepted(nil);
+  end;
+end;

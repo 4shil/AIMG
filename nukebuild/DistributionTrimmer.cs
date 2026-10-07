@@ -74,3 +74,42 @@ internal static class DistributionTrimmer
             {
                 if (unreferenced.Remove(reference) && references.ContainsKey(reference))
                     pending.Enqueue(reference);
+            }
+        }
+
+        return unreferenced.Where(references.ContainsKey);
+    }
+
+    // Beutl refuses an extension's copy of an assembly that its own deps.json lists.
+    private static void RemoveFromManifests(string directory, string[] assemblies)
+    {
+        foreach (string path in Directory.GetFiles(directory, "*.deps.json"))
+        {
+            JsonNode manifest = JsonNode.Parse(File.ReadAllText(path))!;
+            int removed = GetAspNetCoreAssemblies(manifest).ToArray().Sum(listed => assemblies.Count(listed.Remove));
+            if (removed > 0)
+                File.WriteAllText(path, manifest.ToJsonString(s_manifestOptions));
+        }
+    }
+
+    private static IEnumerable<JsonObject> GetAspNetCoreAssemblies(JsonNode manifest)
+        => manifest["targets"]!.AsObject()
+            .SelectMany(target => target.Value!.AsObject())
+            .Where(library => library.Key.StartsWith(AspNetCoreRuntimePack, StringComparison.Ordinal))
+            .Select(library => library.Value!["runtime"]!.AsObject());
+
+    // The files of the assemblies that an assembly names; none for a native library.
+    private static string[] ReadReferences(string path)
+    {
+        using var pe = new PEReader(File.OpenRead(path));
+        if (!pe.HasMetadata)
+            return [];
+
+        MetadataReader metadata = pe.GetMetadataReader();
+        return
+        [
+            .. metadata.AssemblyReferences
+                .Select(handle => metadata.GetString(metadata.GetAssemblyReference(handle).Name) + ".dll")
+        ];
+    }
+}

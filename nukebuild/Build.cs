@@ -227,3 +227,118 @@ class Build : NukeBuild
     Target BundleApp => _ => _
         .Executes(() =>
         {
+            AbsolutePath directory = SourceDirectory / "Beutl";
+            AbsolutePath output = OutputDirectory / "AppBundle";
+            string tfm = GetTFM();
+            // The helpers are merged with FileSkip, which would keep those of an earlier bundle.
+            output.CreateOrCleanDirectory();
+            DotNetRestore(s => s
+                .SetProperty("Configuration", Configuration)
+                .SetProjectFile(directory / "Beutl.csproj"));
+            DotNetMSBuild(s => s
+                .SetProcessWorkingDirectory(directory)
+                .SetTargets("BundleApp")
+                .SetConfiguration(Configuration)
+                .SetVersions(Version, AssemblyVersion, InformationalVersion)
+                .SetProperty("PublishDir", output)
+                .SetProperty("CFBundleVersion", AssemblyVersion)
+                .SetProperty("CFBundleShortVersionString", AssemblyVersion)
+                .SetProperty("RuntimeIdentifier", Runtime.ToString())
+                .SetProperty("TargetFramework", tfm)
+                .SetProperty("UseAppHost", true)
+                .SetProperty("NukePublish", true)
+                .SetProperty("SelfContained", true));
+
+            // Dotnet.Bundle 0.9.13 does not forward CFBundleURLTypes to its plist writer.
+            // Register the protocol in the generated bundle before it is signed.
+            AbsolutePath plistPath = output / "Beutl.app" / "Contents" / "Info.plist";
+            XDocument plist = XDocument.Load(plistPath);
+            plist.Root!.Element("dict")!.Add(
+                new XElement("key", "CFBundleURLTypes"),
+                new XElement("array", new XElement("dict",
+                    new XElement("key", "CFBundleURLName"),
+                    new XElement("string", "net.beditor.beutl"),
+                    new XElement("key", "CFBundleURLSchemes"),
+                    new XElement("array", new XElement("string", "beutl")))),
+                // macOS asks for access to removable and network volumes through TCC. The
+                // descriptions are the text of that consent prompt; without them recent
+                // macOS versions deny the access without showing one (27.2 does).
+                new XElement("key", "NSRemovableVolumesUsageDescription"),
+                new XElement("string", "Beutl needs access to project and media files on removable volumes."),
+                new XElement("key", "NSNetworkVolumesUsageDescription"),
+                new XElement("string", "Beutl needs access to project and media files on network volumes."),
+                new XElement("key", "NSDockTilePlugIn"),
+                new XElement("string", DockTilePlugInName));
+            // XDocument emits an empty [] internal subset when re-serializing
+            // this DTD, which makes the bundle's Info.plist invalid to plutil.
+            plist.DocumentType?.Remove();
+            plist.Save(plistPath);
+
+            AddHelpers(output / "Beutl.app" / "Contents" / "MacOS", tfm, selfContained: true, noRestore: false);
+            TrimUnusedFiles(output / "Beutl.app" / "Contents" / "MacOS");
+            CopyDistributionLicenses(output / "Beutl.app" / "Contents" / "Resources");
+            BuildDockTilePlugIn(output / "Beutl.app" / "Contents" / "PlugIns" / DockTilePlugInName);
+        });
+
+    // The plug-in that keeps the chosen app icon in the Dock while Beutl is quit (#5457). The Dock loads it into a
+    // process of the Mac's own architecture, so it is universal, whichever RID the app is for.
+    private void BuildDockTilePlugIn(AbsolutePath bundle)
+    {
+        AbsolutePath source = SourceDirectory / "Beutl" / "native" / "BeutlDockTile";
+        AbsolutePath slices = TemporaryDirectory / "BeutlDockTile";
+        AbsolutePath executable = bundle / "Contents" / "MacOS" / "BeutlDockTile";
+        slices.CreateOrCleanDirectory();
+        executable.Parent.CreateDirectory();
+
+        string[] architectures = ["arm64", "x86_64"];
+        foreach (string architecture in architectures)
+        {
+            // -Xlinker -bundle makes the MH_BUNDLE that NSBundle loads. 12.0 is Beutl's minimum macOS.
+            string target = $"{architecture}-apple-macos12.0";
+            using IProcess swiftc = StartProcess(
+                "/usr/bin/xcrun",
+                $"swiftc -parse-as-library -emit-library -Xlinker -bundle -O -swift-version 5 -module-name BeutlDockTile -target {target} -o {slices / architecture} {source / "BeutlDockTilePlugIn.swift"}");
+            swiftc.AssertZeroExitCode();
+        }
+
+        using IProcess lipo = StartProcess(
+            "/usr/bin/xcrun",
+            $"lipo -create -output {executable} {slices / architectures[0]} {slices / architectures[1]}");
+        lipo.AssertZeroExitCode();
+
+        (source / "Info.plist").Copy(bundle / "Contents" / "Info.plist");
+        (RootDirectory / "assets" / "logos" / "rounded-logo-light.png").Copy(bundle / "Contents" / "Resources" / "rounded-logo-light.png");
+    }
+
+    Target NuGetPack => _ => _
+        .DependsOn(Restore)
+        .Executes(() =>
+        {
+            foreach ((AbsolutePath project, string framework) in GetPublicLibraries())
+            {
+                // A library with several target frameworks reports none, and builds them all.
+                DotNetBuild(s => s
+                    .EnableNoRestore()
+                    .When(_ => framework != "", s => s.SetFramework(framework))
+                    .SetConfiguration(Configuration)
+                    .SetVersions(Version, AssemblyVersion, InformationalVersion)
+                    .SetProperty("BeutlNuGetPack", "true")
+                    .SetProjectFile(project));
+
+                DotNetPack(s => s
+                    .EnableNoRestore()
+                    .SetConfiguration(Configuration)
+                    .SetVersions(Version, AssemblyVersion, InformationalVersion)
+                    .SetProperty("BeutlNuGetPack", "true")
+                    .SetOutputDirectory(ArtifactsDirectory)
+                    .SetProject(project));
+            }
+
+            DotNetPack(s => s
+                .EnableNoRestore()
+                .SetConfiguration(Configuration)
+                .SetVersions(Version, AssemblyVersion, InformationalVersion)
+                .SetOutputDirectory(ArtifactsDirectory)
+                .SetProject(RootDirectory / "sdk" / "Beutl.Extensibility.Sdk" / "Beutl.Extensibility.Sdk.csproj"));
+        });
+}
