@@ -66,3 +66,38 @@ class NativeArchitectureTests(unittest.TestCase):
                                     "runtimes/unix-arm64/native/libbaz.so: built for x64, not arm64"])
 
     def test_windows_does_not_load_unix_folders(self):
+        self.assertEqual(self.verify("win-x64", {"Beutl.exe": pe(0x8664), "runtimes/unix-x64/native/libfoo.so": elf(X64)}), (1, []))
+
+    def test_managed_assemblies_are_not_native(self):
+        checked, problems = self.verify("win-arm64", {"Beutl.exe": pe(0xAA64), "Beutl.dll": pe(0x8664, managed=True)})
+        self.assertEqual((checked, problems), (1, []))
+
+    def test_native_dll_for_another_architecture_fails(self):
+        _, problems = self.verify("win-arm64", {"Beutl.exe": pe(0xAA64), "vulkan-1.dll": pe(0x8664)})
+        self.assertEqual(problems, ["vulkan-1.dll: built for x64, not arm64"])
+
+    def test_universal_library_needs_the_target_slice(self):
+        self.assertEqual(self.verify("osx-x64", {"libSkiaSharp.dylib": macho(0x01000007, 0x0100000C)}), (1, []))
+        _, problems = self.verify("osx-x64", {"libassimp.6.dylib": macho(0x0100000C)})
+        self.assertEqual(problems, ["libassimp.6.dylib: built for arm64, not x64"])
+
+    def test_another_systems_binary_fails(self):
+        _, problems = self.verify("win-x64", {"Beutl.exe": pe(0x8664), "libassimp.so.6": elf(X64)})
+        self.assertEqual(problems, ["libassimp.so.6: ELF binary in a win-x64 publish"])
+
+    def test_non_native_files_are_ignored(self):
+        self.assertEqual(self.verify("linux-x64", {"asset_metadata.json": b"{}", "Main.class": b"\xca\xfe\xba\xbe\0\0\0\x41"}), (0, []))
+
+    def test_an_output_without_native_binaries_is_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for target in (directory, str(Path(directory, "missing"))):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as exit:
+                    check.main(["--rid", "linux_arm64", target])
+                self.assertEqual(exit.exception.code, 1)
+                self.assertEqual(output.getvalue(),
+                                 f"::error::{target} has no native binaries; expected the linux-arm64 publish output.\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
