@@ -148,3 +148,79 @@ public static class JsonHelper
 
     public static JsonNode? JsonRestore(string filename)
     {
+        if (!File.Exists(filename)) return null;
+        using var stream = new FileStream(filename, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            return JsonNode.Parse(stream);
+        }
+        catch (JsonException ex)
+        {
+            // 破損ファイルは次回保存時にアトミック書き込みで上書きされるためそのまま放置。
+            // ファイルを消すと調査用の証拠を失うので触らない。
+            Logger.LogError(ex, "Failed to parse JSON file {Path}; treating as missing.", filename);
+            return null;
+        }
+    }
+
+    public static Type? GetDiscriminator(this JsonNode node)
+    {
+        return node.TryGetDiscriminator(out Type? type) ? type : null;
+    }
+
+    public static Type? GetDiscriminator(this JsonNode node, Type baseType)
+    {
+        if (node.TryGetDiscriminator(out Type? type))
+        {
+            return type;
+        }
+        else
+        {
+            if (Attribute.GetCustomAttribute(baseType, typeof(FallbackTypeAttribute)) is FallbackTypeAttribute att)
+            {
+                return att.FallbackType;
+            }
+            else
+            {
+                return null;
+            }
+        }
+    }
+
+    public static bool TryGetDiscriminator(this JsonNode node, [NotNullWhen(true)] out Type? type)
+    {
+        type = node.TryGetDiscriminator(out string? typeStr) ? TypeFormat.ToType(typeStr) : null;
+        return type != null;
+    }
+
+    public static bool TryGetDiscriminator(this JsonNode node, [NotNullWhen(true)] out string? result)
+    {
+        result = null;
+        if (node is JsonObject obj)
+        {
+            obj.TryGetPropertyValue("$type", out JsonNode? typeNode);
+
+            if (typeNode is JsonValue typeValue
+                && typeValue.TryGetValue(out string? typeStr)
+                && !string.IsNullOrWhiteSpace(typeStr))
+            {
+                result = typeStr;
+            }
+        }
+
+        return result != null;
+    }
+
+    public static void WriteDiscriminator(this JsonNode obj, Type type)
+    {
+        obj["$type"] = TypeFormat.ToString(type);
+    }
+
+    public static bool TryGetPropertyValueAsJsonValue<T>(this JsonObject obj, string propertyName, [NotNullWhen(true)] out T? value)
+    {
+        value = default;
+        return obj.TryGetPropertyValue(propertyName, out JsonNode? node)
+            && node is JsonValue val
+            && val.TryGetValue(out value);
+    }
+}

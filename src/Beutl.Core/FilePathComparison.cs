@@ -288,3 +288,148 @@ public static partial class FilePathComparison
                 Path.AltDirectorySeparatorChar) >= 0
             || OperatingSystem.IsWindows() && name.Contains(Path.VolumeSeparatorChar))
         {
+            throw new ArgumentException(
+                "A child name must contain exactly one path component.",
+                paramName);
+        }
+    }
+
+    private static void ValidatePath(string path, string paramName)
+    {
+        ArgumentNullException.ThrowIfNull(path, paramName);
+        if (path.Length == 0
+            || OperatingSystem.IsWindows() && string.IsNullOrWhiteSpace(path))
+        {
+            throw new ArgumentException("The path must not be empty.", paramName);
+        }
+    }
+
+    private static string NormalizeRoot(string root)
+    {
+        return OperatingSystem.IsWindows() ? root.ToUpperInvariant() : root;
+    }
+
+    private static IEnumerable<string> SplitComponents(string path, string root)
+    {
+        return path[root.Length..].Split(
+            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+            StringSplitOptions.RemoveEmptyEntries);
+    }
+
+    private static string? TryGetLinkTarget(string path)
+    {
+        FileSystemInfo info = GetFileSystemInfo(path);
+        try
+        {
+            return info.LinkTarget;
+        }
+        catch (Exception ex)
+            when (ex is IOException
+                  or UnauthorizedAccessException
+                  or NotSupportedException
+                  or ArgumentException)
+        {
+            throw new IOException(
+                $"Could not inspect symbolic-link metadata for '{path}'.",
+                ex);
+        }
+    }
+
+    private static FileSystemInfo GetFileSystemInfo(string path)
+    {
+        return Directory.Exists(path)
+            ? new DirectoryInfo(path)
+            : new FileInfo(path);
+    }
+
+    private static string NormalizeExistingEntrySpelling(
+        string parent,
+        string component,
+        string candidate,
+        ResolutionContext context,
+        bool requireListing)
+    {
+        if (!Path.Exists(candidate))
+        {
+            return candidate;
+        }
+
+        if (OperatingSystem.IsWindows()
+            && TryGetWindowsLongPath(candidate) is { } longPath)
+        {
+            candidate = longPath;
+            component = Path.GetFileName(longPath);
+        }
+
+        try
+        {
+            return context.SelectEntry(parent, component, candidate, requireListing);
+        }
+        catch (Exception ex)
+            when (ex is IOException
+                  or UnauthorizedAccessException
+                  or NotSupportedException)
+        {
+            throw new IOException(
+                $"Could not normalize the on-disk spelling of '{candidate}'.",
+                ex);
+        }
+    }
+
+    internal static string SelectCanonicalExistingEntry(
+        string component,
+        string candidate,
+        IEnumerable<string> entries)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+
+        string normalizedComponent = component.Normalize(NormalizationForm.FormC);
+        string? equivalentMatch = null;
+        bool equivalentMatchAmbiguous = false;
+
+        foreach (string entry in entries)
+        {
+            string entryName = Path.GetFileName(entry);
+            if (string.Equals(entryName, component, StringComparison.Ordinal))
+            {
+                return entry;
+            }
+
+            if (IsEquivalentEntryName(entryName, component, normalizedComponent))
+            {
+                TrackUniqueMatch(
+                    entry,
+                    ref equivalentMatch,
+                    ref equivalentMatchAmbiguous);
+            }
+        }
+
+        return equivalentMatchAmbiguous ? candidate : equivalentMatch ?? candidate;
+    }
+
+    // Case-insensitively equal as spelled, or else after NFC normalization, which only runs when the
+    // spelled names differ.
+    private static bool IsEquivalentEntryName(string entryName, string component, string normalizedComponent)
+    {
+        return string.Equals(entryName, component, StringComparison.OrdinalIgnoreCase)
+               || string.Equals(
+                   entryName.Normalize(NormalizationForm.FormC),
+                   normalizedComponent,
+                   StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void TrackUniqueMatch(
+        string entry,
+        ref string? match,
+        ref bool ambiguous)
+    {
+        if (match is null)
+        {
+            match = entry;
+        }
+        else if (!string.Equals(match, entry, StringComparison.Ordinal))
+        {
+            ambiguous = true;
+        }
+    }
+}

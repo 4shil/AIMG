@@ -130,3 +130,70 @@ public readonly struct MediaTime(long flicks)
         null => 1,
         MediaTime other => CompareTo(other),
         _ => throw new ArgumentException($"The object is not a {nameof(MediaTime)}.", nameof(obj)),
+    };
+
+    public override string ToString() => string.Create(CultureInfo.InvariantCulture, $"{Flicks} flicks");
+
+    private static (Int128 Numerator, Int128 Denominator) GetPositiveRate(Rational rate)
+    {
+        Int128 numerator = rate.Numerator;
+        Int128 denominator = rate.Denominator;
+        if (denominator < 0)
+        {
+            numerator = -numerator;
+            denominator = -denominator;
+        }
+
+        if (numerator <= 0 || denominator == 0)
+            throw new ArgumentOutOfRangeException(nameof(rate), rate, "The rate must be positive and finite.");
+
+        return (numerator, denominator);
+    }
+
+    // A unit is a frame or a sample, and numerator / denominator of them make a second.
+    private static Int128 UnitsToFlicks(Int128 units, Int128 numerator, Int128 denominator)
+        => RoundDivide(checked(units * denominator * FlicksPerSecond), numerator, MidpointRounding.AwayFromZero);
+
+    private long ToUnits(Int128 numerator, Int128 denominator, MidpointRounding rounding)
+    {
+        Int128 dividend = (Int128)Flicks * numerator;
+        Int128 divisor = checked(denominator * FlicksPerSecond);
+        // A unit's own time maps back to that unit under every rounding, also when it was rounded to a flick.
+        Int128 nearest = RoundDivide(dividend, divisor, MidpointRounding.AwayFromZero);
+        if (UnitsToFlicks(nearest, numerator, denominator) == Flicks)
+        {
+            ValidateRounding(rounding);
+            return checked((long)nearest);
+        }
+
+        return checked((long)RoundDivide(dividend, divisor, rounding));
+    }
+
+    private static Int128 RoundDivide(Int128 dividend, Int128 divisor, MidpointRounding rounding)
+    {
+        ValidateRounding(rounding);
+        (Int128 quotient, Int128 remainder) = Int128.DivRem(dividend, divisor);
+        if (remainder == 0)
+            return quotient;
+
+        // The remainder has the dividend's sign, and the divisor is positive.
+        Int128 step = remainder < 0 ? -1 : 1;
+        Int128 twice = Int128.Abs(remainder) * 2;
+        return rounding switch
+        {
+            MidpointRounding.ToZero => quotient,
+            MidpointRounding.ToNegativeInfinity => step < 0 ? quotient - 1 : quotient,
+            MidpointRounding.ToPositiveInfinity => step > 0 ? quotient + 1 : quotient,
+            _ when twice > divisor => quotient + step,
+            _ when twice < divisor => quotient,
+            MidpointRounding.AwayFromZero => quotient + step,
+            _ => Int128.IsEvenInteger(quotient) ? quotient : quotient + step,
+        };
+    }
+
+    private static void ValidateRounding(MidpointRounding rounding)
+    {
+        if ((uint)rounding > (uint)MidpointRounding.ToPositiveInfinity)
+            throw new ArgumentOutOfRangeException(nameof(rounding), rounding, null);
+    }
+}
