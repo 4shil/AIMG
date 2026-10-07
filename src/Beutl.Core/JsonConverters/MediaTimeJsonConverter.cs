@@ -144,3 +144,76 @@ internal sealed class MediaTimeJsonConverter : JsonConverter<MediaTime>
         return t_numbersAreSeconds
                && AgentTime.TryReadSeconds(node, out double seconds)
                && AgentTime.TryFromSeconds(seconds, out TimeSpan time)
+            ? time.Ticks
+            : node.Deserialize<TimeSpan>().Ticks;
+    }
+
+    public override MediaTime Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (t_numbersAreSeconds)
+            return ReadAgentTime(ref reader, options);
+
+        if (reader.TokenType == JsonTokenType.Number)
+            return new MediaTime(reader.GetInt64());
+
+        TimeSpan value = JsonMetadataServices.TimeSpanConverter.Read(ref reader, typeof(TimeSpan), options);
+        return FromFileTicks(value.Ticks, s_frameGrid.Value);
+    }
+
+    // A time an agent wrote: seconds, as a number or as a text, or a TimeSpan string, which reads as it does in a file.
+    private static MediaTime ReadAgentTime(ref Utf8JsonReader reader, JsonSerializerOptions options)
+    {
+        TimeSpan time;
+        if (reader.TokenType == JsonTokenType.Number)
+        {
+            if (!reader.TryGetDouble(out double seconds) || !AgentTime.TryFromSeconds(seconds, out time))
+                throw NotATime(ReadNumberText(in reader));
+        }
+        else if (reader.TokenType == JsonTokenType.String)
+        {
+            string? text = reader.GetString();
+            if (AgentTime.TryParseSeconds(text, out double seconds))
+            {
+                if (!AgentTime.TryFromSeconds(seconds, out time))
+                    throw NotATime(text!);
+            }
+            else
+            {
+                try
+                {
+                    time = JsonMetadataServices.TimeSpanConverter.Read(ref reader, typeof(TimeSpan), options);
+                }
+                catch (FormatException)
+                {
+                    throw NotATime(text!);
+                }
+            }
+        }
+        else
+        {
+            time = JsonMetadataServices.TimeSpanConverter.Read(ref reader, typeof(TimeSpan), options);
+        }
+
+        return FromFileTicks(time.Ticks, s_frameGrid.Value);
+    }
+
+    private static JsonException NotATime(string text)
+        => new($"'{text}' is not a time: write {AgentTime.Forms}.");
+
+    private static string ReadNumberText(in Utf8JsonReader reader)
+        => reader.HasValueSequence
+            ? Encoding.UTF8.GetString(reader.ValueSequence)
+            : Encoding.UTF8.GetString(reader.ValueSpan);
+
+    public override void Write(Utf8JsonWriter writer, MediaTime value, JsonSerializerOptions options)
+    {
+        if (t_stringScopes == 0)
+        {
+            writer.WriteNumberValue(value.Flicks);
+            return;
+        }
+
+        var ticks = TimeSpan.FromTicks(value.ToTicks(MidpointRounding.ToNegativeInfinity));
+        JsonMetadataServices.TimeSpanConverter.Write(writer, ticks, options);
+    }
+}

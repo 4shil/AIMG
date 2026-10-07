@@ -84,3 +84,47 @@ internal static class AgentTime
     {
         seconds = 0;
         if (node is not JsonValue json)
+        {
+            return false;
+        }
+
+        // A JsonValue keeps the CLR type it was created from, so a literal 0 does not answer TryGetValue<double>; each
+        // numeric type is asked for in turn.
+        if (json.TryGetValue(out double asDouble))
+        {
+            seconds = asDouble;
+            return true;
+        }
+
+        if (json.TryGetValue(out float asFloat))
+        {
+            seconds = asFloat;
+            return true;
+        }
+
+        if (json.TryGetValue(out decimal asDecimal))
+        {
+            seconds = (double)asDecimal;
+            return true;
+        }
+
+        if (json.TryGetValue(out long asLong))
+        {
+            seconds = asLong;
+            return true;
+        }
+
+        if (json.TryGetValue(out int asInt))
+        {
+            seconds = asInt;
+            return true;
+        }
+
+        if (json.TryGetValue(out JsonElement element) && element.ValueKind == JsonValueKind.Number)
+        {
+            return element.TryGetDouble(out seconds);
+        }
+
+        return json.TryGetValue(out string? text) && TryParseSeconds(text, out seconds);
+    }
+}

@@ -60,3 +60,35 @@ internal class TypeNameFormatter(Type type)
                 sb.Append(", ");
             }
         }
+        sb.Append('>');
+    }
+
+    private static void WriteTypeName(StringBuilder sb, Type type)
+    {
+        Type? declaringType = type.DeclaringType;
+        if (type.IsNested && declaringType != null)
+        {
+            WriteTypeName(sb, declaringType);
+        }
+
+        sb.Append(':');
+        sb.Append(TrimTypeName(type.Name));
+        if (type.IsGenericType)
+        {
+            WriteGenericArguments(sb, type);
+        }
+    }
+
+    private static string TrimTypeName(string typeName)
+    {
+        int idx = typeName.IndexOf('`');
+        if (idx < 0)
+        {
+            return typeName;
+        }
+        else
+        {
+            return typeName[..idx];
+        }
+    }
+}
