@@ -36,3 +36,22 @@ public readonly struct ElementAddFailureId : IEquatable<ElementAddFailureId>
 public abstract record ElementAddFailure
 {
     protected ElementAddFailure(
+        ElementAddFailureId id,
+        string message,
+        Exception? exception = null)
+    {
+        if (id.Value.Length == 0)
+            throw new ArgumentException("A failure identifier is required.", nameof(id));
+        ArgumentException.ThrowIfNullOrWhiteSpace(message);
+
+        Id = id;
+        Message = message;
+        Exception = exception;
+    }
+
+    public ElementAddFailureId Id { get; }
+
+    public string Message { get; }
+
+    public Exception? Exception { get; }
+}

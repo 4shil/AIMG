@@ -146,3 +146,77 @@ public sealed class ElementSourceMaterializationResult
         Failure = failure;
     }
 
+    public bool IsSuccess => Failure is null;
+
+    public ElementMaterialization? Materialization { get; }
+
+    public ElementAddFailure? Failure { get; }
+
+    public static ElementSourceMaterializationResult Materialized(ElementMaterialization materialization)
+    {
+        ArgumentNullException.ThrowIfNull(materialization);
+        return new ElementSourceMaterializationResult(materialization, null);
+    }
+
+    public static ElementSourceMaterializationResult Rejected(ElementAddFailure failure)
+    {
+        ArgumentNullException.ThrowIfNull(failure);
+        return new ElementSourceMaterializationResult(null, failure);
+    }
+}
+
+/// <summary>
+/// Performs source-specific preflight and materialization. Implementations are registered by
+/// their exact <see cref="SourceType"/> so third-party element sources do not require host changes.
+/// </summary>
+public interface IElementSourceHandler
+{
+    Type SourceType { get; }
+
+    ValueTask<ElementSourcePreflightResult> PreflightAsync(
+        ElementSourcePreflightContext context,
+        CancellationToken cancellationToken);
+
+    ValueTask<ElementSourceMaterializationResult> MaterializeAsync(
+        ElementSourceMaterializationContext context,
+        IElementSourcePreflight preflight,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Contributes element source handlers from an extension package. Registrations are dynamically
+/// composed for every open editor. When materialized scene graphs still hold package-defined
+/// objects, unloading the package falls back to a restart.
+/// </summary>
+public abstract class ElementSourceHandlerExtension : Extension
+{
+    public abstract IReadOnlyCollection<ElementSourceHandlerRegistration> Registrations { get; }
+}
+
+public enum ElementSourceHandlerRegistrationMode
+{
+    Add,
+    Replace,
+}
+
+/// <summary>
+/// Registers a handler with explicit collision semantics.
+/// </summary>
+public sealed class ElementSourceHandlerRegistration
+{
+    public ElementSourceHandlerRegistration(
+        IElementSourceHandler handler,
+        ElementSourceHandlerRegistrationMode mode = ElementSourceHandlerRegistrationMode.Add)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        if (!Enum.IsDefined(mode))
+            throw new ArgumentOutOfRangeException(nameof(mode));
+
+        Handler = handler;
+        Mode = mode;
+    }
+
+    public IElementSourceHandler Handler { get; }
+
+    public ElementSourceHandlerRegistrationMode Mode { get; }
+}

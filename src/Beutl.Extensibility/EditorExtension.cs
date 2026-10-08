@@ -28,3 +28,19 @@ public abstract class EditorExtension : ViewExtension
     /// </param>
     /// <param name="context">The created editor context, set when this returns <see langword="true"/>.</param>
     /// <returns><see langword="true"/> if a context was created for <paramref name="obj"/>.</returns>
+    /// <remarks>
+    /// When a ProjectItem is needed here, obtain it from the ProjectItemContainer.
+    /// </remarks>
+    public abstract bool TryCreateContext(
+        CoreObject obj,
+        IEditorContextServices services,
+        [NotNullWhen(true)] out IEditorContext? context);
+
+    public virtual bool IsSupported(string? file)
+    {
+        return file != null && MatchFileExtension(Path.GetExtension(file));
+    }
+
+    // extはピリオドを含む
+    public abstract bool MatchFileExtension(string ext);
+}
