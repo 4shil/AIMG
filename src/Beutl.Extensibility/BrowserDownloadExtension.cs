@@ -94,3 +94,52 @@ public sealed class BrowserDownloadImportContext
     public BrowserDownloadOffer Offer { get; }
 
     /// <summary>
+    /// The string <see cref="BrowserDownloadClaim.PageScript"/> evaluated to, exactly as the page made it, or
+    /// <see langword="null"/> when the claim had no script, the script failed or its value was not a string, or the
+    /// page did not answer in time.
+    /// </summary>
+    public string? PageData { get; }
+}
+
+/// <summary>
+/// Downloads media from a browser page on the user's request, or imports files that a page offers for download.
+/// </summary>
+/// <remarks>
+/// <para>
+/// A claimed download still waits for the user to confirm it in the browser's download prompt; a page cannot add
+/// anything without it. Once confirmed, the browser saves the file to the project's download folder without asking
+/// where, and passes it to <see cref="ImportAsync"/> instead of adding it to the timeline as one element.
+/// </para>
+/// <para>
+/// The browser offers a download to extensions only while its editor can add files to a saved scene. When several
+/// extensions claim the same offer, the first one registered takes it.
+/// </para>
+/// </remarks>
+public abstract class BrowserDownloadExtension : Extension
+{
+    /// <summary>
+    /// Handles the user's Download Media command for the page displayed in the browser tab.
+    /// Return false to let the next extension or the browser handle it. A handler owns the
+    /// download, its progress UI and its destination, and should await it before returning true.
+    /// The token is canceled when the user cancels the download or closes the browser tab.
+    /// </summary>
+    public virtual ValueTask<bool> TryDownloadPageAsync(IEditorContext editorContext, Uri page,
+        string? pageTitle, CancellationToken cancellationToken) => ValueTask.FromResult(false);
+
+    /// <summary>
+    /// Decides whether this extension takes over <paramref name="offer"/>. Called on the UI thread when a page offers
+    /// a file, so return quickly. Return <see langword="null"/> to leave the file to the browser.
+    /// </summary>
+    public virtual BrowserDownloadClaim? Claim(BrowserDownloadOffer offer) => null;
+
+    /// <summary>
+    /// Adds a claimed file to the editor. Called on the UI thread after the file is saved; the package stays loaded
+    /// until it completes. Return <see langword="false"/> to have the browser add the file as one element instead.
+    /// </summary>
+    /// <remarks>
+    /// An exception is reported in the browser's download prompt as a failure to add the saved file. The token is
+    /// canceled when the user cancels the download in the prompt.
+    /// </remarks>
+    public virtual ValueTask<bool> ImportAsync(BrowserDownloadImportContext context, CancellationToken cancellationToken)
+        => ValueTask.FromResult(false);
+}

@@ -27,3 +27,18 @@ public static partial class ContextCommandInput
     public static bool IsFromTextInput(KeyEventArgs? args)
     {
         if (args?.Source is not Visual source)
+        {
+            return false;
+        }
+
+        foreach (Visual visual in source.GetSelfAndVisualAncestors())
+        {
+            if (visual is TextBox || GetIsTextInput(visual))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+}
