@@ -70,3 +70,39 @@ public class VerifyTaskModel : ITaskStepModel
                     if (!await ContinueAnswer.WaitAsync(token))
                     {
                         _logger.LogInformation("User chose not to continue after verification failure.");
+                        return false;
+                    }
+                }
+            }
+            else
+            {
+                _logger.LogInformation("Verification skipped due to missing asset or package file.");
+                Skipped.Value = true;
+            }
+
+            _logger.LogInformation("Verification succeeded for package: {PackageName}, version: {Version}", _context.PackageName, _context.Version);
+            Succeeded.Value = true;
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogWarning("Verification operation was canceled.");
+            ErrorMessage.Value = Strings.Operation_canceled;
+            Failed.Value = true;
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "An exception occurred while verifying the hash code for package: {PackageName}, version: {Version}", _context.PackageName, _context.Version);
+            ErrorMessage.Value = ex.Message;
+            Failed.Value = true;
+            return false;
+        }
+        finally
+        {
+            Progress.IsIndeterminate.Value = false;
+            IsRunning.Value = false;
+            _logger.LogInformation("Verification process ended.");
+        }
+    }
+}

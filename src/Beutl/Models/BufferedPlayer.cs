@@ -395,3 +395,202 @@ internal sealed class BufferedPlayer : IDisposable
                 return _queue.Count >= MaxComparisonReadAheadFrames;
             if (_queue.Count >= MaxReadAheadFrames)
                 return true;
+            if (_queue.Count < ReadAheadBudget.MinFrames)
+                return false;
+
+            int snapshots = _editViewModel.Player.IsCleanPreviewEnabled ? 2 : 1;
+            foreach (Frame frame in _queue)
+            {
+                snapshots += frame.CleanBitmap is { } clean && !ReferenceEquals(clean.Value, frame.Bitmap.Value) ? 2 : 1;
+                if (frame.Comparison is not null)
+                    snapshots++;
+            }
+
+            return snapshots * ReadAheadBudget.SnapshotBytes(renderer.DeviceSize) > ReadAheadBytes;
+        }
+    }
+
+    // Queues the frame from the cache, or renders, queues and caches it. A frame rendered across an edit is shown
+    // but not cached, so edits that come faster than frames render cannot hold playback.
+    private EnqueueResult TryEnqueueFrame(
+        SceneRenderer renderer, FrameCacheManager cacheManager, int frame, int position, MediaTime time, int editVersion, int htmlPrefetchAhead)
+    {
+        if (_editViewModel.Player.ComparisonTarget is { } comparison)
+            return TryEnqueueComparisonFrame(renderer, frame, position, time, comparison);
+
+        // cacheは参照を既に追加されている
+        if (cacheManager.TryGetWithDiagnostics(frame, out Ref<Bitmap>? cache, out PreviewRenderDiagnostics diagnostics))
+        {
+            using (cache)
+            {
+                if (IsCanceled)
+                    return EnqueueResult.Canceled;
+
+                using var clean = _editViewModel.Player.CreatePlaybackCleanFrame(renderer, cache, time);
+                return TryQueue(new Frame(cache.Clone(), frame, clean?.Clone(), diagnostics) { Position = position });
+            }
+        }
+
+        int cacheInvalidations = cacheManager.Invalidations;
+        var compositionFrame = renderer.Compositor.EvaluateGraphics(time, frameRate: null, cancellationToken: default, htmlPrefetchAhead: htmlPrefetchAhead);
+        diagnostics = renderer.RenderWithDiagnostics(compositionFrame);
+        if (IsCanceled)
+            return EnqueueResult.Canceled;
+
+        using (Ref<Bitmap> bitmap = Ref<Bitmap>.Create(renderer.Snapshot()))
+        {
+            if (IsCanceled)
+                return EnqueueResult.Canceled;
+
+            using var clean = _editViewModel.Player.CreatePlaybackCleanFrame(renderer, bitmap);
+            EnqueueResult result = TryQueue(new Frame(bitmap.Clone(), frame, clean?.Clone(), diagnostics) { Position = position });
+            // Offload CPU format conversion / YUV compression off RenderThread; invalidations prevents a stale
+            // frame rendered across an edit from being committed after DeleteAndUpdateBlocks.
+            if (result == EnqueueResult.Queued && !EditedSince(editVersion))
+            {
+                cacheManager.EnqueueAdd(frame, bitmap.Clone(), diagnostics, cacheInvalidations);
+            }
+
+            return result;
+        }
+    }
+
+    private EnqueueResult TryEnqueueComparisonFrame(
+        SceneRenderer preview, int frame, int position, MediaTime time, PlayerViewModel.EffectComparisonTarget target)
+    {
+        // Hold one captured scene for both draws. An edit can make a newer capture available while this pair runs.
+        PlayerViewModel player = _editViewModel.Player;
+        var scene = player.GetComparisonRenderScene(preview, target.Capture);
+        SceneRenderer renderer = scene.Renderer;
+        using var comparison = PlayerViewModel.RenderComparisonBefore(scene, time);
+        if (IsCanceled)
+            return EnqueueResult.Canceled;
+
+        // The comparison preview reports diagnostics for the after image.
+        PreviewRenderDiagnostics diagnostics = renderer.RenderWithDiagnostics(renderer.Compositor.EvaluateGraphics(time));
+        if (IsCanceled)
+            return EnqueueResult.Canceled;
+
+        using var bitmap = Ref<Bitmap>.Create(renderer.Snapshot());
+        using var clean = player.CreatePlaybackCleanFrame(renderer, bitmap);
+        return TryQueue(new Frame(bitmap.Clone(), frame, clean?.Clone(), diagnostics,
+            new(comparison.Target, comparison.Before.Clone()))
+        {
+            Position = position
+        });
+    }
+
+    // Takes the bitmap. A frame after the first one an edit dropped would come out of order, so it is drawn again.
+    private EnqueueResult TryQueue(Frame frame)
+    {
+        lock (_queue)
+        {
+            if (!_restartFrame.HasValue
+                && ReferenceEquals(frame.Comparison?.Target, _editViewModel.Player.ComparisonTarget))
+            {
+                _queue.Enqueue(frame);
+                return EnqueueResult.Queued;
+            }
+        }
+
+        frame.Dispose();
+        return EnqueueResult.Dropped;
+    }
+
+    private bool EditedSince(int editVersion)
+    {
+        lock (_queue)
+            return _editVersion != editVersion;
+    }
+
+    public bool TryDequeue(out Frame frame) => TryDequeue(int.MaxValue, out frame);
+
+    public bool TryDequeue(int maxPosition, out Frame frame)
+    {
+        if (!TryTake(maxPosition, out frame, out bool waitingForRender))
+        {
+            if (!waitingForRender) return false;
+            WaitRender();
+            if (!TryTake(maxPosition, out frame, out _))
+                return false;
+        }
+
+        // The taken frame makes room for the next one.
+        Wake(forRoom: true);
+        return true;
+    }
+
+    private bool TryTake(int maxPosition, out Frame frame, out bool waitingForRender)
+    {
+        lock (_queue)
+        {
+            waitingForRender = !_queue.TryPeek(out Frame next);
+            if (!waitingForRender && next.Position <= maxPosition)
+            {
+                frame = _queue.Dequeue();
+                return true;
+            }
+
+            frame = default;
+            return false;
+        }
+    }
+
+    private void WaitRender()
+    {
+        if (_isDisposed || _producerStopped) return;
+        using var cts = new CancellationTokenSource();
+        if (!_waitRenderGate.Publish(cts)) return;
+
+        cts.Token.WaitHandle.WaitOne(_renderWait);
+        _waitRenderGate.Clear(cts);
+    }
+
+    public void Skipped(int requestedFrame)
+    {
+        _requestedFrame = requestedFrame;
+    }
+
+    public void SkipCompletedPasses(int position)
+    {
+        // A draw may already be in flight. Start the next one in the current pass even if
+        // an edit invalidated queued frames and would otherwise rewind the producer.
+        Volatile.Write(ref _loopRenderFrom, position);
+        Wake();
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            _logger.LogInformation("Disposing BufferedPlayer.");
+
+            _isDisposed = true;
+            _scene.Edited -= OnSceneEdited;
+            _editViewModel.NestedSceneEdited -= OnSceneEdited;
+            _editViewModel.Player.CleanPreviewChanged -= OnPreviewFrameRequirementsChanged;
+            _editViewModel.Player.EffectComparisonTargetChanged -= OnPreviewFrameRequirementsChanged;
+            if (_loop != null) _loop.PassAdded -= OnPassAdded;
+            _waitRenderGate.Cancel();
+            // A parked producer runs once more to see the disposal and stop.
+            Wake();
+            _disposable.Dispose();
+            DisposeQueuedFrames();
+
+            _logger.LogInformation("BufferedPlayer disposed.");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "An exception occurred while disposing.");
+        }
+    }
+
+    internal sealed record RenderFailure(Exception Exception, int Frame);
+
+    private enum EnqueueResult
+    {
+        Queued,
+        Dropped,
+        Canceled,
+    }
+}

@@ -56,3 +56,33 @@ public class ResolveTaskModel : NuGet.Common.LoggerBase, ITaskStepModel
         {
             _logger.LogError(ex, "An exception occurred while resolving dependencies.");
             ErrorMessage.Value = ex.Message;
+            Failed.Value = true;
+            return false;
+        }
+        finally
+        {
+            IsProgressBarVisible.Value = false;
+            IsRunning.Value = false;
+            _logger.LogInformation("Dependency resolution process has ended.");
+        }
+    }
+
+    public override void Log(ILogMessage message)
+    {
+        if (Message.Value == null)
+        {
+            Message.Value = message.Message;
+        }
+        else
+        {
+            Message.Value = $"{Message.Value}\n{message.Message}";
+        }
+        _logger.LogInformation("NuGet Log: {Message}", message.Message);
+    }
+
+    public override Task LogAsync(ILogMessage message)
+    {
+        Log(message);
+        return Task.CompletedTask;
+    }
+}
