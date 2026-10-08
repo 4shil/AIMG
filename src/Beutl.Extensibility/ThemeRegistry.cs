@@ -100,3 +100,55 @@ public static class ThemeRegistry
     // Called with s_lock held.
     private static bool IsRegisteredInstance(
         ThemeDescriptor descriptor,
+        out (ThemeDescriptor Descriptor, ThemeExtension? Extension) entry)
+        => s_themes.TryGetValue(descriptor.Id, out entry)
+           && ReferenceEquals(entry.Descriptor, descriptor);
+
+    /// <summary>
+    /// Resolves <paramref name="id"/>, falling back to the built-in Dark, then to the first
+    /// registered non-system-following theme. Returns null only when nothing is registered yet
+    /// (early startup, before the host registers the built-ins).
+    /// </summary>
+    public static ThemeDescriptor? ResolveOrDefault(string? id)
+    {
+        if (Resolve(id) is { } direct)
+            return direct;
+
+        if (Resolve(BuiltinThemeIds.Dark) is { } dark)
+            return dark;
+
+        lock (s_lock)
+        {
+            return s_themes.Values.FirstOrDefault(x => !x.Descriptor.IsSystemFollowing).Descriptor;
+        }
+    }
+
+    public static IReadOnlyList<ThemeDescriptor> Enumerate()
+    {
+        lock (s_lock)
+        {
+            return s_themes.Values.Select(x => x.Descriptor).ToArray();
+        }
+    }
+
+    // Isolate each subscriber: a throwing Changed handler (during extension load/unload) must not
+    // abort the registry mutation or prevent the other subscribers — e.g. the host re-apply — from
+    // running.
+    private static void RaiseChanged()
+    {
+        if (Changed is not { } handler)
+            return;
+
+        foreach (Delegate subscriber in handler.GetInvocationList())
+        {
+            try
+            {
+                ((EventHandler)subscriber)(null, EventArgs.Empty);
+            }
+            catch (Exception ex)
+            {
+                s_logger.LogWarning(ex, "A ThemeRegistry.Changed subscriber threw; continuing with the rest.");
+            }
+        }
+    }
+}

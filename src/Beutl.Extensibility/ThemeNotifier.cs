@@ -37,3 +37,23 @@ public static class ThemeNotifier
     // Each caller passes its own message template, keeping one constant template per callback.
     private static void Notify(
         ThemeDescriptor descriptor,
+        ThemeExtension? extension,
+        string messageTemplate,
+        Action<ThemeExtension> invoke)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (extension == null)
+        {
+            return;
+        }
+
+        try
+        {
+            invoke(extension);
+        }
+        catch (Exception ex)
+        {
+            s_logger.LogWarning(ex, messageTemplate, descriptor.Id);
+        }
+    }
+}

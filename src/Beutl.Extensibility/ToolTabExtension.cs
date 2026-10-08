@@ -40,3 +40,25 @@ public abstract class ToolTabExtension : ViewExtension
     public virtual string? Header => null;
 
     public virtual DockAnchor DefaultAnchor => DockAnchor.None;
+
+    public virtual int DefaultOrder => 0;
+
+    public virtual bool OpenByDefault => false;
+
+    /// <summary>Gets the icon shown at the left of the tool's dock tab, or <see langword="null"/> for none.</summary>
+    /// <remarks>
+    /// Called for each opened tab and wherever the host lists the tool (the tab switcher's create list
+    /// and the new-tab page), so keep it cheap and return a new icon source each time: the caller owns it.
+    /// It is a FluentAvalonia 3 <see cref="FAIconSource"/>; see docs/extension-authoring/avalonia-12-migration.md
+    /// for the migration steps.
+    /// </remarks>
+    public virtual FAIconSource? GetIcon() => null;
+
+    public abstract bool TryCreateContent(
+        IEditorContext editorContext,
+        [NotNullWhen(true)] out Control? control);
+
+    public abstract bool TryCreateContext(
+        IEditorContext editorContext,
+        [NotNullWhen(true)] out IToolContext? context);
+}
