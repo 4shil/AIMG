@@ -58,3 +58,34 @@ internal sealed class RuntimeComponentRecords(string filePath)
             {
                 return new Content(
                     json[nameof(Content.Removed)].Deserialize<string[]>() ?? [],
+                    json[nameof(Content.Installed)].Deserialize<RuntimeComponentRecord[]>() ?? []);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            s_logger.LogWarning(ex, "Could not read {File}", filePath);
+        }
+
+        return new Content([], []);
+    }
+
+    private void Change(Func<Content, Content> change)
+    {
+        lock (_lock)
+        {
+            Content before = Read();
+            Content after = change(before);
+            if (ReferenceEquals(before, after))
+                return;
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
+                JsonSerializer.SerializeToNode(after)!.JsonSave(filePath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                s_logger.LogWarning(ex, "Could not write {File}", filePath);
+            }
+        }
+    }
+}

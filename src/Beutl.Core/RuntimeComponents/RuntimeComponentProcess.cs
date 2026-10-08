@@ -46,3 +46,27 @@ internal static partial class RuntimeComponentProcess
                 await process.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None).ConfigureAwait(false);
             }
             catch (TimeoutException)
+            {
+            }
+
+            throw;
+        }
+
+        return (process.ExitCode, await output.ConfigureAwait(false), await error.ConfigureAwait(false));
+    }
+
+    [LibraryImport("libc", EntryPoint = "kill")]
+    private static partial int SendSignal(int processId, int signal);
+
+    private static Process Start(ProcessStartInfo info)
+    {
+        try
+        {
+            return Process.Start(info) ?? throw new RuntimeComponentException($"{info.FileName} could not be started.");
+        }
+        catch (Win32Exception ex)
+        {
+            throw new RuntimeComponentException($"{info.FileName} could not be started: {ex.Message}", ex);
+        }
+    }
+}
