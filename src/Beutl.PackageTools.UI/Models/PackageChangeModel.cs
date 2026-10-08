@@ -146,3 +146,78 @@ public record PackageChangeModel(
         {
             s_logger.LogError(ex, "An exception occurred while discovering package {PackageId}", pkg.Id);
             if (action == PackageChangeAction.Uninstall)
+            {
+                item = new PackageChangeModel(pkg.Id, pkg.Version, PackageDisplayNames.Default.GetName(pkg.Id), false, action);
+            }
+            else if (CheckLocalSource(pkg))
+            {
+                item = await ReadLocalSource(pkg, action, cancellationToken);
+            }
+        }
+
+        return item;
+    }
+
+    // An update by name selects a compatible upgrade. A versioned CLI request names its release explicitly.
+    private static async ValueTask<PackageChangeModel?> ResolveLatestAsync(
+        BeutlApiApplication apiApp,
+        string s,
+        PackageChangeAction action,
+        bool force,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            s_logger.LogDebug("Attempting to discover package {PackageId}", s);
+            Package package = await apiApp.GetResource<DiscoverService>().GetPackage(s, cancellationToken);
+            Release? release;
+            if (action != PackageChangeAction.Uninstall && !force)
+            {
+                NuGetVersion? installed = apiApp.GetResource<InstalledPackageRepository>().GetLatestLocalPackage(s)?.Version;
+                release = await package.GetLatestCompatibleReleaseAsync(cancellationToken, installed);
+            }
+            else
+            {
+                release = (await package.GetReleasesAsync(cancellationToken, 0, 1)).FirstOrDefault();
+            }
+
+            if (release != null)
+            {
+                var pkg = new PackageIdentity(package.Name, new NuGetVersion(release.Version.Value));
+                s_logger.LogInformation("Successfully discovered package {PackageId} with release version {Version}", package.Name, release.Version.Value);
+
+                return new PackageChangeModel(pkg.Id, pkg.Version, PackageDisplayNames.Default.GetName(pkg.Id), true, action)
+                {
+                    LogoUrl = package.LogoUrl.Value,
+                    Publisher = package.Owner.Name,
+                    Description = package.ShortDescription.Value
+                };
+            }
+            else
+            {
+                s_logger.LogInformation("No applicable release found for package {PackageId}.", s);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            s_logger.LogError(ex, "An exception occurred while discovering package {PackageId}", s);
+        }
+
+        return null;
+    }
+
+    public ActionViewModel? CreateViewModel(BeutlApiApplication app, ChangesModel model)
+    {
+        return Action switch
+        {
+            PackageChangeAction.Install => new InstallViewModel(app, model, this),
+            PackageChangeAction.Uninstall => new UninstallViewModel(app, model, this),
+            PackageChangeAction.Update => new InstallViewModel(app, model, this),
+            _ => null,
+        };
+    }
+}

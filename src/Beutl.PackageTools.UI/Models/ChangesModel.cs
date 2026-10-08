@@ -52,3 +52,31 @@ public class ChangesModel
     {
         var viewModels = new List<PackageChangeModel>();
         var ids = new HashSet<string>();
+        var requests = items.Select(item => (item, !fromEditor)).Concat(queuedItems.Select(item => (item, false)));
+        foreach (var (item, fromCommandLine) in requests)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            PackageChangeModel? itemViewModel = await PackageChangeModel.TryParse(
+                apiApp,
+                item,
+                action,
+                fromCommandLine,
+                cancellationToken);
+
+            if (itemViewModel != null && ids.Add(itemViewModel.Id))
+            {
+                viewModels.Add(itemViewModel);
+            }
+        }
+
+        return viewModels;
+    }
+
+    private static void AddAll(ReactiveCollection<PackageChangeModel> target, List<PackageChangeModel> items)
+    {
+        foreach (PackageChangeModel item in items)
+        {
+            target.Add(item);
+        }
+    }
+}

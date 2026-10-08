@@ -103,3 +103,56 @@ public class DownloadTaskModel : ITaskStepModel
         }
         catch (ApiException apiEx)
         {
+            var errorResponse = await TryGetApiErrorResponse(apiEx);
+            _logger.LogError(apiEx, "API exception occurred while downloading package {PackageId} version {Version}.", _model.Id, _model.Version);
+            ErrorMessage.Value = errorResponse?.Message ?? apiEx.Message;
+            Failed.Value = true;
+            return false;
+        }
+        catch (OperationCanceledException)
+        {
+            if (File.Exists(Context?.NuGetPackageFile))
+            {
+                File.Delete(Context.NuGetPackageFile);
+            }
+
+            ErrorMessage.Value = Strings.Operation_canceled;
+            _logger.LogWarning("Download operation canceled for package {PackageId} version {Version}.", _model.Id, _model.Version);
+            Failed.Value = true;
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "An unexpected exception occurred while downloading package {PackageId} version {Version}.", _model.Id, _model.Version);
+            ErrorMessage.Value = ex.Message;
+            Failed.Value = true;
+            return false;
+        }
+        finally
+        {
+            Progress.IsIndeterminate.Value = false;
+            IsRunning.Value = false;
+            _logger.LogInformation("Download task ended for package {PackageId} version {Version}.", _model.Id, _model.Version);
+        }
+    }
+
+    private bool UnsupportedVersion()
+    {
+        ErrorMessage.Value = Language.ExtensionsStrings.This_extension_does_not_support_your_Beutl_version;
+        Failed.Value = true;
+        return false;
+    }
+
+    private async Task<ApiErrorResponse?> TryGetApiErrorResponse(ApiException error)
+    {
+        try
+        {
+            return await error.GetContentAsAsync<ApiErrorResponse>();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error while handling API error: {ApiContent}", error.Content);
+            return null;
+        }
+    }
+}
