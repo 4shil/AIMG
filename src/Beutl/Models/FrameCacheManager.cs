@@ -516,3 +516,262 @@ public sealed partial class FrameCacheManager : IDisposable
 
     // Ranges is null when every frame was dropped.
     private readonly record struct Invalidation(int Count, (int Start, int End)[]? Ranges);
+
+    private volatile bool _isDisposed;
+
+    public bool IsDisposed => _isDisposed;
+
+    public void Dispose()
+    {
+        _isDisposed = true;
+        lock (_pendingAddsLock)
+        {
+            while (_pendingAdds.Count > 0)
+                _pendingAdds.Dequeue().Bitmap.Dispose();
+        }
+
+        _budget?.Unregister(this);
+        Clear();
+        _maxSize.Dispose();
+    }
+
+    public void Clear()
+    {
+        long version;
+        lock (_lock)
+        {
+            ClearEntriesLocked();
+            version = ++_blocksVersion;
+        }
+
+        NotifyBudgetChanged();
+        PublishBlocks([], version);
+    }
+
+    // Under _lock.
+    private void ClearEntriesLocked()
+    {
+        RecordInvalidation(null);
+        foreach (CacheEntry item in _entries.Values)
+        {
+            item.Dispose();
+        }
+
+        _size = 0;
+        _totalSize = 0;
+        _entries.Clear();
+        _evictionOrder.Clear();
+    }
+
+    private void NotifyBudgetChanged()
+    {
+        _budget?.NotifyChanged(this);
+    }
+
+    internal void AppendEvictionCandidates(List<EvictionCandidate> candidates, bool onScreen)
+    {
+        lock (_lock)
+        {
+            if (_isDisposed)
+                return;
+
+            foreach (KeyValuePair<int, CacheEntry> item in _entries)
+            {
+                if (!item.Value.IsLocked)
+                    candidates.Add(new EvictionCandidate(this, item.Key, item.Value.AccessSequence, item.Value.ByteCount, onScreen));
+            }
+        }
+    }
+
+    internal readonly record struct EvictionCandidate(
+        FrameCacheManager Manager,
+        int Frame,
+        long AccessSequence,
+        int ByteCount,
+        bool OnScreen);
+
+    internal bool TryGetOldestEvictionCandidate(out EvictionCandidate candidate)
+    {
+        lock (_lock)
+        {
+            while (!_isDisposed && _evictionOrder.Count > 0)
+            {
+                (long sequence, int frame) = _evictionOrder.Min;
+                if (_entries.TryGetValue(frame, out CacheEntry? entry)
+                    && !entry.IsLocked
+                    && entry.AccessSequence == sequence)
+                {
+                    candidate = new EvictionCandidate(this, frame, sequence, entry.ByteCount, true);
+                    return true;
+                }
+
+                _evictionOrder.Remove((sequence, frame));
+            }
+
+            candidate = default;
+            return false;
+        }
+    }
+
+    internal long EvictFrame(int frame, long accessSequence)
+    {
+        lock (_lock)
+        {
+            if (_isDisposed
+                || !_entries.TryGetValue(frame, out CacheEntry? entry)
+                || entry.IsLocked
+                || entry.AccessSequence != accessSequence)
+            {
+                return 0;
+            }
+
+            long bytes = entry.ByteCount;
+            _entries.Remove(frame);
+            _evictionOrder.Remove((accessSequence, frame));
+            _size -= bytes;
+            _totalSize -= bytes;
+            entry.Dispose();
+            return bytes;
+        }
+    }
+
+    internal void RaiseBlocksUpdated()
+    {
+        ImmutableArray<CacheBlock> blocks;
+        long version;
+        lock (_lock)
+        {
+            blocks = CalculateBlocksCore(int.MinValue, int.MaxValue);
+            version = ++_blocksVersion;
+        }
+
+        PublishBlocks(blocks, version);
+    }
+
+    private void AutoDelete()
+    {
+        // Queued by Add via Task.Run, so it can still be scheduled after Dispose released _maxSize.
+        if (_isDisposed || _budget is not null) return;
+
+        int currentFrame = CurrentFrame;
+        ImmutableArray<CacheBlock>? blocks = null;
+        long version = 0;
+        lock (_lock)
+        {
+            int countBefore = _entries.Count;
+            try
+            {
+                int loop = 5;
+                FrameCacheDeletionStrategy strategy = Options.DeletionStrategy;
+
+                while (_size > _maxSize.Value && loop >= 0)
+                {
+                    if (strategy == FrameCacheDeletionStrategy.BackwardBlock)
+                    {
+                        DeleteBackwardBlocks(currentFrame);
+                        strategy = FrameCacheDeletionStrategy.Far;
+                        if (_size <= _maxSize.Value)
+                        {
+                            break;
+                        }
+                    }
+
+                    long excess = _size - _maxSize.Value;
+                    int sizePerCache = Math.Max(1, CalculateBitmapByteSize(
+                        Options.GetSize(FrameSize), Options.ColorType == FrameCacheColorType.YUV));
+                    // At least one, so an excess smaller than a single entry still makes progress
+                    // instead of spinning the loop out with an empty deletion set.
+                    long targetCount = Math.Max(1, excess / sizePerCache);
+
+                    KeyValuePair<int, CacheEntry>[] items = strategy == FrameCacheDeletionStrategy.Old
+                        ? GetLeastRecentlyUsed(targetCount)
+                        : GetFarthestBehind(currentFrame, targetCount);
+                    DeleteUntilWithinBudget(items);
+
+                    loop--;
+                }
+            }
+            finally
+            {
+                // Eviction is the only removal path that does not go through DeleteAndUpdateBlocks,
+                // so without this the timeline keeps painting evicted ranges as cached.
+                if (_entries.Count != countBefore)
+                {
+                    blocks = CalculateBlocksCore(int.MinValue, int.MaxValue);
+                    version = ++_blocksVersion;
+                }
+            }
+        }
+
+        if (blocks is { } updated)
+            PublishBlocks(updated, version);
+    }
+
+    // The eviction steps below run under the caller's _lock.
+    private KeyValuePair<int, CacheEntry>[] GetLeastRecentlyUsed(long targetCount)
+    {
+        return _entries
+            .Where(v => !v.Value.IsLocked)
+            .OrderBy(v => v.Value.LastAccessTime)
+            .Take((int)targetCount)
+            .ToArray();
+    }
+
+    private KeyValuePair<int, CacheEntry>[] GetFarthestBehind(int currentFrame, long targetCount)
+    {
+        return _entries
+            .Where(v => !v.Value.IsLocked && v.Key < currentFrame)
+            .OrderBy(v => v.Key - currentFrame)
+            .Take((int)targetCount)
+            .ToArray();
+    }
+
+    private void DeleteUntilWithinBudget(KeyValuePair<int, CacheEntry>[] items)
+    {
+        foreach (KeyValuePair<int, CacheEntry> item in items)
+        {
+            if (_size <= _maxSize.Value)
+                break;
+
+            long bytes = item.Value.ByteCount;
+            _size -= bytes;
+            _totalSize -= bytes;
+            _evictionOrder.Remove((item.Value.AccessSequence, item.Key));
+            item.Value.Dispose();
+            _entries.Remove(item.Key);
+        }
+    }
+
+    private void PublishBlocks(ImmutableArray<CacheBlock> blocks, long version)
+    {
+        BlocksUpdated?.Invoke(blocks);
+        BlocksUpdatedWithVersion?.Invoke(new BlocksUpdate(blocks, version));
+    }
+
+    private void DeleteBackwardBlocks(int currentFrame)
+    {
+        ImmutableArray<CacheBlock> blocks = CalculateBlocksCore(int.MinValue, currentFrame);
+
+        foreach (CacheBlock? item in blocks.Where(v => !v.IsLocked)
+            .OrderByDescending(b => b.Length)
+            .ToArray())
+        {
+            DeleteRangeLocked(item.Start, item.Start + item.Length, invalidateLocked: false, out _);
+            if (_size <= _maxSize.Value)
+                return;
+        }
+    }
+
+    private static int CalculateBitmapByteSize(PixelSize size, bool i420)
+    {
+        return i420 ? size.Width * (int)(size.Height * 1.5)
+            : size.Width * size.Height * 4;
+    }
+
+    private static IEnumerable<KeyValuePair<int, CacheEntry>> GetRange(IEnumerable<KeyValuePair<int, CacheEntry>> source, int start, int end)
+    {
+        return source
+            .SkipWhile(t => t.Key < start)
+            .TakeWhile(t => t.Key < end);
+    }
+}

@@ -226,3 +226,117 @@ public sealed class FrameCacheBudget : IDisposable
         if (total <= _limit)
             return true;
 
+        bool removedAny = false;
+        total = EvictOffScreenUnderLock(total, changed, ref removedAny);
+        if (total <= _limit)
+            return true;
+
+        int staleRetries = 0;
+        while (total > _limit)
+        {
+            FrameCacheManager? selectedManager = null;
+            FrameCacheManager.EvictionCandidate selected = default;
+            foreach (Registration registration in _registrations)
+            {
+                if (!registration.OnScreen)
+                    continue;
+
+                if (!registration.Manager.TryGetOldestEvictionCandidate(out FrameCacheManager.EvictionCandidate candidate))
+                    continue;
+
+                if (selectedManager is null || candidate.AccessSequence < selected.AccessSequence)
+                {
+                    selected = candidate;
+                    selectedManager = candidate.Manager;
+                }
+            }
+
+            if (selectedManager is null)
+                return true;
+
+            long removed = selectedManager.EvictFrame(selected.Frame, selected.AccessSequence);
+            if (removed <= 0)
+            {
+                // A concurrent cache read refreshed or replaced the candidate; select again.
+                if (++staleRetries >= MaxEvictionAttempts)
+                    return false;
+                continue;
+            }
+
+            staleRetries = 0;
+            total -= removed;
+            removedAny = true;
+            changed.Add(selectedManager);
+        }
+
+        return true;
+    }
+
+    private void ScheduleEnforcementRetry()
+    {
+        lock (_lock)
+        {
+            if (_disposed || _retryScheduled)
+                return;
+            _retryScheduled = true;
+        }
+
+        _ = Task.Run(() =>
+        {
+            lock (_lock)
+                _retryScheduled = false;
+            Enforce();
+        });
+    }
+
+    // Off-screen editors go before on-screen ones: their unlocked frames are all dropped first.
+    private long EvictOffScreenUnderLock(
+        long total, List<FrameCacheManager> changed, ref bool removedAny)
+    {
+        var candidates = new List<FrameCacheManager.EvictionCandidate>();
+        foreach (Registration registration in _registrations)
+        {
+            if (registration.OnScreen)
+                continue;
+            registration.Manager.AppendEvictionCandidates(candidates, onScreen: false);
+        }
+
+        if (candidates.Count == 0)
+            return total;
+
+        candidates.Sort(static (left, right) => left.AccessSequence.CompareTo(right.AccessSequence));
+        foreach (FrameCacheManager.EvictionCandidate candidate in candidates)
+        {
+            long removed = candidate.Manager.EvictFrame(candidate.Frame, candidate.AccessSequence);
+            if (removed <= 0)
+                continue;
+
+            total -= removed;
+            removedAny = true;
+            changed.Add(candidate.Manager);
+        }
+
+        return total;
+    }
+
+    private long CalculateByteCountUnderLock()
+    {
+        long total = 0;
+        foreach (Registration registration in _registrations)
+            total += registration.Manager.TotalByteCount;
+        return total;
+    }
+
+    private static void Publish(List<FrameCacheManager> changed)
+    {
+        if (changed.Count == 0)
+            return;
+
+        var notified = new HashSet<FrameCacheManager>(ReferenceEqualityComparer.Instance);
+        foreach (FrameCacheManager manager in changed)
+        {
+            if (notified.Add(manager))
+                manager.RaiseBlocksUpdated();
+        }
+    }
+}

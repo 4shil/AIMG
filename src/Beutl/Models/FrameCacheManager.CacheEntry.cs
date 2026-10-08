@@ -153,3 +153,81 @@ public partial class FrameCacheManager
                     bitmap.ColorType != BitmapColorType.Bgra8888 ||
                     bitmap.AlphaType != BitmapAlphaType.Premul ||
                     bitmap.ColorSpace != BitmapColorSpace.Srgb)
+                {
+                    var newWidth = Math.Min(size.Width, newSize.Width);
+                    var newHeight = Math.Min(size.Height, newSize.Height);
+                    var resized = new SKBitmap(new SKImageInfo(
+                        newWidth, newHeight, SKColorType.Bgra8888, SKAlphaType.Premul, SKColorSpace.CreateSrgb()));
+                    // SKBitmap.Resize cannot dither (it takes no SKPaint) and only DrawImage takes
+                    // SKSamplingOptions, so the linear downscale has to go through an SKImage.
+                    using (var canvas = new SKCanvas(resized))
+                    using (var paint = new SKPaint { BlendMode = SKBlendMode.Src, IsDither = true })
+                    using (var image = current.CreateImageWithoutCopy())
+                    {
+                        canvas.DrawImage(image, new SKRect(0, 0, newWidth, newHeight),
+                            new SKSamplingOptions(SKFilterMode.Linear), paint);
+                    }
+
+                    var resizedBitmap = Bitmap.FromFixedLayout(resized);
+                    current = resizedBitmap;
+                    ownsCurrentBitmap = true;
+                }
+
+                if (options.ColorType == FrameCacheColorType.YUV)
+                {
+                    int w = current.Width;
+                    int h = current.Height;
+                    int yuvSize = YuvConversion.GetI420BufferSize(w, h);
+                    byte[] yuvData = ArrayPool<byte>.Shared.Rent(yuvSize);
+                    try
+                    {
+                        fixed (byte* yuvPtr = yuvData)
+                        {
+                            YuvConversion.BgraToI420((byte*)current.Data, current.RowBytes, yuvPtr, w, h);
+                        }
+
+                        return new CachePayload(yuvData, yuvSize, w, h, isYuv: true);
+                    }
+                    catch
+                    {
+                        ArrayPool<byte>.Shared.Return(yuvData);
+                        throw;
+                    }
+                }
+                else
+                {
+                    int w = current.Width;
+                    int h = current.Height;
+                    int dstStride = w * 4;
+                    int bgraSize = dstStride * h;
+                    byte[] bgraData = ArrayPool<byte>.Shared.Rent(bgraSize);
+                    try
+                    {
+                        fixed (byte* dstBase = bgraData)
+                        {
+                            CopyRows((byte*)current.Data, current.RowBytes, dstBase, dstStride, dstStride, h);
+                        }
+
+                        return new CachePayload(bgraData, bgraSize, w, h, isYuv: false);
+                    }
+                    catch
+                    {
+                        ArrayPool<byte>.Shared.Return(bgraData);
+                        throw;
+                    }
+                }
+            }
+            finally
+            {
+                if (ownsCurrentBitmap) current.Dispose();
+            }
+        }
+
+        public void Dispose()
+        {
+            CachePayload? payload = _payload;
+            _payload = null;
+            payload?.Release();
+        }
+    }
+}

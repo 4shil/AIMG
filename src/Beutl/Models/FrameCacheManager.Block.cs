@@ -52,3 +52,31 @@ public partial class FrameCacheManager
 
                 blockStart = key;
                 isLocked = item.IsLocked;
+                expect = key + 1;
+                count = 1;
+            }
+        }
+
+        if (blockStart != -1)
+        {
+            list.Add(new(blockStart, count, isLocked));
+        }
+
+        return [.. list];
+    }
+
+    public void UpdateBlocks()
+    {
+        ImmutableArray<CacheBlock> blocks;
+        long version;
+        lock (_lock)
+        {
+            blocks = CalculateBlocksCore(int.MinValue, int.MaxValue);
+            version = ++_blocksVersion;
+        }
+
+        PublishBlocks(blocks, version);
+    }
+
+    public record CacheBlock(int Start, int Length, bool IsLocked);
+}
