@@ -28,3 +28,19 @@ public static class SaveFrameScale
     /// </exception>
     /// <remarks>
     /// Pass <see cref="BufferBudgetScope.Prediction"/>, not the engine ceiling or a UI-thread
+    /// <see cref="BufferBudgetScope.Allocation"/>, which is CPU-rastered: both admit saves the device refuses.
+    /// </remarks>
+    public static bool FitsBufferLimit(PixelSize frameSize, float scale, BufferDimensionBudget budget)
+    {
+        int limit = budget.MaxDimension;
+        (long width, long height) = GetRenderSize(frameSize, scale);
+        return width <= limit && height <= limit;
+    }
+
+    /// <summary>Whether the scaled surface is at least 1 px on each axis.</summary>
+    public static bool ProducesRenderableSurface(PixelSize frameSize, float scale)
+    {
+        (long width, long height) = GetRenderSize(frameSize, scale);
+        return width >= 1 && height >= 1;
+    }
+}

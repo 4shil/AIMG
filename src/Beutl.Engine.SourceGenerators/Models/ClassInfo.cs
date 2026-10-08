@@ -27,3 +27,18 @@ public readonly record struct ClassInfo(
             || NodePortProperties.Length > 0;
     }
 }
+
+public readonly record struct ValuePropertyInfo(string Name, ITypeSymbol ValueType, ImmutableArray<AttributeData> Attributes, bool ExcludeFromResource);
+
+public readonly record struct ObjectPropertyInfo(string Name, INamedTypeSymbol ValueType, ImmutableArray<AttributeData> Attributes, bool ExcludeFromResource);
+
+public readonly record struct ListPropertyInfo(string Name, ITypeSymbol ElementType, ImmutableArray<AttributeData> Attributes, bool ExcludeFromResource);
+
+public enum NodePortKind
+{
+    Input,
+    Output,
+    Item
+}
+
+public readonly record struct NodePortPropertyInfo(string Name, ITypeSymbol ValueType, NodePortKind Kind);
