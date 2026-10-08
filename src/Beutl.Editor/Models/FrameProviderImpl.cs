@@ -200,3 +200,104 @@ public sealed class FrameProviderImpl : IFrameProvider, IDisposable
         catch (Exception ex)
         {
             _logger.LogError(ex, "An error occurred while rendering frames.");
+            _channel.Writer.TryComplete(ex);
+            return;
+        }
+        finally
+        {
+            // Ensure every remaining in-flight readback completes and disposes its bitmap before RenderFramesAsync exits
+            // (so Renderer.Dispose never races with an active GPU readback and no Bitmap leaks).
+            while (inFlight.Count > 0)
+            {
+                Task<Bitmap> pending = inFlight.Dequeue();
+                try
+                {
+                    Bitmap leftover = await pending;
+                    leftover.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        _logger.LogDebug("Frame rendering completed.");
+        _channel.Writer.TryComplete();
+    }
+
+    private static void ObserveAndDispose(Task<Bitmap> task)
+    {
+        _ = task.ContinueWith(
+            static t =>
+            {
+                if (t.IsCompletedSuccessfully)
+                    t.Result.Dispose();
+                else
+                    _ = t.Exception;
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    // Ownership passes to the channel only after the write succeeds. Cancellation can arrive while
+    // a completed GPU readback is waiting for an encoder to drain the bounded channel.
+    internal static async ValueTask WriteFrameAsync(ChannelWriter<Bitmap> writer, Bitmap bitmap, CancellationToken token)
+    {
+        try
+        {
+            await writer.WriteAsync(bitmap, token);
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
+        }
+    }
+
+    public async ValueTask<Bitmap?> ReadNextFrame()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_nextFrame >= _frameCount)
+            return null;
+
+        _progress.OnNext(FrameToTime(_nextFrame));
+
+        // WaitToReadAsync rethrows the producer's own error, which the export reports.
+        while (await _channel.Reader.WaitToReadAsync(_cts.Token))
+        {
+            if (_channel.Reader.TryRead(out Bitmap? bitmap))
+            {
+                _nextFrame++;
+                return bitmap;
+            }
+        }
+
+        throw new InvalidOperationException($"Rendering stopped before frame {_nextFrame}.");
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _cts.Cancel();
+
+        if (!_producerTask.IsCompleted)
+        {
+            try
+            {
+                _producerTask.Wait();
+            }
+            catch
+            {
+            }
+        }
+
+        while (_channel.Reader.TryRead(out Bitmap? bitmap))
+        {
+            bitmap.Dispose();
+        }
+
+        _cts.Dispose();
+    }
+}
