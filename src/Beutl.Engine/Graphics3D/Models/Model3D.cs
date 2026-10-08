@@ -318,3 +318,164 @@ public sealed partial class Model3D : Group3D
         }
         if (node.MeshIndices.Length == 0 && childPlans.Count == 0)
             return null;
+
+        if (node.MeshIndices.Length == 1 && childPlans.Count == 0)
+            return new ModelNodePlan(node, node.MeshIndices[0], []);
+
+        var children = ImmutableArray.CreateBuilder<ModelNodePlan>();
+        foreach (int meshIndex in node.MeshIndices)
+            children.Add(new ModelNodePlan(node, meshIndex, []));
+        foreach (ModelNodePlan child in childPlans)
+            children.Add(child);
+        if (children.Count == 1 && HasNoEffect(node))
+            return children[0];
+        return new ModelNodePlan(node, -1, children.ToImmutable());
+    }
+
+    private static Object3D CreateNodeObject(ModelSource source, ModelNodePlan plan)
+    {
+        ModelNode node = plan.Node;
+        if (plan.MeshIndex >= 0)
+        {
+            int meshIndex = plan.MeshIndex;
+            MeshObject3D meshObject = CreateMeshObject(source, meshIndex);
+            ApplyTransform(meshObject, node);
+            ApplyName(meshObject, node.Name ?? MeshName(source, meshIndex));
+            return meshObject;
+        }
+
+        var group = new Group3D();
+        ApplyTransform(group, node);
+        ApplyName(group, GroupName(source, node));
+        foreach (ModelNodePlan childPlan in plan.Children)
+        {
+            if (ReferenceEquals(childPlan.Node, node))
+            {
+                MeshObject3D meshChild = CreateMeshObject(source, childPlan.MeshIndex);
+                ApplyName(meshChild, MeshName(source, childPlan.MeshIndex));
+                group.Children.Add(meshChild);
+            }
+            else
+            {
+                group.Children.Add(CreateNodeObject(source, childPlan));
+            }
+        }
+        return group;
+    }
+
+    private static string? GroupName(ModelSource source, ModelNode node)
+        => node.Name ?? (node.MeshIndices.Length == 1 ? MeshName(source, node.MeshIndices[0]) : null);
+
+    private static bool HasNoEffect(ModelNode node)
+        => node.Name == null && IsIdentity(node) && !IsAnimated(node);
+
+    private static bool IsAnimated(ModelNode node)
+        => node.Animations.Any(animation => animation != null);
+
+    private static bool IsIdentity(ModelNode node)
+        => node.Position == Vector3.Zero
+            && node.Rotation == Vector3.Zero
+            && node.Scale == Vector3.One;
+
+    private static MeshObject3D CreateMeshObject(ModelSource source, int meshIndex)
+    {
+        MeshData data = source.GetLocalMeshData(meshIndex);
+        var mesh = new ModelMesh
+        {
+            Vertices = { Value = data.Vertices },
+            Indices = { Value = data.Indices },
+            IsLocal = true,
+            SourceMeshIndex = meshIndex,
+            SourceNode = source.GetMeshNode(meshIndex),
+        };
+        var child = new MeshObject3D { Mesh = { Value = mesh } };
+        mesh.SourceChildId = child.Id.Value;
+        if (data.MaterialIndex >= 0 && data.MaterialIndex < source.MaterialCount)
+            child.Material.Value = CreateMaterial(source.GetMaterialData(data.MaterialIndex));
+        return child;
+    }
+
+    private static void ApplyTransform(Object3D obj, ModelNode node)
+    {
+        obj.Position.Value = node.Position;
+        obj.Rotation.Value = node.Rotation;
+        obj.Scale.Value = node.Scale;
+    }
+
+    private static void ApplyName(Object3D obj, string? name)
+    {
+        if (!string.IsNullOrWhiteSpace(name))
+            obj.Name.Value = name;
+    }
+
+    private static string? MeshName(ModelSource source, int meshIndex)
+        => ModelSource.CleanMeshName(
+            source.GetLocalMeshData(meshIndex).Name, source.HasUri ? source.Uri.LocalPath : null);
+
+    private static bool IsIdentity(Object3D obj)
+        => obj.Position.Value == Vector3.Zero
+            && obj.Rotation.Value == Vector3.Zero
+            && obj.Scale.Value == Vector3.One;
+
+    private static Material3D CreateMaterial(MaterialData materialData)
+    {
+        if (materialData.BlendOpacity is { } opacity)
+        {
+            var transparent = new TransparentMaterial();
+            transparent.Color.Value = materialData.Albedo;
+            transparent.Opacity.Value = opacity;
+            transparent.Roughness.Value = materialData.Roughness;
+            transparent.DoubleSided.Value = materialData.DoubleSided;
+            TrySetTextureMap(transparent.ColorMap, materialData.AlbedoMapPath);
+            return transparent;
+        }
+
+        var material = new PBRMaterial();
+        material.Albedo.Value = materialData.Albedo;
+        material.Emissive.Value = materialData.Emissive;
+        material.Metallic.Value = materialData.Metallic;
+        material.Roughness.Value = materialData.Roughness;
+        material.AlphaCutoff.Value = materialData.AlphaCutoff;
+        material.DoubleSided.Value = materialData.DoubleSided;
+
+        TrySetTextureMap(material.AlbedoMap, materialData.AlbedoMapPath);
+        TrySetTextureMap(material.NormalMap, materialData.NormalMapPath);
+        TrySetTextureMap(material.MetallicRoughnessMap, materialData.MetallicRoughnessMapPath);
+        TrySetTextureMap(material.EmissiveMap, materialData.EmissiveMapPath);
+        TrySetTextureMap(material.AOMap, materialData.AOMapPath);
+
+        return material;
+    }
+
+    /// <summary>
+    /// Sets <paramref name="map"/> to the image at <paramref name="path"/>, leaving it unset when there is no path or
+    /// the image cannot be loaded.
+    /// </summary>
+    private static void TrySetTextureMap(IProperty<TextureSource?> map, string? path)
+    {
+        if (path != null)
+        {
+            var textureSource = CreateTextureSource(path);
+            if (textureSource != null)
+                map.Value = textureSource;
+        }
+    }
+
+    private static ImageTextureSource? CreateTextureSource(string path)
+    {
+        try
+        {
+            var imageSource = new ImageSource();
+            imageSource.ReadFrom(UriHelper.CreateFromPath(path));
+
+            var textureSource = new ImageTextureSource();
+            textureSource.Source.Value = imageSource;
+
+            return textureSource;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+}

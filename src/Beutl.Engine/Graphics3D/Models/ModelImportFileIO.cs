@@ -104,3 +104,56 @@ internal sealed unsafe class ModelImportFileIO : IDisposable
     private static nuint Tell(AssimpFile* file)
     {
         try { return (nuint)Stream(file).Position; }
+        catch { return 0; }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static nuint Size(AssimpFile* file)
+    {
+        try { return (nuint)Stream(file).Length; }
+        catch { return 0; }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static Return Seek(AssimpFile* file, nuint offset, Origin origin)
+    {
+        try
+        {
+            Stream(file).Seek(unchecked((long)offset), (SeekOrigin)origin);
+            return Return.Success;
+        }
+        catch { return Return.Failure; }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void Flush(AssimpFile* file) { }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void Close(FileIO* io, AssimpFile* file)
+    {
+        try
+        {
+            var owner = (ModelImportFileIO)GCHandle.FromIntPtr((nint)io->UserData).Target!;
+            owner.CloseFile((nint)file);
+        }
+        catch { }
+    }
+
+    private void CloseFile(nint file)
+    {
+        if (!_openFiles.Remove(file, out var opened)) return;
+        try { opened.Stream.Dispose(); }
+        finally
+        {
+            opened.Handle.Free();
+            NativeMemory.Free((void*)file);
+        }
+    }
+
+    public void Dispose()
+    {
+        foreach (nint file in _openFiles.Keys.ToArray())
+            CloseFile(file);
+        _self.Free();
+    }
+}

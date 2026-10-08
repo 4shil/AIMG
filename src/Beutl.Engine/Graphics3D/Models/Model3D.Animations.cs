@@ -84,3 +84,47 @@ public sealed partial class Model3D
         CollectDescendants(this, groups, entries);
         var owners = new Dictionary<Object3D, Group3D>(ReferenceEqualityComparer.Instance);
         foreach (Group3D group in groups)
+        {
+            foreach (Object3D child in group.Children)
+                owners[child] = group;
+        }
+
+        var meshes = new Dictionary<string, MeshObject3D>(StringComparer.Ordinal);
+        foreach ((MeshObject3D child, _) in entries)
+        {
+            // Baked vertices already hold the transforms of the nodes.
+            if (Origin(child) >= 0 && child.Mesh.Value is ModelMesh { IsLocal: true, SourceNode: { } node })
+                meshes.TryAdd(node, child);
+        }
+
+        var path = new Stack<ModelNode>();
+        foreach (ModelNodePlan plan in CreateNodePlans(source, root))
+            Visit(plan);
+        return targets;
+
+        void Visit(ModelNodePlan plan)
+        {
+            path.Push(plan.Node);
+            foreach (ModelNodePlan child in plan.Children)
+                Visit(child);
+
+            if (plan.MeshIndex >= 0 && meshes.TryGetValue(source.GetMeshNode(plan.MeshIndex), out MeshObject3D? mesh))
+            {
+                var objects = new List<Object3D>();
+                for (Object3D current = mesh; current != this; current = owners[current])
+                    objects.Add(current);
+
+                // Another depth means that the user has put the part somewhere else.
+                if (objects.Count == path.Count)
+                {
+                    foreach (var (node, target) in path.Zip(objects))
+                    {
+                        if (IsAnimated(node)) targets[node] = target;
+                    }
+                }
+            }
+
+            path.Pop();
+        }
+    }
+}
