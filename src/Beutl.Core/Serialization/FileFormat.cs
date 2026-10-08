@@ -55,3 +55,32 @@ public static class FileFormat
     internal static bool IsAtLeast(string recorded, string required)
     {
         return Compare(recorded, required) >= 0;
+    }
+
+    /// <summary>
+    /// Returns the higher of <paramref name="recorded"/> and <paramref name="required"/>, or
+    /// <paramref name="recorded"/> when it is not a version this build can compare, so a constraint it
+    /// cannot read is kept rather than weakened.
+    /// </summary>
+    internal static string Max(string? recorded, string required)
+    {
+        if (recorded is null)
+        {
+            return required;
+        }
+
+        return Compare(recorded, required) < 0 ? required : recorded;
+    }
+
+    /// <summary>
+    /// Compares two version strings by release, or returns <see langword="null"/> when either is not a version
+    /// this build can compare.
+    /// </summary>
+    internal static int? Compare(string left, string right)
+    {
+        return NuGetVersion.TryParse(left, out NuGetVersion? leftVersion)
+               && NuGetVersion.TryParse(right, out NuGetVersion? rightVersion)
+            ? VersionComparer.VersionRelease.Compare(leftVersion, rightVersion)
+            : null;
+    }
+}
