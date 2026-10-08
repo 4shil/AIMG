@@ -74,3 +74,41 @@ internal static class DeserializationIncidents
         internal Capture(Capture? parent)
         {
             Parent = parent;
+            t_capture = this;
+        }
+
+        internal Capture? Parent { get; }
+
+        internal int Count => _incidents?.Count ?? 0;
+
+        internal IReadOnlyList<DeserializationIncident> Incidents => _incidents ?? [];
+
+        internal void Record(DeserializationIncident incident)
+            => (_incidents ??= []).Add(incident);
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (!ReferenceEquals(t_capture, this))
+            {
+                throw new InvalidOperationException("Deserialization incident captures must be disposed in stack order.");
+            }
+
+            t_capture = Parent;
+            _disposed = true;
+        }
+    }
+
+    internal sealed record DeserializationIncident(
+        IFallback? Fallback,
+        FallbackReason? Reason,
+        string? TypeName,
+        string? Message,
+        JsonObject? Json = null,
+        CoreObject? Owner = null,
+        JsonNode? SourceJson = null);
+}

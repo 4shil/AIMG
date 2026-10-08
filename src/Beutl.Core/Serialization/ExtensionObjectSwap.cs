@@ -183,3 +183,96 @@ internal static class ExtensionObjectSwap
                 }
             }
         }
+    }
+
+    // The file of the nearest object that has one, as CoreSerializer.Visit resolves paths against.
+    private static Uri? BaseUriOf(CoreSerializationVisit visit)
+    {
+        for (CoreSerializationVisit? current = visit; current is not null; current = current.Parent)
+        {
+            if (current.Value is CoreObject { Uri: { } uri }) return uri;
+        }
+
+        return null;
+    }
+
+    // A setter can refuse the value; the slot then keeps the old object, and the rest of the swap goes on. A handler
+    // that throws after the value was stored does not undo it, so the slot is read again to tell.
+    private static bool TrySet(Slot slot, object value)
+    {
+        try
+        {
+            slot.Set(value);
+            return true;
+        }
+        catch (Exception ex) when (!ExceptionHelpers.ContainsFatalFailure(ex))
+        {
+            return IsSame(slot.Get(), value);
+        }
+    }
+
+    private static bool TryFindSlot(CoreSerializationVisit visit, out Slot slot)
+    {
+        slot = default;
+        CoreSerializationVisit parent = visit.Parent!;
+        if (visit.Index is { } index)
+        {
+            if (parent.Parent?.Value is CoreObject listOwner
+                && FindProperty(listOwner, parent.MemberName) is IListProperty list
+                && (ReferenceEquals(list, parent.Value) || ReferenceEquals(list.Value, parent.Value))
+                && index < list.Count
+                && IsSame(((IList)list)[index], visit.Value))
+            {
+                slot = new Slot(list, null, index, list.ElementType);
+                return true;
+            }
+
+            return false;
+        }
+
+        if (parent.Value is CoreObject owner
+            && FindProperty(owner, visit.MemberName) is { } property and not IListProperty
+            && IsSame(property.Value, visit.Value))
+        {
+            slot = new Slot(null, property, 0, property.ValueType);
+            return true;
+        }
+
+        return false;
+    }
+
+    // A reference is a struct, which each read boxes anew.
+    private static bool IsSame(object? held, object visited)
+        => visited.GetType().IsValueType ? visited.Equals(held) : ReferenceEquals(held, visited);
+
+    private static IProperty? FindProperty(CoreObject owner, string? name)
+    {
+        if (name is null) return null;
+        foreach (IProperty property in owner.RegisteredProperties)
+        {
+            if (property.Name == name) return property;
+        }
+
+        return null;
+    }
+
+    private readonly record struct Slot(IList? List, IProperty? Property, int Index, Type DeclaredType)
+    {
+        public object? Get() => List is not null ? List[Index] : Property!.Value;
+
+        public void Set(object value)
+        {
+            if (List is not null) List[Index] = value;
+            // A value equal to the old one, such as one that compares by Id, still takes its place.
+            else Property!.SetValueEvenIfEqual(value);
+        }
+    }
+}
+
+internal readonly record struct ObjectSwap(ICoreSerializable Old, ICoreSerializable New);
+
+// Swapped: each object read again and what took its place in one slot or more. Left: the objects that stayed in a slot,
+// because the slot is not a property value or a list item, its type has no fallback, or the object failed to be read. ChangedRoots: the roots in which a slot or a reference
+// changed.
+internal sealed record ObjectSwapResult(
+    IReadOnlyList<ObjectSwap> Swapped, IReadOnlyList<ICoreSerializable> Left, IReadOnlyList<object> ChangedRoots);

@@ -34,3 +34,22 @@ internal static class DefaultValueHelpers
 
     public static object? GetDefaultOrOptional(Type type)
     {
+        if (GetOptionalGenericType(type) is { } genericType)
+        {
+            return Activator.CreateInstance(type, GetDefault(genericType));
+        }
+
+        return GetDefault(type);
+    }
+
+    private static void Unregister(Type[] types)
+    {
+        foreach (Type type in types)
+        {
+            if (s_optionalToGenericTypeCache.FirstOrDefault(e => e.Value == type).Key is { } key)
+            {
+                s_optionalToGenericTypeCache.Remove(key);
+            }
+        }
+    }
+}
