@@ -95,3 +95,52 @@ public sealed class PropertyEditorRegistry
 
         context = null;
         return false;
+    }
+
+    // A new control for context, as the property panel shows it; each call makes another.
+    public bool TryCreateControl(IPropertyEditorContext context, [NotNullWhen(true)] out Control? control)
+        => PropertyEditorHost.TryCreateControl(context, PropertyEditorSurface.Panel, out control);
+
+    internal void Add(PropertyEditorRegistration registration) => _registrations.Add(registration);
+
+    private static Func<IReadOnlyList<IPropertyAdapter>, IReadOnlyList<IPropertyAdapter>>? MatchFirst<TValue>(
+        Func<IPropertyAdapter, bool>? match)
+    {
+        if (match is null) return null;
+
+        return properties =>
+        {
+            foreach (IPropertyAdapter property in properties)
+            {
+                if (property is IPropertyAdapter<TValue> && match(property))
+                    return [property];
+            }
+
+            return [];
+        };
+    }
+
+    // The panel, and a node, a list or a settings page that options gives a control for.
+    private static bool HasControl(PropertyEditorOptions? options, PropertyEditorSurface surface)
+    {
+        return surface switch
+        {
+            PropertyEditorSurface.Node => options?.CreateNodeControl is not null,
+            PropertyEditorSurface.ListItem => options?.CreateListItemControl is not null,
+            PropertyEditorSurface.Settings => options?.CreateSettingsControl is not null,
+            _ => true,
+        };
+    }
+
+    private static Control? CreateSurfaceControl(
+        PropertyEditorOptions? options, IPropertyEditorContext context, PropertyEditorSurface surface)
+    {
+        return surface switch
+        {
+            PropertyEditorSurface.ListItem => options?.CreateListItemControl?.Invoke(context),
+            PropertyEditorSurface.Node => options?.CreateNodeControl?.Invoke(context),
+            PropertyEditorSurface.Settings => options?.CreateSettingsControl?.Invoke(context),
+            _ => null,
+        };
+    }
+}

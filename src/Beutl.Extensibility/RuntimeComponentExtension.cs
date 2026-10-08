@@ -20,3 +20,15 @@ public abstract class RuntimeComponentExtension : Extension
     public abstract RuntimeComponent GetComponent();
 
     public override void Load(IExtensionContext context)
+    {
+        RuntimeComponent component = GetComponent();
+        context.Services.GetRequiredService<RuntimeComponentManager>().Register(component, owner: this);
+        _components.AddOrUpdate(context, component);
+    }
+
+    public override void Unload(IExtensionContext context)
+    {
+        if (_components.Remove(context, out RuntimeComponent? component))
+            context.Services.GetRequiredService<RuntimeComponentManager>().Unregister(component);
+    }
+}
