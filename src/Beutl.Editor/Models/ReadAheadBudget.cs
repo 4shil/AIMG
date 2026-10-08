@@ -24,3 +24,17 @@ internal static class ReadAheadBudget
     public const int MinFrames = 4;
 
     /// <summary>The size of one snapshot of a render target of <paramref name="size"/>.</summary>
+    public static long SnapshotBytes(PixelSize size) => (long)size.Width * size.Height * SnapshotBytesPerPixel;
+
+    /// <summary>
+    /// How many frames of <paramref name="frameBytes"/> each fit in <see cref="Bytes"/>, at least
+    /// <see cref="MinFrames"/> and at most <paramref name="maxFrames"/>.
+    /// </summary>
+    public static int FrameCount(long frameBytes, int maxFrames)
+    {
+        if (frameBytes <= 0)
+            return maxFrames;
+
+        return (int)Math.Clamp(Bytes / frameBytes, Math.Min(MinFrames, maxFrames), maxFrames);
+    }
+}

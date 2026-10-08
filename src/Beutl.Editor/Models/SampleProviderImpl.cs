@@ -145,3 +145,77 @@ public sealed class SampleProviderImpl : ISampleProvider, IDisposable
         catch (OperationCanceledException)
         {
         }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "An error occurred while composing samples.");
+            _channel.Writer.TryComplete(ex);
+            return;
+        }
+
+        _logger.LogDebug("Sample composing completed.");
+        _channel.Writer.TryComplete();
+    }
+
+    private async ValueTask<AudioBuffer> ComposeChunk(long offset, CancellationToken cancellationToken)
+    {
+        int length = (int)Math.Min(_chunkSize, SampleCount - offset);
+
+        if (ComposeThread.Dispatcher.CheckAccess())
+        {
+            return ComposeCore(offset, length);
+        }
+        else
+        {
+            return await ComposeThread.Dispatcher.InvokeAsync(() => ComposeCore(offset, length), ct: cancellationToken);
+        }
+    }
+
+    private AudioBuffer ComposeCore(long offset, int length)
+    {
+        AudioBuffer buffer = _composer.ComposePlayback(
+            new TimeRange(_range.Start + MediaTime.FromSamples(offset, (int)_sampleRate), MediaTime.FromSeconds(1)),
+            _range.End)
+                     ?? throw new InvalidOperationException("composer.Composeがnullを返しました。");
+        if (_matrix != null)
+        {
+            using var input = buffer;
+            buffer = _matrix.Apply(input);
+        }
+
+        if (buffer.SampleCount == length)
+            return buffer;
+
+        using (buffer)
+        {
+            var trimmed = new AudioBuffer(buffer.SampleRate, buffer.ChannelCount, length);
+            buffer.CopyTo(trimmed, 0, length);
+            return trimmed;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _cts.Cancel();
+
+        if (!_producerTask.IsCompleted)
+        {
+            try
+            {
+                _producerTask.Wait();
+            }
+            catch
+            {
+            }
+        }
+
+        while (_channel.Reader.TryRead(out AudioBuffer? chunk))
+        {
+            chunk.Dispose();
+        }
+
+        _chunk?.Dispose();
+        _cts.Dispose();
+    }
+}

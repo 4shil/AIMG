@@ -39,3 +39,24 @@ public static class RenderScaleExtensions
 
         return Math.Clamp(s, MinScale, 1f);
     }
+
+    /// <summary>Resolves the output scale, snapping FitToPreviewer to 0.05 steps to reduce rebuild churn.</summary>
+    public static float ResolveOutputScale(this RenderScale scale, PixelSize frameSize, Size previewSize)
+    {
+        float s = scale.ToFloat(frameSize, previewSize);
+        return scale == RenderScale.FitToPreviewer ? MathF.Max(MathF.Round(s * 20f) / 20f, MinScale) : s;
+    }
+
+    private static float FitScale(PixelSize frameSize, Size previewSize)
+    {
+        if (frameSize.Width <= 0 || frameSize.Height <= 0
+            || previewSize.Width <= 0 || previewSize.Height <= 0)
+        {
+            return 1f;
+        }
+
+        float sx = (float)(previewSize.Width / frameSize.Width);
+        float sy = (float)(previewSize.Height / frameSize.Height);
+        return MathF.Min(sx, sy);
+    }
+}
