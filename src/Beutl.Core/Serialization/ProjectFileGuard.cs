@@ -64,3 +64,37 @@ internal sealed class ProjectFileGuard(string path, string? expected, Action<str
                 if (!Check()) throw new ProjectFileConflictException(path);
                 StorageWriteTransaction.MoveIntoPlace(temporary, destination, overwrite: true, isCompatibilityGate: true);
                 string? previous = expected;
+                expected = written;
+                StorageWriteTransaction.Current?.OnCompatibilityGateRestored(destination, () =>
+                {
+                    lock (_gate) expected = previous;
+                });
+            }
+    }
+
+    // The confirmation covers exactly the version shown. A later external edit needs a new decision.
+    internal bool Overwrite(Project project, string? confirmed)
+    {
+        lock (PublishLockFor(path))
+            lock (_gate)
+            {
+                string? previous = expected;
+                expected = confirmed;
+                try
+                {
+                    if (!Check())
+                    {
+                        expected = previous;
+                        return false;
+                    }
+                    CoreSerializer.StoreToUri(project, project.Uri!, CoreSerializationMode.Write);
+                    return true;
+                }
+                catch
+                {
+                    expected = previous;
+                    throw;
+                }
+            }
+    }
+}

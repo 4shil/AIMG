@@ -158,3 +158,84 @@ public partial class JsonSerializationContext(
                 context.AfterDeserialized(obj);
             }
         }
+    }
+
+    public void AfterDeserialized(ICoreSerializable obj)
+    {
+        if (_resolvers?.Count > 0)
+        {
+            Root._rootResolvers ??= [];
+            Root._rootResolvers.AddRange(_resolvers);
+            _resolvers.Clear();
+        }
+
+        if (obj is CoreObject coreObject)
+        {
+            SetObjectAndId(coreObject);
+
+            if (IsRoot)
+            {
+                ResolvePendingRootReferences(coreObject);
+            }
+        }
+    }
+
+    private void ResolvePendingRootReferences(CoreObject coreObject)
+    {
+        if (_rootResolvers is not null && _objects is not null)
+        {
+            for (int i = _rootResolvers.Count - 1; i >= 0; i--)
+            {
+                var item = _rootResolvers[i];
+                var (id, callback, canWaitForAttachment) = item;
+                if (_objects.TryGetValue(id, out var resolved))
+                {
+                    callback(resolved);
+                    _rootResolvers.RemoveAt(i);
+                }
+                else if (canWaitForAttachment?.Invoke() == false)
+                {
+                    _rootResolvers.RemoveAt(i);
+                }
+                else if (coreObject is IHierarchical hierarchical)
+                {
+                    var resolver = new ReferenceResolver(hierarchical, id);
+                    resolver.Resolve().ContinueWith(t =>
+                    {
+                        callback(t.Result);
+                        _rootResolvers?.Remove(item);
+                    });
+                }
+            }
+        }
+    }
+
+    private void SetObjectAndId(CoreObject coreObject)
+    {
+        if (IsRoot)
+        {
+            _objects ??= new Dictionary<Guid, ICoreSerializable>();
+            _objects[coreObject.Id.Value] = coreObject;
+        }
+        else
+        {
+            Root.SetObjectAndId(coreObject);
+        }
+    }
+
+    public void Resolve(Guid id, Action<ICoreSerializable> callback)
+        => Resolve(id, callback, canWaitForAttachment: null);
+
+    internal void Resolve(Guid id, Action<ICoreSerializable> callback, Func<bool>? canWaitForAttachment)
+    {
+        _resolvers ??= [];
+        _resolvers.Add(new PendingReference(id, callback, canWaitForAttachment));
+    }
+
+    public bool Contains(string name)
+    {
+        // A type that asks for a key knows it, even when it then leaves the value alone.
+        MarkRead(name);
+        return _json.ContainsKey(name);
+    }
+}
