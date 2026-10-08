@@ -34,3 +34,21 @@ public sealed class TupleRangeDataAnnotationValidater<TTuple, TNumber> : RangeVa
         Span<TNumber> tuple = stackalloc TNumber[length];
 
         TTuple.ConvertTo(Maximum, max);
+        TTuple.ConvertTo(Minimum, min);
+        TTuple.ConvertTo(value, tuple);
+
+        for (int i = 0; i < length; i++)
+        {
+            tuple[i] = TNumber.Clamp(tuple[i], min[i], max[i]);
+        }
+
+        TTuple.ConvertFrom(tuple, out value);
+
+        return true;
+    }
+
+    public override string? Validate(ValidationContext context, TTuple value)
+    {
+        return null;
+    }
+}
