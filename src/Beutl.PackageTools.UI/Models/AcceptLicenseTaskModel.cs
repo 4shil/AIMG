@@ -80,3 +80,44 @@ public class AcceptLicenseTaskModel : ITaskStepModel
         try
         {
             if (RequireAccept.Value)
+            {
+                if (!AcceptAnswer.Value.Value.HasValue)
+                {
+                    _logger.LogInformation("Waiting for user input on license acceptance.");
+                }
+
+                if (!await AcceptAnswer.WaitAsync(token))
+                {
+                    _logger.LogWarning("User did not accept the licenses.");
+                    return false;
+                }
+                else
+                {
+                    _acceptedLicenseManager.Accepts(Licenses.Value!.Select(v => (v.Package, v.License)).ToArray());
+                    _logger.LogInformation("User accepted the licenses.");
+                }
+            }
+
+            Succeeded.Value = true;
+            _logger.LogInformation("License acceptance task succeeded.");
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogWarning("License acceptance task was canceled.");
+            Failed.Value = true;
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "An exception occurred during the license acceptance task.");
+            Failed.Value = true;
+            return false;
+        }
+        finally
+        {
+            IsRunning.Value = false;
+            _logger.LogInformation("License acceptance task ended.");
+        }
+    }
+}
