@@ -416,3 +416,212 @@ internal sealed class StorageWriteTransaction : IDisposable
 
         var restoredGates = new HashSet<string>(StringComparer.Ordinal);
         foreach (FileEntry gate in gates)
+        {
+            if (TryRestore(gate))
+            {
+                restoredGates.Add(gate.FullPath);
+            }
+            else
+            {
+                restoredAll = false;
+            }
+        }
+
+        foreach (CompatibilityGateCompensation gateCompensation in gateCompensations)
+        {
+            if (restoredGates.Contains(gateCompensation.FullPath))
+            {
+                RunCompensation(gateCompensation.Action);
+            }
+        }
+
+        return restoredAll;
+    }
+
+    public void Dispose()
+    {
+        bool active;
+        lock (_sync)
+        {
+            active = _state == State.Active;
+        }
+
+        if (active)
+        {
+            Rollback();
+        }
+        else
+        {
+            EndScope();
+        }
+    }
+
+    private static void InjectFault(StorageWriteStep step, string path)
+    {
+        if (s_faultInjector.Value is { } injector)
+        {
+            injector(step, Path.GetFullPath(path));
+        }
+    }
+
+    private static bool TryRestore(FileEntry entry)
+    {
+        try
+        {
+            InjectFault(StorageWriteStep.Restore, entry.FullPath);
+            if (entry.PreviousBytes is null)
+            {
+                if (File.Exists(entry.FullPath))
+                {
+                    File.Delete(entry.FullPath);
+                }
+
+                OwnFileWrites.RecordDeleted(entry.FullPath);
+            }
+            else
+            {
+                WriteBytesAtomically(entry.FullPath, entry.PreviousBytes, entry.PreviousMode);
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            s_logger.LogError(ex, "Could not restore {Path} after a failed save.", entry.FullPath);
+            return false;
+        }
+    }
+
+    private static void RunCompensation(Action compensation)
+    {
+        try
+        {
+            compensation();
+        }
+        catch (Exception ex)
+        {
+            s_logger.LogError(ex, "Could not restore in-memory state after a failed save.");
+        }
+    }
+
+    private static void WriteBytesAtomically(string path, byte[] bytes, UnixFileMode? previousMode)
+    {
+        string temporaryPath = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var stream = CreateTemporaryFile(temporaryPath, path, privateContents: true))
+            {
+                stream.Write(bytes);
+                stream.Flush(flushToDisk: true);
+            }
+
+            if (!OperatingSystem.IsWindows() && previousMode is { } mode)
+                File.SetUnixFileMode(temporaryPath, mode);
+            FileStamp published = FileStamp.Of(temporaryPath);
+            File.Move(temporaryPath, path, overwrite: true);
+            OwnFileWrites.Record(path, published);
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(temporaryPath);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private void MoveIntoPlaceCore(
+        string temporaryPath,
+        string destinationPath,
+        bool overwrite,
+        bool isCompatibilityGate,
+        byte[]? knownPreviousBytes = null)
+    {
+        string fullPath = Path.GetFullPath(destinationPath);
+        lock (_sync)
+        {
+            ThrowIfCompleted();
+            if (_files.TryGetValue(fullPath, out FileEntry? journaled))
+            {
+                MovePreservingPermissions(temporaryPath, destinationPath, overwrite);
+                journaled.IsCompatibilityGate |= isCompatibilityGate;
+                return;
+            }
+
+            // A move that may not overwrite either creates the destination or fails, so only a replacement has
+            // previous bytes to keep. The entry is added after the move because a failed move changes nothing.
+            byte[]? previousBytes = knownPreviousBytes ?? (overwrite && File.Exists(fullPath) ? File.ReadAllBytes(fullPath) : null);
+            UnixFileMode? previousMode = MovePreservingPermissions(temporaryPath, destinationPath, overwrite);
+            var entry = new FileEntry(fullPath, previousBytes, previousMode) { IsCompatibilityGate = isCompatibilityGate };
+            _files.Add(fullPath, entry);
+            _journal.Add(entry);
+        }
+    }
+
+    private void DeleteCore(string path)
+    {
+        string fullPath = Path.GetFullPath(path);
+        lock (_sync)
+        {
+            ThrowIfCompleted();
+            // A file journaled already keeps the state it had before the transaction. As for a move, the entry
+            // is added after the delete, because a failed delete changes nothing.
+            bool journal = !_files.ContainsKey(fullPath) && File.Exists(fullPath);
+            byte[]? previousBytes = journal ? File.ReadAllBytes(fullPath) : null;
+            UnixFileMode? previousMode = journal && !OperatingSystem.IsWindows() ? File.GetUnixFileMode(fullPath) : null;
+            File.Delete(fullPath);
+            OwnFileWrites.RecordDeleted(fullPath);
+            if (journal)
+            {
+                var entry = new FileEntry(fullPath, previousBytes, previousMode);
+                _files.Add(fullPath, entry);
+                _journal.Add(entry);
+            }
+        }
+    }
+
+    private void ThrowIfCompleted()
+    {
+        if (_state != State.Active)
+        {
+            throw new InvalidOperationException("The storage write transaction has already completed.");
+        }
+    }
+
+    private void EndScope()
+    {
+        if (ReferenceEquals(s_current.Value, this))
+        {
+            s_current.Value = null;
+        }
+    }
+
+    private sealed record CompatibilityGateCompensation(string FullPath, Action Action);
+
+    private sealed class FileEntry(string fullPath, byte[]? previousBytes, UnixFileMode? previousMode)
+    {
+        public string FullPath { get; } = fullPath;
+
+        // Null when the destination did not exist until this transaction created it.
+        public byte[]? PreviousBytes { get; } = previousBytes;
+
+        public UnixFileMode? PreviousMode { get; } = previousMode;
+
+        public bool IsCompatibilityGate { get; set; }
+    }
+
+    private sealed class FaultInjectionScope(Action<StorageWriteStep, string>? previous) : IDisposable
+    {
+        public void Dispose() => s_faultInjector.Value = previous;
+    }
+}
+
+internal enum StorageWriteStep
+{
+    Replace,
+    Restore,
+    FlushDevice,
+}

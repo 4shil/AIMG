@@ -143,3 +143,76 @@ internal static class RootFileVersions
         {
             return null;
         }
+
+        lock (entry)
+        {
+            return entry.ProjectFile;
+        }
+    }
+
+    internal static void SetProjectFileState(Project project, ProjectFileState? state)
+    {
+        Entry entry = s_entries.GetValue(project, static _ => new Entry());
+        lock (entry)
+        {
+            entry.ProjectFile = state;
+        }
+    }
+
+    /// <summary>
+    /// Makes <paramref name="project"/> the project that files read on this flow belong to, until the
+    /// returned scope is disposed. Without a project, the files keep the project being read around them.
+    /// </summary>
+    internal static ReadingScope BeginReading(Project? project)
+    {
+        if (project is null)
+        {
+            return default;
+        }
+
+        Entry entry = s_entries.GetValue(project, static _ => new Entry());
+        lock (entry)
+        {
+            entry.KeptUnknownData = false;
+        }
+
+        Project? previous = s_readingProject.Value;
+        s_readingProject.Value = project;
+        return new ReadingScope(previous, restore: true);
+    }
+
+    internal readonly struct ReadingScope(Project? previous, bool restore) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (restore)
+            {
+                s_readingProject.Value = previous;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The <c>minAppVersion</c> a project file on disk is known to record, as this process last read or
+    /// wrote it, with the timestamp and length the file had then.
+    /// </summary>
+    internal readonly record struct ProjectFileState(
+        string Path,
+        DateTime LastWriteTimeUtc,
+        long Length,
+        string MinAppVersion);
+
+    private sealed class Entry
+    {
+        public string? MinAppVersion;
+
+        public Project? Project;
+
+        // Kept for a project only.
+        public string? AppVersion;
+
+        public ProjectFileState? ProjectFile;
+
+        public bool KeptUnknownData;
+    }
+}

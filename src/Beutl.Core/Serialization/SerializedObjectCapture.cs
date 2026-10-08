@@ -22,3 +22,16 @@ internal sealed class SerializedObjectCapture : IDisposable
         {
             if (value is CoreObject obj) capture._objects.Add(obj);
             if (value is IFallback fallback)
+                (capture._fallbacks ??= new HashSet<IFallback>(ReferenceEqualityComparer.Instance)).Add(fallback);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        if (!ReferenceEquals(t_current, this))
+            throw new InvalidOperationException("Serialized object captures must be disposed in stack order.");
+        t_current = _parent;
+        _disposed = true;
+    }
+}
