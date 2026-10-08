@@ -18,3 +18,13 @@ public interface IEditorContextServices
     /// <summary>
     /// Resolves a host-provided service of type <typeparamref name="T"/> by type. This is the
     /// escape hatch for capabilities that live downstream of <c>Beutl.Extensibility</c> (for example
+    /// the host's editor service), letting an extension reach them without downcasting to the host's
+    /// concrete implementation of <see cref="IEditorContextServices"/>. The concrete extension
+    /// registry is intentionally not resolvable through this method; use <see cref="ExtensionProvider"/>.
+    /// </summary>
+    /// <typeparam name="T">The reference type of the requested service.</typeparam>
+    /// <param name="service">The resolved service when the method returns <see langword="true"/>.</param>
+    /// <returns><see langword="true"/> if a service of type <typeparamref name="T"/> was found.</returns>
+    bool TryGetService<T>([NotNullWhen(true)] out T? service)
+        where T : class;
+}

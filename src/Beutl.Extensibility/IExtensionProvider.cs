@@ -44,3 +44,26 @@ public interface IExtensionLease<out TExtension> : IDisposable
 /// <summary>
 /// A read-only, lease-backed view over the registered extensions. Enumeration returns copied
 /// metadata only; executable package instances are available solely through explicit leases.
+/// </summary>
+public interface IExtensionProvider
+{
+    /// <summary>
+    /// Occurs after the registered extension metadata changes. Handlers should re-read
+    /// <see cref="Extensions"/> or <see cref="GetDescriptors{TExtension}"/>, return promptly,
+    /// and unsubscribe before their package is unloaded.
+    /// </summary>
+    event EventHandler? ExtensionsChanged;
+
+    /// <summary>Gets metadata for every registered extension.</summary>
+    IReadOnlyList<ExtensionDescriptor> Extensions { get; }
+
+    /// <summary>Gets metadata for extensions assignable to <typeparamref name="TExtension"/>.</summary>
+    IReadOnlyList<ExtensionDescriptor> GetDescriptors<TExtension>()
+        where TExtension : Extension;
+
+    /// <summary>Acquires the extension identified by <paramref name="id"/> for one operation.</summary>
+    bool TryAcquire<TExtension>(
+        ExtensionId id,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out IExtensionLease<TExtension>? lease)
+        where TExtension : Extension;
+}
