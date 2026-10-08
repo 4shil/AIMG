@@ -98,3 +98,54 @@ internal static class ArrayTypeHelpers
 
     public static (Type? Key, Type? Value) GetEntryType(Type dictType)
     {
+        if (GetElementType(dictType) is Type elementType)
+        {
+            lock (s_genericArgsTypes)
+            {
+                if (!s_genericArgsTypes.TryGetValue(elementType, out var result))
+                {
+                    if (elementType.IsGenericType
+                        && elementType.GetGenericTypeDefinition() == typeof(KeyValuePair<,>))
+                    {
+                        Type[] args = elementType.GetGenericArguments();
+                        result = new(args[0], args[1]);
+                        s_genericArgsTypes.Add(elementType, result);
+                    }
+                }
+
+                return (result?.Item1, result?.Item2);
+            }
+        }
+
+        return default;
+    }
+
+    private static void Unregister(Type[] types)
+    {
+        lock (s_elementTypes)
+        {
+            var list = s_elementTypes.ToArray();
+            foreach (Type type in types)
+            {
+                s_elementTypes.Remove(type);
+                foreach (var kvp in list.Where(kvp => kvp.Value == type))
+                {
+                    s_elementTypes.Remove(kvp.Key);
+                }
+            }
+        }
+
+        lock (s_genericArgsTypes)
+        {
+            var list = s_genericArgsTypes.ToArray();
+            foreach (Type type in types)
+            {
+                s_genericArgsTypes.Remove(type);
+                foreach (var kvp in list.Where(kvp => kvp.Value.Item1 == type || kvp.Value.Item2 == type))
+                {
+                    s_genericArgsTypes.Remove(kvp.Key);
+                }
+            }
+        }
+    }
+}

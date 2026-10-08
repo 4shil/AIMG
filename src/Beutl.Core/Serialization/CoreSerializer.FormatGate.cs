@@ -166,3 +166,88 @@ public static partial class CoreSerializer
         lock (s_projectFileSync)
         {
             var info = new FileInfo(path);
+            if (!info.Exists)
+            {
+                return;
+            }
+
+            // A save writes many files, and the project file it raised or read for the first is still the
+            // same file for the others. One changed outside Beutl, by a checkout for example, has another
+            // timestamp or length, and is read again.
+            if (RootFileVersions.GetProjectFileState(project) is { } known
+                && string.Equals(known.Path, path, StringComparison.Ordinal)
+                && known.LastWriteTimeUtc == info.LastWriteTimeUtc
+                && known.Length == info.Length
+                && FileFormat.IsAtLeast(known.MinAppVersion, required))
+            {
+                return;
+            }
+
+            JsonNode? node;
+            try
+            {
+                using FileStream stream = File.OpenRead(path);
+                node = JsonNode.Parse(stream);
+            }
+            catch (JsonException)
+            {
+                return;
+            }
+
+            if (node is not JsonObject json)
+            {
+                return;
+            }
+
+            if (!RecordsLowerVersion(json, required))
+            {
+                if (json[FileFormat.MinAppVersionKey] is JsonValue value && value.TryGetValue(out string? recorded))
+                {
+                    RememberProjectFile(project, path, recorded);
+                }
+
+                return;
+            }
+
+            WriteVersionFields(json, BeutlApplication.Version, required);
+            WriteJsonAtomically(
+                path,
+                project,
+                writer => json.WriteTo(writer, JsonHelper.SerializerOptions));
+            RootFileVersions.RecordAppVersion(project, BeutlApplication.Version);
+            RememberProjectFile(project, path, required);
+        }
+    }
+
+    // Remembers what the project file at path records, with its timestamp and length now, so that a later
+    // write that needs no more skips reading it while nothing else changes it. A storage write transaction
+    // that rolls back puts other bytes there, so it forgets them.
+    private static void RememberProjectFile(Project project, string path, string minAppVersion)
+    {
+        var info = new FileInfo(path);
+        if (!info.Exists || !NuGetVersion.TryParse(minAppVersion, out _))
+        {
+            return;
+        }
+
+        RootFileVersions.SetProjectFileState(
+            project,
+            new RootFileVersions.ProjectFileState(path, info.LastWriteTimeUtc, info.Length, minAppVersion));
+        StorageWriteTransaction.Current?.OnRollback(() => RootFileVersions.SetProjectFileState(project, null));
+    }
+
+    // Whether a project file records a minAppVersion below required. A version this build cannot compare,
+    // or one that is not a string, is kept: no released build opens such a file either.
+    private static bool RecordsLowerVersion(JsonObject json, string required)
+    {
+        return json[FileFormat.MinAppVersionKey] switch
+        {
+            null => true,
+            JsonValue value when value.TryGetValue(out string? recorded) =>
+                FileFormat.Compare(recorded, required) < 0,
+            _ => false,
+        };
+    }
+
+    private readonly record struct StoredVersion(string? AppVersion, string? MinAppVersion);
+}

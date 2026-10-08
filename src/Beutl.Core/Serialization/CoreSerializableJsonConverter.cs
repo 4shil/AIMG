@@ -24,3 +24,16 @@ public sealed class CoreSerializableJsonConverter : JsonConverter<ICoreSerializa
         throw new JsonException();
     }
 
+    public override void Write(Utf8JsonWriter writer, ICoreSerializable value, JsonSerializerOptions options)
+    {
+        var parentContext = ThreadLocalSerializationContext.Current;
+        if (value is CoreObject { Uri: not null } coreObj && parentContext != null)
+        {
+            JsonSerializationContext.SerializeObjectFile(coreObj, parentContext).WriteTo(writer, options);
+            return;
+        }
+
+        JsonObject obj = CoreSerializer.SerializeToJsonObject(value);
+        obj.WriteTo(writer, options);
+    }
+}
