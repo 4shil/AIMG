@@ -94,3 +94,52 @@ internal sealed class ExportMediaProviders : IDisposable
             () => Release(ref _renderer),
             _sampleProgress.Dispose,
             _frameProgress.Dispose);
+    }
+
+    // Each step runs even when an earlier one throws, as nested finally blocks would, and the last exception is thrown.
+    private static void DisposeInOrder(params ReadOnlySpan<Action> steps)
+    {
+        ExceptionDispatchInfo? last = null;
+        foreach (Action step in steps)
+        {
+            try
+            {
+                step();
+            }
+            catch (Exception ex)
+            {
+                last = ExceptionDispatchInfo.Capture(ex);
+            }
+        }
+
+        last?.Throw();
+    }
+
+    private static void Release<T>(ref T? disposable)
+        where T : class, IDisposable
+    {
+        disposable?.Dispose();
+        disposable = null;
+    }
+
+    private sealed class DisabledMediaProvider : IFrameProvider, ISampleProvider
+    {
+        public static DisabledMediaProvider Instance { get; } = new();
+
+        public long FrameCount => 0;
+
+        public Rational FrameRate => new(0, 1);
+
+        public long SampleCount => 0;
+
+        public long SampleRate => 0;
+
+        public ValueTask<Bitmap?> ReadNextFrame() => ValueTask.FromResult<Bitmap?>(null);
+
+        public ValueTask<AudioBuffer?> ReadNextSamples(int length) => ValueTask.FromResult<AudioBuffer?>(null);
+
+        public void Dispose()
+        {
+        }
+    }
+}

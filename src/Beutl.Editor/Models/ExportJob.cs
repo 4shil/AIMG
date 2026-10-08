@@ -68,3 +68,38 @@ internal sealed class ExportJob(Scene scene, FontManager fonts, DecoderRegistry 
         using var providers = ExportMediaProviders.Create(
             Scene,
             fonts,
+            videoEnabled,
+            audioEnabled,
+            RenderScale,
+            FrameRate,
+            SampleRate,
+            controller.AudioSettings.GetChannelLayout(),
+            decoders,
+            OnFrameRendered,
+            controller.PreferredSdrFrameColorSpace);
+
+        using (ObserveProgress?.Invoke(providers, controller))
+        {
+            await controller.Encode(providers.FrameProvider, providers.SampleProvider, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        AfterEncode?.Invoke(controller, output.TemporaryPath);
+        IReadOnlyList<string> published = output.Commit(controller.OutputFiles, cancellationToken);
+        return new ExportJobResult(
+            controller,
+            published,
+            videoEnabled,
+            audioEnabled,
+            providers.FrameProvider.FrameCount,
+            providers.SampleProvider.SampleCount);
+    }
+}
+
+internal sealed record ExportJobResult(
+    EncodingController Controller,
+    IReadOnlyList<string> PublishedFiles,
+    bool VideoEnabled,
+    bool AudioEnabled,
+    long FrameCount,
+    long SampleCount);
