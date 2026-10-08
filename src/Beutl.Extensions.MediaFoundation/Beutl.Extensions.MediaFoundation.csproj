@@ -38,3 +38,23 @@
 
   <Choose>
     <When Condition="'$(MFBuildIn)'=='True'">
+      <PropertyGroup>
+        <AssemblyName>Beutl.Embedding.MediaFoundation</AssemblyName>
+        <PackageId>Beutl.Embedding.MediaFoundation</PackageId>
+        <Title>Beutl.Embedding.MediaFoundation</Title>
+      </PropertyGroup>
+    </When>
+    <Otherwise>
+      <PropertyGroup>
+        <AssemblyName>Beutl.Extensions.MediaFoundation</AssemblyName>
+        <PackageId>Beutl.Extensions.MediaFoundation</PackageId>
+        <Title>Beutl.Extensions.MediaFoundation</Title>
+        <SideloadOutput>true</SideloadOutput>
+      </PropertyGroup>
+    </Otherwise>
+  </Choose>
+
+  <!-- Sideload output layout; see build/props/SideloadOutput.props. -->
+  <Import Project="$(RootDirectory)build\props\SideloadOutput.props" />
+
+</Project>

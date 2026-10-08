@@ -56,3 +56,33 @@
     </Exec>
 
     <Copy SourceFiles="$(SwiftBuildOutputDir)/$(SwiftDylibName)"
+          DestinationFolder="$(SwiftRuntimesRoot)/osx-arm64/native"
+          SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(SwiftBuildOutputDir)/$(SwiftDylibName)"
+          DestinationFolder="$(SwiftRuntimesRoot)/osx-x64/native"
+          SkipUnchangedFiles="true" />
+
+    <!-- CI compares the sources and these copies with the record, so the record is written with them. -->
+    <Exec Command="python3 &quot;$(MSBuildThisFileDirectory)../../../build/avf_build_record.py&quot; --write"
+          IgnoreStandardErrorWarningFormat="true" />
+  </Target>
+
+  <!-- Post-build copy of the dylibs into this project's $(OutDir). The owning project needs it on macOS
+       because GetCopyToOutputDirectoryItems can skip dylibs BuildSwiftDylib just regenerated. Consumers
+       that ProjectReference the AVF assembly opt in with CopyBeutlAVFDylibsToOutput, since
+       ProjectReferences don't copy native runtimes/<rid>/native assets; BuildSwiftDylib does nothing there.
+       The '$(TargetFramework)' != '' guard keeps this off the outer (dispatch) pass of a multi-targeting
+       build (e.g. src/Beutl), where OutDir is empty and the copy would land in the project source directory. -->
+  <Target Name="CopyBeutlAVFDylibsToConsumerOutput"
+          AfterTargets="Build"
+          DependsOnTargets="BuildSwiftDylib"
+          Condition="'$(TargetFramework)' != '' and (('$(BeutlAVFOwnsSwiftBuild)' == 'true' and '$([MSBuild]::IsOSPlatform(OSX))' == 'true') or '$(CopyBeutlAVFDylibsToOutput)' == 'true')">
+    <ItemGroup>
+      <_BeutlAVFDylib Include="$(SwiftRuntimesRoot)/**/*.dylib" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_BeutlAVFDylib)"
+          DestinationFiles="@(_BeutlAVFDylib->'$(OutDir)runtimes/%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+  </Target>
+
+</Project>

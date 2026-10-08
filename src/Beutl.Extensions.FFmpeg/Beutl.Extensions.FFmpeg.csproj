@@ -30,3 +30,20 @@
     <ProjectReference Include="..\..\src\Beutl.Extensibility\Beutl.Extensibility.csproj" />
     <ProjectReference Include="..\..\src\Beutl.Controls\Beutl.Controls.csproj" />
     <ProjectReference Include="..\..\src\Beutl.ProjectSystem\Beutl.ProjectSystem.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.FFmpegIpc\Beutl.FFmpegIpc.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Beutl.UnitTests" />
+    <InternalsVisibleTo Include="Beutl.HeadlessUITests" />
+    <InternalsVisibleTo Include="Beutl.FFmpegIpc.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Update="Properties\Strings.resx" />
+    <EmbeddedResource Include="Properties\askpass.js">
+      <LogicalName>askpass.js</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+
+</Project>
