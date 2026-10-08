@@ -40,3 +40,25 @@
 /// WAV file and the WebVTT cues of its text, and a clip shows the captions in sync with the voice.
 /// </para>
 /// </remarks>
+public abstract class McpToolExtension : Extension
+{
+    public abstract IReadOnlyList<McpToolDefinition> Tools { get; }
+
+    /// <summary>
+    /// One line, written for the agent, that says what this extension can make with its tools, for example
+    /// "Synthesizes speech with the installed voices and writes WAV audio and WebVTT cue timings".
+    /// </summary>
+    /// <remarks>
+    /// <c>get_started</c> lists the line beside the names of this extension's tools, so that an agent learns what the
+    /// extension is for before it reads the tool list. <see langword="null"/> or blank lists the tool names only.
+    /// Return the same text on every read without touching UI state, as for <see cref="Tools"/>.
+    /// </remarks>
+    public virtual string? Capabilities => null;
+
+    /// <summary>Runs the tool named by <see cref="McpToolCall.Name"/>.</summary>
+    /// <remarks>
+    /// Report failures that the agent can act on with <see cref="McpToolResult.Error(string)"/>.
+    /// An exception is reported to the agent as a failed call with the exception message.
+    /// </remarks>
+    public abstract ValueTask<McpToolResult> InvokeAsync(McpToolCall call, CancellationToken cancellationToken);
+}

@@ -55,3 +55,32 @@ public sealed class McpToolDefinition
 
     public JsonElement InputSchema { get; }
 
+    /// <summary>A human-readable name that clients may show instead of <see cref="Name"/>.</summary>
+    public string? Title { get; init; }
+
+    /// <summary>Whether the tool leaves the project, files, and other state unchanged.</summary>
+    public bool? ReadOnlyHint { get; init; }
+
+    /// <summary>Whether the tool may delete or overwrite existing data.</summary>
+    public bool? DestructiveHint { get; init; }
+
+    /// <summary>Whether repeating a call with the same arguments has no further effect.</summary>
+    public bool? IdempotentHint { get; init; }
+
+    /// <summary>Whether the tool reaches services or data outside Beutl, such as the network.</summary>
+    public bool? OpenWorldHint { get; init; }
+
+    private static bool IsValidName(string? name)
+    {
+        if (string.IsNullOrEmpty(name) || name.Length > MaxNameLength)
+            return false;
+
+        foreach (char c in name)
+        {
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-' or '.'))
+                return false;
+        }
+
+        return true;
+    }
+}
