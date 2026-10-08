@@ -175,3 +175,92 @@ public partial class ModelSource
             if (float.IsFinite(vertical) && vertical is >= 1f and <= 179f)
                 fieldOfView = vertical;
 
+            float? orthographicWidth = camera->MOrthographicWidth > 0f
+                ? camera->MOrthographicWidth * 2f
+                : null;
+            return new ModelCamera(
+                name, position, direction, up, fieldOfView, orthographicWidth,
+                camera->MClipPlaneNear, camera->MClipPlaneFar);
+        }
+
+        private ModelLight? ReadLight(AssimpLight* light, Node* node, string? name, Matrix4x4 matrix)
+        {
+            LightType? type = light->MType switch
+            {
+                LightSourceType.Directional => LightType.Directional,
+                LightSourceType.Point => LightType.Point,
+                LightSourceType.Spot => LightType.Spot,
+                _ => null,
+            };
+            if (type is null) return null;
+
+            Vector3 position = Vector3.Transform(CoordinateSystem3D.FromYUp(light->MPosition), matrix);
+            Vector3 direction = NormalizeOrKeep(
+                Vector3.TransformNormal(CoordinateSystem3D.FromYUp(light->MDirection), matrix));
+
+            float inner = light->MAngleInnerCone * (180f / MathF.PI);
+            float outer = light->MAngleOuterCone * (180f / MathF.PI);
+            if (!_isGltf)
+            {
+                inner *= 0.5f;
+                outer *= 0.5f;
+            }
+
+            outer = MathF.Max(MathF.Min(outer, 90f), inner);
+
+            float? range = null;
+            if (TryGetMetadata(node->MMetaData, "PBR_LightRange", MetadataType.Float, out MetadataEntry rangeEntry)
+                && rangeEntry.MData != null)
+            {
+                float value = *(float*)rangeEntry.MData;
+                if (float.IsFinite(value)) range = value;
+            }
+
+            return new ModelLight(
+                name,
+                type.Value,
+                position,
+                direction,
+                new Vector3(light->MColorDiffuse.X, light->MColorDiffuse.Y, light->MColorDiffuse.Z),
+                new Vector3(light->MAttenuationConstant, light->MAttenuationLinear, light->MAttenuationQuadratic),
+                inner,
+                outer,
+                range);
+        }
+
+        private static bool TryGetGltfLightIndex(Node* node, out ulong index)
+        {
+            index = 0;
+            if (!TryGetMetadata(node->MMetaData, "extensions", MetadataType.Aimetadata, out MetadataEntry entry)
+                || entry.MData == null)
+                return false;
+            if (!TryGetMetadata((Metadata*)entry.MData, "KHR_lights_punctual", MetadataType.Aimetadata, out entry)
+                || entry.MData == null)
+                return false;
+            if (!TryGetMetadata((Metadata*)entry.MData, "light", MetadataType.Uint64, out entry)
+                || entry.MData == null)
+                return false;
+
+            index = *(ulong*)entry.MData;
+            return true;
+        }
+
+        private static bool TryGetMetadata(Metadata* metadata, string key, MetadataType type, out MetadataEntry entry)
+        {
+            if (metadata != null)
+            {
+                for (uint i = 0; i < metadata->MNumProperties; i++)
+                {
+                    if (metadata->MValues[i].MType == type && metadata->MKeys[i].AsString == key)
+                    {
+                        entry = metadata->MValues[i];
+                        return true;
+                    }
+                }
+            }
+
+            entry = default;
+            return false;
+        }
+    }
+}

@@ -480,3 +480,244 @@ public partial class ModelSource : EngineObject, IFileSource
         for (int i = 0; i < _meshes.Count; i++)
         {
             string node = _meshes[i].Node;
+            int count = counts[node] = counts.GetValueOrDefault(node) + 1;
+            _meshes[i] = _meshes[i] with { Node = $"{node}#{count}" };
+        }
+    }
+
+    // Assimp puts the pivots of an FBX node into a chain of nodes above it. Its option to merge them turns the
+    // post-rotation the wrong way.
+    private static unsafe bool IsFbxPivot(Node* node)
+        => node->MNumMeshes == 0 && node->MNumChildren == 1
+            && node->MName.AsString.Contains(FbxPivotName, StringComparison.Ordinal);
+
+    /// <param name="parentPath">The names of the nodes above, or null for the root.</param>
+    /// <param name="parentMatrix">The exact matrix from the parent's space to the model's.</param>
+    /// <param name="parentComposed">The matrix the objects made from the parents will have.</param>
+    /// <param name="expressible">Cleared when an object could not put a mesh where the file has it.</param>
+    private unsafe NodeSourceInfo ReadNode(
+        Node* node, Scene* scene, ModelSceneItemReader sceneItems, string path, string? parentPath, bool parentMirrored,
+        Matrix4x4 parentMatrix, Matrix4x4 parentComposed, ref bool expressible)
+    {
+        bool isRoot = parentPath == null;
+        Matrix4x4 file = Matrix4x4.Transpose(node->MTransformation);
+        List<ChainNode> chain = [new(node->MName.AsString, DecomposeRest(file))];
+        while (IsFbxPivot(node))
+        {
+            node = node->MChildren[0];
+            Matrix4x4 inner = Matrix4x4.Transpose(node->MTransformation);
+            chain.Insert(0, new(node->MName.AsString, DecomposeRest(inner)));
+            file = inner * file;
+        }
+
+        string rawName = node->MName.AsString;
+        string? name = rawName;
+        if (IsGeneratedName(name, path, isRoot)) name = null;
+        string nodePath = $"{parentPath}/{name}";
+
+        Matrix4x4 local = s_fromYUp * file * (isRoot ? _toYUp : Matrix4x4.Identity) * s_fromYUp;
+        // One-sided materials show the wrong side of a mirrored object, so the vertices are mirrored instead. That
+        // also mirrors the space of the children.
+        bool mirrored = parentMirrored ^ (local.GetDeterminant() < 0);
+        if (parentMirrored) local *= s_mirror;
+        if (mirrored) local = s_mirror * local;
+
+        Vector3 position = default, rotation = default, scale = default;
+        // Matches no matrix, so a mesh below a node that cannot be decomposed is never in its place.
+        Matrix4x4 composed = default;
+        if (local.GetDeterminant() > 0 && Matrix4x4.Decompose(local, out scale, out Quaternion orientation, out position))
+        {
+            position = RoundNearInteger(position, toZero: true);
+            rotation = RoundNearInteger(
+                Viewport3DTransformMath.QuaternionToEulerDegrees(orientation, Vector3.Zero), toZero: true);
+            scale = RoundNearInteger(scale, toZero: false);
+            composed = Object3D.ComposeMatrix(position, rotation, scale) * parentComposed;
+        }
+
+        Matrix4x4 matrix = local * parentMatrix;
+        sceneItems.ReadNodeItems(node, rawName, name, mirrored ? s_mirror * matrix : matrix, _cameras, _lights);
+        var meshIndices = ImmutableArray.CreateBuilder<int>((int)node->MNumMeshes);
+        for (uint i = 0; i < node->MNumMeshes; i++)
+        {
+            expressible &= IsClose(composed, matrix);
+            meshIndices.Add(_meshes.Count);
+            _meshes.Add((ReadMesh(scene->MMeshes[node->MMeshes[i]], mirrored), matrix, nodePath));
+        }
+
+        var children = ImmutableArray.CreateBuilder<ModelNode>((int)node->MNumChildren);
+        var childInfos = ImmutableArray.CreateBuilder<NodeSourceInfo>((int)node->MNumChildren);
+        for (uint i = 0; i < node->MNumChildren; i++)
+        {
+            NodeSourceInfo child = ReadNode(
+                node->MChildren[i], scene, sceneItems, path, nodePath, mirrored, matrix, composed, ref expressible);
+            children.Add(child.Node);
+            childInfos.Add(child);
+        }
+
+        var result = new ModelNode(
+            name, position, rotation, scale, meshIndices.MoveToImmutable(), children.MoveToImmutable());
+        bool hasMeshBelow = node->MNumMeshes > 0 || childInfos.Any(child => child.HasMeshBelow);
+        return new NodeSourceInfo(
+            result, [.. chain], parentMirrored, mirrored, isRoot, hasMeshBelow, childInfos.MoveToImmutable());
+    }
+
+    private static Vector3 RoundNearInteger(Vector3 value, bool toZero)
+    {
+        return new Vector3(Round(value.X), Round(value.Y), Round(value.Z));
+
+        float Round(float component)
+        {
+            float rounded = MathF.Round(component);
+            if (MathF.Abs(component - rounded) >= 1e-5f) return component;
+            return rounded != 0 ? rounded : toZero ? 0 : component;
+        }
+    }
+
+    // Relative to the size of the matrix, so that small units are held to the same standard.
+    private static bool IsClose(in Matrix4x4 actual, in Matrix4x4 expected)
+    {
+        const float tolerance = 2e-4f;
+        float size = 0;
+        float difference = 0;
+        for (int row = 0; row < 3; row++)
+        {
+            for (int column = 0; column < 3; column++)
+            {
+                size = MathF.Max(size, MathF.Abs(expected[row, column]));
+                difference = MathF.Max(difference, MathF.Abs(actual[row, column] - expected[row, column]));
+            }
+        }
+
+        Vector3 distance = Vector3.Abs(actual.Translation - expected.Translation);
+        Vector3 reach = Vector3.Abs(expected.Translation);
+        return actual.M44 == 1
+            && difference <= tolerance * size
+            && MathF.Max(distance.X, MathF.Max(distance.Y, distance.Z))
+                <= tolerance * MathF.Max(size, MathF.Max(reach.X, MathF.Max(reach.Y, reach.Z)));
+    }
+
+    private static MeshData BakeMesh(MeshData local, Matrix4x4 matrix)
+    {
+        // The inverse transpose up to its length, which also exists when an axis is scaled to nothing.
+        var x = new Vector3(matrix.M11, matrix.M12, matrix.M13);
+        var y = new Vector3(matrix.M21, matrix.M22, matrix.M23);
+        var z = new Vector3(matrix.M31, matrix.M32, matrix.M33);
+        Vector3 normalX = Vector3.Cross(y, z);
+        Vector3 normalY = Vector3.Cross(z, x);
+        Vector3 normalZ = Vector3.Cross(x, y);
+        var vertices = ImmutableArray.CreateBuilder<Vertex3D>(local.Vertices.Length);
+        foreach (Vertex3D vertex in local.Vertices)
+        {
+            Vector3 tangent = NormalizeOrKeep(Vector3.TransformNormal(
+                new Vector3(vertex.Tangent.X, vertex.Tangent.Y, vertex.Tangent.Z), matrix));
+            Vector3 normal = (vertex.Normal.X * normalX) + (vertex.Normal.Y * normalY) + (vertex.Normal.Z * normalZ);
+            vertices.Add(new Vertex3D(
+                Vector3.Transform(vertex.Position, matrix),
+                NormalizeOrKeep(normal),
+                vertex.TexCoord,
+                new Vector4(tangent, vertex.Tangent.W)));
+        }
+
+        return local with { Vertices = vertices.MoveToImmutable() };
+    }
+
+    private static Vector3 NormalizeOrKeep(Vector3 value)
+    {
+        float length = value.Length();
+        return length > 0 ? value / length : value;
+    }
+
+    private static unsafe MeshData ReadMesh(Silk.NET.Assimp.Mesh* mesh, bool mirrored)
+    {
+        var vertices = ImmutableArray.CreateBuilder<Vertex3D>(checked((int)mesh->MNumVertices));
+        for (uint i = 0; i < mesh->MNumVertices; i++)
+        {
+            Vertex3D vertex = ReadVertex(mesh, i);
+            if (mirrored)
+            {
+                vertex.Position.X = -vertex.Position.X;
+                vertex.Normal.X = -vertex.Normal.X;
+                vertex.Tangent.X = -vertex.Tangent.X;
+                vertex.Tangent.W = -vertex.Tangent.W;
+            }
+
+            vertices.Add(vertex);
+        }
+
+        var indices = ImmutableArray.CreateBuilder<uint>();
+        for (uint i = 0; i < mesh->MNumFaces; i++)
+        {
+            Face face = mesh->MFaces[i];
+            for (uint j = 0; j < face.MNumIndices; j++)
+                indices.Add(face.MIndices[mirrored ? face.MNumIndices - 1 - j : j]);
+        }
+
+        AssimpString name = mesh->MName;
+        return new MeshData(
+            vertices.MoveToImmutable(),
+            indices.ToImmutable(),
+            (int)mesh->MMaterialIndex,
+            name.Length > 0 ? name.AsString : null);
+    }
+
+    /// <summary>Reads vertex <paramref name="index"/> of <paramref name="mesh"/> into Beutl's Y-down space.</summary>
+    private static unsafe Vertex3D ReadVertex(Silk.NET.Assimp.Mesh* mesh, uint index)
+    {
+        var position = new Vector3(
+            mesh->MVertices[index].X,
+            mesh->MVertices[index].Y,
+            mesh->MVertices[index].Z);
+
+        var normal = mesh->MNormals != null
+            ? new Vector3(mesh->MNormals[index].X, mesh->MNormals[index].Y, mesh->MNormals[index].Z)
+            : Vector3.UnitY;
+
+        var texCoord = Vector2.Zero;
+        if (mesh->MTextureCoords[0] != null)
+        {
+            texCoord = new Vector2(
+                mesh->MTextureCoords[0][index].X,
+                mesh->MTextureCoords[0][index].Y);
+        }
+
+        var tangent = new Vector4(1, 0, 0, 1);
+        if (mesh->MTangents != null && mesh->MBitangents != null)
+        {
+            var t = new Vector3(
+                mesh->MTangents[index].X,
+                mesh->MTangents[index].Y,
+                mesh->MTangents[index].Z);
+            var b = new Vector3(
+                mesh->MBitangents[index].X,
+                mesh->MBitangents[index].Y,
+                mesh->MBitangents[index].Z);
+
+            // Calculate handedness
+            float handedness = Vector3.Dot(Vector3.Cross(normal, t), b) < 0 ? -1f : 1f;
+            tangent = new Vector4(t, handedness);
+        }
+
+        return CoordinateSystem3D.FromYUp(new Vertex3D(position, normal, texCoord, tangent));
+    }
+
+    // Whether Assimp made the name up because the file has none.
+    private static bool IsGeneratedName(string? name, string? path, bool isRoot)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return true;
+
+        return Path.GetExtension(path)?.ToLowerInvariant() switch
+        {
+            ".gltf" or ".glb" => (isRoot && name == "ROOT") || GltfIdPattern().IsMatch(name),
+            ".obj" => name == "defaultobject" || (isRoot && name == Path.GetFileName(path)),
+            ".3ds" => name == "<3DSDummyRoot>" || name.StartsWith("3DSMesh_", StringComparison.Ordinal),
+            ".fbx" => (isRoot && name == "RootNode") || name.Contains(FbxPivotName, StringComparison.Ordinal),
+            // The root is the scene of the file, not one of its nodes.
+            ".dae" => isRoot,
+            _ => false,
+        };
+    }
+
+    [GeneratedRegex(@"^(nodes|meshes)\[\d+\](-\d+)?$")]
+    private static partial Regex GltfIdPattern();
+}

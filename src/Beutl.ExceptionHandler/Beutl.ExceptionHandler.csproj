@@ -27,3 +27,18 @@
     <PackageReference Include="SkiaSharp.NativeAssets.Linux" />
     <PackageReference Include="Tmds.DBus.Protocol" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Beutl.Core\BeutlEnvironment.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Beutl.Controls\Styling\UiFonts.cs" Link="Styling\UiFonts.cs" />
+    <Compile Include="..\Beutl.Controls\Styling\VariableFontCollection.cs" Link="Styling\VariableFontCollection.cs" />
+    <Compile Include="..\Beutl.Engine\Media\Font\BundledFontCatalog.cs" Link="Styling\BundledFontCatalog.cs" />
+    <Compile Include="..\Beutl.Controls\Styling\UiFontFamilyExtension.cs" Link="Styling\UiFontFamilyExtension.cs" />
+    <AvaloniaResource Include="..\Beutl.Controls\Styling\Fonts.axaml" Link="Styling\Fonts.axaml" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The UI fonts UiFonts names; the app's own copy when published next to it. -->
+    <ProjectReference Include="..\Beutl.BundledFonts\Beutl.BundledFonts.csproj" />
+  </ItemGroup>
+</Project>
