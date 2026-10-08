@@ -359,3 +359,184 @@ public static partial class CoreSerializer
                 return reader.GetString();
             }
         }
+
+        value = default;
+        return null;
+    }
+
+    private static void CopyReferencedStorageSources(
+        SuppressedStorageSource suppressed,
+        Uri rehomedUri,
+        string? authorizedRootPath,
+        bool restore = false)
+    {
+        if (suppressed.ReferencedStorageSources is not { Length: > 0 } referencedSources)
+        {
+            return;
+        }
+
+        if (suppressed.SourceRootPath is null)
+        {
+            throw new JsonException("Retained sidecars have no authorized source root.");
+        }
+
+        string destinationRoot = Path.TrimEndingDirectorySeparator(
+            FilePathComparison.ResolveCanonicalPath(
+                authorizedRootPath
+                ?? Path.GetDirectoryName(rehomedUri.LocalPath)
+                ?? throw new JsonException("Rehomed element has no destination directory.")));
+        var copies = new List<(SuppressedReferencedStorageSource Source, string Destination)>();
+        foreach (SuppressedReferencedStorageSource source in referencedSources)
+        {
+            string relativePath = authorizedRootPath is null
+                ? source.ElementRelativePath
+                : source.RelativePath;
+            if (Path.IsPathRooted(relativePath))
+            {
+                throw new JsonException($"Invalid retained sidecar path: {relativePath}");
+            }
+
+            string destination = Path.GetFullPath(Path.Combine(destinationRoot, relativePath));
+            string resolvedDestination = FilePathComparison.ResolveCanonicalPath(destination);
+            if (!FilePathComparison.IsSameOrDescendant(destinationRoot, resolvedDestination))
+            {
+                throw new JsonException($"Retained sidecar escapes the Save As root: {relativePath}");
+            }
+
+            copies.Add((source, destination));
+        }
+
+        foreach ((SuppressedReferencedStorageSource source, string destination) in copies)
+        {
+            if (!restore && File.Exists(destination))
+            {
+                EnsureExistingBytesMatch(destination, source.RawBytes);
+            }
+        }
+
+        foreach ((SuppressedReferencedStorageSource source, string destination) in copies)
+        {
+            if (restore)
+            {
+                // Undo restores files written by the completed repair as well as missing files.
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                WriteBytesAtomically(destination, source.RawBytes);
+            }
+            else
+            {
+                WriteBytesAtomicallyIfMatchingOrMissing(destination, source.RawBytes);
+            }
+        }
+    }
+
+    private static void WriteBytesAtomicallyIfMatchingOrMissing(string path, byte[] bytes)
+    {
+        if (File.Exists(path))
+        {
+            EnsureExistingBytesMatch(path, bytes);
+            return;
+        }
+
+        string? directory = Path.GetDirectoryName(path);
+        if (directory != null)
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        string tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var stream = StorageWriteTransaction.CreateTemporaryFile(tempPath, path))
+            {
+                stream.Write(bytes);
+                stream.Flush(flushToDisk: true);
+            }
+
+            try
+            {
+                StorageWriteTransaction.MoveIntoPlace(tempPath, path, overwrite: false);
+            }
+            catch (IOException) when (File.Exists(path))
+            {
+                EnsureExistingBytesMatch(path, bytes);
+            }
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(tempPath);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private static void EnsureExistingBytesMatch(string path, byte[] expectedBytes)
+    {
+        if (!File.ReadAllBytes(path).AsSpan().SequenceEqual(expectedBytes))
+        {
+            throw new IOException($"The retained sidecar destination already contains different data: '{path}'.");
+        }
+    }
+
+    private static void RestoreReinstatedBytes(SuppressedStorageSource suppressed, string path)
+    {
+        if (!suppressed.WasReinstated && File.Exists(path))
+        {
+            return;
+        }
+
+        if (!File.Exists(path)
+            || !File.ReadAllBytes(path).AsSpan().SequenceEqual(suppressed.RawBytes))
+        {
+            string? directory = Path.GetDirectoryName(path);
+            if (directory != null)
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            WriteBytesAtomically(path, suppressed.RawBytes);
+        }
+
+        ClearReinstatement(suppressed);
+    }
+
+    private static void ClearReinstatement(SuppressedStorageSource suppressed)
+    {
+        if (!suppressed.WasReinstated)
+        {
+            return;
+        }
+
+        suppressed.WasReinstated = false;
+        // A rolled-back save puts the replaced bytes back, so the record must still restore them.
+        StorageWriteTransaction.Current?.OnRollback(() => suppressed.WasReinstated = true);
+    }
+
+    private static void WriteBytesAtomically(string path, byte[] bytes)
+    {
+        string tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var stream = StorageWriteTransaction.CreateTemporaryFile(tempPath, path))
+            {
+                stream.Write(bytes);
+                stream.Flush(flushToDisk: true);
+            }
+
+            StorageWriteTransaction.MoveIntoPlace(tempPath, path, overwrite: true);
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(tempPath);
+            }
+            catch
+            {
+            }
+        }
+    }
+}

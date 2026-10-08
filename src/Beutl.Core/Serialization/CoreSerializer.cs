@@ -335,3 +335,172 @@ public static partial class CoreSerializer
         using var stream = UriHelper.ResolveStream(uri);
         JsonObject jsonObject = ParseStoredObject(stream, uri);
         StoredVersion version = TakeVersionFields(jsonObject, uri);
+        ReadTimeTypesOfEarlierVersions(jsonObject, version);
+
+        // 互換性処理
+        // 1.x で作成されたファイルでは一部のオブジェクトに $type が付与されないため、
+        // 期待される型に基づいてディスクリミネータを補完する。
+        AddLegacyTypeDiscriminator(jsonObject, type);
+
+        bool hasDiscriminator = jsonObject.ContainsKey("$type");
+        Type? actualType = hasDiscriminator
+            ? jsonObject.GetDiscriminator()
+            : ResolveActualType(jsonObject, type);
+        if (hasDiscriminator
+            && actualType == null
+            && FallbackDeserializationHelper.TryCreateFallback(type, null, jsonObject) is { } unknownTypeFallback)
+        {
+            ((IFallback)unknownTypeFallback).Reason = FallbackReason.TypeNotFound;
+            return Adopt(unknownTypeFallback);
+        }
+
+        if (actualType == null)
+        {
+            throw new InvalidOperationException("Discriminator not found in JSON object.");
+        }
+
+        if (!type.IsAssignableFrom(actualType))
+        {
+            // Reject before instantiating: deserializing the declared type first would run its own
+            // load side effects (e.g. a Scene declared in a .belm globs and reopens element files).
+            var exception = new InvalidCastException(
+                $"Discriminator type '{actualType}' is not assignable to the expected type '{type}'.");
+            if (FallbackDeserializationHelper.TryCreateFallback(
+                    type,
+                    actualType,
+                    jsonObject,
+                    exception) is { } incompatibleTypeFallback)
+            {
+                return Adopt(incompatibleTypeFallback);
+            }
+
+            throw exception;
+        }
+
+        try
+        {
+            var obj = Activator.CreateInstance(actualType) as ICoreSerializable
+                      ?? throw new InvalidOperationException($"Could not create instance of type {actualType.FullName}.");
+
+            RecordRead(obj, version, uri);
+            PopulateFromStorage(obj, type, jsonObject, uri);
+            MarkFallbackInstance(obj);
+            return obj;
+        }
+        catch (Exception ex) when (FallbackDeserializationHelper.TryCreateFallback(
+            type, actualType, jsonObject, ex) is { } fallback)
+        {
+            return Adopt(fallback);
+        }
+
+        // A fallback stands in for the object the file holds, so it takes the file's Uri and version fields.
+        ICoreSerializable Adopt(ICoreSerializable fallback)
+        {
+            if (fallback is CoreObject coreObject)
+            {
+                coreObject.Uri = uri;
+            }
+
+            RecordRead(fallback, version, uri);
+            return fallback;
+        }
+    }
+
+    public static void PopulateFromUri<T>(T obj, Uri uri)
+        where T : ICoreSerializable
+    {
+        PopulateFromUri(obj, typeof(T), uri);
+    }
+
+    public static void PopulateFromUri(ICoreSerializable obj, Type type, Uri uri)
+    {
+        using var stream = UriHelper.ResolveStream(uri);
+        JsonObject jsonObject = ParseStoredObject(stream, uri);
+        StoredVersion version = TakeVersionFields(jsonObject, uri);
+        ReadTimeTypesOfEarlierVersions(jsonObject, version);
+        AddLegacyTypeDiscriminator(jsonObject, obj.GetType());
+        RecordRead(obj, version, uri);
+        PopulateFromStorage(obj, type, jsonObject, uri);
+    }
+
+    // The caller owns the stream, so the file stays open until the whole restore has finished.
+    private static JsonObject ParseStoredObject(Stream stream, Uri uri)
+    {
+        ReferencedStorageCapture.Record(uri);
+
+        var node = JsonNode.Parse(stream);
+        if (node is not JsonObject jsonObject) throw new JsonException();
+        return jsonObject;
+    }
+
+    private static void PopulateFromStorage(
+        ICoreSerializable obj,
+        Type type,
+        JsonObject json,
+        Uri uri)
+    {
+        if (obj is CoreObject coreObj)
+        {
+            coreObj.Uri = uri;
+        }
+
+        SharedMediaFolders.Scope sharedMediaFolders;
+        if (obj is Project openedProject)
+        {
+            if (SharedMediaFolders.Current is { } current)
+            {
+                openedProject.SharedMediaFolders = current;
+            }
+
+            sharedMediaFolders = openedProject.UseSharedMediaFolders();
+        }
+        else
+        {
+            sharedMediaFolders = FindProject(obj)?.UseSharedMediaFolders() ?? default;
+        }
+
+        var options = new CoreSerializerOptions { BaseUri = uri, Mode = CoreSerializationMode.Read };
+        // The files a project references are read while it is, and record it as their project. A file holds times as
+        // flicks, also when an agent's document, which holds them as seconds, is read around it and names the file.
+        using (sharedMediaFolders)
+        using (RootFileVersions.BeginReading(obj as Project))
+        using (ReadOnSceneFrameGrid(obj))
+        using (MediaTimeJsonConverter.ReadNumbersAsFlicks())
+        {
+            PopulateFromJsonObjectCore(obj, type, json, options, fromStorage: true);
+        }
+
+        if (obj is Project project)
+        {
+            DuplicateIds.Report(project, "load");
+        }
+    }
+
+    // A file read into a scene outside the read of the scene itself, such as an element reload, is read on its frame grid.
+    private static IDisposable? ReadOnSceneFrameGrid(ICoreSerializable obj)
+    {
+        if (obj is Project or IFrameRateSource || MediaTimeJsonConverter.ReadsOnFrameGrid)
+            return null;
+
+        IFrameRateSource? source = (obj as IHierarchical)?.FindHierarchicalParent<IFrameRateSource>();
+        return source is null ? null : MediaTimeJsonConverter.ReadOnFrameGrid(source.GetFrameRate());
+    }
+
+    private static void AddLegacyTypeDiscriminator(JsonObject json, Type type)
+    {
+        // Preserve present but invalid discriminators for unknown-type recovery.
+        if (json.ContainsKey("$type"))
+        {
+            return;
+        }
+
+        if (type == typeof(ProjectItem) || type.FullName == "Beutl.ProjectSystem.Scene")
+        {
+            json["$type"] = LegacyTypeNames.SceneDiscriminator;
+        }
+        else if (type.FullName == LegacyTypeNames.ElementFullName)
+        {
+            json["$type"] = LegacyTypeNames.ElementDiscriminator;
+        }
+    }
+}

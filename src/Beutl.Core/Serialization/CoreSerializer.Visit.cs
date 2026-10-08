@@ -93,3 +93,51 @@ public static partial class CoreSerializer
             {
                 foreach (JsonPropertyInfo property in contract.Properties)
                 {
+                    if (property.Get is not { } get) continue;
+                    object? child = get(value);
+                    if (property.ShouldSerialize?.Invoke(value, child) == false) continue;
+                    if (Walk(child, property.PropertyType, visit, property.Name, null, null, baseUri)) return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    private static bool ItemsMayHoldObjects(Type type)
+    {
+        type = Nullable.GetUnderlyingType(type) ?? type;
+        if (ChildObjects.MayHoldObjects(type)
+            || type.IsAssignableTo(typeof(ICoreSerializable))
+            || type.IsAssignableTo(typeof(IFileSource))
+            || type.IsAssignableTo(typeof(IReference))) return true;
+
+        JsonHelper.SerializerOptions.MakeReadOnly(populateMissingResolver: true);
+        return JsonHelper.SerializerOptions.GetTypeInfo(type).Kind != JsonTypeInfoKind.None;
+    }
+
+    internal sealed class VisitorContext(Type ownerType, Uri? baseUri) : ICoreSerializationContext
+    {
+        public Dictionary<string, (object? Value, Type Type)> Members { get; } = new(StringComparer.Ordinal);
+
+        public CoreSerializationMode Mode => CoreSerializationMode.Write | CoreSerializationMode.EmbedReferencedObjects;
+
+        public Uri? BaseUri => baseUri;
+
+        public Type OwnerType => ownerType;
+
+        public void SetValue<T>(string name, T? value)
+        {
+            if (value is Unit) Members.Remove(name);
+            else Members[name] = (value, typeof(T));
+        }
+
+        public bool Contains(string name) => Members.ContainsKey(name);
+
+        public T? GetValue<T>(string name) => throw new InvalidOperationException("A serialization visitor cannot read values.");
+
+        public void Populate(string name, ICoreSerializable obj) => throw new InvalidOperationException("A serialization visitor cannot populate objects.");
+
+        public void Resolve(Guid id, Action<ICoreSerializable> callback) => throw new InvalidOperationException("A serialization visitor cannot resolve references.");
+    }
+}
