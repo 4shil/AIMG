@@ -86,3 +86,48 @@ public partial class JsonSerializationContext
         if (fallback.SavesItsMembers() && KeepsUnknownMembers)
         {
             if (json.TryGetPropertyValue("$type", out JsonNode? type))
+            {
+                _json["$type"] = type?.DeepClone();
+            }
+        }
+        else
+        {
+            SetJsonObject(json);
+        }
+    }
+
+    // Writes the unknown members obj kept back into this context's JSON, after obj wrote its own members. A
+    // member obj wrote itself wins.
+    internal void WriteUnknownMembers(ICoreSerializable obj)
+    {
+        if (obj is not CoreObject { UnknownMembers: { } unknown } || !KeepsUnknownMembers) return;
+
+        foreach ((string key, JsonNode? node) in unknown)
+        {
+            if (!_json.ContainsKey(key))
+            {
+                _json[key] = node?.DeepClone();
+            }
+        }
+    }
+
+    // Keys that are never members: discriminators and the other metadata keys that start with '$', the legacy
+    // "@type", the Uri an embedded reference carries, and the version fields of a root file, which the load
+    // gate takes out before an object reads the file (see FileFormat).
+    internal static bool IsReservedKey(string key)
+    {
+        return key.StartsWith('$')
+               || key is "@type" or "Uri" or FileFormat.AppVersionKey or FileFormat.MinAppVersionKey;
+    }
+
+    private static bool IsDroppedMember(Type type, string key)
+    {
+        string[] dropped = s_droppedMembers.GetValue(type, static t => t
+            .GetCustomAttributes(typeof(DroppedMembersAttribute), inherit: true)
+            .Cast<DroppedMembersAttribute>()
+            .SelectMany(static attribute => attribute.Names)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray());
+        return Array.IndexOf(dropped, key) >= 0;
+    }
+}

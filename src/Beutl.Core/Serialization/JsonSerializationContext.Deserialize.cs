@@ -136,3 +136,72 @@ public partial class JsonSerializationContext
         foreach (JsonNode? item in jarray)
         {
             if (item == null)
+            {
+                output.Add(DefaultValueHelpers.GetDefault(elementType));
+            }
+            else
+            {
+                output.Add(Deserialize(item, elementType, parent));
+            }
+        }
+    }
+
+    private static object? DeserializeValue(
+        JsonValue jsonValue, Type baseType, ICoreSerializationContext? parent)
+    {
+        if (jsonValue.TryGetValue(out Guid id) && baseType.IsAssignableTo(typeof(IReference)))
+        {
+            return Activator.CreateInstance(baseType, id);
+        }
+
+        // 外部ファイル参照の ICoreSerializable の場合
+        // IFileSourceを実装している場合はJsonConverterで処理されるのでここでは処理しない
+        if (jsonValue.TryGetValue(out string? uriString)
+            && typeof(ICoreSerializable).IsAssignableFrom(baseType)
+            && !typeof(IFileSource).IsAssignableFrom(baseType))
+        {
+            return DeserializeObjectFile(uriString, baseType, parent);
+        }
+
+        return DeserializeWithJsonSerializer(jsonValue, baseType);
+    }
+
+    private static object DeserializeObjectFile(
+        string? uriString, Type type, ICoreSerializationContext? parent)
+    {
+        Uri uri = UriHelper.ResolvePersistedReference(uriString, parent?.BaseUri);
+        return CoreSerializer.RestoreFromUri(uri, type);
+    }
+
+    public T? GetValue<T>(string name)
+    {
+        var value = GetValueCore(name, typeof(T), useOptionalDefault: true);
+        return value is T t ? t : default;
+    }
+
+    public object? GetValue(string name, Type type)
+    {
+        return GetValueCore(name, type, useOptionalDefault: false);
+    }
+
+    private object? GetValueCore(string name, Type type, bool useOptionalDefault)
+    {
+        MarkRead(name);
+        // TにはOptional型が入る場合があるので、Jsonプロパティがnullの場合と存在しない場合で分ける
+        if (!_json.TryGetPropertyValue(name, out JsonNode? node))
+        {
+            return null;
+        }
+
+        if (node == null)
+        {
+            return useOptionalDefault
+                ? DefaultValueHelpers.GetDefaultOrOptional(type)
+                : null;
+        }
+
+        return TryGetPreservedValue(name, type, out object? preserved)
+            ? preserved
+            : Deserialize(node, type, this);
+    }
+}

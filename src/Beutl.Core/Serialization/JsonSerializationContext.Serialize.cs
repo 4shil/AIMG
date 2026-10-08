@@ -130,3 +130,70 @@ public partial class JsonSerializationContext
 
     private static JsonArray SerializeArray(
         IEnumerable enumerable, Type elementType, ICoreSerializationContext? parent)
+    {
+        var jarray = new JsonArray();
+
+        foreach (object? item in enumerable)
+        {
+            jarray.Add(Serialize(item, item.GetType(), elementType, parent));
+        }
+
+        return jarray;
+    }
+
+    internal static JsonNode SerializeObjectFile(CoreObject value, ICoreSerializationContext parent)
+    {
+        if (parent.Mode.HasFlag(CoreSerializationMode.SaveReferencedObjects))
+        {
+            CoreSerializer.StoreToUri(value, value.Uri!,
+                CoreSerializationMode.Write | CoreSerializationMode.SaveReferencedObjects);
+        }
+
+        Uri serializedUri = UriHelper.ToSerializedUri(value.Uri!, parent.BaseUri);
+
+        if (parent.Mode.HasFlag(CoreSerializationMode.EmbedReferencedObjects)
+            && CoreSerializer.SerializeEmbeddedReference(value, serializedUri, parent) is { } node)
+        {
+            return node;
+        }
+
+        return (JsonValue)UriHelper.ToPersistedReference(serializedUri);
+    }
+
+    public void SetValue<T>(string name, T? value)
+    {
+        SetValueCore(name, value, typeof(T));
+    }
+
+    public void SetValue(string name, object? value, Type type)
+    {
+        SetValueCore(name, value, type);
+    }
+
+    private void SetValueCore(string name, object? value, Type baseType)
+    {
+        if (value is Unit)
+        {
+            RemoveValue(name);
+            return;
+        }
+
+        if (value == null)
+        {
+            CaptureValue(name, value);
+            _json[name] = null;
+            return;
+        }
+
+        Type actualType = value.GetType();
+        using var objects = CapturedValues is not null ? new SerializedObjectCapture() : null;
+        _json[name] = Serialize(value, actualType, baseType, this);
+        CaptureValue(name, value, objects);
+    }
+
+    private void RemoveValue(string name)
+    {
+        CapturedValues?.Remove(name);
+        _json.Remove(name);
+    }
+}
