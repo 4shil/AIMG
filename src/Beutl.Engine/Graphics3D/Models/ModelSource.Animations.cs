@@ -237,3 +237,123 @@ public partial class ModelSource
             rotation = new Quaternion(rotation.X, -rotation.Y, -rotation.Z, rotation.W);
         if (info.ParentMirrored != info.Mirrored)
             scale.X = -scale.X;
+        return new NodeTransform(scale, Quaternion.Normalize(rotation), translation);
+    }
+
+    private static T Interpolate<T>((double Time, T Value)[] keys, double time, T rest, Func<T, T, float, T> interpolate)
+    {
+        if (keys.Length == 0) return rest;
+
+        int next = 0;
+        int end = keys.Length;
+        while (next < end)
+        {
+            int middle = (next + end) / 2;
+            if (keys[middle].Time < time) next = middle + 1;
+            else end = middle;
+        }
+
+        if (next == keys.Length) return keys[^1].Value;
+        if (next == 0 || keys[next].Time == time) return keys[next].Value;
+        (double Time, T Value) previous = keys[next - 1];
+        return interpolate(previous.Value, keys[next].Value,
+            (float)((time - previous.Time) / (keys[next].Time - previous.Time)));
+    }
+
+    /// <summary>
+    /// Finds key frames whose straight lines follow <paramref name="sample"/>, or none when it stays at
+    /// <paramref name="rest"/>.
+    /// </summary>
+    /// <param name="sample">The value at a time. Angles come back as the turn nearest to the given ones.</param>
+    private static ImmutableArray<ModelAnimationKey> FitTrack(
+        double[] times, Vector3 rest, float tolerance,
+        Func<Vector3, Vector3, float> difference, Func<double, Vector3, Vector3> sample)
+    {
+        // Both steps may add up to the tolerance. Between the keys of a baked animation there is little to add.
+        float addTolerance = tolerance * 0.25f;
+        float removeTolerance = tolerance * 0.75f;
+        var keys = new List<ModelAnimationKey> { new(times[0], sample(times[0], rest)) };
+        foreach (double time in times.AsSpan(1))
+            AddUntil(time);
+
+        if (keys.TrueForAll(key => Vector3.Distance(key.Value, keys[0].Value) <= tolerance))
+            return Single(keys[0]);
+
+        var kept = new SortedSet<int> { 0, keys.Count - 1 };
+        var ranges = new Stack<(int Start, int End)>([(0, keys.Count - 1)]);
+        while (ranges.TryPop(out (int Start, int End) range))
+        {
+            int farthest = 0;
+            float distance = removeTolerance;
+            for (int i = range.Start + 1; i < range.End; i++)
+            {
+                float current = difference(Between(keys[range.Start], keys[range.End], keys[i].Time), keys[i].Value);
+                if (current > distance) (farthest, distance) = (i, current);
+            }
+
+            if (farthest == 0) continue;
+            kept.Add(farthest);
+            ranges.Push((range.Start, farthest));
+            ranges.Push((farthest, range.End));
+        }
+
+        // The first and the last value are held anyway.
+        List<ModelAnimationKey> result = [.. kept.Select(index => keys[index])];
+        while (result.Count > 1 && result[0].Value == result[1].Value) result.RemoveAt(0);
+        while (result.Count > 1 && result[^1].Value == result[^2].Value) result.RemoveAt(result.Count - 1);
+        return result.Count == 1 ? Single(result[0]) : [.. result];
+
+        ImmutableArray<ModelAnimationKey> Single(ModelAnimationKey key)
+            => difference(key.Value, rest) <= tolerance ? [] : [key];
+
+        void AddUntil(double time)
+        {
+            ModelAnimationKey start = keys[^1];
+            var end = new ModelAnimationKey(time, sample(time, start.Value));
+            double length = time - start.Time;
+            double middle = start.Time + (length / 2);
+            // The middle of two very late times can round to one of them.
+            if (length > MinimumKeyDistance && middle > start.Time && middle < time
+                && !(IsStraight(0.25) && IsStraight(0.5) && IsStraight(0.75)))
+            {
+                AddUntil(middle);
+                AddUntil(time);
+            }
+            else
+            {
+                keys.Add(end);
+            }
+
+            bool IsStraight(double position)
+            {
+                double at = start.Time + (length * position);
+                Vector3 value = Between(start, end, at);
+                return difference(value, sample(at, value)) <= addTolerance;
+            }
+        }
+
+        static Vector3 Between(ModelAnimationKey start, ModelAnimationKey end, double time)
+            => Vector3.Lerp(start.Value, end.Value, (float)((time - start.Time) / (end.Time - start.Time)));
+    }
+
+    private static float AngleBetween(Vector3 eulerDegrees, Vector3 other)
+    {
+        Quaternion difference = Quaternion.Concatenate(
+            Viewport3DTransformMath.EulerDegreesToQuaternion(eulerDegrees),
+            Quaternion.Conjugate(Viewport3DTransformMath.EulerDegreesToQuaternion(other)));
+        // The arc cosine of W alone is too coarse for small angles.
+        float sine = new Vector3(difference.X, difference.Y, difference.Z).Length();
+        return 2f * MathF.Atan2(sine, MathF.Abs(difference.W)) * (180f / MathF.PI);
+    }
+
+    // An orientation has two sets of angles, apart from full turns. Past a pitch of 90 degrees the other one goes on.
+    private static Vector3 ToEulerDegrees(Quaternion rotation, Vector3 near)
+    {
+        Vector3 angles = Viewport3DTransformMath.QuaternionToEulerDegrees(rotation, near);
+        var other = new Vector3(
+            Viewport3DTransformMath.UnwrapAngleDegrees(180f - angles.X, near.X),
+            Viewport3DTransformMath.UnwrapAngleDegrees(angles.Y + 180f, near.Y),
+            Viewport3DTransformMath.UnwrapAngleDegrees(angles.Z + 180f, near.Z));
+        return Vector3.DistanceSquared(angles, near) <= Vector3.DistanceSquared(other, near) ? angles : other;
+    }
+}

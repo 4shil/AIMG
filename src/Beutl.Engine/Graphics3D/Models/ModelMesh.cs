@@ -42,3 +42,26 @@ public sealed partial class ModelMesh : Mesh
         SourceMeshIndex = context.GetValue<Optional<int>>(nameof(SourceMeshIndex)).GetValueOrDefault(-1);
         SourceNode = context.GetValue<string?>(nameof(SourceNode));
         IsLocal = context.GetValue<Optional<bool>>(nameof(IsLocal)).GetValueOrDefault(false);
+    }
+
+    public ModelMesh()
+    {
+        ScanProperties<ModelMesh>();
+    }
+
+    [Display(Name = nameof(GraphicsStrings.ModelMesh_Vertices), ResourceType = typeof(GraphicsStrings))]
+    public IExpressionProperty<ImmutableArray<Vertex3D>> Vertices { get; } = Property.CreateExpression<ImmutableArray<Vertex3D>>([]);
+
+    [Display(Name = nameof(GraphicsStrings.ModelMesh_Indices), ResourceType = typeof(GraphicsStrings))]
+    public IExpressionProperty<ImmutableArray<uint>> Indices { get; } = Property.CreateExpression<ImmutableArray<uint>>([]);
+
+    public partial class Resource
+    {
+        /// <inheritdoc />
+        public override void ApplyTo(out Vertex3D[] vertices, out uint[] indices)
+        {
+            vertices = [.. Vertices];
+            indices = [.. Indices];
+        }
+    }
+}
