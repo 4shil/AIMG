@@ -52,3 +52,30 @@ public interface IOutputExecutionController
 }
 
 public interface ISupportOutputPreset
+{
+    void Apply(JsonObject preset);
+
+    JsonObject ToPreset();
+}
+
+public abstract class OutputExtension : Extension
+{
+    /// <summary>Creates the control for one output profile.</summary>
+    /// <remarks>
+    /// The control must use <paramref name="execution"/> for start and cancellation requests. A new
+    /// control is requested for each profile and must not retain another profile's context or
+    /// controller.
+    /// </remarks>
+    public abstract bool TryCreateControl(
+        IEditorContext editorContext,
+        IOutputContext context,
+        IOutputExecutionController execution,
+        [NotNullWhen(true)] out Control? control);
+
+    /// <summary>Creates the serializable context for one output profile.</summary>
+    public abstract bool TryCreateContext(
+        IEditorContext editorContext,
+        [NotNullWhen(true)] out IOutputContext? context);
+
+    public abstract bool IsSupported(Type type);
+}

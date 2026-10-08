@@ -28,3 +28,18 @@ internal sealed class PropertyEditorRegistration
     public bool HasListItemControl { get; init; }
 
     // Set for a built-in editor used only in lists, such as a path segment's.
+    public bool IsListItemOnly { get; init; }
+
+    // The surfaces the editor shows on, or null for all: Register's where it has a control, RegisterGroup's in the panels.
+    public Func<PropertyEditorSurface, bool>? ShowsOn { get; init; }
+
+    public required PropertyEditorExtension Owner { get; init; }
+}
+
+// How specific a registration is; the host asks the most specific first.
+internal enum PropertyEditorTier
+{
+    Match,
+    Choices,
+    Type,
+}

@@ -59,3 +59,34 @@ public abstract class McpToolContent
     private protected McpToolContent()
     {
     }
+}
+
+public sealed class McpTextContent : McpToolContent
+{
+    public McpTextContent(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        Text = text;
+    }
+
+    public string Text { get; }
+}
+
+public sealed class McpImageContent : McpToolContent
+{
+    /// <param name="data">The encoded image bytes.</param>
+    /// <param name="mimeType">The image media type, such as <c>image/png</c>.</param>
+    public McpImageContent(ReadOnlyMemory<byte> data, string mimeType)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(mimeType);
+        if (data.IsEmpty)
+            throw new ArgumentException("Image data cannot be empty.", nameof(data));
+
+        Data = data.ToArray();
+        MimeType = mimeType;
+    }
+
+    public ReadOnlyMemory<byte> Data { get; }
+
+    public string MimeType { get; }
+}
