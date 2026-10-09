@@ -1,0 +1,47 @@
+diff --git a/include/c/gr_context.h b/include/c/gr_context.h
+index bbad64e..250009f 100644
+--- a/include/c/gr_context.h
++++ b/include/c/gr_context.h
+@@ -90,6 +90,10 @@ SK_C_API bool gr_backendtexture_has_mipmaps(const gr_backendtexture_t* texture);
+ SK_C_API gr_backend_t gr_backendtexture_get_backend(const gr_backendtexture_t* texture);
+ SK_C_API bool gr_backendtexture_get_gl_textureinfo(const gr_backendtexture_t* texture, gr_gl_textureinfo_t* glInfo);
+ 
++// Beutl's Vulkan hand-off uses the mutable state shared with SkSurfaces that wrap the texture.
++SK_C_API bool gr_beutl_backendtexture_get_vk_image_layout(const gr_backendtexture_t* texture, uint32_t* layout);
++SK_C_API void gr_beutl_backendtexture_set_vk_image_layout(gr_backendtexture_t* texture, uint32_t layout);
++
+ 
+ // GrBackendRenderTarget
+ 
+diff --git a/src/c/gr_context.cpp b/src/c/gr_context.cpp
+index ecbc161..92b37d7 100644
+--- a/src/c/gr_context.cpp
++++ b/src/c/gr_context.cpp
+@@ -322,6 +322,27 @@ bool gr_backendtexture_get_gl_textureinfo(const gr_backendtexture_t* texture, gr
+     return SK_ONLY_GPU(GrBackendTextures::GetGLTextureInfo(*AsGrBackendTexture(texture), AsGrGLTextureInfo(glInfo)), false);
+ }
+ 
++bool gr_beutl_backendtexture_get_vk_image_layout(const gr_backendtexture_t* texture, uint32_t* layout) {
++    if (!texture || !layout) {
++        return false;
++    }
++    SK_ONLY_VULKAN(
++        GrVkImageInfo info;
++        if (GrBackendTextures::GetVkImageInfo(*AsGrBackendTexture(texture), &info)) {
++            *layout = static_cast<uint32_t>(info.fImageLayout);
++            return true;
++        }
++    )
++    return false;
++}
++
++void gr_beutl_backendtexture_set_vk_image_layout(gr_backendtexture_t* texture, uint32_t layout) {
++    if (!texture) {
++        return;
++    }
++    SK_ONLY_VULKAN(GrBackendTextures::SetVkImageLayout(AsGrBackendTexture(texture), static_cast<VkImageLayout>(layout)));
++}
++
+ 
+ // GrBackendRenderTarget
+ 
