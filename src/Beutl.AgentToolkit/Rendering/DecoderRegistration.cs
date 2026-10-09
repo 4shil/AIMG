@@ -1,0 +1,35 @@
+﻿using Beutl.Extensions.AVFoundation.Decoding;
+using Beutl.Extensions.FFmpeg.Decoding;
+using Beutl.Html;
+using Beutl.Media.Decoding;
+using Beutl.RuntimeComponents;
+
+namespace Beutl.AgentToolkit.Rendering;
+
+/// <summary>
+/// Registers the media decoders of the headless MCP server, which loads no extensions: the engine's
+/// built-in decoders (WAV, animated GIF and WebP, APNG), FFmpeg, and AVFoundation on macOS, in the
+/// order the app registers them at startup, and the browser that draws HTML clips.
+/// </summary>
+public static class DecoderRegistration
+{
+    public static void EnsureRegistered(DecoderRegistry decoders, RuntimeComponentManager components)
+    {
+        lock (decoders.RegistrationLock)
+        {
+            BuiltInDecoders.Register(decoders);
+            if (!decoders.EnumerateDecoder().OfType<FFmpegDecoderInfo>().Any())
+            {
+                decoders.Register(new FFmpegDecoderInfo(new FFmpegDecodingSettings()));
+            }
+
+            if (OperatingSystem.IsMacOS() && !decoders.EnumerateDecoder().OfType<AVFDecoderInfo>().Any())
+            {
+                decoders.Register(new AVFDecodingExtension().GetDecoderInfo());
+            }
+
+            // HTML clips are drawn by CEF in a worker. Nobody is there to ask, so it is downloaded when a page first needs it.
+            decoders.HtmlPages ??= new CefHtmlPageProvider(new AutomaticCefInstallPolicy(components.Register(new CefComponent())));
+        }
+    }
+}
