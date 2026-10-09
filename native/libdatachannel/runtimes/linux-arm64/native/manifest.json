@@ -1,0 +1,16 @@
+{
+  "sha256": "023271ac7363899b6bd1d4b393aa22601db44e0a4261d2980e1e933d469a82c7",
+  "architectures": [
+    "arm64"
+  ],
+  "sources": {
+    "libdatachannel": {
+      "repository": "https://github.com/paullouisageneau/libdatachannel.git",
+      "commit": "6b1e2e620f1e37f0eafeee702eaea0043cb305fd"
+    },
+    "mbedtls": {
+      "repository": "https://github.com/Mbed-TLS/mbedtls.git",
+      "commit": "068ff080b369adfac81509f9b57b2afabaf82dc5"
+    }
+  }
+}
