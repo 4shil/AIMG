@@ -1,0 +1,5 @@
+ignoredOptionalDependencies:
+  - '@anthropic-ai/claude-agent-sdk-*'
+allowBuilds:
+  esbuild: true
+
