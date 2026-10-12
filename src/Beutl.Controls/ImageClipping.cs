@@ -1,0 +1,114 @@
+﻿using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Media;
+using Avalonia.Xaml.Interactivity;
+
+namespace Beutl.Controls;
+
+public sealed partial class RoundedClippingBehavior : Behavior<Control>
+{
+    private IDisposable? _disposable;
+    private IDisposable? _disposable1;
+
+    [GeneratedStyledProperty]
+    public partial CornerRadius CornerRadius { get; set; }
+
+    protected override void OnAttached()
+    {
+        base.OnAttached();
+        if (AssociatedObject != null)
+        {
+            _disposable = AssociatedObject.GetObservable(Visual.BoundsProperty)
+                .Subscribe(_ => Invalidate());
+
+            _disposable1 = this.GetObservable(CornerRadiusProperty).Subscribe(_ => Invalidate());
+        }
+    }
+
+    protected override void OnDetaching()
+    {
+        base.OnDetaching();
+        _disposable?.Dispose();
+        _disposable1?.Dispose();
+    }
+
+    private void Invalidate()
+    {
+        // Adapted from Avalonia.Controls.Shapes.Rectangle: four edges joined by elliptical corner arcs.
+        const double PiOver2 = 1.57079633; // 90 deg to rad
+        var rect = new Rect(AssociatedObject!.Bounds.Size);
+        var cornerRadius = CornerRadius;
+        var geometry = new StreamGeometry();
+        using (StreamGeometryContext context = geometry.Open())
+        {
+            // Line 1 + Corner 1
+            context.BeginFigure(new Point(rect.Left + cornerRadius.TopLeft, rect.Top), true);
+            context.LineTo(new Point(rect.Right - cornerRadius.TopRight, rect.Top));
+            context.ArcTo(
+                new Point(rect.Right, rect.Top + cornerRadius.TopRight),
+                new Size(cornerRadius.TopRight, cornerRadius.TopRight),
+                rotationAngle: PiOver2,
+                isLargeArc: false,
+                SweepDirection.Clockwise);
+
+            // Line 2 + Corner 2
+            context.LineTo(new Point(rect.Right, rect.Bottom - cornerRadius.BottomRight));
+            context.ArcTo(
+                new Point(rect.Right - cornerRadius.BottomRight, rect.Bottom),
+                new Size(cornerRadius.BottomRight, cornerRadius.BottomRight),
+                rotationAngle: PiOver2,
+                isLargeArc: false,
+                SweepDirection.Clockwise);
+
+            // Line 3 + Corner 3
+            context.LineTo(new Point(rect.Left + cornerRadius.BottomLeft, rect.Bottom));
+            context.ArcTo(
+                new Point(rect.Left, rect.Bottom - cornerRadius.BottomLeft),
+                new Size(cornerRadius.BottomLeft, cornerRadius.BottomLeft),
+                rotationAngle: PiOver2,
+                isLargeArc: false,
+                SweepDirection.Clockwise);
+
+            // Line 4 + Corner 4
+            context.LineTo(new Point(rect.Left, rect.Top + cornerRadius.TopLeft));
+            context.ArcTo(
+                new Point(rect.Left + cornerRadius.TopLeft, rect.Top),
+                new Size(cornerRadius.TopLeft, cornerRadius.TopLeft),
+                rotationAngle: PiOver2,
+                isLargeArc: false,
+                SweepDirection.Clockwise);
+
+            context.EndFigure(true);
+        }
+
+        AssociatedObject.Clip = geometry;
+    }
+}
+
+public partial class ImageClipping : AvaloniaObject
+{
+    static ImageClipping()
+    {
+        CornerRadiusProperty.Changed.Subscribe(args =>
+        {
+            if (args.Sender is Control control && args.NewValue.HasValue)
+            {
+                BehaviorCollection collection = Interaction.GetBehaviors(control);
+                if (collection.FirstOrDefault(x => x is RoundedClippingBehavior) is RoundedClippingBehavior exists)
+                {
+                    exists.CornerRadius = args.NewValue.Value;
+                }
+                else
+                {
+                    collection.Add(new RoundedClippingBehavior()
+                    {
+                        CornerRadius = args.NewValue.Value,
+                    });
+                }
+            }
+        });
+    }
+
+    [GeneratedAttachedProperty]
+    public static partial CornerRadius GetCornerRadius(Control obj);
+}
