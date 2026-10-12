@@ -1,0 +1,196 @@
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:controls="using:Beutl.Controls"
+                    xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+                    xmlns:lang="using:Beutl.Language"
+                    xmlns:ui="using:FluentAvalonia.UI.Controls">
+    <Design.PreviewWith>
+        <controls:Player Width="600"
+                         Height="300"
+                         Value="00:00:00"
+                         Duration="00:10:00" />
+    </Design.PreviewWith>
+
+    <!--  Takes clicks over the seek bar's whole height. The bar draws its track under it.  -->
+    <ControlTheme x:Key="PlayerSeekBarTrackButtonTheme" TargetType="RepeatButton">
+        <Setter Property="Focusable" Value="False" />
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Panel Background="Transparent" />
+            </ControlTemplate>
+        </Setter>
+    </ControlTheme>
+
+    <ControlTheme x:Key="PlayerSeekBarThumbTheme" TargetType="Thumb">
+        <Setter Property="Width" Value="10" />
+        <Setter Property="Height" Value="10" />
+        <Setter Property="Background" Value="{DynamicResource SliderThumbBackground}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource SliderThumbBorderBrush}" />
+        <Setter Property="RenderTransform" Value="scale(1)" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <BrushTransition Property="Background" Duration="00:00:00.083" />
+                <TransformOperationsTransition Easing="0,0 0,1"
+                                               Property="RenderTransform"
+                                               Duration="00:00:00.120" />
+            </Transitions>
+        </Setter>
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Border Background="{TemplateBinding Background}"
+                        BorderBrush="{TemplateBinding BorderBrush}"
+                        BorderThickness="1"
+                        CornerRadius="5" />
+            </ControlTemplate>
+        </Setter>
+
+        <Style Selector="^:pointerover">
+            <Setter Property="Background" Value="{DynamicResource SliderThumbBackgroundPointerOver}" />
+            <Setter Property="RenderTransform" Value="scale(1.25)" />
+        </Style>
+        <Style Selector="^:pressed">
+            <Setter Property="Background" Value="{DynamicResource SliderThumbBackgroundPressed}" />
+            <Setter Property="RenderTransform" Value="scale(0.95)" />
+        </Style>
+    </ControlTheme>
+
+    <!--  It has a template of its own, because the slider theme ties the height that takes clicks to the size of the thumb.
+          Nothing in it takes the focus: a focused slider would take the arrow keys from the editor's frame steps and move
+          the playhead by a whole second. The bar draws its track, the played part in Foreground and the rest in
+          Background, and the markers' marks itself, so that the thumb lies over the marks.  -->
+    <ControlTheme x:Key="{x:Type controls:PlayerSeekBar}" TargetType="controls:PlayerSeekBar">
+        <Setter Property="Focusable" Value="False" />
+        <Setter Property="Background" Value="{DynamicResource SliderTrackFill}" />
+        <Setter Property="Foreground" Value="{DynamicResource SliderTrackValueFill}" />
+        <Setter Property="ToolTip.Placement" Value="Top" />
+        <Setter Property="ToolTip.VerticalOffset" Value="-4" />
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Track Name="PART_Track"
+                       Maximum="{TemplateBinding Maximum}"
+                       Minimum="{TemplateBinding Minimum}"
+                       Orientation="Horizontal"
+                       Value="{TemplateBinding Value, Mode=TwoWay}">
+                    <Track.DecreaseButton>
+                        <RepeatButton Name="PART_DecreaseButton" Theme="{StaticResource PlayerSeekBarTrackButtonTheme}" />
+                    </Track.DecreaseButton>
+                    <Track.IncreaseButton>
+                        <RepeatButton Name="PART_IncreaseButton" Theme="{StaticResource PlayerSeekBarTrackButtonTheme}" />
+                    </Track.IncreaseButton>
+                    <Thumb Name="thumb" Theme="{StaticResource PlayerSeekBarThumbTheme}" />
+                </Track>
+            </ControlTemplate>
+        </Setter>
+
+        <Style Selector="^:pointerover /template/ Thumb#thumb:not(:pointerover):not(:pressed)">
+            <Setter Property="RenderTransform" Value="scale(1.15)" />
+        </Style>
+    </ControlTheme>
+
+    <ControlTheme x:Key="{x:Type controls:Player}" TargetType="controls:Player">
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Grid RowDefinitions="*,Auto">
+                    <ContentPresenter Name="ContentPresenter"
+                                      ClipToBounds="True"
+                                      Content="{TemplateBinding Content}" />
+
+                    <ContentPresenter Name="InnerLeftPresenter"
+                                      HorizontalAlignment="Left"
+                                      VerticalAlignment="Stretch"
+                                      Content="{TemplateBinding InnerLeftContent}" />
+
+                    <ContentPresenter Name="InnerRightPresenter"
+                                      HorizontalAlignment="Right"
+                                      VerticalAlignment="Stretch"
+                                      Content="{TemplateBinding InnerRightContent}" />
+
+                    <!--  In the frame-only view it lies over the bottom of the content, on a backdrop of its own.  -->
+                    <Panel Name="PART_FooterHost" Grid.Row="1">
+                        <Border Name="PART_FooterBackdrop"
+                                Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
+                                IsVisible="False"
+                                Opacity="0.85" />
+                        <Grid Name="PART_Footer" RowDefinitions="Auto,Auto">
+                            <Grid.Styles>
+                                <Style Selector="TextBox.invalid">
+                                    <Setter Property="BorderBrush" Value="{DynamicResource SystemFillColorCriticalBrush}" />
+                                    <Setter Property="BorderThickness" Value="2" />
+                                </Style>
+                            </Grid.Styles>
+
+                            <!--  Every pixel here comes out of the frame. The bar reaches 3 px over its neighbors, which keeps it easy to grab.  -->
+                            <controls:PlayerSeekBar Name="PART_Slider"
+                                                    Height="16"
+                                                    Margin="0,-3"
+                                                    FrameRate="{TemplateBinding FrameRate}"
+                                                    Markers="{TemplateBinding Markers}"
+                                                    TimeDisplayFormat="{TemplateBinding TimeDisplayFormat}"
+                                                    Maximum="{TemplateBinding Maximum, Mode=TwoWay}"
+                                                    Minimum="{TemplateBinding Minimum, Mode=TwoWay}"
+                                                    Value="{TemplateBinding Value, Mode=TwoWay}" />
+
+                            <controls:PlayerFooterPanel Name="PART_FooterPanel" Grid.Row="1">
+                                <StackPanel Name="PART_TimePanel"
+                                            VerticalAlignment="Center"
+                                            Orientation="Horizontal"
+                                            Spacing="4">
+                                    <Panel VerticalAlignment="Center">
+                                        <!--  Keeps the time as wide as the total, so that a frame number does not move what follows it as
+                                              it gains a digit. The time's figures all have one width, which is why the time stays put
+                                              in the other formats.  -->
+                                        <TextBlock Name="PART_CurrentTimeSizer"
+                                                   VerticalAlignment="Center"
+                                                   AutomationProperties.AccessibilityView="Raw"
+                                                   FontFeatures="+tnum"
+                                                   FontWeight="SemiBold"
+                                                   IsHitTestVisible="False"
+                                                   Opacity="0"
+                                                   Text="{TemplateBinding Duration}" />
+
+                                        <TextBlock Name="PART_CurrentTimeTextBlock"
+                                                   VerticalAlignment="Center"
+                                                   TextAlignment="Right"
+                                                   Cursor="IBeam"
+                                                   FontFeatures="+tnum"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource AccentFillColorDefaultBrush}"
+                                                   Text="{TemplateBinding CurrentTime}"
+                                                   ToolTip.Tip="{x:Static lang:Strings.GotoTimecode}">
+                                            <TextBlock.Transitions>
+                                                <Transitions>
+                                                    <DoubleTransition Property="Opacity" Duration="00:00:00.083" />
+                                                </Transitions>
+                                            </TextBlock.Transitions>
+                                            <TextBlock.Styles>
+                                                <Style Selector="TextBlock:pointerover">
+                                                    <Setter Property="Opacity" Value="0.8" />
+                                                </Style>
+                                            </TextBlock.Styles>
+                                        </TextBlock>
+
+                                        <!--  No taller than the buttons beside it, or the frame would jump when the edit starts.  -->
+                                        <TextBox Name="PART_CurrentTimeTextBox"
+                                                 Height="26"
+                                                 MinWidth="120"
+                                                 MinHeight="0"
+                                                 Padding="4,0"
+                                                 VerticalAlignment="Center"
+                                                 VerticalContentAlignment="Center"
+                                                 controls:TextBoxAttachment.EnterDownBehavior="None"
+                                                 FontWeight="SemiBold"
+                                                 IsVisible="False"
+                                                 PlaceholderText="{x:Static lang:Strings.GotoTimecode_InputHint}" />
+
+                                        <Popup Name="PART_MarkerPopup"
+                                               IsLightDismissEnabled="False"
+                                               Placement="Top"
+                                               PlacementTarget="{Binding ElementName=PART_CurrentTimeTextBox}">
+                                            <Border Padding="0"
+                                                    Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
+                                                    BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                                                    BorderThickness="1"
+                                                    BoxShadow="0 4 16 0 #40000000"
+                                                    CornerRadius="{DynamicResource OverlayCornerRadius}">
+                                                <ListBox Name="PART_MarkerListBox"
+                                                         MinWidth="200"
