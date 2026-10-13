@@ -1,0 +1,274 @@
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+                    xmlns:lang="using:Beutl.Language"
+                    xmlns:local="using:Beutl.Controls.PropertyEditors"
+                    xmlns:ui="using:FluentAvalonia.UI.Controls">
+    <Design.PreviewWith>
+        <Border Width="500">
+            <StackPanel>
+                <local:Vector2Editor EditorStyle="Settings"
+                                     FirstText="0"
+                                     Header="Property 1"
+                                     SecondText="0" />
+                <local:Vector2Editor EditorStyle="ListItem"
+                                     FirstText="0"
+                                     Header="Property 1"
+                                     SecondText="0" />
+                <local:Vector2Editor FirstText="0"
+                                     Header="Property 1"
+                                     IsUniform="True"
+                                     SecondText="0" />
+                <local:Vector2Editor FirstText="0"
+                                     Header="Property 1"
+                                     KeyFrameCount="0"
+                                     SecondText="0" />
+                <local:Vector2Editor FirstText="0"
+                                     Header="Property 1"
+                                     KeyFrameCount="3"
+                                     SecondText="0" />
+            </StackPanel>
+        </Border>
+    </Design.PreviewWith>
+
+    <ControlTheme x:Key="{x:Type local:Vector2Editor}" TargetType="local:Vector2Editor">
+        <Setter Property="FirstHeader" Value="X" />
+        <Setter Property="SecondHeader" Value="Y" />
+        <Setter Property="MinWidth" Value="{DynamicResource PropertyEditorMinWidth}" />
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Border Container.Name="MultiValueEditor"
+                        Container.Sizing="Width"
+                        Padding="{TemplateBinding Padding}"
+                        BorderBrush="{TemplateBinding BorderBrush}"
+                        BorderThickness="{TemplateBinding BorderThickness}"
+                        CornerRadius="{TemplateBinding CornerRadius}">
+                    <Border.Styles>
+                        <Style Selector="local|PropertyEditorGrid.multi-value-layout > TextBlock#PART_HeaderTextBlock">
+                            <Setter Property="Grid.ColumnSpan" Value="2" />
+                        </Style>
+                        <Style Selector="local|PropertyEditorGrid.multi-value-layout > DataValidationErrors">
+                            <Setter Property="Grid.Row" Value="1" />
+                            <Setter Property="Grid.ColumnSpan" Value="3" />
+                        </Style>
+                        <Style Selector="local|PropertyEditorGrid.multi-value-layout > ContentPresenter">
+                            <Setter Property="Grid.Row" Value="1" />
+                        </Style>
+                        <ContainerQuery Name="MultiValueEditor" Query="min-width:400">
+                            <Style Selector="local|PropertyEditorGrid.multi-value-layout > TextBlock#PART_HeaderTextBlock">
+                                <Setter Property="Grid.ColumnSpan" Value="1" />
+                            </Style>
+                            <Style Selector="local|PropertyEditorGrid.multi-value-layout > DataValidationErrors">
+                                <Setter Property="Grid.Row" Value="0" />
+                                <Setter Property="Grid.Column" Value="1" />
+                                <Setter Property="Grid.ColumnSpan" Value="1" />
+                            </Style>
+                            <Style Selector="local|PropertyEditorGrid.multi-value-layout > ContentPresenter">
+                                <Setter Property="Grid.Row" Value="0" />
+                            </Style>
+                        </ContainerQuery>
+                    </Border.Styles>
+                    <local:PropertyEditorGrid Classes="multi-value-layout" ColumnDefinitions="*,*,Auto,Auto" RowDefinitions="Auto,Auto" ValueColumn="1">
+                        <TextBlock Name="PART_HeaderTextBlock"
+                                   Grid.Row="0"
+                                   Margin="4,0,0,0"
+                                   HorizontalAlignment="Left"
+                                   VerticalAlignment="Center"
+                                   ToolTip.Tip="{TemplateBinding HeaderTooltip}"
+                                   Text="{TemplateBinding Header}"
+                                   TextTrimming="CharacterEllipsis" />
+
+                        <DataValidationErrors>
+                            <Grid ColumnDefinitions="Auto,*,1,Auto,*">
+                                <Border Name="PART_BackgroundBorder"
+                                        Grid.ColumnSpan="5"
+                                        Margin="4"
+                                        Background="{DynamicResource TextControlBackground}"
+                                        BorderBrush="{DynamicResource TextControlBorderBrush}"
+                                        BorderThickness="{DynamicResource TextControlBorderThemeThickness}"
+                                        CornerRadius="{DynamicResource ControlCornerRadius}" />
+
+                                <TextBlock Name="PART_HeaderFirstTextBlock"
+                                           Margin="12,0,-8,0"
+                                           VerticalAlignment="Center"
+                                           Text="{Binding FirstHeader, RelativeSource={RelativeSource AncestorType={x:Type local:Vector2Editor}}}" />
+                                <TextBox x:Name="PART_InnerFirstTextBox"
+                                         Grid.Column="1"
+                                         Margin="4"
+                                         HorizontalContentAlignment="Right"
+                                         IsEnabled="{TemplateBinding IsReadOnly, Converter={x:Static BoolConverters.Not}}"
+                                         Text="{TemplateBinding FirstText, Mode=TwoWay}"
+                                         Theme="{StaticResource VectorElementTextBox}" />
+
+                                <Separator Grid.Column="2" Theme="{StaticResource VectorComponentSeparator}" />
+
+                                <TextBlock Name="PART_HeaderSecondTextBlock"
+                                           Grid.Column="3"
+                                           Margin="8,0,-8,0"
+                                           VerticalAlignment="Center"
+                                           Text="{Binding SecondHeader, RelativeSource={RelativeSource AncestorType={x:Type local:Vector2Editor}}}" />
+
+                                <TextBox x:Name="PART_InnerSecondTextBox"
+                                         Grid.Column="4"
+                                         Margin="4"
+                                         HorizontalContentAlignment="Right"
+                                         IsEnabled="{TemplateBinding IsReadOnly, Converter={x:Static BoolConverters.Not}}"
+                                         Text="{TemplateBinding SecondText, Mode=TwoWay}"
+                                         Theme="{StaticResource VectorElementTextBox}" />
+                            </Grid>
+                        </DataValidationErrors>
+
+                        <StackPanel Name="LeftRightButtons"
+                                    Grid.Column="2"
+                                    Margin="0,0,4,0"
+                                    HorizontalAlignment="Right"
+                                    Orientation="Horizontal">
+                            <Button Name="PART_LeftButton"
+                                    Classes="left"
+                                    Theme="{StaticResource PropertyEditorLeftRightButton}" />
+
+                            <Button Name="PART_RightButton"
+                                    Classes="right"
+                                    Theme="{StaticResource PropertyEditorLeftRightButton}" />
+                        </StackPanel>
+
+                        <ContentPresenter Grid.Column="3"
+                                          Content="{TemplateBinding MenuContent}"
+                                          ContentTemplate="{TemplateBinding MenuContentTemplate}" />
+                    </local:PropertyEditorGrid>
+                </Border>
+            </ControlTemplate>
+        </Setter>
+
+        <Style Selector="^:list-item">
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border Padding="{TemplateBinding Padding}"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="{TemplateBinding CornerRadius}">
+                        <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto">
+                            <Border Name="PART_ReorderHandle"
+                                    Margin="4,0,0,0"
+                                    Background="Transparent"
+                                    Theme="{StaticResource PropertyEditorReorderHandle}" />
+
+                            <DataValidationErrors Grid.Column="1">
+                                <Grid ColumnDefinitions="Auto,*,1,Auto,*">
+                                    <Border Name="PART_BackgroundBorder"
+                                            Grid.ColumnSpan="5"
+                                            Margin="4"
+                                            Background="{DynamicResource TextControlBackground}"
+                                            BorderBrush="{DynamicResource TextControlBorderBrush}"
+                                            BorderThickness="{DynamicResource TextControlBorderThemeThickness}"
+                                            CornerRadius="{DynamicResource ControlCornerRadius}" />
+
+                                    <TextBlock Name="PART_HeaderFirstTextBlock"
+                                               Margin="12,0,-8,0"
+                                               VerticalAlignment="Center"
+                                               Text="{Binding FirstHeader, RelativeSource={RelativeSource AncestorType={x:Type local:Vector2Editor}}}" />
+
+                                    <TextBox x:Name="PART_InnerFirstTextBox"
+                                             Grid.Column="1"
+                                             Margin="4"
+                                             HorizontalContentAlignment="Right"
+                                             IsEnabled="{TemplateBinding IsReadOnly, Converter={x:Static BoolConverters.Not}}"
+                                             Text="{TemplateBinding FirstText, Mode=TwoWay}"
+                                             Theme="{StaticResource VectorElementTextBox}" />
+
+                                    <Separator Grid.Column="2" Theme="{StaticResource VectorComponentSeparator}" />
+
+                                    <TextBlock Name="PART_HeaderSecondTextBlock"
+                                               Grid.Column="3"
+                                               Margin="8,0,-8,0"
+                                               VerticalAlignment="Center"
+                                               Text="{Binding SecondHeader, RelativeSource={RelativeSource AncestorType={x:Type local:Vector2Editor}}}" />
+
+                                    <TextBox x:Name="PART_InnerSecondTextBox"
+                                             Grid.Column="4"
+                                             Margin="4"
+                                             HorizontalContentAlignment="Right"
+                                             IsEnabled="{TemplateBinding IsReadOnly, Converter={x:Static BoolConverters.Not}}"
+                                             Text="{TemplateBinding SecondText, Mode=TwoWay}"
+                                             Theme="{StaticResource VectorElementTextBox}" />
+                                </Grid>
+                            </DataValidationErrors>
+
+                            <StackPanel Name="LeftRightButtons"
+                                        Grid.Column="2"
+                                        Orientation="Horizontal">
+                                <Button Name="PART_LeftButton"
+                                        AutomationProperties.Name="{x:Static lang:Strings.PreviousKeyFrame}"
+                                        Classes="left"
+                                        Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                        Theme="{StaticResource PropertyEditorLeftRightButton}"
+                                        ToolTip.Tip="{x:Static lang:Strings.PreviousKeyFrame}" />
+
+                                <Button Name="PART_RightButton"
+                                        AutomationProperties.Name="{x:Static lang:Strings.NextKeyFrame}"
+                                        Classes="right"
+                                        Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                        Theme="{StaticResource PropertyEditorLeftRightButton}"
+                                        ToolTip.Tip="{x:Static lang:Strings.NextKeyFrame}" />
+                            </StackPanel>
+
+                            <ContentPresenter Grid.Column="3"
+                                              Content="{TemplateBinding MenuContent}"
+                                              ContentTemplate="{TemplateBinding MenuContentTemplate}" />
+
+                            <Button Name="PART_DeleteButton"
+                                    Grid.Column="4"
+                                    Margin="0,0,4,0"
+                                    Padding="0"
+                                    Classes="size-24x24"
+                                    Theme="{StaticResource TransparentButton}">
+                                <icons:FluentIcon Icon="Delete" />
+                            </Button>
+                        </Grid>
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+        </Style>
+
+        <Style Selector="^:list-item.numbered-list-item">
+            <Setter Property="Background" Value="Transparent" />
+
+            <Style Selector="^ /template/ Border#PART_ReorderHandle">
+                <Setter Property="Child">
+                    <Template>
+                        <TextBlock HorizontalAlignment="Center"
+                                   VerticalAlignment="Center"
+                                   Text="{Binding Header, RelativeSource={RelativeSource AncestorType={x:Type local:Vector2Editor}}}"
+                                   ToolTip.Tip="{Binding HeaderTooltip, RelativeSource={RelativeSource AncestorType={x:Type local:Vector2Editor}}}" />
+                    </Template>
+                </Setter>
+            </Style>
+
+            <Style Selector="^ /template/ Button#PART_DeleteButton">
+                <Setter Property="IsVisible" Value="False" />
+            </Style>
+
+            <Style Selector="^ /template/ TextBox">
+                <Setter Property="Padding" Value="2,0,4,0" />
+            </Style>
+        </Style>
+
+        <Style Selector="^:list-item.selected">
+            <Setter Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+            <Setter Property="CornerRadius" Value="{DynamicResource ControlCornerRadius}" />
+            <Style Selector="^ /template/ Border#PART_ReorderHandle">
+                <Setter Property="TextElement.Foreground" Value="{DynamicResource AccentTextFillColorPrimaryBrush}" />
+                <Setter Property="TextElement.FontWeight" Value="SemiBold" />
+            </Style>
+        </Style>
+
+        <Style Selector="^:settings">
+            <Setter Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}" />
+            <Setter Property="BorderThickness" Value="{DynamicResource ButtonBorderThemeThickness}" />
+            <Setter Property="Padding" Value="12" />
+            <Setter Property="CornerRadius" Value="{StaticResource ControlCornerRadius}" />
+            <Setter Property="Margin" Value="0" />
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <OptionsDisplayItem ToolTip.Tip="{TemplateBinding HeaderTooltip}" Padding="{TemplateBinding Padding}"
