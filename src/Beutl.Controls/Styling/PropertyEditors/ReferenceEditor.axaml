@@ -1,0 +1,125 @@
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+                    xmlns:local="using:Beutl.Controls.PropertyEditors">
+    <Design.PreviewWith>
+        <Border Width="300">
+            <StackPanel>
+                <local:ReferenceEditor Header="Filter" TargetName="DropShadow" />
+                <local:ReferenceEditor EditorStyle="ListItem" TargetName="BlurEffect" />
+            </StackPanel>
+        </Border>
+    </Design.PreviewWith>
+
+    <ControlTheme x:Key="{x:Type local:ReferenceEditor}" TargetType="local:ReferenceEditor">
+        <Setter Property="MinWidth" Value="{DynamicResource PropertyEditorMinWidth}" />
+
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Border Padding="{TemplateBinding Padding}"
+                        BorderBrush="{TemplateBinding BorderBrush}"
+                        BorderThickness="{TemplateBinding BorderThickness}"
+                        CornerRadius="{TemplateBinding CornerRadius}">
+                    <local:PropertyEditorGrid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <TextBlock Margin="4,0,0,0"
+                                   HorizontalAlignment="Left"
+                                   VerticalAlignment="Center"
+                                   ClipToBounds="False"
+                                   Text="{TemplateBinding Header}"
+                                   ToolTip.Tip="{TemplateBinding HeaderTooltip}"
+                                   TextTrimming="CharacterEllipsis" />
+
+                        <GridSplitter Grid.Column="1" Background="Transparent" />
+
+                        <DropDownButton x:Name="PART_TargetPickerButton"
+                                        Grid.Column="2"
+                                        MinWidth="120"
+                                        Margin="4"
+                                        HorizontalAlignment="Stretch"
+                                        Content="{TemplateBinding TargetName}" />
+
+                        <ContentPresenter Name="PART_MenuContentPresenter"
+                                          Grid.Column="3"
+                                          Content="{TemplateBinding MenuContent}"
+                                          ContentTemplate="{TemplateBinding MenuContentTemplate}" />
+                    </local:PropertyEditorGrid>
+                </Border>
+            </ControlTemplate>
+        </Setter>
+
+        <Style Selector="^:field">
+            <Setter Property="MinWidth" Value="0" />
+            <Setter Property="Margin" Value="0" />
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border Name="FieldBorder"
+                            Theme="{StaticResource PropertyFieldBorder}"
+                            ToolTip.Tip="{TemplateBinding HeaderTooltip}">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <DropDownButton Name="PART_TargetPickerButton"
+                                            Content="{TemplateBinding TargetName}"
+                                            Tag="{TemplateBinding Header}"
+                                            Theme="{StaticResource PropertyFieldDropDownButton}" />
+
+                            <Border Name="PART_ReorderHandle"
+                                    Width="24"
+                                    HorizontalAlignment="Left"
+                                    Background="Transparent"
+                                    Cursor="SizeNorthSouth"
+                                    IsVisible="False">
+                                <icons:FluentIcon FontSize="14"
+                                                  Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                  Icon="ReOrderDotsVertical" />
+                            </Border>
+
+                            <ContentPresenter Name="PART_MenuContentPresenter"
+                                              Grid.Column="1"
+                                              VerticalAlignment="Center"
+                                              Content="{TemplateBinding MenuContent}"
+                                              ContentTemplate="{TemplateBinding MenuContentTemplate}" />
+                        </Grid>
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+        </Style>
+
+        <!--  A reference in the place of an object in a list is dragged as that is.  -->
+        <Style Selector="^:field.list-row /template/ Border#PART_ReorderHandle">
+            <Setter Property="IsVisible" Value="True" />
+        </Style>
+
+        <Style Selector="^:list-item">
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border Padding="{TemplateBinding Padding}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="{TemplateBinding CornerRadius}">
+                        <Grid ColumnDefinitions="Auto,*,Auto">
+                            <Border Name="PART_ReorderHandle" Theme="{StaticResource PropertyEditorReorderHandle}" />
+
+                            <DropDownButton x:Name="PART_TargetPickerButton"
+                                            Grid.Column="1"
+                                            Margin="0,4"
+                                            HorizontalAlignment="Stretch"
+                                            ToolTip.Tip="{TemplateBinding HeaderTooltip}"
+                                            Content="{TemplateBinding TargetName}" />
+
+                            <ContentPresenter Name="PART_MenuContentPresenter"
+                                              Grid.Column="2"
+                                              Content="{TemplateBinding MenuContent}"
+                                              ContentTemplate="{TemplateBinding MenuContentTemplate}" />
+                        </Grid>
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+        </Style>
+    </ControlTheme>
+</ResourceDictionary>
