@@ -1,0 +1,175 @@
+﻿<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+                    xmlns:lang="using:Beutl.Language"
+                    xmlns:local="using:Beutl.Controls.PropertyEditors"
+                    xmlns:ui="using:FluentAvalonia.UI.Controls"
+                    x:CompileBindings="True">
+    <!--  LiteNavRadioButton's Padding wins over this theme's styles, so each RadioButton sets its Padding.  -->
+    <Design.PreviewWith>
+        <Border Width="300" Height="200">
+            <StackPanel>
+                <local:AlignmentXEditor EditorStyle="ListItem"
+                                        Header="Property1"
+                                        KeyFrameCount="3" />
+                <local:AlignmentYEditor Header="Property2" KeyFrameCount="3" />
+            </StackPanel>
+        </Border>
+    </Design.PreviewWith>
+
+
+    <ControlTheme x:Key="ThreeOptionRadioEditorTheme" TargetType="local:PropertyEditor">
+        <Setter Property="MinWidth" Value="{DynamicResource PropertyEditorMinWidth}" />
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Border Padding="{TemplateBinding Padding}"
+                        BorderBrush="{TemplateBinding BorderBrush}"
+                        BorderThickness="{TemplateBinding BorderThickness}"
+                        CornerRadius="{TemplateBinding CornerRadius}">
+                    <local:PropertyEditorGrid ColumnDefinitions="2*,3*,Auto,Auto" ValueColumn="1">
+                        <local:PropertyEditorGrid.Styles>
+                            <Style Selector="StackPanel#PART_AlignmentButtons">
+                                <Setter Property="HorizontalAlignment" Value="Right" />
+                            </Style>
+                            <Style Selector="local|PropertyEditorGrid:aligned > StackPanel#PART_AlignmentButtons">
+                                <Setter Property="HorizontalAlignment" Value="Left" />
+                            </Style>
+                        </local:PropertyEditorGrid.Styles>
+                        <TextBlock Name="PART_HeaderTextBlock"
+                                   Margin="4,0,0,0"
+                                   HorizontalAlignment="Left"
+                                   VerticalAlignment="Center"
+                                   ClipToBounds="False"
+                                   Text="{TemplateBinding Header}"
+                                   ToolTip.Tip="{TemplateBinding HeaderTooltip}"
+                                   TextTrimming="CharacterEllipsis" />
+
+                        <StackPanel Name="PART_AlignmentButtons"
+                                    Grid.Column="1"
+                                    Margin="4,2"
+                                    IsEnabled="{TemplateBinding IsReadOnly, Converter={x:Static BoolConverters.Not}}"
+                                    Orientation="Horizontal">
+                            <RadioButton Name="PART_OptionA" Padding="12,4">
+                                <icons:FluentIcon Name="PART_IconA" />
+                            </RadioButton>
+                            <RadioButton Name="PART_OptionB" Padding="12,4">
+                                <icons:FluentIcon Name="PART_IconB" />
+                            </RadioButton>
+                            <RadioButton Name="PART_OptionC" Padding="12,4">
+                                <icons:FluentIcon Name="PART_IconC" />
+                            </RadioButton>
+                        </StackPanel>
+
+                        <StackPanel Name="LeftRightButtons"
+                                    Grid.Column="2"
+                                    Margin="0,0,4,0"
+                                    Orientation="Horizontal">
+                            <Button Name="PART_LeftButton"
+                                    Classes="left"
+                                    Theme="{StaticResource PropertyEditorLeftRightButton}" />
+
+                            <Button Name="PART_RightButton"
+                                    Classes="right"
+                                    Theme="{StaticResource PropertyEditorLeftRightButton}" />
+                        </StackPanel>
+
+                        <ContentPresenter Name="PART_MenuContentPresenter"
+                                          Grid.Column="3"
+                                          Content="{TemplateBinding MenuContent}"
+                                          ContentTemplate="{TemplateBinding MenuContentTemplate}" />
+                    </local:PropertyEditorGrid>
+                </Border>
+            </ControlTemplate>
+        </Setter>
+
+        <Style Selector="^:compact">
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border Padding="{TemplateBinding Padding}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="{TemplateBinding CornerRadius}">
+                        <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,*">
+                            <TextBlock Name="PART_HeaderTextBlock"
+                                       Margin="4,0,0,0"
+                                       HorizontalAlignment="Left"
+                                       VerticalAlignment="Center"
+                                       ClipToBounds="False"
+                                       ToolTip.Tip="{TemplateBinding HeaderTooltip}"
+                                       Text="{TemplateBinding Header}" />
+
+                            <StackPanel Name="LeftRightButtons"
+                                        Margin="0,0,4,0"
+                                        HorizontalAlignment="Right"
+                                        Orientation="Horizontal">
+                                <Button Name="PART_LeftButton"
+                                        Classes="left"
+                                        Theme="{StaticResource PropertyEditorLeftRightButton}" />
+
+                                <Button Name="PART_RightButton"
+                                        Classes="right"
+                                        Theme="{StaticResource PropertyEditorLeftRightButton}" />
+                            </StackPanel>
+
+                            <Grid Grid.Row="1"
+                                  Margin="4,2"
+                                  ColumnDefinitions="*,*,*"
+                                  IsEnabled="{TemplateBinding IsReadOnly, Converter={x:Static BoolConverters.Not}}">
+                                <RadioButton Name="PART_OptionA"
+                                             Grid.Column="0"
+                                             Padding="12,4">
+                                    <icons:FluentIcon Name="PART_IconA" />
+                                </RadioButton>
+                                <RadioButton Name="PART_OptionB"
+                                             Grid.Column="1"
+                                             Padding="12,4">
+                                    <icons:FluentIcon Name="PART_IconB" />
+                                </RadioButton>
+                                <RadioButton Name="PART_OptionC"
+                                             Grid.Column="2"
+                                             Padding="12,4">
+                                    <icons:FluentIcon Name="PART_IconC" />
+                                </RadioButton>
+                            </Grid>
+
+                            <ContentPresenter Name="PART_MenuContentPresenter"
+                                              Grid.Row="1"
+                                              Grid.Column="1"
+                                              Content="{TemplateBinding MenuContent}"
+                                              ContentTemplate="{TemplateBinding MenuContentTemplate}" />
+                        </Grid>
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+        </Style>
+
+        <Style Selector="^:list-item">
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border Padding="{TemplateBinding Padding}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="{TemplateBinding CornerRadius}">
+                        <Grid ColumnDefinitions="Auto,*,Auto">
+                            <Border Name="PART_ReorderHandle" Theme="{StaticResource PropertyEditorReorderHandle}" />
+
+                            <StackPanel Grid.Column="1"
+                                        Margin="4,2"
+                                        HorizontalAlignment="Right"
+                                        IsEnabled="{TemplateBinding IsReadOnly, Converter={x:Static BoolConverters.Not}}"
+                                        Orientation="Horizontal">
+                                <RadioButton Name="PART_OptionA" Padding="12,4">
+                                    <icons:FluentIcon Name="PART_IconA" />
+                                </RadioButton>
+                                <RadioButton Name="PART_OptionB" Padding="12,4">
+                                    <icons:FluentIcon Name="PART_IconB" />
+                                </RadioButton>
+                                <RadioButton Name="PART_OptionC" Padding="12,4">
+                                    <icons:FluentIcon Name="PART_IconC" />
+                                </RadioButton>
+                            </StackPanel>
+
+                            <Button Name="PART_DeleteButton"
+                                    Grid.Column="2"
+                                    Margin="4,0"
+                                    Padding="0"
