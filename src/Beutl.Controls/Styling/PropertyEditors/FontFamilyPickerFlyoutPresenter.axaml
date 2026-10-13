@@ -1,0 +1,29 @@
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:controls="using:Beutl.Controls"
+                    xmlns:media="using:Beutl.Media"
+                    xmlns:local="using:Beutl.Controls.PropertyEditors"
+                    x:CompileBindings="True">
+
+    <ControlTheme x:Key="FontFamilyPickerFlyoutPresenter"
+                  BasedOn="{StaticResource {x:Type local:LibraryItemPickerFlyoutPresenter}}"
+                  TargetType="local:LibraryItemPickerFlyoutPresenter">
+        <Setter Property="ItemTemplate">
+            <DataTemplate x:DataType="local:PinnableLibraryItem">
+                <!--  A symbol font draws its own name as symbols, so the tooltip, which keeps the UI font, spells it out.  -->
+                <!--  A font without an ellipsis would draw a trimmed name's end as tofu, so the trimming falls back.  -->
+                <controls:MarqueeTextBlock VerticalAlignment="Center"
+                                           Text="{Binding DisplayName}"
+                                           TextTrimming="{x:Static controls:FallbackCharacterEllipsis.Instance}"
+                                           ToolTip.Tip="{Binding ((media:FontFamily)UserData).Name}">
+                    <controls:MarqueeTextBlock.FontFamily>
+                        <MultiBinding Converter="{x:Static local:BeutlFontFamilyToAvaloniaConverter.Instance}">
+                            <Binding Path="UserData" />
+                            <Binding Path="(controls:ControlFonts.Fonts)" RelativeSource="{RelativeSource Self}" />
+                        </MultiBinding>
+                    </controls:MarqueeTextBlock.FontFamily>
+                </controls:MarqueeTextBlock>
+            </DataTemplate>
+        </Setter>
+    </ControlTheme>
+</ResourceDictionary>
