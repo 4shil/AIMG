@@ -1,0 +1,243 @@
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:icons="clr-namespace:FluentIcons.Avalonia.Fluent;assembly=FluentIcons.Avalonia.Fluent"
+                    xmlns:local="using:Beutl.Controls.PropertyEditors"
+                    xmlns:ui="using:FluentAvalonia.UI.Controls">
+    <Design.PreviewWith>
+        <Border Width="300">
+            <StackPanel>
+                <local:ColorEditor EditorStyle="Settings" Header="Property 1" />
+                <local:ColorEditor Header="Property 1" KeyFrameCount="3" />
+            </StackPanel>
+        </Border>
+    </Design.PreviewWith>
+
+    <!--  GradingColorEditor is based on this theme, so it targets PropertyEditor and binds to PreviewBrush.  -->
+    <ControlTheme x:Key="{x:Type local:ColorEditor}" TargetType="local:PropertyEditor">
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Border Padding="{TemplateBinding Padding}"
+                        BorderBrush="{TemplateBinding BorderBrush}"
+                        BorderThickness="{TemplateBinding BorderThickness}"
+                        CornerRadius="{TemplateBinding CornerRadius}">
+                    <local:PropertyEditorGrid ColumnDefinitions="*,Auto,*,Auto">
+                        <TextBlock Name="PART_HeaderTextBlock"
+                                   Margin="4,0,0,0"
+                                   HorizontalAlignment="Left"
+                                   VerticalAlignment="Center"
+                                   ClipToBounds="False"
+                                   Text="{TemplateBinding Header}"
+                                   ToolTip.Tip="{TemplateBinding HeaderTooltip}"
+                                   TextTrimming="CharacterEllipsis" />
+
+                        <GridSplitter Grid.Column="1" Background="Transparent" />
+
+                        <Grid Name="PART_ValueGrid"
+                              Grid.Column="2"
+                              Margin="4,2"
+                              ColumnDefinitions="*,Auto">
+                            <Button Name="PART_ColorPickerButton"
+                                    Padding="0"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Stretch"
+                                    CornerRadius="{DynamicResource ControlCornerRadius}"
+                                    IsEnabled="{TemplateBinding IsReadOnly, Converter={x:Static BoolConverters.Not}}">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <Border MinWidth="23"
+                                            MinHeight="23"
+                                            Margin="8,6,4,6"
+                                            HorizontalAlignment="Left"
+                                            VerticalAlignment="Center"
+                                            Background="{Binding PreviewBrush, Mode=OneWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                            BorderBrush="{DynamicResource ColorPickerButtonOutline}"
+                                            BorderThickness="1"
+                                            CornerRadius="{DynamicResource ControlCornerRadius}" />
+
+                                    <icons:FluentIcon Grid.Column="1"
+                                                      Margin="4,6,8,6"
+                                                      HorizontalAlignment="Right"
+                                                      FontSize="18"
+                                                      Icon="ChevronDown" />
+                                </Grid>
+                            </Button>
+
+                            <StackPanel Name="LeftRightButtons"
+                                        Grid.Column="1"
+                                        Margin="4,0,0,0"
+                                        Orientation="Horizontal">
+                                <Button Name="PART_LeftButton"
+                                        Classes="left"
+                                        Theme="{StaticResource PropertyEditorLeftRightButton}" />
+
+                                <Button Name="PART_RightButton"
+                                        Classes="right"
+                                        Theme="{StaticResource PropertyEditorLeftRightButton}" />
+                            </StackPanel>
+                        </Grid>
+
+                        <ContentPresenter Name="PART_MenuContentPresenter"
+                                          Grid.Column="3"
+                                          Content="{TemplateBinding MenuContent}"
+                                          ContentTemplate="{TemplateBinding MenuContentTemplate}" />
+                    </local:PropertyEditorGrid>
+                </Border>
+            </ControlTemplate>
+        </Setter>
+
+        <Style Selector="^:list-item">
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border Padding="{TemplateBinding Padding}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="{TemplateBinding CornerRadius}">
+                        <Grid ColumnDefinitions="Auto,*,Auto">
+                            <Border Name="PART_ReorderHandle" Theme="{StaticResource PropertyEditorReorderHandle}" />
+
+                            <Button Name="PART_ColorPickerButton"
+                                    Grid.Column="1"
+                                    Margin="4,2"
+                                    Padding="0"
+                                    HorizontalAlignment="Right"
+                                    HorizontalContentAlignment="Stretch"
+                                    CornerRadius="{DynamicResource ControlCornerRadius}"
+                                    IsEnabled="{TemplateBinding IsReadOnly, Converter={x:Static BoolConverters.Not}}">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <Border MinWidth="23"
+                                            MinHeight="23"
+                                            Margin="8,6,4,6"
+                                            HorizontalAlignment="Left"
+                                            VerticalAlignment="Center"
+                                            Background="{Binding PreviewBrush, Mode=OneWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                            BorderBrush="{DynamicResource ColorPickerButtonOutline}"
+                                            BorderThickness="1"
+                                            CornerRadius="{DynamicResource ControlCornerRadius}" />
+
+                                    <icons:FluentIcon Grid.Column="1"
+                                                      Margin="4,6,8,6"
+                                                      HorizontalAlignment="Right"
+                                                      FontSize="18"
+                                                      Icon="ChevronDown" />
+                                </Grid>
+                            </Button>
+
+                            <Button Name="PART_DeleteButton"
+                                    Grid.Column="2"
+                                    Margin="4,0"
+                                    Padding="0"
+                                    Classes="size-24x24"
+                                    Theme="{StaticResource TransparentButton}">
+                                <icons:FluentIcon Icon="Delete" />
+                            </Button>
+                        </Grid>
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+        </Style>
+
+        <Style Selector="^:settings">
+            <Setter Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}" />
+            <Setter Property="BorderThickness" Value="{DynamicResource ButtonBorderThemeThickness}" />
+            <Setter Property="Padding" Value="12" />
+            <Setter Property="CornerRadius" Value="{StaticResource ControlCornerRadius}" />
+            <Setter Property="Margin" Value="0" />
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <OptionsDisplayItem ToolTip.Tip="{TemplateBinding HeaderTooltip}" Padding="{TemplateBinding Padding}"
+                                        BorderBrush="{TemplateBinding BorderBrush}"
+                                        BorderThickness="{TemplateBinding BorderThickness}"
+                                        Clickable="False"
+                                        CornerRadius="{TemplateBinding CornerRadius}"
+                                        Description="{TemplateBinding Description}"
+                                        Header="{TemplateBinding Header}">
+                        <OptionsDisplayItem.ActionButton>
+                            <Button Name="PART_ColorPickerButton"
+                                    Padding="0"
+                                    HorizontalAlignment="Right"
+                                    HorizontalContentAlignment="Stretch"
+                                    CornerRadius="{DynamicResource ControlCornerRadius}"
+                                    IsEnabled="{Binding IsReadOnly, Converter={x:Static BoolConverters.Not}, RelativeSource={RelativeSource AncestorType={x:Type local:PropertyEditor}}}">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <Border MinWidth="23"
+                                            MinHeight="23"
+                                            Margin="8,6,4,6"
+                                            HorizontalAlignment="Left"
+                                            VerticalAlignment="Center"
+                                            Background="{Binding PreviewBrush, Mode=OneWay, RelativeSource={RelativeSource AncestorType={x:Type local:PropertyEditor}}}"
+                                            BorderBrush="{DynamicResource ColorPickerButtonOutline}"
+                                            BorderThickness="1"
+                                            CornerRadius="{DynamicResource ControlCornerRadius}" />
+
+                                    <icons:FluentIcon Grid.Column="1"
+                                                      Margin="4,6,8,6"
+                                                      HorizontalAlignment="Right"
+                                                      FontSize="18"
+                                                      Icon="ChevronDown" />
+                                </Grid>
+                            </Button>
+                        </OptionsDisplayItem.ActionButton>
+                    </OptionsDisplayItem>
+                </ControlTemplate>
+            </Setter>
+        </Style>
+
+        <Style Selector="^ /template/ Grid#PART_ValueGrid">
+            <Setter Property="MinWidth" Value="{DynamicResource ColorEditorValueMinWidth}" />
+        </Style>
+
+        <Style Selector="^:field">
+            <Setter Property="MinWidth" Value="0" />
+            <Setter Property="Margin" Value="0" />
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border Name="FieldBorder"
+                            Theme="{StaticResource PropertyFieldBorder}"
+                            ToolTip.Tip="{TemplateBinding HeaderTooltip}">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <Button Name="PART_ColorPickerButton"
+                                    IsEnabled="{TemplateBinding IsReadOnly, Converter={x:Static BoolConverters.Not}}"
+                                    Theme="{StaticResource PropertyFieldButton}">
+                                <local:PropertyFieldPanel Margin="0,0,11,0">
+                                    <TextBlock Name="PART_HeaderTextBlock"
+                                           Text="{TemplateBinding Header}"
+                                           Theme="{StaticResource PropertyFieldName}" />
+                                    <ContentPresenter Content="{TemplateBinding NameContent}" />
+                                    <!--  Its middle is under those of the icons that end other fields.  -->
+                                    <Border Name="Swatch"
+                                            Width="16"
+                                            Height="16"
+                                            Margin="0,0,-2,0"
+                                            Background="{Binding PreviewBrush, Mode=OneWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                            BorderBrush="{DynamicResource ColorPickerButtonOutline}"
+                                            BorderThickness="1"
+                                            CornerRadius="4" />
+                                </local:PropertyFieldPanel>
+                            </Button>
+
+                            <!--  Beside a button here, the swatch is as far from it as two icons are from each other.  -->
+                            <ContentPresenter Name="PART_MenuContentPresenter"
+                                              Grid.Column="1"
+                                              Margin="6,0,0,0"
+                                              VerticalAlignment="Center"
+                                              Content="{TemplateBinding MenuContent}"
+                                              ContentTemplate="{TemplateBinding MenuContentTemplate}"
+                                              IsVisible="{Binding Content.IsVisible, RelativeSource={RelativeSource Self}, FallbackValue=False}" />
+                        </Grid>
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+        </Style>
+
+        <Style Selector="^:not(:visible-left-button) /template/ Button#PART_LeftButton">
+            <Setter Property="IsEnabled" Value="False" />
+        </Style>
+        <Style Selector="^:not(:visible-right-button) /template/ Button#PART_RightButton">
+            <Setter Property="IsEnabled" Value="False" />
+        </Style>
+        <Style Selector="^[KeyFrameCount=0]">
+            <Style Selector="^ /template/ StackPanel#LeftRightButtons">
+                <Setter Property="IsVisible" Value="False" />
+            </Style>
+        </Style>
+    </ControlTheme>
+</ResourceDictionary>

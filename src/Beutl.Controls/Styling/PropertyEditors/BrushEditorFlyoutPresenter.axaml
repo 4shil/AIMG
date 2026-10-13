@@ -1,0 +1,236 @@
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:lang="using:Beutl.Language"
+                    xmlns:local="using:Beutl.Controls.PropertyEditors"
+                    xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+                    xmlns:ui="using:FluentAvalonia.UI.Controls"
+                    x:CompileBindings="True">
+    <Design.PreviewWith>
+        <Border Height="600" Padding="50">
+            <local:BrushEditorFlyoutPresenter VerticalAlignment="Center">
+                <local:SimpleColorPicker />
+            </local:BrushEditorFlyoutPresenter>
+        </Border>
+    </Design.PreviewWith>
+
+    <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Default">
+            <LinearGradientBrush x:Key="BrushEditorFlyoutGradientIcon" StartPoint="0%,50%" EndPoint="100%,50%">
+                <GradientStop Offset="0" Color="{StaticResource TextFillColorPrimary}" />
+                <GradientStop Offset="1" Color="Transparent" />
+            </LinearGradientBrush>
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="Dark">
+            <LinearGradientBrush x:Key="BrushEditorFlyoutGradientIcon" StartPoint="0%,50%" EndPoint="100%,50%">
+                <GradientStop Offset="0" Color="{StaticResource TextFillColorPrimary}" />
+                <GradientStop Offset="1" Color="Transparent" />
+            </LinearGradientBrush>
+        </ResourceDictionary>
+    </ResourceDictionary.ThemeDictionaries>
+
+    <ControlTheme x:Key="{x:Type local:BrushEditorFlyoutPresenter}"
+                  BasedOn="{StaticResource {x:Type local:DraggablePickerFlyoutPresenter}}"
+                  TargetType="local:BrushEditorFlyoutPresenter">
+        <Setter Property="Width" Value="240" />
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Border Padding="{DynamicResource FlyoutBorderThemePadding}"
+                        Background="{TemplateBinding Background}"
+                        BorderBrush="{TemplateBinding BorderBrush}"
+                        BorderThickness="{TemplateBinding BorderThickness}"
+                        CornerRadius="{TemplateBinding CornerRadius}">
+                    <Grid RowDefinitions="Auto,Auto,Auto">
+                        <Grid Name="DragArea"
+                              Height="40"
+                              VerticalAlignment="Top"
+                              Background="Transparent"
+                              ColumnDefinitions="*,Auto">
+                            <WrapPanel Name="TabLayout" Margin="4,4,0,4">
+                                <ToggleButton Name="SolidBrushTabButton">
+                                    <Border Classes="icon">
+                                        <Rectangle Fill="{DynamicResource TextFillColorPrimaryBrush}" />
+                                    </Border>
+                                </ToggleButton>
+                                <ToggleButton Name="GradientBrushTabButton">
+                                    <Border Classes="icon">
+                                        <Rectangle Fill="{DynamicResource BrushEditorFlyoutGradientIcon}" />
+                                    </Border>
+                                </ToggleButton>
+                                <ToggleButton Name="DrawableBrushTabButton">
+                                    <Border Classes="icon">
+                                        <icons:FluentIcon Icon="Image" />
+                                    </Border>
+                                </ToggleButton>
+                                <ToggleButton Name="PaletteTabButton">
+                                    <ui:FAFontIcon Glyph="&#xF0E2;" />
+                                </ToggleButton>
+                            </WrapPanel>
+
+                            <Button Name="CloseButton"
+                                    Grid.Column="1"
+                                    Width="32"
+                                    Height="32"
+                                    Margin="4"
+                                    Padding="0"
+                                    HorizontalAlignment="Right"
+                                    HorizontalContentAlignment="Center"
+                                    VerticalContentAlignment="Center"
+                                    Theme="{StaticResource TransparentButton}">
+                                <ui:FAFontIcon FontFamily="{DynamicResource SymbolThemeFontFamily}" Glyph="&#xE711;" />
+                            </Button>
+                        </Grid>
+
+                        <Border Grid.Row="2"
+                                BorderBrush="{DynamicResource PickerFlyoutPresenterDivider}"
+                                BorderThickness="0,1,0,0">
+
+                            <Panel Name="AcceptDismissContainer"
+                                   Height="{DynamicResource PickerAcceptDismissRegionHeight}"
+                                   IsVisible="False">
+                                <Grid ColumnDefinitions="*,*">
+                                    <Button Name="AcceptButton"
+                                            Margin="4,4,2,4"
+                                            HorizontalAlignment="Stretch"
+                                            VerticalAlignment="Stretch"
+                                            Theme="{StaticResource FlyoutAcceptDismiss}">
+                                        <icons:FluentIcon FontSize="18" Icon="Checkmark" />
+                                    </Button>
+                                    <Button Name="DismissButton"
+                                            Grid.Column="1"
+                                            Margin="2,4,4,4"
+                                            HorizontalAlignment="Stretch"
+                                            VerticalAlignment="Stretch"
+                                            Theme="{StaticResource FlyoutAcceptDismiss}">
+                                        <icons:FluentIcon FontSize="16" Icon="Dismiss" />
+                                    </Button>
+                                </Grid>
+
+                            </Panel>
+                        </Border>
+
+                        <StackPanel Grid.Row="1">
+                            <Grid Name="GradientOptions"
+                                  Margin="6,0,6,6"
+                                  IsVisible="False"
+                                  RowDefinitions="Auto,Auto">
+                                <ComboBox Name="GradientTypeBox"
+                                          Padding="6,5,0,5"
+                                          Theme="{StaticResource LiteComboBoxStyle}">
+                                    <ComboBoxItem Content="{x:Static lang:Strings.Linear}" />
+                                    <ComboBoxItem Content="{x:Static lang:Strings.Conical}" />
+                                    <ComboBoxItem Content="{x:Static lang:Strings.Radial}" />
+                                </ComboBox>
+                                <local:GradientStopsSlider Name="GradientStopsSlider"
+                                                           Grid.Row="1"
+                                                           BackgroundStops="{TemplateBinding BackgroundStops}" />
+                            </Grid>
+                            <Grid Name="DrawableOptions"
+                                  Margin="6,0,6,6"
+                                  IsVisible="False"
+                                  RowDefinitions="Auto,Auto">
+                                <Button Name="ChangeDrawableButton" Theme="{StaticResource LiteButtonStyle}">
+                                    <Grid ColumnDefinitions="*,32">
+                                        <TextBlock Padding="6,5,0,5"
+                                                   VerticalAlignment="Center"
+                                                   Text="{TemplateBinding DrawableName}" />
+
+                                        <ui:FAFontIcon Grid.Column="1"
+                                                     MinHeight="{DynamicResource ComboBoxMinHeight}"
+                                                     Margin="0,0,14,0"
+                                                     HorizontalAlignment="Right"
+                                                     VerticalAlignment="Center"
+                                                     FontFamily="{DynamicResource SymbolThemeFontFamily}"
+                                                     FontSize="12"
+                                                     Foreground="{DynamicResource ComboBoxDropDownGlyphForeground}"
+                                                     Glyph="&#xE70D;"
+                                                     IsHitTestVisible="False" />
+                                    </Grid>
+                                </Button>
+
+                                <Button Name="EditDrawableButton"
+                                        Grid.Row="1"
+                                        Height="32"
+                                        HorizontalAlignment="Stretch"
+                                        VerticalContentAlignment="Center"
+                                        Classes="accent"
+                                        Content="{x:Static lang:Strings.EditDrawable}"
+                                        IsEnabled="{TemplateBinding CanEditDrawable}" />
+                            </Grid>
+
+                            <ContentPresenter Name="ContentPresenter"
+                                              Margin="{TemplateBinding Padding}"
+                                              HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                              Content="{TemplateBinding Content}"
+                                              ContentTemplate="{TemplateBinding ContentTemplate}"
+                                              IsEnabled="False" />
+                        </StackPanel>
+
+                        <Panel Name="PaletteContent"
+                               Grid.Row="1"
+                               MaxHeight="450"
+                               IsVisible="False">
+                            <local:ColorPaletteView Name="PaletteView" />
+                        </Panel>
+                    </Grid>
+                </Border>
+            </ControlTemplate>
+        </Setter>
+
+        <Style Selector="^:palette /template/ ContentPresenter#ContentPresenter">
+            <Setter Property="IsVisible" Value="False" />
+        </Style>
+        <Style Selector="^:palette /template/ Panel#PaletteContent">
+            <Setter Property="IsVisible" Value="True" />
+        </Style>
+
+        <Style Selector="^:gradient /template/ Grid#GradientOptions">
+            <Setter Property="IsVisible" Value="True" />
+        </Style>
+        <Style Selector="^:gradient /template/ ContentPresenter#ContentPresenter">
+            <Setter Property="IsEnabled" Value="True" />
+        </Style>
+
+        <Style Selector="^:solid /template/ ContentPresenter#ContentPresenter">
+            <Setter Property="IsEnabled" Value="True" />
+        </Style>
+
+        <Style Selector="^:drawable /template/ Grid#DrawableOptions">
+            <Setter Property="IsVisible" Value="True" />
+        </Style>
+        <Style Selector="^:drawable /template/ ContentPresenter#ContentPresenter">
+            <Setter Property="IsVisible" Value="False" />
+        </Style>
+
+        <Style Selector="^ /template/ WrapPanel#TabLayout">
+            <Style Selector="^ &gt; ToggleButton">
+                <Setter Property="Width" Value="32" />
+                <Setter Property="Height" Value="32" />
+                <Setter Property="Margin" Value="0,0,4,0" />
+                <Setter Property="Theme" Value="{StaticResource ColorPickerTypeTransparentToggleButtonStyle}" />
+
+                <Style Selector="^ &gt; ui|FAFontIcon">
+                    <Setter Property="FontFamily" Value="{DynamicResource SymbolThemeFontFamily}" />
+                </Style>
+
+                <Style Selector="^ &gt; Border.icon">
+                    <Setter Property="Padding" Value="2" />
+                    <Setter Property="BorderThickness" Value="1" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+                    <Setter Property="CornerRadius" Value="2" />
+
+                    <Style Selector="^ &gt; Rectangle">
+                        <Setter Property="Width" Value="12" />
+                        <Setter Property="Height" Value="12" />
+                        <Setter Property="RadiusX" Value="1" />
+                        <Setter Property="RadiusY" Value="1" />
+                    </Style>
+                    <Style Selector="^ &gt; icons|FluentIcon">
+                        <Setter Property="Width" Value="12" />
+                        <Setter Property="Height" Value="12" />
+                    </Style>
+                </Style>
+            </Style>
+        </Style>
+    </ControlTheme>
+</ResourceDictionary>
