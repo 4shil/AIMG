@@ -1,0 +1,186 @@
+<UserControl x:Class="Beutl.Editor.Components.ColorGradingTab.Views.ColorGradingTabView"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="using:Beutl.Controls"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:local="using:Beutl.Editor.Components.ColorGradingTab.Views"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:pe="using:Beutl.Controls.PropertyEditors"
+             xmlns:usage="using:Beutl.Editor.Components.Helpers"
+             xmlns:vm="using:Beutl.Editor.Components.ColorGradingTab.ViewModels"
+             d:DesignHeight="360"
+             d:DesignWidth="1080"
+             x:CompileBindings="True"
+             x:DataType="vm:ColorGradingTabViewModel"
+             mc:Ignorable="d">
+    <Grid RowDefinitions="Auto,*">
+        <controls:ToolTabBar x:Name="ToolBar" Grid.Row="0">
+            <controls:ToolTabBarPanel ItemSpacing="4">
+                <TextBlock Text="{x:Static lang:Strings.ColorGrading}" Theme="{StaticResource ToolTabBarTitleTextBlockTheme}" />
+
+                <ToggleButton x:Name="NumberEditorsButton"
+                              Width="32"
+                              Height="32"
+                              Padding="{DynamicResource ToolTabBarIconButtonPadding}"
+                              VerticalAlignment="Center"
+                              AutomationProperties.Name="{x:Static lang:Strings.ColorGrading_ShowAdjustments}"
+                              IsChecked="{Binding IsNumberEditorsVisible.Value, Mode=TwoWay}"
+                              Theme="{StaticResource ColorPickerTypeTransparentToggleButtonStyle}"
+                              ToolTip.Tip="{x:Static lang:Strings.ColorGrading_ShowAdjustments}">
+                    <icons:FluentIcon FontSize="16" Icon="Options" />
+                </ToggleButton>
+
+                <Button x:Name="ResetAllButton"
+                        Width="32"
+                        Height="32"
+                        VerticalAlignment="Center"
+                        usage:UsageTracking.Feature="ColorGrading.ResetAll"
+                        AutomationProperties.Name="{x:Static lang:Strings.ColorGrading_ResetAll}"
+                        Click="OnResetAllClick"
+                        IsEnabled="{Binding HasEffect.Value}"
+                        Theme="{StaticResource ToolTabBarIconButtonTheme}"
+                        ToolTip.Tip="{x:Static lang:Strings.ColorGrading_ResetAll}">
+                    <icons:FluentIcon FontSize="16" Icon="ArrowReset" />
+                </Button>
+
+                <ComboBox x:Name="WheelModeComboBox"
+                          HorizontalAlignment="Right"
+                          VerticalAlignment="Center"
+                          ItemsSource="{Binding AvailableWheelModes}"
+                          SelectedValue="{Binding WheelMode.Value, Mode=TwoWay}"
+                          Theme="{StaticResource LiteComboBoxStyle}"
+                          ToolTip.Tip="{Binding WheelMode.Value.Name}">
+                    <ComboBox.ItemTemplate>
+                        <DataTemplate x:DataType="vm:ColorGradingWheelMode">
+                            <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                        </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                </ComboBox>
+            </controls:ToolTabBarPanel>
+        </controls:ToolTabBar>
+
+        <local:GradingContentScrollViewer x:Name="ContentScroller"
+                                         Grid.Row="1"
+                                         Margin="0,8,0,10"
+                                         Padding="12,0"
+                                         HorizontalScrollBarVisibility="Disabled"
+                                         IsVisible="{Binding HasEffect.Value}"
+                                         VerticalScrollBarVisibility="Auto">
+            <local:GradingContentPanel x:Name="ContentPanel" Grid.IsSharedSizeScope="True">
+                <ScrollViewer x:Name="AdjustmentsScroller"
+                              HorizontalScrollBarVisibility="Disabled"
+                              IsVisible="{Binding IsNumberEditorsVisible.Value}"
+                              VerticalScrollBarVisibility="Auto">
+                    <!--  Each group's name stands above its sliders. The groups share a row while each gets a slider of some
+                          length, and stack otherwise, as they do beside the wheels.  -->
+                    <local:GradingAdjustmentsPanel x:Name="AdjustmentGroups">
+                        <StackPanel Spacing="2">
+                            <TextBlock Text="{x:Static lang:Strings.ColorGrading_WhiteBalance}" Theme="{StaticResource GradingGroupLabelTheme}" />
+                            <pe:NumberSliderEditor x:Name="TemperatureEditor"
+                                                   x:TypeArguments="x:Single"
+                                                   Theme="{StaticResource NumberSliderEditorTheme}" />
+                            <pe:NumberSliderEditor x:Name="TintEditor"
+                                                   x:TypeArguments="x:Single"
+                                                   Theme="{StaticResource NumberSliderEditorTheme}" />
+                        </StackPanel>
+
+                        <StackPanel Spacing="2">
+                            <TextBlock Text="{x:Static lang:Strings.ColorGrading_Tone}" Theme="{StaticResource GradingGroupLabelTheme}" />
+                            <pe:NumberSliderEditor x:Name="ExposureEditor"
+                                                   x:TypeArguments="x:Single"
+                                                   Theme="{StaticResource NumberSliderEditorTheme}" />
+                            <pe:NumberSliderEditor x:Name="ContrastEditor"
+                                                   x:TypeArguments="x:Single"
+                                                   Theme="{StaticResource NumberSliderEditorTheme}" />
+                            <pe:NumberSliderEditor x:Name="ContrastPivotEditor"
+                                                   x:TypeArguments="x:Single"
+                                                   Theme="{StaticResource NumberSliderEditorTheme}" />
+                        </StackPanel>
+
+                        <StackPanel Spacing="2">
+                            <TextBlock Text="{x:Static lang:Strings.ColorGrading_Color}" Theme="{StaticResource GradingGroupLabelTheme}" />
+                            <pe:NumberSliderEditor x:Name="SaturationEditor"
+                                                   x:TypeArguments="x:Single"
+                                                   Theme="{StaticResource NumberSliderEditorTheme}" />
+                            <pe:NumberSliderEditor x:Name="VibranceEditor"
+                                                   x:TypeArguments="x:Single"
+                                                   Theme="{StaticResource NumberSliderEditorTheme}" />
+                            <pe:NumberSliderEditor x:Name="HueEditor"
+                                                   x:TypeArguments="x:Single"
+                                                   Theme="{StaticResource NumberSliderEditorTheme}" />
+                        </StackPanel>
+                    </local:GradingAdjustmentsPanel>
+                </ScrollViewer>
+
+                <pe:ColorWheelsPanel x:Name="LiftWheels" IsVisible="{Binding IsLiftGammaGainMode.Value}">
+                    <pe:ColorGradingWheel x:Name="LiftPicker" />
+                    <pe:ColorGradingWheel x:Name="GammaPicker" />
+                    <pe:ColorGradingWheel x:Name="GainPicker" />
+                    <pe:ColorGradingWheel x:Name="OffsetPicker" />
+                </pe:ColorWheelsPanel>
+
+                <pe:ColorWheelsPanel x:Name="LogWheels" IsVisible="{Binding IsLogMode.Value}">
+                    <pe:ColorGradingWheel x:Name="ShadowsPicker" />
+                    <pe:ColorGradingWheel x:Name="MidtonesPicker" />
+                    <pe:ColorGradingWheel x:Name="HighlightsPicker" />
+                </pe:ColorWheelsPanel>
+
+                <!--  Narrow, the range's boxes go under the slider so that it keeps its length, and wrap if they must.  -->
+                <Grid x:Name="TonalRangeRow"
+                      IsVisible="{Binding IsLogMode.Value}"
+                      Container.Name="TonalRangeRow"
+                      Container.Sizing="Width"
+                      RowDefinitions="Auto,Auto">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.Styles>
+                        <Style Selector="WrapPanel#TonalRangeEditors">
+                            <Setter Property="Grid.Column" Value="2" />
+                            <Setter Property="Margin" Value="16,0,0,0" />
+                        </Style>
+                        <ContainerQuery Name="TonalRangeRow" Query="max-width:600">
+                            <Style Selector="WrapPanel#TonalRangeEditors">
+                                <Setter Property="Grid.Row" Value="1" />
+                                <Setter Property="Grid.Column" Value="0" />
+                                <Setter Property="Grid.ColumnSpan" Value="3" />
+                                <Setter Property="Margin" Value="0,6,0,0" />
+                                <Setter Property="HorizontalAlignment" Value="Right" />
+                            </Style>
+                        </ContainerQuery>
+                    </Grid.Styles>
+
+                    <TextBlock Margin="0,0,16,0"
+                               VerticalAlignment="Center"
+                               Text="{x:Static lang:Strings.ColorGrading_TonalRange}"
+                               Theme="{StaticResource GradingGroupLabelTheme}" />
+                    <pe:TonalRangeSlider x:Name="TonalRangeSlider"
+                                         Grid.Column="1"
+                                         VerticalAlignment="Center" />
+                    <WrapPanel x:Name="TonalRangeEditors"
+                               ItemSpacing="16"
+                               LineSpacing="4">
+                        <pe:NumberEditor x:Name="LowRangeEditor"
+                                         x:TypeArguments="x:Single"
+                                         Theme="{StaticResource GradingCompactNumberEditor}" />
+                        <pe:NumberEditor x:Name="HighRangeEditor"
+                                         x:TypeArguments="x:Single"
+                                         Theme="{StaticResource GradingCompactNumberEditor}" />
+                    </WrapPanel>
+                </Grid>
+            </local:GradingContentPanel>
+        </local:GradingContentScrollViewer>
+
+        <controls:EmptyState Grid.Row="1"
+                             Title="{x:Static lang:MessageStrings.ColorGradingMissing}"
+                             IsVisible="{Binding !HasEffect.Value}">
+            <controls:EmptyState.Icon>
+                <icons:FluentIcon Icon="ColorBackground" />
+            </controls:EmptyState.Icon>
+        </controls:EmptyState>
+    </Grid>
+</UserControl>
