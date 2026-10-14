@@ -1,0 +1,170 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+        xmlns:views="using:Beutl.Editor.Components.AgentTab.Views">
+    <Styles.Resources>
+        <ResourceDictionary>
+            <ControlTheme x:Key="AgentDisclosureToggleTheme" TargetType="ToggleButton">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderBrush" Value="Transparent" />
+                <Setter Property="Template">
+                    <ControlTemplate>
+                        <ContentPresenter x:Name="PART_ContentPresenter"
+                                          Background="Transparent" BorderBrush="Transparent" BorderThickness="0"
+                                          Padding="{TemplateBinding Padding}"
+                                          HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}"
+                                          Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" />
+                    </ControlTemplate>
+                </Setter>
+            </ControlTheme>
+            <!-- The prompt keeps raw Markdown in its Text. AgentComposerTextPresenter shows it formatted and the
+                 decoration layer paints code cards, quotes and code chips behind it. The padding sits inside the
+                 scroll viewer so a code card can reach a little past the text into it. -->
+            <ControlTheme x:Key="{x:Type views:AgentComposerPromptBox}"
+                          TargetType="views:AgentComposerPromptBox"
+                          BasedOn="{StaticResource {x:Type TextBox}}">
+                <Setter Property="Template">
+                    <ControlTemplate TargetType="views:AgentComposerPromptBox">
+                        <Border Name="PART_BorderElement"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="{TemplateBinding CornerRadius}">
+                            <ScrollViewer Name="PART_ScrollViewer"
+                                          HorizontalScrollBarVisibility="{TemplateBinding (ScrollViewer.HorizontalScrollBarVisibility)}"
+                                          VerticalScrollBarVisibility="{TemplateBinding (ScrollViewer.VerticalScrollBarVisibility)}"
+                                          IsScrollChainingEnabled="{TemplateBinding (ScrollViewer.IsScrollChainingEnabled)}"
+                                          AllowAutoHide="{TemplateBinding (ScrollViewer.AllowAutoHide)}"
+                                          BringIntoViewOnFocusChange="{TemplateBinding (ScrollViewer.BringIntoViewOnFocusChange)}">
+                                <!-- As a TextBox: the text cursor over what is edited, and the arrow over the scrollbars. -->
+                                <ScrollViewer.Styles>
+                                    <Style Selector="ScrollContentPresenter#PART_ContentPresenter">
+                                        <Setter Property="Cursor" Value="IBeam" />
+                                    </Style>
+                                </ScrollViewer.Styles>
+                                <Panel Margin="{TemplateBinding Padding}">
+                                    <DockPanel Name="PART_PlaceholderHost" HorizontalSpacing="8">
+                                        <DockPanel.IsVisible>
+                                            <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                                <Binding ElementName="PART_TextPresenter" Path="PreeditText" Converter="{x:Static StringConverters.IsNullOrEmpty}" />
+                                                <Binding RelativeSource="{RelativeSource TemplatedParent}" Path="Text" Converter="{x:Static StringConverters.IsNullOrEmpty}" />
+                                            </MultiBinding>
+                                        </DockPanel.IsVisible>
+                                        <!-- Only while the key reaches the prompt. -->
+                                        <Border Name="PART_PlaceholderKey" DockPanel.Dock="Right" VerticalAlignment="Top" Padding="5,0,5,1"
+                                                CornerRadius="4" BorderThickness="1" BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                                                Background="{DynamicResource SubtleFillColorSecondaryBrush}">
+                                            <Border.IsVisible>
+                                                <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                                    <Binding RelativeSource="{RelativeSource TemplatedParent}" Path="OffersPlaceholder" />
+                                                    <Binding RelativeSource="{RelativeSource TemplatedParent}" Path="IsFocused" />
+                                                </MultiBinding>
+                                            </Border.IsVisible>
+                                            <TextBlock Text="Tab" FontSize="11" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                        </Border>
+                                        <TextBlock Name="PART_Placeholder"
+                                                   Foreground="{TemplateBinding PlaceholderForeground}"
+                                                   Opacity="{DynamicResource TextControlPlaceholderOpacity}"
+                                                   Text="{TemplateBinding PlaceholderText}"
+                                                   TextAlignment="{TemplateBinding TextAlignment}"
+                                                   TextWrapping="{TemplateBinding TextWrapping}"
+                                                   HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                   VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                                    </DockPanel>
+                                    <views:AgentComposerDecorationLayer Presenter="{Binding ElementName=PART_TextPresenter}"
+                                                                        IsHitTestVisible="False" />
+                                    <views:AgentComposerTextPresenter Name="PART_TextPresenter"
+                                                                      Text="{TemplateBinding Text, Mode=TwoWay}"
+                                                                      IsRevealActive="{TemplateBinding IsEditing}"
+                                                                      CaretBlinkInterval="{TemplateBinding CaretBlinkInterval}"
+                                                                      CaretIndex="{TemplateBinding CaretIndex}"
+                                                                      SelectionStart="{TemplateBinding SelectionStart}"
+                                                                      SelectionEnd="{TemplateBinding SelectionEnd}"
+                                                                      TextAlignment="{TemplateBinding TextAlignment}"
+                                                                      TextWrapping="{TemplateBinding TextWrapping}"
+                                                                      LineHeight="{TemplateBinding LineHeight}"
+                                                                      LetterSpacing="{TemplateBinding LetterSpacing}"
+                                                                      SelectionBrush="{TemplateBinding SelectionBrush}"
+                                                                      SelectionForegroundBrush="{TemplateBinding SelectionForegroundBrush}"
+                                                                      CaretBrush="{TemplateBinding CaretBrush}"
+                                                                      HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                                      VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                                </Panel>
+                            </ScrollViewer>
+                        </Border>
+                    </ControlTemplate>
+                </Setter>
+            </ControlTheme>
+            <ControlTheme x:Key="AgentLiteButtonTheme" TargetType="Button">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderBrush" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="VerticalContentAlignment" Value="Center" />
+                <Setter Property="Template">
+                    <ControlTemplate>
+                        <ContentPresenter x:Name="PART_ContentPresenter"
+                                          Background="Transparent" BorderBrush="Transparent" BorderThickness="0"
+                                          Padding="{TemplateBinding Padding}"
+                                          HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}"
+                                          Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" />
+                    </ControlTemplate>
+                </Setter>
+                <Style Selector="^:pointerover">
+                    <Setter Property="Opacity" Value="0.8" />
+                </Style>
+                <Style Selector="^:pressed, ^:flyout-open">
+                    <Setter Property="Opacity" Value="0.5" />
+                </Style>
+                <Style Selector="^:disabled">
+                    <Setter Property="Opacity" Value="0.4" />
+                </Style>
+            </ControlTheme>
+        </ResourceDictionary>
+    </Styles.Resources>
+
+    <Style Selector="Button#ModelButton views|AgentProviderIcon">
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+    </Style>
+    <Style Selector="Border.agent-wide-gutter">
+        <Setter Property="Padding" Value="0" />
+    </Style>
+    <Style Selector="views|AgentTabView.wide Border.agent-wide-gutter">
+        <Setter Property="Padding" Value="18,0" />
+    </Style>
+    <Style Selector="Border.agent-card">
+        <Setter Property="Background" Value="{DynamicResource CardBackgroundFillColorDefaultBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="{DynamicResource OverlayCornerRadius}" />
+        <Setter Property="Padding" Value="11,10" />
+    </Style>
+    <!-- Cards in the bottom deck float over the scrolling timeline; paint the dock surface
+         behind their translucent card brush so timeline text cannot show through. -->
+    <Style Selector="views|AgentCardSurface">
+        <Setter Property="BaseBrush" Value="{DynamicResource DockSurfaceWorkbenchBrush}" />
+        <Setter Property="SurfaceBrush" Value="{DynamicResource DockSurfacePanelBrush}" />
+    </Style>
+    <Style Selector="Border.agent-composer:pointerover">
+        <Setter Property="BorderBrush" Value="{DynamicResource ControlStrokeColorSecondaryBrush}" />
+    </Style>
+    <Style Selector="Border.agent-composer:focus-within">
+        <Setter Property="BorderBrush" Value="{DynamicResource AccentFillColorDefaultBrush}" />
+    </Style>
+    <Style Selector="Border.agent-composer Border.agent-drop-indicator">
+        <Setter Property="IsVisible" Value="False" />
+    </Style>
+    <Style Selector="Border.agent-composer.dragover Border.agent-drop-indicator">
+        <Setter Property="IsVisible" Value="True" />
+    </Style>
+    <!-- A menu would inherit the muted foreground of the button that opens it, and look disabled. -->
+    <Style Selector="MenuFlyoutPresenter">
+        <Setter Property="Foreground" Value="{DynamicResource MenuFlyoutItemForeground}" />
+    </Style>
+    <Style Selector="FlyoutPresenter.agent-thread-picker">
+        <Setter Property="Padding" Value="8" />
+    </Style>
+    <Style Selector="FlyoutPresenter.agent-model-picker">
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="MaxWidth" Value="520" />
