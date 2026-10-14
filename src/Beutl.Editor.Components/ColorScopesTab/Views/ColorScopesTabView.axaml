@@ -1,0 +1,187 @@
+<UserControl x:Class="Beutl.Editor.Components.ColorScopesTab.Views.ColorScopesTabView"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="using:Beutl.Controls"
+             xmlns:converters="using:Beutl.Editor.Components.Converters"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:scopes="using:Beutl.Editor.Components.ColorScopesTab.Views.Scopes"
+             xmlns:viewModels="using:Beutl.Editor.Components.ColorScopesTab.ViewModels"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             x:CompileBindings="True"
+             x:DataType="viewModels:ColorScopesTabViewModel"
+             mc:Ignorable="d">
+    <Grid RowDefinitions="Auto,*">
+        <controls:ToolTabBar x:Name="ToolBar">
+            <WrapPanel Margin="8,0,0,0" ItemSpacing="8" LineSpacing="4">
+                <ComboBox x:Name="ScopeTypeComboBox"
+                          HorizontalAlignment="Stretch"
+                          VerticalAlignment="Center"
+                          SelectedIndex="{Binding SelectedScopeType.Value, Converter={x:Static converters:EnumIndexConverters.ScopeTypes}}"
+                          Theme="{StaticResource LiteComboBoxStyle}">
+                    <ComboBoxItem Content="{x:Static lang:Strings.Waveform}" />
+                    <ComboBoxItem Content="{x:Static lang:Strings.Histogram}" />
+                    <ComboBoxItem Content="{x:Static lang:Strings.Vectorscope}" />
+                    <ComboBoxItem Content="{x:Static lang:Strings.FalseColor}" />
+                    <ComboBoxItem Content="{x:Static lang:Strings.Zebra}" />
+                </ComboBox>
+
+                <Grid VerticalAlignment="Center"
+                      IsVisible="{Binding SelectedScopeType.Value, Converter={x:Static converters:EnumIndexConverters.ScopeTypes}, ConverterParameter=Waveform}">
+                    <ComboBox x:Name="WaveformModeComboBox"
+                              HorizontalAlignment="Stretch"
+                              SelectedIndex="{Binding WaveformMode.Value, Converter={x:Static converters:EnumIndexConverters.WaveformModes}}"
+                              Theme="{StaticResource LiteComboBoxStyle}">
+                        <ComboBoxItem Content="{x:Static lang:Strings.Luma}" />
+                        <ComboBoxItem Content="{x:Static lang:Strings.RgbOverlay}" />
+                        <ComboBoxItem Content="{x:Static lang:Strings.RgbParade}" />
+                    </ComboBox>
+                </Grid>
+
+                <Grid VerticalAlignment="Center"
+                      IsVisible="{Binding SelectedScopeType.Value, Converter={x:Static converters:EnumIndexConverters.ScopeTypes}, ConverterParameter=Histogram}">
+                    <ComboBox x:Name="HistogramModeComboBox"
+                              HorizontalAlignment="Stretch"
+                              SelectedIndex="{Binding HistogramMode.Value, Converter={x:Static converters:EnumIndexConverters.HistogramModes}}"
+                              Theme="{StaticResource LiteComboBoxStyle}">
+                        <ComboBoxItem Content="{x:Static lang:Strings.RgbOverlay}" />
+                        <ComboBoxItem Content="{x:Static lang:Strings.RgbParade}" />
+                    </ComboBox>
+                </Grid>
+
+                <Button x:Name="ZebraSettingsButton"
+                        VerticalAlignment="Center"
+                        IsVisible="{Binding SelectedScopeType.Value, Converter={x:Static converters:EnumIndexConverters.ScopeTypes}, ConverterParameter=Zebra}"
+                        Theme="{StaticResource ToolTabBarIconButtonTheme}"
+                        ToolTip.Tip="{x:Static lang:Strings.Settings}">
+                    <icons:FluentIcon FontSize="16" Icon="Settings" />
+                    <Button.Flyout>
+                        <Flyout Placement="Bottom">
+                            <Flyout.FlyoutPresenterTheme>
+                                <ControlTheme BasedOn="{StaticResource {x:Type FlyoutPresenter}}"
+                                              TargetType="FlyoutPresenter">
+                                    <Setter Property="Padding" Value="0" />
+                                </ControlTheme>
+                            </Flyout.FlyoutPresenterTheme>
+
+                            <StackPanel Width="288">
+                                <StackPanel.Styles>
+                                    <Style Selector="TextBlock.section">
+                                        <Setter Property="Theme" Value="{StaticResource BodyStrongTextBlockStyle}" />
+                                        <Setter Property="FontSize" Value="13" />
+                                        <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+                                        <Setter Property="Margin" Value="0,0,0,4" />
+                                    </Style>
+                                    <Style Selector="TextBlock.field">
+                                        <Setter Property="VerticalAlignment" Value="Center" />
+                                        <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+                                    </Style>
+                                </StackPanel.Styles>
+
+                                <Border Padding="16,12,16,12">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <icons:FluentIcon VerticalAlignment="Center"
+                                                          FontSize="16"
+                                                          Icon="Settings" />
+                                        <TextBlock VerticalAlignment="Center"
+                                                   Text="{x:Static lang:Strings.Zebra}"
+                                                   Theme="{StaticResource BodyStrongTextBlockStyle}" />
+                                    </StackPanel>
+                                </Border>
+                                <Separator Height="1" Margin="0" />
+
+                                <StackPanel Margin="16,12,16,12" Spacing="10">
+                                    <TextBlock Classes="section" Text="{x:Static lang:Strings.Threshold}" />
+
+                                    <Grid ColumnDefinitions="92,*"
+                                          ColumnSpacing="12"
+                                          RowDefinitions="Auto,Auto"
+                                          RowSpacing="8">
+                                        <TextBlock Classes="field" Text="{x:Static lang:Strings.ZebraHighThreshold}" />
+                                        <NumericUpDown Grid.Column="1"
+                                                       HorizontalAlignment="Stretch"
+                                                       FormatString="F2"
+                                                       Increment="0.01"
+                                                       Maximum="1"
+                                                       Minimum="0"
+                                                       Value="{Binding ZebraHighThreshold.Value, Mode=TwoWay}" />
+
+                                        <TextBlock Grid.Row="1"
+                                                   Classes="field"
+                                                   Text="{x:Static lang:Strings.ZebraLowThreshold}" />
+                                        <NumericUpDown Grid.Row="1"
+                                                       Grid.Column="1"
+                                                       HorizontalAlignment="Stretch"
+                                                       FormatString="F2"
+                                                       Increment="0.01"
+                                                       Maximum="1"
+                                                       Minimum="0"
+                                                       Value="{Binding ZebraLowThreshold.Value, Mode=TwoWay}" />
+                                    </Grid>
+                                </StackPanel>
+                            </StackPanel>
+                        </Flyout>
+                    </Button.Flyout>
+                </Button>
+
+                <ComboBox x:Name="ColorSpaceComboBox"
+                          HorizontalAlignment="Stretch"
+                          VerticalAlignment="Center"
+                          SelectedIndex="{Binding ColorSpace.Value, Converter={x:Static converters:EnumIndexConverters.ScopeColorSpaces}}"
+                          Theme="{StaticResource LiteComboBoxStyle}">
+                    <ComboBoxItem Content="{x:Static lang:Strings.Gamma}" />
+                    <ComboBoxItem Content="{x:Static lang:Strings.Linear}" />
+                </ComboBox>
+            </WrapPanel>
+        </controls:ToolTabBar>
+
+        <Panel Grid.Row="1">
+            <scopes:WaveformControl x:Name="WaveformControl"
+                                    AxisBrush="{StaticResource ColorScopeAxisBrush}"
+                                    BackgroundBrush="{StaticResource ColorScopeBackgroundBrush}"
+                                    ColorSpace="{Binding ColorSpace.Value}"
+                                    HdrRange="{Binding WaveformHdrRange.Value, Mode=TwoWay}"
+                                    IsVisible="{Binding SelectedScopeType.Value, Converter={x:Static converters:EnumIndexConverters.ScopeTypes}, ConverterParameter=Waveform}"
+                                    LabelBrush="{StaticResource ColorScopeLabelBrush}"
+                                    Mode="{Binding WaveformMode.Value}"
+                                    SourceBitmap="{Binding SourceBitmap.Value}" />
+
+            <scopes:HistogramControl x:Name="HistogramControl"
+                                     AxisBrush="{StaticResource ColorScopeAxisBrush}"
+                                     BackgroundBrush="{StaticResource ColorScopeBackgroundBrush}"
+                                     ColorSpace="{Binding ColorSpace.Value}"
+                                     HdrRange="{Binding HistogramHdrRange.Value, Mode=TwoWay}"
+                                     IsVisible="{Binding SelectedScopeType.Value, Converter={x:Static converters:EnumIndexConverters.ScopeTypes}, ConverterParameter=Histogram}"
+                                     LabelBrush="{StaticResource ColorScopeLabelBrush}"
+                                     Mode="{Binding HistogramMode.Value}"
+                                     SourceBitmap="{Binding SourceBitmap.Value}" />
+
+            <scopes:VectorscopeControl x:Name="VectorscopeControl"
+                                       AxisBrush="{StaticResource ColorScopeAxisBrush}"
+                                       BackgroundBrush="{StaticResource ColorScopeBackgroundBrush}"
+                                       ColorSpace="{Binding ColorSpace.Value}"
+                                       IsVisible="{Binding SelectedScopeType.Value, Converter={x:Static converters:EnumIndexConverters.ScopeTypes}, ConverterParameter=Vectorscope}"
+                                       LabelBrush="{StaticResource ColorScopeLabelBrush}"
+                                       SourceBitmap="{Binding SourceBitmap.Value}" />
+
+            <scopes:FalseColorControl x:Name="FalseColorControl"
+                                      BackgroundBrush="{StaticResource ColorScopeBackgroundBrush}"
+                                      ColorSpace="{Binding ColorSpace.Value}"
+                                      HdrRange="{Binding FalseColorHdrRange.Value, Mode=TwoWay}"
+                                      IsVisible="{Binding SelectedScopeType.Value, Converter={x:Static converters:EnumIndexConverters.ScopeTypes}, ConverterParameter=FalseColor}"
+                                      SourceBitmap="{Binding SourceBitmap.Value}" />
+
+            <scopes:ZebraControl x:Name="ZebraControl"
+                                 BackgroundBrush="{StaticResource ColorScopeBackgroundBrush}"
+                                 ColorSpace="{Binding ColorSpace.Value}"
+                                 HdrRange="{Binding ZebraHdrRange.Value, Mode=TwoWay}"
+                                 HighThreshold="{Binding ZebraHighThreshold.Value}"
+                                 IsVisible="{Binding SelectedScopeType.Value, Converter={x:Static converters:EnumIndexConverters.ScopeTypes}, ConverterParameter=Zebra}"
+                                 LowThreshold="{Binding ZebraLowThreshold.Value}"
+                                 SourceBitmap="{Binding SourceBitmap.Value}" />
+        </Panel>
+    </Grid>
+</UserControl>
