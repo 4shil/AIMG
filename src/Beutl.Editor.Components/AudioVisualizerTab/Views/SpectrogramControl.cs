@@ -1,0 +1,141 @@
+﻿using Avalonia;
+using Avalonia.Media;
+using Avalonia.Media.Immutable;
+using Beutl.Audio;
+using Beutl.Audio.Graph;
+using Beutl.Editor.Components.AudioVisualizerTab.Utilities;
+using Beutl.Editor.Components.AudioVisualizerTab.ViewModels;
+
+namespace Beutl.Editor.Components.AudioVisualizerTab.Views;
+
+public sealed partial class SpectrogramControl : AudioVisualizerControlBase
+{
+    private const float WindowSeconds = 4f;
+    private const int TimeColumns = 192;
+    private const int VerticalBands = 96;
+
+    private float[] _samplesL = [];
+    private float[] _samplesR = [];
+    private float[] _mono = [];
+    private float[] _real = [];
+    private float[] _imag = [];
+    private float[] _mags = [];
+    private readonly ImmutableSolidColorBrush?[] _brushCache = new ImmutableSolidColorBrush?[256];
+    private Color _brushCacheBaseColor;
+
+    static SpectrogramControl()
+    {
+        AffectsRender<SpectrogramControl>(FftSizeProperty, MinDecibelsProperty);
+    }
+
+    [GeneratedStyledProperty(DefaultValue = 1024)]
+    public partial int FftSize { get; set; }
+
+    [GeneratedStyledProperty(DefaultValue = -90f)]
+    public partial float MinDecibels { get; set; }
+
+    public override void Render(DrawingContext context)
+    {
+        Rect bounds = new(Bounds.Size);
+        context.FillRectangle(Brushes.Transparent, bounds);
+
+        AudioSampleRingBuffer? buffer = RingBuffer;
+        if (buffer == null || bounds.Width < 8 || bounds.Height < 8) return;
+
+        int sampleRate = buffer.SampleRate;
+        if (sampleRate <= 0) return;
+
+        int fftSize = Fft.ClampToPowerOfTwo(FftSize, min: 256, max: 4096);
+        int totalSamples = Math.Max(fftSize * 2, (int)(WindowSeconds * sampleRate));
+
+        EnsureBuffers(fftSize, totalSamples);
+
+        // Read a continuous window ending at the playhead — same convention used by
+        // SpectrumControl so the rightmost column visually aligns with "now".
+        int got = buffer.ReadAroundTime(PlayheadTime, _samplesL, _samplesR, totalSamples);
+        if (got < fftSize) return;
+
+        Span<float> mono = _mono.AsSpan(0, totalSamples);
+        SpectrumBands.MixToMono(_samplesL, _samplesR, mono);
+
+        Span<float> real = _real.AsSpan(0, fftSize);
+        Span<float> imag = _imag.AsSpan(0, fftSize);
+        int bins = fftSize / 2;
+        Span<float> mags = _mags.AsSpan(0, bins);
+
+        int columns = TimeColumns;
+        double colWidth = bounds.Width / columns;
+        double rowHeight = bounds.Height / VerticalBands;
+        float referenceMag = fftSize * 0.5f;
+        float minDb = MinDecibels;
+        float rangeDb = -minDb;
+
+        Color baseColor = (PrimaryBrush as ISolidColorBrush)?.Color ?? Colors.LimeGreen;
+        if (baseColor != _brushCacheBaseColor)
+        {
+            Array.Clear(_brushCache);
+            _brushCacheBaseColor = baseColor;
+        }
+
+        for (int col = 0; col < columns; col++)
+        {
+            float t = (col + 0.5f) / columns;
+            int center = (int)(t * totalSamples);
+
+            // Engine's helper applies the same zero-padded window extraction used by
+            // AudioSpectrogramDrawable, so column alignment matches the renderer.
+            SoundSamplingHelper.ExtractWindow(mono, center, real);
+            imag.Clear();
+            Fft.ApplyHann(real);
+            Fft.Forward(real, imag);
+            Fft.Magnitudes(real, imag, mags);
+
+            double colX = col * colWidth;
+            double drawColWidth = Math.Max(1.0, colWidth + 0.5);
+
+            for (int b = 0; b < VerticalBands; b++)
+            {
+                // Logarithmic frequency axis: row b covers bin range [bins^(b/B), bins^((b+1)/B)]
+                SpectrumBands.GetBinRange(bins, b, VerticalBands, out int binLow, out int binHigh);
+
+                float maxMag = 0f;
+                for (int k = binLow; k < binHigh; k++)
+                {
+                    if (mags[k] > maxMag) maxMag = mags[k];
+                }
+
+                float db = MathF.Max(Fft.MagnitudeToDb(maxMag, referenceMag), minDb);
+                float norm = (db - minDb) / rangeDb;
+                if (norm <= 0f) continue;
+
+                byte alpha = (byte)Math.Clamp(norm * 255f, 0f, 255f);
+                if (alpha == 0) continue;
+
+                // Higher frequencies on top: row b=0 → bottom, b=B-1 → top.
+                double y = bounds.Height - (b + 1) * rowHeight;
+                ImmutableSolidColorBrush brush = _brushCache[alpha]
+                    ??= new ImmutableSolidColorBrush(
+                        Color.FromArgb(alpha, baseColor.R, baseColor.G, baseColor.B));
+                context.FillRectangle(
+                    brush,
+                    new Rect(colX, y, drawColWidth, Math.Max(1.0, rowHeight + 0.5)));
+            }
+        }
+    }
+
+    private void EnsureBuffers(int fftSize, int totalSamples)
+    {
+        if (_samplesL.Length < totalSamples)
+        {
+            _samplesL = new float[totalSamples];
+            _samplesR = new float[totalSamples];
+            _mono = new float[totalSamples];
+        }
+        if (_real.Length < fftSize)
+        {
+            _real = new float[fftSize];
+            _imag = new float[fftSize];
+            _mags = new float[fftSize / 2];
+        }
+    }
+}
