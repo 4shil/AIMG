@@ -1,0 +1,131 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+        xmlns:lang="using:Beutl.Language"
+        xmlns:md="using:LiveMarkdown.Avalonia"
+        xmlns:views="using:Beutl.Editor.Components.AgentTab.Views">
+    <Styles.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceInclude Source="avares://LiveMarkdown.Avalonia/Defaults.axaml" />
+            </ResourceDictionary.MergedDictionaries>
+            <SolidColorBrush x:Key="ForegroundColor" Color="{DynamicResource TextFillColorPrimary}" />
+            <SolidColorBrush x:Key="BorderColor" Color="{DynamicResource DividerStrokeColorDefault}" />
+            <SolidColorBrush x:Key="CardBackgroundColor" Color="{DynamicResource ControlFillColorDefault}" />
+            <SolidColorBrush x:Key="SecondaryCardBackgroundColor" Color="{DynamicResource ControlFillColorDefault}" />
+            <SolidColorBrush x:Key="CodeInlineColor" Color="{DynamicResource TextFillColorPrimary}" />
+            <SolidColorBrush x:Key="QuoteBorderColor" Color="{DynamicResource ControlStrokeColorDefault}" />
+        </ResourceDictionary>
+    </Styles.Resources>
+
+    <StyleInclude Source="avares://LiveMarkdown.Avalonia/Styles.axaml" />
+    <Style Selector="md|MarkdownTextBlock">
+        <Setter Property="FontFamily" Value="{DynamicResource BeutlUIFontFamily}" />
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+        <Setter Property="LineHeight" Value="23" />
+        <Setter Property="SelectionBrush" Value="{DynamicResource AccentFillColorDefaultBrush}" />
+        <Setter Property="SelectionForegroundBrush" Value="{DynamicResource TextOnAccentFillColorPrimaryBrush}" />
+    </Style>
+    <Style Selector="md|CodeBlock md|MarkdownTextBlock">
+        <Setter Property="LineHeight" Value="18" />
+    </Style>
+    <Style Selector="md|MarkdownRenderer md|CodeInline">
+        <Setter Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+        <Setter Property="Padding" Value="3,0" />
+        <Setter Property="FontFamily" Value="{x:Static views:AgentComposerTypography.CodeFontFamily}" />
+    </Style>
+    <Style Selector="md|MarkdownRenderer md|Link, md|MarkdownRenderer md|Link:clicked">
+        <Setter Property="Foreground" Value="{DynamicResource AccentTextFillColorPrimaryBrush}" />
+    </Style>
+    <Style Selector="md|MarkdownRenderer md|MarkdownTable">
+        <Setter Property="BorderBrush" Value="{DynamicResource DividerStrokeColorDefaultBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="6" />
+        <Setter Property="Margin" Value="0" />
+    </Style>
+    <!-- The space around a table is inside its scroll viewer, so a wide table's scroll bar stays at the foot
+         of that space. -->
+    <Style Selector="md|MarkdownRenderer md|MarkdownTable /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="Margin" Value="0,4" />
+    </Style>
+    <!-- LiveMarkdown sets a cell's content at the foot of its row. It starts at the top, level with the other
+         cells of the row. -->
+    <Style Selector="md|MarkdownRenderer md|MarkdownTableCell">
+        <Setter Property="VerticalContentAlignment" Value="Top" />
+    </Style>
+    <!-- The bullets of the first four levels; LiveMarkdown's are smaller. A style here wins over its control
+         theme, which also gives an ordered item's marker its number, so these are for bullets only. -->
+    <Style Selector="md|MarkdownRenderer md|MarkdownListMarker[IsOrdered=False][Level=0] /template/ TextBlock#PART_Marker">
+        <Setter Property="Text" Value="●" />
+    </Style>
+    <Style Selector="md|MarkdownRenderer md|MarkdownListMarker[IsOrdered=False][Level=1] /template/ TextBlock#PART_Marker">
+        <Setter Property="Text" Value="○" />
+    </Style>
+    <Style Selector="md|MarkdownRenderer md|MarkdownListMarker[IsOrdered=False][Level=2] /template/ TextBlock#PART_Marker">
+        <Setter Property="Text" Value="■" />
+    </Style>
+    <Style Selector="md|MarkdownRenderer md|MarkdownListMarker[IsOrdered=False][Level=3] /template/ TextBlock#PART_Marker">
+        <Setter Property="Text" Value="□" />
+    </Style>
+    <!-- LiveMarkdown collapses a task item's marker. It stays here: an ordered item keeps its number, and a
+         bullet keeps its column. -->
+    <Style Selector="md|MarkdownRenderer md|MarkdownListMarker[IsTaskItem=True] /template/ TextBlock#PART_Marker">
+        <Setter Property="IsVisible" Value="True" />
+    </Style>
+    <!-- A task box that opens a bullet item takes the bullet's place, as the composer draws it. The bullet
+         keeps its column but is not drawn. The box, FontSizeM (14) wide, moves into that column without
+         taking width from the item's text and ends 2 px before the text, so neither the paragraph that holds
+         it nor the list item around that may clip to its bounds. -->
+    <Style Selector="md|MarkdownListGrid md|MarkdownListMarker.task-bullet">
+        <Setter Property="Opacity" Value="0" />
+    </Style>
+    <Style Selector="md|MarkdownRenderer CheckBox.TaskList.task-bullet">
+        <Setter Property="Margin" Value="-16,0,2,0" />
+    </Style>
+    <Style Selector="md|MarkdownTextBlock.task-bullet, md|MarkdownRenderer md|MarkdownListItem">
+        <Setter Property="ClipToBounds" Value="False" />
+    </Style>
+    <!-- A bullet's or number's glyphs are moved down onto the baseline of the item's text, past the foot of
+         their marker, so the marker must not clip them to its bounds. -->
+    <Style Selector="md|MarkdownRenderer md|MarkdownListMarker">
+        <Setter Property="ClipToBounds" Value="False" />
+    </Style>
+    <!-- LiveMarkdown's default code fonts are quoted names Avalonia does not match, which falls back to the
+         proportional UI font on macOS. Code uses the composer's fixed-pitch fonts. -->
+    <Style Selector="md|MarkdownRenderer md|CodeBlock">
+        <Setter Property="FontFamily" Value="{x:Static views:AgentComposerTypography.CodeFontFamily}" />
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Border CornerRadius="7" BorderThickness="1" ClipToBounds="True"
+                        Background="{DynamicResource ControlAltFillColorSecondaryBrush}"
+                        BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}">
+                    <Grid RowDefinitions="Auto,*">
+                        <Border Padding="8,2,4,2" BorderThickness="0,0,0,1"
+                                BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}">
+                            <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="2">
+                                <TextBlock x:Name="PART_LanguageTextBlock" Text="{TemplateBinding Language}"
+                                           Classes="agent-caption" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                <ToggleButton x:Name="PART_ToggleTextWrapButton" Grid.Column="1" Width="23" Height="23" Padding="0"
+                                              Theme="{StaticResource ColorPickerTypeTransparentToggleButtonStyle}"
+                                              IsChecked="{TemplateBinding IsCodeWrapped, Mode=TwoWay}"
+                                              AutomationProperties.Name="{x:Static lang:AgentStrings.WrapCode}" ToolTip.Tip="{x:Static lang:AgentStrings.WrapCode}">
+                                    <icons:FluentIcon Icon="TextWrap" FontSize="13" />
+                                </ToggleButton>
+                                <Button x:Name="PART_CopyButton" Grid.Column="2" Width="23" Height="23" Padding="0"
+                                        Theme="{StaticResource ToolTabBarIconButtonTheme}"
+                                        AutomationProperties.Name="{x:Static lang:AgentStrings.CopyCode}" ToolTip.Tip="{x:Static lang:AgentStrings.CopyCode}">
+                                    <icons:FluentIcon Icon="Copy" FontSize="13" />
+                                </Button>
+                            </Grid>
+                        </Border>
+                        <ScrollViewer x:Name="PART_ScrollViewer" Grid.Row="1" VerticalScrollBarVisibility="Disabled"
+                                      HorizontalScrollBarVisibility="{TemplateBinding HorizontalScrollBarVisibility}">
+                            <!-- The block holds its code text as its content, and gives it its font and wrapping. -->
+                            <ContentPresenter x:Name="PART_ContentPresenter" Content="{TemplateBinding Content}" Margin="8,6" />
+                        </ScrollViewer>
+                    </Grid>
+                </Border>
+            </ControlTemplate>
+        </Setter>
+    </Style>
+</Styles>
