@@ -1,0 +1,94 @@
+<UserControl x:Class="Beutl.Editor.Components.ElementPropertyTab.Views.EngineObjectPropertyView"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             xmlns:editorConverters="using:Beutl.Controls.Converters"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:usage="using:Beutl.Editor.Components.Helpers"
+             xmlns:viewModel="using:Beutl.Editor.Components.ElementPropertyTab.ViewModels"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             x:CompileBindings="True"
+             x:DataType="viewModel:EngineObjectPropertyViewModel"
+             DragDrop.AllowDrop="True"
+             mc:Ignorable="d">
+    <Expander x:Name="objectExpander"
+              Theme="{StaticResource ToolTabExpanderTheme}"
+              BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+              Classes.last="{Binding IsLastShown.Value}"
+              IsExpanded="{Binding IsExpanded.Value, Mode=TwoWay, FallbackValue=True}">
+        <Expander.Styles>
+            <Style Selector="Expander#objectExpander:not(.last)">
+                <Setter Property="BorderThickness" Value="{DynamicResource ToolTabBarBorderThickness}" />
+            </Style>
+        </Expander.Styles>
+        <Expander.Header>
+            <Grid x:Name="headerPanel"
+                  Background="Transparent"
+                  ColumnDefinitions="Auto,Auto,*">
+                <Grid.ContextFlyout>
+                    <ui:FAMenuFlyout Opening="ObjectMenu_Opening">
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="ElementProperty.Remove"
+                                             Click="Remove_Click"
+                                             Text="{x:Static lang:Strings.Remove}"
+                                             IsEnabled="{Binding CanReplace.Value}">
+                            <ui:FAMenuFlyoutItem.IconSource>
+                                <icons:FluentIconSource Icon="Delete" />
+                            </ui:FAMenuFlyoutItem.IconSource>
+                        </ui:FAMenuFlyoutItem>
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="ElementProperty.SaveAsTemplate"
+                                             Click="SaveAsTemplate_Click"
+                                             Text="{x:Static lang:Strings.SaveAsTemplateMenu}">
+                            <ui:FAMenuFlyoutItem.IconSource>
+                                <icons:FluentIconSource Icon="DocumentCopy" />
+                            </ui:FAMenuFlyoutItem.IconSource>
+                        </ui:FAMenuFlyoutItem>
+                        <ui:FAMenuFlyoutItem x:Name="sendToAgent"
+                                             Click="SendToAgent_Click"
+                                             Text="{x:Static lang:AgentStrings.SendToAgent}">
+                            <ui:FAMenuFlyoutItem.IconSource>
+                                <icons:FluentIconSource Icon="Bot" />
+                            </ui:FAMenuFlyoutItem.IconSource>
+                        </ui:FAMenuFlyoutItem>
+                    </ui:FAMenuFlyout>
+                </Grid.ContextFlyout>
+                <Border x:Name="dragBorder"
+                        IsEnabled="{Binding CanEdit.Value}"
+                        Padding="{DynamicResource ToolTabBarIconButtonPadding}"
+                        VerticalAlignment="Center"
+                        Background="Transparent"
+                        CornerRadius="{DynamicResource ControlCornerRadius}"
+                        Cursor="SizeNorthSouth">
+                    <Border.Styles>
+                        <Style Selector="Border:pointerover">
+                            <Setter Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                        </Style>
+                    </Border.Styles>
+                    <icons:FluentIcon VerticalAlignment="Center"
+                                      FontSize="16"
+                                      Icon="ReOrderDotsVertical" />
+                </Border>
+
+                <ToggleButton x:Name="VisibilityButton"
+                              Grid.Column="1"
+                              IsEnabled="{Binding CanToggleEnabled.Value}"
+                              IsChecked="{Binding IsEnabled.Value}"
+                              Theme="{StaticResource ToolTabVisibilityToggleButtonTheme}" />
+
+                <TextBlock x:Name="headerText"
+                           Grid.Column="2"
+                           Theme="{StaticResource ToolTabBarTitleTextBlockTheme}" />
+            </Grid>
+        </Expander.Header>
+
+        <StackPanel x:Name="panel">
+            <!--  ここに何か追加する場合、OnDataContextChangedでIndex、Countをハードコードしているので、考慮する  -->
+            <ItemsControl x:Name="propertiesList"
+                          ItemTemplate="{x:Static editorConverters:PropertyEditorContextToViewConverter.Instance}"
+                          ItemsSource="{Binding Properties}" />
+        </StackPanel>
+    </Expander>
+</UserControl>
