@@ -1,0 +1,75 @@
+<UserControl x:Class="Beutl.Editor.Components.AgentTab.Views.AgentQueuedMessagesBar"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:agent="using:Beutl.Editor.Components.AgentTab"
+             xmlns:controls="using:Beutl.Controls"
+             xmlns:i="using:Avalonia.Xaml.Interactivity"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:views="using:Beutl.Editor.Components.AgentTab.Views"
+             xmlns:vm="using:Beutl.Editor.Components.AgentTab.ViewModels"
+             x:DataType="vm:AgentTabViewModel">
+    <views:AgentCardSurface>
+    <Border Classes="agent-card" Padding="7,5">
+        <StackPanel Spacing="3">
+            <TextBlock Text="{x:Static lang:AgentStrings.QueuedMessages}" Classes="agent-caption"
+                       FontWeight="SemiBold" Margin="4,1,4,0" />
+            <controls:SmoothHeight>
+                <ScrollViewer MaxHeight="112" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                    <!-- A message that moves takes the rows it passes with it: they move to their new place instead of jumping.
+                         The drag lets the rows go straight to where the drop puts them. -->
+                    <ItemsControl x:Name="QueueRows" ItemsSource="{Binding QueuedMessages}" IsEnabled="{Binding CanManageQueue}">
+                        <ItemsControl.Styles>
+                            <Style Selector="ItemsControl#QueueRows > ContentPresenter">
+                                <Setter Property="controls:ImplicitMotion.AnimatesOffset" Value="True" />
+                            </Style>
+                        </ItemsControl.Styles>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="agent:AgentQueuedMessage">
+                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="4" MinHeight="27">
+                                    <i:Interaction.Behaviors>
+                                        <views:AgentQueuedMessageDragBehavior DragControl="{Binding #ReorderHandle}" />
+                                    </i:Interaction.Behaviors>
+                                    <Button x:Name="ReorderHandle" Theme="{StaticResource ToolTabBarIconButtonTheme}" Width="23" Height="24"
+                                            Padding="0" Cursor="SizeNorthSouth" KeyDown="OnReorderKeyDown"
+                                            IsEnabled="{Binding $parent[views:AgentQueuedMessagesBar].((vm:AgentTabViewModel)DataContext).CanReorderQueuedMessages}"
+                                            ToolTip.Tip="{x:Static lang:AgentStrings.ReorderQueuedMessageHint}"
+                                            AutomationProperties.Name="{x:Static lang:AgentStrings.ReorderQueuedMessage}"
+                                            AutomationProperties.HelpText="{x:Static lang:AgentStrings.ReorderQueuedMessageHint}">
+                                        <icons:FluentIcon Icon="ReOrderDotsVertical" FontSize="14"
+                                                          Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                    </Button>
+                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Preview}" TextTrimming="CharacterEllipsis" MaxLines="1" FontSize="12"
+                                                   ToolTip.Tip="{Binding Preview}" />
+                                        <TextBlock x:Name="SendAtText" Text="{Binding SendAtLabel}" IsVisible="{Binding !!SendAtLabel}" Classes="agent-caption"
+                                                   TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button Theme="{StaticResource ToolTabBarIconButtonTheme}" Width="24" Height="24" Padding="0"
+                                                Click="OnPromote" IsEnabled="{Binding $parent[views:AgentQueuedMessagesBar].((vm:AgentTabViewModel)DataContext).CanPromoteQueuedMessage}"
+                                                ToolTip.Tip="{Binding $parent[views:AgentQueuedMessagesBar].((vm:AgentTabViewModel)DataContext).PromoteQueuedMessageLabel}"
+                                                AutomationProperties.Name="{Binding $parent[views:AgentQueuedMessagesBar].((vm:AgentTabViewModel)DataContext).PromoteQueuedMessageLabel}">
+                                            <icons:FluentIcon Icon="ArrowUp" FontSize="13" />
+                                        </Button>
+                                        <Button Theme="{StaticResource ToolTabBarIconButtonTheme}" Width="24" Height="24" Padding="0"
+                                                Click="OnEdit" IsEnabled="{Binding $parent[views:AgentQueuedMessagesBar].((vm:AgentTabViewModel)DataContext).CanEditQueuedMessage}"
+                                                ToolTip.Tip="{x:Static lang:AgentStrings.EditQueuedMessage}" AutomationProperties.Name="{x:Static lang:AgentStrings.EditQueuedMessage}">
+                                            <icons:FluentIcon Icon="Edit" FontSize="13" />
+                                        </Button>
+                                        <Button Theme="{StaticResource ToolTabBarIconButtonTheme}" Width="24" Height="24" Padding="0"
+                                                Click="OnRemove"
+                                                ToolTip.Tip="{x:Static lang:AgentStrings.RemoveQueuedMessage}" AutomationProperties.Name="{x:Static lang:AgentStrings.RemoveQueuedMessage}">
+                                            <icons:FluentIcon Icon="Dismiss" FontSize="13" />
+                                        </Button>
+                                    </StackPanel>
+                                </Grid>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+            </controls:SmoothHeight>
+        </StackPanel>
+    </Border>
+    </views:AgentCardSurface>
+</UserControl>
