@@ -1,0 +1,242 @@
+<UserControl x:Class="Beutl.Editor.Components.GraphEditorTab.Views.GraphEditorView"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="using:Beutl.Controls"
+             xmlns:convert="using:Beutl.Converters"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:local="using:Beutl.Editor.Components.GraphEditorTab.Views"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:paz="using:Avalonia.Controls.PanAndZoom"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             xmlns:usage="using:Beutl.Editor.Components.Helpers"
+             xmlns:viewModel="using:Beutl.Editor.Components.GraphEditorTab.ViewModels"
+             xmlns:views="using:Beutl.Editor.Components.Views"
+             x:Name="root"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             x:CompileBindings="True"
+             x:DataType="viewModel:GraphEditorViewModel"
+             Focusable="True"
+             mc:Ignorable="d">
+    <Grid x:Name="grid"
+          Background="{DynamicResource GraphEditorBackgroundBrush}"
+          ColumnDefinitions="Auto,*"
+          RowDefinitions="Auto,*,Auto">
+
+        <Border Grid.ColumnSpan="2"
+                BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+                BorderThickness="{DynamicResource ToolTabBarBorderThickness}"
+                IsHitTestVisible="False" />
+
+        <Border Grid.Row="0" Grid.Column="0" Background="Transparent" />
+
+        <Border x:Name="RulerBar"
+                Grid.Column="1"
+                Height="{DynamicResource ToolTabBarMinHeight}"
+                Background="Transparent">
+            <views:TimelineScale x:Name="scale"
+                                 Height="32"
+                                 HorizontalAlignment="Stretch"
+                                 VerticalAlignment="Bottom"
+                                 EndingBarBrush="{DynamicResource SystemFillColorCriticalBrush}"
+                                 EndingBarMargin="{Binding EndingBarMargin.Value}"
+                                 FrameRate="{Binding FrameRate.Value}"
+                                 Scale="{Binding Options.Value.Scale}"
+                                 ScaleBrush="{DynamicResource TextControlForeground}"
+                                 SeekBarBrush="{DynamicResource AccentFillColorDefaultBrush}"
+                                 SeekBarMargin="{Binding SeekBarMargin.Value}"
+                                 StartingBarBrush="{DynamicResource SystemFillColorCriticalBrush}"
+                                 StartingBarMargin="{Binding StartingBarMargin.Value}"
+                                 TimeDisplayFormat="{Binding TimeDisplayFormat.Value}"
+                                 Offset="{Binding #scroll.Offset, Mode=OneWay}" />
+        </Border>
+
+        <!--  Match the plot viewport for both overlay and inset scrollbar themes.  -->
+        <local:GraphEditorScale x:Name="verticalScale"
+                      Grid.Row="1"
+                                Width="56"
+                                Height="{Binding #scroll.Viewport.Height}"
+                                HorizontalAlignment="Stretch"
+                                VerticalAlignment="Top"
+                                Baseline="{Binding Baseline.Value}"
+                                Scale="{Binding ScaleY.Value}"
+                                Offset="{Binding #scroll.Offset, Mode=OneWay}" />
+
+        <ScrollViewer x:Name="scroll" SizeChanged="OnGraphViewportChanged"
+                      Grid.Row="1"
+                      Grid.Column="1"
+                      HorizontalScrollBarVisibility="Visible">
+            <Panel x:Name="graphPanel"
+                   Width="{Binding PanelWidth.Value}"
+                   MinWidth="{Binding #scroll.Bounds.Width}"
+                   HorizontalAlignment="Left"
+                   VerticalAlignment="Stretch"
+                   Background="{DynamicResource GraphEditorBackgroundBrush}">
+                <Panel.ContextFlyout>
+                    <ui:FAMenuFlyout Opening="GraphMenuOpening">
+                        <ui:FARadioMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.ValueGraph"
+                                                  Click="GraphActionClick"
+                                                  Text="{x:Static lang:Strings.GraphValueGraph}"
+                                                  IsChecked="{Binding !IsSpeedGraph.Value, Mode=OneWay}"
+                                                  Tag="ValueGraph" />
+                        <ui:FARadioMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.SpeedGraph"
+                                                  Click="GraphActionClick"
+                                                  Text="{x:Static lang:Strings.GraphSpeedGraph}"
+                                                  IsChecked="{Binding IsSpeedGraph.Value, Mode=OneWay}"
+                                                  Tag="SpeedGraph" />
+                        <ui:FAMenuFlyoutSeparator />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Ease"
+                                             Click="GraphActionClick"
+                                             Text="{x:Static lang:Strings.GraphEasyEase}"
+                                             IsEnabled="{Binding CanEdit.Value}"
+                                             Tag="Ease" />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.EaseIn"
+                                             Click="GraphActionClick"
+                                             Text="{x:Static lang:Strings.GraphEasyEaseIn}"
+                                             IsEnabled="{Binding CanEdit.Value}"
+                                             Tag="EaseIn" />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.EaseOut"
+                                             Click="GraphActionClick"
+                                             Text="{x:Static lang:Strings.GraphEasyEaseOut}"
+                                             IsEnabled="{Binding CanEdit.Value}"
+                                             Tag="EaseOut" />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Velocity"
+                                             Click="GraphActionClick"
+                                             Text="{x:Static lang:Strings.GraphVelocityMenu}"
+                                             IsEnabled="{Binding CanEdit.Value}"
+                                             Tag="Velocity" />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Spring"
+                                             Click="GraphActionClick"
+                                             Text="{x:Static lang:Strings.GraphSpringMenu}"
+                                             IsEnabled="{Binding CanEditSpringSelection.Value}"
+                                             Tag="Spring" />
+                        <ui:FAMenuFlyoutSeparator />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.DistributeEvenly"
+                                             Click="GraphActionClick"
+                                             Text="{x:Static lang:Strings.GraphDistributeEvenly}"
+                                             IsEnabled="{Binding CanDistributeSelection.Value}"
+                                             Tag="DistributeEvenly" />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Reverse"
+                                             Click="GraphActionClick"
+                                             Text="{x:Static lang:Strings.GraphReverse}"
+                                             IsEnabled="{Binding CanReverseSelection.Value}"
+                                             Tag="Reverse" />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.ScaleValues"
+                                             Click="GraphActionClick"
+                                             Text="{x:Static lang:Strings.GraphScaleValuesMenu}"
+                                             IsEnabled="{Binding CanEditSelection.Value}"
+                                             Tag="ScaleValues" />
+                        <ui:FAMenuFlyoutSeparator />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.CopyAllKeyFramesCommand"
+                                             Command="{Binding CopyAllKeyFramesCommand}"
+                                             Text="{x:Static lang:Strings.CopyAll}">
+                            <ui:FAMenuFlyoutItem.IconSource>
+                                <icons:FluentIconSource Icon="DocumentCopy" />
+                            </ui:FAMenuFlyoutItem.IconSource>
+                        </ui:FAMenuFlyoutItem>
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.PasteKeyFrameAtCurrentPositionCommand"
+                                             Command="{Binding PasteKeyFrameAtCurrentPositionCommand}"
+                                             Text="{x:Static lang:Strings.Paste}">
+                            <ui:FAMenuFlyoutItem.IconSource>
+                                <icons:FluentIconSource Icon="ClipboardPaste" />
+                            </ui:FAMenuFlyoutItem.IconSource>
+                        </ui:FAMenuFlyoutItem>
+                        <ui:FAMenuFlyoutSubItem Text="{x:Static lang:Strings.TimelineZoom}">
+                            <ui:FAMenuFlyoutSubItem.IconSource>
+                                <icons:FluentIconSource Icon="ZoomIn" />
+                            </ui:FAMenuFlyoutSubItem.IconSource>
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Zoom"
+                                                 Click="ZoomClick"
+                                                 CommandParameter="8.75"
+                                                 Text="875%" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Zoom"
+                                                 Click="ZoomClick"
+                                                 CommandParameter="7.0"
+                                                 Text="700%" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Zoom"
+                                                 Click="ZoomClick"
+                                                 CommandParameter="3.5"
+                                                 Text="350%" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Zoom"
+                                                 Click="ZoomClick"
+                                                 CommandParameter="2.0"
+                                                 Text="200%" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Zoom"
+                                                 Click="ZoomClick"
+                                                 CommandParameter="1.7"
+                                                 Text="170%" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Zoom"
+                                                 Click="ZoomClick"
+                                                 CommandParameter="1.5"
+                                                 Text="150%" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Zoom"
+                                                 Click="ZoomClick"
+                                                 CommandParameter="1.2"
+                                                 Text="120%" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Zoom"
+                                                 Click="ZoomClick"
+                                                 CommandParameter="1.0"
+                                                 Text="100%" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Zoom"
+                                                 Click="ZoomClick"
+                                                 CommandParameter="0.7"
+                                                 Text="70%" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Zoom"
+                                                 Click="ZoomClick"
+                                                 CommandParameter="0.5"
+                                                 Text="50%" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Zoom"
+                                                 Click="ZoomClick"
+                                                 CommandParameter="0.2"
+                                                 Text="20%" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Zoom"
+                                                 Click="ZoomClick"
+                                                 CommandParameter="0.1"
+                                                 Text="10%" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Zoom"
+                                                 Click="ZoomClick"
+                                                 CommandParameter="0.05"
+                                                 Text="5%" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Zoom"
+                                                 Click="ZoomClick"
+                                                 CommandParameter="0.01"
+                                                 Text="1%" />
+                        </ui:FAMenuFlyoutSubItem>
+                        <ui:FAMenuFlyoutSubItem x:Name="SelectedViewMenu"
+                                                Text="{x:Static lang:Strings.View}"
+                                                IsEnabled="{Binding !!Views.Length}" />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.ShowBpmGridFlyout"
+                                             Click="ShowBpmGridFlyout"
+                                             Text="{x:Static lang:Strings.BpmGrid}">
+                            <ui:FAMenuFlyoutItem.IconSource>
+                                <icons:FluentIconSource Icon="MusicNote1" />
+                            </ui:FAMenuFlyoutItem.IconSource>
+                        </ui:FAMenuFlyoutItem>
+                        <ui:FAToggleMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.ToggleUseGlobalClock"
+                                                   Command="{Binding ToggleUseGlobalClock}"
+                                                   IsEnabled="{Binding CanEdit.Value}"
+                                                   Text="{x:Static lang:Strings.UseGlobalClock}"
+                                                   IsChecked="{Binding UseGlobalClock.Value, Mode=OneWay}" />
+                    </ui:FAMenuFlyout>
+                </Panel.ContextFlyout>
+
+                <local:GraphEditorBackground x:Name="background" IsSpeedGraph="{Binding IsSpeedGraph.Value}"
+                                             HorizontalAlignment="Stretch"
+                                             VerticalAlignment="Stretch"
+                                             Baseline="{Binding Baseline.Value}"
+                                             Maximum="{Binding Factory.MaxValue}"
+                                             Minimum="{Binding Factory.MinValue}"
+                                             Scale="{Binding ScaleY.Value}"
+                                             Viewport="{Binding #scroll.Viewport, Mode=OneWay}"
+                                             Offset="{Binding #scroll.Offset, Mode=OneWay}" />
+
+                <local:GraphEditorSpeedGraph x:Name="SpeedGraph"
+                                             IsVisible="{Binding IsSpeedGraph.Value}" />
+
+                <local:GraphEditorSelectionAdorner x:Name="SelectionAdorner"
+                                                   IsHitTestVisible="False" ZIndex="5" />
+
+                <views:BpmGridOverlay x:Name="BpmGrid"
+                                      VerticalAlignment="Stretch"
