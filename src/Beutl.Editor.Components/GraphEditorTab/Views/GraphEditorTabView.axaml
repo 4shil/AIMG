@@ -1,0 +1,175 @@
+<UserControl x:Class="Beutl.Editor.Components.GraphEditorTab.Views.GraphEditorTabView"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="using:Beutl.Controls"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             xmlns:usage="using:Beutl.Editor.Components.Helpers"
+             xmlns:view="using:Beutl.Editor.Components.GraphEditorTab.Views"
+             xmlns:viewModels="using:Beutl.Editor.Components.GraphEditorTab.ViewModels"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             x:CompileBindings="True"
+             x:DataType="viewModels:GraphEditorTabViewModel"
+             mc:Ignorable="d">
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="260" MinWidth="150" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <Grid RowDefinitions="Auto,*">
+            <controls:ToolTabBar>
+                <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="{x:Static lang:Strings.Properties}"
+                               Theme="{StaticResource ToolTabBarTitleTextBlockTheme}" />
+                    <Button Grid.Column="1"
+                            usage:UsageTracking.Feature="GraphEditor.Refresh"
+                            Command="{Binding Refresh}"
+                            Theme="{StaticResource ToolTabBarIconButtonTheme}"
+                            ToolTip.Tip="{x:Static lang:Strings.Refresh}">
+                        <icons:FluentIcon Icon="ArrowClockwise" FontSize="16" />
+                    </Button>
+                </Grid>
+            </controls:ToolTabBar>
+            <TreeView x:Name="PropertiesTree" Grid.Row="1" Classes="graph-properties"
+                      ItemsSource="{Binding TreeItems}" SelectedItem="{Binding SelectedTreeItem.Value}"
+                      Background="Transparent" BorderThickness="0"
+                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                      ScrollViewer.VerticalScrollBarVisibility="Hidden">
+                <TreeView.Styles>
+                    <Style Selector="TreeViewItem" x:DataType="viewModels:GraphEditorTreeItemViewModel">
+                        <Setter Property="IsExpanded" Value="{Binding IsExpanded.Value, Mode=TwoWay}" />
+                        <Setter Property="MinHeight" Value="{DynamicResource LayerHeight}" />
+                        <Setter Property="Padding" Value="0" />
+                        <Setter Property="HorizontalAlignment" Value="Stretch" />
+                    </Style>
+                    <Style Selector="TreeView.graph-properties TreeViewItem /template/ Border#PART_LayoutRoot">
+                        <Setter Property="Height" Value="{DynamicResource LayerHeight}" />
+                        <Setter Property="Margin" Value="0" />
+                    </Style>
+                    <Style Selector="TreeView.graph-properties TreeViewItem /template/ ToggleButton#PART_ExpandCollapseChevron">
+                        <Setter Property="Height" Value="{DynamicResource LayerHeight}" />
+                        <Setter Property="MinHeight" Value="0" />
+                        <Setter Property="Width" Value="20" />
+                        <Setter Property="MinWidth" Value="0" />
+                    </Style>
+                    <Style Selector="TreeView.graph-properties TreeViewItem /template/ Panel#PART_ExpandCollapseChevronContainer">
+                        <Setter Property="Margin" Value="4,0,4,0" />
+                    </Style>
+                    <Style Selector="TreeView.graph-properties TreeViewItem:empty /template/ Panel#PART_ExpandCollapseChevronContainer">
+                        <Setter Property="Width" Value="20" />
+                    </Style>
+                    <Style Selector="Button.graph-animation">
+                        <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+                    </Style>
+                </TreeView.Styles>
+                <TreeView.ItemTemplate>
+                    <TreeDataTemplate x:DataType="viewModels:GraphEditorTreeItemViewModel" ItemsSource="{Binding Children}">
+                        <Grid Height="{DynamicResource LayerHeight}" ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="0">
+                            <Border Width="10" Height="3" Background="{Binding ChannelBrush.Value}"
+                                    BorderBrush="{DynamicResource TextFillColorSecondaryBrush}" BorderThickness="0.5"
+                                    IsVisible="{Binding ChannelBrush.Value, Converter={x:Static ObjectConverters.IsNotNull}}" />
+                            <TextBlock x:Name="PropertyNameText" Grid.Column="1" Margin="4,0,4,0" Text="{Binding Name.Value}" VerticalAlignment="Center"
+                                       TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Name.Value}" />
+                            <Button Grid.Column="2"
+                                    Width="22"
+                                    Height="{DynamicResource LayerHeight}"
+                                    MinWidth="0"
+                                    MinHeight="0"
+                                    usage:UsageTracking.Feature="GraphEditor.ToggleComponentSeparation"
+                                    AutomationProperties.Name="{Binding SeparationToolTip.Value}"
+                                    Classes="graph-separation"
+                                    Click="ToggleComponentSeparationClick"
+                                    IsVisible="{Binding CanSeparateComponents.Value}"
+                                    Theme="{StaticResource LayerHeaderButtonTheme}"
+                                    ToolTip.Tip="{Binding SeparationToolTip.Value}">
+                                <icons:FluentIcon FontSize="14" Classes.separated="{Binding HasSeparatedComponents.Value}">
+                                    <icons:FluentIcon.Styles>
+                                        <Style Selector="icons|FluentIcon">
+                                            <Setter Property="Icon" Value="ArrowSplit" />
+                                        </Style>
+                                        <Style Selector="icons|FluentIcon.separated">
+                                            <Setter Property="Icon" Value="ArrowJoin" />
+                                        </Style>
+                                    </icons:FluentIcon.Styles>
+                                </icons:FluentIcon>
+                            </Button>
+                            <Button Grid.Column="3"
+                                    Width="22"
+                                    Height="{DynamicResource LayerHeight}"
+                                    MinWidth="0"
+                                    MinHeight="0"
+                                    usage:UsageTracking.Feature="GraphEditor.ToggleKeyFrame"
+                                    AutomationProperties.Name="{Binding AnimationToolTip.Value}"
+                                    Classes="graph-animation"
+                                    Click="ToggleKeyFrameClick"
+                                    IsVisible="{Binding ShowAnimationButton.Value}"
+                                    Theme="{StaticResource LayerHeaderButtonTheme}"
+                                    ToolTip.Tip="{Binding AnimationToolTip.Value}">
+                                <Button.ContextFlyout>
+                                    <ui:FAMenuFlyout>
+                                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.RemoveAnimation"
+                                                             Click="RemoveAnimationClick"
+                                                             IsEnabled="{Binding CanRemoveAnimation.Value}"
+                                                             Text="{x:Static lang:CommandNames.DeleteAnimation}" />
+                                    </ui:FAMenuFlyout>
+                                </Button.ContextFlyout>
+                                <Panel Width="18" Height="18">
+                                    <icons:FluentIcon x:Name="symbolIcon"
+                                                      FontSize="14"
+                                                      Classes.hasAnimation="{Binding HasAnimation.Value}"
+                                                      IconVariant="{Binding SymbolIconVariant.Value}">
+                                        <icons:FluentIcon.Styles>
+                                            <Style Selector="icons|FluentIcon">
+                                                <Setter Property="Icon" Value="Timer" />
+                                            </Style>
+                                            <Style Selector="icons|FluentIcon.hasAnimation">
+                                                <Setter Property="Icon" Value="Diamond" />
+                                                <Setter Property="Foreground" Value="{DynamicResource SystemFillColorCaution}" />
+                                            </Style>
+                                        </icons:FluentIcon.Styles>
+                                    </icons:FluentIcon>
+                                    <icons:FluentIcon x:Name="expressionBadge"
+                                                      Width="9"
+                                                      Height="9"
+                                                      FontSize="9"
+                                                      HorizontalAlignment="Right"
+                                                      VerticalAlignment="Bottom"
+                                                      Foreground="{DynamicResource SystemFillColorSuccess}"
+                                                      Icon="MathFormula"
+                                                      IsHitTestVisible="False"
+                                                      IsVisible="{Binding HasExpression.Value}" />
+                                </Panel>
+                            </Button>
+                            <Border x:Name="expressionIndicator"
+                                    Grid.Column="3"
+                                    Width="22"
+                                    Height="{DynamicResource LayerHeight}"
+                                    Background="Transparent"
+                                    IsVisible="{Binding ShowStandaloneExpressionBadge.Value}"
+                                    ToolTip.Tip="{x:Static lang:MessageStrings.ExpressionIsSet}">
+                                <icons:FluentIcon FontSize="14"
+                                                  HorizontalAlignment="Center"
+                                                  VerticalAlignment="Center"
+                                                  Foreground="{DynamicResource SystemFillColorSuccess}"
+                                                  Icon="MathFormula" />
+                            </Border>
+                        </Grid>
+                    </TreeDataTemplate>
+                </TreeView.ItemTemplate>
+            </TreeView>
+        </Grid>
+
+        <GridSplitter Grid.RowSpan="2"
+                      Grid.Column="1" />
+
+        <view:GraphEditorView Grid.Column="2"
+                              DataContext="{Binding SelectedAnimation.Value}"
+                              IsVisible="{Binding Converter={x:Static ObjectConverters.IsNotNull}}" />
+    </Grid>
+</UserControl>
