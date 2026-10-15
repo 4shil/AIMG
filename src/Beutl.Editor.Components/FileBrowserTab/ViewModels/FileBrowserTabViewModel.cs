@@ -1,0 +1,295 @@
+﻿using System.Collections.ObjectModel;
+using System.Text.Json.Nodes;
+using Avalonia.Threading;
+using Beutl.Editor.Components.FileBrowserTab.Services;
+using Beutl.Editor.Components.Helpers;
+using Beutl.Editor.Services;
+using Beutl.Logging;
+using Beutl.Media.Decoding;
+using Beutl.Services;
+using FluentAvalonia.UI.Controls;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Reactive.Bindings;
+using Reactive.Bindings.Extensions;
+using ExtensionGuard = Beutl.Api.Services.ExtensionGuard;
+using PackageDisplayNames = Beutl.Api.Services.PackageDisplayNames;
+using PackageInstaller = Beutl.Api.Services.PackageInstaller;
+
+namespace Beutl.Editor.Components.FileBrowserTab.ViewModels;
+
+public sealed partial class FileBrowserTabViewModel : IToolContext
+{
+    private readonly CompositeDisposable _disposables = [];
+    private readonly ILogger _logger = Log.CreateLogger<FileBrowserTabViewModel>();
+    private readonly IEditorContext _editorContext;
+    internal IEditorContext EditorContext => _editorContext;
+    private readonly DirectoryWatcherService _directoryWatcher;
+    private readonly FileThumbnailService _thumbnails;
+    private readonly FavoritesManager _favoritesManager;
+    private readonly MediaFileSearcher _mediaSearcher;
+    // Canceled when the tab closes, which stops a copy or move before its next entry.
+    private readonly CancellationTokenSource _transferCancellation = new();
+    // Counts the refreshes that may have found a new package name, so that the header is read again.
+    private readonly ReactivePropertySlim<int> _packageNameRefreshes = new();
+    private string? _projectDirectory;
+    private int _decoderRefreshQueued;
+    private int _packageNameRefreshQueued;
+    private int _watchRequest;
+    private volatile bool _disposed;
+
+    internal string? ProjectDirectory => _projectDirectory;
+
+    /// <summary>
+    /// Shows a confirmation dialog and returns its result. A test replaces it to decide the dialog's
+    /// outcome, and to act between the dialog opening and the user confirming it.
+    /// </summary>
+    internal Func<FAContentDialog, Task<FAContentDialogResult>> ConfirmAsync { get; set; }
+
+    internal Func<ProcessStartInfo, Task<bool>> LaunchFileManagerAsync { get; set; } = FileManagerLauncher.LaunchAsync;
+
+    public FileBrowserTabViewModel(IEditorContext editorContext)
+        : this(editorContext, editorContext.GetService<FileBrowserStorageProviderRegistry>())
+    {
+    }
+
+    internal FileBrowserTabViewModel(IEditorContext editorContext, FileBrowserStorageProviderRegistry? storageProviders,
+        DirectoryWatcherService? directoryWatcher = null)
+    {
+        _editorContext = editorContext;
+        ConfirmAsync = dialog => dialog.ShowForEditorAsync(editorContext);
+        _thumbnails = ExtensionGuard.RequireService<FileThumbnailService>(editorContext);
+        _favoritesManager = new FavoritesManager(_thumbnails);
+        _mediaSearcher = new MediaFileSearcher(_thumbnails);
+        _directoryWatcher = directoryWatcher ?? new();
+        InitializeStorage(storageProviders);
+        InitializeProjectAssets();
+
+        _favoritesManager.Changed += OnFavoritesChanged;
+
+        _thumbnails.Decoders.DecodersChanged += OnDecodersChanged;
+        PackageDisplayNames.Default.Changed += OnPackageDisplayNamesChanged;
+
+        _directoryWatcher.Changed += OnWatchedDirectoryChanged;
+        _directoryWatcher.EntriesChanged += RefreshChangedEntries;
+        IsLoadingMediaFiles.Subscribe(loading =>
+        {
+            if (!loading)
+                RemoveDisposedSelections();
+        }).AddTo(_disposables);
+
+        _projectDirectory = EditorContextDirectories.GetProjectOrSceneDirectory(_editorContext);
+
+        Header = RootPath.CombineLatest(ActiveStorageProvider, _packageNameRefreshes,
+                (path, provider, _) => provider?.DisplayName ?? CreateHeader(path))
+            .ToReadOnlyReactivePropertySlim(CreateHeader(RootPath.Value))
+            .AddTo(_disposables)!;
+
+        RootPath.Subscribe(OnRootPathChanged).AddTo(_disposables);
+
+        // IsHomeView subscriptions replay immediately, so this performs the initial home-view build.
+        IsHomeView.Subscribe(OnHomeViewChanged).AddTo(_disposables);
+
+        ViewMode.Subscribe(OnViewModeChanged).AddTo(_disposables);
+    }
+
+    private void OnFavoritesChanged()
+    {
+        if (IsHomeView.Value)
+        {
+            _favoritesManager.RefreshFavoriteItems();
+            RemoveDisposedSelections();
+        }
+    }
+
+    private void OnWatchedDirectoryChanged()
+    {
+        // A debounced refresh can arrive after disposal.
+        if (_disposed)
+            return;
+
+        ReconcileCurrentView();
+    }
+
+    private void OnRootPathChanged(string path)
+    {
+        if (!string.IsNullOrEmpty(path))
+        {
+            IsHomeView.Value = false;
+        }
+        UpdateBreadcrumbItems(path);
+        RefreshItems();
+        _ = WatchDirectoryAsync(path);
+    }
+
+    private void OnHomeViewChanged(bool isHome)
+    {
+        if (isHome)
+        {
+            RootPath.Value = string.Empty;
+            RefreshHomeView();
+            _ = WatchDirectoryAsync(_projectDirectory);
+        }
+    }
+
+    private void OnViewModeChanged(FileBrowserViewMode mode)
+    {
+        if (!IsHomeView.Value)
+        {
+            RefreshItems();
+            _ = WatchDirectoryAsync(RootPath.Value);
+        }
+    }
+
+    private async Task WatchDirectoryAsync(string? path)
+    {
+        int request = ++_watchRequest;
+        // Flat views only display immediate children. Recursing from ~/ needlessly registers
+        // every descendant with inotify, including caches and repositories that are not shown.
+        await _directoryWatcher.WatchAsync(path,
+            includeSubdirectories: IsHomeView.Value || ViewMode.Value == FileBrowserViewMode.Tree);
+
+        if (_disposed || request != _watchRequest || string.IsNullOrEmpty(path)
+            || path != (IsHomeView.Value ? _projectDirectory : RootPath.Value))
+            return;
+
+        // Catch up with startup changes while retaining items that still exist and their selection.
+        ReconcileCurrentView();
+    }
+
+    private void ReconcileCurrentView()
+    {
+        if (IsHomeView.Value)
+        {
+            RefreshHomeView(preserveExisting: true);
+            return;
+        }
+
+        string root = RootPath.Value;
+        if (string.IsNullOrEmpty(root))
+            return;
+
+        RefreshPackageNames();
+        try
+        {
+            bool tree = ViewMode.Value == FileBrowserViewMode.Tree;
+            FileSystemEnumerator.RefreshCollection(_thumbnails, tree ? TreeRootItems : Items, root, includeChildren: tree);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            RefreshItems();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning(ex, "Failed to reconcile file browser entries");
+        }
+        RemoveDisposedSelections();
+    }
+
+    public ToolTabExtension Extension => FileBrowserTabExtension.Instance;
+
+    public IReactiveProperty<bool> IsSelected { get; } = new ReactiveProperty<bool>();
+
+    public IReadOnlyReactiveProperty<string> Header { get; }
+
+    public ReactiveProperty<FileBrowserViewMode> ViewMode { get; } = new(FileBrowserViewMode.Icon);
+
+    public ReactiveProperty<string> RootPath { get; } = new(string.Empty);
+
+    public ObservableCollection<BreadcrumbPathItem> BreadcrumbItems { get; } = [];
+
+    public ReactivePropertySlim<bool> IsHomeView { get; } = new(true);
+
+    public ObservableCollection<FileSystemItemViewModel> Items { get; } = [];
+
+    public ObservableCollection<FileSystemItemViewModel> TreeRootItems { get; } = [];
+
+    public ObservableCollection<FileSystemItemViewModel> SelectedItems { get; } = [];
+
+    public ReadOnlyObservableCollection<string> Favorites => _favoritesManager.Favorites;
+
+    public ObservableCollection<FileSystemItemViewModel> FavoriteItems => _favoritesManager.FavoriteItems;
+
+    public ObservableCollection<FileSystemItemViewModel> ProjectDirectoryItems { get; } = [];
+
+    public ObservableCollection<FileSystemItemViewModel> MediaFileItems => _mediaSearcher.MediaFileItems;
+
+    public ReactivePropertySlim<bool> IsLoadingMediaFiles => _mediaSearcher.IsLoadingMediaFiles;
+
+    public ReactivePropertySlim<bool> HasNoMediaFiles => _mediaSearcher.HasNoMediaFiles;
+
+    public ReactivePropertySlim<bool> IsFavoritesIconView { get; } = new(false);
+
+    public ReactivePropertySlim<bool> IsProjectDirIconView { get; } = new(false);
+
+    public ReactivePropertySlim<bool> IsMediaFilesIconView { get; } = new(true);
+
+    // Empty RootPath denotes the home view.
+    internal static string CreateHeader(string rootPath)
+    {
+        if (string.IsNullOrEmpty(rootPath))
+            return Strings.FileBrowser;
+
+        string trimmed = rootPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string name = Path.GetFileName(trimmed);
+        // Filesystem roots have no filename component.
+        if (string.IsNullOrEmpty(name))
+            return rootPath;
+
+        // The tab names the directory the way its row and breadcrumb do.
+        return PackageInstaller.FindDataPackageDisplayName(trimmed) ?? name;
+    }
+
+    // Each item classifies itself once, when it is built. Decoding extensions register on a
+    // background task after the tab is already live, so anything materialized before that keeps a
+    // non-media icon and no thumbnail until the list is rebuilt.
+    private void OnDecodersChanged(object? sender, EventArgs e)
+    {
+        if (_disposed || Interlocked.Exchange(ref _decoderRefreshQueued, 1) != 0)
+            return;
+
+        Dispatcher.UIThread.Post(
+            () =>
+            {
+                Interlocked.Exchange(ref _decoderRefreshQueued, 0);
+
+                // The tab can close between the post and the dispatcher running it; refreshing then
+                // would repopulate disposed managers and start per-file work for a closed tab.
+                if (!_disposed)
+                {
+                    // A file probed before its decoder registered cached a size-only placeholder and
+                    // no thumbnail; rebuilding the items would just read those back.
+                    _thumbnails.ClearCache();
+                    Refresh();
+                }
+            },
+            DispatcherPriority.Background);
+    }
+
+    // The store's name for a package arrives after the tab is drawn, and no file changes when it does.
+    // An update check reports its packages one after another, on its own thread; one refresh covers them.
+    private void OnPackageDisplayNamesChanged()
+    {
+        if (_disposed || Interlocked.Exchange(ref _packageNameRefreshQueued, 1) != 0)
+            return;
+
+        Dispatcher.UIThread.Post(
+            () =>
+            {
+                Interlocked.Exchange(ref _packageNameRefreshQueued, 0);
+                if (!_disposed)
+                    ReconcileCurrentView();
+            },
+            DispatcherPriority.Background);
+    }
+
+    private void RefreshChangedEntries(IReadOnlyCollection<string> paths)
+    {
+        if (_disposed) return;
+
+        // A deleted directory can no longer be distinguished from a temporary file by its
+        // attributes. Refresh home results if a previously displayed favorite/media path is affected.
+        if (IsHomeView.Value && ShouldReconcileHomeView(paths))
+        {
+            ReconcileCurrentView();
+            return;
