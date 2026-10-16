@@ -1,0 +1,242 @@
+<UserControl x:Class="Beutl.Editor.Components.PathEditorTab.Views.PathEditorTabView"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="using:Beutl.Controls"
+             xmlns:convert="using:Beutl.Editor.Components.PathEditorTab.Converters"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:editorConverters="using:Beutl.Controls.Converters"
+             xmlns:editors="using:Beutl.Controls.PropertyEditors"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             xmlns:usage="using:Beutl.Editor.Components.Helpers"
+             xmlns:viewModels="using:Beutl.Editor.Components.PathEditorTab.ViewModels"
+             xmlns:views="using:Beutl.Editor.Components.PathEditorTab.Views"
+             x:Name="root"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             x:DataType="viewModels:PathEditorTabViewModel"
+             Focusable="True"
+             RenderOptions.BitmapInterpolationMode="HighQuality"
+             mc:Ignorable="d">
+    <UserControl.Styles>
+        <Style Selector="Button.toolbar">
+            <Setter Property="Theme" Value="{StaticResource ToolTabBarIconButtonTheme}" />
+        </Style>
+        <Style Selector="RadioButton.mode">
+            <Setter Property="Theme" Value="{StaticResource LiteNavRadioButton}" />
+            <Setter Property="Padding" Value="7,6,5,6" />
+        </Style>
+        <Style Selector="TextBlock.sectionHeader">
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="FontWeight" Value="Normal" />
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+        </Style>
+        <Style Selector="TextBlock.secondary">
+            <Setter Property="FontSize" Value="11" />
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+        </Style>
+    </UserControl.Styles>
+    <Grid Name="panel" RowDefinitions="Auto,*" ColumnDefinitions="*,240">
+        <controls:ToolTabBar x:Name="EditorToolBar" Grid.ColumnSpan="2">
+            <Grid ColumnDefinitions="Auto,*,Auto">
+                <StackPanel x:Name="ToolSlot" Orientation="Horizontal" />
+                <StackPanel x:Name="ZoomTools" Grid.Column="2" Orientation="Horizontal" Spacing="0">
+                    <Button x:Name="ZoomOutButton"
+                            usage:UsageTracking.Feature="PathEditor.ZoomOut"
+                            AutomationProperties.Name="{x:Static lang:Strings.PathEditor_ZoomOut}"
+                            Classes="toolbar"
+                            Click="ZoomOutClicked">
+                        <icons:FluentIcon Icon="Subtract" FontSize="16" />
+                    </Button>
+                    <Button x:Name="ZoomValueButton"
+                            MinWidth="46"
+                            usage:UsageTracking.Feature="PathEditor.ResetZoom"
+                            AutomationProperties.Name="{x:Static lang:Strings.ResetZoom}"
+                            Classes="toolbar"
+                            Click="ResetZoomClicked"
+                            Content="100%" />
+                    <Button x:Name="ZoomInButton"
+                            usage:UsageTracking.Feature="PathEditor.ZoomIn"
+                            AutomationProperties.Name="{x:Static lang:Strings.PathEditor_ZoomIn}"
+                            Classes="toolbar"
+                            Click="ZoomInClicked">
+                        <icons:FluentIcon Icon="Add" FontSize="16" />
+                    </Button>
+                    <Button x:Name="FitButton"
+                            usage:UsageTracking.Feature="PathEditor.Fit"
+                            AutomationProperties.Name="{x:Static lang:Strings.PathEditor_Fit}"
+                            Classes="toolbar"
+                            Click="FitClicked">
+                        <icons:FluentIcon Icon="ArrowAutofitWidth" FontSize="16" />
+                    </Button>
+                    <Button x:Name="CompactSettingsButton"
+                            usage:UsageTracking.Feature="PathEditor.ShowPointSettings"
+                            AutomationProperties.Name="{x:Static lang:Strings.PathEditor_PointSettings}"
+                            Classes="toolbar"
+                            Click="ShowPointSettingsClicked"
+                            ToolTip.Tip="{x:Static lang:Strings.PathEditor_PointSettings}">
+                        <icons:FluentIcon Icon="Options" FontSize="16" />
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </controls:ToolTabBar>
+        <Panel x:Name="Viewport" Grid.Row="1" ClipToBounds="True"
+               Background="{DynamicResource SolidBackgroundFillColorTertiaryBrush}">
+            <Path Name="path"
+                  Fill="{DynamicResource TextFillColorPrimaryBrush}"
+                  RenderTransform="{Binding #root.Matrix, Converter={x:Static convert:MatrixToTransformConverter.Instance}}"
+                  RenderTransformOrigin="0%,0%"
+                  StrokeThickness="2" />
+
+            <Canvas Name="canvas" Background="Transparent">
+                <Canvas.ContextFlyout>
+                    <ui:FAMenuFlyout>
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="PathEditor.AddCubicSegment"
+                                             Click="AddOpClicked"
+                                             Tag="Cubic"
+                                             Text="{x:Static lang:GraphicsStrings.CubicBezierSegment}" />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="PathEditor.AddQuadSegment"
+                                             Click="AddOpClicked"
+                                             Tag="Quad"
+                                             Text="{x:Static lang:GraphicsStrings.QuadraticBezierSegment}" />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="PathEditor.AddLineSegment"
+                                             Click="AddOpClicked"
+                                             Tag="Line"
+                                             Text="{x:Static lang:GraphicsStrings.LineSegment}" />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="PathEditor.AddArcSegment"
+                                             Click="AddOpClicked"
+                                             Tag="Arc"
+                                             Text="{x:Static lang:GraphicsStrings.ArcSegment}" />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="PathEditor.AddConicSegment"
+                                             Click="AddOpClicked"
+                                             Tag="Conic"
+                                             Text="{x:Static lang:GraphicsStrings.ConicSegment}" />
+                        <ui:FAMenuFlyoutSeparator />
+                        <ui:FARadioMenuFlyoutItem usage:UsageTracking.Feature="PathEditor.DragMode.Symmetry"
+                                                  Click="ToggleDragModeClick"
+                                                  IsChecked="{Binding Symmetry.Value, Mode=OneWay}"
+                                                  Tag="Symmetry"
+                                                  Text="{x:Static lang:Strings.Symmetry}" />
+                        <ui:FARadioMenuFlyoutItem usage:UsageTracking.Feature="PathEditor.DragMode.Asymmetry"
+                                                  Click="ToggleDragModeClick"
+                                                  IsChecked="{Binding Asymmetry.Value, Mode=OneWay}"
+                                                  Tag="Asymmetry"
+                                                  Text="{x:Static lang:Strings.Asymmetry}" />
+                        <ui:FARadioMenuFlyoutItem usage:UsageTracking.Feature="PathEditor.DragMode.Separately"
+                                                  Click="ToggleDragModeClick"
+                                                  IsChecked="{Binding Separately.Value, Mode=OneWay}"
+                                                  Tag="Separately"
+                                                  Text="{x:Static lang:Strings.Separately}" />
+                        <ui:FAMenuFlyoutSeparator />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="PathEditor.ResetZoom"
+                                             Click="ResetZoomClicked"
+                                             Text="{x:Static lang:Strings.ResetZoomMenu}" />
+                    </ui:FAMenuFlyout>
+                </Canvas.ContextFlyout>
+            </Canvas>
+
+            <views:PathGeometryControl x:Name="view"
+                                       Figure="{Binding PathFigure.Value}"
+                                       GeometryResource="{Binding GeometryResource.Value}"
+                                       IsHitTestVisible="False"
+                                       Matrix="{Binding #root.Matrix}"
+                                       SelectedOperation="{Binding SelectedOperation.Value}" />
+            <TextBlock x:Name="EmptyHint" Classes="secondary" Margin="24"
+                       HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="240"
+                       TextWrapping="Wrap" TextAlignment="Center" IsHitTestVisible="False"
+                       IsVisible="{Binding PathFigure.Value, Converter={x:Static ObjectConverters.IsNull}}"
+                       Text="{x:Static lang:Strings.PathEditor_EmptyHint}" />
+        </Panel>
+        <Border x:Name="Inspector" Grid.Row="1" Grid.Column="1"
+                BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}" BorderThickness="1,0,0,0"
+                Background="{DynamicResource SolidBackgroundFillColorBaseBrush}">
+            <ScrollViewer x:Name="PropertiesScroll" HorizontalScrollBarVisibility="Disabled">
+                <Border x:Name="PointProperties" Padding="0,8">
+                    <StackPanel Spacing="12">
+                        <editors:Vector2Editor x:Name="PointPosition" x:TypeArguments="x:Single"
+                                               Header="{x:Static lang:Strings.PathEditor_SelectionPosition}"
+                                               FirstHeader="X" SecondHeader="Y" EditorStyle="Compact"
+                                               MinWidth="0" NumberFormat="0.##"
+                                               ValueChanged="OnPointPositionChanged"
+                                               ValueConfirmed="OnPointPositionConfirmed"
+                                               AutomationProperties.Name="{x:Static lang:Strings.PathEditor_SelectionPosition}" />
+                        <TextBlock x:Name="ActivePointLabel" Margin="8,0" Classes="sectionHeader"
+                                   IsVisible="{Binding #PointPosition.IsVisible}"
+                                   Text="{x:Static lang:Strings.PathEditor_ActivePoint}" />
+                        <ItemsControl x:Name="PointPropertyList" ItemsSource="{Binding PointProperties.Value}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="x:Object">
+                                    <ContentControl Content="{Binding Converter={x:Static editorConverters:PropertyEditorContextToViewConverter.Instance}}" />
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <StackPanel Margin="8,0" Spacing="4">
+                            <TextBlock Classes="sectionHeader" Text="{x:Static lang:Strings.PathEditor_Handles}" />
+                            <StackPanel x:Name="DragModeTools" Orientation="Horizontal" Spacing="4">
+                                <RadioButton usage:UsageTracking.Feature="PathEditor.DragMode.Symmetry"
+                                             AutomationProperties.Name="{x:Static lang:Strings.PathEditor_MirrorBoth}"
+                                             Classes="mode"
+                                             Click="ToggleDragModeClick"
+                                             GroupName="PathEditor_DragMode"
+                                             IsChecked="{Binding Symmetry.Value, Mode=OneWay}"
+                                             Tag="Symmetry"
+                                             ToolTip.Tip="{x:Static lang:Strings.PathEditor_MirrorBoth}">
+                                    <Path Width="16" Height="16" Stretch="Uniform"
+                                          Fill="{DynamicResource TextFillColorPrimaryBrush}"
+                                          Data="{StaticResource PathEditor_Symmetry}" />
+                                </RadioButton>
+                                <RadioButton usage:UsageTracking.Feature="PathEditor.DragMode.Asymmetry"
+                                             AutomationProperties.Name="{x:Static lang:Strings.PathEditor_MirrorAngle}"
+                                             Classes="mode"
+                                             Click="ToggleDragModeClick"
+                                             GroupName="PathEditor_DragMode"
+                                             IsChecked="{Binding Asymmetry.Value, Mode=OneWay}"
+                                             Tag="Asymmetry"
+                                             ToolTip.Tip="{x:Static lang:Strings.PathEditor_MirrorAngle}">
+                                    <Path Width="16" Height="16" Stretch="Uniform"
+                                          Fill="{DynamicResource TextFillColorPrimaryBrush}"
+                                          Data="{StaticResource PathEditor_Asymmetry}" />
+                                </RadioButton>
+                                <RadioButton usage:UsageTracking.Feature="PathEditor.DragMode.Separately"
+                                             AutomationProperties.Name="{x:Static lang:Strings.PathEditor_Independent}"
+                                             Classes="mode"
+                                             Click="ToggleDragModeClick"
+                                             GroupName="PathEditor_DragMode"
+                                             IsChecked="{Binding Separately.Value, Mode=OneWay}"
+                                             Tag="Separately"
+                                             ToolTip.Tip="{x:Static lang:Strings.PathEditor_Independent}">
+                                    <Path Width="16" Height="16" Stretch="Uniform"
+                                          Fill="{DynamicResource TextFillColorPrimaryBrush}"
+                                          Data="{StaticResource PathEditor_Separately}" />
+                                </RadioButton>
+                            </StackPanel>
+                        </StackPanel>
+                        <Border x:Name="ToolGroupSeparator" Height="1" Margin="8,0"
+                                Background="{DynamicResource DividerStrokeColorDefaultBrush}" />
+                        <StackPanel Margin="8,0" Spacing="4">
+                            <TextBlock Classes="sectionHeader" Text="{x:Static lang:Strings.PathEditor_Display}" />
+                            <StackPanel x:Name="DisplayTools" Spacing="4">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBlock VerticalAlignment="Center" Text="{x:Static lang:Strings.PathEditor_StrokeLabel}" />
+                                    <ToggleButton x:Name="StrokeToggleButton" Grid.Column="1" IsChecked="True"
+                                                  Theme="{StaticResource ToolTabVisibilityToggleButtonTheme}"
+                                                  AutomationProperties.Name="{x:Static lang:Strings.PathEditor_ShowStroke}"
+                                                  ToolTip.Tip="{x:Static lang:Strings.PathEditor_ShowStroke}" />
+                                </Grid>
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBlock VerticalAlignment="Center" Text="{x:Static lang:Strings.PathEditor_FillLabel}" />
+                                    <ToggleButton x:Name="FillToggleButton" Grid.Column="1" IsChecked="True"
+                                                  Theme="{StaticResource ToolTabVisibilityToggleButtonTheme}"
+                                                  AutomationProperties.Name="{x:Static lang:Strings.PathEditor_ShowFill}"
+                                                  ToolTip.Tip="{x:Static lang:Strings.PathEditor_ShowFill}" />
+                                </Grid>
+                            </StackPanel>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </ScrollViewer>
+        </Border>
+    </Grid>
+</UserControl>
