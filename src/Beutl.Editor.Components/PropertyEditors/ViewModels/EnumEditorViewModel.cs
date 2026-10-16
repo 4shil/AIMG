@@ -1,0 +1,52 @@
+﻿using System.Collections.Concurrent;
+using System.Globalization;
+using Beutl.Controls.PropertyEditors;
+using Beutl.Editor.PropertyEditors;
+
+namespace Beutl.Editor.Components.PropertyEditors.ViewModels;
+
+public sealed class EnumEditorViewModel<T> : PropertyEditorViewModel<T, int>
+    where T : struct, Enum
+{
+    private static readonly T[] s_enumValues = Enum.GetValues<T>();
+    private static readonly ConcurrentDictionary<CultureInfo, EnumItem[]> s_enumItemsByCulture = [];
+
+    protected override bool CanEditUnderExpression => true;
+
+    private readonly EnumItem[] _enumItems;
+
+    public EnumEditorViewModel(IPropertyAdapter<T> property) : base(property)
+    {
+        _enumItems = s_enumItemsByCulture.GetOrAdd(CultureInfo.CurrentUICulture, static _ =>
+            Enum.GetNames<T>()
+                .Select(name => typeof(T).GetField(name)!)
+                .Zip(s_enumValues)
+                .Select(t => new EnumItem(
+                    TypeDisplayHelpers.GetLocalizedName(t.First),
+                    TypeDisplayHelpers.GetLocalizedDescription(t.First),
+                    t.Second))
+                .ToArray());
+    }
+
+    protected override int ToEdit(T value) => s_enumValues.IndexOf(value);
+
+    protected override T FromEdit(int edit) => s_enumValues[Math.Clamp(edit, 0, s_enumValues.Length - 1)];
+
+    public override void ConfirmEdit(int oldValue, int newValue)
+    {
+        if (IsDisposed) return;
+
+        // The box also confirms what it shows when that follows the playhead, which is no edit for the other elements either.
+        T value = FromEdit(newValue);
+        if (!EqualityComparer<T>.Default.Equals(value, ShownValue.Value)) SetValue(ShownValue.Value, value);
+    }
+
+    public override void Accept(IPropertyEditorContextVisitor visitor)
+    {
+        base.Accept(visitor);
+        if (visitor is EnumEditor editor && !Disposables.IsDisposed)
+        {
+            editor.Items = _enumItems;
+        }
+    }
+}
