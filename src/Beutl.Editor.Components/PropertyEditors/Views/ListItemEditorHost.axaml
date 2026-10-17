@@ -1,0 +1,46 @@
+<UserControl x:Class="Beutl.Editor.Components.PropertyEditors.Views.ListItemEditorHost"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="using:Beutl.Controls"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:local="using:Beutl.Editor.Components.PropertyEditors.Views"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:viewModel="using:Beutl.Editor.Components.PropertyEditors.ViewModels"
+             d:DesignHeight="450"
+             d:DesignWidth="400"
+             x:CompileBindings="False"
+             mc:Ignorable="d">
+    <Grid RowDefinitions="Auto,Auto">
+        <Grid Margin="4,0,0,0"
+              ColumnDefinitions="Auto,*,Auto,Auto"
+              ToolTip.Tip="{Binding HoverInfo.Value}">
+            <Border Name="reorderHandle" Theme="{StaticResource PropertyEditorReorderHandle}" />
+
+            <TextBlock x:Name="headerText"
+                       Grid.Column="1"
+                       Margin="4,4,0,4"
+                       Text="{Binding Header, RelativeSource={RelativeSource AncestorType={x:Type local:ListItemEditorHost}}}" />
+
+            <ContentPresenter Grid.Column="2"
+                              Margin="0,0,4,0"
+                              VerticalAlignment="Center"
+                              Content="{Binding MenuContent, RelativeSource={RelativeSource AncestorType={x:Type local:ListItemEditorHost}}}" />
+
+            <Button Grid.Column="3"
+                    Margin="4,0,8,0"
+                    Padding="0"
+                    Classes="size-24x24"
+                    Click="DeleteClick"
+                    Theme="{StaticResource TransparentButton}">
+                <icons:FluentIcon VerticalAlignment="Center" Icon="Delete" />
+            </Button>
+        </Grid>
+
+        <controls:TreeLineDecorator Grid.Row="1" Theme="{StaticResource ListItemTreeLine}" />
+
+        <ContentControl x:Name="content"
+                        Grid.Row="1"
+                        Margin="{StaticResource ListItemContentMargin}" />
+    </Grid>
+</UserControl>
