@@ -1,0 +1,108 @@
+<UserControl x:Class="Beutl.Editor.Components.PropertyEditors.Views.FilterEffectEditor"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:local="using:Beutl.Editor.Components.PropertyEditors.Views"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:pe="using:Beutl.Controls.PropertyEditors"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             xmlns:viewModel="using:Beutl.Editor.Components.PropertyEditors.ViewModels"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             x:CompileBindings="False"
+             x:DataType="viewModel:FilterEffectEditorViewModel"
+             Background="Transparent"
+             mc:Ignorable="d">
+    <UserControl.Resources>
+        <DataTemplate x:Key="ReferenceEditorTemplate" x:DataType="viewModel:FilterEffectEditorViewModel">
+            <Panel IsVisible="{Binding IsPresenter.Value}">
+                <pe:ReferenceEditor Header="{Binding Header, FallbackValue=Filter}"
+                                    SelectTargetRequested="SelectTarget_Requested"
+                                    ToolTip.Tip="{Binding HoverInfo.Value}"
+                                    TargetName="{Binding CurrentTargetName.Value}">
+                    <pe:ReferenceEditor.MenuContent>
+                        <Button x:Name="ReferenceMenuButton"
+                                Margin="0,0,4,0"
+                                Padding="0"
+                                Classes="size-24x24"
+                                Theme="{StaticResource TransparentButton}">
+                            <Button.Flyout>
+                                <ui:FAMenuFlyout>
+                                    <ui:FAMenuFlyoutItem Click="ChangeFilterTypeClick"
+                                                         IconSource="New"
+                                                         Text="{x:Static lang:Strings.ReplaceEffectMenu}" />
+                                    <ui:FAMenuFlyoutItem Click="SetNullClick" Text="{x:Static lang:Strings.ClearValue}" />
+                                </ui:FAMenuFlyout>
+                            </Button.Flyout>
+                            <icons:FluentIcon Icon="MoreVertical" />
+                        </Button>
+                    </pe:ReferenceEditor.MenuContent>
+                </pe:ReferenceEditor>
+                <local:FilterEffectComparisonHeader Margin="4,4,32,4"
+                                                    AutomationProperties.Name="{Binding CurrentTargetName.Value}"
+                                                    IsVisible="{Binding CanCompareEffect.Value}"
+                                                    Theme="{StaticResource TransparentButton}" />
+            </Panel>
+        </DataTemplate>
+    </UserControl.Resources>
+    <Grid x:Name="rootGrid" RowDefinitions="Auto,Auto">
+        <ToggleButton x:Name="expandToggle"
+                      Margin="8,4"
+                      IsChecked="{Binding IsExpanded.Value}"
+                      IsVisible="{Binding !IsPresenter.Value}"
+                      Theme="{DynamicResource PropertyEditorMiniExpanderToggleButton}"
+                      ToolTip.Tip="{Binding HoverInfo.Value}">
+            <ToggleButton.ContextFlyout>
+                <ui:FAMenuFlyout>
+                    <ui:FAMenuFlyoutItem Click="ChangeFilterTypeClick"
+                                       IconSource="New"
+                                       Text="{x:Static lang:Strings.ReplaceEffectMenu}" />
+                    <ui:FAMenuFlyoutItem Click="SetNullClick" Text="{x:Static lang:Strings.ClearValue}" />
+                </ui:FAMenuFlyout>
+            </ToggleButton.ContextFlyout>
+            <ToggleButton.Tag>
+                <StackPanel Orientation="Horizontal" Spacing="4">
+                    <Button x:Name="selectEffectButton"
+                            Padding="0"
+                            AutomationProperties.Name="{x:Static lang:Strings.EditInFrame}"
+                            Classes="size-24x24"
+                            Click="SelectEffectClick"
+                            IsVisible="{Binding CanSelectEffect.Value}"
+                            Theme="{StaticResource TransparentButton}"
+                            ToolTip.Tip="{x:Static lang:Strings.EditInFrame}">
+                        <icons:FluentIcon Icon="MyLocation" />
+                    </Button>
+                    <local:EffectEditorHeaderButtons Click="Tag_Click" />
+                </StackPanel>
+            </ToggleButton.Tag>
+            <Panel>
+                <WrapPanel Orientation="Horizontal">
+                    <TextBlock Text="{Binding Header, FallbackValue=Filter}" />
+                    <TextBlock Margin="8,0,0,0"
+                               IsVisible="{Binding !IsGroupOrNull.Value}"
+                               Text="{Binding FilterName.Value}" />
+                    <icons:FluentIcon x:Name="inactiveMark"
+                                      Margin="8,0,0,0"
+                                      VerticalAlignment="Center"
+                                      AutomationProperties.Name="{Binding InactiveReason.Value}"
+                                      FontSize="16"
+                                      Foreground="{DynamicResource SystemFillColorCautionBrush}"
+                                      Icon="Warning"
+                                      IconVariant="Filled"
+                                      IsVisible="{Binding InactiveReason.Value, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                      ToolTip.Tip="{Binding InactiveReason.Value}" />
+                </WrapPanel>
+                <local:FilterEffectComparisonHeader AutomationProperties.Name="{Binding FilterName.Value}"
+                                                    IsVisible="{Binding CanCompareEffect.Value}"
+                                                    Theme="{StaticResource TransparentButton}" />
+            </Panel>
+        </ToggleButton>
+
+        <Panel x:Name="content"
+               Grid.Row="1"
+               MinHeight="24"
+               IsVisible="False" />
+    </Grid>
+</UserControl>
