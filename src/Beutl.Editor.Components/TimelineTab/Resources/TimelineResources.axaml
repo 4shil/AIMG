@@ -1,0 +1,187 @@
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+                    xmlns:pe="using:Beutl.Controls.PropertyEditors">
+    <!--
+        Timeline elements sit edge to edge, so the shell's ControlCornerRadius
+        reads as too round on them. This is a deliberate exception, not a spot that fell out of sync.
+    -->
+    <CornerRadius x:Key="TimelineElementCornerRadius">4</CornerRadius>
+
+    <ResourceDictionary.ThemeDictionaries>
+        <!--  The names of the rows that a group holds, in the purple of a group.  -->
+        <ResourceDictionary x:Key="Light">
+            <SolidColorBrush x:Key="TimelineGroupLayerForeground" Color="#7B3FB0" />
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="Default">
+            <SolidColorBrush x:Key="TimelineGroupLayerForeground" Color="#C79BEA" />
+        </ResourceDictionary>
+    </ResourceDictionary.ThemeDictionaries>
+
+    <ControlTheme x:Key="LayerHeaderColorPickerButtonTheme"
+                  TargetType="pe:SimpleColorPickerButton"
+                  BasedOn="{StaticResource {x:Type pe:SimpleColorPickerButton}}">
+        <Setter Property="Height" Value="{DynamicResource LayerHeight}" />
+        <Setter Property="MinHeight" Value="{DynamicResource LayerHeight}" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Button Name="PART_Button"
+                        Padding="0"
+                        HorizontalContentAlignment="Stretch"
+                        BorderThickness="0"
+                        CornerRadius="{TemplateBinding CornerRadius}"
+                        Theme="{StaticResource TransparentButton}">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <Border MinWidth="18"
+                                MinHeight="18"
+                                Margin="5,4"
+                                HorizontalAlignment="Left"
+                                VerticalAlignment="Center"
+                                Background="{TemplateBinding PreviewBrush}"
+                                BorderBrush="{DynamicResource ColorPickerButtonOutline}"
+                                BorderThickness="1"
+                                CornerRadius="{TemplateBinding CornerRadius}" />
+
+                        <icons:FluentIcon Grid.Column="1"
+                                          Margin="0,0,8,0"
+                                          HorizontalAlignment="Right"
+                                          FontSize="18"
+                                          Icon="ChevronDown" />
+                    </Grid>
+                </Button>
+            </ControlTemplate>
+        </Setter>
+    </ControlTheme>
+
+    <ControlTheme x:Key="LayerHeaderNameTextBoxTheme"
+                  TargetType="TextBox"
+                  BasedOn="{StaticResource {x:Type TextBox}}">
+        <ControlTheme.Resources>
+            <Thickness x:Key="TextControlBorderThemeThicknessFocused">0</Thickness>
+        </ControlTheme.Resources>
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Padding" Value="10,0,6,0" />
+        <Setter Property="MinHeight" Value="{DynamicResource LayerHeight}" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+
+        <Style Selector="^:pointerover /template/ Border#PART_BorderElement">
+            <Setter Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+        </Style>
+    </ControlTheme>
+
+    <ControlTheme x:Key="ElementNameTextBoxTheme"
+                  TargetType="TextBox"
+                  BasedOn="{StaticResource {x:Type TextBox}}">
+        <!-- Match the display label's left and bottom margins so renaming keeps the name in place.
+             The base theme's focus ring is left alone: it draws inside PART_BorderElement and so
+             does not move the content. -->
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Padding" Value="6,0,6,1" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+    </ControlTheme>
+
+    <ControlTheme x:Key="LayerHeaderButtonTheme"
+                  TargetType="Button"
+                  BasedOn="{StaticResource TransparentButton}">
+        <Setter Property="Padding" Value="0,0,0,0" />
+        <Setter Property="VerticalAlignment" Value="Stretch" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+    </ControlTheme>
+
+    <ControlTheme x:Key="LayerHeaderToggleButtonStyle"
+                  TargetType="ToggleButton"
+                  BasedOn="{StaticResource {x:Type ToggleButton}}">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="MinWidth" Value="{DynamicResource LayerHeight}" />
+        <Setter Property="Height" Value="{DynamicResource LayerHeight}" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
+        <Setter Property="CornerRadius" Value="{DynamicResource ControlCornerRadius}" />
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Border Name="PART_Root"
+                        Padding="{TemplateBinding Padding}"
+                        Background="{TemplateBinding Background}"
+                        BorderBrush="{TemplateBinding BorderBrush}"
+                        BorderThickness="{TemplateBinding BorderThickness}"
+                        ClipToBounds="True"
+                        CornerRadius="{TemplateBinding CornerRadius}">
+                    <ContentPresenter Name="PART_ContentPresenter"
+                                      HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                      VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}"
+                                      Content="{TemplateBinding Content}" />
+                </Border>
+            </ControlTemplate>
+        </Setter>
+        <Style Selector="^:pointerover /template/ Border#PART_Root">
+            <Setter Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+        </Style>
+        <Style Selector="^:pressed /template/ Border#PART_Root">
+            <Setter Property="Background" Value="{DynamicResource SubtleFillColorTertiaryBrush}" />
+        </Style>
+        <Style Selector="^:checked /template/ Border#PART_Root">
+            <Setter Property="Background" Value="{DynamicResource ToggleButtonBackgroundIndeterminate}" />
+        </Style>
+        <Style Selector="^:checked:pointerover /template/ Border#PART_Root">
+            <Setter Property="Background" Value="{DynamicResource ToggleButtonBackgroundIndeterminatePointerOver}" />
+        </Style>
+        <Style Selector="^:checked:pressed /template/ Border#PART_Root">
+            <Setter Property="Background" Value="{DynamicResource ToggleButtonBackgroundIndeterminatePressed}" />
+        </Style>
+    </ControlTheme>
+
+    <!-- The frame around the timeline in a tool mode; each mode sets its color. -->
+    <ControlTheme x:Key="TimelineToolModeFrameTheme" TargetType="Border">
+        <Setter Property="BorderThickness" Value="4" />
+        <Setter Property="IsHitTestVisible" Value="False" />
+        <Setter Property="ZIndex" Value="100" />
+    </ControlTheme>
+
+    <!-- The graph editor's snap magnet, drawn with a stroke: FluentIcons has no magnet. -->
+    <StreamGeometry x:Key="TimelineSnapGeometry">M3,2 L3,9 C3,15 13,15 13,9 L13,2 M3,5 L6,5 M10,5 L13,5</StreamGeometry>
+
+    <!--
+        A toggle in the bar above the layer headers. It takes no keyboard focus: a focused button handles Space and
+        Enter itself, so they would not reach the playback and timeline commands.
+    -->
+    <ControlTheme x:Key="TimelineToolBarToggleButtonTheme"
+                  TargetType="ToggleButton"
+                  BasedOn="{StaticResource ColorPickerTypeTransparentToggleButtonStyle}">
+        <Setter Property="Padding" Value="{DynamicResource ToolTabBarIconButtonPadding}" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Focusable" Value="False" />
+    </ControlTheme>
+
+    <!-- A tool mode's toggle. On, it fills with the color of the frame that the mode draws around the timeline. -->
+    <ControlTheme x:Key="TimelineToolModeToggleButtonTheme"
+                  TargetType="ToggleButton"
+                  BasedOn="{StaticResource TimelineToolBarToggleButtonTheme}">
+        <Style Selector="^:checked /template/ ContentPresenter#ContentPresenter">
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorInverseBrush}" />
+        </Style>
+        <Style Selector="^.razor:checked /template/ ContentPresenter#ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource SystemFillColorCriticalBrush}" />
+        </Style>
+        <Style Selector="^.slip:checked /template/ ContentPresenter#ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource SystemFillColorSuccessBrush}" />
+        </Style>
+        <Style Selector="^.roll:checked /template/ ContentPresenter#ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource SystemFillColorCautionBrush}" />
+        </Style>
+        <Style Selector="^.slide:checked /template/ ContentPresenter#ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource SystemFillColorAttentionBrush}" />
+        </Style>
+        <Style Selector="^:checked:pointerover /template/ ContentPresenter#ContentPresenter">
+            <Setter Property="Opacity" Value="0.9" />
+        </Style>
+        <Style Selector="^:checked:pressed /template/ ContentPresenter#ContentPresenter">
+            <Setter Property="Opacity" Value="0.8" />
+        </Style>
+    </ControlTheme>
+</ResourceDictionary>
