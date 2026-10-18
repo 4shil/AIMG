@@ -1,0 +1,89 @@
+<UserControl x:Class="Beutl.Editor.Components.TimelineTab.Views.InlineAnimationLayerHeader"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             xmlns:usage="using:Beutl.Editor.Components.Helpers"
+             xmlns:vm="using:Beutl.Editor.Components.TimelineTab.ViewModels"
+             Height="{CompiledBinding Timeline.LayerRowHeight.Value}"
+             HorizontalAlignment="Stretch"
+             VerticalAlignment="Top"
+             VerticalContentAlignment="Stretch"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             x:DataType="vm:InlineAnimationLayerViewModel"
+             mc:Ignorable="d">
+    <!--
+        The handle, Close, Open and the name. A narrow header drops the indent first, then Open, then Close,
+        then the name (see InlineAnimationLayerHeader.ApplyLayout), and the handle's right-click menu offers
+        whatever it dropped.
+    -->
+    <Grid x:Name="RootGrid" ColumnDefinitions="14,Auto,Auto,Auto,*">
+
+        <Border x:Name="border"
+                Grid.Column="1"
+                CornerRadius="{DynamicResource ControlCornerRadius}">
+            <Border.Styles>
+                <Style Selector="Border#border:pointerover">
+                    <Setter Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                    <Setter Property="Cursor" Value="SizeNorthSouth" />
+                </Style>
+            </Border.Styles>
+            <Border.ContextFlyout>
+                <ui:FAMenuFlyout Opening="HandleMenu_Opening">
+                    <ui:FAMenuFlyoutItem x:Name="CloseMenuItem"
+                                         usage:UsageTracking.Feature="Timeline.Close"
+                                         Command="{CompiledBinding Close}"
+                                         Text="{x:Static lang:Strings.Close}">
+                        <ui:FAMenuFlyoutItem.IconSource>
+                            <icons:FluentIconSource Icon="Dismiss" />
+                        </ui:FAMenuFlyoutItem.IconSource>
+                    </ui:FAMenuFlyoutItem>
+                    <ui:FAMenuFlyoutItem x:Name="OpenMenuItem"
+                                         usage:UsageTracking.Feature="Timeline.OpenTab"
+                                         Click="OpenTab_Click"
+                                         Text="{x:Static lang:Strings.OpenInTab}">
+                        <ui:FAMenuFlyoutItem.IconSource>
+                            <icons:FluentIconSource Icon="Open" />
+                        </ui:FAMenuFlyoutItem.IconSource>
+                    </ui:FAMenuFlyoutItem>
+                </ui:FAMenuFlyout>
+            </Border.ContextFlyout>
+            <icons:FluentIcon VerticalAlignment="Center"
+                              FontSize="14"
+                              Icon="ReOrderDotsVertical" />
+        </Border>
+
+        <Button x:Name="CloseButton"
+                Grid.Column="2"
+                Width="22"
+                Height="{DynamicResource LayerHeight}"
+                VerticalAlignment="Center"
+                usage:UsageTracking.Feature="Timeline.Close"
+                Command="{CompiledBinding Close}"
+                Theme="{StaticResource LayerHeaderButtonTheme}">
+            <icons:FluentIcon Icon="Dismiss" />
+        </Button>
+
+        <Button x:Name="OpenButton"
+                Grid.Column="3"
+                Width="30"
+                Height="{DynamicResource LayerHeight}"
+                VerticalAlignment="Center"
+                usage:UsageTracking.Feature="Timeline.OpenTab"
+                Click="OpenTab_Click"
+                Theme="{StaticResource LayerHeaderButtonTheme}">
+            <icons:FluentIcon Icon="Open" />
+        </Button>
+
+
+        <TextBox x:Name="NameTextBox"
+                 Grid.Column="4"
+                 Theme="{StaticResource LayerHeaderNameTextBoxTheme}"
+                 IsReadOnly="True"
+                 Text="{CompiledBinding Header}" />
+    </Grid>
+</UserControl>
