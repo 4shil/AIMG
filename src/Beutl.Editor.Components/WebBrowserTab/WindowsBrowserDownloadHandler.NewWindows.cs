@@ -1,0 +1,207 @@
+﻿using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.Marshalling;
+using System.Text.Json;
+
+using static Beutl.Editor.Components.WebBrowserTab.WebView2Vtable;
+
+namespace Beutl.Editor.Components.WebBrowserTab;
+
+internal sealed partial class WindowsBrowserDownloadHandler
+{
+    private readonly string _windowTarget = Guid.NewGuid().ToString("N");
+    private long _windowToken, _responseToken, _contentToken, _windowMessageToken;
+    private bool _observingResponses, _observingContent, _observingWindowMessages;
+    private readonly List<WindowDecision> _windowDecisions = [];
+    private readonly List<WindowDecision> _unmatchedWindows = [];
+    private string? _scriptId;
+    private Document? _pendingDocument, _committedDocument;
+    internal bool HandlesNewWindows { get; private set; }
+
+    private void AttachNewWindowHandlers(Func<Uri, Uri?, BrowserReferrerPolicy, bool> open)
+    {
+        // ICoreWebView2_2::add_WebResourceResponseReceived and ICoreWebView2::add_NewWindowRequested.
+        _observingResponses = Subscribe<IDocumentResponseHandler>(_webView, 61, new DocumentResponseHandler(this), out _responseToken) >= 0;
+        // ContentLoading precedes page scripts and only fires for a new document, including on reload.
+        _observingContent = Subscribe<IContentLoadingHandler>(_webView, 9, new ContentLoadingHandler(this), out _contentToken) >= 0;
+        _observingWindowMessages = Subscribe<IWindowMessageHandler>(_webView, 34, new WindowMessageHandler(this), out _windowMessageToken) >= 0;
+        HandlesNewWindows = Subscribe<INewWindowHandler>(_webView, 44, new NewWindowHandler(this, open), out _windowToken) >= 0;
+    }
+
+    private unsafe void DetachNewWindowHandlers()
+    {
+        if (HandlesNewWindows) Unsubscribe(_webView, 45, _windowToken);
+        if (_observingResponses) Unsubscribe(_webView, 62, _responseToken);
+        if (_observingContent) Unsubscribe(_webView, 10, _contentToken);
+        if (_observingWindowMessages) Unsubscribe(_webView, 35, _windowMessageToken);
+        _windowDecisions.Clear();
+        _unmatchedWindows.Clear();
+        if (_scriptId != null)
+        {
+            fixed (char* id = _scriptId)
+                _ = ((delegate* unmanaged[Stdcall]<nint, char*, int>)Method(_webView, 28))(_webView, id);
+        }
+    }
+
+    internal unsafe Task InstallNewWindowScriptAsync()
+    {
+        var handler = new ScriptInstalled(this);
+        void* callback = ComInterfaceMarshaller<IScriptInstalledHandler>.ConvertToUnmanaged(handler);
+        try
+        {
+            fixed (char* script = WindowScript(_windowTarget))
+            {
+                int hr = ((delegate* unmanaged[Stdcall]<nint, char*, void*, int>)Method(_webView, 27))(_webView, script, callback);
+                if (hr < 0) handler.Invoke(hr, 0);
+            }
+            return handler.Ready.Task;
+        }
+        finally { ComInterfaceMarshaller<IScriptInstalledHandler>.Free(callback); }
+    }
+
+    [GeneratedComClass]
+    private sealed partial class ScriptInstalled(WindowsBrowserDownloadHandler owner) : IScriptInstalledHandler
+    {
+        internal readonly TaskCompletionSource Ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void Invoke(int hr, nint id)
+        {
+            if (hr >= 0) owner._scriptId = Marshal.PtrToStringUni(id);
+            Ready.TrySetResult();
+        }
+    }
+
+    [GeneratedComClass]
+    private sealed partial class NewWindowHandler(WindowsBrowserDownloadHandler owner, Func<Uri, Uri?, BrowserReferrerPolicy, bool> open) : INewWindowHandler
+    {
+        public unsafe void Invoke(nint sender, nint args)
+        {
+            if (!Uri.TryCreate(GetString(args, 3), UriKind.Absolute, out Uri? uri)) return;
+            (Uri Source, BrowserReferrerPolicy Policy)? referrer = null;
+            nint named = 0;
+            try
+            {
+                // Args3 inherits Args2::get_Name (11) and adds get_OriginalSourceFrameInfo (12).
+                var iid = new Guid("842BED3C-6AD6-4DD9-B938-28C96667AD66");
+                if (Marshal.QueryInterface(args, in iid, out named) >= 0)
+                {
+                    string? name = GetString(named, 11);
+                    string? decision = name;
+                    // Frames must not consume the main document's decisions, even for the same name and URL.
+                    if (IsPageWindowName(name) && !owner.IsWindowTarget(name) && IsMainFrame(named))
+                    {
+                        // Deferring can block the message too. Use only decisions already delivered.
+                        if (!TakeWindowDecision(owner._windowDecisions, name!, uri, out decision))
+                            RememberWindowDecision(owner._unmatchedWindows, name!, uri, null);
+                    }
+                    referrer = owner.ReadWindowReferrer(named, decision);
+                }
+            }
+            catch (Exception ex) { ReportWindowReferrerError(ex); }
+            finally { if (named != 0) Marshal.Release(named); }
+            if (open(uri, referrer?.Source, referrer?.Policy ?? BrowserReferrerPolicy.NoReferrer))
+                _ = ((delegate* unmanaged[Stdcall]<nint, int, int>)Method(args, 6))(args, 1); // put_Handled
+        }
+    }
+
+    private sealed record WindowDecision(string Name, string Url, string? Decision, long Time);
+
+    private static bool TakeWindowDecision(List<WindowDecision> records, string name, Uri uri, out string? decision)
+    {
+        records.RemoveAll(record => Environment.TickCount64 - record.Time > 2000);
+        int index = records.FindIndex(record => record.Name == name && record.Url == uri.AbsoluteUri);
+        decision = index < 0 ? null : records[index].Decision;
+        if (index < 0) return false;
+        records.RemoveAt(index);
+        return true;
+    }
+
+    private static void RememberWindowDecision(List<WindowDecision> records, string name, Uri uri, string? decision)
+    {
+        records.RemoveAll(record => Environment.TickCount64 - record.Time > 2000);
+        if (records.Count >= 16) records.RemoveAt(0);
+        records.Add(new WindowDecision(name, uri.AbsoluteUri, decision, Environment.TickCount64));
+    }
+
+    [GeneratedComClass]
+    private sealed partial class WindowMessageHandler(WindowsBrowserDownloadHandler owner) : IWindowMessageHandler
+    {
+        public void Invoke(nint sender, nint args)
+        {
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(GetString(args, 4) ?? "null");
+                JsonElement root = document.RootElement;
+                if (root.ValueKind != JsonValueKind.Object
+                    || !root.TryGetProperty("beutlWindow", out var marker) || marker.ValueKind != JsonValueKind.String
+                    || marker.GetString() != owner._windowTarget
+                    || !Uri.TryCreate(GetString(args, 3), UriKind.Absolute, out Uri? source) || source != owner.GetDocument()
+                    || !root.TryGetProperty("name", out var target) || target.ValueKind != JsonValueKind.String
+                    || !IsPageWindowName(target.GetString())
+                    || !root.TryGetProperty("url", out var address) || address.ValueKind != JsonValueKind.String
+                    || !Uri.TryCreate(address.GetString(), UriKind.Absolute, out Uri? uri)
+                    || !root.TryGetProperty("decision", out var value) || value.ValueKind is not (JsonValueKind.Null or JsonValueKind.String)) return;
+                string name = target.GetString()!;
+                string? decision = value.GetString();
+                if (decision != null && !owner.IsWindowTarget(decision)) return;
+                // A late message belongs to the window already handled without a referrer, not the next one.
+                if (!TakeWindowDecision(owner._unmatchedWindows, name, uri, out _))
+                {
+                    // Frame navigations never take their decisions, so a newer one for the same name and URL replaces them.
+                    owner._windowDecisions.RemoveAll(record => record.Name == name && record.Url == uri.AbsoluteUri);
+                    RememberWindowDecision(owner._windowDecisions, name, uri, decision);
+                }
+            }
+            catch (Exception ex) { ReportWindowReferrerError(ex); }
+        }
+    }
+
+    private static void ReportWindowReferrerError(Exception error) =>
+        Trace.TraceError("WebView2 could not read a new window's referrer: {0}", error.Message);
+
+    private static bool IsPageWindowName(string? name) => !string.IsNullOrEmpty(name) && !name.StartsWith('_');
+
+    private bool IsWindowTarget(string? name) =>
+        name == _windowTarget || name == _windowTarget + "-document" || name == _windowTarget + "-same-origin";
+
+    private (Uri Source, BrowserReferrerPolicy Policy)? ReadWindowReferrer(nint named, string? decision)
+    {
+        if (!IsWindowTarget(decision)) return null;
+        bool inherit = decision == _windowTarget + "-document";
+        bool sameOrigin = decision == _windowTarget + "-same-origin";
+        nint frame = GetObject(named, 12);
+        if (frame == 0) return null;
+        try
+        {
+            if (!Uri.TryCreate(GetString(frame, 4), UriKind.Absolute, out Uri? source)) return null;
+            if (!inherit) return (source, sameOrigin ? BrowserReferrerPolicy.SameOrigin : BrowserReferrerPolicy.Origin);
+            // History changes the displayed URL, but the committed document keeps its HTTP response policy.
+            if (source != GetDocument() || DocumentReferrerPolicy is not { } policy) return null;
+            return (source, policy);
+        }
+        finally { Marshal.Release(frame); }
+    }
+
+    private static bool IsMainFrame(nint named)
+    {
+        nint frame = 0, info = 0;
+        try
+        {
+            frame = GetObject(named, 12);
+            if (frame == 0) return false;
+            var iid = new Guid("56F85CFA-72C4-11EE-B962-0242AC120002"); // ICoreWebView2FrameInfo2
+            if (Marshal.QueryInterface(frame, in iid, out info) < 0) return false;
+            return GetValue<int>(info, 7) == 1; // COREWEBVIEW2_FRAME_KIND_MAIN_FRAME
+        }
+        finally
+        {
+            if (info != 0) Marshal.Release(info);
+            if (frame != 0) Marshal.Release(frame);
+        }
+    }
+
+    // The response may arrive before or after ContentLoading. Both callbacks update the same document.
+    private sealed class Document(Uri address)
+    {
+        internal Uri Address { get; } = address;
+        internal BrowserReferrerPolicy? Policy { get; set; }
+    }
