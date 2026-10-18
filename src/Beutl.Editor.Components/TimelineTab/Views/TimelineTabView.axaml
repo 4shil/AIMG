@@ -1,0 +1,204 @@
+﻿<UserControl x:Class="Beutl.Editor.Components.TimelineTab.Views.TimelineTabView"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="using:Beutl.Controls"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:ecv="using:Beutl.Editor.Components.Views"
+             xmlns:h="using:Beutl.Editor.Components.Helpers"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:local="using:Beutl.Editor.Components.TimelineTab.Views"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:p="using:Beutl.Services.PrimitiveImpls"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             xmlns:usage="using:Beutl.Editor.Components.Helpers"
+             xmlns:vm="using:Beutl.Editor.Components.TimelineTab.ViewModels"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             x:DataType="vm:TimelineTabViewModel"
+             mc:Ignorable="d">
+    <Grid x:Name="grid" RowDefinitions="Auto,*">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="275" MinWidth="14" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+        <GridSplitter x:Name="gridSplitter"
+                      Grid.RowSpan="2"
+                      Grid.Column="1" />
+
+        <Border Grid.ColumnSpan="3"
+                BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+                BorderThickness="{DynamicResource ToolTabBarBorderThickness}"
+                IsHitTestVisible="False" />
+
+        <Border x:Name="RulerBar"
+                Grid.Column="2"
+                Height="{DynamicResource ToolTabBarMinHeight}"
+                Background="Transparent"
+                PointerExited="TimelinePanel_PointerExited"
+                PointerMoved="TimelinePanel_PointerMoved"
+                PointerPressed="TimelinePanel_PointerPressed"
+                PointerReleased="TimelinePanel_PointerReleased">
+            <ecv:TimelineScale x:Name="Scale"
+                               Height="32"
+                               HorizontalAlignment="Stretch"
+                               VerticalAlignment="Bottom"
+                               BufferBrush="{DynamicResource TextFillColorSecondaryBrush}"
+                               BufferEnd="{Binding BufferStatus.End.Value}"
+                               BufferStart="{Binding BufferStatus.Start.Value}"
+                               CacheBlockBrush="{DynamicResource SystemFillColorSuccessBrush}"
+                               CacheBlocks="{Binding BufferStatus.CacheBlocks.Value}"
+                               ContextRequested="Scale_ContextRequested"
+                               EndingBarBrush="{DynamicResource SystemFillColorCriticalBrush}"
+                               EndingBarMargin="{CompiledBinding EndingBarMargin.Value}"
+                               FrameRate="{CompiledBinding FrameRate.Value}"
+                               HoveredCacheBlock="{Binding HoveredCacheBlock.Value}"
+                               LockedCacheBlockBrush="{DynamicResource AccentFillColorTertiaryBrush}"
+                               MarkerLabelBackground="{DynamicResource SolidBackgroundFillColorTertiaryBrush}"
+                               MarkerLabelForeground="{DynamicResource TextFillColorPrimaryBrush}"
+                               Markers="{Binding Markers}"
+                               Scale="{Binding Options.Value.Scale}"
+                               ScaleBrush="{DynamicResource TextControlForeground}"
+                               SeekBarBrush="{DynamicResource AccentFillColorDefaultBrush}"
+                               SeekBarMargin="{CompiledBinding SeekBarMargin.Value}"
+                               StartingBarBrush="{DynamicResource SystemFillColorCriticalBrush}"
+                               StartingBarMargin="{CompiledBinding StartingBarMargin.Value}"
+                               TimeDisplayFormat="{CompiledBinding TimeDisplayFormat.Value}"
+                               Offset="{Binding #ContentScroll.Offset, Mode=OneWay}">
+                <ecv:TimelineScale.ContextFlyout>
+                    <ui:FAMenuFlyout>
+                        <ui:FAMenuFlyoutItem Click="SearchMarkers_Click"
+                                             Text="{x:Static lang:Strings.MarkerSearch_Title}" />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="Timeline.DeleteAllFrameCache"
+                                             Command="{Binding DeleteAllFrameCache}"
+                                             Text="{x:Static lang:Strings.DeleteAllCachedFrames}" />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="Timeline.DeleteFrameCache"
+                                             Command="{Binding DeleteFrameCache}"
+                                             Text="{x:Static lang:Strings.DeleteCachedFrameRange}" />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="Timeline.LockFrameCache"
+                                             Command="{Binding LockFrameCache}"
+                                             Text="{x:Static lang:Strings.LockCachedFrameRange}" />
+                        <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="Timeline.UnlockFrameCache"
+                                             Command="{Binding UnlockFrameCache}"
+                                             Text="{x:Static lang:Strings.UnlockCachedFrameRange}" />
+                    </ui:FAMenuFlyout>
+                </ecv:TimelineScale.ContextFlyout>
+            </ecv:TimelineScale>
+        </Border>
+
+        <ui:FATeachingTip x:Name="CacheTip"
+                        Title="{x:Static lang:Strings.FrameCache}"
+                        Subtitle="{x:Static lang:Strings.RightClickToOperateCache}"
+                        Target="{Binding #Scale}" />
+
+        <ScrollViewer x:Name="PaneScroll"
+                      Grid.Row="1"
+                      BringIntoViewOnFocusChange="False"
+                      ScrollChanged="PaneScroll_ScrollChanged"
+                      VerticalScrollBarVisibility="Hidden">
+            <ItemsControl x:Name="LeftPanel"
+                          HorizontalAlignment="Stretch"
+                          VerticalAlignment="Stretch"
+                          ItemsSource="{CompiledBinding LayerHeaders}">
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <VirtualizingStackPanel />
+                    </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <local:LayerHeader />
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </ScrollViewer>
+
+        <!--
+            The tool modes on the left and the editing toggles on the right, which the right-click menu and the keys
+            also change. Six 28 px buttons stay on one row from 200 px, so the row stays as tall as the ruler; a
+            narrower column hides the bar. The tooltips are written in code, with the current key.
+        -->
+        <controls:ToolTabBar x:Name="ToolBar" BorderThickness="0">
+            <controls:ToolTabBarPanel>
+                <StackPanel Orientation="Horizontal">
+                    <ToggleButton x:Name="RazorModeButton"
+                                  usage:UsageTracking.Feature="Timeline.ToggleRazorMode"
+                                  AutomationProperties.Name="{x:Static lang:Strings.RazorTool}"
+                                  Classes="razor"
+                                  IsChecked="{CompiledBinding IsRazorMode.Value, Mode=TwoWay}"
+                                  Theme="{StaticResource TimelineToolModeToggleButtonTheme}">
+                        <icons:FluentIcon FontSize="16" Icon="Cut" />
+                    </ToggleButton>
+                    <ToggleButton x:Name="SlipModeButton"
+                                  usage:UsageTracking.Feature="Timeline.ToggleSlipMode"
+                                  AutomationProperties.Name="{x:Static lang:Strings.SlipTool}"
+                                  Classes="slip"
+                                  IsChecked="{CompiledBinding IsSlipMode.Value, Mode=TwoWay}"
+                                  Theme="{StaticResource TimelineToolModeToggleButtonTheme}">
+                        <icons:FluentIcon FontSize="16" Icon="ArrowSwap" />
+                    </ToggleButton>
+                    <ToggleButton x:Name="RollModeButton"
+                                  usage:UsageTracking.Feature="Timeline.ToggleRollMode"
+                                  AutomationProperties.Name="{x:Static lang:Strings.RollTool}"
+                                  Classes="roll"
+                                  IsChecked="{CompiledBinding IsRollMode.Value, Mode=TwoWay}"
+                                  Theme="{StaticResource TimelineToolModeToggleButtonTheme}">
+                        <icons:FluentIcon FontSize="16" Icon="ArrowAutofitWidth" />
+                    </ToggleButton>
+                    <ToggleButton x:Name="SlideModeButton"
+                                  usage:UsageTracking.Feature="Timeline.ToggleSlideMode"
+                                  AutomationProperties.Name="{x:Static lang:Strings.SlideTool}"
+                                  Classes="slide"
+                                  IsChecked="{CompiledBinding IsSlideMode.Value, Mode=TwoWay}"
+                                  Theme="{StaticResource TimelineToolModeToggleButtonTheme}">
+                        <icons:FluentIcon FontSize="16" Icon="ArrowMove" />
+                    </ToggleButton>
+                </StackPanel>
+                <ToggleButton x:Name="RippleButton"
+                              usage:UsageTracking.Feature="Timeline.ToggleRippleMode"
+                              AutomationProperties.Name="{x:Static lang:Strings.RippleEdit}"
+                              IsChecked="{CompiledBinding IsRippleEnabled.Value, Mode=TwoWay}"
+                              Theme="{StaticResource TimelineToolBarToggleButtonTheme}">
+                    <icons:FluentIcon FontSize="16" Icon="ArrowFitIn" />
+                </ToggleButton>
+                <ToggleButton x:Name="SnapButton"
+                              usage:UsageTracking.Feature="Timeline.ToggleSnap"
+                              AutomationProperties.Name="{x:Static lang:Strings.TimelineSnap}"
+                              IsChecked="{CompiledBinding IsSnapEnabled.Value, Mode=TwoWay}"
+                              Theme="{StaticResource TimelineToolBarToggleButtonTheme}">
+                    <Path Width="14"
+                          Height="14"
+                          Margin="1"
+                          Data="{StaticResource TimelineSnapGeometry}"
+                          Stretch="Uniform"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ContentPresenter}}"
+                          StrokeJoin="Round"
+                          StrokeLineCap="Round"
+                          StrokeThickness="1" />
+                </ToggleButton>
+                <Button x:Name="SearchMarkersButton"
+                        Theme="{StaticResource TransparentButton}"
+                        Click="SearchMarkers_Click"
+                        AutomationProperties.Name="{x:Static lang:Strings.MarkerSearch_Title}"
+                        ToolTip.Tip="{x:Static lang:Strings.MarkerSearch_Title}">
+                    <icons:FluentIcon FontSize="16" Icon="Search" />
+                </Button>
+            </controls:ToolTabBarPanel>
+        </controls:ToolTabBar>
+
+        <Border Grid.Row="0"
+                Grid.RowSpan="2"
+                Grid.Column="2"
+                BorderBrush="{DynamicResource SystemFillColorCriticalBrush}"
+                controls:RevealMotion.Mode="Fade"
+                IsVisible="{CompiledBinding IsRazorMode.Value}"
+                Theme="{StaticResource TimelineToolModeFrameTheme}" />
+
+        <Border Grid.Row="0"
+                Grid.RowSpan="2"
+                Grid.Column="2"
+                BorderBrush="{DynamicResource SystemFillColorSuccessBrush}"
+                controls:RevealMotion.Mode="Fade"
+                IsVisible="{CompiledBinding IsSlipMode.Value}"
+                Theme="{StaticResource TimelineToolModeFrameTheme}" />
