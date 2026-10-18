@@ -1,0 +1,403 @@
+<UserControl x:Class="Beutl.Editor.Components.WebBrowserTab.Views.WebBrowserTabView"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:browser="using:Beutl.Editor.Components.WebBrowserTab"
+             xmlns:controls="using:Beutl.Controls"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:ext="using:Beutl.Extensibility"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             xmlns:usage="using:Beutl.Editor.Components.Helpers"
+             xmlns:viewModel="using:Beutl.Editor.Components.WebBrowserTab.ViewModels"
+             xmlns:views="using:Beutl.Editor.Components.WebBrowserTab.Views"
+             d:DesignHeight="500"
+             d:DesignWidth="700"
+             x:ClassModifier="internal"
+             x:CompileBindings="True"
+             x:DataType="viewModel:WebBrowserTabViewModel"
+             mc:Ignorable="d">
+    <UserControl.Styles>
+        <Style Selector="Border.bookmarkCard">
+            <Setter Property="Background" Value="{DynamicResource CardBackgroundFillColorDefaultBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}" />
+        </Style>
+        <Style Selector="Border.bookmarkCard:pointerover, Border.bookmarkCard:focus-within">
+            <Setter Property="BorderBrush" Value="{DynamicResource ControlStrokeColorDefaultBrush}" />
+        </Style>
+        <Style Selector="Button.removeBookmark">
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorTertiaryBrush}" />
+        </Style>
+        <Style Selector="Border.bookmarkCard:pointerover Button.removeBookmark, Border.bookmarkCard:focus-within Button.removeBookmark">
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+        </Style>
+        <Style Selector="Button.browserIcon">
+            <Setter Property="Width" Value="32" />
+            <Setter Property="Height" Value="32" />
+            <Setter Property="Padding" Value="8" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="Theme" Value="{StaticResource TransparentButton}" />
+        </Style>
+        <Style Selector="TextBlock.browserSecondary">
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+        </Style>
+    </UserControl.Styles>
+    <UserControl.Resources>
+        <DataTemplate x:Key="DownloadHistoryItemTemplate" x:DataType="views:BrowserDownloadHistoryItem">
+            <Border Margin="0,0,0,8"
+                    Padding="10"
+                    Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="12">
+                <Interaction.Behaviors>
+                    <views:BrowserDownloadDragBehavior />
+                </Interaction.Behaviors>
+                <StackPanel Spacing="8">
+                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                        <Border Width="40"
+                                Height="40"
+                                Background="{DynamicResource SubtleFillColorSecondaryBrush}"
+                                CornerRadius="10">
+                            <TextBlock HorizontalAlignment="Center"
+                                       VerticalAlignment="Center"
+                                       FontSize="10"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}"
+                                       Text="{Binding FileExtension}" />
+                        </Border>
+                        <StackPanel Grid.Column="1"
+                                    VerticalAlignment="Center"
+                                    Spacing="4">
+                            <TextBlock FontSize="14"
+                                       FontWeight="SemiBold"
+                                       Text="{Binding FileName}"
+                                       TextTrimming="CharacterEllipsis"
+                                       ToolTip.Tip="{Binding FileName}" />
+                            <TextBlock Classes="browserSecondary"
+                                       Text="{Binding SourceHost}"
+                                       TextTrimming="CharacterEllipsis"
+                                       ToolTip.Tip="{Binding Record.Url}" />
+                        </StackPanel>
+                        <Button Grid.Column="2"
+                                VerticalAlignment="Center"
+                                usage:UsageTracking.Feature="WebBrowser.RemoveHistory"
+                                AutomationProperties.Name="{x:Static lang:Strings.BrowserRemoveHistoryItem}"
+                                Classes="browserIcon removeHistory"
+                                Click="OnRemoveHistoryClick"
+                                Tag="{Binding Record}"
+                                ToolTip.Tip="{x:Static lang:Strings.BrowserRemoveHistoryItem}">
+                            <icons:FluentIcon FontSize="14"
+                                              Foreground="{DynamicResource TextFillColorTertiaryBrush}"
+                                              Icon="Dismiss" />
+                        </Button>
+                    </Grid>
+                    <StackPanel Spacing="4">
+                        <TextBlock Classes="browserSecondary"
+                                   FontSize="11"
+                                   Text="{Binding Record.FilePath}"
+                                   TextTrimming="CharacterEllipsis"
+                                   ToolTip.Tip="{Binding Record.FilePath}" />
+                        <TextBlock Classes="browserSecondary"
+                                   FontSize="11"
+                                   Text="{Binding DownloadedAt}" />
+                    </StackPanel>
+                    <TextBlock FontSize="12"
+                               Foreground="{DynamicResource SystemFillColorCautionBrush}"
+                               IsVisible="{Binding !FileExists}"
+                               Text="{x:Static lang:Strings.BrowserFileMissing}"
+                               TextWrapping="Wrap" />
+                    <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="4">
+                        <Button Padding="14,6"
+                                usage:UsageTracking.Feature="WebBrowser.OpenHistoryFile"
+                                Click="OnOpenHistoryFileClick"
+                                Content="{x:Static lang:Strings.Open}"
+                                CornerRadius="8"
+                                FontSize="13"
+                                IsEnabled="{Binding FileExists}"
+                                IsVisible="{Binding CanOpen}"
+                                Tag="{Binding Record}" />
+                        <Button Grid.Column="2"
+                                usage:UsageTracking.Feature="WebBrowser.OpenHistoryFolder"
+                                AutomationProperties.Name="{x:Static lang:Strings.OpenFolder}"
+                                Classes="browserIcon"
+                                Click="OnOpenHistoryFolderClick"
+                                Tag="{Binding Record}"
+                                ToolTip.Tip="{x:Static lang:Strings.OpenFolder}">
+                            <icons:FluentIcon FontSize="16" Icon="Folder" />
+                        </Button>
+                        <Button Grid.Column="3"
+                                usage:UsageTracking.Feature="WebBrowser.ImportHistory"
+                                AutomationProperties.Name="{x:Static lang:Strings.BrowserAddToTimeline}"
+                                Classes="browserIcon"
+                                Click="OnImportHistoryClick"
+                                IsEnabled="{Binding CanImport}"
+                                Tag="{Binding Record}"
+                                ToolTip.Tip="{x:Static lang:Strings.BrowserAddToTimeline}">
+                            <icons:FluentIcon FontSize="16" Icon="Add" />
+                        </Button>
+                        <Button Grid.Column="4"
+                                usage:UsageTracking.Feature="WebBrowser.RetryHistory"
+                                AutomationProperties.Name="{x:Static lang:Strings.BrowserRetry}"
+                                Classes="browserIcon"
+                                Click="OnRetryHistoryClick"
+                                IsVisible="{Binding CanRetry}"
+                                Tag="{Binding Record}"
+                                ToolTip.Tip="{x:Static lang:Strings.BrowserRetry}">
+                            <icons:FluentIcon FontSize="16" Icon="ArrowClockwise" />
+                        </Button>
+                    </Grid>
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+    </UserControl.Resources>
+    <Grid RowDefinitions="Auto,*">
+        <controls:ToolTabBar x:Name="AddressBar">
+            <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto" ColumnSpacing="2">
+                <Button Grid.Column="0"
+                        usage:UsageTracking.Feature="WebBrowser.Back"
+                        Click="OnBackClick"
+                        IsEnabled="{Binding CanGoBack.Value}"
+                        Theme="{StaticResource ToolTabBarIconButtonTheme}"
+                        ToolTip.Tip="{x:Static lang:Strings.Back}">
+                    <icons:FluentIcon FontSize="16" Icon="ArrowLeft" />
+                </Button>
+                <Button Grid.Column="1"
+                        usage:UsageTracking.Feature="WebBrowser.Forward"
+                        Click="OnForwardClick"
+                        IsEnabled="{Binding CanGoForward.Value}"
+                        Theme="{StaticResource ToolTabBarIconButtonTheme}"
+                        ToolTip.Tip="{x:Static lang:Strings.Forward}">
+                    <icons:FluentIcon FontSize="16" Icon="ArrowRight" />
+                </Button>
+                <Panel Grid.Column="2">
+                    <Button usage:UsageTracking.Feature="WebBrowser.Refresh"
+                            Click="OnRefreshClick"
+                            IsVisible="{Binding !IsLoading.Value}"
+                            Theme="{StaticResource ToolTabBarIconButtonTheme}"
+                            ToolTip.Tip="{x:Static lang:Strings.Refresh}">
+                        <icons:FluentIcon FontSize="16" Icon="ArrowClockwise" />
+                    </Button>
+                    <Button usage:UsageTracking.Feature="WebBrowser.Stop"
+                            Click="OnStopClick"
+                            IsVisible="{Binding IsLoading.Value}"
+                            Theme="{StaticResource ToolTabBarIconButtonTheme}"
+                            ToolTip.Tip="{x:Static lang:Strings.Stop}">
+                        <icons:FluentIcon FontSize="16" Icon="Dismiss" />
+                    </Button>
+                </Panel>
+                <views:WebBrowserAddressBox x:Name="AddressTextBox"
+                         Grid.Column="3"
+                         Height="{Binding #BrowserMenuButton.Bounds.Height}"
+                         MinHeight="0"
+                         controls:TextBoxAttachment.EnterDownBehavior="None"
+                         KeyDown="OnAddressKeyDown"
+                         Address="{Binding Address.Value, Mode=TwoWay}"
+                         Suggestions="{Binding AddressSuggestions}"
+                         Theme="{StaticResource LayerHeaderNameTextBoxTheme}"
+                         VerticalAlignment="Center"
+                         VerticalContentAlignment="Center"
+                         PlaceholderText="{x:Static lang:Strings.WebAddress}" />
+                <Button x:Name="BrowserMenuButton"
+                        Grid.Column="4"
+                        Theme="{StaticResource ToolTabBarIconButtonTheme}"
+                        ToolTip.Tip="{x:Static lang:Strings.Menu}">
+                    <Button.Flyout>
+                        <ui:FAMenuFlyout>
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="WebBrowser.NewTab"
+                                                 Click="OnNewTabClick"
+                                                 Text="{x:Static lang:Strings.NewTab}" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="WebBrowser.BookmarkCurrentPage"
+                                                 Click="OnBookmarkCurrentPageClick"
+                                                 IsEnabled="{Binding HasWebAddress.Value}"
+                                                 Text="{x:Static lang:Strings.BrowserBookmarkThisPage}" />
+                            <ui:FAMenuFlyoutSeparator />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="WebBrowser.DownloadHistory"
+                                                 Click="OnDownloadHistoryClick"
+                                                 Text="{x:Static lang:Strings.BrowserDownloads}" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="WebBrowser.FindPage"
+                                                 Click="OnFindPageClick"
+                                                 Text="{x:Static lang:Strings.BrowserFindMenu}" />
+                            <ui:FAMenuFlyoutSeparator />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="WebBrowser.ZoomIn"
+                                                 Click="OnZoomInClick"
+                                                 Text="{x:Static lang:Strings.BrowserZoomIn}" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="WebBrowser.ZoomOut"
+                                                 Click="OnZoomOutClick"
+                                                 Text="{x:Static lang:Strings.BrowserZoomOut}" />
+                            <ui:FAMenuFlyoutItem x:Name="ZoomResetMenuItem"
+                                                 usage:UsageTracking.Feature="WebBrowser.ZoomReset"
+                                                 Click="OnZoomResetClick"
+                                                 Text="{x:Static lang:Strings.BrowserZoomReset}" />
+                            <ui:FAMenuFlyoutSeparator />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="WebBrowser.BrowserSettings"
+                                                 Click="OnBrowserSettingsClick"
+                                                 Text="{x:Static lang:Strings.BrowserSettings}" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="WebBrowser.DownloadMedia"
+                                                 Click="OnDownloadMediaClick"
+                                                 IsEnabled="{Binding HasWebAddress.Value}"
+                                                 Text="{x:Static lang:Strings.WebDownloadMediaMenu}" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="WebBrowser.OpenInDefaultBrowser"
+                                                 Click="OnOpenInDefaultBrowserClick"
+                                                 IsEnabled="{Binding HasWebAddress.Value}"
+                                                 Text="{x:Static lang:Strings.OpenInDefaultBrowser}" />
+                            <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="WebBrowser.Print"
+                                                 Click="OnPrintClick"
+                                                 IsEnabled="{Binding HasWebAddress.Value}"
+                                                 Text="{x:Static lang:Strings.Print}" />
+                        </ui:FAMenuFlyout>
+                    </Button.Flyout>
+                    <icons:FluentIcon FontSize="16" Icon="MoreHorizontal" />
+                </Button>
+            </Grid>
+        </controls:ToolTabBar>
+
+        <Popup x:Name="SearchSuggestionsPopup"
+               Width="{Binding #AddressTextBox.Bounds.Width}"
+               Closed="OnSearchSuggestionsPopupClosed"
+               IsLightDismissEnabled="True"
+               OverlayDismissEventPassThrough="True"
+               OverlayInputPassThroughElement="{Binding #AddressTextBox}"
+               Placement="Bottom"
+               PlacementTarget="{Binding #AddressTextBox}"
+               ShouldUseOverlayLayer="False"
+               TakesFocusFromNativeControl="False"
+               VerticalOffset="4"
+               WindowManagerAddShadowHint="True">
+            <Border Padding="4"
+                    Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="10">
+                <StackPanel>
+                    <TextBlock x:Name="SearchEngineLabel"
+                               Margin="10,6,10,4"
+                               FontSize="11"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               Text="Google" />
+                    <ListBox x:Name="SearchSuggestionsList"
+                             MaxHeight="280"
+                             Padding="0"
+                             Background="Transparent"
+                             BorderThickness="0"
+                             Focusable="False"
+                             PointerReleased="OnSearchSuggestionPointerReleased"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.Styles>
+                            <Style Selector="ListBoxItem">
+                                <Setter Property="Focusable" Value="False" />
+                                <Setter Property="Padding" Value="10,8" />
+                                <Setter Property="CornerRadius" Value="6" />
+                            </Style>
+                        </ListBox.Styles>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate x:DataType="x:String">
+                                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8">
+                                    <icons:FluentIcon VerticalAlignment="Center"
+                                                      FontSize="14"
+                                                      Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                      Icon="Search" />
+                                    <TextBlock Grid.Column="1"
+                                               FontSize="13"
+                                               Text="{Binding}"
+                                               TextTrimming="CharacterEllipsis"
+                                               ToolTip.Tip="{Binding}" />
+                                </Grid>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </StackPanel>
+            </Border>
+        </Popup>
+
+        <Popup x:Name="BannerPopup"
+               Opened="OnBannerPopupOpened"
+               IsLightDismissEnabled="False"
+               Placement="Bottom"
+               PlacementTarget="{Binding #AddressBar}"
+               ShouldUseOverlayLayer="False"
+               TakesFocusFromNativeControl="False"
+               VerticalOffset="4"
+               WindowManagerAddShadowHint="True">
+            <!-- The cards use opaque solid fills: over a web page, the translucent card fill
+                 used inside the window would show the page through the banner. -->
+            <ScrollViewer x:Name="BannerScroll"
+                          HorizontalScrollBarVisibility="Disabled"
+                          RenderTransformOrigin="50%,50%"
+                          VerticalScrollBarVisibility="Auto">
+                <StackPanel Margin="8,4,8,8" Spacing="8">
+                    <Border x:Name="ErrorBanner"
+                            Padding="12,8"
+                            Background="{DynamicResource SystemFillColorCriticalBackgroundBrush}"
+                            BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10"
+                            IsVisible="{Binding ErrorMessage.Value, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                        <StackPanel Spacing="6">
+                            <TextBlock Text="{Binding ErrorMessage.Value}" TextWrapping="Wrap" />
+                            <Button x:Name="LinuxRuntimeHelpButton"
+                                    Padding="8,4"
+                                    HorizontalAlignment="Left"
+                                    usage:UsageTracking.Feature="WebBrowser.OpenLinuxRuntimeHelp"
+                                    Click="OnOpenLinuxRuntimeHelpClick"
+                                    Content="{x:Static lang:Strings.OpenLinuxWebViewSetupGuide}"
+                                    IsVisible="{Binding IsLinuxRuntimeHelpVisible.Value}"
+                                    Theme="{StaticResource TransparentButton}" />
+                        </StackPanel>
+                    </Border>
+                    <Grid x:Name="AgentPanel"
+                          IsVisible="False">
+                        <Border Padding="12"
+                                Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                                BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                CornerRadius="10">
+                            <Grid ColumnDefinitions="Auto,*,Auto"
+                                  ColumnSpacing="10"
+                                  RowDefinitions="Auto,Auto">
+                                <icons:FluentIcon VerticalAlignment="Center"
+                                                  FontSize="18"
+                                                  Icon="Bot" />
+                                <StackPanel Grid.Column="1"
+                                            VerticalAlignment="Center"
+                                            Spacing="4">
+                                    <TextBlock x:Name="AgentStatusText"
+                                               FontSize="13"
+                                               TextWrapping="Wrap" />
+                                    <ScrollViewer MaxHeight="160">
+                                        <TextBlock x:Name="AgentDetailText"
+                                                   Classes="browserSecondary"
+                                                   IsVisible="False"
+                                                   TextWrapping="Wrap" />
+                                    </ScrollViewer>
+                                </StackPanel>
+                                <Button x:Name="AgentStopButton"
+                                        Grid.Column="2"
+                                        VerticalAlignment="Center"
+                                        usage:UsageTracking.Feature="WebBrowser.StopAgent"
+                                        Click="OnAgentStopClick"
+                                        Content="{x:Static lang:Strings.Stop}"
+                                        ToolTip.Tip="{x:Static lang:Strings.BrowserAgentStopTip}" />
+                                <WrapPanel x:Name="AgentAnswerButtons"
+                                           Grid.Row="1"
+                                           Grid.ColumnSpan="3"
+                                           Margin="0,10,0,0"
+                                           HorizontalAlignment="Right"
+                                           IsVisible="False"
+                                           ItemSpacing="6"
+                                           ItemsAlignment="End"
+                                           LineSpacing="6"
+                                           Orientation="Horizontal">
+                                    <Button x:Name="AgentDenyButton"
+                                            usage:UsageTracking.Feature="WebBrowser.DenyAgent"
+                                            Click="OnAgentDenyClick"
+                                            Content="{x:Static lang:Strings.BrowserAgentDeny}" />
+                                    <Button x:Name="AgentAllowOnceButton"
+                                            usage:UsageTracking.Feature="WebBrowser.AllowAgentOnce"
+                                            Click="OnAgentAllowOnceClick"
+                                            Content="{x:Static lang:Strings.BrowserAgentAllowOnce}"
+                                            ToolTip.Tip="{x:Static lang:Strings.BrowserAgentAllowOnceTip}" />
+                                    <Button x:Name="AgentAllowAlwaysButton"
+                                            usage:UsageTracking.Feature="WebBrowser.AllowAgentAlways"
