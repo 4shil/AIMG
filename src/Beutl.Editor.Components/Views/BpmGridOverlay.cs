@@ -1,0 +1,157 @@
+﻿using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Media;
+using Avalonia.Media.Immutable;
+using Beutl.Editor.Components.Helpers;
+using Beutl.ProjectSystem;
+
+namespace Beutl.Editor.Components.Views;
+
+public sealed partial class BpmGridOverlay : Control
+{
+    public static readonly DirectProperty<BpmGridOverlay, Vector> OffsetProperty
+        = AvaloniaProperty.RegisterDirect<BpmGridOverlay, Vector>(
+            nameof(Offset), o => o.Offset, (o, v) => o.Offset = v);
+
+    public static readonly DirectProperty<BpmGridOverlay, Size> ViewportProperty
+        = AvaloniaProperty.RegisterDirect<BpmGridOverlay, Size>(
+            nameof(Viewport), o => o.Viewport, (o, v) => o.Viewport = v);
+
+    public static readonly DirectProperty<BpmGridOverlay, float> ScaleProperty
+        = AvaloniaProperty.RegisterDirect<BpmGridOverlay, float>(
+            nameof(Scale), o => o.Scale, (o, v) => o.Scale = v);
+
+    public static readonly DirectProperty<BpmGridOverlay, BpmGridOptions> BpmOptionsProperty
+        = AvaloniaProperty.RegisterDirect<BpmGridOverlay, BpmGridOptions>(
+            nameof(BpmOptions), o => o.BpmOptions, (o, v) => o.BpmOptions = v);
+
+    private Vector _offset;
+    private Size _viewport;
+    private float _scale;
+    private BpmGridOptions _bpmOptions;
+    private ImmutablePen? _beatPen;
+    private ImmutablePen? _subdivisionPen;
+
+    static BpmGridOverlay()
+    {
+        AffectsRender<BpmGridOverlay>(
+            OffsetProperty,
+            ViewportProperty,
+            ScaleProperty,
+            BpmOptionsProperty,
+            BeatBrushProperty,
+            SubdivisionBrushProperty);
+    }
+
+    public BpmGridOverlay()
+    {
+        ClipToBounds = true;
+        IsHitTestVisible = false;
+    }
+
+    public Vector Offset
+    {
+        get => _offset;
+        set => SetAndRaise(OffsetProperty, ref _offset, value);
+    }
+
+    public Size Viewport
+    {
+        get => _viewport;
+        set => SetAndRaise(ViewportProperty, ref _viewport, value);
+    }
+
+    public float Scale
+    {
+        get => _scale;
+        set => SetAndRaise(ScaleProperty, ref _scale, value);
+    }
+
+    public BpmGridOptions BpmOptions
+    {
+        get => _bpmOptions;
+        set => SetAndRaise(BpmOptionsProperty, ref _bpmOptions, value);
+    }
+
+    [GeneratedStyledProperty]
+    public partial IBrush? BeatBrush { get; set; }
+
+    [GeneratedStyledProperty]
+    public partial IBrush? SubdivisionBrush { get; set; }
+
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property == BeatBrushProperty)
+        {
+            _beatPen = CreatePen(BeatBrush, 1.0, 0.45);
+        }
+        else if (change.Property == SubdivisionBrushProperty)
+        {
+            _subdivisionPen = CreatePen(SubdivisionBrush, 0.5, 0.25);
+        }
+    }
+
+    private static ImmutablePen? CreatePen(IBrush? brush, double thickness, double opacity)
+    {
+        if (brush is not ISolidColorBrush solidBrush)
+            return brush != null ? new ImmutablePen(brush.ToImmutable(), thickness) : null;
+
+        var color = solidBrush.Color;
+        var fadedBrush = new ImmutableSolidColorBrush(color, opacity);
+        return new ImmutablePen(fadedBrush, thickness);
+    }
+
+    public override void Render(DrawingContext context)
+    {
+        base.Render(context);
+
+        if (_beatPen == null || BpmGridLines.GetShownSpacing(_bpmOptions, _scale) is not { } spacing)
+            return;
+
+        double secondWidth = FrameNumberHelper.SecondWidth;
+        double beatIntervalPixels = spacing.BeatPixels;
+        int subdivisions = spacing.Parts;
+        double subdivisionIntervalPixels = beatIntervalPixels / subdivisions;
+        bool drawSubdivisions = subdivisions > 1 && _subdivisionPen != null;
+
+        double offsetSeconds = _bpmOptions.Offset.ToSeconds();
+        double offsetPixels = offsetSeconds * secondWidth * _scale;
+
+        double viewLeft = _offset.X;
+        double viewRight = viewLeft + _viewport.Width;
+        double height = _viewport.Height;
+
+        int firstBeat = (int)Math.Floor((viewLeft - offsetPixels) / beatIntervalPixels);
+        int lastBeat = (int)Math.Ceiling((viewRight - offsetPixels) / beatIntervalPixels);
+
+        using (context.PushTransform(Matrix.CreateTranslation(_offset.X, _offset.Y)))
+        {
+            for (int i = firstBeat; i <= lastBeat; i++)
+            {
+                double beatX = offsetPixels + i * beatIntervalPixels - viewLeft;
+
+                DrawLineIfVisible(context, _beatPen, beatX, height);
+
+                if (drawSubdivisions)
+                {
+                    for (int s = 1; s < subdivisions; s++)
+                    {
+                        double subX = beatX + s * subdivisionIntervalPixels;
+                        DrawLineIfVisible(context, _subdivisionPen!, subX, height);
+                    }
+                }
+            }
+        }
+    }
+
+    private void DrawLineIfVisible(DrawingContext context, IPen pen, double x, double height)
+    {
+        if (x >= -1 && x <= _viewport.Width + 1)
+        {
+            var top = new Point(x, 0);
+            var bottom = new Point(x, height);
+            context.DrawLine(pen, top, bottom);
+        }
+    }
+}
