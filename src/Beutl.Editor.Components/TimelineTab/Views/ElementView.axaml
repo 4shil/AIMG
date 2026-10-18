@@ -1,0 +1,283 @@
+<UserControl x:Class="Beutl.Editor.Components.TimelineTab.Views.ElementView"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:h="using:Beutl.Editor.Components.Helpers"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:p="using:Beutl.Services.PrimitiveImpls"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             xmlns:usage="using:Beutl.Editor.Components.Helpers"
+             xmlns:v="using:Beutl.Editor.Components.TimelineTab.Views"
+             xmlns:vm="using:Beutl.Editor.Components.TimelineTab.ViewModels"
+             x:Name="root"
+             Height="{CompiledBinding ViewHeight.Value}"
+             Margin="{CompiledBinding Margin.Value}"
+             Padding="0,1"
+             HorizontalAlignment="Stretch"
+             VerticalAlignment="Top"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             x:CompileBindings="True"
+             x:DataType="vm:ElementViewModel"
+             ClipToBounds="True"
+             Focusable="True"
+             mc:Ignorable="d">
+    <UserControl.Template>
+        <!--  The name beside a folded group can stand outside the element.  -->
+        <ControlTemplate>
+            <Panel>
+                <ContentPresenter x:Name="PART_ContentPresenter"
+                                  Padding="{TemplateBinding Padding}"
+                                  Content="{TemplateBinding Content}" />
+                <v:FoldedTailNames x:DataType="vm:ElementViewModel"
+                                   IsHitTestVisible="False"
+                                   IsVisible="{Binding IsTail.Value, FallbackValue=False}" />
+            </Panel>
+        </ControlTemplate>
+    </UserControl.Template>
+    <Border x:Name="border"
+            Width="{Binding Width.Value}"
+            Margin="{Binding BorderMargin.Value}"
+            HorizontalAlignment="Left"
+            Background="{Binding Color.Value, Converter={StaticResource ColorToBrushConverter}}"
+            BorderThickness="1"
+            ClipToBounds="True"
+            CornerRadius="{DynamicResource TimelineElementCornerRadius}"
+            Classes.elm-disabled="{Binding !IsEnabled.Value}"
+            Classes.elm-locked="{Binding !IsEditable.Value}"
+            Classes.group="{Binding IsGroup.Value}"
+            Classes.selected="{Binding IsSelected.Value}"
+            ToolTip.Tip="{Binding ClipToolTip.Value}">
+        <Border.Transitions>
+            <Transitions>
+                <DoubleTransition Property="Opacity" Duration="00:00:00.083" />
+            </Transitions>
+        </Border.Transitions>
+        <Border.Styles>
+            <Style Selector="ToolTip">
+                <Setter Property="ContentTemplate">
+                    <DataTemplate x:DataType="x:String">
+                        <TextBlock MaxWidth="300" Text="{Binding}" TextWrapping="Wrap" />
+                    </DataTemplate>
+                </Setter>
+            </Style>
+            <Style Selector="Border:pressed">
+                <Setter Property="Opacity" Value="0.8" />
+            </Style>
+            <Style Selector="Border.elm-disabled">
+                <Setter Property="Opacity" Value="0.5" />
+            </Style>
+            <Style Selector="Border.elm-disabled:pressed">
+                <Setter Property="Opacity" Value="0.4" />
+            </Style>
+            <Style Selector="Border.elm-locked">
+                <Setter Property="Opacity" Value="0.6" />
+            </Style>
+            <Style Selector="Border.group">
+                <Setter Property="CornerRadius" Value="5" />
+            </Style>
+            <Style Selector="Border.selected">
+                <Setter Property="BorderBrush" Value="{DynamicResource TextControlForeground}" />
+            </Style>
+            <Style Selector="Border:not(.selected)">
+                <Setter Property="BorderBrush" Value="{Binding RestBorderColor.Value, Converter={StaticResource ColorToBrushConverter}}" />
+            </Style>
+        </Border.Styles>
+        <Border.ContextFlyout>
+            <ui:FAMenuFlyout>
+                <ui:FAToggleMenuFlyoutItem x:Name="enableElement"
+                                           usage:UsageTracking.Feature="Timeline.EnableElement"
+                                           Click="EnableElementClick"
+                                           IsChecked="{Binding IsEnabled.Value}"
+                                           Text="{x:Static lang:Strings.EnableElement}">
+                    <ui:FAToggleMenuFlyoutItem.Styles>
+                        <Style Selector="ui|FAToggleMenuFlyoutItem /template/ Viewbox#IconRoot">
+                            <Setter Property="Width" Value="0" />
+                        </Style>
+                    </ui:FAToggleMenuFlyoutItem.Styles>
+                </ui:FAToggleMenuFlyoutItem>
+                <ui:FAToggleMenuFlyoutItem x:Name="lockElement"
+                                           usage:UsageTracking.Feature="Timeline.LockElement"
+                                           Click="LockElement_Click"
+                                           IsChecked="{Binding IsLocked.Value}"
+                                           Text="{x:Static lang:Strings.Lock}">
+                    <ui:FAToggleMenuFlyoutItem.Styles>
+                        <Style Selector="ui|FAToggleMenuFlyoutItem /template/ Viewbox#IconRoot">
+                            <Setter Property="Width" Value="0" />
+                        </Style>
+                    </ui:FAToggleMenuFlyoutItem.Styles>
+                </ui:FAToggleMenuFlyoutItem>
+                <ui:FAMenuFlyoutSubItem x:Name="editingModeMenu" Text="{x:Static lang:Strings.EditingMode}">
+                    <ui:FAMenuFlyoutSubItem.IconSource>
+                        <icons:FluentIconSource Icon="Edit" />
+                    </ui:FAMenuFlyoutSubItem.IconSource>
+                </ui:FAMenuFlyoutSubItem>
+                <ui:FAMenuFlyoutSeparator />
+                <ui:FAMenuFlyoutItem x:Name="split"
+                                     usage:UsageTracking.Feature="Timeline.Split"
+                                     Command="{Binding Split}"
+                                     Text="{x:Static lang:Strings.Split}">
+                    <ui:FAMenuFlyoutItem.IconSource>
+                        <icons:FluentIconSource Icon="SplitVertical" />
+                    </ui:FAMenuFlyoutItem.IconSource>
+                </ui:FAMenuFlyoutItem>
+                <ui:FAMenuFlyoutItem x:Name="splitByCurrent"
+                                     usage:UsageTracking.Feature="Timeline.SplitByCurrentFrame"
+                                     Command="{Binding SplitByCurrentFrame}"
+                                     InputGesture="{h:GetCommandGesture timeline.split,
+                                                                      ExtensionType={x:Type p:TimelineTabExtension}}"
+                                     Text="{x:Static lang:Strings.SplitByCurrentFrame}" />
+                <ui:FAMenuFlyoutItem x:Name="autoSplitBySilence"
+                                     usage:UsageTracking.Feature="Timeline.AutoSplitBySilence"
+                                     Click="AutoSplitBySilence_Click"
+                                     Text="{x:Static lang:Strings.AutoSplitBySilenceMenu}">
+                    <ui:FAMenuFlyoutItem.IconSource>
+                        <icons:FluentIconSource Icon="Cut" />
+                    </ui:FAMenuFlyoutItem.IconSource>
+                </ui:FAMenuFlyoutItem>
+                <ui:FAMenuFlyoutItem x:Name="estimateBpm"
+                                     usage:UsageTracking.Feature="Timeline.EstimateBpm"
+                                     Click="EstimateBpm_Click"
+                                     Text="{x:Static lang:Strings.EstimateBpmMenu}">
+                    <ui:FAMenuFlyoutItem.IconSource>
+                        <icons:FluentIconSource Icon="MusicNote2" />
+                    </ui:FAMenuFlyoutItem.IconSource>
+                </ui:FAMenuFlyoutItem>
+                <ui:FAMenuFlyoutItem x:Name="detectCuts"
+                                     usage:UsageTracking.Feature="Timeline.DetectCuts"
+                                     Click="DetectCuts_Click"
+                                     Text="{x:Static lang:Strings.DetectCutsMenu}">
+                    <ui:FAMenuFlyoutItem.IconSource>
+                        <icons:FluentIconSource Icon="Video" />
+                    </ui:FAMenuFlyoutItem.IconSource>
+                </ui:FAMenuFlyoutItem>
+                <ui:FAMenuFlyoutSeparator />
+                <ui:FAMenuFlyoutItem x:Name="cut"
+                                     usage:UsageTracking.Feature="Timeline.Cut"
+                                     Command="{Binding Cut}"
+                                     InputGesture="{h:GetCommandGesture timeline.cut,
+                                                                      ExtensionType={x:Type p:TimelineTabExtension}}"
+                                     Text="{x:Static lang:Strings.Cut}">
+                    <ui:FAMenuFlyoutItem.IconSource>
+                        <icons:FluentIconSource Icon="Cut" />
+                    </ui:FAMenuFlyoutItem.IconSource>
+                </ui:FAMenuFlyoutItem>
+                <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="Timeline.Copy"
+                                     Command="{Binding Copy}"
+                                     InputGesture="{h:GetCommandGesture timeline.copy,
+                                                                      ExtensionType={x:Type p:TimelineTabExtension}}"
+                                     Text="{x:Static lang:Strings.Copy}">
+                    <ui:FAMenuFlyoutItem.IconSource>
+                        <icons:FluentIconSource Icon="Copy" />
+                    </ui:FAMenuFlyoutItem.IconSource>
+                </ui:FAMenuFlyoutItem>
+                <ui:FAMenuFlyoutItem x:Name="duplicate"
+                                     usage:UsageTracking.Feature="Timeline.Duplicate"
+                                     Click="Duplicate_Click"
+                                     InputGesture="{h:GetCommandGesture timeline.duplicate,
+                                                                      ExtensionType={x:Type p:TimelineTabExtension}}"
+                                     Text="{x:Static lang:Strings.Duplicate}">
+                    <ui:FAMenuFlyoutItem.IconSource>
+                        <icons:FluentIconSource Icon="DocumentCopy" />
+                    </ui:FAMenuFlyoutItem.IconSource>
+                </ui:FAMenuFlyoutItem>
+                <ui:FAMenuFlyoutItem x:Name="delete"
+                                     usage:UsageTracking.Feature="Timeline.Delete"
+                                     Command="{Binding Delete}"
+                                     InputGesture="{h:GetCommandGesture timeline.delete,
+                                                                      ExtensionType={x:Type p:TimelineTabExtension}}"
+                                     Text="{x:Static lang:Strings.Delete}">
+                    <ui:FAMenuFlyoutItem.IconSource>
+                        <icons:FluentIconSource Icon="DeleteDismiss" />
+                    </ui:FAMenuFlyoutItem.IconSource>
+                </ui:FAMenuFlyoutItem>
+                <ui:FAMenuFlyoutItem x:Name="rename"
+                                     usage:UsageTracking.Feature="Timeline.Rename"
+                                     Click="Rename_Click"
+                                     InputGesture="{h:GetCommandGesture timeline.rename,
+                                                                      ExtensionType={x:Type p:TimelineTabExtension}}"
+                                     Text="{x:Static lang:Strings.RenameMenu}">
+                    <ui:FAMenuFlyoutItem.IconSource>
+                        <icons:FluentIconSource Icon="Rename" />
+                    </ui:FAMenuFlyoutItem.IconSource>
+                </ui:FAMenuFlyoutItem>
+                <ui:FAMenuFlyoutItem x:Name="change2OriginalDuration"
+                                     usage:UsageTracking.Feature="Timeline.ChangeToOriginalDuration"
+                                     Command="{Binding ChangeToOriginalDuration}"
+                                     Text="{x:Static lang:Strings.ChangeToOriginalLength}" />
+                <!--  At the time the menu was opened at; the marker's editor opens right after.  -->
+                <ui:FAMenuFlyoutItem x:Name="addMarker"
+                                     usage:UsageTracking.Feature="Timeline.AddElementMarker"
+                                     Click="AddMarker_Click"
+                                     Text="{x:Static lang:Strings.AddMarker}">
+                    <ui:FAMenuFlyoutItem.IconSource>
+                        <icons:FluentIconSource Icon="Flag" />
+                    </ui:FAMenuFlyoutItem.IconSource>
+                </ui:FAMenuFlyoutItem>
+                <ui:FAMenuFlyoutSubItem x:Name="followMenu" Text="{x:Static lang:Strings.Follow}" />
+                <ui:FAMenuFlyoutSeparator />
+                <ui:FAMenuFlyoutSubItem x:Name="bulkSelectionMenu" Text="{x:Static lang:Strings.BulkSelection}" />
+                <ui:FAMenuFlyoutItem x:Name="groupSelectedElements"
+                                     usage:UsageTracking.Feature="Timeline.GroupSelection"
+                                     Click="GroupSelection_Click"
+                                     InputGesture="{h:GetCommandGesture timeline.group,
+                                                                      ExtensionType={x:Type p:TimelineTabExtension}}"
+                                     Text="{x:Static lang:Strings.GroupSelectedElements}">
+                    <ui:FAMenuFlyoutItem.IconSource>
+                        <icons:FluentIconSource Icon="Group" />
+                    </ui:FAMenuFlyoutItem.IconSource>
+                </ui:FAMenuFlyoutItem>
+                <ui:FAMenuFlyoutItem x:Name="ungroupSelectedElements"
+                                     usage:UsageTracking.Feature="Timeline.UngroupSelection"
+                                     Click="UngroupSelection_Click"
+                                     InputGesture="{h:GetCommandGesture timeline.ungroup,
+                                                                      ExtensionType={x:Type p:TimelineTabExtension}}"
+                                     Text="{x:Static lang:Strings.UngroupSelectedElements}">
+                    <ui:FAMenuFlyoutItem.IconSource>
+                        <icons:FluentIconSource Icon="GroupDismiss" />
+                    </ui:FAMenuFlyoutItem.IconSource>
+                </ui:FAMenuFlyoutItem>
+                <ui:FAMenuFlyoutItem x:Name="linkSelectedElements"
+                                     usage:UsageTracking.Feature="Timeline.GroupSelectedElements"
+                                     Command="{Binding GroupSelectedElements}"
+                                     Text="{x:Static lang:Strings.LinkSelectedElements}" />
+                <ui:FAMenuFlyoutItem x:Name="unlinkSelectedElements"
+                                     usage:UsageTracking.Feature="Timeline.UngroupSelectedElements"
+                                     Command="{Binding UngroupSelectedElements}"
+                                     Text="{x:Static lang:Strings.UnlinkSelectedElements}" />
+                <ui:FAMenuFlyoutSeparator />
+                <ui:FAMenuFlyoutItem x:Name="changeColor"
+                                     usage:UsageTracking.Feature="Timeline.ChangeColor"
+                                     Click="ChangeColor_Click"
+                                     Text="{x:Static lang:Strings.ChangeColor}" />
+                <ui:FAToggleMenuFlyoutItem IsChecked="{Binding IsThumbnailsDisabled.Value}" Text="{x:Static lang:Strings.DisableThumbnails}">
+                    <ui:FAToggleMenuFlyoutItem.Styles>
+                        <Style Selector="ui|FAToggleMenuFlyoutItem /template/ Viewbox#IconRoot">
+                            <Setter Property="Width" Value="0" />
+                        </Style>
+                    </ui:FAToggleMenuFlyoutItem.Styles>
+                </ui:FAToggleMenuFlyoutItem>
+                <ui:FAMenuFlyoutSeparator />
+                <!--  Items are filled from the library each time the menu opens; see OnContextFlyoutOpening.  -->
+                <ui:FAMenuFlyoutSubItem x:Name="trackMatteMenu" Text="{x:Static lang:Strings.TrackMatte}"
+                                      IsEnabled="{Binding IsEditable.Value}" />
+                <ui:FAMenuFlyoutSubItem x:Name="transitionMenu" Text="{x:Static lang:GraphicsStrings.ClipTransition}">
+                    <ui:FAMenuFlyoutSubItem.IconSource>
+                        <icons:FluentIconSource Icon="SlideTransition" />
+                    </ui:FAMenuFlyoutSubItem.IconSource>
+                </ui:FAMenuFlyoutSubItem>
+                <ui:FAMenuFlyoutSeparator />
+                <ui:FAMenuFlyoutItem usage:UsageTracking.Feature="Timeline.SaveAsTemplate"
+                                     Click="SaveAsTemplate_Click"
+                                     Text="{x:Static lang:Strings.SaveAsTemplateMenu}">
+                    <ui:FAMenuFlyoutItem.IconSource>
+                        <icons:FluentIconSource Icon="DocumentCopy" />
+                    </ui:FAMenuFlyoutItem.IconSource>
+                </ui:FAMenuFlyoutItem>
+                <ui:FAMenuFlyoutItem x:Name="sendToAgent"
+                                     Click="SendToAgent_Click"
+                                     Text="{x:Static lang:AgentStrings.SendToAgent}">
+                    <ui:FAMenuFlyoutItem.IconSource>
+                        <icons:FluentIconSource Icon="Bot" />
