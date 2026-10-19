@@ -1,0 +1,25 @@
+﻿using Beutl.Editor.Models;
+using Reactive.Bindings;
+
+namespace Beutl.Editor.Services;
+
+public interface IBufferStatus
+{
+    IReadOnlyReactiveProperty<double> Start { get; }  // pixel
+
+    IReadOnlyReactiveProperty<double> End { get; }    // pixel
+
+    IReadOnlyReactiveProperty<CacheBlock[]> CacheBlocks { get; }
+
+    void UpdateBlocks();
+
+    void ClearCache();
+
+    void LockCache(int startFrame, int endFrame);
+
+    void UnlockCache(int startFrame, int endFrame);
+
+    void DeleteCache(int startFrame, int endFrame);
+
+    long CalculateCacheByteCount(int startFrame, int endFrame);
+}
