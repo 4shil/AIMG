@@ -1,0 +1,124 @@
+﻿using Microsoft.CodeAnalysis;
+
+namespace Beutl.Engine.SourceGenerators.Diagnostics;
+
+public static class DiagnosticDescriptors
+{
+    private const string Category = "Beutl.Engine.SourceGenerators";
+
+    public static readonly DiagnosticDescriptor MissingPartial = new(
+        id: "BESG001",
+        title: "Partial declaration required",
+        messageFormat: "Type '{0}' must be declared partial to generate {1}",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor FallbackMissingPartial = new(
+        id: "BESG002",
+        title: "Partial declaration required for IFallback",
+        messageFormat: "Type '{0}' must be declared partial to generate IFallback implementation",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor CapturingMetadataCallback = new(
+        id: "BESG003",
+        title: "Render metadata callback reads more than the render node that declares it",
+        messageFormat:
+            "'{0}.{1}' keys its compiled plan by which method the callback is, not by what the callback "
+            + "reads, so the callback may read the render node it is written inside and must reach nothing "
+            + "else; {2}. Declare the callback static, write it as a lambda closing over nothing but the "
+            + "declaring node or as a method group naming one of that node's own methods, and carry every "
+            + "other changing value through the state-passing overload or a bound render resource.",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true,
+        description:
+            "A render metadata callback is re-run whenever metadata is resolved - forward bounds, backward "
+            + "region of interest, scale reevaluation, hit testing, cache lookup - and the plan it compiles "
+            + "into is keyed by which method the callback is. Two recordings of one declaration therefore "
+            + "share a plan, and the callback is re-run over each. Reading the RenderNode that declares the "
+            + "callback is admitted on that footing: the node arrives as the delegate's own target rather "
+            + "than as a closure field, marking the node changed re-records it, and an answer of the node's "
+            + "that moves between recording and graph-wide metadata resolution fails the request at the "
+            + "recorded-answer cross-check instead of silently winning. That admits both spellings of it, a "
+            + "lambda closing over nothing but its own node and a method group naming a method of that "
+            + "node, because the two hand the runtime the same delegate and differ only in how the mapping "
+            + "was written. A captured non-constant local or parameter has none of that - nothing "
+            + "re-records when it is assigned, and the plan compiled for its first answer is replayed for "
+            + "the second - and "
+            + "neither does an enclosing instance that is not a node, whose state no change marking covers, "
+            + "nor a receiver the author holds somewhere else. The runtime identity validator cannot stand "
+            + "in for this rule either: it reads the delegate's target alone, and a closure over anything "
+            + "besides the declaring instance arrives as a compiler display class that none of its type "
+            + "tests answer for.");
+
+    public static readonly DiagnosticDescriptor StaticStateMetadataCallback = new(
+        id: "BESG004",
+        title: "Render metadata callback reads static state that is not proven constant",
+        messageFormat:
+            "'{0}.{1}' keys its compiled plan by which callback this is, not by what the callback reads, "
+            + "so the callback has to answer the same way every time it runs; this one reaches the {2} "
+            + "'{3}', and {4}. Carry the value through the state-passing overload or a bound render "
+            + "resource, or make '{3}' answer the same way every time. This check reads the callback's own "
+            + "body - a lambda's, or the one a method group names - and follows what that body names and "
+            + "what it runs without naming, to a bounded depth: the static methods, the constructors, the "
+            + "user-defined operators and conversions, the extension methods it calls in instance form - "
+            + "which are static methods however they are spelled - and any member - a method, a property "
+            + "or an indexer accessor, the Add a collection initialiser spells as an element included - "
+            + "called on an instance the expression makes right there. What a callee whose body has "
+            + "no source here reads, what an instance member computes on a receiver the call did "
+            + "not make, and what a call this build removes would have read - a [Conditional] one "
+            + "whose symbol is not defined here, which is why this rule can answer differently in "
+            + "Debug and in Release - are still invisible, so it staying silent is not proof that "
+            + "the callback is state-free.",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true,
+        description:
+            "Proving a callback state-free in general is not possible, and this rule does not try. It reads "
+            + "only the static fields, properties and events the callback body names directly. A static field "
+            + "is accepted when it is const, or readonly and of a type whose instances carry no writable "
+            + "state: an enum, a primitive, string, decimal, DateTime, a RenderResourceSlot<T>, or a "
+            + "readonly struct or sealed class whose every instance field, inherited ones included, is "
+            + "itself readonly and of such a type, walked to a bounded depth. That walk is only run where "
+            + "the field list is the whole type - a type declared in this compilation, read from its "
+            + "declaration, or a struct, whose fields a compilation imports whatever their accessibility. A "
+            + "class from another assembly is imported down to its public and protected members, so its "
+            + "field list is a floor and not the type; a static readonly field of one is reported however "
+            + "immutable the visible members look, and the fix is to declare the type where this rule can "
+            + "read it or to carry the value through the state-passing overload. readonly on its own fixes "
+            + "the reference and not the object behind it, so a static readonly field of a type carrying a "
+            + "writable field - its own, one it reaches, or the delegate field a field-like event stands "
+            + "for, which a source type's member list leaves out, carrying the event and its accessors "
+            + "in its place - is reported, and so is one of an unsealed class, which a subclass can add "
+            + "state to, or of a delegate, whose target this rule cannot read. An event written with its "
+            + "own accessors stores nothing of itself and does not count against its type. A static "
+            + "property is accepted only when its getter is proven to yield the same value on every "
+            + "read: an expression-bodied getter, a getter whose body is a single return, or the "
+            + "initialiser of a get-only auto-property, whose expression is a compile-time constant, an "
+            + "enum member, default, or a static readonly field that same test accepts. Every other getter "
+            + "is reported, including one whose source is not available here, because a metadata callback "
+            + "reading external mutable static state is the hazard this rule exists for; having no setter "
+            + "is not on its own evidence that a getter answers the same way twice. A field-like static "
+            + "event is reported wherever the callback names it, on either side of the +=: its value is a "
+            + "subscriber list that any subscription anywhere in the program rewrites. Reading that list "
+            + "back is legal only inside the declaring type, which is where a callback written beside the "
+            + "event, and any helper the walk follows into it, both sit. An event written with its own "
+            + "accessors is read through the accessor the += or -= actually runs, the same way a property "
+            + "is read through the accessor a reference runs, so one whose accessors store nothing holds "
+            + "nothing for a later subscription to differ by, while one whose accessors write a mutable "
+            + "static is reported for that write. An event whose accessors have no source here is "
+            + "reported, because metadata carries real accessors whether the author wrote them or the "
+            + "compiler did and nothing there says which. All of that is read out "
+            + "of the callback's own body, and a method group names a body as surely as a lambda writes "
+            + "one, so both are read: the method a group names is followed to its declaration and walked. "
+            + "A method group whose body has no source in this compilation is reported, because that body "
+            + "is the whole of the callback and silence would say the rule looked when it looked at "
+            + "nothing - the position the static field rule already takes for a type whose state was never "
+            + "imported. From inside a body the walk follows the static methods that body names, and the "
+            + "methods those name, to a bounded depth; a chain longer than the bound is reported rather "
+            + "than accepted, so the bound can cost a diagnostic and never hide one. A called method whose "
+            + "body has no source here is where the walk stops without reporting: the rule did inspect the "
+            + "callback, so the callee is a bound on an inspected callback rather than an uninspected one, "
