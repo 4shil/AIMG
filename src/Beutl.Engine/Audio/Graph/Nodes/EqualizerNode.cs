@@ -1,0 +1,210 @@
+﻿using Beutl.Animation;
+using Beutl.Audio.Effects.Equalizer;
+
+namespace Beutl.Audio.Graph.Nodes;
+
+public sealed class EqualizerNode : AudioNode
+{
+    // Filters per band and per channel [bandIndex][channelIndex]
+    private BiQuadFilter[][]? _filters;
+    private int _lastChannelCount;
+    private MediaTime? _lastTimeRangeEnd;
+    private readonly IReadOnlyList<EqualizerBand> _bands = null!;
+
+    public required IReadOnlyList<EqualizerBand> Bands
+    {
+        get => _bands;
+        init
+        {
+            if (value.Count == 0)
+                throw new ArgumentException("Equalizer node requires at least one band.", nameof(Bands));
+
+            _bands = value;
+        }
+    }
+
+    public override AudioBuffer Process(AudioProcessContext context)
+    {
+        if (Inputs.Count != 1)
+            throw new InvalidOperationException("Equalizer node requires exactly one input.");
+
+        return RecordProcessedOutput(ProcessTail(Inputs[0].Process(context), context, draining: false));
+    }
+
+    protected override AudioBuffer ProcessTail(AudioBuffer input, AudioProcessContext context, bool draining)
+    {
+        // Every path emits a fresh buffer, so dispose the consumed input.
+        using var owned = input;
+
+        if (_filters == null || _lastChannelCount != input.ChannelCount)
+        {
+            InitializeFilters(input.ChannelCount);
+            _lastChannelCount = input.ChannelCount;
+        }
+
+        // Reset whenever the chunk does not continue directly from the previous one, because the
+        // node instance is cached across Compose() calls and stale IIR state would otherwise bleed
+        // into the first samples after a seek or stop/restart.
+        if (!_lastTimeRangeEnd.HasValue || !context.ContinuesFrom(_lastTimeRangeEnd.Value))
+        {
+            Reset();
+        }
+        _lastTimeRangeEnd = context.TimeRange.Start + context.TimeRange.Duration;
+
+        bool hasAnimation = Bands.Any(band =>
+            AnimationSampler.IsAnimated(band.FilterType) ||
+            AnimationSampler.IsAnimated(band.Frequency) ||
+            AnimationSampler.IsAnimated(band.Gain) ||
+            AnimationSampler.IsAnimated(band.Q));
+
+        if (!hasAnimation)
+        {
+            return ProcessStatic(input, context);
+        }
+
+        return ProcessAnimated(input, context);
+    }
+
+    private void InitializeFilters(int channelCount)
+    {
+        // Recreate the filters for the current band and channel counts.
+        _filters = new BiQuadFilter[Bands.Count][];
+        for (int bandIndex = 0; bandIndex < Bands.Count; bandIndex++)
+        {
+            _filters[bandIndex] = new BiQuadFilter[channelCount];
+            for (int ch = 0; ch < channelCount; ch++)
+            {
+                _filters[bandIndex][ch] = new BiQuadFilter();
+            }
+        }
+    }
+
+    private AudioBuffer ProcessStatic(AudioBuffer input, AudioProcessContext context)
+    {
+        var output = new AudioBuffer(input.SampleRate, input.ChannelCount, input.SampleCount);
+        for (int bandIndex = 0; bandIndex < Bands.Count; bandIndex++)
+        {
+            var band = Bands[bandIndex];
+            var filterType = band.FilterType.Value;
+            float frequency = band.Frequency.Value;
+            float gain = band.Gain.Value;
+            float q = band.Q.Value;
+
+            for (int ch = 0; ch < input.ChannelCount; ch++)
+            {
+                _filters![bandIndex][ch].CalculateCoefficients(filterType, frequency, q, gain, context.SampleRate);
+            }
+        }
+
+        for (int ch = 0; ch < input.ChannelCount; ch++)
+        {
+            var inData = input.GetChannelData(ch);
+            var outData = output.GetChannelData(ch);
+
+            var firstFilter = _filters![0][ch];
+            for (int i = 0; i < input.SampleCount; i++)
+            {
+                outData[i] = firstFilter.Process(inData[i]);
+            }
+
+            for (int bandIndex = 1; bandIndex < Bands.Count; bandIndex++)
+            {
+                var filter = _filters[bandIndex][ch];
+                for (int i = 0; i < input.SampleCount; i++)
+                {
+                    outData[i] = filter.Process(outData[i]);
+                }
+            }
+        }
+
+        // Clip protection is the master limiter's job (Composer.ApplyMasterEffects).
+        // Applying it here would also compress hot input that the EQ itself did not amplify.
+        return output;
+    }
+
+    private AudioBuffer ProcessAnimated(AudioBuffer input, AudioProcessContext context)
+    {
+        var output = new AudioBuffer(input.SampleRate, input.ChannelCount, input.SampleCount);
+        try
+        {
+            const int maxChunkSize = 1024;
+            Span<float> frequencies = stackalloc float[Math.Min(maxChunkSize, input.SampleCount)];
+            Span<float> gains = stackalloc float[Math.Min(maxChunkSize, input.SampleCount)];
+            Span<float> qs = stackalloc float[Math.Min(maxChunkSize, input.SampleCount)];
+
+            int processed = 0;
+            while (processed < input.SampleCount)
+            {
+                int chunkSize = Math.Min(maxChunkSize, input.SampleCount - processed);
+
+                var chunkRange = context.GetChunkRange(processed, chunkSize);
+
+                for (int ch = 0; ch < input.ChannelCount; ch++)
+                {
+                    input.GetChannelData(ch).Slice(processed, chunkSize).CopyTo(output.GetChannelData(ch).Slice(processed, chunkSize));
+                }
+
+                for (int bandIndex = 0; bandIndex < Bands.Count; bandIndex++)
+                {
+                    var band = Bands[bandIndex];
+                    // A type has nothing to interpolate, so it holds for the chunk and the filter keeps its state.
+                    var filterType = context.AnimationSampler.SampleAt(band.FilterType, chunkRange.Start, context.SampleRate);
+
+                    // Sampled once for all channels, as an expression runs a script for each evaluation.
+                    context.AnimationSampler.SampleBuffer(band.Frequency, chunkRange, context.SampleRate, frequencies[..chunkSize]);
+                    context.AnimationSampler.SampleBuffer(band.Gain, chunkRange, context.SampleRate, gains[..chunkSize]);
+                    context.AnimationSampler.SampleBuffer(band.Q, chunkRange, context.SampleRate, qs[..chunkSize]);
+
+                    // Every channel of a band follows the same settings, so one computes the coefficients for all.
+                    BiQuadFilter[] filters = _filters![bandIndex];
+                    BiQuadFilter first = filters[0];
+                    Span<float> raw = output.GetRawSpan();
+                    for (int i = 0; i < chunkSize; i++)
+                    {
+                        first.CalculateCoefficients(filterType, frequencies[i], qs[i], gains[i], context.SampleRate);
+                        int index = processed + i;
+                        for (int ch = 0; ch < filters.Length; ch++, index += output.SampleCount)
+                        {
+                            if (ch > 0) filters[ch].CopyCoefficientsFrom(first);
+                            raw[index] = filters[ch].Process(raw[index]);
+                        }
+                    }
+                }
+
+                processed += chunkSize;
+            }
+
+            return output;
+        }
+        catch
+        {
+            // Dispose the output the caller never received rather than leak it.
+            output.Dispose();
+            throw;
+        }
+    }
+
+    public void Reset()
+    {
+        if (_filters != null)
+        {
+            foreach (var bandFilters in _filters)
+            {
+                foreach (var filter in bandFilters)
+                {
+                    filter.Reset();
+                }
+            }
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _filters = null;
+        }
+
+        base.Dispose(disposing);
+    }
+}
