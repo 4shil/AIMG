@@ -1,0 +1,269 @@
+﻿namespace Beutl.Audio.Graph;
+
+public abstract class AudioNode : IDisposable
+{
+    private readonly List<AudioNode> _inputs = new();
+    private bool _disposed;
+    private bool _hasProcessedChannelCount;
+
+    public IReadOnlyList<AudioNode> Inputs => _inputs;
+
+    public void AddInput(AudioNode input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+
+        if (IndexOfInput(input) >= 0)
+            return;
+
+        _inputs.Add(input);
+        OnInputAdded(input, _inputs.Count - 1);
+    }
+
+    public void RemoveInput(AudioNode input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+
+        int index = IndexOfInput(input);
+        if (index < 0)
+            return;
+
+        _inputs.RemoveAt(index);
+        OnInputRemoved(input, index);
+    }
+
+    public void ClearInputs()
+    {
+        _inputs.Clear();
+        OnInputsCleared();
+    }
+
+    /// <summary>Called after an input is appended, allowing derived nodes to keep connection metadata
+    /// aligned with <see cref="Inputs"/>. The input hooks must not throw.</summary>
+    protected virtual void OnInputAdded(AudioNode input, int index)
+    {
+    }
+
+    /// <summary>Called after an input is removed, with its former position in
+    /// <see cref="Inputs"/>.</summary>
+    protected virtual void OnInputRemoved(AudioNode input, int index)
+    {
+    }
+
+    /// <summary>Called whenever <see cref="ClearInputs"/> is invoked, including when there were no
+    /// inputs. This hook is not part of disposal; derived nodes that own disposable connection
+    /// metadata must release it from <see cref="Dispose(bool)"/>.</summary>
+    protected virtual void OnInputsCleared()
+    {
+    }
+
+    private int IndexOfInput(AudioNode input)
+    {
+        for (int i = 0; i < _inputs.Count; i++)
+        {
+            if (ReferenceEquals(_inputs[i], input))
+                return i;
+        }
+
+        return -1;
+    }
+
+    public abstract AudioBuffer Process(AudioProcessContext context);
+
+    // Finite logical source end, expressed in this node's output timeline at sampleRate. A null
+    // result denotes an unknown/unbounded source. This is independent of zero-padded Process
+    // buffers: time-stretch readers need the real end even when every read has its requested size.
+    internal virtual double? GetFiniteSourceEndSample(int sampleRate)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
+        if (_inputs.Count == 0)
+            return null;
+
+        double end = double.NegativeInfinity;
+        foreach (AudioNode input in _inputs)
+        {
+            if (input.GetFiniteSourceEndSample(sampleRate) is not { } inputEnd)
+                return null;
+            end = Math.Max(end, inputEnd);
+        }
+
+        int latency = GetLatencySamples(sampleRate);
+        AudioLatency.ThrowIfNegative(this, latency, "latency");
+        return latency == int.MaxValue ? null : end + latency;
+    }
+
+    /// <summary>
+    /// Applies this node's own processing to an already-produced <paramref name="input"/> buffer
+    /// instead of pulling <see cref="Inputs"/>[0] itself. <see cref="Process"/> feeds it real upstream
+    /// audio (<paramref name="draining"/> is <see langword="false"/>); <see cref="Flush"/> feeds it the
+    /// drained tail (<paramref name="draining"/> is <see langword="true"/>), so a transforming node
+    /// processes the tail the same way it processes the body. A node whose output geometry is driven by
+    /// an animated parameter (a lookahead delay) must, while draining, hold that parameter at the value
+    /// retained from the clip's terminal sample rather than re-sampling automation over the post-clip
+    /// range — otherwise it reads the wrong tail. The default is pass-through (returns
+    /// <paramref name="input"/> unchanged), keeping the zero-processing path byte-identical.
+    /// Ownership of <paramref name="input"/> transfers to this method on entry. An override that returns
+    /// a fresh buffer must dispose <paramref name="input"/> before returning, and an override that throws
+    /// must dispose it before propagating the exception. Returning <paramref name="input"/> transfers
+    /// that same buffer to the caller.
+    /// </summary>
+    protected virtual AudioBuffer ProcessTail(AudioBuffer input, AudioProcessContext context, bool draining) => input;
+
+    /// <summary>Channel layout this node's last <see cref="Process"/> emitted; the silent-flush
+    /// fallback matches it so a flush never changes the channel count a downstream node just saw.</summary>
+    protected int LastProcessedChannelCount { get; private set; } = 2;
+
+    /// <summary>Records the channel count emitted by <see cref="Process"/> so
+    /// <see cref="CreateSilentFlush"/> can produce matching silence. Zero-input custom nodes must call
+    /// this method when they emit a non-stereo layout.</summary>
+    protected void RecordProcessedChannelCount(int channelCount)
+    {
+        LastProcessedChannelCount = channelCount;
+        _hasProcessedChannelCount = true;
+    }
+
+    internal void SeedChannelCount(int channelCount)
+    {
+        if (!_hasProcessedChannelCount)
+            LastProcessedChannelCount = channelCount;
+    }
+
+    /// <summary>Records and returns a successfully emitted buffer for transforming nodes.</summary>
+    protected AudioBuffer RecordProcessedOutput(AudioBuffer output)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        RecordProcessedChannelCount(output.ChannelCount);
+        return output;
+    }
+
+    /// <summary>The silence a node with no live source emits when flushed; sized to the last processed
+    /// channel layout. Override for a node whose flush silence needs a different shape.</summary>
+    protected virtual AudioBuffer CreateSilentFlush(AudioProcessContext context)
+        => new(context.SampleRate, LastProcessedChannelCount, context.GetSampleCount());
+
+    /// <summary>
+    /// Drains the latency this node and its <see cref="Inputs"/> still hold, as the
+    /// <paramref name="context"/>-sized block that follows the clip's last <see cref="Process"/> output.
+    /// The real source is treated as exhausted — a node with no inputs returns silence — so the only
+    /// non-silent content is what delay lines / lookahead buffers release; that is why a trimmed clip
+    /// cannot bleed real audio here. Callers must invoke it immediately after the terminal
+    /// <see cref="Process"/> with a context that abuts it, so the cached node sees no discontinuity.
+    /// A single-input node runs its upstream's drain through its own <see cref="ProcessTail"/>, so
+    /// downstream effects still shape the tail; a fan-in node must override to drain and merge branches.
+    /// </summary>
+    public virtual AudioBuffer Flush(AudioProcessContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+
+        if (_inputs.Count == 0)
+            return CreateSilentFlush(context);
+
+        if (_inputs.Count == 1)
+        {
+            return ProcessTail(_inputs[0].Flush(context), context, draining: true);
+        }
+
+        throw new InvalidOperationException(
+            $"{GetType().Name} has {_inputs.Count} inputs; override Flush to drain and merge them.");
+    }
+
+    /// <summary>
+    /// Reports the latency this node alone introduces, in samples at the output <paramref name="sampleRate"/>
+    /// (0 for pass-through). Report-only; <see cref="int.MaxValue"/> denotes an unbounded budget.
+    /// </summary>
+    public virtual int GetLatencySamples(int sampleRate)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
+        return 0;
+    }
+
+    /// <summary>
+    /// This node's own latency plus the largest total latency among its <see cref="Inputs"/>, so a cascade
+    /// sums and a fan-in takes its slowest branch. <see cref="int.MaxValue"/> propagates without overflow.
+    /// </summary>
+    public virtual int GetTotalLatencySamples(int sampleRate)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
+
+        int upstream = GetMaxInputLatency(sampleRate, drain: false);
+        int ownLatency = GetLatencySamples(sampleRate);
+        AudioLatency.ThrowIfNegative(this, ownLatency, "latency");
+        return AudioLatency.SaturatingAdd(ownLatency, upstream);
+    }
+
+    // The public total can be a conservative drain budget. Alignment needs an actual fixed delay.
+    internal int? GetFixedLatencySamples(int sampleRate)
+    {
+        if (!HasFixedLatency(sampleRate))
+            return null;
+
+        int latency = GetTotalLatencySamples(sampleRate);
+        AudioLatency.ThrowIfNegative(this, latency, "total latency");
+        return latency == int.MaxValue ? null : latency;
+    }
+
+    internal virtual bool HasFixedLatency(int sampleRate)
+    {
+        foreach (AudioNode input in _inputs)
+        {
+            if (!input.HasFixedLatency(sampleRate))
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Reports the latency still held by this node immediately after its terminal process call.
+    /// Unlike <see cref="GetTotalLatencySamples"/>, an implementation may use values latched from
+    /// the terminal sample of an animation instead of a conservative whole-animation reservation.
+    /// Derived nodes in other assemblies can override this hook for referenced or plugin-owned graphs.
+    /// </summary>
+    public virtual int GetDrainLatencySamples(int sampleRate)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
+
+        int upstream = GetMaxInputLatency(sampleRate, drain: true);
+        int ownLatency = GetLatencySamples(sampleRate);
+        AudioLatency.ThrowIfNegative(this, ownLatency, "latency");
+        return AudioLatency.SaturatingAdd(ownLatency, upstream);
+    }
+
+    /// <summary>
+    /// The largest total (or, with <paramref name="drain"/>, drain) latency reported by <see cref="Inputs"/>:
+    /// the slowest branch a fan-in has to wait for. A negative report fails at the input that made it.
+    /// </summary>
+    internal int GetMaxInputLatency(int sampleRate, bool drain)
+    {
+        int upstream = 0;
+        foreach (AudioNode input in _inputs)
+        {
+            int inputTotal = drain
+                ? input.GetDrainLatencySamples(sampleRate)
+                : input.GetTotalLatencySamples(sampleRate);
+            AudioLatency.ThrowIfNegative(input, inputTotal, drain ? "drain latency" : "total latency");
+            if (inputTotal > upstream)
+                upstream = inputTotal;
+        }
+
+        return upstream;
+    }
+
+    protected virtual void Dispose(bool disposing)
+    {
+        if (!_disposed)
+        {
+            if (disposing)
+            {
+                _inputs.Clear();
+            }
+
+            _disposed = true;
+        }
+    }
+
+    public void Dispose()
+    {
+        Dispose(disposing: true);
+        GC.SuppressFinalize(this);
+    }
+}
