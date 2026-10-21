@@ -1,0 +1,229 @@
+﻿using Beutl.Animation;
+using Beutl.Audio.Effects;
+using Beutl.Engine;
+using Beutl.Logging;
+using Microsoft.Extensions.Logging;
+
+using static Beutl.Audio.Effects.CompressorParameters;
+
+namespace Beutl.Audio.Graph.Nodes;
+
+public sealed class CompressorNode : DynamicsNode
+{
+    private static readonly ILogger s_logger = Log.CreateLogger<CompressorNode>();
+
+    private float _envelopeDb = MinDb;
+
+    public required IProperty<float> Threshold { get; init; }
+
+    public required IProperty<float> Ratio { get; init; }
+
+    public required IProperty<float> Attack { get; init; }
+
+    public required IProperty<float> Release { get; init; }
+
+    public required IProperty<float> Knee { get; init; }
+
+    public required IProperty<float> MakeupGain { get; init; }
+
+    protected override ILogger Logger => s_logger;
+
+    protected override string DiagnosticName => "Compressor";
+
+    protected override bool HasAnimatedParameters =>
+        AnimationSampler.IsAnimated(Threshold) ||
+        AnimationSampler.IsAnimated(Ratio) ||
+        AnimationSampler.IsAnimated(Attack) ||
+        AnimationSampler.IsAnimated(Release) ||
+        AnimationSampler.IsAnimated(Knee) ||
+        AnimationSampler.IsAnimated(MakeupGain);
+
+    protected override AudioBuffer ProcessStatic(AudioBuffer input, AudioProcessContext context)
+    {
+        var output = new AudioBuffer(input.SampleRate, input.ChannelCount, input.SampleCount);
+        try
+        {
+            EffectiveParameters p = ReadStaticParameters();
+
+            var gain = new StaticGain(
+                this,
+                ComputeCoeff(p.Attack, context.SampleRate),
+                ComputeCoeff(p.Release, context.SampleRate),
+                p);
+
+            ApplyLinkedGain(input, output, 0, input.SampleCount, ref gain);
+
+            return output;
+        }
+        catch
+        {
+            // Dispose the output the caller never received rather than leak it.
+            output.Dispose();
+            throw;
+        }
+    }
+
+    protected override AudioBuffer ProcessAnimated(AudioBuffer input, AudioProcessContext context)
+    {
+        var output = new AudioBuffer(input.SampleRate, input.ChannelCount, input.SampleCount);
+        try
+        {
+            const int maxChunkSize = 1024;
+            int bufferSize = Math.Min(maxChunkSize, input.SampleCount);
+            Span<float> thresholds = stackalloc float[bufferSize];
+            Span<float> ratios = stackalloc float[bufferSize];
+            Span<float> attacks = stackalloc float[bufferSize];
+            Span<float> releases = stackalloc float[bufferSize];
+            Span<float> knees = stackalloc float[bufferSize];
+            Span<float> makeups = stackalloc float[bufferSize];
+
+            var gain = new AnimatedGain
+            {
+                Node = this,
+                Thresholds = thresholds,
+                Ratios = ratios,
+                Attacks = attacks,
+                Releases = releases,
+                Knees = knees,
+                Makeups = makeups,
+                // Fallbacks for when an animated parameter samples to NaN/Infinity (e.g. malformed
+                // KeyFrame); otherwise one non-finite value would zero out every output sample.
+                Fallback = ReadStaticParameters(),
+                SampleRate = context.SampleRate,
+                // Seed with NaN so the first comparison is always unequal and coefficients compute on
+                // sample 0; afterwards Exp runs only when the animated ms value changes.
+                LastAttackMs = float.NaN,
+                LastReleaseMs = float.NaN,
+            };
+
+            int sampleCount = input.SampleCount;
+
+            int processed = 0;
+            while (processed < sampleCount)
+            {
+                int chunkSize = Math.Min(bufferSize, sampleCount - processed);
+
+                var chunkRange = context.GetChunkRange(processed, chunkSize);
+
+                context.AnimationSampler.SampleBuffer(Threshold, chunkRange, context.SampleRate, thresholds[..chunkSize]);
+                context.AnimationSampler.SampleBuffer(Ratio, chunkRange, context.SampleRate, ratios[..chunkSize]);
+                context.AnimationSampler.SampleBuffer(Attack, chunkRange, context.SampleRate, attacks[..chunkSize]);
+                context.AnimationSampler.SampleBuffer(Release, chunkRange, context.SampleRate, releases[..chunkSize]);
+                context.AnimationSampler.SampleBuffer(Knee, chunkRange, context.SampleRate, knees[..chunkSize]);
+                context.AnimationSampler.SampleBuffer(MakeupGain, chunkRange, context.SampleRate, makeups[..chunkSize]);
+
+                gain.ChunkStart = processed;
+                ApplyLinkedGain(input, output, processed, chunkSize, ref gain);
+
+                processed += chunkSize;
+            }
+
+            return output;
+        }
+        catch
+        {
+            // Dispose the output the caller never received rather than leak it.
+            output.Dispose();
+            throw;
+        }
+    }
+
+    private EffectiveParameters ReadStaticParameters()
+    {
+        return new EffectiveParameters
+        {
+            Threshold = Sanitize(Threshold.Value, DefaultThresholdDb, MinThresholdDb, MaxThresholdDb, nameof(Threshold)),
+            Ratio = Sanitize(Ratio.Value, DefaultRatio, MinRatio, MaxRatio, nameof(Ratio)),
+            Attack = Sanitize(Attack.Value, DefaultAttackMs, MinAttackMs, MaxAttackMs, nameof(Attack)),
+            Release = Sanitize(Release.Value, DefaultReleaseMs, MinReleaseMs, MaxReleaseMs, nameof(Release)),
+            Knee = Sanitize(Knee.Value, DefaultKneeDb, MinKneeDb, MaxKneeDb, nameof(Knee)),
+            MakeupGain = Sanitize(MakeupGain.Value, DefaultMakeupGainDb, MinMakeupGainDb, MaxMakeupGainDb, nameof(MakeupGain)),
+        };
+    }
+
+    private EffectiveParameters SanitizeAnimated(
+        float threshold, float ratio, float attack, float release, float knee, float makeup,
+        in EffectiveParameters fallback)
+    {
+        return new EffectiveParameters
+        {
+            Threshold = Sanitize(threshold, fallback.Threshold, MinThresholdDb, MaxThresholdDb, nameof(Threshold)),
+            Ratio = Sanitize(ratio, fallback.Ratio, MinRatio, MaxRatio, nameof(Ratio)),
+            Attack = Sanitize(attack, fallback.Attack, MinAttackMs, MaxAttackMs, nameof(Attack)),
+            Release = Sanitize(release, fallback.Release, MinReleaseMs, MaxReleaseMs, nameof(Release)),
+            Knee = Sanitize(knee, fallback.Knee, MinKneeDb, MaxKneeDb, nameof(Knee)),
+            MakeupGain = Sanitize(makeup, fallback.MakeupGain, MinMakeupGainDb, MaxMakeupGainDb, nameof(MakeupGain)),
+        };
+    }
+
+    // Advances the envelope follower by one sample's peak and returns the linear gain. Shared by
+    // ProcessStatic and ProcessAnimated so the envelope/gain math cannot drift between the paths.
+    private float NextGain(float peak, float attackCoeff, float releaseCoeff, in EffectiveParameters p)
+    {
+        // Silence maps to MinDb; AccumulatePeak guarantees a finite envelope input.
+        float inputDb = peak > 0f ? 20f * MathF.Log10(peak) : MinDb;
+        float coeff = inputDb > _envelopeDb ? attackCoeff : releaseCoeff;
+        _envelopeDb = inputDb + coeff * (_envelopeDb - inputDb);
+
+        float gainReductionDb = ComputeGainReductionDb(_envelopeDb, p.Threshold, p.Ratio, p.Knee);
+        return AudioMath.ConvertDbToLinear(p.MakeupGain - gainReductionDb);
+    }
+
+    protected override void ResetDspState()
+    {
+        _envelopeDb = MinDb;
+    }
+
+    private readonly struct StaticGain(
+        CompressorNode node, float attackCoeff, float releaseCoeff, EffectiveParameters p) : ILinkedGain
+    {
+        public float Next(int index, float peak) => node.NextGain(peak, attackCoeff, releaseCoeff, p);
+    }
+
+    private ref struct AnimatedGain : ILinkedGain
+    {
+        public CompressorNode Node;
+        public Span<float> Thresholds;
+        public Span<float> Ratios;
+        public Span<float> Attacks;
+        public Span<float> Releases;
+        public Span<float> Knees;
+        public Span<float> Makeups;
+        public EffectiveParameters Fallback;
+        public int SampleRate;
+        public int ChunkStart;
+        public float LastAttackMs;
+        public float LastReleaseMs;
+        public float AttackCoeff;
+        public float ReleaseCoeff;
+
+        public float Next(int index, float peak)
+        {
+            int i = index - ChunkStart;
+            EffectiveParameters p = Node.SanitizeAnimated(
+                Thresholds[i], Ratios[i], Attacks[i], Releases[i], Knees[i], Makeups[i], Fallback);
+
+            if (p.Attack != LastAttackMs)
+            {
+                AttackCoeff = ComputeCoeff(p.Attack, SampleRate);
+                LastAttackMs = p.Attack;
+            }
+            if (p.Release != LastReleaseMs)
+            {
+                ReleaseCoeff = ComputeCoeff(p.Release, SampleRate);
+                LastReleaseMs = p.Release;
+            }
+            return Node.NextGain(peak, AttackCoeff, ReleaseCoeff, p);
+        }
+    }
+
+    private readonly struct EffectiveParameters
+    {
+        public float Threshold { get; init; }
+        public float Ratio { get; init; }
+        public float Attack { get; init; }
+        public float Release { get; init; }
+        public float Knee { get; init; }
+        public float MakeupGain { get; init; }
+    }
+}

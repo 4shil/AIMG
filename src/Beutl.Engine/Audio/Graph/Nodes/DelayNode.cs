@@ -1,0 +1,181 @@
+﻿using Beutl.Animation;
+using Beutl.Engine;
+using static Beutl.Audio.Effects.DelayParameters;
+
+namespace Beutl.Audio.Graph.Nodes;
+
+public sealed class DelayNode : AudioNode
+{
+    private DelayLines? _delayLines;
+    private int _maxDelaySamples;
+    private int _lastSampleRate;
+    private MediaTime? _lastTimeRangeEnd;
+
+    public required IProperty<float> DelayTime { get; init; }
+
+    public required IProperty<float> Feedback { get; init; }
+
+    public required IProperty<float> DryMix { get; init; }
+
+    public required IProperty<float> WetMix { get; init; }
+
+    public override AudioBuffer Process(AudioProcessContext context)
+    {
+        if (Inputs.Count != 1)
+            throw new InvalidOperationException("Delay node requires exactly one input.");
+
+        return RecordProcessedOutput(ProcessTail(Inputs[0].Process(context), context, draining: false));
+    }
+
+    // Echo delay is intentional render-time delay, not processing latency for compensation.
+    // Its feedback tail is not bounded by the finite input's end.
+    internal override double? GetFiniteSourceEndSample(int sampleRate) => null;
+
+    protected override AudioBuffer ProcessTail(AudioBuffer input, AudioProcessContext context, bool draining)
+    {
+        // Every path emits a fresh buffer (no pass-through), so dispose the consumed input.
+        using var owned = input;
+
+        // Reinitialize on a sample-rate or channel-count change; otherwise a channel-count increase
+        // would leave the extra channels unprocessed (silent).
+        if (_delayLines == null
+            || _lastSampleRate != context.SampleRate
+            || _delayLines.ChannelCount != input.ChannelCount)
+        {
+            InitializeDelayLines(context.SampleRate, input.ChannelCount);
+            _lastSampleRate = context.SampleRate;
+        }
+
+        // Reset on the first call or any seek (a chunk not starting where the previous one ended).
+        // The node is cached across Compose() calls, so stale delay-line content would otherwise
+        // bleed in. Matches CompressorNode/EqualizerNode.
+        if (!_lastTimeRangeEnd.HasValue || !context.ContinuesFrom(_lastTimeRangeEnd.Value))
+        {
+            Reset();
+        }
+        _lastTimeRangeEnd = context.TimeRange.Start + context.TimeRange.Duration;
+
+        // Check for keyframes or an expression, not IsAnimatable (always true for animatable properties).
+        bool hasAnimation = AnimationSampler.IsAnimated(DelayTime) ||
+                            AnimationSampler.IsAnimated(Feedback) ||
+                            AnimationSampler.IsAnimated(DryMix) ||
+                            AnimationSampler.IsAnimated(WetMix);
+
+        if (!hasAnimation)
+        {
+            return ProcessStatic(input, context);
+        }
+
+        return ProcessAnimated(input, context);
+    }
+
+    private void InitializeDelayLines(int sampleRate, int channelCount)
+    {
+        _maxDelaySamples = (int)(DelayTimeMax / 1000f * sampleRate);
+        _delayLines?.Dispose();
+        _delayLines = new DelayLines(channelCount, _maxDelaySamples);
+    }
+
+    private AudioBuffer ProcessStatic(AudioBuffer input, AudioProcessContext context)
+    {
+        float delayTime = DelayTime.Value;
+        float feedback = Feedback.Value / 100f;
+        float dryMix = DryMix.Value / 100f;
+        float wetMix = WetMix.Value / 100f;
+
+        int delaySamples = (int)(delayTime / 1000f * context.SampleRate);
+        delaySamples = System.Math.Clamp(delaySamples, 0, _maxDelaySamples - 1);
+
+        var output = new AudioBuffer(input.SampleRate, input.ChannelCount, input.SampleCount);
+        for (int ch = 0; ch < input.ChannelCount; ch++)
+        {
+            var inData = input.GetChannelData(ch);
+            var outData = output.GetChannelData(ch);
+            var delayLine = _delayLines![ch];
+
+            for (int i = 0; i < input.SampleCount; i++)
+            {
+                float inputSample = inData[i];
+                float delayedSample = delayLine.Read(delaySamples);
+                delayLine.Write(inputSample + delayedSample * feedback);
+                outData[i] = inputSample * dryMix + delayedSample * wetMix;
+            }
+        }
+
+        return output;
+    }
+
+    private AudioBuffer ProcessAnimated(AudioBuffer input, AudioProcessContext context)
+    {
+        var output = new AudioBuffer(input.SampleRate, input.ChannelCount, input.SampleCount);
+        try
+        {
+            Span<float> delayTimes = stackalloc float[Math.Min(input.SampleCount, 1024)];
+            Span<float> feedbacks = stackalloc float[Math.Min(input.SampleCount, 1024)];
+            Span<float> dryMixes = stackalloc float[Math.Min(input.SampleCount, 1024)];
+            Span<float> wetMixes = stackalloc float[Math.Min(input.SampleCount, 1024)];
+
+            int processed = 0;
+            while (processed < input.SampleCount)
+            {
+                int chunkSize = Math.Min(delayTimes.Length, input.SampleCount - processed);
+
+                var chunkRange = context.GetChunkRange(processed, chunkSize);
+
+                context.AnimationSampler.SampleBuffer(DelayTime, chunkRange, context.SampleRate, delayTimes[..chunkSize]);
+                context.AnimationSampler.SampleBuffer(Feedback, chunkRange, context.SampleRate, feedbacks[..chunkSize]);
+                context.AnimationSampler.SampleBuffer(DryMix, chunkRange, context.SampleRate, dryMixes[..chunkSize]);
+                context.AnimationSampler.SampleBuffer(WetMix, chunkRange, context.SampleRate, wetMixes[..chunkSize]);
+
+                for (int ch = 0; ch < input.ChannelCount; ch++)
+                {
+                    var inData = input.GetChannelData(ch).Slice(processed, chunkSize);
+                    var outData = output.GetChannelData(ch).Slice(processed, chunkSize);
+                    var delayLine = _delayLines![ch];
+
+                    for (int i = 0; i < chunkSize; i++)
+                    {
+                        int delaySamples = (int)(delayTimes[i] / 1000f * context.SampleRate);
+                        delaySamples = Math.Clamp(delaySamples, 0, _maxDelaySamples - 1);
+
+                        float inputSample = inData[i];
+                        float delayedSample = delayLine.Read(delaySamples);
+
+                        float feedback = feedbacks[i] / 100f;
+                        float dryMix = dryMixes[i] / 100f;
+                        float wetMix = wetMixes[i] / 100f;
+
+                        delayLine.Write(inputSample + delayedSample * feedback);
+                        outData[i] = inputSample * dryMix + delayedSample * wetMix;
+                    }
+                }
+
+                processed += chunkSize;
+            }
+
+            return output;
+        }
+        catch
+        {
+            // Dispose the output the caller never received rather than leak it.
+            output.Dispose();
+            throw;
+        }
+    }
+
+    public void Reset()
+    {
+        _delayLines?.Clear();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _delayLines?.Dispose();
+            _delayLines = null;
+        }
+
+        base.Dispose(disposing);
+    }
+}
