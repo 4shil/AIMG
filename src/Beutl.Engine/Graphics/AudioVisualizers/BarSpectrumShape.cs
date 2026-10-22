@@ -1,0 +1,86 @@
+﻿using System.ComponentModel.DataAnnotations;
+using Beutl.Engine;
+using Beutl.Language;
+using Beutl.Media;
+using SkiaSharp;
+
+namespace Beutl.Graphics.AudioVisualizers;
+
+[Display(Name = nameof(GraphicsStrings.SpectrumShape_Bar), ResourceType = typeof(GraphicsStrings))]
+public sealed partial class BarSpectrumShape : SpectrumShape
+{
+    public BarSpectrumShape()
+    {
+        ScanProperties<BarSpectrumShape>();
+    }
+
+    [Display(Name = nameof(GraphicsStrings.SpectrumShape_BarWidth), ResourceType = typeof(GraphicsStrings))]
+    [Range(0.5f, 10000f)]
+    public IExpressionProperty<float> BarWidth { get; } = Property.CreateAnimatable(6f);
+
+    [Display(Name = nameof(GraphicsStrings.SpectrumShape_CornerRadius), ResourceType = typeof(GraphicsStrings))]
+    public IExpressionProperty<CornerRadius> CornerRadius { get; } =
+        Property.CreateAnimatable<CornerRadius>(new CornerRadius(0f));
+
+    public new partial class Resource
+    {
+        private SKPaint? _paint;
+        private SKPathBuilder? _builder;
+
+        protected internal override void Render(in SpectrumRenderContext context)
+        {
+            ImmediateCanvas canvas = context.Canvas;
+            Rect bounds = context.Bounds;
+            ReadOnlySpan<float> normalizedBars = context.NormalizedBars;
+            Brush.Resource fill = context.Fill;
+
+            int barCount = normalizedBars.Length;
+            if (barCount == 0) return;
+
+            float width = (float)bounds.Width;
+            float height = (float)bounds.Height;
+            float slotWidth = width / barCount;
+            float barWidth = MathF.Max(0.5f, BarWidth);
+            float offsetX = (slotWidth - barWidth) * 0.5f;
+
+            CornerRadius cr = CornerRadius;
+
+            if (cr.IsEmpty)
+            {
+                for (int i = 0; i < barCount; i++)
+                {
+                    float magnitude = normalizedBars[i];
+                    float barHeight = MathF.Max(1f, magnitude * height);
+                    float x = (float)bounds.X + i * slotWidth + offsetX;
+                    float y = (float)bounds.Y + height - barHeight;
+                    canvas.DrawRectangle(new Rect(x, y, barWidth, barHeight), fill, null);
+                }
+                return;
+            }
+
+            BarGeometry.BeginRoundedBars(ref _paint, ref _builder, canvas, bounds, fill);
+
+            for (int i = 0; i < barCount; i++)
+            {
+                float magnitude = normalizedBars[i];
+                float barHeight = MathF.Max(1f, magnitude * height);
+                float x = (float)bounds.X + i * slotWidth + offsetX;
+                float y = (float)bounds.Y + height - barHeight;
+                BarGeometry.AddRoundedBar(_builder, x, y, barWidth, barHeight, cr);
+            }
+
+            BarGeometry.DrawRoundedBars(canvas, _builder, _paint);
+        }
+
+        partial void PostDispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _paint?.Dispose();
+                _builder?.Dispose();
+            }
+            _paint = null;
+            _builder = null;
+        }
+    }
+}
