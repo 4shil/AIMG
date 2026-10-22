@@ -1,0 +1,282 @@
+﻿using System.ComponentModel;
+using System.Globalization;
+using System.Numerics;
+using System.Text.Json.Serialization;
+using System.Text.Unicode;
+using Beutl.Converters;
+using Beutl.Utilities;
+
+namespace Beutl.Graphics;
+
+/// <summary>
+/// Defines a rectangle that may be defined relative to a containing element.
+/// </summary>
+[JsonConverter(typeof(RelativeRectJsonConverter))]
+[TypeConverter(typeof(RelativeRectConverter))]
+public readonly struct RelativeRect
+    : IEquatable<RelativeRect>,
+      IParsable<RelativeRect>,
+      ISpanParsable<RelativeRect>,
+      ISpanFormattable,
+      IUtf8SpanParsable<RelativeRect>,
+      IUtf8SpanFormattable,
+      IEqualityOperators<RelativeRect, RelativeRect, bool>
+{
+    private static readonly char[] s_percentChar = ['%'];
+
+    /// <summary>
+    /// A rectangle that represents 100% of an area.
+    /// </summary>
+    public static readonly RelativeRect Fill = new(0, 0, 1, 1, RelativeUnit.Relative);
+
+    public RelativeRect(float x, float y, float width, float height, RelativeUnit unit)
+    {
+        Rect = new Rect(x, y, width, height);
+        Unit = unit;
+    }
+
+    public RelativeRect(Rect rect, RelativeUnit unit)
+    {
+        Rect = rect;
+        Unit = unit;
+    }
+
+    public RelativeRect(Size size, RelativeUnit unit)
+    {
+        Rect = new Rect(size);
+        Unit = unit;
+    }
+
+    public RelativeRect(Point position, Size size, RelativeUnit unit)
+    {
+        Rect = new Rect(position, size);
+        Unit = unit;
+    }
+
+    public RelativeRect(Point topLeft, Point bottomRight, RelativeUnit unit)
+    {
+        Rect = new Rect(topLeft, bottomRight);
+        Unit = unit;
+    }
+
+    public RelativeUnit Unit { get; }
+
+    public Rect Rect { get; }
+
+    public static bool operator ==(RelativeRect left, RelativeRect right)
+    {
+        return left.Equals(right);
+    }
+
+    public static bool operator !=(RelativeRect left, RelativeRect right)
+    {
+        return !left.Equals(right);
+    }
+
+    public override bool Equals(object? obj) => obj is RelativeRect other && Equals(other);
+
+    public bool Equals(RelativeRect p)
+    {
+        return Unit == p.Unit && Rect == p.Rect;
+    }
+
+    public override int GetHashCode()
+    {
+        unchecked
+        {
+            return ((int)Unit * 397) ^ Rect.GetHashCode();
+        }
+    }
+
+    /// <summary>
+    /// Converts a <see cref="RelativeRect"/> into pixels.
+    /// </summary>
+    /// <param name="size">The size of the visual.</param>
+    /// <returns>The rectangle in pixels.</returns>
+    public Rect ToPixels(Size size)
+    {
+        return Unit == RelativeUnit.Absolute ?
+            Rect :
+            new Rect(
+                Rect.X * size.Width,
+                Rect.Y * size.Height,
+                Rect.Width * size.Width,
+                Rect.Height * size.Height);
+    }
+
+    public static bool TryParse(string s, out RelativeRect rect)
+    {
+        return TryParse(s.AsSpan(), out rect);
+    }
+
+    public static bool TryParse(ReadOnlySpan<char> s, out RelativeRect rect)
+    {
+        return TryParse(s, null, out rect);
+    }
+
+    public static RelativeRect Parse(string s)
+    {
+        return Parse(s.AsSpan());
+    }
+
+    public static RelativeRect Parse(ReadOnlySpan<char> s)
+    {
+        return Parse(s, null);
+    }
+
+    public override string ToString()
+    {
+        return Unit == RelativeUnit.Absolute ?
+            Rect.ToString() :
+            FormattableString.Invariant($"{Rect.X * 100}%, {Rect.Y * 100}%, {Rect.Width * 100}%, {Rect.Height * 100}%");
+    }
+
+    public static RelativeRect Parse(string s, IFormatProvider? provider)
+    {
+        return Parse(s.AsSpan(), provider);
+    }
+
+    public static bool TryParse(string? s, IFormatProvider? provider, out RelativeRect result)
+    {
+        return TryParse(s.AsSpan(), provider, out result);
+    }
+
+    public static RelativeRect Parse(ReadOnlySpan<char> s, IFormatProvider? provider)
+    {
+        provider ??= CultureInfo.InvariantCulture;
+        using (var tokenizer = new RefStringTokenizer(s, provider, "Invalid RelativeRect."))
+        {
+            ReadOnlySpan<char> x = tokenizer.ReadString();
+            ReadOnlySpan<char> y = tokenizer.ReadString();
+            ReadOnlySpan<char> width = tokenizer.ReadString();
+            ReadOnlySpan<char> height = tokenizer.ReadString();
+
+            RelativeUnit unit = RelativeUnit.Absolute;
+            float scale = 1.0f;
+
+            bool xRelative = x.EndsWith("%", StringComparison.Ordinal);
+            bool yRelative = y.EndsWith("%", StringComparison.Ordinal);
+            bool widthRelative = width.EndsWith("%", StringComparison.Ordinal);
+            bool heightRelative = height.EndsWith("%", StringComparison.Ordinal);
+
+            if (xRelative && yRelative && widthRelative && heightRelative)
+            {
+                x = x.TrimEnd(s_percentChar);
+                y = y.TrimEnd(s_percentChar);
+                width = width.TrimEnd(s_percentChar);
+                height = height.TrimEnd(s_percentChar);
+
+                unit = RelativeUnit.Relative;
+                scale = 0.01f;
+            }
+            else if (xRelative || yRelative || widthRelative || heightRelative)
+            {
+                throw new FormatException("If one coordinate is relative, all must be.");
+            }
+
+            return new RelativeRect(
+                float.Parse(x, provider: provider) * scale,
+                float.Parse(y, provider: provider) * scale,
+                float.Parse(width, provider: provider) * scale,
+                float.Parse(height, provider: provider) * scale,
+                unit);
+        }
+    }
+
+    public static bool TryParse(ReadOnlySpan<char> s, IFormatProvider? provider, out RelativeRect result)
+    {
+        try
+        {
+            result = Parse(s, provider);
+            return true;
+        }
+        catch
+        {
+            result = default;
+            return false;
+        }
+    }
+
+    public string ToString(IFormatProvider? formatProvider)
+    {
+        if (Unit == RelativeUnit.Absolute)
+        {
+            return Rect.ToString(formatProvider);
+        }
+        else
+        {
+            char separator = TokenizerHelper.GetSeparatorFromFormatProvider(formatProvider);
+            return string.Create(
+                formatProvider,
+                $"{Rect.X * 100}%{separator} {Rect.Y * 100}%{separator} {Rect.Width * 100}%{separator} {Rect.Height * 100}%");
+        }
+    }
+
+    public bool TryFormat(Span<char> destination, out int charsWritten, ReadOnlySpan<char> format = default, IFormatProvider? provider = null)
+    {
+        if (Unit == RelativeUnit.Absolute)
+        {
+            return Rect.TryFormat(destination, out charsWritten, default, provider);
+        }
+        else
+        {
+            char separator = TokenizerHelper.GetSeparatorFromFormatProvider(provider);
+            return MemoryExtensions.TryWrite(
+                destination,
+                provider,
+                $"{Rect.X * 100}%{separator} {Rect.Y * 100}%{separator} {Rect.Width * 100}%{separator} {Rect.Height * 100}%",
+                out charsWritten);
+        }
+    }
+
+    public string ToString(string? format, IFormatProvider? formatProvider)
+    {
+        return ToString(formatProvider);
+    }
+
+    public static RelativeRect Parse(ReadOnlySpan<byte> utf8Text)
+    {
+        return Parse(utf8Text, null);
+    }
+
+    public static RelativeRect Parse(ReadOnlySpan<byte> utf8Text, IFormatProvider? provider)
+    {
+        return Utf8TextParser.Parse<RelativeRect>(utf8Text, provider);
+    }
+
+    public static bool TryParse(ReadOnlySpan<byte> utf8Text, out RelativeRect result)
+    {
+        return TryParse(utf8Text, null, out result);
+    }
+
+    public static bool TryParse(ReadOnlySpan<byte> utf8Text, IFormatProvider? provider, out RelativeRect result)
+    {
+        try
+        {
+            result = Parse(utf8Text, provider);
+            return true;
+        }
+        catch
+        {
+            result = default;
+            return false;
+        }
+    }
+
+    public bool TryFormat(Span<byte> utf8Destination, out int bytesWritten, ReadOnlySpan<char> format = default, IFormatProvider? provider = null)
+    {
+        if (Unit == RelativeUnit.Absolute)
+        {
+            return Rect.TryFormat(utf8Destination, out bytesWritten, default, provider);
+        }
+        else
+        {
+            char separator = TokenizerHelper.GetSeparatorFromFormatProvider(provider);
+            return Utf8.TryWrite(
+                utf8Destination,
+                provider,
+                $"{Rect.X * 100}%{separator} {Rect.Y * 100}%{separator} {Rect.Width * 100}%{separator} {Rect.Height * 100}%",
+                out bytesWritten);
+        }
+    }
+}
