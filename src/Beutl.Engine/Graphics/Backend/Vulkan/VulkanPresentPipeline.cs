@@ -1,0 +1,320 @@
+﻿using Beutl.Logging;
+using Beutl.Media;
+using Microsoft.Extensions.Logging;
+using Silk.NET.Vulkan;
+using VkAttachmentLoadOp = Silk.NET.Vulkan.AttachmentLoadOp;
+using VkDescriptorPoolSize = Silk.NET.Vulkan.DescriptorPoolSize;
+using VkDescriptorType = Silk.NET.Vulkan.DescriptorType;
+using VkFrontFace = Silk.NET.Vulkan.FrontFace;
+using VkSamplerAddressMode = Silk.NET.Vulkan.SamplerAddressMode;
+
+namespace Beutl.Graphics.Backend.Vulkan;
+
+/// <summary>
+/// Fullscreen quad pipeline for presenting bitmaps to a swapchain with tone mapping support.
+/// </summary>
+internal sealed unsafe class VulkanPresentPipeline : IDisposable
+{
+    private static readonly ILogger s_logger = Log.CreateLogger<VulkanPresentPipeline>();
+
+    private const string VertexShaderSource = """
+        #version 450
+        layout(location = 0) out vec2 uv;
+        void main() {
+            uv = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+            gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
+            uv.y = 1.0 - uv.y;
+        }
+        """;
+
+    // Linear sRGB to linear BT.2020 (ITU-R BT.2087), both with a D65 white, for a swapchain in BT.2020. GLSL fills a
+    // mat3 column by column.
+    internal const string SrgbToBt2020 =
+        "mat3(0.6274039, 0.0690973, 0.0163914, 0.3292830, 0.9195404, 0.0880133, 0.0433131, 0.0113623, 0.8955953)";
+
+    internal const string FragmentShaderSource = $$"""
+        #version 450
+        layout(location = 0) in vec2 uv;
+        layout(location = 0) out vec4 outColor;
+
+        layout(set = 0, binding = 0) uniform sampler2D srcTexture;
+
+        // What the UI draws over the frame, premultiplied and sRGB-encoded, at the swapchain's size.
+        layout(set = 0, binding = 1) uniform sampler2D overlayTexture;
+
+        layout(push_constant) uniform PushConstants {
+            vec4 dstRect;
+            float exposure;
+            int tmOperator;
+            int linearToSrgb;
+            int isSourceLinear;
+            vec4 displayMapping;
+            vec4 gamut0;
+            vec4 gamut1;
+            vec4 gamut2;
+            float referenceWhite;
+            int outputBt2020;
+            int overlay;
+            int composeInGamma;
+            int sampleNearest;
+            float checkerWidth;
+            float checkerHeight;
+        } pc;
+
+        vec3 reinhard(vec3 c) { return c / (1.0 + c); }
+
+        vec3 aces(vec3 c) {
+            float a = 2.51, b = 0.03, cc = 2.43, d = 0.59, e = 0.14;
+            return clamp((c * (a * c + b)) / (c * (cc * c + d) + e), 0.0, 1.0);
+        }
+
+        vec3 hable_partial(vec3 x) {
+            float A = 0.15, B = 0.50, C = 0.10, D = 0.20, E = 0.02, F = 0.30;
+            return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;
+        }
+
+        vec3 hable(vec3 c) {
+            return hable_partial(c) / hable_partial(vec3(11.2));
+        }
+
+        {{PreviewDisplayMapping.ShaderSource}}
+
+        {{PreviewGamutMapping.ShaderSource}}
+
+        {{PreviewCheckerboard.ShaderSource}}
+
+        // The sRGB-encoded gray behind the frame at pos: black, or the checkerboard's squares from the frame's corner.
+        float backdrop(vec2 pos) {
+            if (!(pc.checkerWidth > 0.0 && pc.checkerHeight > 0.0)) return 0.0;
+            vec2 cell = floor((pos - pc.dstRect.xy) / vec2(pc.checkerWidth, pc.checkerHeight));
+            return mod(cell.x + cell.y, 2.0) < 0.5 ? checkerLight : checkerDark;
+        }
+
+        vec3 fitGamut(vec3 c) {
+            if (pc.gamut0.w == 0.0) return c;
+            float lum = gamutLuminance(c.r, c.g, c.b);
+            float s = gamutSaturation(dot(pc.gamut0.xyz, c), dot(pc.gamut1.xyz, c), dot(pc.gamut2.xyz, c), lum);
+            if (pc.gamut1.w != 0.0) s = min(s, gamutSaturation(c.r, c.g, c.b, lum));
+            return lum + (c - lum) * s;
+        }
+
+        const mat3 srgbToBt2020 = {{SrgbToBt2020}};
+
+        vec3 linearToSrgb(vec3 c) {
+            vec3 lo = c * 12.92;
+            vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+            return mix(lo, hi, step(vec3(0.0031308), c));
+        }
+
+        vec3 srgbToLinear(vec3 c) {
+            vec3 lo = c / 12.92;
+            vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+            return mix(lo, hi, step(vec3(0.04045), c));
+        }
+
+        void main() {
+            // From the top left corner, in fractions of the swapchain's size.
+            vec2 pos = vec2(uv.x, 1.0 - uv.y);
+            vec2 srcUV = (pos - pc.dstRect.xy) / pc.dstRect.zw;
+
+            // Nothing is drawn around the frame, so a layer that is not opaque shows what lies under it there.
+            if (!(pc.dstRect.z > 0.0 && pc.dstRect.w > 0.0)
+                || srcUV.x < 0.0 || srcUV.x > 1.0 || srcUV.y < 0.0 || srcUV.y > 1.0) {
+                outColor = vec4(0.0);
+                return;
+            }
+
+            // A zoomed-in frame shows each of its pixels as a sharp square, as the SDR preview does.
+            vec4 c;
+            if (pc.sampleNearest != 0) {
+                ivec2 size = textureSize(srcTexture, 0);
+                c = texelFetch(srcTexture, clamp(ivec2(srcUV * vec2(size)), ivec2(0), size - 1), 0);
+            } else {
+                c = texture(srcTexture, srcUV);
+            }
+            float alpha = c.a;
+            vec3 rgb = vec3(0.0);
+            if (alpha > 0.0001) {
+                rgb = c.rgb / alpha;
+                if (pc.isSourceLinear == 0) {
+                    rgb = srgbToLinear(rgb);
+                }
+                rgb *= exp2(pc.exposure);
+
+                if (pc.tmOperator == 1) rgb = reinhard(max(rgb, vec3(0.0)));
+                else if (pc.tmOperator == 2) rgb = aces(max(rgb, vec3(0.0)));
+                else if (pc.tmOperator == 3) rgb = hable(max(rgb, vec3(0.0)));
+                else if (pc.tmOperator == 4) {
+                    rgb = fitGamut(rgb);
+                    rgb *= displayMapGain(max(rgb.r, max(rgb.g, rgb.b)),
+                        pc.displayMapping.x, pc.displayMapping.y, pc.displayMapping.z, pc.displayMapping.w);
+                }
+
+                // Reference white as bright as the UI's white (PresentLuminance).
+                rgb *= pc.referenceWhite;
+            }
+
+            // The frame lies over black, or over the checkerboard the editor can show, as the SDR preview's does, and is
+            // opaque wherever it is drawn.
+            float behind = backdrop(pos);
+            if (pc.composeInGamma == 1) {
+                // An SDR swapchain shows what an SDR window does: both blends in sRGB-encoded values.
+                vec3 g = linearToSrgb(clamp(rgb, 0.0, 1.0)) * alpha + behind * (1.0 - alpha);
+                if (pc.overlay == 1) {
+                    vec4 o = texture(overlayTexture, pos);
+                    g = o.rgb + (1.0 - o.a) * g;
+                }
+                rgb = pc.linearToSrgb == 1 ? g : srgbToLinear(g);
+            } else {
+                // The checkerboard is part of the UI, as bright as the UI's white.
+                rgb = rgb * alpha + srgbToLinear(vec3(behind)) * pc.referenceWhite * (1.0 - alpha);
+                if (pc.overlay == 1) {
+                    vec4 o = texture(overlayTexture, pos);
+                    vec3 overlayLinear = o.a > 0.0 ? srgbToLinear(o.rgb / o.a) * o.a : vec3(0.0);
+                    // The UI's white, as bright as the reference white the frame is shown at.
+                    rgb = overlayLinear * pc.referenceWhite + (1.0 - o.a) * rgb;
+                }
+
+                // A BT.2020 swapchain takes the same colors in its own primaries.
+                if (pc.outputBt2020 == 1) {
+                    rgb = srgbToBt2020 * rgb;
+                }
+            }
+
+            outColor = vec4(rgb, 1.0);
+        }
+        """;
+
+    private readonly Vk _vk;
+    private readonly Device _device;
+
+    private RenderPass _renderPass;
+    private PipelineLayout _pipelineLayout;
+    private Pipeline _pipeline;
+    private DescriptorSetLayout _descriptorSetLayout;
+    private DescriptorPool _descriptorPool;
+    private Silk.NET.Vulkan.Sampler _sampler;
+    private Framebuffer[] _framebuffers = [];
+    private bool _disposed;
+
+    public VulkanPresentPipeline(Vk vk, Device device, Format swapchainFormat, ImageView[] swapchainImageViews, Extent2D extent)
+    {
+        _vk = vk;
+        _device = device;
+
+        // A constructor that throws leaves no instance to dispose, so what it already created goes back here.
+        try
+        {
+            CreateRenderPass(swapchainFormat);
+            CreateDescriptorSetLayout();
+            CreatePipelineLayout();
+            CreatePipeline();
+            CreateSampler();
+            CreateDescriptorPool();
+            CreateFramebuffers(swapchainImageViews, extent);
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    public RenderPass RenderPassHandle => _renderPass;
+    public PipelineLayout PipelineLayoutHandle => _pipelineLayout;
+    public Pipeline PipelineHandle => _pipeline;
+    public Framebuffer[] Framebuffers => _framebuffers;
+
+    public DescriptorSet AllocateDescriptorSet()
+    {
+        fixed (DescriptorSetLayout* pLayout = &_descriptorSetLayout)
+        {
+            var allocInfo = new DescriptorSetAllocateInfo
+            {
+                SType = StructureType.DescriptorSetAllocateInfo,
+                DescriptorPool = _descriptorPool,
+                DescriptorSetCount = 1,
+                PSetLayouts = pLayout
+            };
+
+            DescriptorSet descriptorSet;
+            var result = _vk.AllocateDescriptorSets(_device, &allocInfo, &descriptorSet);
+            if (result != Result.Success)
+                throw new InvalidOperationException($"Failed to allocate descriptor set: {result}");
+
+            return descriptorSet;
+        }
+    }
+
+    public void FreeDescriptorSet(DescriptorSet descriptorSet)
+    {
+        if (descriptorSet.Handle != 0)
+            _vk.FreeDescriptorSets(_device, _descriptorPool, 1, &descriptorSet);
+    }
+
+    /// <summary>The binding the frame is sampled from.</summary>
+    public const uint SourceBinding = 0;
+
+    /// <summary>The binding the overlay is sampled from, which needs an image even while none is drawn.</summary>
+    public const uint OverlayBinding = 1;
+
+    public void UpdateDescriptorSet(DescriptorSet descriptorSet, uint binding, ImageView textureView)
+    {
+        var imageInfo = new DescriptorImageInfo
+        {
+            Sampler = _sampler,
+            ImageView = textureView,
+            ImageLayout = ImageLayout.ShaderReadOnlyOptimal
+        };
+
+        var write = new WriteDescriptorSet
+        {
+            SType = StructureType.WriteDescriptorSet,
+            DstSet = descriptorSet,
+            DstBinding = binding,
+            DstArrayElement = 0,
+            DescriptorType = VkDescriptorType.CombinedImageSampler,
+            DescriptorCount = 1,
+            PImageInfo = &imageInfo
+        };
+
+        _vk.UpdateDescriptorSets(_device, 1, &write, 0, null);
+    }
+
+    public void RecreateFramebuffers(ImageView[] swapchainImageViews, Extent2D extent)
+    {
+        DestroyFramebuffers();
+        CreateFramebuffers(swapchainImageViews, extent);
+    }
+
+    private void CreateRenderPass(Format swapchainFormat)
+    {
+        var colorAttachment = new AttachmentDescription
+        {
+            Format = swapchainFormat,
+            Samples = SampleCountFlags.Count1Bit,
+            LoadOp = VkAttachmentLoadOp.Clear,
+            StoreOp = AttachmentStoreOp.Store,
+            StencilLoadOp = VkAttachmentLoadOp.DontCare,
+            StencilStoreOp = AttachmentStoreOp.DontCare,
+            InitialLayout = ImageLayout.Undefined,
+            FinalLayout = ImageLayout.PresentSrcKhr
+        };
+
+        var colorAttachmentRef = new AttachmentReference
+        {
+            Attachment = 0,
+            Layout = ImageLayout.ColorAttachmentOptimal
+        };
+
+        var subpass = new SubpassDescription
+        {
+            PipelineBindPoint = PipelineBindPoint.Graphics,
+            ColorAttachmentCount = 1,
+            PColorAttachments = &colorAttachmentRef
+        };
+
+        var dependency = new SubpassDependency
+        {
+            SrcSubpass = Vk.SubpassExternal,
+            DstSubpass = 0,
