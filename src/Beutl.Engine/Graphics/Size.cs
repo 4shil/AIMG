@@ -1,0 +1,361 @@
+﻿using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
+using System.Numerics;
+using System.Text.Json.Serialization;
+using System.Text.Unicode;
+
+using Beutl.Converters;
+using Beutl.Media;
+using Beutl.Utilities;
+
+namespace Beutl.Graphics;
+
+[JsonConverter(typeof(SizeJsonConverter))]
+[TypeConverter(typeof(SizeConverter))]
+public readonly struct Size(float width, float height)
+    : IEquatable<Size>,
+      IParsable<Size>,
+      ISpanParsable<Size>,
+      ISpanFormattable,
+      IUtf8SpanFormattable,
+      IUtf8SpanParsable<Size>,
+      IEqualityOperators<Size, Size, bool>,
+      IMultiplyOperators<Size, Vector, Size>,
+      IDivisionOperators<Size, Vector, Size>,
+      IDivisionOperators<Size, Size, Vector>,
+      IMultiplyOperators<Size, float, Size>,
+      IDivisionOperators<Size, float, Size>,
+      IAdditionOperators<Size, Size, Size>,
+      ISubtractionOperators<Size, Size, Size>,
+      IAdditionOperators<Size, Thickness, Size>,
+      ISubtractionOperators<Size, Thickness, Size>,
+      ITupleConvertible<Size, float>
+{
+    // Expressions calculate in double, as Time is one.
+    public Size(double width, double height)
+        : this((float)width, (float)height)
+    {
+    }
+
+    public static readonly Size Infinity = new(float.PositiveInfinity, float.PositiveInfinity);
+
+    /// <summary>
+    /// A size representing zero
+    /// </summary>
+    public static readonly Size Empty = new(0, 0);
+
+    public float AspectRatio => Width / Height;
+
+    public float Width { get; } = width;
+
+    public float Height { get; } = height;
+
+    /// <summary>
+    /// Gets a value indicating whether the Width and Height values are zero.
+    /// </summary>
+    public bool IsDefault => (Width == 0) && (Height == 0);
+
+    static int ITupleConvertible<Size, float>.TupleLength => 2;
+
+    public static bool operator ==(Size left, Size right)
+    {
+        return left.Equals(right);
+    }
+
+    public static bool operator !=(Size left, Size right)
+    {
+        return !(left == right);
+    }
+
+    public static Size operator *(Size size, Vector scale)
+    {
+        return new Size(size.Width * scale.X, size.Height * scale.Y);
+    }
+
+    public static Size operator /(Size size, Vector scale)
+    {
+        return new Size(size.Width / scale.X, size.Height / scale.Y);
+    }
+
+    /// <summary>
+    /// Divides a size by another size to produce a scaling factor.
+    /// </summary>
+    /// <param name="left">The first size</param>
+    /// <param name="right">The second size.</param>
+    /// <returns>The scaled size.</returns>
+    public static Vector operator /(Size left, Size right)
+    {
+        return new Vector(left.Width / right.Width, left.Height / right.Height);
+    }
+
+    public static Size operator *(Size size, float scale)
+    {
+        return new Size(size.Width * scale, size.Height * scale);
+    }
+
+    public static Size operator /(Size size, float scale)
+    {
+        return new Size(size.Width / scale, size.Height / scale);
+    }
+
+    public static Size operator +(Size size, Size toAdd)
+    {
+        return new Size(size.Width + toAdd.Width, size.Height + toAdd.Height);
+    }
+
+    public static Size operator -(Size size, Size toSubtract)
+    {
+        return new Size(size.Width - toSubtract.Width, size.Height - toSubtract.Height);
+    }
+
+    /// <summary>
+    /// Adds a Thickness to a Size.
+    /// </summary>
+    /// <param name="size">The size.</param>
+    /// <param name="thickness">The thickness.</param>
+    /// <returns>The size grown by the thickness.</returns>
+    public static Size operator +(Size size, Thickness thickness)
+    {
+        return new Size(
+            size.Width + thickness.Left + thickness.Right,
+            size.Height + thickness.Top + thickness.Bottom);
+    }
+
+    /// <summary>
+    /// Subtracts a Thickness from a Size.
+    /// </summary>
+    /// <param name="size">The size.</param>
+    /// <param name="thickness">The thickness.</param>
+    /// <returns>The size shrunk by the thickness.</returns>
+    public static Size operator -(Size size, Thickness thickness)
+    {
+        return new Size(
+            size.Width - (thickness.Left + thickness.Right),
+            size.Height - (thickness.Top + thickness.Bottom));
+    }
+
+    public static bool TryParse(string? s, out Size size)
+    {
+        return TryParse(s.AsSpan(), out size);
+    }
+
+    public static bool TryParse(ReadOnlySpan<char> s, out Size size)
+    {
+        return TryParse(s, null, out size);
+    }
+
+    public static Size Parse(string s)
+    {
+        return Parse(s.AsSpan());
+    }
+
+    public static Size Parse(ReadOnlySpan<char> s)
+    {
+        return Parse(s, null);
+    }
+
+    public Size Constrain(Size constraint)
+    {
+        return new Size(
+            MathF.Min(Width, constraint.Width),
+            MathF.Min(Height, constraint.Height));
+    }
+
+    /// <summary>
+    /// Deflates the size by a <see cref="Thickness"/>.
+    /// </summary>
+    /// <param name="thickness">The thickness.</param>
+    /// <returns>The deflated size.</returns>
+    /// <remarks>The deflated size cannot be less than 0.</remarks>
+    public Size Deflate(Thickness thickness)
+    {
+        return new Size(
+            MathF.Max(0, Width - thickness.Left - thickness.Right),
+            MathF.Max(0, Height - thickness.Top - thickness.Bottom));
+    }
+
+    /// <summary>
+    /// Deflates the size by a <see cref="Thickness"/>.
+    /// </summary>
+    /// <param name="thickness">The thickness.</param>
+    /// <returns>The deflated size.</returns>
+    /// <remarks>The deflated size cannot be less than 0.</remarks>
+    public Size Deflate(float thickness)
+    {
+        return new Size(
+            MathF.Max(0, Width - (thickness * 2)),
+            MathF.Max(0, Height - (thickness * 2)));
+    }
+
+    /// <summary>
+    /// Returns a boolean indicating whether the size is equal to the other given size (bitwise).
+    /// </summary>
+    /// <param name="other">The other size to test equality against.</param>
+    /// <returns>True if this size is equal to other; False otherwise.</returns>
+    public bool Equals(Size other)
+    {
+        return Width == other.Width &&
+               Height == other.Height;
+    }
+
+    /// <summary>
+    /// Returns a boolean indicating whether the size is equal to the other given size (numerically).
+    /// </summary>
+    /// <param name="other">The other size to test equality against.</param>
+    /// <returns>True if this size is equal to other; False otherwise.</returns>
+    public bool NearlyEquals(Size other)
+    {
+        return MathUtilities.AreClose(Width, other.Width) &&
+               MathUtilities.AreClose(Height, other.Height);
+    }
+
+    public override bool Equals(object? obj)
+    {
+        return obj is Size other && Equals(other);
+    }
+
+    public override int GetHashCode()
+    {
+        return HashCode.Combine(Width, Height);
+    }
+
+    public Size Inflate(Thickness thickness)
+    {
+        return new Size(
+            Width + thickness.Left + thickness.Right,
+            Height + thickness.Top + thickness.Bottom);
+    }
+
+    public Size Inflate(float thickness)
+    {
+        return new Size(
+            Width + (thickness * 2),
+            Height + (thickness * 2));
+    }
+
+    public Size WithWidth(float width)
+    {
+        return new Size(width, Height);
+    }
+
+    public Size WithHeight(float height)
+    {
+        return new Size(Width, height);
+    }
+
+    public PixelSize Ceiling()
+    {
+        return new PixelSize((int)MathF.Ceiling(Width), (int)MathF.Ceiling(Height));
+    }
+
+    public override string ToString()
+    {
+        return FormattableString.Invariant($"{Width}, {Height}");
+    }
+
+    public void Deconstruct(out float width, out float height)
+    {
+        width = Width;
+        height = Height;
+    }
+
+    public static Size Parse(string s, IFormatProvider? provider)
+    {
+        return Parse(s.AsSpan(), provider);
+    }
+
+    public static bool TryParse([NotNullWhen(true)] string? s, IFormatProvider? provider, out Size result)
+    {
+        return TryParse(s.AsSpan(), provider, out result);
+    }
+
+    public static Size Parse(ReadOnlySpan<char> s, IFormatProvider? provider)
+    {
+        using var tokenizer = new RefStringTokenizer(s, provider ?? CultureInfo.InvariantCulture, exceptionMessage: "Invalid Size.");
+        return new Size(
+            tokenizer.ReadSingle(),
+            tokenizer.ReadSingle());
+    }
+
+    public static bool TryParse(ReadOnlySpan<char> s, IFormatProvider? provider, out Size result)
+    {
+        try
+        {
+            result = Parse(s, provider);
+            return true;
+        }
+        catch
+        {
+            result = default;
+            return false;
+        }
+    }
+
+    static void ITupleConvertible<Size, float>.ConvertTo(Size self, Span<float> tuple)
+    {
+        tuple[0] = self.Width;
+        tuple[1] = self.Height;
+    }
+
+    static void ITupleConvertible<Size, float>.ConvertFrom(Span<float> tuple, out Size self)
+    {
+        self = new Size(tuple[0], tuple[1]);
+    }
+
+    public bool TryFormat(Span<char> destination, out int charsWritten, ReadOnlySpan<char> format = default, IFormatProvider? provider = null)
+    {
+        char separator = TokenizerHelper.GetSeparatorFromFormatProvider(provider);
+        return MemoryExtensions.TryWrite(destination, provider, $"{Width}{separator} {Height}", out charsWritten);
+    }
+
+    public string ToString(string? format, IFormatProvider? formatProvider)
+    {
+        char separator = TokenizerHelper.GetSeparatorFromFormatProvider(formatProvider);
+        return string.Create(formatProvider, $"{Width}{separator} {Height}");
+    }
+
+    public bool TryFormat(Span<byte> utf8Destination, out int bytesWritten, ReadOnlySpan<char> format = default, IFormatProvider? provider = null)
+    {
+        char separator = TokenizerHelper.GetSeparatorFromFormatProvider(provider);
+        return Utf8.TryWrite(utf8Destination, provider, $"{Width}{separator} {Height}", out bytesWritten);
+    }
+
+    public static Size Parse(ReadOnlySpan<byte> utf8Text)
+    {
+        return Parse(utf8Text, null);
+    }
+
+    public static bool TryParse(ReadOnlySpan<byte> utf8Text, out Size result)
+    {
+        try
+        {
+            result = Parse(utf8Text, null);
+            return true;
+        }
+        catch
+        {
+            result = default;
+            return false;
+        }
+    }
+
+    public static Size Parse(ReadOnlySpan<byte> utf8Text, IFormatProvider? provider)
+    {
+        return Utf8TextParser.Parse<Size>(utf8Text, provider);
+    }
+
+    public static bool TryParse(ReadOnlySpan<byte> utf8Text, IFormatProvider? provider, out Size result)
+    {
+        try
+        {
+            result = Parse(utf8Text, provider);
+            return true;
+        }
+        catch
+        {
+            result = default;
+            return false;
+        }
+    }
+}
