@@ -1,0 +1,434 @@
+﻿using System.Collections.Concurrent;
+using Silk.NET.Vulkan;
+
+namespace Beutl.Graphics.Backend.Vulkan;
+
+using Image = Silk.NET.Vulkan.Image;
+using Semaphore = Silk.NET.Vulkan.Semaphore;
+
+internal sealed unsafe class VulkanCommandPool : IDisposable
+{
+    private static readonly ScopedObservers<VulkanCommandPoolEvent> s_observers = new();
+    private readonly VulkanDevice _vulkanDevice;
+    private readonly Vk _vk;
+    private readonly Device _device;
+    private readonly Queue _graphicsQueue;
+    private readonly uint _graphicsQueueFamilyIndex;
+    private readonly CommandPool _commandPool;
+    private readonly List<InFlightSubmission> _inFlightSubmissions = [];
+    private readonly List<Action> _recordingReleases = [];
+    // Only the creating thread touches the lists; a release from another thread, such as a finalizer, waits here.
+    private readonly ConcurrentQueue<Action> _foreignReleases = new();
+    private readonly int _ownerThreadId = Environment.CurrentManagedThreadId;
+    private CommandBuffer _recordingCommandBuffer;
+    private Semaphore _submissionSemaphore;
+    // Batches are numbered as they are submitted and complete in that order.
+    private ulong _submittedSerial;
+    private ulong _completedSerial;
+    private bool _isRecording;
+    private IVulkanRenderPassSuspension? _activeRenderPassOwner;
+    private bool _hasPendingSemaphoreSignal;
+    private bool _isCompletingSubmissions;
+    private bool _disposed;
+
+    public VulkanCommandPool(VulkanDevice device)
+    {
+        _vulkanDevice = device;
+        _vk = device.Vk;
+        _device = device.Device;
+        _graphicsQueue = device.GraphicsQueue;
+        _graphicsQueueFamilyIndex = device.GraphicsQueueFamilyIndex;
+
+        _commandPool = CreateCommandPool();
+    }
+
+    internal static IDisposable Observe(Action<VulkanCommandPoolEvent> observer)
+        => s_observers.Observe(observer);
+
+    private CommandPool CreateCommandPool()
+    {
+        var createInfo = new CommandPoolCreateInfo
+        {
+            SType = StructureType.CommandPoolCreateInfo,
+            QueueFamilyIndex = _graphicsQueueFamilyIndex,
+            Flags = CommandPoolCreateFlags.ResetCommandBufferBit |
+                    CommandPoolCreateFlags.TransientBit
+        };
+
+        CommandPool pool;
+        var result = _vk.CreateCommandPool(_device, &createInfo, null, &pool);
+        if (result != Result.Success)
+        {
+            throw new InvalidOperationException($"Failed to create command pool: {result}");
+        }
+
+        return pool;
+    }
+
+    private Fence CreateFence()
+    {
+        var createInfo = new FenceCreateInfo { SType = StructureType.FenceCreateInfo };
+
+        Fence fence;
+        var result = _vk.CreateFence(_device, &createInfo, null, &fence);
+        if (result != Result.Success)
+        {
+            throw new InvalidOperationException($"Failed to create fence: {result}");
+        }
+
+        return fence;
+    }
+
+    private Semaphore CreateSemaphore()
+    {
+        var createInfo = new SemaphoreCreateInfo { SType = StructureType.SemaphoreCreateInfo };
+
+        Semaphore semaphore;
+        var result = _vk.CreateSemaphore(_device, &createInfo, null, &semaphore);
+        if (result != Result.Success)
+        {
+            throw new InvalidOperationException($"Failed to create semaphore: {result}");
+        }
+
+        return semaphore;
+    }
+
+    public void RecordCommands(Action<CommandBuffer> record)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(record);
+        if (_activeRenderPassOwner is { } owner)
+        {
+            RecordAroundTheRenderPassInstance(owner, record);
+            return;
+        }
+
+        record(GetRecordingCommandBuffer());
+    }
+
+    /// <summary>
+    /// Records <paramref name="record"/> onto the claimed batch outside the render pass instance, ending
+    /// that instance first and beginning it again after when one is open.
+    /// </summary>
+    /// <remarks>
+    /// Nothing is suspended when the batch is claimed but the instance is not open yet, or when an outer split
+    /// already suspended it - in both cases the work simply joins the batch in place.
+    /// </remarks>
+    private void RecordAroundTheRenderPassInstance(IVulkanRenderPassSuspension owner, Action<CommandBuffer> record)
+    {
+        if (!owner.TrySuspend())
+        {
+            record(GetRecordingCommandBuffer());
+            return;
+        }
+
+        try
+        {
+            record(GetRecordingCommandBuffer());
+        }
+        finally
+        {
+            owner.Resume();
+        }
+    }
+
+    /// <summary>Rejects a caller that is about to record a render pass while another one owns the batch.</summary>
+    /// <remarks>
+    /// Separate from <see cref="BeginRenderPassScope"/> so a double begin fails before anything is recorded, while
+    /// the batch is claimed only at the command that opens the pass, after the pass's own preparation barriers.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">Another render pass already owns the batch.</exception>
+    public void ThrowIfRenderPassActive()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_activeRenderPassOwner is not null)
+        {
+            throw new InvalidOperationException(
+                "A render pass instance is already recording on this context's command buffer. Vulkan does "
+                + "not allow one render pass inside another, so the active pass must end before the next "
+                + "begins.");
+        }
+    }
+
+    /// <summary>
+    /// Claims the recording batch for one render pass instance, during which transfers and barriers cannot
+    /// join it.
+    /// </summary>
+    /// <param name="owner">The render pass claiming the batch.</param>
+    /// <remarks>
+    /// Every pass on this context shares one command buffer, so a second pass is rejected here instead of reaching
+    /// <c>vkCmdBeginRenderPass</c>, where it would invalidate the buffer the first pass is still recording into.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">Another render pass already owns the batch.</exception>
+    public void BeginRenderPassScope(IVulkanRenderPassSuspension owner)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        ThrowIfRenderPassActive();
+        _activeRenderPassOwner = owner;
+    }
+
+    /// <summary>Releases the recording batch claimed by <paramref name="owner"/>.</summary>
+    /// <exception cref="InvalidOperationException"><paramref name="owner"/> does not own the batch.</exception>
+    public void EndRenderPassScope(IVulkanRenderPassSuspension owner)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        if (!ReferenceEquals(_activeRenderPassOwner, owner))
+        {
+            throw new InvalidOperationException(
+                "Only the render pass that claimed this context's command buffer can release it.");
+        }
+
+        _activeRenderPassOwner = null;
+    }
+
+    /// <summary>
+    /// Records, submits, and waits for an isolated one-shot command buffer without consuming the
+    /// open recording batch or retiring its deferred releases.
+    /// </summary>
+    /// <remarks>
+    /// For Vulkan callbacks whose caller uses the resource as soon as they return. Queue order runs it after
+    /// earlier submissions and before the still-open recording batch.
+    /// </remarks>
+    public void SubmitIsolatedCommands(Action<CommandBuffer> record)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(record);
+
+        var allocInfo = new CommandBufferAllocateInfo
+        {
+            SType = StructureType.CommandBufferAllocateInfo,
+            CommandPool = _commandPool,
+            Level = CommandBufferLevel.Primary,
+            CommandBufferCount = 1,
+        };
+
+        CommandBuffer commandBuffer = default;
+        Fence fence = default;
+        bool commandBufferAllocated = false;
+        try
+        {
+            Result result = _vk.AllocateCommandBuffers(_device, &allocInfo, &commandBuffer);
+            if (result != Result.Success)
+            {
+                throw new InvalidOperationException(
+                    $"Failed to allocate an isolated command buffer: {result}");
+            }
+            commandBufferAllocated = true;
+
+            var beginInfo = new CommandBufferBeginInfo
+            {
+                SType = StructureType.CommandBufferBeginInfo,
+                Flags = CommandBufferUsageFlags.OneTimeSubmitBit,
+            };
+            result = _vk.BeginCommandBuffer(commandBuffer, &beginInfo);
+            if (result != Result.Success)
+            {
+                throw new InvalidOperationException(
+                    $"Failed to begin an isolated command buffer: {result}");
+            }
+
+            record(commandBuffer);
+
+            result = _vk.EndCommandBuffer(commandBuffer);
+            if (result != Result.Success)
+            {
+                throw new InvalidOperationException(
+                    $"Failed to end an isolated command buffer: {result}");
+            }
+
+            fence = CreateFence();
+            var submitInfo = new SubmitInfo
+            {
+                SType = StructureType.SubmitInfo,
+                CommandBufferCount = 1,
+                PCommandBuffers = &commandBuffer,
+            };
+            result = _vk.QueueSubmit(_graphicsQueue, 1, &submitInfo, fence);
+            if (result != Result.Success)
+            {
+                throw new InvalidOperationException(
+                    $"Failed to submit an isolated command buffer: {result}");
+            }
+            RecordEvent(VulkanCommandPoolEvent.Submission);
+
+            result = _vk.WaitForFences(_device, 1, &fence, Vk.True, ulong.MaxValue);
+            if (result != Result.Success)
+            {
+                throw new InvalidOperationException(
+                    $"Failed to wait for an isolated command buffer: {result}");
+            }
+            RecordEvent(VulkanCommandPoolEvent.FenceWait);
+        }
+        finally
+        {
+            if (fence.Handle != 0)
+            {
+                _vk.DestroyFence(_device, fence, null);
+            }
+            if (commandBufferAllocated)
+            {
+                _vk.FreeCommandBuffers(_device, _commandPool, 1, &commandBuffer);
+            }
+        }
+    }
+
+    public CommandBuffer GetRecordingCommandBuffer()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        CollectCompletedSubmissions();
+
+        if (_isRecording)
+            return _recordingCommandBuffer;
+
+        var allocInfo = new CommandBufferAllocateInfo
+        {
+            SType = StructureType.CommandBufferAllocateInfo,
+            CommandPool = _commandPool,
+            Level = CommandBufferLevel.Primary,
+            CommandBufferCount = 1
+        };
+
+        CommandBuffer commandBuffer;
+        var result = _vk.AllocateCommandBuffers(_device, &allocInfo, &commandBuffer);
+        if (result != Result.Success)
+        {
+            throw new InvalidOperationException($"Failed to allocate command buffer: {result}");
+        }
+        _recordingCommandBuffer = commandBuffer;
+
+        var beginInfo = new CommandBufferBeginInfo
+        {
+            SType = StructureType.CommandBufferBeginInfo,
+            Flags = CommandBufferUsageFlags.OneTimeSubmitBit
+        };
+
+        result = _vk.BeginCommandBuffer(_recordingCommandBuffer, &beginInfo);
+        if (result != Result.Success)
+        {
+            _vk.FreeCommandBuffers(_device, _commandPool, 1, &commandBuffer);
+            _recordingCommandBuffer = default;
+            throw new InvalidOperationException($"Failed to begin command buffer: {result}");
+        }
+
+        _isRecording = true;
+        return _recordingCommandBuffer;
+    }
+
+    /// <summary>Submits the recording batch and, when asked, waits for everything in flight.</summary>
+    /// <remarks>
+    /// A waiting caller is owed work recorded during an open render pass too, such as a readback's copy, so the
+    /// instance is ended, the batch submitted, and the instance begun again on the next one.
+    /// </remarks>
+    public void Flush(bool waitForCompletion)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        Flush(waitForCompletion, signal: null);
+    }
+
+    /// <summary>Submits the recording batch, empty if nothing was recorded, and signals <paramref name="value"/> once it completes.</summary>
+    /// <remarks>
+    /// The signal also covers every earlier batch, so the value means all work recorded so far has finished.
+    /// </remarks>
+    public void SubmitSignalingTimeline(Semaphore timeline, ulong value)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        Flush(waitForCompletion: false, new TimelineSignal(timeline, value));
+    }
+
+    private void Flush(bool waitForCompletion, TimelineSignal? signal)
+    {
+        IVulkanRenderPassSuspension? owner = _activeRenderPassOwner;
+        bool suspended = owner is not null && owner.TrySuspend();
+        try
+        {
+            if (signal is not null)
+                GetRecordingCommandBuffer();
+
+            SubmitRecordingCommandBuffer(signal);
+
+            if (waitForCompletion)
+            {
+                WaitForInFlightSubmissions();
+            }
+            else
+            {
+                CollectCompletedSubmissions();
+            }
+        }
+        finally
+        {
+            if (suspended)
+                owner!.Resume();
+        }
+    }
+
+    /// <summary>The serial whose completion covers every command recorded or submitted so far.</summary>
+    /// <remarks>A batch that fails to submit never runs, and the next batch takes its serial.</remarks>
+    public ulong PendingSerial => _isRecording ? _submittedSerial + 1 : _submittedSerial;
+
+    /// <summary>Collects finished submissions and gives the serial of the last one that completed.</summary>
+    public ulong CollectCompletedSerial()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        CollectCompletedSubmissions();
+        return _completedSerial;
+    }
+
+    public void DeferRelease(Action release)
+    {
+        ArgumentNullException.ThrowIfNull(release);
+
+        // The device outlives this pool during context teardown, so a release arriving after Dispose
+        // still owns live Vulkan objects and has to run. Once the device is destroyed those objects
+        // went with it, and the destroy calls would target a dangling VkDevice.
+        if (_vulkanDevice.IsDisposed)
+            return;
+
+        if (_disposed)
+        {
+            release();
+            return;
+        }
+
+        if (Environment.CurrentManagedThreadId != _ownerThreadId)
+        {
+            _foreignReleases.Enqueue(release);
+            return;
+        }
+
+        CollectCompletedSubmissions();
+        Retire(release);
+    }
+
+    private void Retire(Action release)
+    {
+        if (_isRecording)
+        {
+            _recordingReleases.Add(release);
+        }
+        else if (_inFlightSubmissions.Count > 0)
+        {
+            _inFlightSubmissions[^1].Releases.Add(release);
+        }
+        else
+        {
+            release();
+        }
+    }
+
+    private void AdoptForeignReleases()
+    {
+        while (_foreignReleases.TryDequeue(out Action? release))
+            Retire(release);
+    }
+
+    private void SubmitRecordingCommandBuffer(TimelineSignal? timelineSignal = null)
+    {
+        if (!_isRecording)
+            return;
+
+        CommandBuffer commandBuffer = _recordingCommandBuffer;
+        Action[] releases = [.. _recordingReleases];
+        _recordingCommandBuffer = default;
+        _recordingReleases.Clear();
+        _isRecording = false;
