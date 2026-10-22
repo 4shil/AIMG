@@ -1,0 +1,98 @@
+﻿using System;
+using SkiaSharp;
+
+namespace Beutl.Graphics.Backend;
+
+/// <summary>
+/// Interface for 2D texture abstraction.
+/// </summary>
+public interface ITexture2D : IDisposable
+{
+    /// <summary>
+    /// Gets the width of the texture.
+    /// </summary>
+    int Width { get; }
+
+    /// <summary>
+    /// Gets the height of the texture.
+    /// </summary>
+    int Height { get; }
+
+    /// <summary>
+    /// Gets the format of the texture.
+    /// </summary>
+    TextureFormat Format { get; }
+
+    /// <summary>
+    /// Gets the number of samples per pixel in the texture.
+    /// </summary>
+    int SampleCount => 1;
+
+    /// <summary>
+    /// Gets the native handle of the texture (Vulkan Image handle).
+    /// </summary>
+    IntPtr NativeHandle { get; }
+
+    /// <summary>
+    /// Gets the native view handle of the texture (Vulkan ImageView handle).
+    /// </summary>
+    IntPtr NativeViewHandle { get; }
+
+    /// <summary>
+    /// Uploads pixel data to the texture.
+    /// </summary>
+    /// <param name="data">The pixel data to upload.</param>
+    void Upload(ReadOnlySpan<byte> data);
+
+    /// <summary>
+    /// Downloads pixel data from the texture to a byte array.
+    /// </summary>
+    /// <returns>The pixel data.</returns>
+    byte[] DownloadPixels();
+
+    /// <summary>
+    /// Creates a SkiaSharp surface that can render to this texture.
+    /// </summary>
+    /// <remarks>
+    /// Call <see cref="PrepareForSkiaRendering"/> or <see cref="PrepareForSkiaSampling"/> before using
+    /// the returned surface, so preceding backend work is submitted first. The Vulkan implementation
+    /// retains the mutable image state shared with Skia and updates it after backend transitions;
+    /// wrapping alone does not submit a pending backend batch.
+    /// </remarks>
+    /// <returns>A SkiaSharp surface.</returns>
+    SKSurface CreateSkiaSurface();
+
+    /// <summary>
+    /// Prepares the texture for rendering (transitions to color attachment layout).
+    /// </summary>
+    void PrepareForRender();
+
+    /// <summary>
+    /// Prepares the texture for sampling (transitions to shader read-only layout).
+    /// </summary>
+    void PrepareForSampling();
+
+    /// <summary>
+    /// Gets whether the associated Skia surface owns pending work that the caller must flush
+    /// before returning the texture to backend interop.
+    /// </summary>
+    bool RequiresSkiaFlushForBackendInterop { get; }
+
+    /// <summary>
+    /// Prepares the texture to be rendered through the Skia surface returned by
+    /// <see cref="CreateSkiaSurface"/> by submitting preceding backend access and establishing
+    /// the visibility and ordering required by Skia.
+    /// </summary>
+    void PrepareForSkiaRendering();
+
+    /// <summary>
+    /// Prepares the texture to be sampled by Skia by submitting preceding backend access and
+    /// establishing the visibility and ordering required by the associated Skia surface.
+    /// </summary>
+    /// <param name="requireCompletion">
+    /// Whether the method must wait for backend work to complete before returning. A value of
+    /// <see langword="false"/> permits asynchronous submission, but an implementation may still
+    /// wait when its backend cannot express the hand-off with GPU synchronization primitives.
+    /// </param>
+    void PrepareForSkiaSampling(bool requireCompletion);
+}
