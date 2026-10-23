@@ -1,0 +1,232 @@
+﻿using System.Reactive;
+using Beutl.Graphics.Shaders;
+using Beutl.Media;
+using SkiaSharp;
+
+namespace Beutl.Graphics.Effects;
+
+public sealed partial class FilterEffectContext
+{
+    public void DropShadowOnly(Point position, Size sigma, Color color)
+    {
+        AppendDirectSkiaFilter(
+            data: (position, sigma, color),
+            factory: static (t, input) => SKImageFilter.CreateDropShadowOnly(t.position.X, t.position.Y,
+                t.sigma.Width, t.sigma.Height, t.color.ToSKColor(), input),
+            transformBounds: static (t, bounds) => bounds
+                .Translate(t.position)
+                .Inflate(BlurExtent(t.sigma)),
+            transformSamplingBounds: static (t, region) => region
+                .Translate(-t.position)
+                .Inflate(BlurExtent(t.sigma)));
+    }
+
+    public void DropShadow(Point position, Size sigma, Color color)
+    {
+        AppendDirectSkiaFilter(
+            data: (position, sigma, color),
+            factory: static (t, input) => SKImageFilter.CreateDropShadow(t.position.X, t.position.Y, t.sigma.Width,
+                t.sigma.Height, t.color.ToSKColor(), input),
+            transformBounds: static (t, bounds) => bounds.Union(bounds
+                .Translate(t.position)
+                .Inflate(BlurExtent(t.sigma))),
+            transformSamplingBounds: static (t, region) => region.Union(region
+                .Translate(-t.position)
+                .Inflate(BlurExtent(t.sigma))),
+            keepsPlacement: true);
+    }
+
+    public void Blur(Size sigma)
+    {
+        if (sigma.Width < 0)
+            sigma = sigma.WithWidth(0);
+        if (sigma.Height < 0)
+            sigma = sigma.WithHeight(0);
+
+        AppendDirectSkiaFilter(
+            data: sigma,
+            factory: static (sigma, input) =>
+            {
+                if (sigma.Width == 0 && sigma.Height == 0)
+                    return null;
+
+                return SKImageFilter.CreateBlur(sigma.Width, sigma.Height, input);
+            },
+            transformBounds: static (sigma, bounds) =>
+                bounds.Inflate(BlurExtent(sigma)),
+            transformSamplingBounds: static (sigma, region) =>
+                region.Inflate(BlurExtent(sigma)),
+            keepsPlacement: true);
+    }
+
+    /// <summary>How far a Gaussian blur reaches past its input: three sigmas, beyond which the kernel is negligible.</summary>
+    private static Thickness BlurExtent(Size sigma) => new(sigma.Width * 3, sigma.Height * 3);
+
+    // https://github.com/Shopify/react-native-skia/blob/c7740e30234e6b0a49721ab954c4a848e42d7edb/package/src/dom/nodes/paint/ImageFilters.ts#L25
+    public void InnerShadow(Point position, Size sigma, Color color)
+        => InnerShadowCore(position, sigma, color, Graphics.BlendMode.DstATop);
+
+    public void InnerShadowOnly(Point position, Size sigma, Color color)
+        => InnerShadowCore(position, sigma, color, Graphics.BlendMode.DstIn);
+
+    private void InnerShadowCore(Point position, Size sigma, Color color, Graphics.BlendMode blendMode)
+    {
+        CustomEffect(
+            data: (position, sigma, color, blendMode),
+            action: (data, context) =>
+            {
+                for (int i = 0; i < context.Targets.Count; i++)
+                {
+                    var target = context.Targets[i];
+                    if (target.RenderTarget is not null)
+                    {
+                        EffectTarget newTarget = context.CreateTarget(target.Bounds, target);
+                        if (newTarget.IsEmpty)
+                        {
+                            newTarget.Dispose();
+                            continue;
+                        }
+
+                        using (ImmediateCanvas canvas = context.Open(newTarget))
+                        // Source point-blits and sigma/offset are device-px; composite in device space.
+                        using (canvas.PushDeviceSpace())
+                        {
+                            canvas.Clear();
+                            // Read density from the target (may be clamped), not context.WorkingScale.
+                            float w = newTarget.Placement.Scale.Value;
+                            using var blur = SKImageFilter.CreateBlur(data.sigma.Width * w, data.sigma.Height * w);
+                            using var blend = SKColorFilter.CreateBlendMode(data.color.ToSKColor(), SKBlendMode.SrcOut);
+                            using var filter = SKImageFilter.CreateColorFilter(blend, blur);
+                            using var paint = new SKPaint { ImageFilter = filter };
+
+                            using (canvas.PushPaint(paint))
+                            {
+                                canvas.DrawRenderTarget(target.RenderTarget, new Point(data.position.X * w, data.position.Y * w));
+                            }
+
+                            using (canvas.PushBlendMode(data.blendMode))
+                            {
+                                canvas.DrawRenderTarget(target.RenderTarget, default);
+                            }
+                        }
+
+                        newTarget.ContentBounds = target.ContentBounds;
+                        context.Targets[i] = newTarget;
+                    }
+                }
+            },
+            transformBounds: (_, bounds) => bounds,
+            // The content is copied pixel for pixel and the shadow drawn from it, so it stays where it is.
+            options: CustomFilterEffectOptions.KeepsPlacement);
+    }
+
+    public void Transform(Matrix matrix, BitmapInterpolationMode bitmapInterpolationMode)
+    {
+        // No sampling footprint: the resampling apron is a device-pixel quantity, and the density the
+        // segment finally runs at is unknown here, so no logical margin can bound it.
+        AppendDirectSkiaFilter(
+            (matrix, bitmapInterpolationMode),
+            (data, input) => SKImageFilter.CreateMatrix(data.matrix.ToSKMatrix(),
+                data.bitmapInterpolationMode.ToSKSamplingOptions(), input),
+            (data, rect) => rect.TransformToAABB(data.matrix));
+    }
+
+    /// <summary>
+    /// Appends a Skia matrix image filter whose matrix is resolved from the execution-time target
+    /// bounds via <paramref name="matrixFactory"/> when the input bounds are symbolic.
+    /// </summary>
+    /// <remarks>
+    /// When <see cref="Bounds"/> is concrete the matrix is resolved from it immediately, matching
+    /// <see cref="Transform(Matrix, BitmapInterpolationMode)"/>. When it is
+    /// <see cref="Rect.Invalid"/> (symbolic owning-domain input) the recorded item stays unresolved:
+    /// each activation resolves one matrix from its own combined execution-time target bounds and
+    /// maps every target of that activation with it.
+    /// </remarks>
+    public void Transform<T>(T data, Func<T, Rect, Matrix> matrixFactory,
+        BitmapInterpolationMode bitmapInterpolationMode)
+        where T : IEquatable<T>
+    {
+        ArgumentNullException.ThrowIfNull(matrixFactory);
+        if (!_bounds.IsInvalid)
+        {
+            Transform(matrixFactory(data, _bounds), bitmapInterpolationMode);
+            return;
+        }
+
+        AppendDescription(new FEItem_SkiaDeferredMatrix<T>(data, matrixFactory, bitmapInterpolationMode));
+    }
+
+    public void MatrixConvolution(
+        PixelSize kernelSize,
+        float[] kernel,
+        float gain,
+        float bias,
+        PixelPoint kernelOffset,
+        GradientSpreadMethod spreadMethod,
+        bool convolveAlpha)
+    {
+        // No sampling footprint: the spread method resolves against the extent of whatever input it is
+        // given, so a cropped input would change the result inside the requested region.
+        AppendDirectSkiaFilter(
+            (kernelSize, kernel, gain, bias, kernelOffset, spreadMethod, convolveAlpha),
+            (data, input) => SKImageFilter.CreateMatrixConvolution(
+                data.kernelSize.ToSKSizeI(),
+                data.kernel,
+                data.gain,
+                data.bias,
+                data.kernelOffset.ToSKPointI(),
+                data.spreadMethod.ToSKShaderTileMode(),
+                data.convolveAlpha,
+                input),
+            (data, rect) =>
+            {
+                int w = data.kernelSize.Width - 1;
+                int h = data.kernelSize.Height - 1;
+
+                return rect.Inflate(new Thickness(
+                    w - data.kernelOffset.X,
+                    h - data.kernelOffset.Y,
+                    data.kernelOffset.X,
+                    data.kernelOffset.Y));
+            });
+    }
+
+    public void Erode(float radiusX, float radiusY)
+    {
+        if (!TryClampMorphologyRadius(ref radiusX, ref radiusY))
+            return;
+
+        AppendDirectSkiaFilter(
+            (radiusX, radiusY),
+            (data, input) => SKImageFilter.CreateErode(data.radiusX, data.radiusY, input),
+            (data, rect) => rect,
+            // Erode shrinks its declared output but still reads the whole radius neighbourhood.
+            (data, region) => region.Inflate(new Thickness(data.radiusX, data.radiusY)),
+            keepsPlacement: true);
+    }
+
+    public void Dilate(float radiusX, float radiusY)
+    {
+        if (!TryClampMorphologyRadius(ref radiusX, ref radiusY))
+            return;
+
+        AppendDirectSkiaFilter(
+            (radiusX, radiusY),
+            (data, input) => SKImageFilter.CreateDilate(data.radiusX, data.radiusY, input),
+            (data, rect) => rect.Inflate(new Thickness(data.radiusX, data.radiusY)),
+            (data, region) => region.Inflate(new Thickness(data.radiusX, data.radiusY)),
+            keepsPlacement: true);
+    }
+
+    // Skia rejects a negative morphology radius, so it degrades to a pass-through. The all-zero
+    // case records no stage rather than an identity one because a degenerate stage still re-grids
+    // the content through an intermediate and shifts antialiased edges.
+    private static bool TryClampMorphologyRadius(ref float radiusX, ref float radiusY)
+    {
+        radiusX = MathF.Max(radiusX, 0);
+        radiusY = MathF.Max(radiusY, 0);
+        return radiusX != 0 || radiusY != 0;
+    }
+
+    /// <summary>
+    /// Keeps the part of the output inside <paramref name="rect"/> and fills the rest according to
