@@ -1,0 +1,60 @@
+﻿using Beutl.Media;
+
+namespace Beutl.Graphics.Rendering.Cache;
+
+internal sealed record RenderNodeCachedValue
+{
+    public RenderNodeCachedValue(
+        RenderTarget target,
+        Rect bounds,
+        EffectiveScale effectiveScale,
+        PixelRect deviceBounds,
+        Vector deviceGridOffset = default)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        if (!RenderRectValidation.IsFiniteNonNegative(bounds))
+            throw new ArgumentException("Cached value bounds must be finite and non-negative.", nameof(bounds));
+        if (effectiveScale.IsUnbounded)
+            throw new ArgumentException("A cached value requires a concrete density.", nameof(effectiveScale));
+        if (deviceBounds.Width < 0 || deviceBounds.Height < 0)
+            throw new ArgumentException("Cached value device bounds cannot have negative dimensions.", nameof(deviceBounds));
+        if (deviceBounds.Size != new PixelSize(target.Width, target.Height))
+        {
+            throw new ArgumentException(
+                "Cached value device bounds must match the backing target size.",
+                nameof(deviceBounds));
+        }
+        PixelRect semanticDeviceBounds = PixelRect.FromRect(
+            bounds.Translate(deviceGridOffset),
+            effectiveScale.Value);
+        if (!DeviceBoundsValidation.Covers(deviceBounds, semanticDeviceBounds))
+        {
+            throw new ArgumentException(
+                "Cached value device bounds must contain its semantic bounds.",
+                nameof(deviceBounds));
+        }
+
+        Target = target;
+        Bounds = bounds;
+        CompleteBounds = bounds;
+        EffectiveScale = effectiveScale;
+        DeviceBounds = deviceBounds;
+        DeviceGridOffset = deviceGridOffset;
+    }
+
+    public RenderTarget Target { get; }
+
+    public Rect Bounds { get; }
+
+    public Rect CompleteBounds { get; init; }
+
+    public TextPartTag? TextPart { get; init; }
+
+    public RenderDepthSnapshot? Depth { get; init; }
+
+    public EffectiveScale EffectiveScale { get; }
+
+    public PixelRect DeviceBounds { get; }
+
+    public Vector DeviceGridOffset { get; }
+}

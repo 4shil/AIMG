@@ -1,0 +1,155 @@
+﻿using System.Runtime.InteropServices;
+using Beutl.Graphics.Rendering.Requests;
+using Beutl.Media;
+using Microsoft.Extensions.Logging;
+
+namespace Beutl.Graphics.Rendering.Cache;
+
+/// <summary>Stores reusable render outputs for one render node.</summary>
+/// <remarks>
+/// Cache access is serialized by the owning render lifetime and render thread.
+/// This type does not provide independent synchronization and must not be accessed concurrently.
+/// </remarks>
+internal sealed class RenderNodeCache(RenderNode node) : IDisposable
+{
+    private readonly WeakReference<RenderNode> _node = new(node);
+    private CacheStorage _storage = CacheStorage.Empty;
+
+    internal const int StableRequestCount = 3;
+
+    private int _successfulStableRequests;
+
+    // Test seam: only tests read this.
+    internal bool IsCached => _storage.Identity is not null || _storage.Values.Length != 0;
+
+    internal bool IsDisposed { get; private set; }
+
+    internal bool CanCapture => _successfulStableRequests >= StableRequestCount;
+
+    internal void RecordSuccessfulStableRequest()
+    {
+        if (!IsDisposed && _successfulStableRequests < StableRequestCount)
+            _successfulStableRequests++;
+    }
+
+    internal void Reset()
+    {
+        if (IsDisposed)
+            return;
+
+        _successfulStableRequests = 0;
+        InvalidateStorage();
+    }
+
+    private void InvalidateStorage()
+    {
+        CacheStorage previous = DetachStorage();
+        if (previous.Identity is not null || previous.Values.Length != 0)
+        {
+            RenderNodeCacheHelper._logger.LogInformation("Invalidating Cache for {Node}",
+                _node.TryGetTarget(out RenderNode? node) ? node : null);
+        }
+
+        DisposeStorage(previous);
+    }
+
+    public void Dispose()
+    {
+        if (IsDisposed)
+            return;
+
+        IsDisposed = true;
+        DisposeStorage(DetachStorage());
+    }
+
+    internal bool TryGetCachedOutput(
+        RenderOutputCacheIdentity identity,
+        out RenderNodeCachedOutput? output)
+    {
+        ArgumentNullException.ThrowIfNull(identity);
+        if (IsDisposed || _storage.Identity is null || !_storage.Identity.Equals(identity))
+        {
+            output = null;
+            return false;
+        }
+
+        output = new RenderNodeCachedOutput(_storage.Values);
+        return true;
+    }
+
+    internal static IReadOnlyList<Exception> PublishAtomically(
+        IReadOnlyList<RenderNodeCachePublication> publications)
+    {
+        ArgumentNullException.ThrowIfNull(publications);
+        if (publications.Count == 0)
+            return [];
+
+        var seen = new HashSet<RenderNodeCache>(ReferenceEqualityComparer.Instance);
+        var prepared = new (RenderNodeCache Cache, CacheStorage Storage)[publications.Count];
+        for (int index = 0; index < publications.Count; index++)
+        {
+            RenderNodeCachePublication publication = publications[index]
+                ?? throw new ArgumentException("A cache-publication batch cannot contain null entries.", nameof(publications));
+            RenderNodeCache cache = publication.Cache;
+            ObjectDisposedException.ThrowIf(cache.IsDisposed, cache);
+            if (!seen.Add(cache))
+            {
+                throw new InvalidOperationException(
+                    "One atomic cache-publication batch cannot replace the same node cache twice.");
+            }
+
+            RenderNodeCachedValue[] values = publication.Values.ToArray();
+            foreach (RenderNodeCachedValue value in values)
+            {
+                ArgumentNullException.ThrowIfNull(value);
+                ObjectDisposedException.ThrowIf(value.Target.IsDisposed, value.Target);
+            }
+
+            prepared[index] = (cache, new CacheStorage(publication.Identity, values));
+        }
+
+        var previous = new CacheStorage[prepared.Length];
+        for (int index = 0; index < prepared.Length; index++)
+            previous[index] = prepared[index].Cache._storage;
+
+        // Validation and allocation are complete. These reference assignments are the
+        // publication commit point and cannot invoke user cleanup code or partially fail.
+        foreach ((RenderNodeCache cache, CacheStorage storage) in prepared)
+            cache._storage = storage;
+
+        try
+        {
+            for (int index = previous.Length - 1; index >= 0; index--)
+                DisposeStorage(previous[index]);
+        }
+        catch (Exception ex)
+        {
+            return [ex];
+        }
+
+        return [];
+    }
+
+    private CacheStorage DetachStorage()
+    {
+        CacheStorage result = _storage;
+        _storage = CacheStorage.Empty;
+        return result;
+    }
+
+    private static void DisposeStorage(CacheStorage storage)
+    {
+        for (int index = storage.Values.Length - 1; index >= 0; index--)
+        {
+            storage.Values[index].Depth?.Dispose();
+            storage.Values[index].Target.Dispose();
+        }
+    }
+
+    private sealed record CacheStorage(
+        RenderOutputCacheIdentity? Identity,
+        RenderNodeCachedValue[] Values)
+    {
+        public static CacheStorage Empty { get; } = new(null, []);
+    }
+}
