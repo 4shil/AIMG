@@ -1,0 +1,17 @@
+﻿using Beutl.Configuration;
+
+namespace Beutl.Graphics.Rendering.Cache;
+
+public record RenderCacheOptions(bool IsEnabled, RenderCacheRules Rules)
+{
+    public static readonly RenderCacheOptions Disabled = new(false, RenderCacheRules.Default);
+    public static readonly RenderCacheOptions Enabled = new(true, RenderCacheRules.Default);
+    public static readonly RenderCacheOptions Default = Disabled;
+
+    public static RenderCacheOptions CreateFromConfiguration(EditorConfig config)
+    {
+        return new RenderCacheOptions(
+            config.IsNodeCacheEnabled.Value,
+            RenderCacheRules.Create(config.NodeCacheMaxPixels.Value, config.NodeCacheMinPixels.Value));
+    }
+}
