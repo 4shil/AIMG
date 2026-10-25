@@ -1,0 +1,523 @@
+﻿using System.Collections.Immutable;
+using System.Runtime.ExceptionServices;
+using Beutl.Graphics.Effects;
+using Beutl.Graphics.Rendering.Cache;
+using Beutl.Graphics.Shaders;
+using Beutl.Media;
+using SkiaSharp;
+
+namespace Beutl.Graphics.Rendering.Requests;
+
+internal sealed partial class RenderRequestExecutor
+{
+    private sealed partial class RenderRequestExecutionState
+    {
+        private void ExecuteTargetCommand(
+            RenderFragmentReference fragment,
+            ImmediateCanvas destination)
+        {
+            var payload = (TargetCommandRenderFragmentPayload)fragment.Payload!;
+            TargetCommandDescription description = payload.Description;
+            var values = new EffectRenderValues();
+            var inputReadbacks = new List<bool>();
+            var inputRanges = new List<RenderExecutionInputRange>(fragment.Inputs.Length);
+            for (int inputIndex = 0; inputIndex < fragment.Inputs.Length; inputIndex++)
+            {
+                IReadOnlyList<MaterializedRenderValue> inputValues = Materialize(
+                    fragment.Inputs[inputIndex],
+                    destination);
+                RenderInputReadback readback = payload.InputReadbacks[inputIndex];
+                readback.ValidateRuntimeCount(
+                    fragment.Inputs[inputIndex].ValueCardinality,
+                    inputValues.Count);
+                inputRanges.Add(new RenderExecutionInputRange(values.Count, inputValues.Count));
+                values.Append(inputValues);
+                for (int valueIndex = 0; valueIndex < inputValues.Count; valueIndex++)
+                    inputReadbacks.Add(readback.RequiresValue(valueIndex));
+            }
+
+            var images = new List<SurfaceSnapshot.Lease>(values.Count);
+            Bitmap? targetSnapshot = null;
+            RenderExecutionSessionToken token = CreateExecutionSessionToken();
+            try
+            {
+                token.RunAndComplete(
+                    () =>
+                    {
+                        List<RenderExecutionInput> inputs = CreateTargetCommandExecutionInputs(
+                            token,
+                            values,
+                            inputReadbacks,
+                            images);
+                        Rect affectedBounds = ResolveTargetRegion(
+                            description.AffectedRegion,
+                            fragment,
+                            destination);
+                        Rect requiredRegion = ResolveTargetAccessRequirement(fragment, affectedBounds);
+                        if (description.Access == TargetAccess.Readback
+                            && (requiredRegion.Width == 0 || requiredRegion.Height == 0))
+                        {
+                            // A readback-only root has no pixel-writing output requirement, but its
+                            // authored callback still consumes the immutable preceding target token.
+                            requiredRegion = affectedBounds;
+                        }
+                        CallbackCanvasCapability capability = description.AffectedRegion.Kind switch
+                        {
+                            TargetRegionKind.Empty => CallbackCanvasCapability.TargetCommandEmpty,
+                            TargetRegionKind.Region => CallbackCanvasCapability.TargetCommandRegion,
+                            TargetRegionKind.Full => CallbackCanvasCapability.TargetCommandFull,
+                            _ => throw new InvalidOperationException("The target-command region is uninitialized."),
+                        };
+                        RenderCallbackCanvas callbackCanvas = RenderCallbackCanvas.CreateTargetAttached(
+                            token,
+                            requiredRegion,
+                            destination,
+                            capability);
+                        var session = new TargetCommandSession(
+                            inputs,
+                            inputRanges,
+                            affectedBounds,
+                            _options.Intent,
+                            _options.Purpose,
+                            callbackCanvas,
+                            description.Resources,
+                            description.Access == TargetAccess.Readback
+                                ? () => TakeTargetSnapshot(ref targetSnapshot)
+                                : null,
+                            (program, policy) => ExecuteTargetFilterEffects(
+                                fragment, program, policy, values, inputRanges, destination, requiredRegion));
+                        if (description.Access == TargetAccess.Readback)
+                        {
+                            RecordSynchronization();
+                            targetSnapshot = SnapshotTarget(destination, requiredRegion);
+                        }
+                        description.Execute(session);
+                        session.ValidateCompletion();
+                    });
+            }
+            finally
+            {
+                targetSnapshot?.Dispose();
+                foreach (SurfaceSnapshot.Lease snapshot in images)
+                    snapshot.Dispose();
+                foreach (RenderFragmentReference input in fragment.Inputs)
+                    CompleteFragmentUse(input);
+            }
+        }
+
+        private void ExecuteRawTargetCommand(
+            RenderFragmentReference fragment,
+            ImmediateCanvas destination)
+        {
+            RawTargetCommandDescription description =
+                ((RawTargetCommandRenderFragmentPayload)fragment.Payload!).Description;
+            using ImmediateCanvas view = destination.CreateExecutionView();
+            RenderExecutionSessionToken token = CreateExecutionSessionToken();
+            token.RunAndComplete(
+                () =>
+                {
+                    token.UseRawCanvas(
+                        view,
+                        canvas =>
+                        {
+                            description.Execute(new RawTargetCommandSession(
+                                token,
+                                canvas,
+                                _options.Intent,
+                                _options.Purpose,
+                                description.Resources));
+                        });
+                });
+        }
+
+        private void ExecuteTargetScope(
+            RenderFragmentReference fragment,
+            ImmediateCanvas destination,
+            EffectiveScale callerScale,
+            MaterializedRenderValue? part = null)
+        {
+            TargetScopeDescription description =
+                ((TargetScopeRenderFragmentPayload)fragment.Payload!).Description;
+            RenderFragmentReference input = fragment.Inputs.Single();
+            // Only a scope whose transform lives in the input's own coordinates carries the caller's demand
+            // back through its scale contract; an ambient-target scope already has that scale in the
+            // destination matrix. This mirrors the demand resolver's replay-input step.
+            EffectiveScale inputCallerScale =
+                description.TransformSpace == RenderScopeTransformSpace.InputLogical
+                    ? ResolveScopeInputCallerScale(description.Scale, callerScale)
+                    : callerScale;
+            RenderExecutionSessionToken token = CreateExecutionSessionToken();
+            token.RunAndComplete(
+                (State: this, Fragment: fragment, Destination: destination, Token: token,
+                    InputScale: inputCallerScale, Part: part),
+                static s => s.State.RunTargetScope(s.Fragment, s.Destination, s.Token, s.InputScale, s.Part));
+        }
+
+        // The body of ExecuteTargetScope's session, apart from it so only the input replay needs a closure.
+        private void RunTargetScope(
+            RenderFragmentReference fragment,
+            ImmediateCanvas destination,
+            RenderExecutionSessionToken token,
+            EffectiveScale inputCallerScale,
+            MaterializedRenderValue? part)
+        {
+            TargetScopeDescription description =
+                ((TargetScopeRenderFragmentPayload)fragment.Payload!).Description;
+            RenderFragmentReference input = fragment.Inputs[0];
+            Rect? parentDomain = fragment.Id is { } id
+                && _resolvedExecutionDomains?.TryGetValue(id, out Rect resolvedParent) == true
+                    ? resolvedParent
+                    : _options.TargetDomain;
+            Rect callbackBounds = TargetWriteMetadataResolver.Resolve(fragment, parentDomain)
+                ?? fragment.Bounds;
+            Rect requiredRegion = ResolveFragmentRequirement(fragment, callbackBounds);
+            RenderCallbackCanvas callbackCanvas = RenderCallbackCanvas.CreateTargetAttached(
+                token,
+                requiredRegion,
+                destination,
+                CallbackCanvasCapability.TargetScope);
+            var session = new TargetScopeSession(
+                fragment.Bounds,
+                _options.Intent,
+                _options.Purpose,
+                callbackCanvas,
+                description.Resources,
+                canvas =>
+                {
+                    if (part is null)
+                        Replay(input, canvas, inputCallerScale);
+                    else
+                        DrawValue(part, canvas);
+                });
+            description.Execute(session);
+            session.ValidateCompletion();
+        }
+
+        private IReadOnlyList<MaterializedRenderValue> MaterializeValueReplayMap(
+            RenderFragmentReference fragment,
+            ImmediateCanvas currentTarget,
+            EffectiveScale? requestedScale)
+        {
+            if (fragment.Inputs.Length != 1)
+                throw new InvalidOperationException("A value replay map requires one input stream.");
+
+            Rect requiredRegion = ResolveFragmentRequirement(fragment, fragment.Bounds);
+            if (requiredRegion.Width == 0 || requiredRegion.Height == 0)
+            {
+                CompleteFragmentUse(fragment.Inputs[0]);
+                return [];
+            }
+
+            float requestedDensity = requestedScale?.Value
+                ?? (fragment.EffectiveScale.IsUnbounded
+                    ? currentTarget.Density
+                    : fragment.EffectiveScale.Value);
+            float density = RenderMaterializationDensityPolicy.Clamp(
+                fragment,
+                requestedDensity);
+            density = ClampToActiveDeviceGrid(
+                    fragment.Bounds,
+                    EffectiveScale.At(density),
+                    requiresRasterApron: true)
+                .Value;
+            EffectiveScale scale = EffectiveScale.At(density);
+            if (!fragment.ValueCardinality.Equals(RenderValueCardinality.Single)
+                || (_depthRequiredFragments.Contains(fragment) && fragment.Inputs[0].DepthMetadata.HasValue))
+                return MaterializeValueReplayParts(fragment, currentTarget, scale, requestedScale ?? scale, requiredRegion);
+
+            PixelRect deviceBounds = RenderScaleUtilities.AddRasterApron(
+                PixelRect.FromRect(requiredRegion, density));
+            MaterializedRenderValue output = CreateOwnedValue(
+                requiredRegion,
+                scale,
+                fragment.Bounds,
+                deviceBounds,
+                allowPreviewDrop: _previewDropEligibleMaterializations.Contains(fragment));
+            output.TextPart = GetReplayTextPart(fragment.Inputs[0]);
+            bool succeeded = false;
+            try
+            {
+                using var canvas = CreateValueCanvas(output);
+                using (canvas.PushTransform(output.RasterAlignmentTransform))
+                {
+                    ExecuteTargetScope(fragment, canvas, requestedScale ?? scale);
+                }
+
+                succeeded = true;
+                return [output];
+            }
+            finally
+            {
+                if (!succeeded)
+                    ReleaseUnpublished(output);
+            }
+        }
+
+        private IReadOnlyList<MaterializedRenderValue> MaterializeValueReplayParts(
+            RenderFragmentReference fragment, ImmediateCanvas currentTarget, EffectiveScale scale,
+            EffectiveScale callerScale, Rect requiredRegion)
+        {
+            // A drawable transform wraps the stream from its child's filter. Replay each part
+            // into its own value so the parent's effects still see that stream in paint order.
+            var description = ((TargetScopeRenderFragmentPayload)fragment.Payload!).Description;
+            RenderFragmentReference source = fragment.Inputs[0];
+            EffectiveScale inputDemand = ResolveScopeInputCallerScale(description.Scale, callerScale);
+            IReadOnlyList<MaterializedRenderValue> inputs = Materialize(
+                source, currentTarget, source.EffectiveScale.IsUnbounded ? inputDemand : null);
+            var results = EffectRenderValues.MapFrom(inputs);
+            try
+            {
+                for (int i = 0; i < inputs.Count; i++)
+                {
+                    results.CopyClippedTextAt(i);
+                    MaterializedRenderValue input = inputs[i];
+                    Rect bounds = description.Bounds.TransformBounds(input.CompleteBounds);
+                    Rect selected = bounds.Intersect(requiredRegion);
+                    if (selected.IsEmpty)
+                        continue;
+
+                    PixelRect deviceBounds = RenderScaleUtilities.AddRasterApron(PixelRect.FromRect(selected, scale.Value));
+                    MaterializedRenderValue output = CreateOwnedValue(
+                        selected, scale, bounds, deviceBounds,
+                        allowPreviewDrop: _previewDropEligibleMaterializations.Contains(fragment));
+                    output.TextPart = input.TextPart;
+                    results.Add(output);
+                    using var canvas = CreateValueCanvas(output);
+                    using (canvas.PushTransform(output.RasterAlignmentTransform))
+                        ExecuteTargetScope(fragment, canvas, callerScale, input);
+
+                    if (_depthRequiredFragments.Contains(fragment) && input.Depth is { } sourceDepth)
+                    {
+                        Matrix transform = description.ResolvedTransform ?? Matrix.Identity;
+                        var dstFrame = new Shaders.ShaderImageFrame(
+                            output.CompleteBounds,
+                            output.RasterBounds,
+                            output.DeviceBounds.Size,
+                            output.EffectiveScale.Value);
+                        if (transform.IsIdentity
+                            && sourceDepth.Frame.PixelSize == dstFrame.PixelSize
+                            && sourceDepth.Frame.RasterBounds == dstFrame.RasterBounds
+                            && sourceDepth.Frame.Scale == dstFrame.Scale)
+                        {
+                            output.AttachDepthCopy(sourceDepth);
+                        }
+                        else if (Backend.GraphicsContextFactory.SharedContext is { } gfx)
+                        {
+                            RenderDepthSnapshot? warped = DepthTransformPasses.Transform(gfx, sourceDepth, transform, dstFrame);
+                            if (warped is not null)
+                                output.SetDepth(warped);
+                        }
+                    }
+                }
+
+                results.CopyClippedTextAt(inputs.Count);
+                return results;
+            }
+            catch
+            {
+                foreach (MaterializedRenderValue value in results)
+                    ReleaseUnpublished(value);
+                throw;
+            }
+            finally
+            {
+                CompleteFragmentUse(source);
+            }
+        }
+
+        private void ExecuteRawTargetScope(
+            RenderFragmentReference fragment,
+            ImmediateCanvas destination,
+            EffectiveScale callerScale)
+        {
+            RawTargetScopeDescription description =
+                ((RawTargetScopeRenderFragmentPayload)fragment.Payload!).Description;
+            RenderFragmentReference input = fragment.Inputs.Single();
+            // A raw scope's declared scale contract is the only statement of how its replayed input is
+            // consumed, so its backward map applies unconditionally, as it does in the demand resolver.
+            EffectiveScale inputCallerScale = ResolveScopeInputCallerScale(description.Scale, callerScale);
+            using ImmediateCanvas view = destination.CreateExecutionView();
+            RenderExecutionSessionToken token = CreateExecutionSessionToken();
+            token.RunAndComplete(
+                () =>
+                {
+                    token.UseRawCanvas(
+                        view,
+                        canvas =>
+                        {
+                            var session = new RawTargetScopeSession(
+                                token,
+                                canvas,
+                                fragment.Bounds,
+                                _options.Intent,
+                                _options.Purpose,
+                                description.Resources,
+                                replayCanvas => replayCanvas.ReplayTargetScopeInput(
+                                    nested => Replay(input, nested, inputCallerScale)));
+                            description.Execute(session);
+                            session.ValidateCompletion();
+                        });
+                });
+        }
+
+        private List<RenderExecutionInput> CreateTargetCommandExecutionInputs(
+            RenderExecutionSessionToken token,
+            IReadOnlyList<MaterializedRenderValue> values,
+            IReadOnlyList<bool> inputReadbacks,
+            List<SurfaceSnapshot.Lease> images)
+        {
+            if (inputReadbacks.Count != values.Count)
+                throw new InvalidOperationException("Target-command input readback planning did not reconcile.");
+
+            var inputs = new List<RenderExecutionInput>(values.Count);
+            for (int index = 0; index < values.Count; index++)
+            {
+                MaterializedRenderValue value = values[index];
+                var snapshot = SurfaceSnapshot.Take(value.Target.Value);
+                images.Add(snapshot);
+                bool requiresReadback = inputReadbacks[index];
+                inputs.Add(CreateExecutionInput(token, value, snapshot.Image, requiresReadback));
+            }
+
+            return inputs;
+        }
+
+        private RenderExecutionInput CreateExecutionInput(
+            RenderExecutionSessionToken token,
+            MaterializedRenderValue value,
+            SKImage image,
+            bool requiresReadback)
+        {
+            Func<Bitmap>? createSnapshot = requiresReadback
+                ? () => SnapshotInputForReadback(value)
+                : null;
+            return new RenderExecutionInput(
+                token,
+                value.Bounds,
+                value.EffectiveScale,
+                value.DeviceBounds,
+                value.RasterBounds,
+                image,
+                createSnapshot);
+        }
+
+        private Bitmap SnapshotInputForReadback(MaterializedRenderValue value)
+        {
+            RecordSynchronization();
+            return value.Target.Snapshot();
+        }
+
+        private Rect ResolveFragmentRequirement(
+            RenderFragmentReference fragment,
+            Rect completeBounds)
+            => _regions.GetFragmentRequirement(fragment).ResolveWithin(completeBounds);
+
+        private Rect ResolveTargetAccessRequirement(
+            RenderFragmentReference fragment,
+            Rect completeBounds)
+            => _regions.GetTargetAccessRequirement(fragment).ResolveWithin(completeBounds);
+
+        /// <summary>
+        /// Allocates the value a layer or a layer scope draws into: only the part of <paramref name="domain"/> the
+        /// request needs, at the density and on the device grid the whole domain would have.
+        /// </summary>
+        /// <remarks>
+        /// A layer spans its content's complete extent, which keeps growing with particles that travel past the
+        /// frame or a picture zoomed far into, while the request reads only what its consumers need: the frame and
+        /// the margins their effects and filtering add. On the same grid, every pixel the part holds is the one the
+        /// whole layer would hold. The whole domain is kept when the requirement is unknown or empty, and when
+        /// something inside reads the layer's own pixels back, since such a read is not part of what the layer's
+        /// consumers require of it.
+        /// </remarks>
+        private MaterializedRenderValue CreateLayerValue(
+            RenderFragmentReference fragment,
+            Rect domain,
+            EffectiveScale scale,
+            Vector? deviceGridOffset,
+            bool allowPreviewDrop = false)
+        {
+            if (ResolveLayerPart(fragment, domain, scale.Value, deviceGridOffset ?? _activeDeviceGridOffset)
+                is not { } part)
+            {
+                return CreateOwnedValue(
+                    domain,
+                    scale,
+                    deviceGridOffset: deviceGridOffset,
+                    allowPreviewDrop: allowPreviewDrop);
+            }
+
+            return CreateOwnedValue(
+                part.Bounds,
+                scale,
+                completeBounds: domain,
+                physicalDeviceBounds: part.DeviceBounds,
+                deviceGridOffset: deviceGridOffset,
+                physicalDeviceBoundsAreAligned: true,
+                allowPreviewDrop: allowPreviewDrop);
+        }
+
+        private (Rect Bounds, PixelRect DeviceBounds)? ResolveLayerPart(
+            RenderFragmentReference fragment,
+            Rect domain,
+            float scale,
+            Vector gridOffset)
+        {
+            if (fragment.Id is not { } id
+                || !_regions.FragmentRequirements.TryGetValue(id, out RequiredRegion requirement))
+            {
+                return null;
+            }
+
+            if (_regions.TargetAccessRequirements.TryGetValue(id, out RequiredRegion targetRequirement))
+                requirement = requirement.Union(targetRequirement);
+            if (requirement.IsEmpty || requirement.IsFull)
+                return null;
+
+            Rect required = requirement.ResolveWithin(domain);
+            if (required.Width <= 0 || required.Height <= 0)
+                return null;
+
+            PixelRect whole = PixelRect.FromRect(domain.Translate(gridOffset), scale);
+            PixelRect needed = PixelRect.FromRect(required.Translate(gridOffset), scale);
+            if (needed.Width <= 0 || needed.Height <= 0)
+                return null;
+
+            // A requirement mapped back through a transform can round a pixel past the domain's own edge.
+            // The pool reuses a target only of the very size it asks for, so a part that moves or grows a little with
+            // a camera has to keep asking for the same size, as ShaderGraphRegions windows a graph's images.
+            PixelRect window = ShaderGraphRegions.Window(needed, whole.Union(needed));
+            if (DeviceBoundsValidation.Covers(window, whole) || ReadsOwnTarget(fragment))
+                return null;
+
+            return (required, window);
+        }
+
+        // A part's window can reach a pixel past the domain's own edge, where the whole layer's buffer would have
+        // ended and cut its content off; the same pixels have to stay out of the part.
+        private static void ClipToLayerDomain(ImmediateCanvas canvas, MaterializedRenderValue value)
+        {
+            if (value.Bounds != value.CompleteBounds)
+                canvas.ClipRectCoveringDevicePixels(value.CompleteBounds);
+        }
+
+        // Whether a fragment's inputs read back the target they draw into, through a capture, a readback command or
+        // raw target work. A readback command snapshots all of its affected region, which can lie past the part a
+        // request needs.
+        private bool ReadsOwnTarget(RenderFragmentReference fragment)
+        {
+            _ownTargetReaders ??= new Dictionary<RenderFragmentReference, bool>(ReferenceEqualityComparer.Instance);
+            if (_ownTargetReaders.TryGetValue(fragment, out bool known))
+                return known;
+
+            bool reads = false;
+            foreach (RenderFragmentReference input in fragment.Inputs)
+            {
+                if (input.Kind is RenderFragmentKind.TargetCapture
+                        or RenderFragmentKind.BuiltInBackdropCapture
+                        or RenderFragmentKind.RawTargetScope
+                        or RenderFragmentKind.RawTargetCommand
+                    || input.Payload is TargetCommandRenderFragmentPayload
+                    {
+                        Description.Access: TargetAccess.Readback,
+                    }
+                    || ReadsOwnTarget(input))
