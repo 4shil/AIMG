@@ -1,0 +1,60 @@
+﻿using System.Numerics;
+using Beutl.Graphics.Backend;
+using Beutl.Graphics3D.Camera;
+using Beutl.Graphics3D.Skyboxes;
+
+namespace Beutl.Graphics3D.Nodes;
+
+/// <summary>Draws an environment into a depthless, single-sample background for the lighting pass.</summary>
+internal sealed class SkyboxPass(IGraphicsContext context, IShaderCompiler shaderCompiler)
+    : GraphicsNode3D(context, shaderCompiler)
+{
+    private ITexture2D? _output;
+
+    protected override void OnInitialize(int width, int height)
+    {
+        DeviceExtentLimits.ThrowIfCannotAttach(Context, width, height);
+        _output = Context.CreateTexture2D(width, height, TextureFormat.RGBA16Float);
+        RenderPass = Context.CreateRenderPass3D([TextureFormat.RGBA16Float], depthFormat: null);
+        Framebuffer = Context.CreateFramebuffer3D(RenderPass, [_output], depthTexture: null);
+    }
+
+    protected override void OnResize(int width, int height)
+    {
+        DeviceExtentLimits.ThrowIfCannotAttach(Context, width, height);
+        BeginReplacingResources();
+        OnDispose();
+        OnInitialize(width, height);
+    }
+
+    public ITexture2D? Execute(Camera3D.Resource camera, Skybox3D.Resource skybox, float surfaceDensity)
+    {
+        float aspectRatio = (float)Width / Height;
+        Matrix4x4 projection = camera is OrthographicCamera.Resource
+            ? Matrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 3, aspectRatio, 1f, 2f)
+            : camera.GetProjectionMatrix(aspectRatio);
+        if (!Matrix4x4.Invert(projection, out var inverseProjection)
+            || !Matrix4x4.Invert(camera.GetViewMatrix(), out var inverseView))
+            return null;
+
+        inverseView.Translation = Vector3.Zero;
+
+        // System.Numerics composes row-vector transforms. GLSL reads the uploaded matrix as its transpose.
+        // The input NDC uses the geometry pass's viewport, with the same final Y flip as the geometry.
+        Matrix4x4 clipToSky = inverseProjection * inverseView * skybox.GetWorldToEnvironmentRotation();
+        if (skybox.PrepareDraw(Context, ShaderCompiler, RenderPass!, clipToSky, surfaceDensity) is not { } draw)
+            return null;
+
+        using (UsePass([]))
+        {
+            RenderPass!.BindPipeline(draw.Pipeline);
+            RenderPass.BindDescriptorSet(draw.Pipeline, draw.Descriptors);
+            RenderPass.Draw(3);
+        }
+
+        PrepareForSampling();
+        return _output;
+    }
+
+    protected override void OnDispose() => DisposeResources([Framebuffer, RenderPass, _output]);
+}
