@@ -1,0 +1,108 @@
+﻿using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Beutl.Media.TextFormatting;
+
+public readonly struct FormattedTextTokenizer(string str)
+{
+    public List<Token> Result { get; } = [];
+
+    public void Tokenize()
+    {
+        Tokenize(new StringSpan(str, 0, str.Length));
+    }
+
+    public void WriteTo(StringBuilder sb)
+    {
+        foreach (Token item in CollectionsMarshal.AsSpan(Result))
+        {
+            switch (item.Type)
+            {
+                case TokenType.TagStart:
+                case TokenType.TagClose:
+                case TokenType.Content:
+                    sb.Append(item.Text.AsSpan());
+                    break;
+                case TokenType.NewLine:
+                    sb.AppendLine();
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    private void Process(StringSpan s, int start, int length)
+    {
+        StringSpan prev = s.Slice(0, start);
+        StringSpan tag = s.Slice(start, length);
+        StringSpan next = s.Slice(start + length);
+
+        if (prev.Length > 0 && prev.IsValid())
+        {
+            Tokenize(prev);
+        }
+
+        if (tag.Length > 0 && tag.IsValid())
+        {
+            TokenizeTag(tag);
+        }
+
+        if (next.Length > 0 && next.IsValid())
+        {
+            Tokenize(next);
+        }
+    }
+
+    private void Tokenize(StringSpan s)
+    {
+        ReadOnlySpan<char> span = s.AsSpan();
+        int tagStart = span.IndexOf("<", StringComparison.Ordinal);
+        int tagEnd = span.IndexOf(">", StringComparison.Ordinal);
+
+        bool isMatch = tagStart >= 0 && tagEnd >= 0 &&
+                       tagStart < tagEnd;
+
+        if (isMatch)
+        {
+            Process(s, tagStart, tagEnd - tagStart + 1);
+        }
+        else if (s.Length > 0)
+        {
+            Result.Add(new Token(s, TokenType.Content));
+        }
+    }
+
+    private void TokenizeTag(StringSpan s)
+    {
+        if (s.AsSpan().StartsWith("</", StringComparison.Ordinal))
+        {
+            Result.Add(new Token(s, TokenType.TagClose));
+        }
+        else
+        {
+            Result.Add(new Token(s, TokenType.TagStart));
+        }
+    }
+
+    public record struct Token(StringSpan Text, TokenType Type)
+    {
+        public override string ToString()
+        {
+            if (Type == TokenType.NewLine)
+            {
+                return "newline";
+            }
+
+            return Text.AsSpan().ToString();
+        }
+    }
+
+    public enum TokenType
+    {
+        TagStart,
+        TagClose,
+        Content,
+        NewLine,
+    }
+}
