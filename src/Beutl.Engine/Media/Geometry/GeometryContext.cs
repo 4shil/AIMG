@@ -1,0 +1,147 @@
+﻿using Beutl.Graphics;
+
+using SkiaSharp;
+
+namespace Beutl.Media;
+
+public sealed class GeometryContext : IGeometryContext, IDisposable
+{
+    private SKPathBuilder _builder = new();
+    // Holds the geometry, with the builder left empty, once it has been detached to be read or transformed.
+    private SKPath? _path;
+
+    /// <summary>
+    /// Gets the path built so far.
+    /// </summary>
+    /// <remarks>
+    /// The context owns the returned path. Read it once the path is built: a later edit continues from it and
+    /// may change or dispose the instance already returned.
+    /// </remarks>
+    public SKPath NativeObject => _path ??= _builder.Detach();
+
+    public bool IsDisposed { get; private set; }
+
+    public PathFillType FillType
+    {
+        get => (PathFillType)(_path?.FillType ?? _builder.FillType);
+        set
+        {
+            if (_path != null)
+                _path.FillType = (SKPathFillType)value;
+            else
+                _builder.FillType = (SKPathFillType)value;
+        }
+    }
+
+    public Point LastPoint
+    {
+        get
+        {
+            if (_path != null)
+                return _path.LastPoint.ToGraphicsPoint();
+
+            using SKPath snapshot = _builder.Snapshot();
+            return snapshot.LastPoint.ToGraphicsPoint();
+        }
+    }
+
+    public Rect Bounds
+    {
+        get
+        {
+            if (_path != null)
+                return _path.TightBounds.ToGraphicsRect();
+
+            using SKPath snapshot = _builder.Snapshot();
+            return snapshot.TightBounds.ToGraphicsRect();
+        }
+    }
+
+    // The builder to edit, resumed from the detached path when there is one.
+    private SKPathBuilder Builder
+    {
+        get
+        {
+            if (_path != null)
+            {
+                var resumed = new SKPathBuilder(_path);
+                _builder.Dispose();
+                _builder = resumed;
+                _path.Dispose();
+                _path = null;
+            }
+
+            return _builder;
+        }
+    }
+
+    public void ArcTo(Size radius, float angle, bool isLargeArc, bool sweepClockwise, Point point)
+    {
+        Builder.ArcTo(
+            r: new SKPoint(radius.Width, radius.Height),
+            xAxisRotate: angle,
+            largeArc: isLargeArc ? SKPathArcSize.Large : SKPathArcSize.Small,
+            sweep: sweepClockwise ? SKPathDirection.Clockwise : SKPathDirection.CounterClockwise,
+            xy: point.ToSKPoint());
+    }
+
+    public void Clear()
+    {
+        _path?.Dispose();
+        _path = null;
+        _builder.Reset();
+    }
+
+    public void Close()
+    {
+        Builder.Close();
+    }
+
+    public void ConicTo(Point controlPoint, Point endPoint, float weight)
+    {
+        Builder.ConicTo(controlPoint.ToSKPoint(), endPoint.ToSKPoint(), weight);
+    }
+
+    public void CubicTo(Point controlPoint1, Point controlPoint2, Point endPoint)
+    {
+        Builder.CubicTo(controlPoint1.ToSKPoint(), controlPoint2.ToSKPoint(), endPoint.ToSKPoint());
+    }
+
+    public void LineTo(Point point)
+    {
+        Builder.LineTo(point.ToSKPoint());
+    }
+
+    public void MoveTo(Point point)
+    {
+        Builder.MoveTo(point.ToSKPoint());
+    }
+
+    public void QuadraticTo(Point controlPoint, Point endPoint)
+    {
+        Builder.QuadTo(controlPoint.ToSKPoint(), endPoint.ToSKPoint());
+    }
+
+    public void Transform(Matrix matrix)
+    {
+        // SKPathBuilder cannot transform, so the geometry is transformed as a path.
+        _path ??= _builder.Detach();
+        _path.Transform(matrix.ToSKMatrix());
+    }
+
+    internal void AddPath(SKPath path)
+    {
+        Builder.AddPath(path);
+    }
+
+    public void Dispose()
+    {
+        if (!IsDisposed)
+        {
+            _builder.Dispose();
+            _path?.Dispose();
+            GC.SuppressFinalize(this);
+            IsDisposed = true;
+        }
+    }
+}
