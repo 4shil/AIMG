@@ -1,0 +1,48 @@
+﻿using Beutl.Logging;
+using Beutl.Media.Decoding;
+using Microsoft.Extensions.Logging;
+
+namespace Beutl.Extensions.AVFoundation.Decoding;
+
+public sealed class AVFDecoderInfo(AVFDecodingExtension extension) : IDecoderInfo
+{
+    private readonly ILogger _logger = Log.CreateLogger<AVFDecoderInfo>();
+
+    public string Name => "AVFoundation";
+
+    public IEnumerable<string> AudioExtensions()
+    {
+        yield return ".mp3";
+        yield return ".wav";
+        yield return ".m4a";
+        yield return ".aac";
+        yield return ".wma";
+        yield return ".sami";
+        yield return ".smi";
+        yield return ".m4v";
+        yield return ".mov";
+        yield return ".mp4";
+        yield return ".avi";
+        yield return ".adts";
+        yield return ".asf";
+        yield return ".wmv";
+        yield return ".3gp";
+        yield return ".3gp2";
+        yield return ".3gpp";
+    }
+
+    public MediaReader? Open(string file, MediaOptions options)
+    {
+        try
+        {
+            return new AVFReader(file, options, extension);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "AVFoundation could not open media file: {File}", file);
+            return null;
+        }
+    }
+
+    public IEnumerable<string> VideoExtensions() => AVFFileExtensions.Video();
+}
