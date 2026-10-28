@@ -1,0 +1,274 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>1.3</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="AddElement" xml:space="preserve">
+    <value>要素を追加</value>
+  </data>
+  <data name="CutElement" xml:space="preserve">
+    <value>要素を切り取り</value>
+  </data>
+  <data name="DeleteElement" xml:space="preserve">
+    <value>要素を削除</value>
+  </data>
+  <data name="PasteElement" xml:space="preserve">
+    <value>要素を貼り付け</value>
+  </data>
+  <data name="MoveElement" xml:space="preserve">
+    <value>要素を移動</value>
+  </data>
+  <data name="SlipElement" xml:space="preserve">
+    <value>要素をスリップ</value>
+  </data>
+  <data name="RollElements" xml:space="preserve">
+    <value>要素をロール</value>
+  </data>
+  <data name="SlideElements" xml:space="preserve">
+    <value>要素をスライド</value>
+  </data>
+  <data name="SplitElement" xml:space="preserve">
+    <value>要素を分割</value>
+  </data>
+  <data name="DuplicateElement" xml:space="preserve">
+    <value>要素を複製</value>
+  </data>
+  <data name="ChangeElementColor" xml:space="preserve">
+    <value>要素の色を変更</value>
+  </data>
+  <data name="ChangeElementEnabled" xml:space="preserve">
+    <value>要素の有効/無効を変更</value>
+  </data>
+  <data name="ChangeElementUseNode" xml:space="preserve">
+    <value>要素のノード使用を変更</value>
+  </data>
+  <data name="GroupElements" xml:space="preserve">
+    <value>要素をグループ化</value>
+  </data>
+  <data name="UngroupElements" xml:space="preserve">
+    <value>グループを解除</value>
+  </data>
+  <data name="FitGroupToContent" xml:space="preserve">
+    <value>グループの範囲を調整</value>
+  </data>
+  <data name="AlignElements" xml:space="preserve">
+    <value>要素を整列</value>
+  </data>
+  <data name="LinkElements" xml:space="preserve">
+    <value>要素をリンク</value>
+  </data>
+  <data name="UnlinkElements" xml:space="preserve">
+    <value>要素のリンクを解除</value>
+  </data>
+  <data name="CloseGap" xml:space="preserve">
+    <value>隙間を詰める</value>
+  </data>
+  <data name="CloseAllGaps" xml:space="preserve">
+    <value>すべての隙間を詰める</value>
+  </data>
+  <data name="ChangeSceneDuration" xml:space="preserve">
+    <value>シーンの長さを変更</value>
+  </data>
+  <data name="ChangeSceneStart" xml:space="preserve">
+    <value>シーンの開始を変更</value>
+  </data>
+  <data name="MoveMarker" xml:space="preserve">
+    <value>マーカーを移動</value>
+  </data>
+  <data name="EditMarker" xml:space="preserve">
+    <value>マーカーを編集</value>
+  </data>
+  <data name="RemoveMarker" xml:space="preserve">
+    <value>マーカーを削除</value>
+  </data>
+  <data name="ChangeBpmGrid" xml:space="preserve">
+    <value>BPM グリッドを変更</value>
+  </data>
+  <data name="MoveLayer" xml:space="preserve">
+    <value>レイヤーを移動</value>
+  </data>
+  <data name="ChangeLayerColor" xml:space="preserve">
+    <value>レイヤーの色を変更</value>
+  </data>
+  <data name="RenameLayer" xml:space="preserve">
+    <value>レイヤーの名前を変更</value>
+  </data>
+  <data name="ChangeLayerLocked" xml:space="preserve">
+    <value>レイヤーのロックを変更</value>
+  </data>
+  <data name="ChangeLayerAudioMuted" xml:space="preserve">
+    <value>レイヤーの音声ミュートを変更</value>
+  </data>
+  <data name="ChangeLayerVideoMuted" xml:space="preserve">
+    <value>レイヤーの映像ミュートを変更</value>
+  </data>
+  <data name="ChangeLayerSolo" xml:space="preserve">
+    <value>レイヤーのソロを変更</value>
+  </data>
+  <data name="ChangeElementLocked" xml:space="preserve">
+    <value>要素のロックを変更</value>
+  </data>
+  <!-- KeyFrame/Animation Operations -->
+  <data name="InsertKeyFrame" xml:space="preserve">
+    <value>キーフレームを挿入</value>
+  </data>
+  <data name="RemoveKeyFrame" xml:space="preserve">
+    <value>キーフレームを削除</value>
+  </data>
+  <data name="EditKeyFrame" xml:space="preserve">
+    <value>キーフレームを編集</value>
+  </data>
+  <data name="MoveKeyFrame" xml:space="preserve">
+    <value>キーフレームを移動</value>
+  </data>
+  <data name="ChangeEasing" xml:space="preserve">
+    <value>イージングを変更</value>
+  </data>
+  <data name="PasteKeyFrame" xml:space="preserve">
+    <value>キーフレームを貼り付け</value>
+  </data>
+  <data name="PasteAnimation" xml:space="preserve">
+    <value>アニメーションを貼り付け</value>
+  </data>
+  <data name="ChangeUseGlobalClock" xml:space="preserve">
+    <value>グローバルクロックの使用を変更</value>
+  </data>
+  <data name="DeleteAnimation" xml:space="preserve">
+    <value>アニメーションを削除</value>
+  </data>
+  <data name="AddNode" xml:space="preserve">
+    <value>ノードを追加</value>
+  </data>
+  <data name="RemoveNode" xml:space="preserve">
+    <value>ノードを削除</value>
+  </data>
+  <data name="MoveNode" xml:space="preserve">
+    <value>ノードを移動</value>
+  </data>
+  <data name="ResizeNode" xml:space="preserve">
+    <value>ノードのサイズを変更</value>
+  </data>
+  <data name="ResetNodeSize" xml:space="preserve">
+    <value>ノードのサイズを元に戻す</value>
+  </data>
+  <data name="RenameNode" xml:space="preserve">
+    <value>ノード名を変更</value>
+  </data>
+  <data name="ConnectPort" xml:space="preserve">
+    <value>ポートを接続</value>
+  </data>
+  <data name="DisconnectPort" xml:space="preserve">
+    <value>ポートを切断</value>
+  </data>
+  <data name="MoveConnection" xml:space="preserve">
+    <value>接続を移動</value>
+  </data>
+  <data name="AddPort" xml:space="preserve">
+    <value>ポートを追加</value>
+  </data>
+  <data name="RemovePort" xml:space="preserve">
+    <value>ポートを削除</value>
+  </data>
+  <data name="RenamePort" xml:space="preserve">
+    <value>ポート名を変更</value>
+  </data>
+  <data name="ChangeUseNode" xml:space="preserve">
+    <value>ノードの使用を変更</value>
+  </data>
+  <data name="AddObject" xml:space="preserve">
+    <value>オブジェクトを追加</value>
+  </data>
+  <data name="RemoveObject" xml:space="preserve">
+    <value>オブジェクトを削除</value>
+  </data>
+  <data name="ChangeObjectEnabled" xml:space="preserve">
+    <value>オブジェクトの有効/無効を変更</value>
+  </data>
+  <data name="PasteObject" xml:space="preserve">
+    <value>オブジェクトを貼り付け</value>
+  </data>
+  <data name="MoveObject" xml:space="preserve">
+    <value>オブジェクトを移動</value>
+  </data>
+  <data name="ChangeSceneSettings" xml:space="preserve">
+    <value>シーン設定を変更</value>
+  </data>
+  <data name="EditPathPoint" xml:space="preserve">
+    <value>パスポイントを編集</value>
+  </data>
+  <data name="TransformElement" xml:space="preserve">
+    <value>要素を変形</value>
+  </data>
+  <data name="EditProperty" xml:space="preserve">
+    <value>プロパティを編集</value>
+  </data>
+  <data name="CreateSceneInput" xml:space="preserve">
+    <value>シーンの入力を作成</value>
+  </data>
+  <data name="LinkToSceneInput" xml:space="preserve">
+    <value>シーンの入力にリンク</value>
+  </data>
+  <data name="UnlinkSceneInput" xml:space="preserve">
+    <value>シーンの入力へのリンクを解除</value>
+  </data>
+  <data name="RenameSceneInput" xml:space="preserve">
+    <value>シーンの入力の名前を変更</value>
+  </data>
+  <data name="DeleteSceneInput" xml:space="preserve">
+    <value>シーンの入力を削除</value>
+  </data>
+  <data name="MoveSceneInput" xml:space="preserve">
+    <value>シーンの入力を移動</value>
+  </data>
+  <data name="ApplyTemplate" xml:space="preserve">
+    <value>テンプレートを適用</value>
+  </data>
+  <data name="RenameElement" xml:space="preserve">
+    <value>要素の名前を変更</value>
+  </data>
+  <data name="AddMarker" xml:space="preserve">
+    <value>マーカーを追加</value>
+  </data>
+  <data name="FollowMarker" xml:space="preserve">
+    <value>マーカーに追従</value>
+  </data>
+  <data name="FollowBeat" xml:space="preserve">
+    <value>拍に追従</value>
+  </data>
+  <data name="StopFollowing" xml:space="preserve">
+    <value>追従を解除</value>
+  </data>
+  <data name="AddTransition" xml:space="preserve">
+    <value>トランジションを追加</value>
+  </data>
+  <data name="ChangeTransition" xml:space="preserve">
+    <value>トランジションを変更</value>
+  </data>
+  <data name="RemoveTransition" xml:space="preserve">
+    <value>トランジションを削除</value>
+  </data>
+  <data name="ChangeTransitionDuration" xml:space="preserve">
+    <value>トランジションの長さを変更</value>
+  </data>
+  <data name="ChangeTrackMatte" xml:space="preserve">
+    <value>トラックマットを変更</value>
+  </data>
+  <data name="ChangeOutputVisibility" xml:space="preserve">
+    <value>出力への表示を変更</value>
+  </data>
+  <data name="AutoSplitBySilence" xml:space="preserve">
+    <value>無音区間で自動分割</value>
+  </data>
+  <data name="AutoSplitByCuts" xml:space="preserve">
+    <value>カットで自動分割</value>
+  </data>
+</root>
