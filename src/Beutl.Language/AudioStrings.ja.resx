@@ -1,0 +1,448 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<root>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>1.3</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="AudioEffectGroup" xml:space="preserve">
+    <value>グループ</value>
+  </data>
+  <data name="DelayEffect" xml:space="preserve">
+    <value>ディレイ</value>
+  </data>
+  <data name="DelayEffect_DelayTime" xml:space="preserve">
+    <value>ディレイ時間 (ms)</value>
+  </data>
+  <data name="DelayEffect_DryMix" xml:space="preserve">
+    <value>ドライミックス (%)</value>
+  </data>
+  <data name="DelayEffect_Feedback" xml:space="preserve">
+    <value>フィードバック (%)</value>
+  </data>
+  <data name="DelayEffect_WetMix" xml:space="preserve">
+    <value>ウェットミックス (%)</value>
+  </data>
+  <data name="AudioEffect" xml:space="preserve">
+    <value>音声エフェクト</value>
+  </data>
+  <data name="Sound_Gain" xml:space="preserve">
+    <value>音量</value>
+  </data>
+  <data name="Sound_OffsetPosition" xml:space="preserve">
+    <value>開始位置</value>
+  </data>
+  <data name="Sound_Speed" xml:space="preserve">
+    <value>速さ</value>
+  </data>
+  <data name="SoundGroup" xml:space="preserve">
+    <value>サウンドグループ</value>
+  </data>
+  <data name="SourceSound" xml:space="preserve">
+    <value>サウンド</value>
+  </data>
+  <data name="Sound" xml:space="preserve">
+    <value>サウンド</value>
+  </data>
+  <data name="SourceSound_Source" xml:space="preserve">
+    <value>ソース</value>
+  </data>
+  <data name="SceneSound" xml:space="preserve">
+    <value>シーン参照（音声）</value>
+  </data>
+  <data name="SceneSound_ReferencedScene" xml:space="preserve">
+    <value>参照するシーン</value>
+  </data>
+  <data name="Equalizer" xml:space="preserve">
+    <value>イコライザー</value>
+  </data>
+  <data name="Equalizer_Band" xml:space="preserve">
+    <value>イコライザーバンド</value>
+  </data>
+  <data name="Equalizer_FilterType" xml:space="preserve">
+    <value>フィルタータイプ</value>
+  </data>
+  <data name="Equalizer_Frequency" xml:space="preserve">
+    <value>周波数 (Hz)</value>
+  </data>
+  <data name="Equalizer_Q" xml:space="preserve">
+    <value>Q値</value>
+  </data>
+  <data name="Equalizer_BandCount" xml:space="preserve">
+    <value>バンド数</value>
+  </data>
+  <data name="Equalizer_Bands" xml:space="preserve">
+    <value>バンド</value>
+  </data>
+  <data name="Equalizer_Gain" xml:space="preserve">
+    <value>ゲイン</value>
+  </data>
+  <data name="CompressorEffect" xml:space="preserve">
+    <value>コンプレッサー</value>
+  </data>
+  <data name="CompressorEffect_Threshold" xml:space="preserve">
+    <value>スレッショルド (dB)</value>
+  </data>
+  <data name="CompressorEffect_Ratio" xml:space="preserve">
+    <value>レシオ</value>
+  </data>
+  <data name="CompressorEffect_Attack" xml:space="preserve">
+    <value>アタック (ms)</value>
+  </data>
+  <data name="CompressorEffect_Release" xml:space="preserve">
+    <value>リリース (ms)</value>
+  </data>
+  <data name="CompressorEffect_Knee" xml:space="preserve">
+    <value>ニー (dB)</value>
+  </data>
+  <data name="CompressorEffect_MakeupGain" xml:space="preserve">
+    <value>メイクアップゲイン (dB)</value>
+  </data>
+  <data name="CompressorEffect_Threshold_Description" xml:space="preserve">
+    <value>圧縮を開始するレベル。これを超えた信号が圧縮されます。</value>
+  </data>
+  <data name="CompressorEffect_Ratio_Description" xml:space="preserve">
+    <value>スレッショルドを超えた信号の圧縮比。値が大きいほど強く圧縮されます。</value>
+  </data>
+  <data name="CompressorEffect_Attack_Description" xml:space="preserve">
+    <value>信号がスレッショルドを超えてから圧縮が効き始めるまでの時間。</value>
+  </data>
+  <data name="CompressorEffect_Release_Description" xml:space="preserve">
+    <value>信号がスレッショルドを下回ってから圧縮が解除されるまでの時間。</value>
+  </data>
+  <data name="CompressorEffect_Knee_Description" xml:space="preserve">
+    <value>スレッショルド付近で圧縮へ移行する滑らかさ。0 でハードニー、大きいほど滑らかになります。</value>
+  </data>
+  <data name="CompressorEffect_MakeupGain_Description" xml:space="preserve">
+    <value>圧縮で下がった出力レベルを補正するゲイン。</value>
+  </data>
+  <data name="CompressorEffect_Curve_ToolTip" xml:space="preserve">
+    <value>ハンドルを左右にドラッグしてスレッショルドを、スレッショルドより上のカーブを上下にドラッグしてレシオを設定します。</value>
+  </data>
+  <data name="LimiterEffect" xml:space="preserve">
+    <value>リミッター</value>
+  </data>
+  <data name="LimiterEffect_Threshold" xml:space="preserve">
+    <value>スレッショルド (dB)</value>
+  </data>
+  <data name="LimiterEffect_Release" xml:space="preserve">
+    <value>リリース (ms)</value>
+  </data>
+  <data name="LimiterEffect_Lookahead" xml:space="preserve">
+    <value>ルックアヘッド (ms)</value>
+  </data>
+  <data name="LimiterEffect_MakeupGain" xml:space="preserve">
+    <value>メイクアップゲイン (dB)</value>
+  </data>
+  <data name="LimiterEffect_Threshold_Description" xml:space="preserve">
+    <value>出力の上限。ルックアヘッド窓内のピークが抑えられ、出力はこのレベル以下に保たれます。</value>
+  </data>
+  <data name="LimiterEffect_Release_Description" xml:space="preserve">
+    <value>ピークが過ぎたあとゲインが回復するまでの速さ。</value>
+  </data>
+  <data name="LimiterEffect_Lookahead_Description" xml:space="preserve">
+    <value>ピークが到達する前に捉えるために先読みする時間。0 ms ではサンプル精度を保ち、大きくすると一定の遅延と引き換えに滑らかな制限になります。</value>
+  </data>
+  <data name="LimiterEffect_MakeupGain_Description" xml:space="preserve">
+    <value>制限後に適用するゲイン。最終ピークは スレッショルド + メイクアップゲイン まで達することがあります。</value>
+  </data>
+  <data name="GateEffect" xml:space="preserve">
+    <value>ゲート</value>
+  </data>
+  <data name="GateEffect_Threshold" xml:space="preserve">
+    <value>スレッショルド (dB)</value>
+  </data>
+  <data name="GateEffect_Attack" xml:space="preserve">
+    <value>アタック (ms)</value>
+  </data>
+  <data name="GateEffect_Hold" xml:space="preserve">
+    <value>ホールド (ms)</value>
+  </data>
+  <data name="GateEffect_Release" xml:space="preserve">
+    <value>リリース (ms)</value>
+  </data>
+  <data name="GateEffect_Range" xml:space="preserve">
+    <value>レンジ (dB)</value>
+  </data>
+  <data name="GateEffect_Threshold_Description" xml:space="preserve">
+    <value>これを下回るとゲートが閉じ、信号を減衰させるレベル。</value>
+  </data>
+  <data name="GateEffect_Attack_Description" xml:space="preserve">
+    <value>信号がスレッショルドを超えてからゲートが開くまでの速さ。</value>
+  </data>
+  <data name="GateEffect_Hold_Description" xml:space="preserve">
+    <value>信号がスレッショルドを下回ってからリリースを開始するまで、ゲートを開いたまま保持する時間。</value>
+  </data>
+  <data name="GateEffect_Release_Description" xml:space="preserve">
+    <value>ホールド時間の経過後にゲートが閉じるまでの速さ。</value>
+  </data>
+  <data name="GateEffect_Range_Description" xml:space="preserve">
+    <value>ゲートが閉じている間に適用する減衰量。0 でゲートを無効化し、値が小さいほど強く減衰します。</value>
+  </data>
+  <data name="TimeStretchEffect" xml:space="preserve">
+    <value>タイムストレッチ</value>
+  </data>
+  <data name="TimeStretchEffect_Speed" xml:space="preserve">
+    <value>速度 (%)</value>
+  </data>
+  <data name="TimeStretchEffect_Speed_Description" xml:space="preserve">
+    <value>音の高さを保ったまま再生速度を変更します。100%が通常速度、50%が半分、200%が2倍です。</value>
+  </data>
+  <data name="NoiseReductionEffect" xml:space="preserve">
+    <value>ノイズ除去</value>
+  </data>
+  <data name="NoiseReductionEffect_Reduction" xml:space="preserve">
+    <value>低減量 (dB)</value>
+  </data>
+  <data name="NoiseReductionEffect_Sensitivity" xml:space="preserve">
+    <value>感度 (dB)</value>
+  </data>
+  <data name="NoiseReductionEffect_Smoothing" xml:space="preserve">
+    <value>スムージング (%)</value>
+  </data>
+  <data name="NoiseReductionEffect_Adaptation" xml:space="preserve">
+    <value>適応時間 (秒)</value>
+  </data>
+  <data name="NoiseReductionEffect_Reduction_Description" xml:space="preserve">
+    <value>検出したノイズを減衰させる量。0 dB では音声を変更せず、大きくするほどノイズを強く除去しますが、処理による違和感も目立ちやすくなります。</value>
+  </data>
+  <data name="NoiseReductionEffect_Sensitivity_Description" xml:space="preserve">
+    <value>学習したノイズレベルに近い音をどれだけノイズとみなすか。揺らぎのあるノイズには高くし、息づかいや子音などの小さな音が失われる場合は低くします。</value>
+  </data>
+  <data name="NoiseReductionEffect_Smoothing_Description" xml:space="preserve">
+    <value>低減の度合いを時間方向にどれだけ滑らかに変化させるか。高くすると残ったノイズが揺らぐような違和感を防ぎ、低くすると小さな音への反応が速くなります。</value>
+  </data>
+  <data name="NoiseReductionEffect_Adaptation_Description" xml:space="preserve">
+    <value>ノイズレベルを学習するために参照する過去の音声の長さ。これより長く続く音はノイズとみなされるため、音楽では長く、変化するノイズでは短くします。</value>
+  </data>
+  <data name="Sound_Pan" xml:space="preserve">
+    <value>左右</value>
+  </data>
+  <data name="Sound_SurroundPan" xml:space="preserve">
+    <value>前後</value>
+  </data>
+  <data name="Sound_CenterLevel" xml:space="preserve">
+    <value>センター</value>
+  </data>
+  <data name="Sound_LfeLevel" xml:space="preserve">
+    <value>LFE</value>
+  </data>
+  <data name="SourceSound_ChannelMap" xml:space="preserve">
+    <value>チャンネルの割り当て</value>
+  </data>
+  <data name="SourceSound_ChannelMap_Description" xml:space="preserve">
+    <value>ソースのチャンネルをこのサウンドに割り当てます。JSON: {"Format":"Stereo","Sources":[2,3],"SourceLayout":{"ChannelCount":4,"Speakers":51}}。Format: Auto、Mono、Stereo、Surround51、Surround71。Sourcesはサウンドの各チャンネルに対応する0始まりの番号で、-1は無音です。SourceLayoutはソースのチャンネル数と数値のスピーカーマスク（配置不明は0）です。ソースの配置が変わると自動に戻ります。自動: {"Format":"Auto","Sources":[]}。</value>
+  </data>
+  <data name="ChannelMap_Format" xml:space="preserve">
+    <value>形式</value>
+  </data>
+  <data name="ChannelMap_Auto" xml:space="preserve">
+    <value>自動</value>
+  </data>
+  <data name="ChannelMap_Surround51" xml:space="preserve">
+    <value>5.1ch</value>
+  </data>
+  <data name="ChannelMap_Surround71" xml:space="preserve">
+    <value>7.1ch</value>
+  </data>
+  <data name="ChannelMap_None" xml:space="preserve">
+    <value>なし</value>
+  </data>
+  <data name="Panner_Title" xml:space="preserve">
+    <value>パンナー</value>
+  </data>
+  <data name="Panner_Help" xml:space="preserve">
+    <value>パックをドラッグして定位を調整します。ダブルクリックでリセットします。</value>
+  </data>
+  <data name="PitchShiftEffect" xml:space="preserve">
+    <value>ピッチシフト</value>
+  </data>
+  <data name="PitchShiftEffect_Semitones" xml:space="preserve">
+    <value>半音</value>
+  </data>
+  <data name="ResamplingEffect" xml:space="preserve">
+    <value>リサンプリング</value>
+  </data>
+  <data name="ResamplingEffect_Method" xml:space="preserve">
+    <value>方式</value>
+  </data>
+  <data name="ResamplingEffect_Method_Description" xml:space="preserve">
+    <value>音声をプロジェクトのサンプルレートに変換するときに、サンプルの間を埋める方法です。ホールドが最も荒く、線形、Catmull–Romと4点Lagrangeの順になめらかになります。Sinc 16とSinc 64は変換で生じる余分な周波数も取り除き、最もきれいに変換します。このエフェクトより前のエフェクトはソースのサンプルレートで、後のエフェクトはプロジェクトのサンプルレートで処理されます。</value>
+  </data>
+  <data name="ResamplingMethod_Hold" xml:space="preserve">
+    <value>ホールド</value>
+  </data>
+  <data name="ResamplingMethod_Linear" xml:space="preserve">
+    <value>線形</value>
+  </data>
+  <data name="ResamplingMethod_CatmullRom" xml:space="preserve">
+    <value>Catmull–Rom</value>
+  </data>
+  <data name="ResamplingMethod_Lagrange" xml:space="preserve">
+    <value>4点Lagrange</value>
+  </data>
+  <data name="ResamplingMethod_Sinc16" xml:space="preserve">
+    <value>Sinc 16</value>
+  </data>
+  <data name="ResamplingMethod_Sinc64" xml:space="preserve">
+    <value>Sinc 64</value>
+  </data>
+  <data name="VibratoEffect" xml:space="preserve">
+    <value>ビブラート</value>
+  </data>
+  <data name="VibratoEffect_Rate" xml:space="preserve">
+    <value>速さ (Hz)</value>
+  </data>
+  <data name="VibratoEffect_Depth" xml:space="preserve">
+    <value>深さ (ms)</value>
+  </data>
+  <data name="RingModulatorEffect" xml:space="preserve">
+    <value>リングモジュレーター</value>
+  </data>
+  <data name="RingModulatorEffect_Frequency" xml:space="preserve">
+    <value>周波数 (Hz)</value>
+  </data>
+  <data name="RingModulatorEffect_Mix" xml:space="preserve">
+    <value>ミックス (%)</value>
+  </data>
+  <data name="SourceSound_LibraryDescription" xml:space="preserve">
+    <value>メディアファイルの音声を再生します（オーディオクリップ、音声素材 / audio clip, sound source）。</value>
+  </data>
+  <data name="SceneSound_LibraryDescription" xml:space="preserve">
+    <value>別のシーンでミックスされた音声を再生します（ネスト音声、プリコンポ音声 / nested audio, precomp audio）。</value>
+  </data>
+  <data name="SoundGroup_LibraryDescription" xml:space="preserve">
+    <value>複数の音声をまとめてミックスし、一括で調整できるようにします（オーディオバス、サブミックス、オーディオグループ / audio bus, submix, audio group）。</value>
+  </data>
+  <data name="DelayEffect_LibraryDescription" xml:space="preserve">
+    <value>指定した間隔で音を繰り返します（エコー、ディレイ / echo, audio delay）。</value>
+  </data>
+  <data name="EqualizerEffect_LibraryDescription" xml:space="preserve">
+    <value>周波数帯ごとの音量を上げ下げします（EQ、グラフィックイコライザー、音質調整 / EQ, graphic equalizer, tone control）。</value>
+  </data>
+  <data name="CompressorEffect_LibraryDescription" xml:space="preserve">
+    <value>大きな音を抑えて音量の差を小さくします（ダイナミックレンジ圧縮、コンプレッサー / dynamic range compression, audio compressor）。</value>
+  </data>
+  <data name="LimiterEffect_LibraryDescription" xml:space="preserve">
+    <value>音量のピークが設定したレベルを超えないようにします（ピークリミッター、ブリックウォールリミッター / peak limiter, brickwall limiter）。</value>
+  </data>
+  <data name="GateEffect_LibraryDescription" xml:space="preserve">
+    <value>設定したレベルより小さい音を抑えます（ノイズゲート、エキスパンダー / noise gate, expander）。</value>
+  </data>
+  <data name="TimeStretchEffect_LibraryDescription" xml:space="preserve">
+    <value>音の高さを保ったまま再生速度を変えます（タイムストレッチ、速度変更、ピッチ維持 / time stretch, speed change, preserve pitch）。</value>
+  </data>
+  <data name="NoiseReductionEffect_LibraryDescription" xml:space="preserve">
+    <value>ヒスノイズやハムノイズなどの持続的な雑音を抑えます（ノイズ除去、デノイズ / denoise, noise removal）。</value>
+  </data>
+  <data name="PitchShiftEffect_LibraryDescription" xml:space="preserve">
+    <value>音の高さを半音単位で上げ下げします（ピッチシフター、移調 / pitch shifter, transpose）。</value>
+  </data>
+  <data name="ResamplingEffect_LibraryDescription" xml:space="preserve">
+    <value>音声のサンプルレートをプロジェクトの設定に合わせて変換します（サンプルレート変換、リサンプリング / sample rate conversion, SRC）。</value>
+  </data>
+  <data name="VibratoEffect_LibraryDescription" xml:space="preserve">
+    <value>音の高さを周期的に揺らします（ピッチ変調、音程の揺れ / pitch modulation, pitch wobble）。</value>
+  </data>
+  <data name="RingModulatorEffect_LibraryDescription" xml:space="preserve">
+    <value>音声に一定周波数の信号を掛け合わせて金属的な音にします（リング変調、金属的な声 / ring modulation, metallic voice）。</value>
+  </data>
+  <data name="AudioEffectCategory_EqAndCleanup" xml:space="preserve">
+    <value>EQ・ノイズ除去</value>
+  </data>
+  <data name="AudioEffectCategory_Dynamics" xml:space="preserve">
+    <value>ダイナミクス</value>
+  </data>
+  <data name="AudioEffectCategory_TimeAndPitch" xml:space="preserve">
+    <value>時間・ピッチ</value>
+  </data>
+  <data name="AudioEffectCategory_DelayAndModulation" xml:space="preserve">
+    <value>ディレイ・モジュレーション</value>
+  </data>
+  <data name="DuckingEffect" xml:space="preserve">
+    <value>ダッキング</value>
+  </data>
+  <data name="DuckingEffect_LibraryDescription" xml:space="preserve">
+    <value>選択したレイヤーの音声がしきい値を超える間、この音声の音量を下げます。</value>
+  </data>
+  <data name="DuckingEffect_SourceLayers" xml:space="preserve">
+    <value>ソースレイヤー</value>
+  </data>
+  <data name="DuckingEffect_SourceLayers_Description" xml:space="preserve">
+    <value>この音声の音量を下げるきっかけとなるレイヤーを選択します。</value>
+  </data>
+  <data name="DuckingEffect_Threshold" xml:space="preserve">
+    <value>しきい値 (dBFS)</value>
+  </data>
+  <data name="DuckingEffect_Threshold_Description" xml:space="preserve">
+    <value>選択したレイヤーのうち最も大きい音がこの値を超えると、ダッキングが始まります。</value>
+  </data>
+  <data name="DuckingEffect_Reduction" xml:space="preserve">
+    <value>減衰量 (dB)</value>
+  </data>
+  <data name="DuckingEffect_Reduction_Description" xml:space="preserve">
+    <value>ダッキング中にこの音声の音量をどれだけ下げるかを指定します。</value>
+  </data>
+  <data name="DuckingEffect_Attack" xml:space="preserve">
+    <value>アタック (ms)</value>
+  </data>
+  <data name="DuckingEffect_Attack_Description" xml:space="preserve">
+    <value>ソースの音量がしきい値を超えてから、指定の減衰量に達するまでの時間です。</value>
+  </data>
+  <data name="DuckingEffect_Release" xml:space="preserve">
+    <value>リリース (ms)</value>
+  </data>
+  <data name="DuckingEffect_Release_Description" xml:space="preserve">
+    <value>ソースの音が小さくなってから、元の音量に戻るまでの時間です。</value>
+  </data>
+  <data name="DuckingEffect_NoSourceLayers" xml:space="preserve">
+    <value>選択できる他のレイヤーがありません。</value>
+  </data>
+  <data name="DuckingEffect_LayerNumber" xml:space="preserve">
+    <value>レイヤー {0}</value>
+  </data>
+  <data name="FadeEffect" xml:space="preserve">
+    <value>フェード</value>
+  </data>
+  <data name="FadeEffect_LibraryDescription" xml:space="preserve">
+    <value>クリップの始まりで徐々に音量を上げ、終わりで徐々に下げます（フェードイン、フェードアウト / fade in, fade out）。</value>
+  </data>
+  <data name="FadeEffect_FadeIn" xml:space="preserve">
+    <value>フェードイン</value>
+  </data>
+  <data name="FadeEffect_FadeIn_Description" xml:space="preserve">
+    <value>クリップの始まりで無音から徐々に音量が上がる際の長さ。</value>
+  </data>
+  <data name="FadeEffect_FadeOut" xml:space="preserve">
+    <value>フェードアウト</value>
+  </data>
+  <data name="FadeEffect_FadeOut_Description" xml:space="preserve">
+    <value>クリップの終わりで徐々に無音へ下がる際の長さ。</value>
+  </data>
+  <data name="FadeEffect_Curve" xml:space="preserve">
+    <value>カーブ</value>
+  </data>
+  <data name="FadeEffect_Curve_Description" xml:space="preserve">
+    <value>フェードの形状。</value>
+  </data>
+  <data name="FadeCurve_Linear" xml:space="preserve">
+    <value>線形</value>
+  </data>
+  <data name="FadeCurve_Exponential" xml:space="preserve">
+    <value>指数</value>
+  </data>
+  <data name="FadeCurve_Logarithmic" xml:space="preserve">
+    <value>対数</value>
+  </data>
+  <data name="FadeCurve_SCurve" xml:space="preserve">
+    <value>S字カーブ</value>
+  </data>
+</root>

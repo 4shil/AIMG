@@ -1,0 +1,452 @@
+<?xml version='1.0' encoding='utf-8'?>
+<root xmlns:ns1="urn:schemas-microsoft-com:xml-msdata" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:schema id="root">
+    <xs:element name="root" ns1:IsDataSet="true">
+
+    </xs:element>
+  </xs:schema>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>1.3</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="SourceSound" xml:space="preserve">
+    <value>사운드</value>
+  </data>
+  <data name="Sound" xml:space="preserve">
+    <value>사운드</value>
+  </data>
+  <data name="SourceSound_Source" xml:space="preserve">
+    <value>소스</value>
+  </data>
+  <data name="SoundGroup" xml:space="preserve">
+    <value>사운드 그룹</value>
+  </data>
+  <data name="Sound_OffsetPosition" xml:space="preserve">
+    <value>오프셋 위치</value>
+  </data>
+  <data name="Sound_Gain" xml:space="preserve">
+    <value>게인</value>
+  </data>
+  <data name="Sound_Speed" xml:space="preserve">
+    <value>속도</value>
+  </data>
+  <data name="AudioEffect" xml:space="preserve">
+    <value>오디오 효과</value>
+  </data>
+  <data name="DelayEffect" xml:space="preserve">
+    <value>딜레이</value>
+  </data>
+  <data name="DelayEffect_DelayTime" xml:space="preserve">
+    <value>딜레이 시간 (ms)</value>
+  </data>
+  <data name="DelayEffect_Feedback" xml:space="preserve">
+    <value>피드백 (%)</value>
+  </data>
+  <data name="DelayEffect_DryMix" xml:space="preserve">
+    <value>드라이 믹스 (%)</value>
+  </data>
+  <data name="DelayEffect_WetMix" xml:space="preserve">
+    <value>웻 믹스 (%)</value>
+  </data>
+  <data name="AudioEffectGroup" xml:space="preserve">
+    <value>그룹</value>
+  </data>
+  <data name="SceneSound" xml:space="preserve">
+    <value>장면 참조 (오디오)</value>
+  </data>
+  <data name="SceneSound_ReferencedScene" xml:space="preserve">
+    <value>참조된 장면</value>
+  </data>
+  <data name="Equalizer" xml:space="preserve">
+    <value>이퀄라이저</value>
+  </data>
+  <data name="Equalizer_Band" xml:space="preserve">
+    <value>이퀄라이저 밴드</value>
+  </data>
+  <data name="Equalizer_FilterType" xml:space="preserve">
+    <value>필터 유형</value>
+  </data>
+  <data name="Equalizer_Frequency" xml:space="preserve">
+    <value>주파수 (Hz)</value>
+  </data>
+  <data name="Equalizer_Q" xml:space="preserve">
+    <value>Q</value>
+  </data>
+  <data name="Equalizer_BandCount" xml:space="preserve">
+    <value>밴드 수</value>
+  </data>
+  <data name="Equalizer_Bands" xml:space="preserve">
+    <value>밴드</value>
+  </data>
+  <data name="Equalizer_Gain" xml:space="preserve">
+    <value>게인</value>
+  </data>
+  <data name="CompressorEffect" xml:space="preserve">
+    <value>컴프레서</value>
+  </data>
+  <data name="CompressorEffect_Threshold" xml:space="preserve">
+    <value>임계값 (dB)</value>
+  </data>
+  <data name="CompressorEffect_Ratio" xml:space="preserve">
+    <value>비율</value>
+  </data>
+  <data name="CompressorEffect_Attack" xml:space="preserve">
+    <value>어택 (ms)</value>
+  </data>
+  <data name="CompressorEffect_Release" xml:space="preserve">
+    <value>릴리즈 (ms)</value>
+  </data>
+  <data name="CompressorEffect_Knee" xml:space="preserve">
+    <value>니 (dB)</value>
+  </data>
+  <data name="CompressorEffect_MakeupGain" xml:space="preserve">
+    <value>메이크업 게인 (dB)</value>
+  </data>
+  <data name="CompressorEffect_Threshold_Description" xml:space="preserve">
+    <value>신호가 압축되는 레벨 임계값입니다.</value>
+  </data>
+  <data name="CompressorEffect_Ratio_Description" xml:space="preserve">
+    <value>임계값 이상에서 적용되는 압축량입니다. 값이 높을수록 더 강하게 압축됩니다.</value>
+  </data>
+  <data name="CompressorEffect_Attack_Description" xml:space="preserve">
+    <value>신호가 임계값을 넘은 후 압축이 시작되는 속도입니다.</value>
+  </data>
+  <data name="CompressorEffect_Release_Description" xml:space="preserve">
+    <value>신호가 임계값 아래로 떨어진 후 압축이 해제되는 속도입니다.</value>
+  </data>
+  <data name="CompressorEffect_Knee_Description" xml:space="preserve">
+    <value>임계값 주변에서 압축이 시작되는 완만함입니다. 0은 하드 니이고, 값이 클수록 더 부드럽습니다.</value>
+  </data>
+  <data name="CompressorEffect_MakeupGain_Description" xml:space="preserve">
+    <value>압축 후 감소된 레벨을 보상하기 위해 적용되는 게인입니다.</value>
+  </data>
+  <data name="CompressorEffect_Curve_ToolTip" xml:space="preserve">
+    <value>핸들을 좌우로 드래그하여 임계값을, 임계값 위의 곡선을 위아래로 드래그하여 비율을 설정합니다.</value>
+  </data>
+  <data name="LimiterEffect" xml:space="preserve">
+    <value>리미터</value>
+  </data>
+  <data name="LimiterEffect_Threshold" xml:space="preserve">
+    <value>임계값 (dB)</value>
+  </data>
+  <data name="LimiterEffect_Release" xml:space="preserve">
+    <value>릴리즈 (ms)</value>
+  </data>
+  <data name="LimiterEffect_Lookahead" xml:space="preserve">
+    <value>룩어헤드 (ms)</value>
+  </data>
+  <data name="LimiterEffect_MakeupGain" xml:space="preserve">
+    <value>메이크업 게인 (dB)</value>
+  </data>
+  <data name="LimiterEffect_Threshold_Description" xml:space="preserve">
+    <value>출력 상한입니다. 룩어헤드 창 내의 피크가 줄어들어 출력이 이 레벨 이하로 유지됩니다.</value>
+  </data>
+  <data name="LimiterEffect_Release_Description" xml:space="preserve">
+    <value>피크가 지나간 후 게인이 회복되는 속도입니다.</value>
+  </data>
+  <data name="LimiterEffect_Lookahead_Description" xml:space="preserve">
+    <value>리미터가 피크를 미리 감지하기 위해 앞을 보는 거리입니다. 0ms는 오디오 샘플 정확도를 유지하고, 값이 클수록 고정 지연을 희생하여 더 부드러운 리미팅을 제공합니다.</value>
+  </data>
+  <data name="LimiterEffect_MakeupGain_Description" xml:space="preserve">
+    <value>리미팅 후 적용되는 게인입니다. 최종 피크는 임계값 + 메이크업 게인에 도달할 수 있습니다.</value>
+  </data>
+  <data name="GateEffect" xml:space="preserve">
+    <value>게이트</value>
+  </data>
+  <data name="GateEffect_Threshold" xml:space="preserve">
+    <value>임계값 (dB)</value>
+  </data>
+  <data name="GateEffect_Attack" xml:space="preserve">
+    <value>어택 (ms)</value>
+  </data>
+  <data name="GateEffect_Hold" xml:space="preserve">
+    <value>홀드 (ms)</value>
+  </data>
+  <data name="GateEffect_Release" xml:space="preserve">
+    <value>릴리즈 (ms)</value>
+  </data>
+  <data name="GateEffect_Range" xml:space="preserve">
+    <value>범위 (dB)</value>
+  </data>
+  <data name="GateEffect_Threshold_Description" xml:space="preserve">
+    <value>게이트가 닫히고 신호를 감쇠시키는 레벨입니다.</value>
+  </data>
+  <data name="GateEffect_Attack_Description" xml:space="preserve">
+    <value>신호가 임계값 위로 올라가면 게이트가 열리는 속도입니다.</value>
+  </data>
+  <data name="GateEffect_Hold_Description" xml:space="preserve">
+    <value>신호가 임계값 아래로 떨어진 후 게이트가 열린 상태를 유지하는 시간입니다.</value>
+  </data>
+  <data name="GateEffect_Release_Description" xml:space="preserve">
+    <value>홀드 시간이 지난 후 게이트가 닫히는 속도입니다.</value>
+  </data>
+  <data name="GateEffect_Range_Description" xml:space="preserve">
+    <value>게이트가 닫혀 있는 동안 적용되는 감쇠입니다. 0은 게이팅을 비활성화하고, 더 음수 값은 더 강하게 감쇠합니다.</value>
+  </data>
+  <data name="TimeStretchEffect" xml:space="preserve">
+    <value>타임 스트레치</value>
+  </data>
+  <data name="TimeStretchEffect_Speed" xml:space="preserve">
+    <value>속도 (%)</value>
+  </data>
+  <data name="TimeStretchEffect_Speed_Description" xml:space="preserve">
+    <value>음높이를 유지하면서 재생 속도를 변경합니다. 100%는 정상 속도, 50%는 절반 속도, 200%는 두 배 속도입니다.</value>
+  </data>
+  <data name="NoiseReductionEffect" xml:space="preserve">
+    <value>노이즈 제거</value>
+  </data>
+  <data name="NoiseReductionEffect_Reduction" xml:space="preserve">
+    <value>감소량 (dB)</value>
+  </data>
+  <data name="NoiseReductionEffect_Sensitivity" xml:space="preserve">
+    <value>감도 (dB)</value>
+  </data>
+  <data name="NoiseReductionEffect_Smoothing" xml:space="preserve">
+    <value>스무딩 (%)</value>
+  </data>
+  <data name="NoiseReductionEffect_Adaptation" xml:space="preserve">
+    <value>적응 시간 (초)</value>
+  </data>
+  <data name="NoiseReductionEffect_Reduction_Description" xml:space="preserve">
+    <value>감지된 노이즈를 감쇠시키는 양입니다. 0dB는 오디오를 변경하지 않으며, 값이 클수록 노이즈를 더 많이 제거하지만 처리 흔적이 더 잘 들립니다.</value>
+  </data>
+  <data name="NoiseReductionEffect_Sensitivity_Description" xml:space="preserve">
+    <value>학습된 노이즈 레벨에 가까운 소리를 얼마나 쉽게 노이즈로 간주할지 정합니다. 변동하는 노이즈에는 높이고, 숨소리나 자음 같은 작은 소리가 사라질 때는 낮춥니다.</value>
+  </data>
+  <data name="NoiseReductionEffect_Smoothing_Description" xml:space="preserve">
+    <value>감소 정도가 시간에 따라 얼마나 부드럽게 변하는지 정합니다. 값이 클수록 남은 노이즈가 일렁이는 현상을 막고, 작을수록 작은 소리에 더 빠르게 반응합니다.</value>
+  </data>
+  <data name="NoiseReductionEffect_Adaptation_Description" xml:space="preserve">
+    <value>노이즈 레벨을 학습하는 데 사용하는 과거 오디오의 길이입니다. 이보다 오래 지속되는 소리는 노이즈로 간주되므로 음악에는 길게, 변하는 노이즈에는 짧게 설정합니다.</value>
+  </data>
+  <data name="Sound_Pan" xml:space="preserve">
+    <value>팬</value>
+  </data>
+  <data name="Sound_SurroundPan" xml:space="preserve">
+    <value>앞 / 뒤</value>
+  </data>
+  <data name="Sound_CenterLevel" xml:space="preserve">
+    <value>센터</value>
+  </data>
+  <data name="Sound_LfeLevel" xml:space="preserve">
+    <value>LFE</value>
+  </data>
+  <data name="SourceSound_ChannelMap" xml:space="preserve">
+    <value>채널 할당</value>
+  </data>
+  <data name="SourceSound_ChannelMap_Description" xml:space="preserve">
+    <value>소스 채널을 이 클립에 할당합니다. JSON: {"Format":"Stereo","Sources":[2,3],"SourceLayout":{"ChannelCount":4,"Speakers":51}}. Format: Auto, Mono, Stereo, Surround51 또는 Surround71. Sources는 클립 채널마다 0부터 시작하는 인덱스이며 -1은 무음입니다. SourceLayout은 소스 채널 수와 숫자 스피커 마스크(위치 정보가 없으면 0)를 저장합니다. 소스 레이아웃이 바뀌면 Auto를 사용합니다. Auto: {"Format":"Auto","Sources":[]}.</value>
+  </data>
+  <data name="ChannelMap_Format" xml:space="preserve">
+    <value>형식</value>
+  </data>
+  <data name="ChannelMap_Auto" xml:space="preserve">
+    <value>자동</value>
+  </data>
+  <data name="ChannelMap_Surround51" xml:space="preserve">
+    <value>5.1ch</value>
+  </data>
+  <data name="ChannelMap_Surround71" xml:space="preserve">
+    <value>7.1ch</value>
+  </data>
+  <data name="ChannelMap_None" xml:space="preserve">
+    <value>없음</value>
+  </data>
+  <data name="Panner_Title" xml:space="preserve">
+    <value>패너</value>
+  </data>
+  <data name="Panner_Help" xml:space="preserve">
+    <value>퍽을 드래그하여 위치를 조절합니다. 두 번 클릭하면 초기화됩니다.</value>
+  </data>
+  <data name="PitchShiftEffect" xml:space="preserve">
+    <value>피치 시프트</value>
+  </data>
+  <data name="PitchShiftEffect_Semitones" xml:space="preserve">
+    <value>반음</value>
+  </data>
+  <data name="ResamplingEffect" xml:space="preserve">
+    <value>리샘플링</value>
+  </data>
+  <data name="ResamplingEffect_Method" xml:space="preserve">
+    <value>방식</value>
+  </data>
+  <data name="ResamplingEffect_Method_Description" xml:space="preserve">
+    <value>오디오를 프로젝트의 샘플 속도로 변환할 때 샘플 사이를 채우는 방법입니다. 홀드가 가장 거칠고, 선형, Catmull–Rom과 4점 Lagrange 순으로 부드러워집니다. Sinc 16과 Sinc 64는 변환으로 생기거나 접히는 불필요한 주파수도 제거해 가장 깨끗한 결과를 냅니다. 이 효과보다 앞의 효과는 원본의 샘플 속도로, 뒤의 효과는 프로젝트의 샘플 속도로 처리됩니다.</value>
+  </data>
+  <data name="ResamplingMethod_Hold" xml:space="preserve">
+    <value>홀드</value>
+  </data>
+  <data name="ResamplingMethod_Linear" xml:space="preserve">
+    <value>선형</value>
+  </data>
+  <data name="ResamplingMethod_CatmullRom" xml:space="preserve">
+    <value>Catmull–Rom</value>
+  </data>
+  <data name="ResamplingMethod_Lagrange" xml:space="preserve">
+    <value>4점 Lagrange</value>
+  </data>
+  <data name="ResamplingMethod_Sinc16" xml:space="preserve">
+    <value>Sinc 16</value>
+  </data>
+  <data name="ResamplingMethod_Sinc64" xml:space="preserve">
+    <value>Sinc 64</value>
+  </data>
+  <data name="VibratoEffect" xml:space="preserve">
+    <value>비브라토</value>
+  </data>
+  <data name="VibratoEffect_Rate" xml:space="preserve">
+    <value>속도 (Hz)</value>
+  </data>
+  <data name="VibratoEffect_Depth" xml:space="preserve">
+    <value>깊이 (ms)</value>
+  </data>
+  <data name="RingModulatorEffect" xml:space="preserve">
+    <value>링 모듈레이터</value>
+  </data>
+  <data name="RingModulatorEffect_Frequency" xml:space="preserve">
+    <value>주파수 (Hz)</value>
+  </data>
+  <data name="RingModulatorEffect_Mix" xml:space="preserve">
+    <value>믹스 (%)</value>
+  </data>
+  <data name="SourceSound_LibraryDescription" xml:space="preserve">
+    <value>미디어 파일의 오디오를 재생합니다 (오디오 클립, 사운드 소스 / audio clip, sound source).</value>
+  </data>
+  <data name="SceneSound_LibraryDescription" xml:space="preserve">
+    <value>다른 장면의 오디오 믹스를 재생합니다 (중첩 오디오, 프리컴프 오디오 / nested audio, precomp audio).</value>
+  </data>
+  <data name="SoundGroup_LibraryDescription" xml:space="preserve">
+    <value>여러 소리를 믹스해 한꺼번에 조절할 수 있게 합니다 (오디오 버스, 서브믹스, 오디오 그룹 / audio bus, submix, audio group).</value>
+  </data>
+  <data name="DelayEffect_LibraryDescription" xml:space="preserve">
+    <value>설정한 시간 간격으로 소리를 반복합니다 (에코, 오디오 딜레이 / echo, audio delay).</value>
+  </data>
+  <data name="EqualizerEffect_LibraryDescription" xml:space="preserve">
+    <value>주파수 대역별로 레벨을 높이거나 낮춥니다 (EQ, 그래픽 이퀄라이저, 톤 조절 / EQ, graphic equalizer, tone control).</value>
+  </data>
+  <data name="CompressorEffect_LibraryDescription" xml:space="preserve">
+    <value>큰 소리의 레벨을 줄여 다이내믹 레인지를 좁힙니다 (다이내믹 레인지 압축, 오디오 컴프레서 / dynamic range compression, audio compressor).</value>
+  </data>
+  <data name="LimiterEffect_LibraryDescription" xml:space="preserve">
+    <value>오디오 피크가 설정한 레벨을 넘지 않도록 합니다 (피크 리미터, 브릭월 리미터 / peak limiter, brickwall limiter).</value>
+  </data>
+  <data name="GateEffect_LibraryDescription" xml:space="preserve">
+    <value>설정한 레벨보다 작은 소리를 줄입니다 (노이즈 게이트, 익스팬더 / noise gate, expander).</value>
+  </data>
+  <data name="TimeStretchEffect_LibraryDescription" xml:space="preserve">
+    <value>음높이를 유지하면서 오디오 재생 속도를 바꿉니다 (타임 스트레치, 속도 변경, 피치 유지 / time stretch, speed change, preserve pitch).</value>
+  </data>
+  <data name="NoiseReductionEffect_LibraryDescription" xml:space="preserve">
+    <value>쉿 소리나 웅웅거리는 소리처럼 지속되는 배경 잡음을 줄입니다 (노이즈 제거, 잡음 제거 / denoise, noise removal).</value>
+  </data>
+  <data name="PitchShiftEffect_LibraryDescription" xml:space="preserve">
+    <value>오디오의 음높이를 반음 단위로 높이거나 낮춥니다 (피치 시프터, 조옮김 / pitch shifter, transpose).</value>
+  </data>
+  <data name="ResamplingEffect_LibraryDescription" xml:space="preserve">
+    <value>오디오의 샘플 레이트를 프로젝트 설정에 맞게 변환합니다 (샘플 레이트 변환, 리샘플링 / sample rate conversion, SRC).</value>
+  </data>
+  <data name="VibratoEffect_LibraryDescription" xml:space="preserve">
+    <value>오디오의 음높이를 주기적으로 높였다 낮춥니다 (피치 변조, 음높이 흔들림 / pitch modulation, pitch wobble).</value>
+  </data>
+  <data name="RingModulatorEffect_LibraryDescription" xml:space="preserve">
+    <value>오디오에 일정한 주파수의 신호를 곱해 금속성 소리를 냅니다 (링 변조, 금속성 음성 / ring modulation, metallic voice).</value>
+  </data>
+  <data name="AudioEffectCategory_EqAndCleanup" xml:space="preserve">
+    <value>이퀄라이징 및 잡음 제거</value>
+  </data>
+  <data name="AudioEffectCategory_Dynamics" xml:space="preserve">
+    <value>다이내믹스</value>
+  </data>
+  <data name="AudioEffectCategory_TimeAndPitch" xml:space="preserve">
+    <value>시간 및 피치</value>
+  </data>
+  <data name="AudioEffectCategory_DelayAndModulation" xml:space="preserve">
+    <value>딜레이 및 변조</value>
+  </data>
+  <data name="DuckingEffect" xml:space="preserve">
+    <value>더킹</value>
+  </data>
+  <data name="DuckingEffect_LibraryDescription" xml:space="preserve">
+    <value>선택한 레이어의 오디오가 임계값을 넘으면 이 소리의 음량을 낮춥니다.</value>
+  </data>
+  <data name="DuckingEffect_SourceLayers" xml:space="preserve">
+    <value>소스 레이어</value>
+  </data>
+  <data name="DuckingEffect_SourceLayers_Description" xml:space="preserve">
+    <value>이 소리의 음량을 낮추는 기준으로 사용할 레이어를 선택합니다.</value>
+  </data>
+  <data name="DuckingEffect_Threshold" xml:space="preserve">
+    <value>임계값 (dBFS)</value>
+  </data>
+  <data name="DuckingEffect_Threshold_Description" xml:space="preserve">
+    <value>선택한 레이어 중 가장 큰 소리가 이 수준을 넘으면 더킹이 시작됩니다.</value>
+  </data>
+  <data name="DuckingEffect_Reduction" xml:space="preserve">
+    <value>감소량 (dB)</value>
+  </data>
+  <data name="DuckingEffect_Reduction_Description" xml:space="preserve">
+    <value>더킹이 활성화되었을 때 이 소리의 음량을 낮추는 정도입니다.</value>
+  </data>
+  <data name="DuckingEffect_Attack" xml:space="preserve">
+    <value>어택 (ms)</value>
+  </data>
+  <data name="DuckingEffect_Attack_Description" xml:space="preserve">
+    <value>소스가 임계값을 넘은 후 설정한 감소량에 도달할 때까지 걸리는 시간입니다.</value>
+  </data>
+  <data name="DuckingEffect_Release" xml:space="preserve">
+    <value>릴리스 (ms)</value>
+  </data>
+  <data name="DuckingEffect_Release_Description" xml:space="preserve">
+    <value>소스가 조용해진 후 원래 음량으로 돌아갈 때까지 걸리는 시간입니다.</value>
+  </data>
+  <data name="DuckingEffect_NoSourceLayers" xml:space="preserve">
+    <value>선택할 수 있는 다른 레이어가 없습니다.</value>
+  </data>
+  <data name="DuckingEffect_LayerNumber" xml:space="preserve">
+    <value>레이어 {0}</value>
+  </data>
+  <data name="FadeEffect" xml:space="preserve">
+    <value>페이드</value>
+  </data>
+  <data name="FadeEffect_LibraryDescription" xml:space="preserve">
+    <value>오디오 시작 부분의 볼륨을 서서히 높이고 끝 부분에서 서서히 낮춥니다(페이드 인, 페이드 아웃 / fade in, fade out).</value>
+  </data>
+  <data name="FadeEffect_FadeIn" xml:space="preserve">
+    <value>페이드 인</value>
+  </data>
+  <data name="FadeEffect_FadeIn_Description" xml:space="preserve">
+    <value>클립 시작 부분에서 무음 상태에서 볼륨이 서서히 증가하는 시간입니다.</value>
+  </data>
+  <data name="FadeEffect_FadeOut" xml:space="preserve">
+    <value>페이드 아웃</value>
+  </data>
+  <data name="FadeEffect_FadeOut_Description" xml:space="preserve">
+    <value>클립 끝 부분에서 볼륨이 서서히 무음이 되는 시간입니다.</value>
+  </data>
+  <data name="FadeEffect_Curve" xml:space="preserve">
+    <value>곡선</value>
+  </data>
+  <data name="FadeEffect_Curve_Description" xml:space="preserve">
+    <value>페이드 엔벨로프의 모양입니다.</value>
+  </data>
+  <data name="FadeCurve_Linear" xml:space="preserve">
+    <value>선형</value>
+  </data>
+  <data name="FadeCurve_Exponential" xml:space="preserve">
+    <value>지수</value>
+  </data>
+  <data name="FadeCurve_Logarithmic" xml:space="preserve">
+    <value>로그</value>
+  </data>
+  <data name="FadeCurve_SCurve" xml:space="preserve">
+    <value>S자 곡선</value>
+  </data>
+</root>
