@@ -1,0 +1,1362 @@
+<?xml version='1.0' encoding='utf-8'?>
+<root xmlns:ns1="urn:schemas-microsoft-com:xml-msdata" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:schema id="root">
+    <xs:element name="root" ns1:IsDataSet="true">
+
+    </xs:element>
+  </xs:schema>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>1.3</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="SignOut" xml:space="preserve">
+    <value>로그아웃</value>
+    <comment />
+  </data>
+  <data name="ChangeAccountSettings" xml:space="preserve">
+    <value>계정 설정 변경</value>
+    <comment />
+  </data>
+  <data name="SignIn" xml:space="preserve">
+    <value>로그인</value>
+    <comment />
+  </data>
+  <data name="SignInWith" xml:space="preserve">
+    <value>소셜 계정으로 로그인</value>
+    <comment />
+  </data>
+  <data name="SignInViaBrowser" xml:space="preserve">
+    <value>브라우저로 로그인</value>
+    <comment />
+  </data>
+  <data name="Editor_Extension_Priority" xml:space="preserve">
+    <value>편집기 확장 우선 순위</value>
+    <comment />
+  </data>
+  <data name="Higher" xml:space="preserve">
+    <value>높음</value>
+    <comment />
+  </data>
+  <data name="Lower" xml:space="preserve">
+    <value>낮음</value>
+    <comment />
+  </data>
+  <data name="All_Editor_Extensions" xml:space="preserve">
+    <value>모든 편집기 확장</value>
+    <comment />
+  </data>
+  <data name="Add_file_extension" xml:space="preserve">
+    <value>파일 확장자 추가</value>
+    <comment />
+  </data>
+  <data name="Theme_Tip" xml:space="preserve">
+    <value>표시할 앱의 테마를 선택하세요.</value>
+    <comment />
+  </data>
+  <data name="Please_enter_a_file_extension" xml:space="preserve">
+    <value>파일 확장자를 입력하세요.</value>
+    <comment />
+  </data>
+  <data name="The_following_characters_are_not_allowed" xml:space="preserve">
+    <value>다음 문자는 사용할 수 없습니다 (" &gt; &lt; | : ? * \\ /)</value>
+    <comment />
+  </data>
+  <data name="This_file_extension_already_exists" xml:space="preserve">
+    <value>이 파일 확장자는 이미 존재합니다.</value>
+    <comment />
+  </data>
+  <data name="CopyVersionInfo" xml:space="preserve">
+    <value>버전 정보 복사</value>
+    <comment />
+  </data>
+  <data name="DeviceInformation" xml:space="preserve">
+    <value>장치 정보</value>
+  </data>
+  <data name="DecoderPriority" xml:space="preserve">
+    <value>디코더 우선 순위</value>
+    <comment />
+  </data>
+  <data name="DecoderPriority_Description" xml:space="preserve">
+    <value>디코더의 우선 순위를 변경할 수 있습니다. 위쪽 디코더가 우선합니다.</value>
+    <comment />
+  </data>
+  <data name="AccentColor" xml:space="preserve">
+    <value>강조 색상</value>
+    <comment />
+  </data>
+  <data name="CustomColor" xml:space="preserve">
+    <value>사용자 지정 색상</value>
+    <comment />
+  </data>
+  <data name="UseCustomAccentColor" xml:space="preserve">
+    <value>사용자 지정 강조 색상 사용</value>
+    <comment />
+  </data>
+  <data name="UseNativeContextMenus" xml:space="preserve">
+    <value>네이티브 컨텍스트 메뉴 사용</value>
+    <comment />
+  </data>
+  <data name="UseNativeContextMenus_Description" xml:space="preserve">
+    <value>오른쪽 클릭 메뉴를 macOS 기본 메뉴로 표시합니다.</value>
+    <comment />
+  </data>
+  <data name="ReduceMotion" xml:space="preserve">
+    <value>동작 줄이기</value>
+    <comment />
+  </data>
+  <data name="ReduceMotion_Description" xml:space="preserve">
+    <value>컨트롤이 미끄러지거나 커지거나 옆의 컨트롤을 밀어내지 않고 제자리에서 페이드로 나타납니다.</value>
+    <comment />
+  </data>
+  <data name="Telemetry_Beutl_Application" xml:space="preserve">
+    <value>애플리케이션</value>
+    <comment />
+  </data>
+  <data name="Telemetry_Description_Beutl_Application" xml:space="preserve">
+    <value>세션 시작과 실행 시간, 프로젝트 작업과 내보내기 결과, 사용한 도구 탭과 기능, 확정된 편집과 편집한 속성 이름, 활성화된 효과 유형을 수집합니다. 상세 사용 데이터에는 프로젝트 및 파일 이름, 경로, URL, 프롬프트, 검색어, 명령 인수, 속성 값 또는 미디어 콘텐츠가 포함되지 않습니다. 언제든지 이 수집을 중지할 수 있습니다.</value>
+    <comment />
+  </data>
+  <data name="Telemetry_Beutl_PackageManagement" xml:space="preserve">
+    <value>패키지 관리</value>
+    <comment />
+  </data>
+  <data name="Telemetry_Description_Beutl_PackageManagement" xml:space="preserve">
+    <value>확장 프로그램을 설치하고 로드하는 데 걸린 시간을 수집합니다.</value>
+    <comment />
+  </data>
+  <data name="Telemetry_Beutl_Api_Client" xml:space="preserve">
+    <value>API 클라이언트</value>
+    <comment />
+  </data>
+  <data name="Telemetry_Description_Beutl_Api_Client" xml:space="preserve">
+    <value>확장 스토어 및 계정 기능에서 사용하는 API 호출 시간을 수집합니다.</value>
+    <comment />
+  </data>
+  <data name="Telemetry" xml:space="preserve">
+    <value>원격 분석</value>
+    <comment />
+  </data>
+  <data name="Privacy" xml:space="preserve">
+    <value>개인정보 보호</value>
+  </data>
+  <data name="AutoDownloadUpdates" xml:space="preserve">
+    <value>업데이트 자동 다운로드</value>
+  </data>
+  <data name="AutoDownloadUpdates_Description" xml:space="preserve">
+    <value>Beutl을 시작할 때 새 버전이 있으면 백그라운드에서 다운로드합니다. 설치 시점은 직접 선택할 수 있습니다.</value>
+  </data>
+  <data name="Telemetry_Description" xml:space="preserve">
+    <value>Beutl을 개선하기 위해 익명 사용 데이터를 수집합니다. 이 설정은 애플리케이션을 다시 시작한 후 적용됩니다. 자세한 내용은 다음 페이지를 참조하세요.</value>
+    <comment />
+  </data>
+  <data name="AutoAdjustSceneDuration" xml:space="preserve">
+    <value>장면 길이 자동 조정</value>
+    <comment />
+  </data>
+  <data name="AutoAdjustSceneDuration_Description" xml:space="preserve">
+    <value>요소가 추가될 때 장면의 길이를 조정해야 하면 자동으로 조정합니다.</value>
+    <comment />
+  </data>
+  <data name="DefaultProjectDirectory" xml:space="preserve">
+    <value>프로젝트 기본 위치</value>
+  </data>
+  <data name="DefaultProjectDirectory_Description" xml:space="preserve">
+    <value>새 프로젝트를 만드는 폴더입니다. 비워 두면 마지막으로 사용한 프로젝트와 같은 위치를 사용합니다.</value>
+  </data>
+  <data name="DefaultProjectDirectory_LastUsed" xml:space="preserve">
+    <value>마지막으로 사용한 위치</value>
+  </data>
+  <data name="DefaultProjectDirectory_NotFound" xml:space="preserve">
+    <value>폴더를 찾을 수 없습니다.</value>
+  </data>
+  <data name="AutoUnloadIdleProject" xml:space="preserve">
+    <value>유휴 프로젝트 언로드</value>
+  </data>
+  <data name="AutoUnloadIdleProject_Description" xml:space="preserve">
+    <value>백그라운드에서 열려 있는 프로젝트에서 한동안 아무 작업도 실행되지 않으면 편집 내용을 저장한 뒤 메모리에서 해제합니다. 다시 선택하면 파일에서 읽어 옵니다.</value>
+  </data>
+  <data name="IdleUnloadTimeoutMinutes" xml:space="preserve">
+    <value>유휴 프로젝트를 언로드하기까지의 시간(분)</value>
+  </data>
+  <data name="IdleUnloadTimeoutMinutes_Description" xml:space="preserve">
+    <value>백그라운드 프로젝트가 마지막 작업이 끝난 뒤 로드된 상태로 유지되는 시간입니다.</value>
+  </data>
+  <data name="EnablePointerLockInProperty" xml:space="preserve">
+    <value>포인터 잠금 사용</value>
+    <comment />
+  </data>
+  <data name="EnablePointerLockInProperty_Description" xml:space="preserve">
+    <value>속성 편집기에서 끌기 작업 중에 커서를 숨깁니다. (Windows 및 macOS 전용)</value>
+    <comment />
+  </data>
+  <data name="Telemetry_Beutl_Logging" xml:space="preserve">
+    <value>로깅</value>
+    <comment />
+  </data>
+  <data name="Telemetry_Description_Beutl_Logging" xml:space="preserve">
+    <value>더 자세한 사용 정보를 수집합니다. 전송된 로그는 ".beutl/log" 디렉터리에도 저장됩니다.</value>
+    <comment />
+  </data>
+  <data name="ProxyMedia" xml:space="preserve">
+    <value>프록시 미디어</value>
+    <comment />
+  </data>
+  <data name="ProxyStoreRootPath" xml:space="preserve">
+    <value>저장 위치</value>
+    <comment />
+  </data>
+  <data name="ProxyStoreRootPath_Description" xml:space="preserve">
+    <value>프록시 파일이 이 폴더에 저장됩니다. 변경 사항은 다시 시작 후 적용됩니다.</value>
+    <comment />
+  </data>
+  <data name="ProxyStoreMaxTotalGiB" xml:space="preserve">
+    <value>최대 저장 크기</value>
+    <comment />
+  </data>
+  <data name="ProxyStoreMaxTotalGiB_Description" xml:space="preserve">
+    <value>저장소가 이 크기를 초과하면 가장 오래 사용하지 않은 프록시가 제거됩니다. 변경 사항은 다시 시작 후 적용됩니다.</value>
+    <comment />
+  </data>
+  <data name="ProxyDefaultPreset" xml:space="preserve">
+    <value>기본 프리셋</value>
+    <comment />
+  </data>
+  <data name="ProxyDefaultPreset_Description" xml:space="preserve">
+    <value>프록시 도구 탭에서 기본적으로 선택되는 프리셋입니다.</value>
+    <comment />
+  </data>
+  <data name="FrameCacheMaxSize" xml:space="preserve">
+    <value>최대 바이트</value>
+    <comment />
+  </data>
+  <data name="FrameCacheMaxSize_Description" xml:space="preserve">
+    <value>이 바이트 수를 초과하지 않도록 캐시 수가 조정됩니다.</value>
+    <comment />
+  </data>
+  <data name="FrameCacheScale" xml:space="preserve">
+    <value>배율</value>
+    <comment />
+  </data>
+  <data name="FrameCacheScale_Original" xml:space="preserve">
+    <value>원본</value>
+    <comment />
+  </data>
+  <data name="FrameCacheScale_FitToPreviewer" xml:space="preserve">
+    <value>미리 보기 화면에 맞춤</value>
+    <comment />
+  </data>
+  <data name="FrameCacheScale_Half" xml:space="preserve">
+    <value>절반</value>
+    <comment />
+  </data>
+  <data name="FrameCacheScale_Quarter" xml:space="preserve">
+    <value>1/4</value>
+    <comment />
+  </data>
+  <data name="FrameCacheColorType" xml:space="preserve">
+    <value>색상 공간</value>
+    <comment />
+  </data>
+  <data name="PropertyEditor" xml:space="preserve">
+    <value>속성 편집기</value>
+    <comment />
+  </data>
+  <data name="EnableFrameCache" xml:space="preserve">
+    <value>프레임 캐시 사용</value>
+    <comment />
+  </data>
+  <data name="NodeCache" xml:space="preserve">
+    <value>노드 캐시</value>
+    <comment />
+  </data>
+  <data name="EnableNodeCache" xml:space="preserve">
+    <value>노드 캐시 사용</value>
+    <comment />
+  </data>
+  <data name="NodeCacheMaxPixels" xml:space="preserve">
+    <value>최대 픽셀</value>
+    <comment />
+  </data>
+  <data name="NodeCacheMinPixels" xml:space="preserve">
+    <value>최소 픽셀</value>
+    <comment />
+  </data>
+  <data name="NodeCacheWarning" xml:space="preserve">
+    <value>노드 캐시를 사용하면 미리 보기의 렌더링 결과가 달라질 수 있습니다. 애니메이션 중에는 거의 효과가 없고 오히려 렌더링이 느려질 수 있습니다. 내보내기는 항상 캐시 없이 렌더링하므로 미리 보기와 내보내기 결과가 일치하지 않을 수 있습니다.</value>
+    <comment />
+  </data>
+  <data name="SwapTimelineScrollDirection" xml:space="preserve">
+    <value>타임라인 스크롤 방향 바꾸기</value>
+    <comment />
+  </data>
+  <data name="TimelineAutoScrollMode" xml:space="preserve">
+    <value>재생 중 타임라인 자동 스크롤</value>
+    <comment />
+  </data>
+  <data name="TimelineAutoScrollMode_Description" xml:space="preserve">
+    <value>재생 위치를 따라가도록 타임라인을 자동으로 스크롤합니다</value>
+    <comment />
+  </data>
+  <data name="TimelineAutoScrollMode_None" xml:space="preserve">
+    <value>끄기</value>
+    <comment />
+  </data>
+  <data name="TimelineAutoScrollMode_AlwaysFollow" xml:space="preserve">
+    <value>항상 따라가기</value>
+    <comment />
+  </data>
+  <data name="TimelineAutoScrollMode_PageScroll" xml:space="preserve">
+    <value>페이지 스크롤</value>
+    <comment />
+  </data>
+  <data name="TimeDisplayFormat" xml:space="preserve">
+    <value>시간 표시 형식</value>
+    <comment />
+  </data>
+  <data name="TimeDisplayFormat_Description" xml:space="preserve">
+    <value>미리 보기, 타임라인, 마커 목록에서 시간을 표시하는 형식입니다. 미리 보기의 시간을 마우스 오른쪽 버튼으로 클릭해도 바꿀 수 있습니다.</value>
+    <comment />
+  </data>
+  <data name="TimeDisplayFormat_Time" xml:space="preserve">
+    <value>시간 (00:00:02.50)</value>
+    <comment />
+  </data>
+  <data name="TimeDisplayFormat_Timecode" xml:space="preserve">
+    <value>타임코드 (00:00:02:15)</value>
+    <comment />
+  </data>
+  <data name="TimeDisplayFormat_Frames" xml:space="preserve">
+    <value>프레임 번호 (75)</value>
+    <comment />
+  </data>
+  <data name="ClampResizeToOriginalLength" xml:space="preserve">
+    <value>원본 미디어 길이로 크기 조정 제한</value>
+    <comment />
+  </data>
+  <data name="ClampResizeToOriginalLength_Description" xml:space="preserve">
+    <value>타임라인 요소가 원본 미디어 길이를 초과하여 크기가 조정되지 않도록 방지합니다</value>
+    <comment />
+  </data>
+  <data name="ShowTimelineThumbnailsByDefault" xml:space="preserve">
+    <value>타임라인 썸네일을 기본으로 표시</value>
+    <comment />
+  </data>
+  <data name="ShowTimelineThumbnailsByDefault_Description" xml:space="preserve">
+    <value>타임라인 클립에 필름스트립과 파형을 표시합니다. 끄면 클립의 컨텍스트 메뉴에서 클립별로 켤 수 있으며, 미디어가 많은 타임라인의 확대/축소가 가벼워집니다.</value>
+    <comment />
+  </data>
+  <data name="TimelineLayerSize" xml:space="preserve">
+    <value>타임라인 레이어 높이</value>
+    <comment />
+  </data>
+  <data name="TimelineLayerSize_Small" xml:space="preserve">
+    <value>작게</value>
+    <comment />
+  </data>
+  <data name="TimelineLayerSize_Medium" xml:space="preserve">
+    <value>보통</value>
+    <comment />
+  </data>
+  <data name="TimelineLayerSize_Large" xml:space="preserve">
+    <value>크게</value>
+    <comment />
+  </data>
+  <data name="SettingsScope_ApplyChangesTo" xml:space="preserve">
+    <value>변경 사항을 {0}에 적용</value>
+  </data>
+  <data name="SettingsScope_AllEnvironments" xml:space="preserve">
+    <value>모든 환경</value>
+  </data>
+  <data name="SettingsScope_ThisEnvironment" xml:space="preserve">
+    <value>이 환경({0})</value>
+  </data>
+  <data name="SettingsScope_PerEnvironment" xml:space="preserve">
+    <value>환경별</value>
+  </data>
+  <data name="SettingsScope_PerEnvironment_Tip" xml:space="preserve">
+    <value>이 설정은 환경마다 값을 따로 가집니다. 여기에서 변경한 내용은 이 환경에만 적용됩니다.</value>
+  </data>
+  <data name="SettingsScope_PerEnvironment_TipFor" xml:space="preserve">
+    <value>이 설정은 환경마다 값을 따로 가집니다. 여기에서 변경한 내용은 {0}에만 적용됩니다.</value>
+  </data>
+  <data name="SettingsScope_OnlyOnItsEnvironment" xml:space="preserve">
+    <value>이 설정은 {0}에서만 변경할 수 있습니다.</value>
+  </data>
+  <data name="SettingsScope_Differs" xml:space="preserve">
+    <value>환경마다 값이 다릅니다</value>
+  </data>
+  <data name="SettingsScope_Default" xml:space="preserve">
+    <value>기본값</value>
+  </data>
+  <data name="SettingsScope_Environment" xml:space="preserve">
+    <value>환경</value>
+  </data>
+  <data name="SettingsScope_ThisEnvironmentMark" xml:space="preserve">
+    <value>{0}(이 환경)</value>
+  </data>
+  <data name="SettingsScope_UseDefault" xml:space="preserve">
+    <value>이 환경에서 기본값 사용</value>
+  </data>
+  <data name="SettingsScope_UseDefaultOn" xml:space="preserve">
+    <value>{0}에서 기본값 사용</value>
+  </data>
+  <data name="SettingsScope_SetEveryEnvironment" xml:space="preserve">
+    <value>모든 환경을 이 값으로 설정</value>
+  </data>
+  <data name="SettingsScope_NotSet" xml:space="preserve">
+    <value>설정 안 함</value>
+  </data>
+  <data name="Performance" xml:space="preserve">
+    <value>성능</value>
+  </data>
+  <data name="Graphics" xml:space="preserve">
+    <value>그래픽</value>
+    <comment />
+  </data>
+  <data name="SelectedGpu" xml:space="preserve">
+    <value>GPU</value>
+    <comment />
+  </data>
+  <data name="SelectedGpu_Description" xml:space="preserve">
+    <value>렌더링에 사용할 GPU를 선택하세요. 변경 사항은 다시 시작 후 적용됩니다.</value>
+    <comment />
+  </data>
+  <data name="SelectedGpu_Auto" xml:space="preserve">
+    <value>자동</value>
+    <comment />
+  </data>
+  <data name="Account" xml:space="preserve">
+    <value>계정</value>
+  </data>
+  <data name="ColorPalette" xml:space="preserve">
+    <value>색상 팔레트</value>
+  </data>
+  <data name="AvailableGPUs" xml:space="preserve">
+    <value>사용 가능한 GPU</value>
+  </data>
+  <data name="AvailableMemory" xml:space="preserve">
+    <value>사용 가능한 메모리</value>
+  </data>
+  <data name="Dark" xml:space="preserve">
+    <value>어두움</value>
+  </data>
+  <data name="DarkClassic" xml:space="preserve">
+    <value>어두움(클래식)</value>
+  </data>
+  <data name="ExtensionsSettings" xml:space="preserve">
+    <value>확장 설정</value>
+  </data>
+  <data name="Keymap" xml:space="preserve">
+    <value>키맵</value>
+  </data>
+  <data name="Keymap_Search" xml:space="preserve">
+    <value>단축키 검색</value>
+  </data>
+  <data name="Keymap_NoResults" xml:space="preserve">
+    <value>일치하는 단축키가 없습니다</value>
+  </data>
+  <data name="Keymap_Reset" xml:space="preserve">
+    <value>기본값으로 재설정</value>
+  </data>
+  <data name="Keymap_Conflict" xml:space="preserve">
+    <value>{0}과(와) 충돌</value>
+  </data>
+  <data name="Keymap_Unassigned" xml:space="preserve">
+    <value>할당되지 않음</value>
+  </data>
+  <data name="Language" xml:space="preserve">
+    <value>언어</value>
+  </data>
+  <data name="License" xml:space="preserve">
+    <value>라이선스</value>
+  </data>
+  <data name="Links" xml:space="preserve">
+    <value>링크</value>
+  </data>
+  <data name="PrivacyPolicy" xml:space="preserve">
+    <value>개인정보 처리방침</value>
+  </data>
+  <data name="TermsOfService" xml:space="preserve">
+    <value>서비스 약관</value>
+  </data>
+  <data name="Theme" xml:space="preserve">
+    <value>테마</value>
+  </data>
+  <data name="AppIcon" xml:space="preserve">
+    <value>앱 아이콘</value>
+  </data>
+  <data name="AppIcon_Description" xml:space="preserve">
+    <value>Beutl 자체의 아이콘입니다. '테마 따르기'는 밝은 테마에서는 밝은 아이콘을, 그 외에는 어두운 아이콘을 사용합니다.</value>
+  </data>
+  <data name="AppIcon_FollowTheme" xml:space="preserve">
+    <value>테마 따르기</value>
+  </data>
+  <data name="ThirdPartyLicenses" xml:space="preserve">
+    <value>타사 라이선스</value>
+  </data>
+  <data name="VulkanVersion" xml:space="preserve">
+    <value>Vulkan 버전</value>
+  </data>
+  <data name="EnabledExtensions" xml:space="preserve">
+    <value>사용하도록 설정된 확장</value>
+  </data>
+  <data name="Light" xml:space="preserve">
+    <value>밝음</value>
+  </data>
+  <data name="HighContrast" xml:space="preserve">
+    <value>고대비</value>
+  </data>
+  <data name="FollowSystem" xml:space="preserve">
+    <value>시스템 따르기</value>
+  </data>
+  <data name="SourceCode" xml:space="preserve">
+    <value>소스 코드</value>
+  </data>
+  <data name="Font" xml:space="preserve">
+    <value>글꼴</value>
+  </data>
+  <data name="FontDirectories_Description" xml:space="preserve">
+    <value>이 폴더에서 글꼴을 불러옵니다.</value>
+  </data>
+  <data name="ToneMapping" xml:space="preserve">
+    <value>톤 매핑</value>
+    <comment />
+  </data>
+  <data name="ToneMappingMode" xml:space="preserve">
+    <value>톤 매핑</value>
+    <comment />
+  </data>
+  <data name="ToneMappingMode_Description" xml:space="preserve">
+    <value>미리 보기에 사용할 톤 매핑 연산자를 선택하세요. 자동은 HDR 미리 보기가 HDR을 표시하는 디스플레이에 있을 때는 디스플레이에 맞춤으로, 그 외에는 없음으로 동작합니다</value>
+    <comment />
+  </data>
+  <data name="ToneMappingMode_Auto" xml:space="preserve">
+    <value>자동</value>
+    <comment />
+  </data>
+  <data name="ToneMappingMode_None" xml:space="preserve">
+    <value>없음</value>
+    <comment />
+  </data>
+  <data name="ToneMappingMode_Reinhard" xml:space="preserve">
+    <value>Reinhard</value>
+    <comment />
+  </data>
+  <data name="ToneMappingMode_ACES" xml:space="preserve">
+    <value>ACES</value>
+    <comment />
+  </data>
+  <data name="ToneMappingMode_Hable" xml:space="preserve">
+    <value>Hable</value>
+    <comment />
+  </data>
+  <data name="ToneMappingMode_FitToDisplay" xml:space="preserve">
+    <value>디스플레이에 맞춤</value>
+    <comment/>
+  </data>
+  <data name="ToneMappingExposure" xml:space="preserve">
+    <value>노출</value>
+    <comment />
+  </data>
+  <data name="ToneMappingExposure_Description" xml:space="preserve">
+    <value>톤 매핑의 노출 수준을 조정합니다</value>
+    <comment />
+  </data>
+  <data name="UseHdrPreview" xml:space="preserve">
+    <value>HDR 미리 보기</value>
+    <comment />
+  </data>
+  <data name="UseHdrPreview_Description" xml:space="preserve">
+    <value>미리 보기 플레이어에 HDR 렌더링을 사용합니다</value>
+    <comment />
+  </data>
+  <data name="DisplayPeakLuminance" xml:space="preserve">
+    <value>디스플레이 최대 휘도(니트)</value>
+    <comment />
+  </data>
+  <data name="DisplayPeakLuminance_Description" xml:space="preserve">
+    <value>Windows HDR 디스플레이에서 '디스플레이에 맞춤'이 하이라이트를 압축해 넣는 최대 밝기입니다. 0이면 Windows가 보고하는 값을 사용합니다.</value>
+    <comment />
+  </data>
+  <data name="DisplayPeakLuminance_Reported" xml:space="preserve">
+    <value>이 디스플레이가 보고하는 값: 최대 {0:F0}니트, SDR 흰색 수준 {1:F0}니트</value>
+    <comment />
+  </data>
+  <data name="DisplayPeakLuminance_NotHdr" xml:space="preserve">
+    <value>이 디스플레이는 HDR 모드가 아닙니다.</value>
+    <comment />
+  </data>
+  <data name="AiAgents" xml:space="preserve">
+    <value>AI 에이전트</value>
+    <comment />
+  </data>
+  <data name="AiAgents_ExternalAgents" xml:space="preserve">
+    <value>외부 에이전트</value>
+  </data>
+  <data name="AiAgents_ExternalAgents_Description" xml:space="preserve">
+    <value>Claude Code나 Cursor처럼 Beutl 밖에서 실행되는 에이전트도 프로젝트를 편집할 수 있도록 스킬과 MCP 서버를 설치합니다. 에이전트 탭만 사용한다면 필요하지 않습니다.</value>
+  </data>
+  <data name="AiAgents_ExternalCustom" xml:space="preserve">
+    <value>사용자 지정</value>
+  </data>
+  <data name="AiAgents_ExternalUpToDate" xml:space="preserve">
+    <value>최신</value>
+  </data>
+  <data name="AiAgents_ExternalOutdated" xml:space="preserve">
+    <value>업데이트 있음</value>
+  </data>
+  <data name="AiAgents_ExternalNeedsAttention" xml:space="preserve">
+    <value>조치 필요</value>
+  </data>
+  <data name="AiAgents_ExternalFolderMissing" xml:space="preserve">
+    <value>폴더 없음</value>
+  </data>
+  <data name="AiAgents_ExternalInstalling" xml:space="preserve">
+    <value>설치 중…</value>
+  </data>
+  <data name="AiAgents_ExternalUpdating" xml:space="preserve">
+    <value>업데이트 중…</value>
+  </data>
+  <data name="AiAgents_ExternalUninstalling" xml:space="preserve">
+    <value>제거 중…</value>
+  </data>
+  <data name="AiAgents_ExternalUpdateAll" xml:space="preserve">
+    <value>모두 업데이트</value>
+  </data>
+  <data name="AiAgents_ExternalUninstall" xml:space="preserve">
+    <value>제거…</value>
+  </data>
+  <data name="AiAgents_ExternalUninstallShared" xml:space="preserve">
+    <value>다른 에이전트도 사용하므로 다음 위치는 남겨 둡니다:
+{0}</value>
+  </data>
+  <data name="AiAgents_ExternalRelocate" xml:space="preserve">
+    <value>폴더 다시 선택…</value>
+  </data>
+  <data name="AiAgents_ExternalForget" xml:space="preserve">
+    <value>목록에서 제거</value>
+  </data>
+  <data name="AiAgents_InstallTo" xml:space="preserve">
+    <value>설치 위치 지정</value>
+  </data>
+  <data name="AiAgents_InstallTo_Description" xml:space="preserve">
+    <value>다른 에이전트, 프로젝트 하나 또는 일부 구성 요소만 설치할 때 사용합니다.</value>
+  </data>
+  <data name="AiAgents_Components" xml:space="preserve">
+    <value>구성 요소</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Skills" xml:space="preserve">
+    <value>스킬</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Skills_Description" xml:space="preserve">
+    <value>에이전트가 필요 시 로드하는 Beutl 편집 노하우</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Subagents" xml:space="preserve">
+    <value>하위 에이전트</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Subagents_Description" xml:space="preserve">
+    <value>타임라인과 룩 작업을 위한 전용 에이전트 정의</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Editing" xml:space="preserve">
+    <value>편집</value>
+  </data>
+  <data name="AiAgents_FollowLiveMcpEdits" xml:space="preserve">
+    <value>실시간 편집 따라가기(실험적)</value>
+    <comment />
+  </data>
+  <data name="AiAgents_FollowLiveMcpEdits_Description" xml:space="preserve">
+    <value>에이전트가 편집한 요소와 렌더링한 프레임으로 선택, 재생 위치, 스크롤을 이동합니다.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Advanced" xml:space="preserve">
+    <value>고급</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Advanced_Description" xml:space="preserve">
+    <value>폴더 이름과 MCP 구성 파일, MCP 서버 명령줄에 대한 재정의입니다. 빈 필드는 선택한 에이전트의 기본값을 사용합니다.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_SkillsDirectory" xml:space="preserve">
+    <value>스킬 폴더</value>
+    <comment />
+  </data>
+  <data name="AiAgents_SubagentsDirectory" xml:space="preserve">
+    <value>하위 에이전트 폴더</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpConfigFileName" xml:space="preserve">
+    <value>MCP 구성 파일</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpServersPropertyName" xml:space="preserve">
+    <value>서버 속성</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpCommand" xml:space="preserve">
+    <value>MCP 서버 명령</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpArguments" xml:space="preserve">
+    <value>인수(줄당 하나)</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Install" xml:space="preserve">
+    <value>설치</value>
+    <comment />
+  </data>
+  <data name="AiAgents_ConfirmUninstall" xml:space="preserve">
+    <value>선택한 Beutl 구성 요소를 삭제하시겠습니까? 수정한 스킬 및 하위 에이전트 파일은 유지됩니다. 다른 에이전트도 같은 폴더를 사용할 수 있습니다.</value>
+  </data>
+
+
+  <data name="AiAgents_UninstallResult" xml:space="preserve">
+    <value>파일 {0}개와 MCP 등록 {2}건을 삭제했습니다. 수정되었거나 접근할 수 없는 파일 {1}개는 유지했습니다.</value>
+  </data>
+
+  <data name="AiAgents_ManualRemoval" xml:space="preserve">
+    <value>{0}에서 beutl-agent 및 기존 beutl-live 항목이 있으면 수동으로 삭제하세요.</value>
+  </data>
+
+  <data name="AiAgents_InstallCompleted" xml:space="preserve">
+    <value>{0}개 파일을 설치했습니다.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_EditedFilesBackedUp" xml:space="preserve">
+    <value>편집된 파일 {0}개를 교체하기 전에 백업(.bak)으로 저장했습니다.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpConfigHasComments" xml:space="preserve">
+    <value>{0}에는 주석이 있어 다시 쓰면 주석이 사라지므로 Beutl이 변경하지 않았습니다. 아래 항목을 직접 추가하세요.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpConfigObsoleteEntries" xml:space="preserve">
+    <value>다음 항목도 삭제하세요: {0}</value>
+    <comment />
+  </data>
+  <data name="AiAgents_InstalledFiles" xml:space="preserve">
+    <value>설치된 파일</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Agent" xml:space="preserve">
+    <value>에이전트</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Agent_Custom" xml:space="preserve">
+    <value>사용자 지정(수동 경로)</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Scope" xml:space="preserve">
+    <value>설치 범위</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Scope_Project" xml:space="preserve">
+    <value>프로젝트</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Scope_Global" xml:space="preserve">
+    <value>모든 프로젝트</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Scope_Global_Description" xml:space="preserve">
+    <value>사용자 프로필에 설치합니다.</value>
+  </data>
+  <data name="AiAgents_Scope_Project_Description" xml:space="preserve">
+    <value>선택한 폴더에만 설치합니다.</value>
+  </data>
+  <data name="AiAgents_ProjectFolder" xml:space="preserve">
+    <value>프로젝트 폴더</value>
+    <comment />
+  </data>
+  <data name="AiAgents_SelectProjectFolder" xml:space="preserve">
+    <value>프로젝트 폴더 선택</value>
+    <comment />
+  </data>
+  <data name="AiAgents_ProjectFolderMissing" xml:space="preserve">
+    <value>먼저 프로젝트 폴더를 선택하세요.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_NotSupported" xml:space="preserve">
+    <value>이 에이전트에서 지원하지 않음</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpManual" xml:space="preserve">
+    <value>이 에이전트의 MCP 구성을 자동으로 작성할 수 없습니다. 에이전트 자체 설정에서 MCP 서버를 수동으로 등록하세요.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpThroughCli" xml:space="preserve">
+    <value>{0}(으)로 등록합니다</value>
+  </data>
+  <data name="AiAgents_CliFailed" xml:space="preserve">
+    <value>에이전트의 CLI를 통한 MCP 등록에 실패했습니다. 명령을 수동으로 실행하세요:
+{0}</value>
+    <comment />
+  </data>
+  <data name="AiAgents_UpdateAvailable_Title" xml:space="preserve">
+    <value>외부 에이전트 업데이트가 있습니다</value>
+    <comment />
+  </data>
+  <data name="AiAgents_UpdateAvailable_Content" xml:space="preserve">
+    <value>이 버전의 Beutl에는 {0}용 최신 스킬이나 MCP 설정이 있습니다. 편집한 파일은 교체하기 전에 백업됩니다.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_UpdateCompleted" xml:space="preserve">
+    <value>업데이트했습니다: {0}.</value>
+  </data>
+  <data name="AiAgents_Mcp" xml:space="preserve">
+    <value>MCP 서버</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Mcp_Description" xml:space="preserve">
+    <value>권장: 에이전트가 인스턴스를 지정하면 실행 중인 Beutl 편집기를 실시간으로 편집하고, 지정하지 않으면 프로젝트 파일을 헤드리스로 편집합니다</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpMissing" xml:space="preserve">
+    <value>앱 옆에서 MCP 서버 바이너리를 찾을 수 없습니다. 고급에서 명령을 입력하거나 Beutl을 다시 설치하세요.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_FilmCraftSkill" xml:space="preserve">
+    <value>Film direction skill</value>
+  </data>
+  <data name="AiAgents_FilmCraftSkill_Description" xml:space="preserve">
+    <value>Adds film-direction guidance based on HyperFrames (Apache-2.0) to the Agent tab and to the skills you install.</value>
+  </data>
+  <data name="AiAgents_Reinstall" xml:space="preserve">
+    <value>다시 설치</value>
+    <comment />
+  </data>
+  <data name="AiAgents_CodexHomeMustBeAbsolute" xml:space="preserve">
+    <value>Codex MCP를 설치하려면 CODEX_HOME을 절대 경로로 설정하세요.</value>
+  </data>
+  <data name="VersionControl_EnableForNewProjects" xml:space="preserve">
+    <value>새 프로젝트의 기록 추적을 기본으로 설정</value>
+  </data>
+  <data name="VersionControl_EnableForNewProjects_Description" xml:space="preserve">
+    <value>새 프로젝트 대화 상자에 Git 사용 가능 여부가 표시된 후 Git 기록 추적을 미리 선택합니다</value>
+  </data>
+  <data name="VersionControl_AutoCommitOnSave" xml:space="preserve">
+    <value>저장 시 버전 기록</value>
+  </data>
+  <data name="VersionControl_AutoCommitOnSave_Description" xml:space="preserve">
+    <value>프로젝트를 명시적으로 저장한 후 Git 스냅샷을 자동으로 만듭니다</value>
+  </data>
+  <data name="VersionControl_AutoCommitOnClose" xml:space="preserve">
+    <value>닫을 때 버전 기록</value>
+  </data>
+  <data name="VersionControl_AutoCommitOnClose_Description" xml:space="preserve">
+    <value>기록을 추적 중인 프로젝트를 닫을 때 마지막 Git 스냅샷을 자동으로 만듭니다</value>
+  </data>
+  <data name="VersionControl_GitExecutablePath" xml:space="preserve">
+    <value>Git 실행 파일</value>
+  </data>
+  <data name="VersionControl_GitExecutablePath_Description" xml:space="preserve">
+    <value>사용할 Git 실행 파일을 지정합니다. 비워 두면 Git을 자동으로 감지합니다</value>
+  </data>
+  <data name="VersionControl_GitExecutablePath_Automatic" xml:space="preserve">
+    <value>자동</value>
+  </data>
+  <data name="VersionControl_UseLfsWhenAvailable" xml:space="preserve">
+    <value>사용 가능한 경우 Git LFS 사용</value>
+  </data>
+  <data name="VersionControl_UseLfsWhenAvailable_Description" xml:space="preserve">
+    <value>Git LFS가 설치되어 있으면 지원되는 미디어 파일 패턴을 Git LFS용으로 설정합니다</value>
+  </data>
+  <data name="VersionControl_LargeMediaWarningThresholdMb" xml:space="preserve">
+    <value>대용량 미디어 경고 기준 (MB)</value>
+  </data>
+  <data name="VersionControl_LargeMediaWarningThresholdMb_Description" xml:space="preserve">
+    <value>Git LFS 없이 이 크기 이상의 미디어를 커밋하기 전에 경고합니다</value>
+  </data>
+  <data name="RemoteControl" xml:space="preserve">
+    <value>휴대폰에서 제어</value>
+  </data>
+  <data name="RemoteControl_Description" xml:space="preserve">
+    <value>Phone control needs an account. AIMG does not offer sign-in.</value>
+  </data>
+  <data name="RemoteControl_SignInRequired" xml:space="preserve">
+    <value>Phone control needs an account. AIMG does not offer sign-in.</value>
+  </data>
+  <data name="RemoteControl_Status_Off" xml:space="preserve">
+    <value>꺼짐</value>
+  </data>
+  <data name="RemoteControl_Status_Connecting" xml:space="preserve">
+    <value>Beutl Web에 연결하는 중…</value>
+  </data>
+  <data name="RemoteControl_Status_Online" xml:space="preserve">
+    <value>휴대폰 연결을 기다리는 중</value>
+  </data>
+  <data name="RemoteControl_Status_Retrying" xml:space="preserve">
+    <value>Beutl Web에 연결할 수 없습니다. 다시 시도하는 중…</value>
+  </data>
+  <data name="RemoteControl_Status_Replaced" xml:space="preserve">
+    <value>Another Beutl is using this computer's key. Turn control off and on to take over.</value>
+  </data>
+  <data name="RemoteControl_ThisComputer" xml:space="preserve">
+    <value>이 컴퓨터의 키: {0}</value>
+  </data>
+  <data name="RemoteControl_Pending" xml:space="preserve">
+    <value>승인 대기 중</value>
+  </data>
+  <data name="RemoteControl_Devices" xml:space="preserve">
+    <value>승인한 휴대폰</value>
+  </data>
+  <data name="RemoteControl_NoDevices" xml:space="preserve">
+    <value>아직 승인한 휴대폰이 없습니다.</value>
+  </data>
+  <data name="RemoteControl_DeviceKey" xml:space="preserve">
+    <value>키: {0}</value>
+  </data>
+  <data name="RemoteControl_UnknownDevice" xml:space="preserve">
+    <value>휴대폰</value>
+  </data>
+  <data name="RemoteControl_ApprovalTitle" xml:space="preserve">
+    <value>{0}에서의 제어를 허용할까요?</value>
+  </data>
+  <data name="RemoteControl_ApprovalMessage" xml:space="preserve">
+    <value>{0}이(가) 이 컴퓨터의 Beutl 제어를 요청합니다. 본인의 휴대폰이고 키가 일치할 때만 허용하세요: {1}</value>
+  </data>
+  <data name="RemoteControl_Allow" xml:space="preserve">
+    <value>허용</value>
+  </data>
+  <data name="RemoteControl_Deny" xml:space="preserve">
+    <value>거부</value>
+  </data>
+  <data name="RemoteControl_Remove" xml:space="preserve">
+    <value>해제</value>
+  </data>
+  <data name="RemoteControl_SaveFailed" xml:space="preserve">
+    <value>Could not save the remote control settings. Check that the Beutl folder can be written to.</value>
+  </data>
+  <data name="SettingsSync" xml:space="preserve">
+    <value>설정 동기화</value>
+  </data>
+  <data name="SettingsSync_Description" xml:space="preserve">
+    <value>Settings sync needs an account. AIMG does not offer sign-in.</value>
+  </data>
+  <data name="SettingsSync_SignInRequired" xml:space="preserve">
+    <value>Settings sync needs an account. AIMG does not offer sign-in.</value>
+  </data>
+  <data name="SettingsSync_Unavailable" xml:space="preserve">
+    <value>Beutl 폴더의 동기화 파일을 사용할 수 없어 설정 동기화를 사용할 수 없습니다.</value>
+  </data>
+  <data name="SettingsSync_TurnOn" xml:space="preserve">
+    <value>동기화 켜기</value>
+  </data>
+  <data name="SettingsSync_TurnOff" xml:space="preserve">
+    <value>동기화 끄기</value>
+  </data>
+  <data name="SettingsSync_SyncNow" xml:space="preserve">
+    <value>지금 동기화</value>
+  </data>
+  <data name="SettingsSync_UseCloud" xml:space="preserve">
+    <value>클라우드의 설정 사용</value>
+  </data>
+  <data name="SettingsSync_ReplaceCloud" xml:space="preserve">
+    <value>이 환경의 설정으로 클라우드 대체</value>
+  </data>
+  <data name="SettingsSync_ChoiceNote" xml:space="preserve">
+    <value>다른 환경의 고유 값은 바뀌지 않습니다.</value>
+  </data>
+  <data name="SettingsSync_DeleteCloudData" xml:space="preserve">
+    <value>클라우드의 동기화 데이터 삭제</value>
+  </data>
+  <data name="SettingsSync_DeleteCloudData_Confirm" xml:space="preserve">
+    <value>클라우드의 동기화 데이터를 삭제할까요? 이 환경의 동기화가 꺼집니다. 다른 환경은 동기화를 중지하고 설정을 그대로 유지합니다.</value>
+  </data>
+  <data name="SettingsSync_ExportToFile" xml:space="preserve">
+    <value>파일로 내보내기…</value>
+  </data>
+  <data name="SettingsSync_ImportFromFile" xml:space="preserve">
+    <value>파일에서 가져오기…</value>
+  </data>
+  <data name="SettingsSync_FileType" xml:space="preserve">
+    <value>Beutl 설정 파일</value>
+  </data>
+  <data name="SettingsSync_Export_Done" xml:space="preserve">
+    <value>설정을 {0} 파일로 내보냈습니다.</value>
+  </data>
+  <data name="SettingsSync_Export_Partial" xml:space="preserve">
+    <value>설정을 {0} 파일로 내보냈지만, 읽을 수 없었던 다음 항목은 포함되지 않았습니다: {1}</value>
+  </data>
+  <data name="SettingsSync_Export_Failed" xml:space="preserve">
+    <value>설정을 {0} 파일로 내보낼 수 없습니다.</value>
+  </data>
+  <data name="SettingsSync_Import_Confirm" xml:space="preserve">
+    <value>{0} 파일의 설정을 가져올까요? 현재 설정을 덮어씁니다. 프리셋이나 북마크 같은 목록에는 파일의 항목이 추가되며, 기존 항목은 삭제되지 않습니다.</value>
+  </data>
+  <data name="SettingsSync_Import_OtherEnvironment" xml:space="preserve">
+    <value>이 파일은 다른 환경에서 내보낸 것이므로 GPU나 캐시 크기처럼 PC마다 다른 설정은 가져오지 않습니다.</value>
+  </data>
+  <data name="SettingsSync_Import_SameEnvironment" xml:space="preserve">
+    <value>이 파일은 이 환경에서 내보낸 것이므로 GPU, 캐시 크기, AI 에이전트의 기본 권한 모드처럼 이 PC의 설정도 가져옵니다.</value>
+  </data>
+  <data name="SettingsSync_Import_OtherOs" xml:space="preserve">
+    <value>이 파일은 {0}에서 내보낸 것이므로 키보드 단축키는 가져오지 않습니다.</value>
+  </data>
+  <data name="SettingsSync_Import_SyncOn" xml:space="preserve">
+    <value>동기화가 켜져 있으므로 동기화하는 항목의 변경 사항은 다른 환경에도 적용됩니다.</value>
+  </data>
+  <data name="SettingsSync_Import_Done" xml:space="preserve">
+    <value>{0} 파일의 설정을 가져왔습니다.</value>
+  </data>
+  <data name="SettingsSync_Import_Partial" xml:space="preserve">
+    <value>{0} 파일의 설정을 가져왔지만, 다음 항목은 변경할 수 없었습니다: {1}</value>
+  </data>
+  <data name="SettingsSync_Import_LanguageChanged" xml:space="preserve">
+    <value>언어가 변경되었습니다. Beutl을 다시 시작하면 적용됩니다.</value>
+  </data>
+  <data name="SettingsSync_Import_Failed" xml:space="preserve">
+    <value>{0} 파일의 설정을 가져올 수 없습니다.</value>
+  </data>
+  <data name="SettingsSync_Import_NotSettingsFile" xml:space="preserve">
+    <value>{0} 파일은 Beutl 설정 파일이 아닙니다. 아무것도 변경되지 않았습니다.</value>
+  </data>
+  <data name="SettingsSync_Import_NewerFormat" xml:space="preserve">
+    <value>{0} 파일은 더 새로운 버전의 Beutl에서 내보낸 것입니다. 가져오려면 Beutl을 업데이트하세요. 아무것도 변경되지 않았습니다.</value>
+  </data>
+  <data name="SettingsSync_Import_Malformed" xml:space="preserve">
+    <value>{0} 파일이 손상되었거나 불완전하여 가져오지 않았습니다. 아무것도 변경되지 않았습니다.</value>
+  </data>
+  <data name="SettingsSync_Import_TooLarge" xml:space="preserve">
+    <value>{0} 파일은 설정 파일로 보기에는 너무 큽니다. 아무것도 변경되지 않았습니다.</value>
+  </data>
+  <data name="SettingsSync_Import_Unreadable" xml:space="preserve">
+    <value>{0} 파일을 읽을 수 없습니다. 아무것도 변경되지 않았습니다.</value>
+  </data>
+  <data name="SettingsSync_Category_DockLayouts" xml:space="preserve">
+    <value>도킹 레이아웃</value>
+  </data>
+  <data name="SettingsSync_Category_OutputPresets" xml:space="preserve">
+    <value>내보내기 프리셋</value>
+  </data>
+  <data name="SettingsSync_Categories" xml:space="preserve">
+    <value>동기화할 항목</value>
+  </data>
+  <data name="SettingsSync_PinnedItems" xml:space="preserve">
+    <value>고정한 항목</value>
+  </data>
+  <data name="SettingsSync_ExtensionSettings" xml:space="preserve">
+    <value>확장 설정</value>
+  </data>
+  <data name="SettingsSync_Environments" xml:space="preserve">
+    <value>환경</value>
+  </data>
+  <data name="SettingsSync_ThisEnvironment" xml:space="preserve">
+    <value>이 환경</value>
+  </data>
+  <data name="SettingsSync_EnvironmentName" xml:space="preserve">
+    <value>환경 이름</value>
+  </data>
+  <data name="SettingsSync_EnvironmentNameInvalid" xml:space="preserve">
+    <value>1~80자의 이름을 입력하세요.</value>
+  </data>
+  <data name="SettingsSync_RemoveEnvironment_Confirm" xml:space="preserve">
+    <value>이 환경을 제거할까요? 이 환경의 고유 값이 삭제되고, 해당 PC는 동기화를 중지한 뒤 다시 켜도록 요청합니다.</value>
+  </data>
+  <data name="SettingsSync_LastSynced" xml:space="preserve">
+    <value>마지막 동기화: {0}</value>
+  </data>
+  <data name="SettingsSync_NeverSynced" xml:space="preserve">
+    <value>아직 동기화하지 않았습니다</value>
+  </data>
+  <data name="SettingsSync_Status_Syncing" xml:space="preserve">
+    <value>동기화하는 중…</value>
+  </data>
+  <data name="SettingsSync_Status_SignedOut" xml:space="preserve">
+    <value>Settings sync is unavailable because AIMG does not offer account sign-in.</value>
+  </data>
+  <data name="SettingsSync_Status_Offline" xml:space="preserve">
+    <value>서버에 연결할 수 없습니다. 다음 변경 시 다시 동기화합니다.</value>
+  </data>
+  <data name="SettingsSync_Status_TooLarge" xml:space="preserve">
+    <value>{0}: 너무 커서 동기화할 수 없으므로 꺼져 있습니다.</value>
+  </data>
+  <data name="SettingsSync_Status_DocumentLimit" xml:space="preserve">
+    <value>{0}: 클라우드에 추가할 수 없어 꺼져 있습니다.</value>
+  </data>
+  <data name="SettingsSync_Status_PartsTooLarge" xml:space="preserve">
+    <value>너무 커서 동기화되지 않고 이 환경에만 있는 {0}: {1}개</value>
+  </data>
+  <data name="SettingsSync_Status_PartsOverLimit" xml:space="preserve">
+    <value>클라우드에 자리가 없어 이 환경에만 있는 {0}: {1}개</value>
+  </data>
+  <data name="SettingsSync_Status_UnsupportedSchema" xml:space="preserve">
+    <value>동기화 데이터가 더 새로운 버전의 Beutl에서 작성되었습니다. 동기화하려면 Beutl을 업데이트하세요.</value>
+  </data>
+  <data name="SettingsSync_Status_Failed" xml:space="preserve">
+    <value>동기화에 실패했습니다. 다음 변경 시 다시 동기화합니다.</value>
+  </data>
+  <data name="SettingsSync_Status_CloudDataDeleted" xml:space="preserve">
+    <value>클라우드의 동기화 데이터가 삭제되어 동기화가 중지되었습니다. 다시 시작하려면 동기화를 다시 켜세요.</value>
+  </data>
+  <data name="SettingsSync_Status_EnvironmentRemoved" xml:space="preserve">
+    <value>다른 환경에서 이 환경을 제거하여 동기화가 중지되었습니다. 다시 시작하려면 동기화를 다시 켜세요.</value>
+  </data>
+  <data name="SettingsSync_Action_Offline" xml:space="preserve">
+    <value>서버에 연결할 수 없습니다. 연결을 확인하고 다시 시도하세요.</value>
+  </data>
+  <data name="SettingsSync_Action_Failed" xml:space="preserve">
+    <value>작업을 완료할 수 없습니다. 나중에 다시 시도하세요.</value>
+  </data>
+  <data name="SettingsSync_LanguageChanged" xml:space="preserve">
+    <value>동기화로 언어가 변경되었습니다. Beutl을 다시 시작하면 적용됩니다.</value>
+  </data>
+  <data name="SettingsSync_ExtensionsOnOtherEnvironments" xml:space="preserve">
+    <value>다른 환경에서 확장 {0}개를 사용하고 있습니다.</value>
+  </data>
+  <data name="ShowPreviewGuides" xml:space="preserve">
+    <value>가이드 표시</value>
+  </data>
+  <data name="ShowPreviewGuides_Description" xml:space="preserve">
+    <value>편집기 미리보기 위에 세이프 영역과 구도 가이드를 표시합니다. 내보낸 영상에는 포함되지 않습니다.</value>
+  </data>
+  <data name="PreviewGuideKinds" xml:space="preserve">
+    <value>표시할 가이드</value>
+  </data>
+  <data name="SeekOnTimelineClick" xml:space="preserve">
+    <value>타임라인을 클릭하면 재생 위치 이동</value>
+  </data>
+  <data name="SeekOnTimelineClick_Description" xml:space="preserve">
+    <value>끄면 눈금자를 사용하거나 재생 위치 막대를 드래그할 때만 재생 위치가 이동하고, 타임라인의 빈 곳을 드래그하면 보조 키 없이 클립을 범위 선택합니다.</value>
+  </data>
+  <data name="TerminalFollowApplication" xml:space="preserve">
+    <value>Beutl 테마 따르기</value>
+  </data>
+  <data name="TerminalDefaultFont" xml:space="preserve">
+    <value>기본값 ({0})</value>
+  </data>
+  <data name="TerminalFontSize" xml:space="preserve">
+    <value>글꼴 크기(DIP)</value>
+  </data>
+  <data name="TerminalScrollback" xml:space="preserve">
+    <value>스크롤 기록 줄 수</value>
+  </data>
+  <data name="TerminalShell" xml:space="preserve">
+    <value>시작 셸</value>
+  </data>
+  <data name="TerminalShellDescription" xml:space="preserve">
+    <value>두 필드를 비워 두면 기본 셸과 인수를 사용합니다. 변경 사항은 터미널을 열거나 다시 시작할 때 적용됩니다.</value>
+  </data>
+  <data name="TerminalShellPath" xml:space="preserve">
+    <value>실행 파일</value>
+  </data>
+  <data name="TerminalShellArguments" xml:space="preserve">
+    <value>인수</value>
+  </data>
+  <data name="TerminalShellArgumentsDescription" xml:space="preserve">
+    <value>한 줄에 인수 하나를 입력하세요. 줄 안의 공백은 그대로 전달됩니다.</value>
+  </data>
+  <data name="ExtensionUpdates" xml:space="preserve">
+    <value>업데이트 시점</value>
+  </data>
+  <data name="ExtensionUpdates_Description" xml:space="preserve">
+    <value>자동 업데이트는 다음 실행 시 프로젝트를 열기 전에 적용됩니다.</value>
+  </data>
+  <data name="ExtensionUpdates_NotifyOnly" xml:space="preserve">
+    <value>알림만 받기</value>
+  </data>
+  <data name="ExtensionUpdates_WithAppUpdate" xml:space="preserve">
+    <value>Beutl과 함께 업데이트</value>
+  </data>
+  <data name="ExtensionUpdates_Always" xml:space="preserve">
+    <value>항상 자동 업데이트</value>
+  </data>
+  <data name="AiAgents_NewThreads" xml:space="preserve"><value>새 대화</value></data>
+  <data name="AiAgents_DefaultModel_Description" xml:space="preserve"><value>새 대화에서 사용할 모델과 추론 수준입니다.</value></data>
+  <data name="AiAgents_DefaultModel_Automatic" xml:space="preserve"><value>사용 가능한 첫 번째 제공자의 기본 모델을 사용합니다(현재 {0}).</value></data>
+  <data name="AiAgents_DefaultModel_NoProvider" xml:space="preserve"><value>아직 사용할 수 있는 제공자가 없습니다.</value></data>
+  <data name="AiAgents_DefaultModel_EffortHint" xml:space="preserve"><value>모델을 선택하면 지정할 수 있습니다</value></data>
+  <data name="AiAgents_RuntimeAuto" xml:space="preserve"><value>자동</value></data>
+  <data name="AiAgents_RuntimeRecheck" xml:space="preserve"><value>다시 확인</value></data>
+  <data name="AiAgents_RuntimeSelectExecutable" xml:space="preserve"><value>에이전트 실행 파일 선택</value></data>
+  <data name="AiAgents_RuntimeChecking" xml:space="preserve"><value>확인 중…</value></data>
+  <data name="AiAgents_RuntimeAvailable" xml:space="preserve"><value>사용 가능 · {0}</value></data>
+  <data name="AiAgents_RuntimeNotFound" xml:space="preserve"><value>찾을 수 없음</value></data>
+  <data name="AiAgents_FoundOnThisComputer" xml:space="preserve"><value>이 컴퓨터에서 찾음 · {0}</value></data>
+  <data name="AiAgents_RuntimeProbeFailed" xml:space="preserve"><value>실행 파일을 확인할 수 없습니다</value></data>
+  <data name="AiAgents_RuntimeStateNotInstalled" xml:space="preserve"><value>설치되지 않음</value></data>
+  <data name="AiAgents_RuntimeStateOutdated" xml:space="preserve"><value>업데이트 필요</value></data>
+  <data name="AiAgents_RuntimeStateSignIn" xml:space="preserve"><value>로그인 필요</value></data>
+  <data name="AiAgents_RuntimeStateFailed" xml:space="preserve"><value>확인할 수 없음</value></data>
+  <data name="AiAgents_RuntimeOutdatedDetail" xml:space="preserve"><value>v{0} · v{1} 이상 필요 · {2}</value></data>
+  <data name="AiAgents_RuntimeChooseExecutable" xml:space="preserve"><value>실행 파일 선택…</value></data>
+  <data name="AiAgents_RuntimeUseDetectedExecutable" xml:space="preserve"><value>자동 감지로 되돌리기</value></data>
+  <data name="AiAgents_RuntimeAddByCommand" xml:space="preserve"><value>명령으로 추가</value></data>
+  <data name="AiAgents_RuntimeProviders" xml:space="preserve"><value>제공자</value></data>
+  <data name="AiAgents_RuntimeProviders_Description" xml:space="preserve"><value>에이전트 탭에서 사용하는 AI입니다. Beutl은 CLI에 이미 있는 로그인을 사용합니다.</value></data>
+  <data name="AiAgents_RuntimeProviderAdd" xml:space="preserve"><value>추가</value></data>
+  <data name="AiAgents_RuntimeAddProvider" xml:space="preserve"><value>제공자 추가</value></data>
+  <data name="AiAgents_RuntimeAddProvider_Description" xml:space="preserve"><value>CLI 설치가 필요한 제공자나 명령으로 지정한 제공자를 추가합니다.</value></data>
+  <data name="AiAgents_RuntimeEdit" xml:space="preserve"><value>편집…</value></data>
+  <data name="AiAgents_RuntimeRemove" xml:space="preserve"><value>제거</value></data>
+  <data name="AiAgents_RuntimeDisplayName" xml:space="preserve"><value>표시 이름</value></data>
+  <data name="AiAgents_RuntimeCommand" xml:space="preserve"><value>명령</value></data>
+  <data name="AiAgents_RuntimeArgumentsPlaceholder" xml:space="preserve"><value>한 줄에 인수 하나</value></data>
+  <data name="AiAgents_RuntimeRequiredFields" xml:space="preserve"><value>명령을 입력하세요.</value></data>
+  <data name="AiAgents_RuntimeInvalidProviders" xml:space="preserve"><value>저장된 사용자 지정 제공자를 읽을 수 없습니다. 여기서 편집하려면 Beutl 설정의 CustomRuntimeProvidersJson을 수정하세요.</value></data>
+  <data name="AiAgents_Messages" xml:space="preserve">
+    <value>메시지 및 알림</value>
+  </data>
+  <data name="AiAgents_RuntimeComposerSendKey" xml:space="preserve">
+    <value>전송 키</value>
+  </data>
+  <data name="AiAgents_RuntimeComposerSendKeyEnter" xml:space="preserve">
+    <value>Enter</value>
+  </data>
+  <data name="AiAgents_RuntimeComposerSendKeyCtrlEnter" xml:space="preserve">
+    <value>Ctrl+Enter</value>
+  </data>
+  <data name="AiAgents_RuntimeComposerSendKeyCommandEnter" xml:space="preserve">
+    <value>⌘+Enter</value>
+  </data>
+  <data name="AiAgents_SendKey_EnterDescription" xml:space="preserve">
+    <value>Shift+Enter로 줄을 바꿉니다.</value>
+  </data>
+  <data name="AiAgents_SendKey_CommandDescription" xml:space="preserve">
+    <value>Enter로 줄을 바꿉니다.</value>
+  </data>
+  <data name="AiAgents_SendWhileRunning_Queue" xml:space="preserve">
+    <value>현재 턴이 끝나면 차례로 보냅니다.</value>
+  </data>
+  <data name="AiAgents_SendWhileRunning_Steer" xml:space="preserve">
+    <value>현재 턴에 바로 전달합니다.</value>
+  </data>
+  <data name="AiAgents_SuggestNextMessage" xml:space="preserve">
+    <value>다음 메시지 제안</value>
+  </data>
+  <data name="AiAgents_SuggestNextMessage_Description" xml:space="preserve">
+    <value>비어 있는 메시지 상자에 다음에 쓸 만한 내용을 표시하고, Tab을 누르면 입력됩니다. Claude Code만 지원합니다. 턴마다 사용 한도를 조금 소비합니다.</value>
+  </data>
+  <data name="AiAgents_EnableNotifications" xml:space="preserve">
+    <value>앱 내 알림</value>
+  </data>
+  <data name="AiAgents_EnableNotifications_Description" xml:space="preserve">
+    <value>보이지 않는 스레드의 승인 요청, 질문 및 작업 결과를 표시합니다. 다른 앱을 사용하는 동안에도 표시합니다.</value>
+  </data>
+  <data name="AiAgents_EnableNotificationSound" xml:space="preserve">
+    <value>알림음</value>
+  </data>
+  <data name="AiAgents_EnableNotificationSound_Description" xml:space="preserve">
+    <value>알림이 표시될 때 소리를 재생합니다.</value>
+  </data>
+  <data name="AiAgents_RuntimeAvailableVersion" xml:space="preserve">
+    <value>v{0} · {1}</value>
+  </data>
+  <data name="AiAgents_RuntimeOutdated" xml:space="preserve">
+    <value>v{0} · 업데이트 필요(v{1} 이상)&#10;{2}</value>
+  </data>
+  <data name="Language_RestartMessage" xml:space="preserve">
+    <value>{0}(으)로 다시 시작할까요?</value>
+  </data>
+  <data name="SharedMediaFolders" xml:space="preserve">
+    <value>공유 미디어 폴더</value>
+  </data>
+  <data name="SharedMediaFolders_Description" xml:space="preserve">
+    <value>이 폴더의 미디어는 폴더 이름으로 저장되므로 같은 폴더가 있는 다른 컴퓨터에서도 프로젝트가 미디어를 찾을 수 있습니다.</value>
+  </data>
+  <data name="SharedMediaFolder_NotOnThisComputer" xml:space="preserve">
+    <value>이 컴퓨터에 없음</value>
+  </data>
+  <data name="SharedMediaFolder_Add" xml:space="preserve">
+    <value>폴더 추가</value>
+  </data>
+  <data name="SharedMediaFolder_ChangeLocation" xml:space="preserve">
+    <value>위치 변경</value>
+  </data>
+  <data name="SharedMediaFolder_ChooseFolder" xml:space="preserve">
+    <value>폴더 선택</value>
+  </data>
+  <data name="SharedMediaFolder_Remove" xml:space="preserve">
+    <value>제거</value>
+  </data>
+  <data name="SharedMediaFolder_CloneSignIn" xml:space="preserve">
+    <value>Shared media folders need an account. AIMG does not offer sign-in.</value>
+  </data>
+  <data name="SharedMediaFolder_Cloned" xml:space="preserve">
+    <value>{0}이(가) 이 컴퓨터에 다운로드되었습니다: {1}</value>
+  </data>
+  <data name="SharedMediaFolder_CloneFailed" xml:space="preserve">
+    <value>{0}을(를) 다운로드하지 못했습니다: {1}</value>
+  </data>
+  <data name="SharedMediaFolder_Repository" xml:space="preserve">
+    <value>리포지토리: {0}</value>
+  </data>
+  <data name="SharedMediaFolder_OnHostedGit" xml:space="preserve">
+    <value>Beutl Hosted Git에 있음(이 컴퓨터에는 아직 없음)</value>
+  </data>
+  <data name="SharedMediaFolder_Download" xml:space="preserve">
+    <value>다운로드</value>
+  </data>
+  <data name="SharedMediaFolder_DownloadNamed" xml:space="preserve">
+    <value>{0} 다운로드</value>
+  </data>
+  <data name="SharedMediaFolder_DownloadingTo" xml:space="preserve">
+    <value>{0}에 다운로드 중</value>
+  </data>
+  <data name="SharedMediaFolder_DownloadPreparing" xml:space="preserve">
+    <value>다운로드를 준비하는 중…</value>
+  </data>
+  <data name="SharedMediaFolder_DownloadCanceling" xml:space="preserve">
+    <value>취소하는 중…</value>
+  </data>
+  <data name="SharedMediaFolder_DownloadFailedOnRow" xml:space="preserve">
+    <value>다운로드할 수 없음: {0}</value>
+  </data>
+  <data name="SharedMediaFolder_FoundExisting" xml:space="preserve">
+    <value>{1}에 이미 있는 {0}을(를) 사용합니다</value>
+  </data>
+  <data name="SharedMediaFolder_MissingCanDownload" xml:space="preserve">
+    <value>이 컴퓨터에 없음(Beutl Hosted Git에서 다운로드할 수 있음)</value>
+  </data>
+  <data name="SharedMediaFolder_CheckingHostedGit" xml:space="preserve">
+    <value>Beutl Hosted Git을 확인하는 중…</value>
+  </data>
+  <data name="SharedMediaFolder_HostedListFailed" xml:space="preserve">
+    <value>Beutl Hosted Git 폴더를 불러올 수 없습니다</value>
+  </data>
+  <data name="SharedMediaFolder_SyncedWithHostedGit" xml:space="preserve">
+    <value>Beutl Hosted Git과 동기화됨</value>
+  </data>
+  <data name="SharedMediaFolder_Publish" xml:space="preserve">
+    <value>Beutl Hosted Git에 업로드</value>
+  </data>
+  <data name="SharedMediaFolder_Publishing" xml:space="preserve">
+    <value>{0} 업로드 중…</value>
+  </data>
+  <data name="SharedMediaFolder_Published" xml:space="preserve">
+    <value>{0}이(가) Beutl Hosted Git에 업로드되었습니다: {1}</value>
+  </data>
+  <data name="SharedMediaFolder_PublishSignIn" xml:space="preserve">
+    <value>Uploading {0} needs an account. AIMG does not offer sign-in.</value>
+  </data>
+  <data name="SharedMediaFolder_PublishInsideRepository" xml:space="preserve">
+    <value>{0}은(는) 다른 Git 리포지토리 안에 있으므로 Beutl은 단독으로 업로드하지 않습니다.</value>
+  </data>
+  <data name="SharedMediaFolder_PublishFailed" xml:space="preserve">
+    <value>{0}을(를) 업로드하지 못했습니다: {1}</value>
+  </data>
+  <data name="SharedMediaFolder_NotPublished" xml:space="preserve">
+    <value>아직 Beutl Hosted Git에 업로드되지 않음</value>
+  </data>
+  <data name="SharedMediaFolder_FinishPublishing" xml:space="preserve">
+    <value>업로드 완료</value>
+  </data>
+  <data name="SharedMediaFolder_PublishAlreadyHasRemote" xml:space="preserve">
+    <value>{0}에는 이미 원격 저장소가 있으므로 Beutl이 업로드하지 않았습니다: {1}</value>
+  </data>
+  <data name="SharedMediaFolder_PublishUpstreamMissing" xml:space="preserve">
+    <value>파일은 업로드되었지만 브랜치 업스트림을 설정하지 못했습니다. 다시 시도하려면 "업로드 완료"를 선택하세요.</value>
+  </data>
+</root>
