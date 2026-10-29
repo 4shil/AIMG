@@ -1,0 +1,659 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>1.3</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="ItemsSaved" xml:space="preserve">
+    <value>{0}個のアイテムが保存されました。</value>
+  </data>
+  <data name="ItemSaved" xml:space="preserve">
+    <value>{0}が保存されました。</value>
+  </data>
+  <data name="OperationFailed" xml:space="preserve">
+    <value>操作を実行できませんでした。</value>
+  </data>
+  <data name="OperationCompletedSuccessfully" xml:space="preserve">
+    <value>操作が正常に完了しました。</value>
+  </data>
+  <data name="NoDockLayoutPresets" xml:space="preserve">
+    <value>保存されたドックレイアウトはありません。</value>
+  </data>
+  <data name="DockLayoutSaved" xml:space="preserve">
+    <value>ドックレイアウト「{0}」を保存しました。</value>
+  </data>
+  <data name="ExportProjectPartialFailure" xml:space="preserve">
+    <value>エクスポートは完了しましたが、{0}件のリソースのコピーに失敗しました。書き出されたパッケージが不完全な可能性があります。</value>
+  </data>
+  <data name="ProjectTemplateSaved" xml:space="preserve">
+    <value>テンプレート「{0}」として保存しました。</value>
+  </data>
+  <data name="ConfirmDeleteFile" xml:space="preserve">
+    <value>このファイルを削除しますか？</value>
+  </data>
+  <data name="ConfirmExcludeItem" xml:space="preserve">
+    <value>プロジェクトからこのアイテムを除外しますか？</value>
+  </data>
+  <data name="CannotRemoveLastScene" xml:space="preserve">
+    <value>プロジェクトの最後のシーンは除外できません。</value>
+  </data>
+  <data name="SaveSceneBeforeRemoving" xml:space="preserve">
+    <value>除外する前に、このシーンの変更を保存してください。</value>
+  </data>
+  <data name="FailedToOpenFileWithExtension" xml:space="preserve">
+    <value>'{0}'で次のファイルを開くことができませんでした。
+'{1}'</value>
+  </data>
+  <data name="CannotDisplayContext" xml:space="preserve">
+    <value>このコンテキストを表示できません。</value>
+  </data>
+  <data name="ContextNotCreated" xml:space="preserve">
+    <value>コンテキストが作成されませんでした。</value>
+  </data>
+  <data name="EditorContextAlreadyCreated" xml:space="preserve">
+    <value>エディターコンテキストは既に作成されています。</value>
+  </data>
+  <data name="InvalidString" xml:space="preserve">
+    <value>無効な文字列です。</value>
+  </data>
+  <data name="AnimationIsEnabled" xml:space="preserve">
+    <value>アニメーションが有効です</value>
+  </data>
+  <data name="UnexpectedError" xml:space="preserve">
+    <value>予期しないエラーが発生しました。</value>
+  </data>
+  <data name="ApiErrorOccurred" xml:space="preserve">
+    <value>APIエラーが発生しました。</value>
+  </data>
+  <data name="AlreadyExists" xml:space="preserve">
+    <value>既に存在しています。</value>
+  </data>
+  <data name="ValueLessThanOrEqualToZero" xml:space="preserve">
+    <value>0以下の値は指定できません。</value>
+  </data>
+  <data name="ValueLessThanZero" xml:space="preserve">
+    <value>0未満の値は指定できません。</value>
+  </data>
+  <data name="RenameConflict" xml:space="preserve">
+    <value>新しい名前が既存のフォルダーと競合するため、
+"{0}" から "{1}" に名前を変更できません。</value>
+  </data>
+  <data name="FileDoesNotExist" xml:space="preserve">
+    <value>ファイルが存在しません。</value>
+  </data>
+  <data name="FailedToOpenProject" xml:space="preserve">
+    <value>プロジェクトを開けませんでした。</value>
+  </data>
+  <data name="ProjectStateDiverged" xml:space="preserve">
+    <value>プロジェクトを保存できず、変更の取り消しにも失敗しました。エディターの状態が保存済みファイルと一致していません。プロジェクトを開き直してください。</value>
+  </data>
+  <data name="ConfirmLoadSideloadExtensions" xml:space="preserve">
+    <value>サイドロード拡張機能を読み込みますか？</value>
+  </data>
+  <data name="AndMorePackages" xml:space="preserve">
+    <value>... ほか{0}件</value>
+  </data>
+  <data name="UnableToSaveFile" xml:space="preserve">
+    <value>ファイルを保存できません。</value>
+  </data>
+  <data name="FailedToLoadPackage" xml:space="preserve">
+    <value>パッケージの読み込みに失敗しました。</value>
+  </data>
+  <data name="FailedToLoadNPackages" xml:space="preserve">
+    <value>{0}件のパッケージの読み込みに失敗しました。</value>
+  </data>
+  <data name="AudioPlaybackException" xml:space="preserve">
+    <value>音声の再生中に例外が発生しました。</value>
+  </data>
+  <data name="FrameDrawingException" xml:space="preserve">
+    <value>フレームの描画中に例外が発生しました。</value>
+  </data>
+  <data name="PreviewWorkingScaleClamped" xml:space="preserve">
+    <value>このフレームは、書き出し時よりも低い処理解像度でプレビューされています。書き出した結果は見え方が異なる場合があります。</value>
+  </data>
+  <data name="RenderTargetLiveByteBudgetExceeded" xml:space="preserve">
+    <value>{0} × {1} ピクセルの描画ターゲットを追加すると、このレンダーリクエストのメモリ上限（{2:N0} バイト）を超えます。使用中の描画ターゲットはすでに {3:N0} バイトを使用しています。</value>
+  </data>
+  <data name="Scene3DBackendUnavailable" xml:space="preserve">
+    <value>Vulkan を利用できないため、3D を描画できません。</value>
+  </data>
+  <data name="Scene3DExtentLimitExceeded" xml:space="preserve">
+    <value>3D 描画に必要な {0} × {1} px のバッファが、GPU の上限（1 辺 {2} px）を超えています。</value>
+  </data>
+  <data name="Scene3DSurfaceUnavailable" xml:space="preserve">
+    <value>3D 描画用のバッファを作成できませんでした。</value>
+  </data>
+  <data name="Scene3DAntiAliasingReduced" xml:space="preserve">
+    <value>GPU メモリが足りないため、3D のアンチエイリアスを {0}x に下げました。</value>
+  </data>
+  <data name="OutputException" xml:space="preserve">
+    <value>書き出し中に例外が発生しました。</value>
+  </data>
+  <data name="PreviousSessionErrorTitle" xml:space="preserve">
+    <value>前回エラーが発生して終了したようです。</value>
+  </data>
+  <data name="CrashRecoveryDescription" xml:space="preserve">
+    <value>前回 AIMG が予期せず終了しました。今回の起動方法を選択してください。</value>
+  </data>
+  <data name="CrashRecoveryRestoreOption" xml:space="preserve">
+    <value>前回開いていたプロジェクト「{0}」を復元する。</value>
+  </data>
+  <data name="CrashRecoveryRestrictedModeOption" xml:space="preserve">
+    <value>制限モード（拡張機能を読み込まない）で起動する。</value>
+  </data>
+  <data name="PackageChangesInProgress" xml:space="preserve">
+    <value>パッケージが変更中です。</value>
+  </data>
+  <data name="OpeningBeutl" xml:space="preserve">
+    <value>AIMGを開いています</value>
+  </data>
+  <data name="ClosePackageToolsToOpenBeutl" xml:space="preserve">
+    <value>AIMGを開くには、AIMG.PackageToolsを閉じてください。</value>
+  </data>
+  <data name="NewVersionAvailable" xml:space="preserve">
+    <value>新しいバージョンがあります。</value>
+  </data>
+  <data name="UpdateCheckTimedOut" xml:space="preserve">
+    <value>アップデートの確認がタイムアウトしました。ネットワーク接続を確認してください。</value>
+  </data>
+  <data name="RestoreFailedTypeNotFound" xml:space="preserve">
+    <value>型が見つからないため、復元できませんでした。</value>
+  </data>
+  <data name="RestoreFailedDeserializationError" xml:space="preserve">
+    <value>デシリアライズ中に例外が発生したため、復元できませんでした。</value>
+  </data>
+  <data name="EffectDoesNothingInside" xml:space="preserve">
+    <value>このエフェクトは「{0}」の中では働きません。使うには「{0}」の外に置いてください。</value>
+  </data>
+  <data name="UpgradeRequired" xml:space="preserve">
+    <value>引き続き使用するにはアップグレードする必要があります</value>
+  </data>
+  <data name="VersionDiscontinued" xml:space="preserve">
+    <value>このバージョンは互換性のため、廃止されました。新しいバージョンにアップグレードしてください。</value>
+  </data>
+  <data name="DoubleClickToHideGroup" xml:space="preserve">
+    <value>ダブルクリックでグループを非表示</value>
+  </data>
+  <data name="NoSupportedExtensionsFound" xml:space="preserve">
+    <value>対応している拡張子が見つかりませんでした</value>
+  </data>
+  <data name="PropertyUnset" xml:space="preserve">
+    <value>プロパティが未設定です。</value>
+  </data>
+  <data name="MultipleElements_LockedNote" xml:space="preserve">
+    <value>ロックされている {0} 個の要素は変更されません。</value>
+  </data>
+  <data name="MultipleElements_NothingInCommon" xml:space="preserve">
+    <value>選択中の要素に共通するプロパティはありません。</value>
+  </data>
+  <data name="MultipleElements_ValuesDiffer" xml:space="preserve">
+    <value>選択中の要素で値が異なります。</value>
+  </data>
+  <data name="MultipleElements_MoreValues" xml:space="preserve">
+    <value>ほか {0} 個</value>
+  </data>
+  <data name="RightClickToShowMenu" xml:space="preserve">
+    <value>右クリックでメニューを表示</value>
+  </data>
+  <data name="FailedToSaveImage" xml:space="preserve">
+    <value>画像の保存に失敗しました。</value>
+  </data>
+  <data name="OpeningProject" xml:space="preserve">
+    <value>プロジェクトを開いています</value>
+  </data>
+  <data name="PleaseWaitAMoment" xml:space="preserve">
+    <value>しばらくお待ちください。</value>
+  </data>
+  <data name="OpeningProjectMessage" xml:space="preserve">
+    <value>'{0}'を開いています。
+しばらくお待ちください。</value>
+  </data>
+  <data name="CreatingProject" xml:space="preserve">
+    <value>プロジェクトを作成しています</value>
+  </data>
+  <data name="CreatingProjectWithVersionControlMessage" xml:space="preserve">
+    <value>バージョン管理を設定し、最初のバージョンを記録しています。
+完了するとエディターが開きます。</value>
+  </data>
+  <data name="ClosingProject" xml:space="preserve">
+    <value>プロジェクトを閉じています</value>
+  </data>
+  <data name="ClosingProjectWithVersionControlMessage" xml:space="preserve">
+    <value>プロジェクトを閉じる前に、バージョン管理の処理を完了しています。
+プロジェクトが大きい場合は時間がかかることがあります。</value>
+  </data>
+  <data name="EnablingVersionControl" xml:space="preserve">
+    <value>バージョン管理を有効化しています</value>
+  </data>
+  <data name="EnablingVersionControlMessage" xml:space="preserve">
+    <value>プロジェクトを保存し、最初のバージョンを記録しています。
+完了すると編集を続けられます。</value>
+  </data>
+  <data name="FileSaveException" xml:space="preserve">
+    <value>ファイルの保存中に例外が発生しました。</value>
+  </data>
+  <data name="CloseWithoutSaving_Title" xml:space="preserve">
+    <value>保存せずに閉じる</value>
+  </data>
+  <data name="CloseWithoutSaving_Content" xml:space="preserve">
+    <value>プロジェクトを保存できませんでした。保存せずに閉じますか？保存されていない変更は失われます。</value>
+  </data>
+  <data name="FilesAutoSaved" xml:space="preserve">
+    <value>ファイルは自動的に保存されます。</value>
+  </data>
+  <data name="ViewStateSaveSuppressed" xml:space="preserve">
+    <value>既存のレイアウトファイルが読み込めないため、エディターレイアウトを保存できませんでした。AIMGを再起動するか、.beutl/view-state 配下の *.config を削除してください。</value>
+  </data>
+  <data name="DefaultTabsOpenFailed" xml:space="preserve">
+    <value>既定のエディターレイアウトを開けませんでした。一部のツールタブが表示されない可能性があります。詳細はログを確認してください。</value>
+  </data>
+  <data name="SvgPathParsingException" xml:space="preserve">
+    <value>SVGパスの解析中に例外が発生しました。</value>
+  </data>
+  <data name="SigninInvalid" xml:space="preserve">
+    <value>The saved account is no longer valid. AIMG does not offer sign-in.</value>
+  </data>
+  <data name="FileNotSelected" xml:space="preserve">
+    <value>ファイルが選択されていません</value>
+  </data>
+  <data name="ProjectVersionMismatch_Content" xml:space="preserve">
+    <value>プロジェクトはAIMGの新しいバージョン(&gt;= {0})で作成されました。プロジェクトを開くには、AIMGをアップデートしてください。</value>
+  </data>
+  <data name="ProjectVersionMismatch_Title" xml:space="preserve">
+    <value>バージョンの不一致</value>
+  </data>
+  <data name="FailedToLoadMetadata" xml:space="preserve">
+    <value>メタデータの読み込みに失敗しました</value>
+  </data>
+  <data name="UpdateFoldersInUse" xml:space="preserve">
+    <value>起動中の別の AIMG が、アップデートを準備するフォルダーを使っています。その AIMG からアップデートするか、その AIMG を終了してからやり直してください。</value>
+  </data>
+  <data name="DownloadFailed" xml:space="preserve">
+    <value>ダウンロードに失敗しました。</value>
+  </data>
+  <data name="FailedToLoadScript" xml:space="preserve">
+    <value>スクリプトの読み込みに失敗しました。</value>
+  </data>
+  <data name="TerminalNotFound" xml:space="preserve">
+    <value>ターミナルエミュレーターが見つかりませんでした。アップデートを完了するには、ターミナルで次のコマンドを実行してください。
+{0}</value>
+  </data>
+  <data name="ExportMissingSourceFile" xml:space="preserve">
+    <value>参照元ファイルが見つからないため書き出しを開始できません: {0}（欠落 {1} 件）</value>
+  </data>
+  <data name="SaveFrameMissingSourceFile" xml:space="preserve">
+    <value>参照元ファイルが見つからないためフレームを描画できません: {0}（欠落 {1} 件）</value>
+  </data>
+  <data name="FlatpakUpdateCompleted" xml:space="preserve">
+    <value>更新が完了しました。AIMGを開き直すと新しいバージョンが使われます。</value>
+  </data>
+  <data name="FlatpakUpdateNeedsAdministrator" xml:space="preserve">
+    <value>AIMGはすべてのユーザー向けにインストールされているため、この更新には管理者の認証が必要です。認証がキャンセルされたか失敗したか、認証画面を表示できませんでした。「再試行」でもう一度試すか、「リリースノート」から更新をダウンロードして手動でインストールしてください。</value>
+  </data>
+  <data name="ApplicationRestartRequired" xml:space="preserve">
+    <value>アプリケーションの再起動が必要です。
+再起動しますか？</value>
+  </data>
+  <data name="UpdateAction_RestartAndUpdate" xml:space="preserve">
+    <value>再起動して更新</value>
+  </data>
+  <data name="UpdateAction_Download" xml:space="preserve">
+    <value>ダウンロード</value>
+  </data>
+  <data name="UpdateAction_StartInstaller" xml:space="preserve">
+    <value>インストーラーを起動</value>
+  </data>
+  <data name="UpdateAction_Retry" xml:space="preserve">
+    <value>再試行</value>
+  </data>
+  <data name="UpdateAction_RunInBackground" xml:space="preserve">
+    <value>バックグラウンドへ</value>
+  </data>
+  <data name="UpdateAction_Later" xml:space="preserve">
+    <value>後で</value>
+  </data>
+  <data name="UpdateAction_UpdateOnQuit" xml:space="preserve">
+    <value>終了時に更新</value>
+  </data>
+  <data name="UpdateAction_ShowProgress" xml:space="preserve">
+    <value>進捗を表示</value>
+  </data>
+  <data name="UpdateWillInstallOnQuit" xml:space="preserve">
+    <value>AIMG の終了時にアップデートをインストールします。</value>
+  </data>
+  <data name="UpdateReady_Title" xml:space="preserve">
+    <value>アップデートの準備ができました</value>
+  </data>
+  <data name="UpdateDownloading_Title" xml:space="preserve">
+    <value>アップデートをダウンロード中</value>
+  </data>
+  <data name="UpdateFailed_Title" xml:space="preserve">
+    <value>アップデートに失敗しました</value>
+  </data>
+  <data name="StartInstaller" xml:space="preserve">
+    <value>インストーラーを起動できます。</value>
+  </data>
+  <data name="Downloading" xml:space="preserve">
+    <value>ダウンロード中...</value>
+  </data>
+  <data name="DownloadComplete" xml:space="preserve">
+    <value>ダウンロードが完了しました。</value>
+  </data>
+  <data name="Canceled" xml:space="preserve">
+    <value>キャンセルされました</value>
+  </data>
+  <data name="Extracting" xml:space="preserve">
+    <value>展開中...</value>
+  </data>
+  <data name="ExtractionComplete" xml:space="preserve">
+    <value>展開が完了しました。</value>
+  </data>
+  <data name="ScriptErrorTerminated" xml:space="preserve">
+    <value>エラーが発生しました。スクリプトを終了します。</value>
+  </data>
+  <data name="PressEnterToContinue" xml:space="preserve">
+    <value>Enterキーを押して続行してください...</value>
+  </data>
+  <data name="UpdateDirectoryNotFound" xml:space="preserve">
+    <value>Error: 更新用ディレクトリが存在しません。</value>
+  </data>
+  <data name="ExitApplication" xml:space="preserve">
+    <value>アプリケーション (AIMG) を終了してください。</value>
+  </data>
+  <data name="PressEnterWhenFinished" xml:space="preserve">
+    <value>終了後、Enterキーを押してください。</value>
+  </data>
+  <data name="AcquiringLock" xml:space="preserve">
+    <value>ロックを取得中...</value>
+  </data>
+  <data name="LockAcquired" xml:space="preserve">
+    <value>ロックを取得しました。</value>
+  </data>
+  <data name="FailedToAcquireLock" xml:space="preserve">
+    <value>ロックの取得に失敗しました。</value>
+  </data>
+  <data name="CreatingBackup" xml:space="preserve">
+    <value>現行アプリケーションのバックアップを作成:</value>
+  </data>
+  <data name="FailedToCreateBackup" xml:space="preserve">
+    <value>バックアップの作成に失敗しました。</value>
+  </data>
+  <data name="UpdatingFiles" xml:space="preserve">
+    <value>更新ファイルを配置中...</value>
+  </data>
+  <data name="UpdateFailedRestoringBackup" xml:space="preserve">
+    <value>更新の配置に失敗しました。バックアップを復元します...</value>
+  </data>
+  <data name="UpdateCompleted" xml:space="preserve">
+    <value>更新が完了しました。</value>
+  </data>
+  <data name="LockReleased" xml:space="preserve">
+    <value>ロックを解除しました。</value>
+  </data>
+  <data name="LaunchingApplication" xml:space="preserve">
+    <value>アプリケーションを起動します...</value>
+  </data>
+  <data name="FailedToChangePermissions" xml:space="preserve">
+    <value>アプリケーションの実行権限の変更に失敗しました。</value>
+  </data>
+  <data name="ClickOkAfterCompletion" xml:space="preserve">
+    <value>終了後OKをクリックしてください</value>
+  </data>
+  <data name="FailedToRestoreBackup" xml:space="preserve">
+    <value>バックアップの復元に失敗しました。</value>
+  </data>
+  <data name="ExpressionIsSet" xml:space="preserve">
+    <value>式が設定されています</value>
+  </data>
+  <data name="LinkedToProperty" xml:space="preserve">
+    <value>「{1}」の「{0}」にリンクしています</value>
+  </data>
+  <data name="LinkedToSceneInput" xml:space="preserve">
+    <value>シーンの入力「{0}」にリンクしています</value>
+  </data>
+  <data name="SceneInputs_Empty" xml:space="preserve">
+    <value>＋ を押してプロパティをクリックすると、入力を追加できます。プロパティのメニューの「シーンの入力にリンク」からも追加できます。</value>
+  </data>
+  <data name="SceneInputs_PickNew" xml:space="preserve">
+    <value>要素を選択し、入力にするプロパティをクリックしてください。Esc で終了します。</value>
+  </data>
+  <data name="SceneInput_PickConnections" xml:space="preserve">
+    <value>要素を選択し、「{0}」に接続するプロパティをクリックしてください。Esc で終了します。</value>
+  </data>
+  <data name="SceneInput_NoConnections" xml:space="preserve">
+    <value>この入力に接続されているプロパティはありません。</value>
+  </data>
+  <data name="SceneInput_LockedConnections" xml:space="preserve">
+    <value>ロックされている要素が使っているため、入力を削除できません: {0}</value>
+  </data>
+  <data name="LinkedPropertyNotInScene" xml:space="preserve">
+    <value>リンク先のプロパティをこのシーンでは利用できません</value>
+  </data>
+  <data name="PackageUpdatesAvailable" xml:space="preserve">
+    <value>パッケージの更新が利用可能です。</value>
+  </data>
+  <data name="PackagesCanBeUpdated" xml:space="preserve">
+    <value>{0}個のパッケージを更新できます。</value>
+  </data>
+  <data name="PackageUpdatesRequired" xml:space="preserve">
+    <value>パッケージの更新が必要です。</value>
+  </data>
+  <data name="PackagesNotLoadedOnThisVersion" xml:space="preserve">
+    <value>{0}個のパッケージはこのバージョンの AIMG では読み込めませんでした。</value>
+  </data>
+  <data name="IsNotValid" xml:space="preserve">
+    <value>{0}は無効です。</value>
+  </data>
+  <data name="InvalidJson" xml:space="preserve">
+    <value>無効なJsonです。</value>
+  </data>
+  <data name="ColorGradingMissing" xml:space="preserve">
+    <value>カラーグレーディングエフェクトが選択されていません。</value>
+  </data>
+  <data name="ColorCurvesMissing" xml:space="preserve">
+    <value>カラーカーブエフェクトが選択されていません。</value>
+  </data>
+  <data name="FailedToCopyKeyframe" xml:space="preserve">
+    <value>キーフレームのコピーに失敗しました</value>
+  </data>
+  <data name="FailedToPasteKeyframe" xml:space="preserve">
+    <value>キーフレームの貼り付けに失敗しました</value>
+  </data>
+  <data name="FailedToCopyAnimation" xml:space="preserve">
+    <value>アニメーションのコピーに失敗しました</value>
+  </data>
+  <data name="InvalidKeyframeDataFormat" xml:space="preserve">
+    <value>無効なキーフレームデータ形式です。</value>
+  </data>
+  <data name="InvalidKeyframeDataFormat_MissingType" xml:space="preserve">
+    <value>無効なキーフレームデータ形式です。$typeがありません。</value>
+  </data>
+  <data name="InvalidKeyframeDataFormat_TypeIsNotKeyFrame" xml:space="preserve">
+    <value>無効なキーフレームデータ形式です。$typeがKeyFrameではありません。</value>
+  </data>
+  <data name="KeyframePropertyTypeMismatch_EasingApplied" xml:space="preserve">
+    <value>貼り付けたキーフレームのプロパティタイプが一致しません。イージングのみが適用されました。</value>
+  </data>
+  <data name="InvalidJSON_MissingType" xml:space="preserve">
+    <value>無効なJSON: $typeがありません</value>
+  </data>
+  <data name="InvalidJSON_TypeIsNotKeyFrameAnimation" xml:space="preserve">
+    <value>無効なJSON: $typeがKeyFrameAnimationではありません</value>
+  </data>
+  <data name="InvalidJSON_TypeIsNotKeyFrame" xml:space="preserve">
+    <value>無効なJSON: $typeがKeyFrameではありません</value>
+  </data>
+  <data name="AnimationPropertyTypeMismatch" xml:space="preserve">
+    <value>貼り付けたアニメーションのプロパティタイプが一致しません。(期待: {0}, 実際: {1})</value>
+  </data>
+  <data name="KeyframeExistsAtPastePosition" xml:space="preserve">
+    <value>貼り付け位置にキーフレームが既に存在します。イージングと値が更新されました。</value>
+  </data>
+  <data name="CannotPasteFromClipboard" xml:space="preserve">
+    <value>貼り付けできません: クリップボードに互換性のあるオブジェクトがありません。</value>
+  </data>
+  <data name="ExportCompleted_File" xml:space="preserve">
+    <value>書き出し完了: {0}</value>
+  </data>
+  <data name="SupersamplingExceedsMaxRenderSize" xml:space="preserve">
+    <value>スーパーサンプリング {0}× には {1}×{2} px のレンダリングサーフェスが必要で、1辺あたりの上限 {3} px を超えます。倍率を下げてください。</value>
+  </data>
+  <data name="SaveImageExceedsMaxRenderSize" xml:space="preserve">
+    <value>拡大率 {0}× には {1}×{2} px のレンダリングサーフェスが必要で、1辺あたりの上限 {3} px を超えます。拡大率を下げてください。</value>
+  </data>
+  <data name="SaveImageElementRendersNothing" xml:space="preserve">
+    <value>選択した要素は何も描画しないため (0 × 0 px)、画像として保存できません。</value>
+  </data>
+  <data name="SceneSettings_ApplyCanceledInputsInvalid" xml:space="preserve">
+    <value>再生の一時停止中にシーン設定が無効になったため、適用をキャンセルしました。</value>
+  </data>
+  <data name="ScriptValidationUnavailable" xml:space="preserve">
+    <value>ここでは検証を利用できません。スクリプトはチェックされていません。</value>
+  </data>
+  <data name="WindowCapture_RecordingStarted" xml:space="preserve">
+    <value>録画を開始しました: {0}x{1} @ {2}fps</value>
+  </data>
+  <data name="WindowCapture_NoActiveSession" xml:space="preserve">
+    <value>アクティブなキャプチャセッションがありません。</value>
+  </data>
+  <data name="WindowCapture_Saved" xml:space="preserve">
+    <value>保存しました: {0}&#10;キャプチャ {1} フレーム (ドロップ {2})。</value>
+  </data>
+  <data name="WindowCapture_AlreadyRunning" xml:space="preserve">
+    <value>キャプチャセッションは既に実行中です。新しいセッションを開始する前に停止してください。</value>
+  </data>
+  <data name="WindowCapture_FfmpegNotFound" xml:space="preserve">
+    <value>ffmpeg 実行ファイルが見つかりませんでした。ffmpeg をインストールして PATH に追加してください。</value>
+  </data>
+  <data name="FFmpegErrorInvalidData" xml:space="preserve">
+    <value>入力ファイルが壊れているか、書き込みが完了していない可能性があります。ファイルを書き出し直すか、復元してからやり直してください。</value>
+  </data>
+  <data name="FFmpegErrorDecoderNotFound" xml:space="preserve">
+    <value>このコーデックに対応するデコーダーが同梱の FFmpeg ビルドに見つかりませんでした。</value>
+  </data>
+  <data name="FFmpegErrorDemuxerNotFound" xml:space="preserve">
+    <value>このコンテナ形式は同梱の FFmpeg ビルドでサポートされていません。</value>
+  </data>
+  <data name="FFmpegErrorProtocolNotFound" xml:space="preserve">
+    <value>このストリームプロトコルは同梱の FFmpeg ビルドでサポートされていません。</value>
+  </data>
+  <data name="FFmpegErrorStreamNotFound" xml:space="preserve">
+    <value>入力に適切なストリームが見つかりませんでした。</value>
+  </data>
+  <data name="FileInUse" xml:space="preserve">
+    <value>名前変更や削除の前に、この項目のファイルをエディターで閉じてください。</value>
+  </data>
+  <data name="ConfirmDeleteProjectFolderFromDisk" xml:space="preserve">
+    <value>このプロジェクトのフォルダーと、その中のすべてのファイルを完全に削除しますか？この操作は元に戻せません。</value>
+  </data>
+  <data name="ConfirmDeleteHostedRepository" xml:space="preserve">
+    <value>AIMG 上のリポジトリと履歴を完全に削除します。&#10;削除後もローカルのコピーを開けます。</value>
+  </data>
+  <data name="ConfirmDeleteProjectFileFromDisk" xml:space="preserve">
+    <value>このプロジェクトは専用のフォルダーにないため、プロジェクトファイルだけを削除します。シーンなどのファイルはディスクに残ります。プロジェクトファイルを完全に削除しますか？この操作は元に戻せません。</value>
+  </data>
+  <data name="ProjectInUseCannotDeleteFromDisk" xml:space="preserve">
+    <value>このプロジェクトまたはそのファイルが AIMG で開かれています。ディスクから削除する前に閉じてください。</value>
+  </data>
+  <data name="ProjectBusyCannotDeleteFromDisk" xml:space="preserve">
+    <value>書き出し、保存、またはバージョン管理の操作がプロジェクトのファイルを使用中です。完了してからもう一度お試しください。</value>
+  </data>
+  <data name="ExitWhileExporting" xml:space="preserve">
+    <value>次の書き出しを実行中です。停止すると、最初からやり直しになります。</value>
+  </data>
+  <data name="ProjectFilesBeingChanged" xml:space="preserve">
+    <value>別の操作でプロジェクトのファイルを変更中です。完了してからもう一度お試しください。</value>
+  </data>
+  <data name="GraphKeyFrameTransformRejected" xml:space="preserve">
+    <value>キーフレームの時刻が重複するか、選択範囲に反転できないイージングが含まれています。</value>
+  </data>
+  <data name="RecoveryProtectedElementsTitle" xml:space="preserve">
+    <value>一部の要素を完全には読み込めませんでした</value>
+  </data>
+  <data name="RecoveryProtectedElementsMessage" xml:space="preserve">
+    <value>{0} の次の要素を完全には読み込めませんでした。多くの場合、拡張機能がインストールされていないことが原因です: {1}。不足している型が利用できるようになるか、利用できないオブジェクトを削除するまで、これらの要素の編集は保存されないため、それまでは読み取り専用になります。</value>
+  </data>
+  <data name="RecoveryProtectedElementToolTip" xml:space="preserve">
+    <value>この要素の一部を読み込めなかったため、読み取り専用になっています。不足している型が利用できるようになるか、利用できないオブジェクトを削除するまで、編集は保存されません。</value>
+  </data>
+  <data name="UnmigratedNodeTreeTitle" xml:space="preserve">
+    <value>Beutl 1.x のノードツリーは移行されていません</value>
+  </data>
+  <data name="UnmigratedNodeTreeMessage" xml:space="preserve">
+    <value>次の要素のノードツリーは Beutl 1.x で作成されたもので、移行されていないため描画されません: {0}。ノードツリーを保持しているオブジェクトを削除するまで、これらの要素のファイルは変更されません。保存するとプロジェクトの残りの部分が変換され、Beutl 1.x では開けなくなります。編集やプロジェクトを閉じる操作でも保存されるため、Beutl 1.x で引き続き使う場合は今のうちにプロジェクトのコピーを残してください。</value>
+  </data>
+  <data name="KeptUnknownDataTitle" xml:space="preserve">
+    <value>表示できないデータを保持しています</value>
+  </data>
+  <data name="KeptUnknownDataMessage" xml:space="preserve">
+    <value>このプロジェクトには、新しいバージョンの AIMG またはインストールされていない拡張機能のデータが含まれています。AIMG はプロジェクトの保存時にこのデータを保持しますが、表示や使用はしません。</value>
+  </data>
+  <data name="KeptUnknownDataSavedByMessage" xml:space="preserve">
+    <value>このプロジェクトは AIMG {0} で最後に保存されたもので、新しいバージョンの AIMG またはインストールされていない拡張機能のデータが含まれています。AIMG はプロジェクトの保存時にこのデータを保持しますが、表示や使用はしません。</value>
+  </data>
+  <data name="UpdatedToVersion_Title" xml:space="preserve">
+    <value>AIMG {0} に更新しました</value>
+  </data>
+  <data name="UpdatedToVersion_Content" xml:space="preserve">
+    <value>変更点はリリースノートで確認できます。</value>
+  </data>
+  <data name="ReleaseNotes" xml:space="preserve">
+    <value>リリースノート</value>
+  </data>
+  <data name="PreparingExtensionUpdates" xml:space="preserve">
+    <value>拡張機能の更新を準備しています…</value>
+  </data>
+  <data name="ExtensionUpdatesIncluded" xml:space="preserve">
+    <value>拡張機能{0}件も一緒に更新します。</value>
+  </data>
+  <data name="FlowInputMissingDrawable" xml:space="preserve">
+    <value>「{0}」の範囲に描画できる要素がありません。テキスト、図形、画像、動画などをタイムライン上の枠内にドラッグしてください。</value>
+  </data>
+  <data name="FlowInputMissingObject3D" xml:space="preserve">
+    <value>「{0}」の範囲に3Dオブジェクトがありません。タイムライン上の枠内にドラッグしてください。</value>
+  </data>
+  <data name="FlowInputMissingSound" xml:space="preserve">
+    <value>「{0}」の範囲に音声がありません。タイムライン上の枠内にドラッグしてください。</value>
+  </data>
+  <data name="CouldNotReturnToPreviousProject" xml:space="preserve">
+    <value>「{0}」に戻れませんでした。プロジェクトは読み込まれたままです。続けるにはプロジェクトを選択してください。</value>
+  </data>
+  <data name="RenamingProject" xml:space="preserve">
+    <value>プロジェクト名を変更しています…</value>
+  </data>
+  <data name="RenamingScene" xml:space="preserve">
+    <value>シーン名を変更しています…</value>
+  </data>
+  <data name="RenameProjectFolderDescription" xml:space="preserve">
+    <value>プロジェクトフォルダーとプロジェクトファイルの名前を変更します。</value>
+  </data>
+  <data name="RenameProjectFileDescription" xml:space="preserve">
+    <value>このプロジェクトは専用のフォルダーにないため、プロジェクトファイルのみ名前を変更します。</value>
+  </data>
+  <data name="RenameSceneFolderDescription" xml:space="preserve">
+    <value>シーンフォルダーとシーンファイルの名前を変更します。</value>
+  </data>
+  <data name="RenameSceneFileDescription" xml:space="preserve">
+    <value>このシーンは専用のフォルダーにないため、シーンファイルのみ名前を変更します。</value>
+  </data>
+  <data name="ProjectInUseCannotRename" xml:space="preserve">
+    <value>このプロジェクトまたはそのファイルが別のプロジェクトで開かれています。閉じてから名前を変更してください。</value>
+  </data>
+  <data name="SceneInUseCannotRename" xml:space="preserve">
+    <value>このシーンまたはそのファイルがAIMG内の別の場所で使用されています。閉じてから名前を変更してください。</value>
+  </data>
+  <data name="ProjectBusyCannotRename" xml:space="preserve">
+    <value>書き出し、保存、またはバージョン管理の操作がプロジェクトファイルを使用しています。完了してからもう一度お試しください。</value>
+  </data>
+  <data name="FlowInputMissingExtension" xml:space="preserve">
+    <value>「{0}」には互換性のある入力が必要です。</value>
+  </data>
+</root>

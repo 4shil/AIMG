@@ -1,0 +1,664 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <xsd:schema id="root" xmlns="" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:msdata="urn:schemas-microsoft-com:xml-msdata">
+    <xsd:element name="root" msdata:IsDataSet="true">
+
+    </xsd:element>
+  </xsd:schema>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>1.3</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="ItemsSaved" xml:space="preserve">
+    <value>{0} items saved.</value>
+  </data>
+  <data name="ItemSaved" xml:space="preserve">
+    <value>{0} was saved.</value>
+  </data>
+  <data name="OperationFailed" xml:space="preserve">
+    <value>The operation could not be executed.</value>
+  </data>
+  <data name="OperationCompletedSuccessfully" xml:space="preserve">
+    <value>The operation completed successfully.</value>
+  </data>
+  <data name="NoDockLayoutPresets" xml:space="preserve">
+    <value>No dock layouts have been saved yet.</value>
+  </data>
+  <data name="DockLayoutSaved" xml:space="preserve">
+    <value>Saved the dock layout '{0}'.</value>
+  </data>
+  <data name="ExportProjectPartialFailure" xml:space="preserve">
+    <value>Export completed, but {0} resources failed to copy. The exported package may be incomplete.</value>
+  </data>
+  <data name="ProjectTemplateSaved" xml:space="preserve">
+    <value>Saved as the template "{0}".</value>
+  </data>
+  <data name="ConfirmDeleteFile" xml:space="preserve">
+    <value>Do you want to delete this file?</value>
+  </data>
+  <data name="ConfirmExcludeItem" xml:space="preserve">
+    <value>Do you want to exclude this item from the project?</value>
+  </data>
+  <data name="CannotRemoveLastScene" xml:space="preserve">
+    <value>The last scene in a project cannot be removed.</value>
+  </data>
+  <data name="SaveSceneBeforeRemoving" xml:space="preserve">
+    <value>Save this scene's changes before removing it.</value>
+  </data>
+  <data name="FailedToOpenFileWithExtension" xml:space="preserve">
+    <value>Could not open the following file with '{0}'.
+'{1}'</value>
+  </data>
+  <data name="CannotDisplayContext" xml:space="preserve">
+    <value>Cannot display this context.</value>
+  </data>
+  <data name="ContextNotCreated" xml:space="preserve">
+    <value>Context not created.</value>
+  </data>
+  <data name="EditorContextAlreadyCreated" xml:space="preserve">
+    <value>The editor context has already been created.</value>
+  </data>
+  <data name="InvalidString" xml:space="preserve">
+    <value>Invalid string.</value>
+  </data>
+  <data name="AnimationIsEnabled" xml:space="preserve">
+    <value>Animation is enabled</value>
+  </data>
+  <data name="AlreadyExists" xml:space="preserve">
+    <value>It already exists.</value>
+  </data>
+  <data name="ValueLessThanOrEqualToZero" xml:space="preserve">
+    <value>Cannot specify a value less than or equal to 0.</value>
+  </data>
+  <data name="ValueLessThanZero" xml:space="preserve">
+    <value>Cannot specify a value less than to 0.</value>
+  </data>
+  <data name="RenameConflict" xml:space="preserve">
+    <value>Cannot rename from "{0}" to "{1}"
+because the new name conflicts with an existing folder.</value>
+  </data>
+  <data name="FileDoesNotExist" xml:space="preserve">
+    <value>File does not exist.</value>
+  </data>
+  <data name="FailedToOpenProject" xml:space="preserve">
+    <value>Could not open project.</value>
+  </data>
+  <data name="ProjectStateDiverged" xml:space="preserve">
+    <value>The project could not be saved and the change could not be undone. The editor no longer matches the saved file — please reopen the project.</value>
+  </data>
+  <data name="ApiErrorOccurred" xml:space="preserve">
+    <value>API error occurred.</value>
+  </data>
+  <data name="UnexpectedError" xml:space="preserve">
+    <value>An unexpected error has occurred.</value>
+  </data>
+  <data name="ConfirmLoadSideloadExtensions" xml:space="preserve">
+    <value>Do you want to load sideload extensions?</value>
+  </data>
+  <data name="AndMorePackages" xml:space="preserve">
+    <value>... and {0} more packages</value>
+  </data>
+  <data name="UnableToSaveFile" xml:space="preserve">
+    <value>Unable to save file.</value>
+  </data>
+  <data name="FailedToLoadPackage" xml:space="preserve">
+    <value>Failed to load package.</value>
+  </data>
+  <data name="FailedToLoadNPackages" xml:space="preserve">
+    <value>Failed to load {0} packages.</value>
+  </data>
+  <data name="AudioPlaybackException" xml:space="preserve">
+    <value>An exception occurred during audio playback.</value>
+  </data>
+  <data name="FrameDrawingException" xml:space="preserve">
+    <value>An exception occurred while drawing the frame.</value>
+  </data>
+  <data name="PreviewWorkingScaleClamped" xml:space="preserve">
+    <value>This frame is rendered at a lower working density in the preview than in export. It may look different when exported.</value>
+  </data>
+  <data name="RenderTargetLiveByteBudgetExceeded" xml:space="preserve">
+    <value>Adding a {0} × {1} pixel render target would exceed this render request's memory limit of {2:N0} bytes. Active targets already use {3:N0} bytes.</value>
+  </data>
+  <data name="Scene3DBackendUnavailable" xml:space="preserve">
+    <value>3D could not be rendered because Vulkan is unavailable.</value>
+  </data>
+  <data name="Scene3DExtentLimitExceeded" xml:space="preserve">
+    <value>3D rendering requires a {0} × {1} px buffer, which exceeds the GPU limit of {2} px per side.</value>
+  </data>
+  <data name="Scene3DSurfaceUnavailable" xml:space="preserve">
+    <value>The 3D rendering surface could not be created.</value>
+  </data>
+  <data name="Scene3DAntiAliasingReduced" xml:space="preserve">
+    <value>3D anti-aliasing was reduced to {0}x because there was not enough GPU memory.</value>
+  </data>
+  <data name="OutputException" xml:space="preserve">
+    <value>An exception occurred during export.</value>
+  </data>
+  <data name="PreviousSessionErrorTitle" xml:space="preserve">
+    <value>Looks like it ended with an error last time.</value>
+  </data>
+  <data name="CrashRecoveryDescription" xml:space="preserve">
+    <value>AIMG was closed unexpectedly last time. Choose how to start this session.</value>
+  </data>
+  <data name="CrashRecoveryRestoreOption" xml:space="preserve">
+    <value>Reopen the previous project "{0}".</value>
+  </data>
+  <data name="CrashRecoveryRestrictedModeOption" xml:space="preserve">
+    <value>Run in restricted mode (extensions are not loaded).</value>
+  </data>
+  <data name="PackageChangesInProgress" xml:space="preserve">
+    <value>Changes to the package are in progress.</value>
+  </data>
+  <data name="OpeningBeutl" xml:space="preserve">
+    <value>Opening AIMG</value>
+  </data>
+  <data name="ClosePackageToolsToOpenBeutl" xml:space="preserve">
+    <value>To open AIMG, close AIMG.PackageTools.</value>
+  </data>
+  <data name="NewVersionAvailable" xml:space="preserve">
+    <value>A new version is available.</value>
+  </data>
+  <data name="UpdateCheckTimedOut" xml:space="preserve">
+    <value>Update check timed out. Please check your network connection.</value>
+  </data>
+  <data name="RestoreFailedTypeNotFound" xml:space="preserve">
+    <value>Could not restore because the type could not be found.</value>
+  </data>
+  <data name="RestoreFailedDeserializationError" xml:space="preserve">
+    <value>Could not restore because an exception occurred during deserialization.</value>
+  </data>
+  <data name="EffectDoesNothingInside" xml:space="preserve">
+    <value>This effect does nothing inside {0}. Place it outside {0} to use it.</value>
+  </data>
+  <data name="UpgradeRequired" xml:space="preserve">
+    <value>Must upgrade for continued use</value>
+  </data>
+  <data name="VersionDiscontinued" xml:space="preserve">
+    <value>This version has been discontinued for compatibility reasons. Please upgrade to a newer version.</value>
+  </data>
+  <data name="DoubleClickToHideGroup" xml:space="preserve">
+    <value>Double-click to hide group</value>
+  </data>
+  <data name="NoSupportedExtensionsFound" xml:space="preserve">
+    <value>No supported extensions were found</value>
+  </data>
+  <data name="PropertyUnset" xml:space="preserve">
+    <value>Property is unset.</value>
+  </data>
+  <data name="MultipleElements_LockedNote" xml:space="preserve">
+    <value>{0} locked elements stay as they are.</value>
+  </data>
+  <data name="MultipleElements_NothingInCommon" xml:space="preserve">
+    <value>The selected elements have nothing in common to edit.</value>
+  </data>
+  <data name="MultipleElements_ValuesDiffer" xml:space="preserve">
+    <value>The selected elements have different values.</value>
+  </data>
+  <data name="MultipleElements_MoreValues" xml:space="preserve">
+    <value>and {0} more</value>
+  </data>
+  <data name="RightClickToShowMenu" xml:space="preserve">
+    <value>Right-click to show menu</value>
+  </data>
+  <data name="FailedToSaveImage" xml:space="preserve">
+    <value>Failed to save image.</value>
+  </data>
+  <data name="OpeningProject" xml:space="preserve">
+    <value>Opening a project</value>
+  </data>
+  <data name="PleaseWaitAMoment" xml:space="preserve">
+    <value>Please wait a moment.</value>
+  </data>
+  <data name="OpeningProjectMessage" xml:space="preserve">
+    <value>Opening '{0}'.
+Please wait a moment.</value>
+  </data>
+  <data name="CreatingProject" xml:space="preserve">
+    <value>Creating the project</value>
+  </data>
+  <data name="CreatingProjectWithVersionControlMessage" xml:space="preserve">
+    <value>Setting up version control and recording the first version.
+The editor opens when this finishes.</value>
+  </data>
+  <data name="ClosingProject" xml:space="preserve">
+    <value>Closing the project</value>
+  </data>
+  <data name="ClosingProjectWithVersionControlMessage" xml:space="preserve">
+    <value>Finishing version control work before the project closes.
+This can take a while for a large project.</value>
+  </data>
+  <data name="EnablingVersionControl" xml:space="preserve">
+    <value>Enabling version control</value>
+  </data>
+  <data name="EnablingVersionControlMessage" xml:space="preserve">
+    <value>Saving the project and recording the first version.
+You can keep editing when this finishes.</value>
+  </data>
+  <data name="FileSaveException" xml:space="preserve">
+    <value>An exception occurred while saving the file.</value>
+  </data>
+  <data name="CloseWithoutSaving_Title" xml:space="preserve">
+    <value>Close without saving</value>
+  </data>
+  <data name="CloseWithoutSaving_Content" xml:space="preserve">
+    <value>The project could not be saved. Close it without saving? Changes that were not saved will be lost.</value>
+  </data>
+  <data name="FilesAutoSaved" xml:space="preserve">
+    <value>Files are saved automatically.</value>
+  </data>
+  <data name="ViewStateSaveSuppressed" xml:space="preserve">
+    <value>The editor layout could not be saved because the existing layout file is unreadable. Restart AIMG to retry, or remove the *.config file under .beutl/view-state.</value>
+  </data>
+  <data name="DefaultTabsOpenFailed" xml:space="preserve">
+    <value>The default editor layout could not be opened. Some tool tabs may be missing — see the log for details.</value>
+  </data>
+  <data name="SvgPathParsingException" xml:space="preserve">
+    <value>An exception occurred while parsing the SVG path.</value>
+  </data>
+  <data name="SigninInvalid" xml:space="preserve">
+    <value>The saved account is no longer valid. AIMG does not offer sign-in.</value>
+  </data>
+  <data name="FileNotSelected" xml:space="preserve">
+    <value>File is not selected</value>
+  </data>
+  <data name="ProjectVersionMismatch_Title" xml:space="preserve">
+    <value>Version Mismatch</value>
+  </data>
+  <data name="ProjectVersionMismatch_Content" xml:space="preserve">
+    <value>The project was created with a newer version of AIMG (&gt;= {0}). Please update AIMG to open the project.</value>
+  </data>
+  <data name="FailedToLoadMetadata" xml:space="preserve">
+    <value>Failed to retrieve metadata.</value>
+  </data>
+  <data name="UpdateFoldersInUse" xml:space="preserve">
+    <value>Another running AIMG is using the folder that updates are prepared in. Install the update from that AIMG, or quit it and try again.</value>
+  </data>
+  <data name="DownloadFailed" xml:space="preserve">
+    <value>Download failed.</value>
+  </data>
+  <data name="FailedToLoadScript" xml:space="preserve">
+    <value>Failed to load script.</value>
+  </data>
+  <data name="TerminalNotFound" xml:space="preserve">
+    <value>No terminal emulator was found. To finish the update, run this command in a terminal:
+{0}</value>
+  </data>
+  <data name="ExportMissingSourceFile" xml:space="preserve">
+    <value>Export cannot start because a referenced source file is missing: {0} ({1} missing).</value>
+  </data>
+  <data name="SaveFrameMissingSourceFile" xml:space="preserve">
+    <value>Cannot render the frame because a referenced source file is missing: {0} ({1} missing).</value>
+  </data>
+  <data name="FlatpakUpdateCompleted" xml:space="preserve">
+    <value>The update is complete. Reopen AIMG to use the new version.</value>
+  </data>
+  <data name="FlatpakUpdateNeedsAdministrator" xml:space="preserve">
+    <value>AIMG is installed for all users, so this update needs administrator authentication. It was canceled or failed, or no authentication prompt could be shown. Select 'Retry' to try again, or download the update from 'Release notes' and install it yourself.</value>
+  </data>
+  <data name="ApplicationRestartRequired" xml:space="preserve">
+    <value>The application needs to be restarted.
+Do you want to restart the application?</value>
+  </data>
+  <data name="UpdateAction_RestartAndUpdate" xml:space="preserve">
+    <value>Restart and update</value>
+  </data>
+  <data name="UpdateAction_Download" xml:space="preserve">
+    <value>Download</value>
+  </data>
+  <data name="UpdateAction_StartInstaller" xml:space="preserve">
+    <value>Start installer</value>
+  </data>
+  <data name="UpdateAction_Retry" xml:space="preserve">
+    <value>Retry</value>
+  </data>
+  <data name="UpdateAction_RunInBackground" xml:space="preserve">
+    <value>Run in background</value>
+  </data>
+  <data name="UpdateAction_Later" xml:space="preserve">
+    <value>Later</value>
+  </data>
+  <data name="UpdateAction_UpdateOnQuit" xml:space="preserve">
+    <value>Update on quit</value>
+  </data>
+  <data name="UpdateAction_ShowProgress" xml:space="preserve">
+    <value>Show progress</value>
+  </data>
+  <data name="UpdateWillInstallOnQuit" xml:space="preserve">
+    <value>The update will install when you quit AIMG.</value>
+  </data>
+  <data name="UpdateReady_Title" xml:space="preserve">
+    <value>The update is ready</value>
+  </data>
+  <data name="UpdateDownloading_Title" xml:space="preserve">
+    <value>Downloading the update</value>
+  </data>
+  <data name="UpdateFailed_Title" xml:space="preserve">
+    <value>The update failed</value>
+  </data>
+  <data name="StartInstaller" xml:space="preserve">
+    <value>The installer is ready to start.</value>
+  </data>
+  <data name="Downloading" xml:space="preserve">
+    <value>Downloading...</value>
+  </data>
+  <data name="DownloadComplete" xml:space="preserve">
+    <value>Download is complete.</value>
+  </data>
+  <data name="Canceled" xml:space="preserve">
+    <value>Canceled.</value>
+  </data>
+  <data name="Extracting" xml:space="preserve">
+    <value>Extracting...</value>
+  </data>
+  <data name="ExtractionComplete" xml:space="preserve">
+    <value>Extraction is complete.</value>
+  </data>
+  <data name="ScriptErrorTerminated" xml:space="preserve">
+    <value>An error has occurred. Terminate script.</value>
+  </data>
+  <data name="PressEnterToContinue" xml:space="preserve">
+    <value>Press Enter to continue...</value>
+  </data>
+  <data name="UpdateDirectoryNotFound" xml:space="preserve">
+    <value>Error: Update directory does not exist.</value>
+  </data>
+  <data name="ExitApplication" xml:space="preserve">
+    <value>Exit the application (AIMG).</value>
+  </data>
+  <data name="PressEnterWhenFinished" xml:space="preserve">
+    <value>Press the Enter key when finished.</value>
+  </data>
+  <data name="AcquiringLock" xml:space="preserve">
+    <value>Getting a lock...</value>
+  </data>
+  <data name="LockAcquired" xml:space="preserve">
+    <value>Lock acquired.</value>
+  </data>
+  <data name="FailedToAcquireLock" xml:space="preserve">
+    <value>Failed to acquire lock.</value>
+  </data>
+  <data name="CreatingBackup" xml:space="preserve">
+    <value>Create backup of current application:</value>
+  </data>
+  <data name="FailedToCreateBackup" xml:space="preserve">
+    <value>Failed to create backup.</value>
+  </data>
+  <data name="UpdatingFiles" xml:space="preserve">
+    <value>Updating files in place...</value>
+  </data>
+  <data name="UpdateFailedRestoringBackup" xml:space="preserve">
+    <value>Update placement failed. Restore backup...</value>
+  </data>
+  <data name="UpdateCompleted" xml:space="preserve">
+    <value>The update has been completed.</value>
+  </data>
+  <data name="LockReleased" xml:space="preserve">
+    <value>Unlocked.</value>
+  </data>
+  <data name="LaunchingApplication" xml:space="preserve">
+    <value>Launch the application...</value>
+  </data>
+  <data name="FailedToChangePermissions" xml:space="preserve">
+    <value>Failed to change application execution permissions.</value>
+  </data>
+  <data name="ClickOkAfterCompletion" xml:space="preserve">
+    <value>Click OK after completion</value>
+  </data>
+  <data name="FailedToRestoreBackup" xml:space="preserve">
+    <value>Failed to restore backup.</value>
+  </data>
+  <data name="ExpressionIsSet" xml:space="preserve">
+    <value>Expression is set</value>
+  </data>
+  <data name="LinkedToProperty" xml:space="preserve">
+    <value>Linked to {0} of {1}</value>
+  </data>
+  <data name="LinkedToSceneInput" xml:space="preserve">
+    <value>Linked to the scene input "{0}"</value>
+  </data>
+  <data name="SceneInputs_Empty" xml:space="preserve">
+    <value>To add an input, press + and click a property, or choose "Link to Scene Input" in the menu of a property.</value>
+  </data>
+  <data name="SceneInputs_PickNew" xml:space="preserve">
+    <value>Select an element and click the properties to make inputs of. Press Esc to finish.</value>
+  </data>
+  <data name="SceneInput_PickConnections" xml:space="preserve">
+    <value>Select an element and click the properties to connect to "{0}". Press Esc to finish.</value>
+  </data>
+  <data name="SceneInput_NoConnections" xml:space="preserve">
+    <value>No property is connected to this input.</value>
+  </data>
+  <data name="SceneInput_LockedConnections" xml:space="preserve">
+    <value>The input cannot be deleted while locked elements use it: {0}</value>
+  </data>
+  <data name="LinkedPropertyNotInScene" xml:space="preserve">
+    <value>The linked property is not available in this scene</value>
+  </data>
+  <data name="PackageUpdatesAvailable" xml:space="preserve">
+    <value>Package updates are available.</value>
+  </data>
+  <data name="PackagesCanBeUpdated" xml:space="preserve">
+    <value>{0} package(s) can be updated.</value>
+  </data>
+  <data name="PackageUpdatesRequired" xml:space="preserve">
+    <value>Package updates are required.</value>
+  </data>
+  <data name="PackagesNotLoadedOnThisVersion" xml:space="preserve">
+    <value>{0} package(s) could not be loaded on this version of AIMG.</value>
+  </data>
+  <data name="IsNotValid" xml:space="preserve">
+    <value>{0} is not a valid.</value>
+  </data>
+  <data name="InvalidJson" xml:space="preserve">
+    <value>Invalid Json.</value>
+  </data>
+  <data name="ColorGradingMissing" xml:space="preserve">
+    <value>No Color Grading effect is selected.</value>
+  </data>
+  <data name="ColorCurvesMissing" xml:space="preserve">
+    <value>No Color Curves effect is selected.</value>
+  </data>
+  <data name="FailedToCopyKeyframe" xml:space="preserve">
+    <value>Failed to copy keyframe</value>
+  </data>
+  <data name="FailedToPasteKeyframe" xml:space="preserve">
+    <value>Failed to paste keyframe</value>
+  </data>
+  <data name="FailedToCopyAnimation" xml:space="preserve">
+    <value>Failed to copy animation</value>
+  </data>
+  <data name="InvalidKeyframeDataFormat" xml:space="preserve">
+    <value>Invalid keyframe data format.</value>
+  </data>
+  <data name="InvalidKeyframeDataFormat_MissingType" xml:space="preserve">
+    <value>Invalid keyframe data format. missing $type.</value>
+  </data>
+  <data name="InvalidKeyframeDataFormat_TypeIsNotKeyFrame" xml:space="preserve">
+    <value>Invalid keyframe data format. $type is not KeyFrame.</value>
+  </data>
+  <data name="KeyframePropertyTypeMismatch_EasingApplied" xml:space="preserve">
+    <value>The property type of the pasted keyframe does not match. Only the easing is applied.</value>
+  </data>
+  <data name="InvalidJSON_MissingType" xml:space="preserve">
+    <value>Invalid JSON: missing $type</value>
+  </data>
+  <data name="InvalidJSON_TypeIsNotKeyFrameAnimation" xml:space="preserve">
+    <value>Invalid JSON: $type is not a KeyFrameAnimation</value>
+  </data>
+  <data name="InvalidJSON_TypeIsNotKeyFrame" xml:space="preserve">
+    <value>Invalid JSON: $type is not a KeyFrame</value>
+  </data>
+  <data name="AnimationPropertyTypeMismatch" xml:space="preserve">
+    <value>The property type of the pasted animation does not match. (Expected: {0}, Actual: {1})</value>
+  </data>
+  <data name="KeyframeExistsAtPastePosition" xml:space="preserve">
+    <value>A keyframe already exists at the paste position. The easing and value have been updated.</value>
+  </data>
+  <data name="CannotPasteFromClipboard" xml:space="preserve">
+    <value>Cannot paste: clipboard does not contain a compatible object.</value>
+  </data>
+  <data name="ExportCompleted_File" xml:space="preserve">
+    <value>Export completed: {0}</value>
+  </data>
+  <data name="SupersamplingExceedsMaxRenderSize" xml:space="preserve">
+    <value>Supersampling {0}× requires a {1}×{2} px render surface, which exceeds the limit of {3} px per axis. Choose a lower supersampling factor.</value>
+  </data>
+  <data name="SaveImageExceedsMaxRenderSize" xml:space="preserve">
+    <value>Scale {0}× requires a {1}×{2} px render surface, which exceeds the limit of {3} px per axis. Choose a lower scale.</value>
+  </data>
+  <data name="SaveImageElementRendersNothing" xml:space="preserve">
+    <value>The selected element renders nothing (0 × 0 px), so it cannot be saved as an image.</value>
+  </data>
+  <data name="SceneSettings_ApplyCanceledInputsInvalid" xml:space="preserve">
+    <value>Apply was canceled because the scene settings became invalid while pausing playback.</value>
+  </data>
+  <data name="ScriptValidationUnavailable" xml:space="preserve">
+    <value>Validation is unavailable here; the script was not checked.</value>
+  </data>
+  <data name="WindowCapture_RecordingStarted" xml:space="preserve">
+    <value>Recording started: {0}x{1} @ {2}fps</value>
+  </data>
+  <data name="WindowCapture_NoActiveSession" xml:space="preserve">
+    <value>No active capture session.</value>
+  </data>
+  <data name="WindowCapture_Saved" xml:space="preserve">
+    <value>Saved: {0}&#10;Captured {1} frames (dropped {2}).</value>
+  </data>
+  <data name="WindowCapture_AlreadyRunning" xml:space="preserve">
+    <value>A capture session is already running. Stop it before starting a new one.</value>
+  </data>
+  <data name="WindowCapture_FfmpegNotFound" xml:space="preserve">
+    <value>ffmpeg executable was not found. Install ffmpeg and ensure it is on PATH.</value>
+  </data>
+  <data name="FFmpegErrorInvalidData" xml:space="preserve">
+    <value>The input file appears corrupt, incomplete, or still being written. Re-export or restore the file and try again.</value>
+  </data>
+  <data name="FFmpegErrorDecoderNotFound" xml:space="preserve">
+    <value>No decoder was found for this codec in the bundled FFmpeg build.</value>
+  </data>
+  <data name="FFmpegErrorDemuxerNotFound" xml:space="preserve">
+    <value>The container format is not supported by the bundled FFmpeg build.</value>
+  </data>
+  <data name="FFmpegErrorProtocolNotFound" xml:space="preserve">
+    <value>The stream protocol is not supported by the bundled FFmpeg build.</value>
+  </data>
+  <data name="FFmpegErrorStreamNotFound" xml:space="preserve">
+    <value>No suitable stream was found in the input.</value>
+  </data>
+  <data name="FileInUse" xml:space="preserve">
+    <value>Close files in the editor before renaming or deleting this item.</value>
+  </data>
+  <data name="ConfirmDeleteProjectFolderFromDisk" xml:space="preserve">
+    <value>Permanently delete this project's folder and everything in it? This cannot be undone.</value>
+  </data>
+  <data name="ConfirmDeleteHostedRepository" xml:space="preserve">
+    <value>This permanently deletes the repository and its history from AIMG.&#10;You can still open local copies.</value>
+  </data>
+  <data name="ConfirmDeleteProjectFileFromDisk" xml:space="preserve">
+    <value>This project is not in a folder of its own, so only the project file will be deleted; its scenes and other files stay on disk. Permanently delete the project file? This cannot be undone.</value>
+  </data>
+  <data name="ProjectInUseCannotDeleteFromDisk" xml:space="preserve">
+    <value>This project or its files are open in AIMG. Close them before deleting the project from disk.</value>
+  </data>
+  <data name="ProjectBusyCannotDeleteFromDisk" xml:space="preserve">
+    <value>An export, a save or a version control operation is still using project files. Wait for it to finish, then try again.</value>
+  </data>
+  <data name="ExitWhileExporting" xml:space="preserve">
+    <value>These exports are still running. An export that is stopped has to start over.</value>
+  </data>
+  <data name="ProjectFilesBeingChanged" xml:space="preserve">
+    <value>Project files are being changed by another operation. Wait for it to finish, then try again.</value>
+  </data>
+  <data name="GraphKeyFrameTransformRejected" xml:space="preserve">
+    <value>Keyframe times would overlap, or the selection contains easing that cannot be reversed.</value>
+  </data>
+  <data name="RecoveryProtectedElementsTitle" xml:space="preserve">
+    <value>Some elements could not be fully loaded</value>
+  </data>
+  <data name="RecoveryProtectedElementsMessage" xml:space="preserve">
+    <value>These elements in {0} could not be fully loaded, usually because an extension is not installed: {1}. Their edits are not saved until the missing type is available or the unavailable object is removed, so they are read-only until then.</value>
+  </data>
+  <data name="RecoveryProtectedElementToolTip" xml:space="preserve">
+    <value>Part of this element could not be loaded, so it is read-only. Its edits are not saved until the missing type is available or the unavailable object is removed.</value>
+  </data>
+  <data name="UnmigratedNodeTreeTitle" xml:space="preserve">
+    <value>Node trees from Beutl 1.x were not migrated</value>
+  </data>
+  <data name="UnmigratedNodeTreeMessage" xml:space="preserve">
+    <value>The node trees of these elements were made in Beutl 1.x and were not migrated, so they are not drawn: {0}. Their files are kept unchanged until you remove the object that holds the node tree. Saving converts the rest of the project, after which Beutl 1.x cannot open it. Edits and closing the project also save it, so keep a copy of the project now if you still need it in Beutl 1.x.</value>
+  </data>
+  <data name="KeptUnknownDataTitle" xml:space="preserve">
+    <value>Some data is kept but not shown</value>
+  </data>
+  <data name="KeptUnknownDataMessage" xml:space="preserve">
+    <value>This project contains data from a newer version of AIMG or from an extension that is not installed. AIMG keeps that data when it saves the project, but does not show or use it.</value>
+  </data>
+  <data name="KeptUnknownDataSavedByMessage" xml:space="preserve">
+    <value>This project was last saved with AIMG {0} and contains data from a newer version of AIMG or from an extension that is not installed. AIMG keeps that data when it saves the project, but does not show or use it.</value>
+  </data>
+  <data name="UpdatedToVersion_Title" xml:space="preserve">
+    <value>Updated to AIMG {0}</value>
+  </data>
+  <data name="UpdatedToVersion_Content" xml:space="preserve">
+    <value>The release notes show what changed.</value>
+  </data>
+  <data name="ReleaseNotes" xml:space="preserve">
+    <value>Release notes</value>
+  </data>
+  <data name="PreparingExtensionUpdates" xml:space="preserve">
+    <value>Preparing extension updates…</value>
+  </data>
+  <data name="ExtensionUpdatesIncluded" xml:space="preserve">
+    <value>Extension updates included ({0})</value>
+  </data>
+  <data name="FlowInputMissingDrawable" xml:space="preserve">
+    <value>There is nothing to draw in the range of {0}. Drag a text, a shape, an image or a video into its frame on the timeline.</value>
+  </data>
+  <data name="FlowInputMissingObject3D" xml:space="preserve">
+    <value>There is no 3D object in the range of {0}. Drag one into its frame on the timeline.</value>
+  </data>
+  <data name="FlowInputMissingSound" xml:space="preserve">
+    <value>There is no sound in the range of {0}. Drag one into its frame on the timeline.</value>
+  </data>
+  <data name="CouldNotReturnToPreviousProject" xml:space="preserve">
+    <value>Could not return to '{0}'. It is still loaded; select a project to continue.</value>
+  </data>
+  <data name="RenamingProject" xml:space="preserve">
+    <value>Renaming project…</value>
+  </data>
+  <data name="RenamingScene" xml:space="preserve">
+    <value>Renaming scene…</value>
+  </data>
+  <data name="RenameProjectFolderDescription" xml:space="preserve">
+    <value>The project folder and project file will be renamed.</value>
+  </data>
+  <data name="RenameProjectFileDescription" xml:space="preserve">
+    <value>This project is not in a folder of its own, so only the project file will be renamed.</value>
+  </data>
+  <data name="RenameSceneFolderDescription" xml:space="preserve">
+    <value>The scene folder and scene file will be renamed.</value>
+  </data>
+  <data name="RenameSceneFileDescription" xml:space="preserve">
+    <value>This scene is not in a folder of its own, so only the scene file will be renamed.</value>
+  </data>
+  <data name="ProjectInUseCannotRename" xml:space="preserve">
+    <value>This project or its files are open in another project. Close them before renaming.</value>
+  </data>
+  <data name="SceneInUseCannotRename" xml:space="preserve">
+    <value>This scene or its files are open elsewhere in AIMG. Close them before renaming.</value>
+  </data>
+  <data name="ProjectBusyCannotRename" xml:space="preserve">
+    <value>An export, a save or a version control operation is still using project files. Wait for it to finish, then try again.</value>
+  </data>
+  <data name="FlowInputMissingExtension" xml:space="preserve">
+    <value>{0} needs a compatible input.</value>
+  </data>
+</root>
