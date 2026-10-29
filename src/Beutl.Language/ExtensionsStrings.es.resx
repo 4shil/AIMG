@@ -1,0 +1,244 @@
+<?xml version='1.0' encoding='utf-8'?>
+<root xmlns:ns1="urn:schemas-microsoft-com:xml-msdata" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:schema id="root">
+    <xs:element name="root" ns1:IsDataSet="true">
+
+    </xs:element>
+  </xs:schema>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>1.3</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="ExtensionFailed" xml:space="preserve">
+    <value>{0} encontró un error</value>
+  </data>
+  <data name="ExtensionTurnedOff" xml:space="preserve">
+    <value>Se desactiva hasta que AIMG se reinicie. Paquete: {0}</value>
+  </data>
+  <data name="Install" xml:space="preserve">
+    <value>Instalar</value>
+  </data>
+  <data name="Update" xml:space="preserve">
+    <value>Actualizar</value>
+  </data>
+  <data name="Uninstall" xml:space="preserve">
+    <value>Desinstalar</value>
+  </data>
+  <data name="Package_LatestRelease" xml:space="preserve">
+    <value>Última versión</value>
+  </data>
+  <data name="Package_Id" xml:space="preserve">
+    <value>ID del paquete</value>
+  </data>
+  <data name="Package_Tags" xml:space="preserve">
+    <value>Etiquetas</value>
+  </data>
+  <data name="Package_LatestVersion" xml:space="preserve">
+    <value>Última versión</value>
+  </data>
+  <data name="Package_InstalledVersion" xml:space="preserve">
+    <value>Versión instalada</value>
+  </data>
+  <data name="OpenUrl_Title" xml:space="preserve">
+    <value>¿Abrir URL?</value>
+  </data>
+  <data name="OpenUrl_Content" xml:space="preserve">
+    <value>Estás intentando abrir '{0}'.
+Si la URL es sospechosa, te recomendamos que no la abras.</value>
+  </data>
+  <data name="Search_Packages" xml:space="preserve">
+    <value>Paquetes</value>
+  </data>
+  <data name="Profile_PublishedPackages" xml:space="preserve">
+    <value>Paquetes publicados</value>
+  </data>
+  <data name="RemoveFromLibrary" xml:space="preserve">
+    <value>Quitar de la biblioteca</value>
+  </data>
+  <data name="CheckUpdate" xml:space="preserve">
+    <value>Buscar actualizaciones</value>
+  </data>
+  <data name="LocalPackages" xml:space="preserve">
+    <value>Paquetes locales</value>
+  </data>
+  <data name="LocalPackage" xml:space="preserve">
+    <value>Paquete local</value>
+  </data>
+  <data name="Could_not_find_a_package_from_remote" xml:space="preserve">
+    <value>No se pudo encontrar '{0}' en el repositorio remoto.</value>
+  </data>
+  <data name="PackageInstaller" xml:space="preserve">
+    <value>Instalador de paquetes</value>
+  </data>
+  <data name="PackageInstaller_Installed" xml:space="preserve">
+    <value>'{0}' se ha instalado correctamente.</value>
+  </data>
+  <data name="DevelopmentBuild_Reloaded" xml:space="preserve">
+    <value>'{0}' se volvió a cargar desde su compilación.</value>
+  </data>
+  <data name="DevelopmentBuild_ReloadedHistoryCleared" xml:space="preserve">
+    <value>'{0}' se volvió a cargar desde su compilación. Se borró el historial de deshacer de las escenas que lo usan.</value>
+  </data>
+  <data name="DevelopmentBuilds" xml:space="preserve">
+    <value>Compilaciones de desarrollo</value>
+  </data>
+  <data name="DevelopmentBuilds_Description" xml:space="preserve">
+    <value>Extensiones cargadas desde sus carpetas de compilación mientras se desarrollan. Cada una se carga al iniciar AIMG hasta que la quites.</value>
+  </data>
+  <data name="DevelopmentBuild_Removed" xml:space="preserve">
+    <value>Se quitó '{0}' y ya no se carga al iniciar AIMG.</value>
+  </data>
+  <data name="DevelopmentBuild_RemovedHistoryCleared" xml:space="preserve">
+    <value>Se quitó '{0}' y ya no se carga al iniciar AIMG. Sus objetos quedan como marcadores de posición y se borró el historial de deshacer de las escenas que la usan.</value>
+  </data>
+  <data name="DevelopmentBuild_RemoveFailed" xml:space="preserve">
+    <value>No se pudo quitar '{0}': {1}</value>
+  </data>
+  <data name="DevelopmentBuild_LoadFailedHistoryCleared" xml:space="preserve">
+    <value>No se pudo cargar la compilación de '{0}': {1} Sus objetos quedan como marcadores de posición hasta que se cargue una compilación, y se borró el historial de deshacer de las escenas que lo usan.</value>
+  </data>
+  <data name="DevelopmentBuild_LoadFailed" xml:space="preserve">
+    <value>No se pudo cargar la compilación de '{0}': {1} Sus objetos quedan como marcadores de posición hasta que se cargue una compilación.</value>
+  </data>
+  <data name="Publish_Title" xml:space="preserve">
+    <value>Publicar extensión</value>
+  </data>
+  <data name="Publish_Published" xml:space="preserve">
+    <value>{0} {1} se publicó en la AIMG Store.</value>
+  </data>
+  <data name="StoreProject_Title" xml:space="preserve">
+    <value>Proyecto de la AIMG Store</value>
+  </data>
+  <data name="StoreProject_Created" xml:space="preserve">
+    <value>{0} se creó en la AIMG Store. Seguirá oculto hasta que se haga público.</value>
+  </data>
+  <data name="StoreProject_ListingUpdated" xml:space="preserve">
+    <value>Se actualizó la ficha de {0} en la Store.</value>
+  </data>
+  <data name="StoreProject_MadePublic" xml:space="preserve">
+    <value>{0} ya es público en la AIMG Store.</value>
+  </data>
+  <data name="StoreProject_MadeHidden" xml:space="preserve">
+    <value>{0} ya está oculto en la AIMG Store.</value>
+  </data>
+  <data name="StoreProject_ReleaseUpdated" xml:space="preserve">
+    <value>Se actualizó la versión {1} de {0}.</value>
+  </data>
+  <data name="StoreProject_ReleaseDeleted" xml:space="preserve">
+    <value>Se eliminó la versión {1} de {0} de la AIMG Store.</value>
+  </data>
+  <data name="StoreProject_Deleted" xml:space="preserve">
+    <value>{0} se eliminó de la AIMG Store.</value>
+  </data>
+  <data name="StoreProject_OpenDashboard" xml:space="preserve">
+    <value>Abrir el panel de desarrollador</value>
+  </data>
+  <data name="PackageInstaller_Updated" xml:space="preserve">
+    <value>'{0}' se ha actualizado correctamente.</value>
+  </data>
+  <data name="AutomaticExtensionUpdateCompleted" xml:space="preserve">
+    <value>Actualización automática de extensiones completada</value>
+  </data>
+  <data name="PackageInstaller_Uninstalled" xml:space="preserve">
+    <value>'{0}' se ha desinstalado correctamente.</value>
+  </data>
+  <data name="PackageInstaller_ScheduledInstallation" xml:space="preserve">
+    <value>La instalación de '{0}' está programada.
+Para aplicar los cambios del paquete, sal de AIMG.</value>
+  </data>
+  <data name="PackageInstaller_ScheduledUpdate" xml:space="preserve">
+    <value>La actualización de '{0}' está programada.
+Para aplicar los cambios del paquete, sal de AIMG.</value>
+  </data>
+  <data name="PackageInstaller_ScheduledUninstallation" xml:space="preserve">
+    <value>La desinstalación de '{0}' está programada.
+Para aplicar los cambios del paquete, sal de AIMG.</value>
+  </data>
+  <data name="PackageInstaller_CloseProjectConfirmation" xml:space="preserve">
+    <value>Actualmente hay un proyecto abierto. Debe cerrarse antes de modificar los paquetes. ¿Quieres cerrarlo?</value>
+  </data>
+  <data name="PackageInstaller_ProjectsOfOtherWindows" xml:space="preserve">
+    <value>También se guardarán y cerrarán estos proyectos, abiertos en otras ventanas:</value>
+  </data>
+  <data name="PackageInstaller_SaveAndClose" xml:space="preserve">
+    <value>Guardar y cerrar</value>
+  </data>
+  <data name="May_not_work_correctly_when_downgrading" xml:space="preserve">
+    <value>Puede que no funcione correctamente al degradar la versión</value>
+  </data>
+  <data name="Package_SelectedRelease" xml:space="preserve">
+    <value>Versión seleccionada</value>
+  </data>
+  <data name="Release_TargetVersion" xml:space="preserve">
+    <value>Versión de destino</value>
+  </data>
+  <data name="This_extension_does_not_support_your_Beutl_version" xml:space="preserve">
+    <value>Esta extensión no es compatible con tu versión de AIMG.
+Para forzar la instalación, usa la herramienta CLI.</value>
+  </data>
+  <data name="Installing" xml:space="preserve">
+    <value>Instalando...</value>
+  </data>
+  <data name="Updating" xml:space="preserve">
+    <value>Actualizando...</value>
+  </data>
+  <data name="Uninstalling" xml:space="preserve">
+    <value>Desinstalando...</value>
+  </data>
+  <data name="RemoveFromLibrary_Title" xml:space="preserve">
+    <value>Quitar de la biblioteca</value>
+  </data>
+  <data name="RemoveFromLibrary_PaidConfirmation" xml:space="preserve">
+    <value>Este es un paquete de pago ({0}). Si lo quitas de tu biblioteca, tendrás que volver a comprarlo para recuperarlo. ¿Estás seguro?</value>
+  </data>
+  <data name="PackageKind_All" xml:space="preserve">
+    <value>Todos</value>
+  </data>
+  <data name="PackageKind_Both" xml:space="preserve">
+    <value>Material + Plantilla</value>
+  </data>
+  <data name="PackageKind_Extension" xml:space="preserve">
+    <value>Extensión</value>
+  </data>
+  <data name="PackageKind_Extensions" xml:space="preserve">
+    <value>Extensiones</value>
+  </data>
+  <data name="PackageKind_Material" xml:space="preserve">
+    <value>Material</value>
+  </data>
+  <data name="PackageKind_Materials" xml:space="preserve">
+    <value>Materiales</value>
+  </data>
+  <data name="PackageKind_Template" xml:space="preserve">
+    <value>Plantilla</value>
+  </data>
+  <data name="PackageKind_Templates" xml:space="preserve">
+    <value>Plantillas</value>
+  </data>
+  <data name="RequestedVersionUnavailable" xml:space="preserve">
+    <value>La versión {0} ya no está disponible. Selecciona una versión disponible para continuar.</value>
+  </data>
+  <data name="PackageNotLoaded" xml:space="preserve">
+    <value>{0} no se ha cargado</value>
+  </data>
+  <data name="PackageNotInstalled" xml:space="preserve">
+    <value>{0} no se ha instalado</value>
+  </data>
+  <data name="PackageNotUpdated" xml:space="preserve">
+    <value>{0} no se ha actualizado</value>
+  </data>
+  <data name="PackageUsesMissingApisForVersion" xml:space="preserve">
+    <value>Se creó para AIMG {0} y usa {1} API que AIMG {2} no tiene, como {3}.</value>
+  </data>
+  <data name="PackageUsesMissingApis" xml:space="preserve">
+    <value>Usa {0} API que AIMG {1} no tiene, como {2}.</value>
+  </data>
+</root>
