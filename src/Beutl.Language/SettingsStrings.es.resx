@@ -1,0 +1,1362 @@
+<?xml version='1.0' encoding='utf-8'?>
+<root xmlns:ns1="urn:schemas-microsoft-com:xml-msdata" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:schema id="root">
+    <xs:element name="root" ns1:IsDataSet="true">
+
+    </xs:element>
+  </xs:schema>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>1.3</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="SignOut" xml:space="preserve">
+    <value>Cerrar sesión</value>
+    <comment />
+  </data>
+  <data name="ChangeAccountSettings" xml:space="preserve">
+    <value>Cambiar la configuración de la cuenta</value>
+    <comment />
+  </data>
+  <data name="SignIn" xml:space="preserve">
+    <value>Iniciar sesión</value>
+    <comment />
+  </data>
+  <data name="SignInWith" xml:space="preserve">
+    <value>Inicia sesión con tus cuentas sociales</value>
+    <comment />
+  </data>
+  <data name="SignInViaBrowser" xml:space="preserve">
+    <value>Iniciar sesión mediante el navegador</value>
+    <comment />
+  </data>
+  <data name="Editor_Extension_Priority" xml:space="preserve">
+    <value>Prioridad de extensión del editor</value>
+    <comment />
+  </data>
+  <data name="Higher" xml:space="preserve">
+    <value>Más alta</value>
+    <comment />
+  </data>
+  <data name="Lower" xml:space="preserve">
+    <value>Más baja</value>
+    <comment />
+  </data>
+  <data name="All_Editor_Extensions" xml:space="preserve">
+    <value>Todas las extensiones del editor</value>
+    <comment />
+  </data>
+  <data name="Add_file_extension" xml:space="preserve">
+    <value>Agregar extensión de archivo</value>
+    <comment />
+  </data>
+  <data name="Theme_Tip" xml:space="preserve">
+    <value>Selecciona el tema de la aplicación que quieres mostrar.</value>
+    <comment />
+  </data>
+  <data name="Please_enter_a_file_extension" xml:space="preserve">
+    <value>Introduce una extensión de archivo.</value>
+    <comment />
+  </data>
+  <data name="The_following_characters_are_not_allowed" xml:space="preserve">
+    <value>No se permiten los siguientes caracteres (" &gt; &lt; | : ? * \\ /)</value>
+    <comment />
+  </data>
+  <data name="This_file_extension_already_exists" xml:space="preserve">
+    <value>Esta extensión de archivo ya existe.</value>
+    <comment />
+  </data>
+  <data name="CopyVersionInfo" xml:space="preserve">
+    <value>Copiar información de versión</value>
+    <comment />
+  </data>
+  <data name="DeviceInformation" xml:space="preserve">
+    <value>Información del dispositivo</value>
+  </data>
+  <data name="DecoderPriority" xml:space="preserve">
+    <value>Prioridad del decodificador</value>
+    <comment />
+  </data>
+  <data name="DecoderPriority_Description" xml:space="preserve">
+    <value>Puedes cambiar el orden de prioridad de los decodificadores. El decodificador superior tiene prioridad.</value>
+    <comment />
+  </data>
+  <data name="AccentColor" xml:space="preserve">
+    <value>Color de acento</value>
+    <comment />
+  </data>
+  <data name="CustomColor" xml:space="preserve">
+    <value>Color personalizado</value>
+    <comment />
+  </data>
+  <data name="UseCustomAccentColor" xml:space="preserve">
+    <value>Usar color de acento personalizado</value>
+    <comment />
+  </data>
+  <data name="UseNativeContextMenus" xml:space="preserve">
+    <value>Usar menús contextuales nativos</value>
+    <comment />
+  </data>
+  <data name="UseNativeContextMenus_Description" xml:space="preserve">
+    <value>Muestra los menús contextuales como menús estándar de macOS.</value>
+    <comment />
+  </data>
+  <data name="ReduceMotion" xml:space="preserve">
+    <value>Reducir movimiento</value>
+    <comment />
+  </data>
+  <data name="ReduceMotion_Description" xml:space="preserve">
+    <value>Los controles aparecen con un fundido en su sitio en lugar de deslizarse, crecer o desplazar a los que tienen al lado.</value>
+    <comment />
+  </data>
+  <data name="Telemetry_Beutl_Application" xml:space="preserve">
+    <value>Aplicación</value>
+    <comment />
+  </data>
+  <data name="Telemetry_Description_Beutl_Application" xml:space="preserve">
+    <value>Recopilamos el inicio y el tiempo de ejecución de las sesiones, los resultados de las operaciones de proyecto y las exportaciones, las pestañas de herramientas y funciones utilizadas, las ediciones confirmadas, los nombres de las propiedades editadas y los tipos de efectos habilitados. Los datos detallados de uso no incluyen nombres de proyectos o archivos, rutas, URL, prompts, términos de búsqueda, argumentos de comandos, valores de propiedades ni el contenido de los recursos multimedia. Puede detener esta recopilación en cualquier momento.</value>
+    <comment />
+  </data>
+  <data name="Telemetry_Beutl_PackageManagement" xml:space="preserve">
+    <value>Gestión de paquetes</value>
+    <comment />
+  </data>
+  <data name="Telemetry_Description_Beutl_PackageManagement" xml:space="preserve">
+    <value>Recopila el tiempo que se tarda en instalar y cargar las extensiones.</value>
+    <comment />
+  </data>
+  <data name="Telemetry_Beutl_Api_Client" xml:space="preserve">
+    <value>Cliente de API</value>
+    <comment />
+  </data>
+  <data name="Telemetry_Description_Beutl_Api_Client" xml:space="preserve">
+    <value>Recopila los tiempos de llamada a la API utilizados por la tienda de extensiones y las funciones de la cuenta.</value>
+    <comment />
+  </data>
+  <data name="Telemetry" xml:space="preserve">
+    <value>Telemetría</value>
+    <comment />
+  </data>
+  <data name="Privacy" xml:space="preserve">
+    <value>Privacidad</value>
+  </data>
+  <data name="AutoDownloadUpdates" xml:space="preserve">
+    <value>Descargar actualizaciones automáticamente</value>
+  </data>
+  <data name="AutoDownloadUpdates_Description" xml:space="preserve">
+    <value>Al iniciar Beutl, descarga en segundo plano la nueva versión. Tú eliges cuándo instalarla.</value>
+  </data>
+  <data name="Telemetry_Description" xml:space="preserve">
+    <value>Para mejorar Beutl, recopilamos datos de uso anónimos. Esta configuración se aplicará después de reiniciar la aplicación. Para obtener más información, consulta las siguientes páginas.</value>
+    <comment />
+  </data>
+  <data name="AutoAdjustSceneDuration" xml:space="preserve">
+    <value>Ajustar automáticamente la duración de la escena</value>
+    <comment />
+  </data>
+  <data name="AutoAdjustSceneDuration_Description" xml:space="preserve">
+    <value>Cuando se agregan elementos, si es necesario ajustar la duración de la escena, se hará automáticamente.</value>
+    <comment />
+  </data>
+  <data name="DefaultProjectDirectory" xml:space="preserve">
+    <value>Ubicación predeterminada de los proyectos</value>
+  </data>
+  <data name="DefaultProjectDirectory_Description" xml:space="preserve">
+    <value>La carpeta donde se crean los proyectos nuevos. Deja el campo vacío para usar la misma ubicación que el último proyecto utilizado.</value>
+  </data>
+  <data name="DefaultProjectDirectory_LastUsed" xml:space="preserve">
+    <value>Última ubicación utilizada</value>
+  </data>
+  <data name="DefaultProjectDirectory_NotFound" xml:space="preserve">
+    <value>No se encontró la carpeta.</value>
+  </data>
+  <data name="AutoUnloadIdleProject" xml:space="preserve">
+    <value>Descargar proyectos inactivos</value>
+  </data>
+  <data name="AutoUnloadIdleProject_Description" xml:space="preserve">
+    <value>Descarga un proyecto abierto en segundo plano cuando no se ha ejecutado nada en él durante un tiempo, después de guardar sus cambios. Al seleccionarlo de nuevo, se vuelve a leer desde su archivo.</value>
+  </data>
+  <data name="IdleUnloadTimeoutMinutes" xml:space="preserve">
+    <value>Minutos antes de descargar un proyecto inactivo</value>
+  </data>
+  <data name="IdleUnloadTimeoutMinutes_Description" xml:space="preserve">
+    <value>Cuánto tiempo permanece cargado un proyecto en segundo plano después de que termine su última actividad.</value>
+  </data>
+  <data name="EnablePointerLockInProperty" xml:space="preserve">
+    <value>Habilitar bloqueo de puntero</value>
+    <comment />
+  </data>
+  <data name="EnablePointerLockInProperty_Description" xml:space="preserve">
+    <value>Oculta el cursor durante las operaciones de arrastre en el editor de propiedades. (Solo Windows y macOS)</value>
+    <comment />
+  </data>
+  <data name="Telemetry_Beutl_Logging" xml:space="preserve">
+    <value>Registro</value>
+    <comment />
+  </data>
+  <data name="Telemetry_Description_Beutl_Logging" xml:space="preserve">
+    <value>Se recopila información de uso más detallada. Los registros enviados también se almacenan en el directorio ".beutl/log".</value>
+    <comment />
+  </data>
+  <data name="ProxyMedia" xml:space="preserve">
+    <value>Medios proxy</value>
+    <comment />
+  </data>
+  <data name="ProxyStoreRootPath" xml:space="preserve">
+    <value>Ubicación de almacenamiento</value>
+    <comment />
+  </data>
+  <data name="ProxyStoreRootPath_Description" xml:space="preserve">
+    <value>Los archivos proxy se almacenan en esta carpeta. Los cambios surten efecto después de reiniciar.</value>
+    <comment />
+  </data>
+  <data name="ProxyStoreMaxTotalGiB" xml:space="preserve">
+    <value>Tamaño máximo de almacenamiento</value>
+    <comment />
+  </data>
+  <data name="ProxyStoreMaxTotalGiB_Description" xml:space="preserve">
+    <value>Los proxies usados menos recientemente se eliminan cuando el almacenamiento supera este tamaño. Los cambios surten efecto después de reiniciar.</value>
+    <comment />
+  </data>
+  <data name="ProxyDefaultPreset" xml:space="preserve">
+    <value>Ajuste preestablecido predeterminado</value>
+    <comment />
+  </data>
+  <data name="ProxyDefaultPreset_Description" xml:space="preserve">
+    <value>Ajuste preestablecido seleccionado por defecto en la pestaña de herramientas Proxies.</value>
+    <comment />
+  </data>
+  <data name="FrameCacheMaxSize" xml:space="preserve">
+    <value>Bytes máximos</value>
+    <comment />
+  </data>
+  <data name="FrameCacheMaxSize_Description" xml:space="preserve">
+    <value>El número de cachés se ajustará para que no supere este número de bytes.</value>
+    <comment />
+  </data>
+  <data name="FrameCacheScale" xml:space="preserve">
+    <value>Escala</value>
+    <comment />
+  </data>
+  <data name="FrameCacheScale_Original" xml:space="preserve">
+    <value>Original</value>
+    <comment />
+  </data>
+  <data name="FrameCacheScale_FitToPreviewer" xml:space="preserve">
+    <value>Ajustar a la pantalla de vista previa</value>
+    <comment />
+  </data>
+  <data name="FrameCacheScale_Half" xml:space="preserve">
+    <value>Mitad</value>
+    <comment />
+  </data>
+  <data name="FrameCacheScale_Quarter" xml:space="preserve">
+    <value>Cuarto</value>
+    <comment />
+  </data>
+  <data name="FrameCacheColorType" xml:space="preserve">
+    <value>Espacio de color</value>
+    <comment />
+  </data>
+  <data name="PropertyEditor" xml:space="preserve">
+    <value>Editor de propiedades</value>
+    <comment />
+  </data>
+  <data name="EnableFrameCache" xml:space="preserve">
+    <value>Habilitar caché de fotogramas</value>
+    <comment />
+  </data>
+  <data name="NodeCache" xml:space="preserve">
+    <value>Caché de nodos</value>
+    <comment />
+  </data>
+  <data name="EnableNodeCache" xml:space="preserve">
+    <value>Habilitar caché de nodos</value>
+    <comment />
+  </data>
+  <data name="NodeCacheMaxPixels" xml:space="preserve">
+    <value>Píxeles máximos</value>
+    <comment />
+  </data>
+  <data name="NodeCacheMinPixels" xml:space="preserve">
+    <value>Píxeles mínimos</value>
+    <comment />
+  </data>
+  <data name="NodeCacheWarning" xml:space="preserve">
+    <value>Habilitar la caché de nodos puede cambiar el resultado del renderizado de la vista previa y rara vez ayuda mientras el contenido está animado; incluso puede ralentizar el renderizado. La exportación siempre se renderiza sin ella, por lo que la vista previa puede no coincidir con el resultado exportado.</value>
+    <comment />
+  </data>
+  <data name="SwapTimelineScrollDirection" xml:space="preserve">
+    <value>Invertir la dirección de desplazamiento de la línea de tiempo</value>
+    <comment />
+  </data>
+  <data name="TimelineAutoScrollMode" xml:space="preserve">
+    <value>Desplazamiento automático de la línea de tiempo durante la reproducción</value>
+    <comment />
+  </data>
+  <data name="TimelineAutoScrollMode_Description" xml:space="preserve">
+    <value>Desplaza automáticamente la línea de tiempo para seguir la posición de reproducción</value>
+    <comment />
+  </data>
+  <data name="TimelineAutoScrollMode_None" xml:space="preserve">
+    <value>Desactivado</value>
+    <comment />
+  </data>
+  <data name="TimelineAutoScrollMode_AlwaysFollow" xml:space="preserve">
+    <value>Seguir siempre</value>
+    <comment />
+  </data>
+  <data name="TimelineAutoScrollMode_PageScroll" xml:space="preserve">
+    <value>Desplazamiento por página</value>
+    <comment />
+  </data>
+  <data name="TimeDisplayFormat" xml:space="preserve">
+    <value>Formato de tiempo</value>
+    <comment />
+  </data>
+  <data name="TimeDisplayFormat_Description" xml:space="preserve">
+    <value>Cómo se muestran los tiempos en la vista previa, la línea de tiempo y las listas de marcadores. También se puede cambiar haciendo clic derecho en el tiempo de la vista previa.</value>
+    <comment />
+  </data>
+  <data name="TimeDisplayFormat_Time" xml:space="preserve">
+    <value>Tiempo (00:00:02.50)</value>
+    <comment />
+  </data>
+  <data name="TimeDisplayFormat_Timecode" xml:space="preserve">
+    <value>Código de tiempo (00:00:02:15)</value>
+    <comment />
+  </data>
+  <data name="TimeDisplayFormat_Frames" xml:space="preserve">
+    <value>Número de fotograma (75)</value>
+    <comment />
+  </data>
+  <data name="ClampResizeToOriginalLength" xml:space="preserve">
+    <value>Limitar el cambio de tamaño a la duración original del medio</value>
+    <comment />
+  </data>
+  <data name="ClampResizeToOriginalLength_Description" xml:space="preserve">
+    <value>Evita que los elementos de la línea de tiempo se redimensionen más allá de la duración original del medio</value>
+    <comment />
+  </data>
+  <data name="ShowTimelineThumbnailsByDefault" xml:space="preserve">
+    <value>Mostrar miniaturas en la línea de tiempo de forma predeterminada</value>
+    <comment />
+  </data>
+  <data name="ShowTimelineThumbnailsByDefault_Description" xml:space="preserve">
+    <value>Muestra tiras de fotogramas y formas de onda en los clips de la línea de tiempo. Si está desactivado, actívalas por clip desde su menú contextual; así el zoom de una línea de tiempo con muchos medios sigue siendo fluido.</value>
+    <comment />
+  </data>
+  <data name="TimelineLayerSize" xml:space="preserve">
+    <value>Altura de las capas de la línea de tiempo</value>
+    <comment />
+  </data>
+  <data name="TimelineLayerSize_Small" xml:space="preserve">
+    <value>Pequeña</value>
+    <comment />
+  </data>
+  <data name="TimelineLayerSize_Medium" xml:space="preserve">
+    <value>Mediana</value>
+    <comment />
+  </data>
+  <data name="TimelineLayerSize_Large" xml:space="preserve">
+    <value>Grande</value>
+    <comment />
+  </data>
+  <data name="SettingsScope_ApplyChangesTo" xml:space="preserve">
+    <value>Aplicar los cambios a {0}</value>
+  </data>
+  <data name="SettingsScope_AllEnvironments" xml:space="preserve">
+    <value>Todos los entornos</value>
+  </data>
+  <data name="SettingsScope_ThisEnvironment" xml:space="preserve">
+    <value>Este entorno ({0})</value>
+  </data>
+  <data name="SettingsScope_PerEnvironment" xml:space="preserve">
+    <value>Por entorno</value>
+  </data>
+  <data name="SettingsScope_PerEnvironment_Tip" xml:space="preserve">
+    <value>Cada entorno conserva su propio valor de este ajuste. Un cambio aquí solo se aplica a este entorno.</value>
+  </data>
+  <data name="SettingsScope_PerEnvironment_TipFor" xml:space="preserve">
+    <value>Cada entorno conserva su propio valor de este ajuste. Un cambio aquí solo se aplica a {0}.</value>
+  </data>
+  <data name="SettingsScope_OnlyOnItsEnvironment" xml:space="preserve">
+    <value>Este ajuste solo se puede cambiar en {0}.</value>
+  </data>
+  <data name="SettingsScope_Differs" xml:space="preserve">
+    <value>Difiere entre entornos</value>
+  </data>
+  <data name="SettingsScope_Default" xml:space="preserve">
+    <value>Predeterminado</value>
+  </data>
+  <data name="SettingsScope_Environment" xml:space="preserve">
+    <value>Entorno</value>
+  </data>
+  <data name="SettingsScope_ThisEnvironmentMark" xml:space="preserve">
+    <value>{0} (este entorno)</value>
+  </data>
+  <data name="SettingsScope_UseDefault" xml:space="preserve">
+    <value>Usar el valor predeterminado en este entorno</value>
+  </data>
+  <data name="SettingsScope_UseDefaultOn" xml:space="preserve">
+    <value>Usar el valor predeterminado en {0}</value>
+  </data>
+  <data name="SettingsScope_SetEveryEnvironment" xml:space="preserve">
+    <value>Establecer este valor en todos los entornos</value>
+  </data>
+  <data name="SettingsScope_NotSet" xml:space="preserve">
+    <value>Sin definir</value>
+  </data>
+  <data name="Performance" xml:space="preserve">
+    <value>Rendimiento</value>
+  </data>
+  <data name="Graphics" xml:space="preserve">
+    <value>Gráficos</value>
+    <comment />
+  </data>
+  <data name="SelectedGpu" xml:space="preserve">
+    <value>GPU</value>
+    <comment />
+  </data>
+  <data name="SelectedGpu_Description" xml:space="preserve">
+    <value>Selecciona la GPU que se usará para el renderizado. Los cambios surtirán efecto después de reiniciar.</value>
+    <comment />
+  </data>
+  <data name="SelectedGpu_Auto" xml:space="preserve">
+    <value>Automático</value>
+    <comment />
+  </data>
+  <data name="Account" xml:space="preserve">
+    <value>Cuenta</value>
+  </data>
+  <data name="ColorPalette" xml:space="preserve">
+    <value>Paleta de colores</value>
+  </data>
+  <data name="AvailableGPUs" xml:space="preserve">
+    <value>GPU disponibles</value>
+  </data>
+  <data name="AvailableMemory" xml:space="preserve">
+    <value>Memoria disponible</value>
+  </data>
+  <data name="Dark" xml:space="preserve">
+    <value>Oscuro</value>
+  </data>
+  <data name="DarkClassic" xml:space="preserve">
+    <value>Oscuro (clásico)</value>
+  </data>
+  <data name="ExtensionsSettings" xml:space="preserve">
+    <value>Configuración de extensiones</value>
+  </data>
+  <data name="Keymap" xml:space="preserve">
+    <value>Mapa de teclas</value>
+  </data>
+  <data name="Keymap_Search" xml:space="preserve">
+    <value>Buscar atajos</value>
+  </data>
+  <data name="Keymap_NoResults" xml:space="preserve">
+    <value>No hay atajos que coincidan</value>
+  </data>
+  <data name="Keymap_Reset" xml:space="preserve">
+    <value>Restablecer valores predeterminados</value>
+  </data>
+  <data name="Keymap_Conflict" xml:space="preserve">
+    <value>En conflicto con {0}</value>
+  </data>
+  <data name="Keymap_Unassigned" xml:space="preserve">
+    <value>Sin asignar</value>
+  </data>
+  <data name="Language" xml:space="preserve">
+    <value>Idioma</value>
+  </data>
+  <data name="License" xml:space="preserve">
+    <value>Licencia</value>
+  </data>
+  <data name="Links" xml:space="preserve">
+    <value>Enlaces</value>
+  </data>
+  <data name="PrivacyPolicy" xml:space="preserve">
+    <value>Política de privacidad</value>
+  </data>
+  <data name="TermsOfService" xml:space="preserve">
+    <value>Términos de servicio</value>
+  </data>
+  <data name="Theme" xml:space="preserve">
+    <value>Tema</value>
+  </data>
+  <data name="AppIcon" xml:space="preserve">
+    <value>Icono de la aplicación</value>
+  </data>
+  <data name="AppIcon_Description" xml:space="preserve">
+    <value>El icono con el que se muestra Beutl. «Seguir el tema» usa el icono claro con un tema claro y el oscuro en los demás casos.</value>
+  </data>
+  <data name="AppIcon_FollowTheme" xml:space="preserve">
+    <value>Seguir el tema</value>
+  </data>
+  <data name="ThirdPartyLicenses" xml:space="preserve">
+    <value>Licencias de terceros</value>
+  </data>
+  <data name="VulkanVersion" xml:space="preserve">
+    <value>Versión de Vulkan</value>
+  </data>
+  <data name="EnabledExtensions" xml:space="preserve">
+    <value>Extensiones habilitadas</value>
+  </data>
+  <data name="Light" xml:space="preserve">
+    <value>Claro</value>
+  </data>
+  <data name="HighContrast" xml:space="preserve">
+    <value>Alto contraste</value>
+  </data>
+  <data name="FollowSystem" xml:space="preserve">
+    <value>Seguir sistema</value>
+  </data>
+  <data name="SourceCode" xml:space="preserve">
+    <value>Código fuente</value>
+  </data>
+  <data name="Font" xml:space="preserve">
+    <value>Fuente</value>
+  </data>
+  <data name="FontDirectories_Description" xml:space="preserve">
+    <value>Las fuentes se cargan desde estas carpetas.</value>
+  </data>
+  <data name="ToneMapping" xml:space="preserve">
+    <value>Mapeo de tonos</value>
+    <comment />
+  </data>
+  <data name="ToneMappingMode" xml:space="preserve">
+    <value>Mapeo de tonos</value>
+    <comment />
+  </data>
+  <data name="ToneMappingMode_Description" xml:space="preserve">
+    <value>Selecciona el operador de mapeo de tonos para la vista previa. Automático funciona como Ajustar a la pantalla mientras la vista previa HDR está en una pantalla que muestra HDR, y como Ninguno en los demás casos</value>
+    <comment />
+  </data>
+  <data name="ToneMappingMode_Auto" xml:space="preserve">
+    <value>Automático</value>
+    <comment />
+  </data>
+  <data name="ToneMappingMode_None" xml:space="preserve">
+    <value>Ninguno</value>
+    <comment />
+  </data>
+  <data name="ToneMappingMode_Reinhard" xml:space="preserve">
+    <value>Reinhard</value>
+    <comment />
+  </data>
+  <data name="ToneMappingMode_ACES" xml:space="preserve">
+    <value>ACES</value>
+    <comment />
+  </data>
+  <data name="ToneMappingMode_Hable" xml:space="preserve">
+    <value>Hable</value>
+    <comment />
+  </data>
+  <data name="ToneMappingMode_FitToDisplay" xml:space="preserve">
+    <value>Ajustar a la pantalla</value>
+    <comment/>
+  </data>
+  <data name="ToneMappingExposure" xml:space="preserve">
+    <value>Exposición</value>
+    <comment />
+  </data>
+  <data name="ToneMappingExposure_Description" xml:space="preserve">
+    <value>Ajusta el nivel de exposición para el mapeo de tonos</value>
+    <comment />
+  </data>
+  <data name="UseHdrPreview" xml:space="preserve">
+    <value>Vista previa HDR</value>
+    <comment />
+  </data>
+  <data name="UseHdrPreview_Description" xml:space="preserve">
+    <value>Usa renderizado HDR para el reproductor de vista previa</value>
+    <comment />
+  </data>
+  <data name="DisplayPeakLuminance" xml:space="preserve">
+    <value>Luminancia máxima de la pantalla (nits)</value>
+    <comment />
+  </data>
+  <data name="DisplayPeakLuminance_Description" xml:space="preserve">
+    <value>El pico hacia el que "Ajustar a la pantalla" comprime las luces altas en una pantalla HDR de Windows. Con 0 se usa el que informa Windows.</value>
+    <comment />
+  </data>
+  <data name="DisplayPeakLuminance_Reported" xml:space="preserve">
+    <value>Esta pantalla informa un pico de {0:F0} nits y un nivel de blanco SDR de {1:F0} nits.</value>
+    <comment />
+  </data>
+  <data name="DisplayPeakLuminance_NotHdr" xml:space="preserve">
+    <value>Esta pantalla no está en modo HDR.</value>
+    <comment />
+  </data>
+  <data name="AiAgents" xml:space="preserve">
+    <value>Agentes de IA</value>
+    <comment />
+  </data>
+  <data name="AiAgents_ExternalAgents" xml:space="preserve">
+    <value>Agentes externos</value>
+  </data>
+  <data name="AiAgents_ExternalAgents_Description" xml:space="preserve">
+    <value>Instala habilidades y un servidor MCP para que los agentes fuera de Beutl, como Claude Code o Cursor, también puedan editar tus proyectos. La pestaña Agente no lo necesita.</value>
+  </data>
+  <data name="AiAgents_ExternalCustom" xml:space="preserve">
+    <value>Personalizado</value>
+  </data>
+  <data name="AiAgents_ExternalUpToDate" xml:space="preserve">
+    <value>Actualizado</value>
+  </data>
+  <data name="AiAgents_ExternalOutdated" xml:space="preserve">
+    <value>Actualización disponible</value>
+  </data>
+  <data name="AiAgents_ExternalNeedsAttention" xml:space="preserve">
+    <value>Requiere atención</value>
+  </data>
+  <data name="AiAgents_ExternalFolderMissing" xml:space="preserve">
+    <value>Falta la carpeta</value>
+  </data>
+  <data name="AiAgents_ExternalInstalling" xml:space="preserve">
+    <value>Instalando…</value>
+  </data>
+  <data name="AiAgents_ExternalUpdating" xml:space="preserve">
+    <value>Actualizando…</value>
+  </data>
+  <data name="AiAgents_ExternalUninstalling" xml:space="preserve">
+    <value>Desinstalando…</value>
+  </data>
+  <data name="AiAgents_ExternalUpdateAll" xml:space="preserve">
+    <value>Actualizar todo</value>
+  </data>
+  <data name="AiAgents_ExternalUninstall" xml:space="preserve">
+    <value>Desinstalar…</value>
+  </data>
+  <data name="AiAgents_ExternalUninstallShared" xml:space="preserve">
+    <value>Otros agentes también usan estas ubicaciones, así que se conservan:
+{0}</value>
+  </data>
+  <data name="AiAgents_ExternalRelocate" xml:space="preserve">
+    <value>Volver a elegir la carpeta…</value>
+  </data>
+  <data name="AiAgents_ExternalForget" xml:space="preserve">
+    <value>Quitar de la lista</value>
+  </data>
+  <data name="AiAgents_InstallTo" xml:space="preserve">
+    <value>Elegir dónde instalar</value>
+  </data>
+  <data name="AiAgents_InstallTo_Description" xml:space="preserve">
+    <value>Para otro agente, un solo proyecto o solo algunos de los componentes.</value>
+  </data>
+  <data name="AiAgents_Components" xml:space="preserve">
+    <value>Componentes</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Skills" xml:space="preserve">
+    <value>Habilidades</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Skills_Description" xml:space="preserve">
+    <value>Conocimientos de edición de Beutl que el agente carga bajo demanda</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Subagents" xml:space="preserve">
+    <value>Subagentes</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Subagents_Description" xml:space="preserve">
+    <value>Definiciones de agentes especializados para tareas de línea de tiempo y apariencia</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Editing" xml:space="preserve">
+    <value>Edición</value>
+  </data>
+  <data name="AiAgents_FollowLiveMcpEdits" xml:space="preserve">
+    <value>Seguir las ediciones en vivo (experimental)</value>
+    <comment />
+  </data>
+  <data name="AiAgents_FollowLiveMcpEdits_Description" xml:space="preserve">
+    <value>Lleva la selección, el cabezal de reproducción y el desplazamiento a cada elemento que edita un agente y a cada fotograma que renderiza.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Advanced" xml:space="preserve">
+    <value>Avanzado</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Advanced_Description" xml:space="preserve">
+    <value>Anulaciones para nombres de carpeta y el archivo de configuración MCP, y la línea de comandos del servidor MCP. Los campos vacíos usan los valores predeterminados del agente seleccionado.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_SkillsDirectory" xml:space="preserve">
+    <value>Carpeta de habilidades</value>
+    <comment />
+  </data>
+  <data name="AiAgents_SubagentsDirectory" xml:space="preserve">
+    <value>Carpeta de subagentes</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpConfigFileName" xml:space="preserve">
+    <value>Archivo de configuración MCP</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpServersPropertyName" xml:space="preserve">
+    <value>Propiedad de servidores</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpCommand" xml:space="preserve">
+    <value>Comando del servidor MCP</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpArguments" xml:space="preserve">
+    <value>Argumentos (uno por línea)</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Install" xml:space="preserve">
+    <value>Instalar</value>
+    <comment />
+  </data>
+  <data name="AiAgents_ConfirmUninstall" xml:space="preserve">
+    <value>¿Eliminar los componentes de Beutl seleccionados? Se conservarán los archivos modificados de habilidades y subagentes. Otros agentes podrían usar las mismas carpetas.</value>
+  </data>
+
+
+  <data name="AiAgents_UninstallResult" xml:space="preserve">
+    <value>Archivos eliminados: {0}. Registros MCP eliminados: {2}. Archivos modificados o inaccesibles conservados: {1}.</value>
+  </data>
+
+  <data name="AiAgents_ManualRemoval" xml:space="preserve">
+    <value>Elimina manualmente beutl-agent y la entrada antigua beutl-live, si existe, de {0}.</value>
+  </data>
+
+  <data name="AiAgents_InstallCompleted" xml:space="preserve">
+    <value>Se instalaron {0} archivo(s).</value>
+    <comment />
+  </data>
+  <data name="AiAgents_EditedFilesBackedUp" xml:space="preserve">
+    <value>Se guardaron {0} archivo(s) que habías editado como copia de seguridad (.bak) antes de reemplazarlos.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpConfigHasComments" xml:space="preserve">
+    <value>{0} contiene comentarios que se perderían al reescribirlo, así que Beutl no lo modificó. Añade a mano la entrada siguiente.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpConfigObsoleteEntries" xml:space="preserve">
+    <value>Elimina también estas entradas: {0}.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_InstalledFiles" xml:space="preserve">
+    <value>Archivos instalados</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Agent" xml:space="preserve">
+    <value>Agente</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Agent_Custom" xml:space="preserve">
+    <value>Personalizado (rutas manuales)</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Scope" xml:space="preserve">
+    <value>Ámbito de instalación</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Scope_Project" xml:space="preserve">
+    <value>Proyecto</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Scope_Global" xml:space="preserve">
+    <value>Todos los proyectos</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Scope_Global_Description" xml:space="preserve">
+    <value>Se instala en tu perfil de usuario.</value>
+  </data>
+  <data name="AiAgents_Scope_Project_Description" xml:space="preserve">
+    <value>Se instala solo en la carpeta que elijas.</value>
+  </data>
+  <data name="AiAgents_ProjectFolder" xml:space="preserve">
+    <value>Carpeta del proyecto</value>
+    <comment />
+  </data>
+  <data name="AiAgents_SelectProjectFolder" xml:space="preserve">
+    <value>Selecciona la carpeta del proyecto</value>
+    <comment />
+  </data>
+  <data name="AiAgents_ProjectFolderMissing" xml:space="preserve">
+    <value>Selecciona primero una carpeta de proyecto.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_NotSupported" xml:space="preserve">
+    <value>No compatible con este agente</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpManual" xml:space="preserve">
+    <value>La configuración MCP de este agente no se puede escribir automáticamente. Registra el servidor MCP manualmente en la configuración del propio agente.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpThroughCli" xml:space="preserve">
+    <value>Se registra con {0}</value>
+  </data>
+  <data name="AiAgents_CliFailed" xml:space="preserve">
+    <value>El registro MCP a través de la CLI del agente falló. Ejecuta el comando manualmente:
+{0}</value>
+    <comment />
+  </data>
+  <data name="AiAgents_UpdateAvailable_Title" xml:space="preserve">
+    <value>Actualización disponible para los agentes externos</value>
+    <comment />
+  </data>
+  <data name="AiAgents_UpdateAvailable_Content" xml:space="preserve">
+    <value>Esta versión de Beutl incluye habilidades o ajustes de MCP más nuevos para {0}. Los archivos que hayas editado se guardan como copia de seguridad antes de reemplazarse.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_UpdateCompleted" xml:space="preserve">
+    <value>Actualización completada: {0}.</value>
+  </data>
+  <data name="AiAgents_Mcp" xml:space="preserve">
+    <value>Servidor MCP</value>
+    <comment />
+  </data>
+  <data name="AiAgents_Mcp_Description" xml:space="preserve">
+    <value>Recomendado: permite al agente editar en vivo un editor de Beutl en ejecución cuando apunta a una instancia, o los archivos del proyecto sin interfaz en caso contrario</value>
+    <comment />
+  </data>
+  <data name="AiAgents_McpMissing" xml:space="preserve">
+    <value>No se encontró el binario del servidor MCP junto a la aplicación. Introduce un comando en Avanzado o reinstala Beutl.</value>
+    <comment />
+  </data>
+  <data name="AiAgents_FilmCraftSkill" xml:space="preserve">
+    <value>Film direction skill</value>
+  </data>
+  <data name="AiAgents_FilmCraftSkill_Description" xml:space="preserve">
+    <value>Adds film-direction guidance based on HyperFrames (Apache-2.0) to the Agent tab and to the skills you install.</value>
+  </data>
+  <data name="AiAgents_Reinstall" xml:space="preserve">
+    <value>Reinstalar</value>
+    <comment />
+  </data>
+  <data name="AiAgents_CodexHomeMustBeAbsolute" xml:space="preserve">
+    <value>Para instalar el MCP de Codex, establece CODEX_HOME como una ruta absoluta.</value>
+  </data>
+  <data name="VersionControl_EnableForNewProjects" xml:space="preserve">
+    <value>Registrar el historial de los proyectos nuevos de forma predeterminada</value>
+  </data>
+  <data name="VersionControl_EnableForNewProjects_Description" xml:space="preserve">
+    <value>Preselecciona el seguimiento del historial con Git después de mostrar su disponibilidad en el diálogo de nuevo proyecto</value>
+  </data>
+  <data name="VersionControl_AutoCommitOnSave" xml:space="preserve">
+    <value>Registrar versiones al guardar</value>
+  </data>
+  <data name="VersionControl_AutoCommitOnSave_Description" xml:space="preserve">
+    <value>Crea una instantánea automática de Git después de guardar el proyecto de forma explícita</value>
+  </data>
+  <data name="VersionControl_AutoCommitOnClose" xml:space="preserve">
+    <value>Registrar una versión al cerrar</value>
+  </data>
+  <data name="VersionControl_AutoCommitOnClose_Description" xml:space="preserve">
+    <value>Crea una última instantánea automática de Git al cerrar un proyecto con seguimiento</value>
+  </data>
+  <data name="VersionControl_GitExecutablePath" xml:space="preserve">
+    <value>Ejecutable de Git</value>
+  </data>
+  <data name="VersionControl_GitExecutablePath_Description" xml:space="preserve">
+    <value>Usa un ejecutable de Git específico o deja el campo vacío para detectar Git automáticamente</value>
+  </data>
+  <data name="VersionControl_GitExecutablePath_Automatic" xml:space="preserve">
+    <value>Automático</value>
+  </data>
+  <data name="VersionControl_UseLfsWhenAvailable" xml:space="preserve">
+    <value>Usar Git LFS cuando esté disponible</value>
+  </data>
+  <data name="VersionControl_UseLfsWhenAvailable_Description" xml:space="preserve">
+    <value>Configura los patrones de archivos multimedia compatibles para Git LFS cuando esté instalado</value>
+  </data>
+  <data name="VersionControl_LargeMediaWarningThresholdMb" xml:space="preserve">
+    <value>Umbral de advertencia para archivos multimedia grandes (MB)</value>
+  </data>
+  <data name="VersionControl_LargeMediaWarningThresholdMb_Description" xml:space="preserve">
+    <value>Advierte antes de confirmar archivos multimedia de este tamaño o superior sin Git LFS</value>
+  </data>
+  <data name="RemoteControl" xml:space="preserve">
+    <value>Control desde un teléfono</value>
+  </data>
+  <data name="RemoteControl_Description" xml:space="preserve">
+    <value>Phone control needs an account. AIMG does not offer sign-in.</value>
+  </data>
+  <data name="RemoteControl_SignInRequired" xml:space="preserve">
+    <value>Phone control needs an account. AIMG does not offer sign-in.</value>
+  </data>
+  <data name="RemoteControl_Status_Off" xml:space="preserve">
+    <value>Desactivado</value>
+  </data>
+  <data name="RemoteControl_Status_Connecting" xml:space="preserve">
+    <value>Conectando con Beutl Web…</value>
+  </data>
+  <data name="RemoteControl_Status_Online" xml:space="preserve">
+    <value>Listo para tus teléfonos</value>
+  </data>
+  <data name="RemoteControl_Status_Retrying" xml:space="preserve">
+    <value>No se puede conectar con Beutl Web. Reintentando…</value>
+  </data>
+  <data name="RemoteControl_Status_Replaced" xml:space="preserve">
+    <value>Another Beutl is using this computer's key. Turn control off and on to take over.</value>
+  </data>
+  <data name="RemoteControl_ThisComputer" xml:space="preserve">
+    <value>Clave de este equipo: {0}</value>
+  </data>
+  <data name="RemoteControl_Pending" xml:space="preserve">
+    <value>Esperando tu aprobación</value>
+  </data>
+  <data name="RemoteControl_Devices" xml:space="preserve">
+    <value>Teléfonos aprobados</value>
+  </data>
+  <data name="RemoteControl_NoDevices" xml:space="preserve">
+    <value>Aún no hay teléfonos aprobados.</value>
+  </data>
+  <data name="RemoteControl_DeviceKey" xml:space="preserve">
+    <value>Clave: {0}</value>
+  </data>
+  <data name="RemoteControl_UnknownDevice" xml:space="preserve">
+    <value>Un teléfono</value>
+  </data>
+  <data name="RemoteControl_ApprovalTitle" xml:space="preserve">
+    <value>¿Permitir el control desde {0}?</value>
+  </data>
+  <data name="RemoteControl_ApprovalMessage" xml:space="preserve">
+    <value>{0} solicita controlar Beutl en este equipo. Permítelo solo si es tu teléfono y su clave coincide: {1}</value>
+  </data>
+  <data name="RemoteControl_Allow" xml:space="preserve">
+    <value>Permitir</value>
+  </data>
+  <data name="RemoteControl_Deny" xml:space="preserve">
+    <value>Rechazar</value>
+  </data>
+  <data name="RemoteControl_Remove" xml:space="preserve">
+    <value>Quitar</value>
+  </data>
+  <data name="RemoteControl_SaveFailed" xml:space="preserve">
+    <value>Could not save the remote control settings. Check that the Beutl folder can be written to.</value>
+  </data>
+  <data name="SettingsSync" xml:space="preserve">
+    <value>Sincronización de la configuración</value>
+  </data>
+  <data name="SettingsSync_Description" xml:space="preserve">
+    <value>Settings sync needs an account. AIMG does not offer sign-in.</value>
+  </data>
+  <data name="SettingsSync_SignInRequired" xml:space="preserve">
+    <value>Settings sync needs an account. AIMG does not offer sign-in.</value>
+  </data>
+  <data name="SettingsSync_Unavailable" xml:space="preserve">
+    <value>La sincronización de la configuración no está disponible porque no se pueden usar sus archivos en la carpeta de Beutl.</value>
+  </data>
+  <data name="SettingsSync_TurnOn" xml:space="preserve">
+    <value>Activar la sincronización</value>
+  </data>
+  <data name="SettingsSync_TurnOff" xml:space="preserve">
+    <value>Desactivar la sincronización</value>
+  </data>
+  <data name="SettingsSync_SyncNow" xml:space="preserve">
+    <value>Sincronizar ahora</value>
+  </data>
+  <data name="SettingsSync_UseCloud" xml:space="preserve">
+    <value>Usar la configuración de la nube</value>
+  </data>
+  <data name="SettingsSync_ReplaceCloud" xml:space="preserve">
+    <value>Reemplazar la nube con la configuración de este entorno</value>
+  </data>
+  <data name="SettingsSync_ChoiceNote" xml:space="preserve">
+    <value>Los demás entornos conservan sus valores propios.</value>
+  </data>
+  <data name="SettingsSync_DeleteCloudData" xml:space="preserve">
+    <value>Eliminar los datos sincronizados de la nube</value>
+  </data>
+  <data name="SettingsSync_DeleteCloudData_Confirm" xml:space="preserve">
+    <value>¿Eliminar los datos sincronizados de la nube? La sincronización se desactiva aquí. Los demás entornos dejan de sincronizar y conservan su configuración.</value>
+  </data>
+  <data name="SettingsSync_ExportToFile" xml:space="preserve">
+    <value>Exportar a un archivo…</value>
+  </data>
+  <data name="SettingsSync_ImportFromFile" xml:space="preserve">
+    <value>Importar desde un archivo…</value>
+  </data>
+  <data name="SettingsSync_FileType" xml:space="preserve">
+    <value>Archivo de configuración de Beutl</value>
+  </data>
+  <data name="SettingsSync_Export_Done" xml:space="preserve">
+    <value>La configuración se exportó a {0}.</value>
+  </data>
+  <data name="SettingsSync_Export_Partial" xml:space="preserve">
+    <value>La configuración se exportó a {0}, sin estos elementos, que no se pudieron leer: {1}</value>
+  </data>
+  <data name="SettingsSync_Export_Failed" xml:space="preserve">
+    <value>No se pudo exportar la configuración a {0}.</value>
+  </data>
+  <data name="SettingsSync_Import_Confirm" xml:space="preserve">
+    <value>¿Importar la configuración de {0}? La configuración actual se sobrescribe. Las listas, como los ajustes preestablecidos y los marcadores, reciben los elementos del archivo y no pierden ninguno de los suyos.</value>
+  </data>
+  <data name="SettingsSync_Import_OtherEnvironment" xml:space="preserve">
+    <value>El archivo procede de otro entorno, por lo que no se importa la configuración propia de cada PC, como la GPU y los tamaños de caché.</value>
+  </data>
+  <data name="SettingsSync_Import_SameEnvironment" xml:space="preserve">
+    <value>El archivo procede de este entorno, por lo que también se importa la configuración propia de este PC, como la GPU, los tamaños de caché y el modo de permisos predeterminado del agente de IA.</value>
+  </data>
+  <data name="SettingsSync_Import_OtherOs" xml:space="preserve">
+    <value>El archivo se exportó en {0}, por lo que no se importan sus atajos de teclado.</value>
+  </data>
+  <data name="SettingsSync_Import_SyncOn" xml:space="preserve">
+    <value>La sincronización está activada, por lo que los cambios de la importación en lo que se sincroniza también llegan a los demás entornos.</value>
+  </data>
+  <data name="SettingsSync_Import_Done" xml:space="preserve">
+    <value>Se importó la configuración de {0}.</value>
+  </data>
+  <data name="SettingsSync_Import_Partial" xml:space="preserve">
+    <value>Se importó la configuración de {0}, excepto estos elementos, que no se pudieron cambiar: {1}</value>
+  </data>
+  <data name="SettingsSync_Import_LanguageChanged" xml:space="preserve">
+    <value>El idioma cambió. Se aplicará cuando reinicies Beutl.</value>
+  </data>
+  <data name="SettingsSync_Import_Failed" xml:space="preserve">
+    <value>No se pudo importar la configuración de {0}.</value>
+  </data>
+  <data name="SettingsSync_Import_NotSettingsFile" xml:space="preserve">
+    <value>{0} no es un archivo de configuración de Beutl. No se cambió nada.</value>
+  </data>
+  <data name="SettingsSync_Import_NewerFormat" xml:space="preserve">
+    <value>{0} se exportó con una versión más reciente de Beutl. Actualiza Beutl para importarlo. No se cambió nada.</value>
+  </data>
+  <data name="SettingsSync_Import_Malformed" xml:space="preserve">
+    <value>{0} está dañado o incompleto, por lo que no se importó. No se cambió nada.</value>
+  </data>
+  <data name="SettingsSync_Import_TooLarge" xml:space="preserve">
+    <value>{0} es demasiado grande para ser un archivo de configuración. No se cambió nada.</value>
+  </data>
+  <data name="SettingsSync_Import_Unreadable" xml:space="preserve">
+    <value>No se pudo leer {0}. No se cambió nada.</value>
+  </data>
+  <data name="SettingsSync_Category_DockLayouts" xml:space="preserve">
+    <value>Diseños de acoplamiento</value>
+  </data>
+  <data name="SettingsSync_Category_OutputPresets" xml:space="preserve">
+    <value>Ajustes preestablecidos de exportación</value>
+  </data>
+  <data name="SettingsSync_Categories" xml:space="preserve">
+    <value>Qué sincronizar</value>
+  </data>
+  <data name="SettingsSync_PinnedItems" xml:space="preserve">
+    <value>Elementos fijados</value>
+  </data>
+  <data name="SettingsSync_ExtensionSettings" xml:space="preserve">
+    <value>Configuración de extensiones</value>
+  </data>
+  <data name="SettingsSync_Environments" xml:space="preserve">
+    <value>Entornos</value>
+  </data>
+  <data name="SettingsSync_ThisEnvironment" xml:space="preserve">
+    <value>Este entorno</value>
+  </data>
+  <data name="SettingsSync_EnvironmentName" xml:space="preserve">
+    <value>Nombre del entorno</value>
+  </data>
+  <data name="SettingsSync_EnvironmentNameInvalid" xml:space="preserve">
+    <value>Escribe un nombre de 1 a 80 caracteres.</value>
+  </data>
+  <data name="SettingsSync_RemoveEnvironment_Confirm" xml:space="preserve">
+    <value>¿Quitar este entorno? Sus valores propios se eliminan, y ese PC deja de sincronizar y pide volver a activar la sincronización.</value>
+  </data>
+  <data name="SettingsSync_LastSynced" xml:space="preserve">
+    <value>Última sincronización: {0}</value>
+  </data>
+  <data name="SettingsSync_NeverSynced" xml:space="preserve">
+    <value>Aún no se ha sincronizado</value>
+  </data>
+  <data name="SettingsSync_Status_Syncing" xml:space="preserve">
+    <value>Sincronizando…</value>
+  </data>
+  <data name="SettingsSync_Status_SignedOut" xml:space="preserve">
+    <value>Settings sync is unavailable because AIMG does not offer account sign-in.</value>
+  </data>
+  <data name="SettingsSync_Status_Offline" xml:space="preserve">
+    <value>No se pudo conectar con el servidor. La sincronización se reintentará con el próximo cambio.</value>
+  </data>
+  <data name="SettingsSync_Status_TooLarge" xml:space="preserve">
+    <value>{0} es demasiado grande para sincronizarse, por lo que está desactivado.</value>
+  </data>
+  <data name="SettingsSync_Status_DocumentLimit" xml:space="preserve">
+    <value>No se pudo añadir {0} a la nube, por lo que está desactivado.</value>
+  </data>
+  <data name="SettingsSync_Status_PartsTooLarge" xml:space="preserve">
+    <value>{0} demasiado grandes para sincronizarse, solo en este entorno: {1}</value>
+  </data>
+  <data name="SettingsSync_Status_PartsOverLimit" xml:space="preserve">
+    <value>{0} sin sitio en la nube, solo en este entorno: {1}</value>
+  </data>
+  <data name="SettingsSync_Status_UnsupportedSchema" xml:space="preserve">
+    <value>Una versión más reciente de Beutl escribió los datos sincronizados. Actualiza Beutl para sincronizar.</value>
+  </data>
+  <data name="SettingsSync_Status_Failed" xml:space="preserve">
+    <value>La sincronización falló. Se reintentará con el próximo cambio.</value>
+  </data>
+  <data name="SettingsSync_Status_CloudDataDeleted" xml:space="preserve">
+    <value>La sincronización se detuvo porque se eliminaron los datos sincronizados de la nube. Vuelve a activarla para reanudarla.</value>
+  </data>
+  <data name="SettingsSync_Status_EnvironmentRemoved" xml:space="preserve">
+    <value>La sincronización se detuvo porque otro entorno quitó este. Vuelve a activarla para reanudarla.</value>
+  </data>
+  <data name="SettingsSync_Action_Offline" xml:space="preserve">
+    <value>No se pudo conectar con el servidor. Comprueba la conexión e inténtalo de nuevo.</value>
+  </data>
+  <data name="SettingsSync_Action_Failed" xml:space="preserve">
+    <value>No se pudo completar. Inténtalo de nuevo más tarde.</value>
+  </data>
+  <data name="SettingsSync_LanguageChanged" xml:space="preserve">
+    <value>La sincronización cambió el idioma. Se aplicará cuando reinicies Beutl.</value>
+  </data>
+  <data name="SettingsSync_ExtensionsOnOtherEnvironments" xml:space="preserve">
+    <value>Tus otros entornos usan {0} extensión(es).</value>
+  </data>
+  <data name="ShowPreviewGuides" xml:space="preserve">
+    <value>Mostrar guías</value>
+  </data>
+  <data name="ShowPreviewGuides_Description" xml:space="preserve">
+    <value>Dibuja áreas seguras y guías de composición sobre la vista previa del editor. Nunca aparecen en el video exportado.</value>
+  </data>
+  <data name="PreviewGuideKinds" xml:space="preserve">
+    <value>Guías que se muestran</value>
+  </data>
+  <data name="SeekOnTimelineClick" xml:space="preserve">
+    <value>Mover el cabezal de reproducción al hacer clic en la línea de tiempo</value>
+  </data>
+  <data name="SeekOnTimelineClick_Description" xml:space="preserve">
+    <value>Si se desactiva, el cabezal de reproducción solo se mueve con la regla o arrastrando su línea, y arrastrar en una zona vacía de la línea de tiempo selecciona clips sin tecla modificadora.</value>
+  </data>
+  <data name="TerminalFollowApplication" xml:space="preserve">
+    <value>Usar el tema de Beutl</value>
+  </data>
+  <data name="TerminalDefaultFont" xml:space="preserve">
+    <value>Predeterminada ({0})</value>
+  </data>
+  <data name="TerminalFontSize" xml:space="preserve">
+    <value>Tamaño de fuente (DIP)</value>
+  </data>
+  <data name="TerminalScrollback" xml:space="preserve">
+    <value>Líneas de historial</value>
+  </data>
+  <data name="TerminalShell" xml:space="preserve">
+    <value>Intérprete de comandos</value>
+  </data>
+  <data name="TerminalShellDescription" xml:space="preserve">
+    <value>Deja ambos campos vacíos para usar el intérprete y los argumentos predeterminados. Los cambios se aplican al abrir o reiniciar un terminal.</value>
+  </data>
+  <data name="TerminalShellPath" xml:space="preserve">
+    <value>Ejecutable</value>
+  </data>
+  <data name="TerminalShellArguments" xml:space="preserve">
+    <value>Argumentos</value>
+  </data>
+  <data name="TerminalShellArgumentsDescription" xml:space="preserve">
+    <value>Introduce un argumento por línea. Se conservan los espacios de cada línea.</value>
+  </data>
+  <data name="ExtensionUpdates" xml:space="preserve">
+    <value>Cuándo actualizar</value>
+  </data>
+  <data name="ExtensionUpdates_Description" xml:space="preserve">
+    <value>Las actualizaciones automáticas se aplican al iniciar Beutl, antes de abrir un proyecto.</value>
+  </data>
+  <data name="ExtensionUpdates_NotifyOnly" xml:space="preserve">
+    <value>Solo notificar</value>
+  </data>
+  <data name="ExtensionUpdates_WithAppUpdate" xml:space="preserve">
+    <value>Al actualizar Beutl</value>
+  </data>
+  <data name="ExtensionUpdates_Always" xml:space="preserve">
+    <value>Actualizar siempre</value>
+  </data>
+  <data name="AiAgents_NewThreads" xml:space="preserve"><value>Conversaciones nuevas</value></data>
+  <data name="AiAgents_DefaultModel_Description" xml:space="preserve"><value>El modelo y el nivel de razonamiento con los que empiezan las conversaciones nuevas.</value></data>
+  <data name="AiAgents_DefaultModel_Automatic" xml:space="preserve"><value>El modelo predeterminado del primer proveedor disponible, ahora {0}.</value></data>
+  <data name="AiAgents_DefaultModel_NoProvider" xml:space="preserve"><value>Aún no hay ningún proveedor disponible.</value></data>
+  <data name="AiAgents_DefaultModel_EffortHint" xml:space="preserve"><value>Elige un modelo para ajustarlo</value></data>
+  <data name="AiAgents_RuntimeAuto" xml:space="preserve"><value>Automático</value></data>
+  <data name="AiAgents_RuntimeRecheck" xml:space="preserve"><value>Volver a comprobar</value></data>
+  <data name="AiAgents_RuntimeSelectExecutable" xml:space="preserve"><value>Elige un ejecutable del agente</value></data>
+  <data name="AiAgents_RuntimeChecking" xml:space="preserve"><value>Comprobando…</value></data>
+  <data name="AiAgents_RuntimeAvailable" xml:space="preserve"><value>Disponible · {0}</value></data>
+  <data name="AiAgents_RuntimeNotFound" xml:space="preserve"><value>No se encontró</value></data>
+  <data name="AiAgents_FoundOnThisComputer" xml:space="preserve"><value>Encontrado en este equipo · {0}</value></data>
+  <data name="AiAgents_RuntimeProbeFailed" xml:space="preserve"><value>No se pudo comprobar el ejecutable</value></data>
+  <data name="AiAgents_RuntimeStateNotInstalled" xml:space="preserve"><value>No instalado</value></data>
+  <data name="AiAgents_RuntimeStateOutdated" xml:space="preserve"><value>Requiere actualización</value></data>
+  <data name="AiAgents_RuntimeStateSignIn" xml:space="preserve"><value>Requiere iniciar sesión</value></data>
+  <data name="AiAgents_RuntimeStateFailed" xml:space="preserve"><value>No se pudo comprobar</value></data>
+  <data name="AiAgents_RuntimeOutdatedDetail" xml:space="preserve"><value>v{0} · se requiere v{1} o posterior · {2}</value></data>
+  <data name="AiAgents_RuntimeChooseExecutable" xml:space="preserve"><value>Elegir ejecutable…</value></data>
+  <data name="AiAgents_RuntimeUseDetectedExecutable" xml:space="preserve"><value>Usar el ejecutable detectado</value></data>
+  <data name="AiAgents_RuntimeAddByCommand" xml:space="preserve"><value>Agregar por comando</value></data>
+  <data name="AiAgents_RuntimeProviders" xml:space="preserve"><value>Proveedores</value></data>
+  <data name="AiAgents_RuntimeProviders_Description" xml:space="preserve"><value>La IA que usa la pestaña Agente. Beutl usa el inicio de sesión que ya tiene la CLI.</value></data>
+  <data name="AiAgents_RuntimeProviderAdd" xml:space="preserve"><value>Añadir</value></data>
+  <data name="AiAgents_RuntimeAddProvider" xml:space="preserve"><value>Añadir proveedor</value></data>
+  <data name="AiAgents_RuntimeAddProvider_Description" xml:space="preserve"><value>Agrega un proveedor cuya CLI aún debe instalarse, o cualquier otro por su comando.</value></data>
+  <data name="AiAgents_RuntimeEdit" xml:space="preserve"><value>Editar…</value></data>
+  <data name="AiAgents_RuntimeRemove" xml:space="preserve"><value>Quitar</value></data>
+  <data name="AiAgents_RuntimeDisplayName" xml:space="preserve"><value>Nombre visible</value></data>
+  <data name="AiAgents_RuntimeCommand" xml:space="preserve"><value>Comando</value></data>
+  <data name="AiAgents_RuntimeArgumentsPlaceholder" xml:space="preserve"><value>Un argumento por línea</value></data>
+  <data name="AiAgents_RuntimeRequiredFields" xml:space="preserve"><value>Introduce un comando.</value></data>
+  <data name="AiAgents_RuntimeInvalidProviders" xml:space="preserve"><value>No se pudieron leer los proveedores personalizados guardados. Corrige CustomRuntimeProvidersJson en la configuración de Beutl para editarlos aquí.</value></data>
+  <data name="AiAgents_Messages" xml:space="preserve">
+    <value>Mensajes y notificaciones</value>
+  </data>
+  <data name="AiAgents_RuntimeComposerSendKey" xml:space="preserve">
+    <value>Tecla de envío</value>
+  </data>
+  <data name="AiAgents_RuntimeComposerSendKeyEnter" xml:space="preserve">
+    <value>Enter</value>
+  </data>
+  <data name="AiAgents_RuntimeComposerSendKeyCtrlEnter" xml:space="preserve">
+    <value>Ctrl+Enter</value>
+  </data>
+  <data name="AiAgents_RuntimeComposerSendKeyCommandEnter" xml:space="preserve">
+    <value>⌘+Enter</value>
+  </data>
+  <data name="AiAgents_SendKey_EnterDescription" xml:space="preserve">
+    <value>Shift+Enter inserta un salto de línea.</value>
+  </data>
+  <data name="AiAgents_SendKey_CommandDescription" xml:space="preserve">
+    <value>Enter inserta un salto de línea.</value>
+  </data>
+  <data name="AiAgents_SendWhileRunning_Queue" xml:space="preserve">
+    <value>Se envían en orden cuando termina el turno actual.</value>
+  </data>
+  <data name="AiAgents_SendWhileRunning_Steer" xml:space="preserve">
+    <value>Llegan al agente de inmediato, durante el turno actual.</value>
+  </data>
+  <data name="AiAgents_SuggestNextMessage" xml:space="preserve">
+    <value>Sugerir el siguiente mensaje</value>
+  </data>
+  <data name="AiAgents_SuggestNextMessage_Description" xml:space="preserve">
+    <value>El cuadro de mensaje vacío muestra lo que quizá quieras escribir a continuación, y Tab lo escribe. Solo con Claude Code. Consume un poco de tus límites de uso después de cada turno.</value>
+  </data>
+  <data name="AiAgents_EnableNotifications" xml:space="preserve">
+    <value>Notificaciones en la aplicación</value>
+  </data>
+  <data name="AiAgents_EnableNotifications_Description" xml:space="preserve">
+    <value>Muestra las solicitudes de aprobación, las preguntas y los resultados de los hilos que no están a la vista, también mientras usas otra aplicación.</value>
+  </data>
+  <data name="AiAgents_EnableNotificationSound" xml:space="preserve">
+    <value>Sonido de notificación</value>
+  </data>
+  <data name="AiAgents_EnableNotificationSound_Description" xml:space="preserve">
+    <value>Reproduce un sonido cuando aparece una notificación.</value>
+  </data>
+  <data name="AiAgents_RuntimeAvailableVersion" xml:space="preserve">
+    <value>v{0} · {1}</value>
+  </data>
+  <data name="AiAgents_RuntimeOutdated" xml:space="preserve">
+    <value>v{0} · Requiere actualización (v{1} o posterior)&#10;{2}</value>
+  </data>
+  <data name="Language_RestartMessage" xml:space="preserve">
+    <value>¿Reiniciar Beutl para aplicar {0}?</value>
+  </data>
+  <data name="SharedMediaFolders" xml:space="preserve">
+    <value>Carpetas de medios compartidas</value>
+  </data>
+  <data name="SharedMediaFolders_Description" xml:space="preserve">
+    <value>Los medios de estas carpetas se guardan con el nombre de la carpeta, de modo que un proyecto los encuentra en otro equipo que tenga la misma carpeta.</value>
+  </data>
+  <data name="SharedMediaFolder_NotOnThisComputer" xml:space="preserve">
+    <value>No está en este equipo</value>
+  </data>
+  <data name="SharedMediaFolder_Add" xml:space="preserve">
+    <value>Añadir carpeta</value>
+  </data>
+  <data name="SharedMediaFolder_ChangeLocation" xml:space="preserve">
+    <value>Cambiar ubicación</value>
+  </data>
+  <data name="SharedMediaFolder_ChooseFolder" xml:space="preserve">
+    <value>Elegir carpeta</value>
+  </data>
+  <data name="SharedMediaFolder_Remove" xml:space="preserve">
+    <value>Quitar</value>
+  </data>
+  <data name="SharedMediaFolder_CloneSignIn" xml:space="preserve">
+    <value>Shared media folders need an account. AIMG does not offer sign-in.</value>
+  </data>
+  <data name="SharedMediaFolder_Cloned" xml:space="preserve">
+    <value>{0} se descargó en este equipo: {1}</value>
+  </data>
+  <data name="SharedMediaFolder_CloneFailed" xml:space="preserve">
+    <value>No se pudo descargar {0}: {1}</value>
+  </data>
+  <data name="SharedMediaFolder_Repository" xml:space="preserve">
+    <value>Repositorio: {0}</value>
+  </data>
+  <data name="SharedMediaFolder_OnHostedGit" xml:space="preserve">
+    <value>En Beutl Hosted Git, aún no en este equipo</value>
+  </data>
+  <data name="SharedMediaFolder_Download" xml:space="preserve">
+    <value>Descargar</value>
+  </data>
+  <data name="SharedMediaFolder_DownloadNamed" xml:space="preserve">
+    <value>Descargar {0}</value>
+  </data>
+  <data name="SharedMediaFolder_DownloadingTo" xml:space="preserve">
+    <value>Descargando en {0}</value>
+  </data>
+  <data name="SharedMediaFolder_DownloadPreparing" xml:space="preserve">
+    <value>Preparando la descarga…</value>
+  </data>
+  <data name="SharedMediaFolder_DownloadCanceling" xml:space="preserve">
+    <value>Cancelando…</value>
+  </data>
+  <data name="SharedMediaFolder_DownloadFailedOnRow" xml:space="preserve">
+    <value>No se pudo descargar: {0}</value>
+  </data>
+  <data name="SharedMediaFolder_FoundExisting" xml:space="preserve">
+    <value>Se usará {0} que ya está en {1}</value>
+  </data>
+  <data name="SharedMediaFolder_MissingCanDownload" xml:space="preserve">
+    <value>No está en este equipo (puedes descargarla de Beutl Hosted Git)</value>
+  </data>
+  <data name="SharedMediaFolder_CheckingHostedGit" xml:space="preserve">
+    <value>Comprobando Beutl Hosted Git…</value>
+  </data>
+  <data name="SharedMediaFolder_HostedListFailed" xml:space="preserve">
+    <value>No se pudieron cargar tus carpetas de Beutl Hosted Git</value>
+  </data>
+  <data name="SharedMediaFolder_SyncedWithHostedGit" xml:space="preserve">
+    <value>Sincronizado con Beutl Hosted Git</value>
+  </data>
+  <data name="SharedMediaFolder_Publish" xml:space="preserve">
+    <value>Subir a Beutl Hosted Git</value>
+  </data>
+  <data name="SharedMediaFolder_Publishing" xml:space="preserve">
+    <value>Subiendo {0}…</value>
+  </data>
+  <data name="SharedMediaFolder_Published" xml:space="preserve">
+    <value>{0} se subió a Beutl Hosted Git: {1}</value>
+  </data>
+  <data name="SharedMediaFolder_PublishSignIn" xml:space="preserve">
+    <value>Uploading {0} needs an account. AIMG does not offer sign-in.</value>
+  </data>
+  <data name="SharedMediaFolder_PublishInsideRepository" xml:space="preserve">
+    <value>{0} está dentro de otro repositorio Git, por lo que Beutl no lo sube por separado.</value>
+  </data>
+  <data name="SharedMediaFolder_PublishFailed" xml:space="preserve">
+    <value>No se pudo subir {0}: {1}</value>
+  </data>
+  <data name="SharedMediaFolder_NotPublished" xml:space="preserve">
+    <value>Aún no se ha subido a Beutl Hosted Git</value>
+  </data>
+  <data name="SharedMediaFolder_FinishPublishing" xml:space="preserve">
+    <value>Terminar de subir</value>
+  </data>
+  <data name="SharedMediaFolder_PublishAlreadyHasRemote" xml:space="preserve">
+    <value>{0} ya tiene un remoto, por lo que Beutl no lo subió: {1}</value>
+  </data>
+  <data name="SharedMediaFolder_PublishUpstreamMissing" xml:space="preserve">
+    <value>Los archivos se subieron, pero no se pudo configurar el upstream de la rama. Elija «Terminar de subir» para reintentar.</value>
+  </data>
+</root>
