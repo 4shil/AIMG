@@ -1,0 +1,68 @@
+﻿namespace Beutl.Threading;
+
+/// <summary>Runs an asynchronous operation at most once at a time; concurrent callers join or skip the in-flight run.</summary>
+/// <remarks>Joiners only wait for the run to finish; a failure propagates solely on the owning caller's returned task.</remarks>
+public sealed class SingleFlightAsyncOperation
+{
+    private readonly object _gate = new();
+    private Task? _inFlight;
+
+    /// <summary>
+    /// Runs <paramref name="operation"/> if none is in flight; otherwise returns immediately without
+    /// running or awaiting the in-flight run.
+    /// </summary>
+    /// <returns><see langword="true"/> if this caller ran the operation; <see langword="false"/> if it was skipped.</returns>
+    public Task<bool> TryRunAsync(Func<Task> operation) => RunCoreAsync(operation, joinInFlight: false);
+
+    /// <summary>
+    /// Runs <paramref name="operation"/> if none is in flight; otherwise awaits the in-flight run
+    /// instead of starting a new one.
+    /// </summary>
+    /// <returns><see langword="true"/> if this caller ran the operation; <see langword="false"/> if it joined an in-flight run.</returns>
+    public Task<bool> RunOrJoinAsync(Func<Task> operation) => RunCoreAsync(operation, joinInFlight: true);
+
+    private async Task<bool> RunCoreAsync(Func<Task> operation, bool joinInFlight)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+
+        Task? existing;
+        TaskCompletionSource? owned = null;
+        lock (_gate)
+        {
+            existing = _inFlight;
+            if (existing is null)
+            {
+                owned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _inFlight = owned.Task;
+            }
+        }
+
+        if (existing is not null)
+        {
+            if (joinInFlight)
+            {
+                // Completed only via TrySetResult below, so the await never throws.
+                await existing.ConfigureAwait(false);
+            }
+
+            return false;
+        }
+
+        try
+        {
+            await operation().ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _inFlight = null;
+            }
+
+            // Signal completion so joiners resume regardless of the owner's outcome.
+            owned!.TrySetResult();
+        }
+
+        return true;
+    }
+}
