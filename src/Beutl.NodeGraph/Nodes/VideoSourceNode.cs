@@ -1,0 +1,85 @@
+﻿using Beutl.Graphics.Rendering;
+using Beutl.Media;
+using Beutl.Media.Source;
+using Beutl.NodeGraph.Composition;
+
+namespace Beutl.NodeGraph.Nodes;
+
+public sealed partial class VideoSourceNode : GraphNode
+{
+    public VideoSourceNode()
+    {
+        Output = AddOutput<VideoSourceRenderNode?>("Output", NodePortDisplays.Output);
+        Source = AddInput<VideoSource?>("Source", NodePortDisplays.Source);
+        Time = AddInput<MediaTime>("Time", NodePortDisplays.Time);
+    }
+
+    public OutputPort<VideoSourceRenderNode?> Output { get; }
+
+    public InputPort<VideoSource?> Source { get; }
+
+    public InputPort<MediaTime> Time { get; }
+
+    public partial class Resource
+    {
+        private VideoSourceRenderNode? _cachedOutput;
+        private VideoSource.Resource? _sourceResource;
+        private VideoSource? _lastSource;
+
+        public override void Update(GraphCompositionContext context)
+        {
+            var source = Source;
+
+            if (source == null)
+            {
+                if (_cachedOutput != null)
+                {
+                    _cachedOutput.Dispose();
+                    _cachedOutput = null;
+                }
+
+                _sourceResource?.Dispose();
+                _sourceResource = null;
+                _lastSource = null;
+                Output = null;
+                return;
+            }
+
+            if (_lastSource != source)
+            {
+                _sourceResource?.Dispose();
+                _sourceResource = source.ToResource(context);
+                _lastSource = source;
+            }
+            else
+            {
+                bool versionBumped = false;
+                _sourceResource!.Reconcile(source, context, ref versionBumped);
+            }
+
+            int frame = _sourceResource.GetFrameIndex(Time);
+
+            if (_cachedOutput == null)
+            {
+                _cachedOutput = new VideoSourceRenderNode(_sourceResource, frame, Brushes.Resource.White, null);
+            }
+            else
+            {
+                _cachedOutput.Update(_sourceResource, frame, Brushes.Resource.White, null);
+            }
+
+            Output = _cachedOutput;
+        }
+
+        partial void PostDispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _sourceResource?.Dispose();
+                _sourceResource = null;
+                _cachedOutput?.Dispose();
+                _cachedOutput = null;
+            }
+        }
+    }
+}

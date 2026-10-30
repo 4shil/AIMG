@@ -1,0 +1,81 @@
+﻿using System.Text.Json;
+using System.Text.Json.Nodes;
+using Beutl.Logging;
+using Beutl.Serialization;
+using Microsoft.Extensions.Logging;
+
+namespace Beutl.NodeGraph.Nodes.Group;
+
+/// <summary>A saved group node, listed by the name it was saved under.</summary>
+public sealed record GroupNodeTemplate(string Name, string FilePath);
+
+/// <summary>
+/// Saves group nodes as reusable templates and inserts copies of them. Identifiers are renewed when a copy
+/// is added, so a template can be added any number of times.
+/// </summary>
+public sealed class GroupNodeTemplates(string directory)
+{
+    private static readonly ILogger s_logger = Log.CreateLogger<GroupNodeTemplates>();
+
+    public static GroupNodeTemplates Default { get; } =
+        new(Path.Combine(BeutlEnvironment.GetHomeDirectoryPath(), "nodeTemplates"));
+
+    public string Directory { get; } = directory;
+
+    public IReadOnlyList<GroupNodeTemplate> List()
+    {
+        if (!System.IO.Directory.Exists(Directory))
+            return [];
+
+        return System.IO.Directory.EnumerateFiles(Directory, "*.json")
+            .Select(path => new GroupNodeTemplate(Path.GetFileNameWithoutExtension(path), path))
+            .OrderBy(template => template.Name, StringComparer.CurrentCultureIgnoreCase)
+            .ToArray();
+    }
+
+    /// <summary>Saves the group under <paramref name="name"/>, made unique; null for a name that cannot be a file.</summary>
+    public GroupNodeTemplate? Save(GroupNode group, string name)
+    {
+        ArgumentNullException.ThrowIfNull(group);
+        name = name.Trim();
+        if (name.Length == 0 || name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            return null;
+
+        JsonObject json = CoreSerializer.SerializeToJsonObject(group);
+        System.IO.Directory.CreateDirectory(Directory);
+        string path = UniquePath(name);
+        File.WriteAllText(path, json.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        return new GroupNodeTemplate(Path.GetFileNameWithoutExtension(path), path);
+    }
+
+    /// <summary>
+    /// The group as it was saved, identifiers included. Adding it to a graph takes a copy made the
+    /// way elements are duplicated, which gives it identifiers of its own.
+    /// </summary>
+    public GroupNode? Load(GroupNodeTemplate template)
+    {
+        ArgumentNullException.ThrowIfNull(template);
+        try
+        {
+            // The files are the user's to edit: a root that is not an object is a load failure.
+            if (JsonNode.Parse(File.ReadAllText(template.FilePath)) is not JsonObject json)
+                throw new JsonException("A node template must be a JSON object.");
+            // A template records no version; one saved before 2.0.0-preview.9 names its time ports over TimeSpan.
+            CoreSerializer.RenameTimeSpanTypeArguments(json);
+            return CoreSerializer.DeserializeFromJsonObject(json, typeof(GraphNode)) as GroupNode;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            s_logger.LogWarning(ex, "Failed to load node template {Path}.", template.FilePath);
+            return null;
+        }
+    }
+
+    private string UniquePath(string name)
+    {
+        string path = Path.Combine(Directory, $"{name}.json");
+        for (int i = 2; File.Exists(path); i++)
+            path = Path.Combine(Directory, $"{name} ({i}).json");
+        return path;
+    }
+}
