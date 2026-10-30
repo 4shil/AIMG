@@ -1,0 +1,54 @@
+<UserControl x:Class="Beutl.PackageTools.UI.Views.DownloadTask"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:local="using:Beutl.PackageTools.UI.Views"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:models="using:Beutl.PackageTools.UI.Models"
+             xmlns:res="using:Beutl.PackageTools.UI.Resources"
+             d:DesignHeight="450"
+             d:DesignWidth="320"
+             x:DataType="models:DownloadTaskModel"
+             mc:Ignorable="d">
+    <local:TaskStep Title="{x:Static res:Strings.Download}" Step="1">
+        <local:TaskStep.Details>
+            <StackPanel Margin="0,6,0,0"
+                        IsVisible="{Binding ShowDetails.Value, FallbackValue=False}"
+                        Spacing="8">
+                <Grid IsVisible="{Binding Conflict}" RowDefinitions="Auto,Auto,8,Auto">
+                    <TextBlock Text="{x:Static res:Strings.Package_with_same_ID_found_in_local_source}" />
+                    <TextBlock Grid.Row="1" Text="{x:Static res:Strings.Do_you_want_to_use_this_package}" />
+                    <Grid Grid.Row="3" ColumnDefinitions="*,8,*">
+                        <ToggleButton HorizontalAlignment="Stretch"
+                                      Command="{Binding SetPreferLocalSource}"
+                                      CommandParameter="{x:False}"
+                                      Content="{x:Static res:Strings.No}"
+                                      IsHitTestVisible="{Binding !PreferLocalSourceAnswer.HasValue.Value}" />
+                        <ToggleButton Grid.Column="2"
+                                      HorizontalAlignment="Stretch"
+                                      Command="{Binding SetPreferLocalSource}"
+                                      CommandParameter="{x:True}"
+                                      Content="{x:Static res:Strings.Yes}"
+                                      IsHitTestVisible="{Binding !PreferLocalSourceAnswer.HasValue.Value}" />
+                    </Grid>
+                </Grid>
+
+                <Grid IsVisible="{Binding IsProgressBarVisible.Value}" RowDefinitions="Auto,8,Auto">
+                    <TextBlock Text="{Binding DownloadMessage.Value}" TextWrapping="WrapWithOverflow" />
+                    <ProgressBar Grid.Row="2"
+                                 IsIndeterminate="{Binding Progress.IsIndeterminate.Value}"
+                                 Value="{Binding Progress.Percent.Value}" />
+                </Grid>
+
+                <TextBlock IsVisible="{Binding DownloadSkipped.Value}"
+                           Text="{x:Static res:Strings.Skipped_downloading_to_use_local_source}"
+                           TextWrapping="WrapWithOverflow" />
+
+                <TextBlock Foreground="{DynamicResource SystemFillColorCriticalBrush}"
+                           IsVisible="{Binding ErrorMessage.Value, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                           Text="{Binding ErrorMessage.Value}"
+                           TextWrapping="WrapWithOverflow" />
+            </StackPanel>
+        </local:TaskStep.Details>
+    </local:TaskStep>
+</UserControl>
