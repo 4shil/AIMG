@@ -1,0 +1,89 @@
+<UserControl x:Class="Beutl.Pages.SettingsPages.AccountSettingsScreen"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:asyncImage="using:AsyncImageLoader"
+             xmlns:ctrls="using:Beutl.Controls"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:local="using:Beutl.Pages.SettingsPages"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             xmlns:vm="using:Beutl.ViewModels.SettingsPages"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             x:CompileBindings="True"
+             x:DataType="vm:AccountSettingsPageViewModel"
+             RenderOptions.BitmapInterpolationMode="HighQuality"
+             mc:Ignorable="d">
+    <ScrollViewer Padding="18">
+        <StackPanel Margin="10,0"
+                    HorizontalAlignment="Stretch"
+                    VerticalAlignment="Stretch"
+                    Orientation="Vertical"
+                    Spacing="4">
+            <Grid Margin="0,32,0,0" ColumnDefinitions="Auto,16,Auto,*">
+                <Border Width="64"
+                        Height="64"
+                        Background="{DynamicResource ControlSolidFillColorDefaultBrush}"
+                        CornerRadius="32"
+                        IsVisible="{CompiledBinding ProfileImage.Value, Converter={x:Static StringConverters.IsNullOrEmpty}}">
+
+                    <icons:FluentIcon VerticalAlignment="Center"
+                                      FontSize="30"
+                                      Icon="Person" />
+                </Border>
+                <asyncImage:AdvancedImage Width="64"
+                                          Height="64"
+                                          IsVisible="{CompiledBinding ProfileImage.Value, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                          Source="{CompiledBinding ProfileImage.Value}">
+                    <asyncImage:AdvancedImage.Clip>
+                        <EllipseGeometry Center="32,32"
+                                         RadiusX="32"
+                                         RadiusY="32" />
+                    </asyncImage:AdvancedImage.Clip>
+
+                </asyncImage:AdvancedImage>
+
+                <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                    <TextBlock Classes="SubtitleTextBlockStyle" Text="{CompiledBinding DisplayName.Value}" />
+
+                    <TextBlock Classes="CaptionTextBlockStyle"
+                               Opacity="0.8"
+                               Text="{CompiledBinding Name.Value}" />
+                </StackPanel>
+
+                <Button Grid.Column="3"
+                        Padding="8"
+                        HorizontalAlignment="Right"
+                        VerticalAlignment="Center"
+                        Command="{CompiledBinding SignOut}"
+                        Theme="{StaticResource TransparentButton}">
+                    <Grid ColumnDefinitions="Auto,8,Auto">
+                        <icons:FluentIcon FontSize="20" Icon="SignOut" />
+                        <TextBlock Grid.Column="2"
+                                   VerticalAlignment="Center"
+                                   FontSize="12"
+                                   Text="{x:Static lang:SettingsStrings.SignOut}" />
+                    </Grid>
+                </Button>
+            </Grid>
+
+            <ctrls:OptionsDisplayItem Margin="0,24,0,0"
+                                      Header="{x:Static lang:SettingsStrings.ChangeAccountSettings}"
+                                      Navigates="True"
+                                      NavigationCommand="{CompiledBinding OpenAccountSettings}">
+
+                <ctrls:OptionsDisplayItem.Icon>
+                    <icons:FluentIcon Icon="Open" />
+                </ctrls:OptionsDisplayItem.Icon>
+            </ctrls:OptionsDisplayItem>
+
+            <local:SettingsSyncSection Margin="0,24,0,0" DataContext="{CompiledBinding SettingsSync}" />
+
+            <local:RemoteControlSection Margin="0,4,0,0" DataContext="{CompiledBinding RemoteControl}" />
+        </StackPanel>
+
+
+    </ScrollViewer>
+</UserControl>
