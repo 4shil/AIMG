@@ -1,0 +1,62 @@
+<UserControl x:Class="Beutl.Pages.SettingsDialog"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctrls="using:Beutl.Controls"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             mc:Ignorable="d">
+    <ui:FANavigationView x:Name="nav"
+                       IsBackButtonVisible="True"
+                       IsBackEnabled="{Binding #frame.CanGoBack}"
+                       IsSettingsVisible="False">
+        <ui:FANavigationView.Styles>
+            <Style Selector="ui|FANavigationView /template/ SplitView Border#ContentGridBorder">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderBrush" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="Margin" Value="{DynamicResource NavigationViewContentMargin}" />
+                <Setter Property="CornerRadius" Value="{DynamicResource NavigationViewContentGridCornerRadius}" />
+            </Style>
+            <!--  The pane header spans the pane's width, and moves up into the row the window's title bar takes above it, so
+                  that the pane's title row drags the window.  -->
+            <Style Selector="ui|FANavigationView.has-titlebar-drag-area /template/ ContentControl#PaneHeaderContentBorder">
+                <Setter Property="Grid.Column" Value="0" />
+                <Setter Property="Grid.ColumnSpan" Value="3" />
+                <Setter Property="Margin" Value="0,-40,0,0" />
+            </Style>
+        </ui:FANavigationView.Styles>
+        <ui:FANavigationView.PaneHeader>
+            <!--  A drag area for the pane's title row; the back and toggle buttons are drawn above it (ZIndex 100).  -->
+            <Border x:Name="PaneTitleBarDragArea"
+                    Background="Transparent" />
+        </ui:FANavigationView.PaneHeader>
+        <Panel>
+            <!--  A drag area for the page title row, which shares the window's title bar. Page content is drawn above it, so it only takes the room left empty.  -->
+            <Border x:Name="ContentTitleBarDragArea"
+                    Height="40"
+                    Margin="0,0,140,0"
+                    VerticalAlignment="Top"
+                    Background="Transparent" />
+            <!--  InvalidCastException対策に{x:Null}を指定  -->
+            <ui:FAFrame x:Name="frame" DataContext="{x:Null}">
+                <ui:FAFrame.Styles>
+                    <!--  What is below a card that opens or closes moves to its new place instead of jumping, on the curve
+                          the card's content comes in on: the cards in its group, the groups and headings of the page, and
+                          the groups of the key map. A close near the end brings the page down with them.  -->
+                    <Style Selector="ScrollViewer > StackPanel > :is(Control), ScrollViewer > ItemsControl > ContentPresenter, ctrls|OptionsGroupPanel > :is(Control)">
+                        <Setter Property="ctrls:ImplicitMotion.AnimatesOffset" Value="True" />
+                        <Setter Property="ctrls:ImplicitMotion.Duration" Value="{x:Static ctrls:UiMotion.Slow}" />
+                    </Style>
+                    <Style Selector="ScrollViewer">
+                        <Setter Property="ctrls:ImplicitMotion.AnimatesClamps" Value="True" />
+                        <Setter Property="ctrls:ImplicitMotion.UnclipsMoves" Value="True" />
+                        <Setter Property="ctrls:ImplicitMotion.Duration" Value="{x:Static ctrls:UiMotion.Slow}" />
+                    </Style>
+                </ui:FAFrame.Styles>
+            </ui:FAFrame>
+        </Panel>
+    </ui:FANavigationView>
+</UserControl>
