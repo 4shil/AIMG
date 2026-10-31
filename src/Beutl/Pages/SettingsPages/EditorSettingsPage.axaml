@@ -1,0 +1,189 @@
+<UserControl x:Class="Beutl.Pages.SettingsPages.EditorSettingsPage"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctrls="using:Beutl.Controls"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:local="using:Beutl.Pages.SettingsPages"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             xmlns:vm="using:Beutl.ViewModels.SettingsPages"
+             x:CompileBindings="True"
+             x:DataType="vm:EditorSettingsPageViewModel">
+    <UserControl.Styles>
+        <Style Selector="icons|FluentIcon.critical">
+            <Setter Property="Foreground" Value="{DynamicResource SystemFillColorCriticalBrush}" />
+        </Style>
+    </UserControl.Styles>
+    <Grid Margin="18" RowDefinitions="Auto,*">
+        <!--  The title, and at its row's right end where an edit made on this page goes while settings sync is on.  -->
+        <Grid ColumnDefinitions="Auto,*">
+            <TextBlock Margin="10,8"
+                       Text="{x:Static lang:Strings.Editor}"
+                       Theme="{StaticResource SimpleLargeBreadcrumbBarTextBlock}" />
+            <local:SettingsSyncScopeSelector Grid.Column="1" Margin="0,0,10,0" />
+        </Grid>
+
+        <ScrollViewer Grid.Row="1">
+            <StackPanel Margin="10,16,10,0" Spacing="4">
+                <TextBlock Text="{x:Static lang:Strings.Timeline}" Theme="{StaticResource BodyStrongTextBlockStyle}" />
+
+                <Border Classes="options-group">
+                    <ctrls:OptionsGroupPanel>
+                        <ctrls:OptionsDisplayItem Description="{x:Static lang:SettingsStrings.AutoAdjustSceneDuration_Description}" Header="{x:Static lang:SettingsStrings.AutoAdjustSceneDuration}" local:SettingsSyncRow.Keys="Editor.AutoAdjustSceneDuration">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ToggleSwitch Classes="left"
+                                              IsChecked="{CompiledBinding AutoAdjustSceneDuration.Value}"
+                                              Theme="{StaticResource CompactToggleSwitchStyle}" />
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+
+                        <ctrls:OptionsDisplayItem Header="{x:Static lang:SettingsStrings.SwapTimelineScrollDirection}" local:SettingsSyncRow.Keys="Editor.SwapTimelineScrollDirection">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ToggleSwitch Classes="left"
+                                              IsChecked="{CompiledBinding SwapTimelineScrollDirection.Value}"
+                                              Theme="{StaticResource CompactToggleSwitchStyle}" />
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+
+                        <ctrls:OptionsDisplayItem Description="{x:Static lang:SettingsStrings.SeekOnTimelineClick_Description}" Header="{x:Static lang:SettingsStrings.SeekOnTimelineClick}" local:SettingsSyncRow.Keys="Editor.SeekOnTimelineClick">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ToggleSwitch Classes="left"
+                                              IsChecked="{CompiledBinding SeekOnTimelineClick.Value}"
+                                              Theme="{StaticResource CompactToggleSwitchStyle}" />
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+
+                        <ctrls:OptionsDisplayItem Description="{x:Static lang:SettingsStrings.TimelineAutoScrollMode_Description}" Header="{x:Static lang:SettingsStrings.TimelineAutoScrollMode}" local:SettingsSyncRow.Keys="Editor.TimelineAutoScrollMode">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ComboBox MinWidth="250" SelectedIndex="{CompiledBinding TimelineAutoScrollMode.Value}">
+                                    <ComboBoxItem Content="{x:Static lang:SettingsStrings.TimelineAutoScrollMode_None}" />
+                                    <ComboBoxItem Content="{x:Static lang:SettingsStrings.TimelineAutoScrollMode_AlwaysFollow}" />
+                                    <ComboBoxItem Content="{x:Static lang:SettingsStrings.TimelineAutoScrollMode_PageScroll}" />
+                                </ComboBox>
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+
+                        <!--  In the order of TimeDisplayFormat's values.  -->
+                        <ctrls:OptionsDisplayItem Description="{x:Static lang:SettingsStrings.TimeDisplayFormat_Description}" Header="{x:Static lang:SettingsStrings.TimeDisplayFormat}" local:SettingsSyncRow.Keys="Editor.TimeDisplayFormat">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ComboBox MinWidth="250" SelectedIndex="{CompiledBinding TimeDisplayFormat.Value}">
+                                    <ComboBoxItem Content="{x:Static lang:SettingsStrings.TimeDisplayFormat_Time}" />
+                                    <ComboBoxItem Content="{x:Static lang:SettingsStrings.TimeDisplayFormat_Timecode}" />
+                                    <ComboBoxItem Content="{x:Static lang:SettingsStrings.TimeDisplayFormat_Frames}" />
+                                </ComboBox>
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+
+                        <ctrls:OptionsDisplayItem Description="{x:Static lang:SettingsStrings.ClampResizeToOriginalLength_Description}" Header="{x:Static lang:SettingsStrings.ClampResizeToOriginalLength}" local:SettingsSyncRow.Keys="Editor.ClampResizeToOriginalLength">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ToggleSwitch Classes="left"
+                                              IsChecked="{CompiledBinding ClampResizeToOriginalLength.Value}"
+                                              Theme="{StaticResource CompactToggleSwitchStyle}" />
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+
+                        <ctrls:OptionsDisplayItem Description="{x:Static lang:SettingsStrings.ShowTimelineThumbnailsByDefault_Description}" Header="{x:Static lang:SettingsStrings.ShowTimelineThumbnailsByDefault}" local:SettingsSyncRow.Keys="Editor.ShowTimelineThumbnailsByDefault">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ToggleSwitch Classes="left"
+                                              IsChecked="{CompiledBinding ShowTimelineThumbnailsByDefault.Value}"
+                                              Theme="{StaticResource CompactToggleSwitchStyle}" />
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+
+                        <ctrls:OptionsDisplayItem Header="{x:Static lang:SettingsStrings.TimelineLayerSize}" local:SettingsSyncRow.Keys="Editor.TimelineLayerSize">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ComboBox MinWidth="250" SelectedIndex="{CompiledBinding TimelineLayerSize.Value}">
+                                    <ComboBoxItem Content="{x:Static lang:SettingsStrings.TimelineLayerSize_Small}" />
+                                    <ComboBoxItem Content="{x:Static lang:SettingsStrings.TimelineLayerSize_Medium}" />
+                                    <ComboBoxItem Content="{x:Static lang:SettingsStrings.TimelineLayerSize_Large}" />
+                                </ComboBox>
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+                    </ctrls:OptionsGroupPanel>
+                </Border>
+
+                <TextBlock Margin="0,16,0,0"
+                           Text="{x:Static lang:SettingsStrings.PropertyEditor}"
+                           Theme="{StaticResource BodyStrongTextBlockStyle}" />
+
+                <Border Classes="options-group">
+                    <ctrls:OptionsGroupPanel>
+                        <ctrls:OptionsDisplayItem Description="{x:Static lang:SettingsStrings.EnablePointerLockInProperty_Description}" Header="{x:Static lang:SettingsStrings.EnablePointerLockInProperty}" local:SettingsSyncRow.Keys="Editor.EnablePointerLockInProperty">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ToggleSwitch Classes="left"
+                                              IsChecked="{CompiledBinding EnablePointerLockInProperty.Value}"
+                                              Theme="{StaticResource CompactToggleSwitchStyle}" />
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+                    </ctrls:OptionsGroupPanel>
+                </Border>
+
+                <TextBlock Margin="0,16,0,0"
+                           Text="{x:Static lang:Strings.Project}"
+                           Theme="{StaticResource BodyStrongTextBlockStyle}" />
+
+                <Border Classes="options-group">
+                    <ctrls:OptionsGroupPanel>
+                        <ctrls:OptionsDisplayItem Description="{x:Static lang:SettingsStrings.DefaultProjectDirectory_Description}" Header="{x:Static lang:SettingsStrings.DefaultProjectDirectory}">
+                            <ctrls:OptionsDisplayItem.DescriptionLine>
+                                <TextBlock Foreground="{DynamicResource SystemFillColorCautionBrush}"
+                                           IsVisible="{CompiledBinding IsDefaultProjectDirectoryMissing.Value}"
+                                           Text="{x:Static lang:SettingsStrings.DefaultProjectDirectory_NotFound}"
+                                           TextWrapping="Wrap" />
+                            </ctrls:OptionsDisplayItem.DescriptionLine>
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <TextBox MinWidth="250"
+                                         MaxWidth="350"
+                                         VerticalAlignment="Center"
+                                         AutomationProperties.Name="{x:Static lang:SettingsStrings.DefaultProjectDirectory}"
+                                         PlaceholderText="{x:Static lang:SettingsStrings.DefaultProjectDirectory_LastUsed}"
+                                         Text="{CompiledBinding DefaultProjectDirectory.Value, Mode=TwoWay}">
+                                    <TextBox.InnerRightContent>
+                                        <Button AutomationProperties.Name="{x:Static lang:Strings.Browse}"
+                                                Click="BrowseDefaultProjectDirectory_Click"
+                                                ToolTip.Tip="{x:Static lang:Strings.Browse}"
+                                                Theme="{StaticResource TransparentButton}">
+                                            <icons:FluentIcon Icon="FolderOpen" />
+                                        </Button>
+                                    </TextBox.InnerRightContent>
+                                </TextBox>
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+
+                        <ctrls:OptionsDisplayItem Description="{x:Static lang:SettingsStrings.AutoUnloadIdleProject_Description}" Header="{x:Static lang:SettingsStrings.AutoUnloadIdleProject}" local:SettingsSyncRow.Keys="Editor.AutoUnloadIdleProject">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ToggleSwitch Classes="left"
+                                              IsChecked="{CompiledBinding AutoUnloadIdleProject.Value, Mode=TwoWay}"
+                                              Theme="{StaticResource CompactToggleSwitchStyle}" />
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+
+                        <ctrls:OptionsDisplayItem Description="{x:Static lang:SettingsStrings.IdleUnloadTimeoutMinutes_Description}"
+                                                  Header="{x:Static lang:SettingsStrings.IdleUnloadTimeoutMinutes}"
+                                                  IsEnabled="{CompiledBinding AutoUnloadIdleProject.Value}"
+                                                  local:SettingsSyncRow.Keys="Editor.IdleUnloadTimeoutMinutes">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <NumericUpDown MinWidth="250"
+                                               FormatString="F0"
+                                               Minimum="1"
+                                               Value="{Binding IdleUnloadTimeoutMinutes.Value, Mode=TwoWay}" />
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+                    </ctrls:OptionsGroupPanel>
+                </Border>
+
+                <TextBlock Margin="0,16,0,0"
+                           Text="{x:Static lang:SettingsStrings.SharedMediaFolders}"
+                           Theme="{StaticResource BodyStrongTextBlockStyle}"
+                           local:SettingsSyncRow.ThisEnvironmentOnly="True" />
+                <SelectableTextBlock Margin="0,0,0,4"
+                                     Text="{x:Static lang:SettingsStrings.SharedMediaFolders_Description}"
+                                     Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                     TextWrapping="Wrap"
+                                     local:SettingsSyncRow.ThisEnvironmentOnly="True" />
+
+                <Border Classes="options-group" local:SettingsSyncRow.ThisEnvironmentOnly="True">
+                    <ctrls:OptionsGroupPanel>
+                        <ItemsControl x:Name="SharedMediaFolderList"
+                                      Grid.IsSharedSizeScope="True"
+                                      ItemsSource="{Binding SharedMediaFolderRows}">
