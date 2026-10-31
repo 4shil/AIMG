@@ -1,0 +1,178 @@
+<UserControl x:Class="Beutl.Pages.SettingsPages.InformationPage"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctrls="using:Beutl.Controls"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:local="using:Beutl.Pages.SettingsPages"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             xmlns:viewModel="using:Beutl.ViewModels.SettingsPages"
+             d:DesignHeight="700"
+             d:DesignWidth="800"
+             x:CompileBindings="True"
+             x:DataType="viewModel:InformationPageViewModel"
+             mc:Ignorable="d">
+    <ScrollViewer Padding="18">
+        <StackPanel Margin="10,0"
+                    VerticalAlignment="Stretch"
+                    Orientation="Vertical"
+                    Spacing="4">
+            <Grid Margin="0,0,0,16" ColumnDefinitions="Auto,*,Auto">
+                <Image Width="78"
+                       Height="78"
+                       RenderOptions.BitmapInterpolationMode="HighQuality"
+                       Source="{DynamicResource AppIconImage}" />
+
+                <!--  The button stays at the bottom, and below the selector's row while that shows.  -->
+                <DockPanel Grid.Column="2">
+                    <Border Height="{Binding #ScopeRow.Bounds.Height}"
+                            DockPanel.Dock="Top"
+                            IsVisible="{Binding #ScopeSelector.IsVisible}" />
+                    <!--  This PC's build, which is not what another environment runs.  -->
+                    <Button VerticalAlignment="Bottom"
+                            local:SettingsSyncRow.ThisEnvironmentOnly="True"
+                            Click="CopyVersion_Click"
+                            Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                            Theme="{StaticResource TransparentButton}">
+                        <StackPanel Orientation="Horizontal" Spacing="4">
+                            <icons:FluentIcon Icon="Copy" />
+                            <TextBlock Text="{x:Static lang:SettingsStrings.CopyVersionInfo}" Theme="{StaticResource CaptionTextBlockStyle}" />
+                        </StackPanel>
+                    </Button>
+                </DockPanel>
+
+                <StackPanel Grid.Column="1"
+                            Margin="12,0"
+                            VerticalAlignment="Center"
+                            Spacing="0">
+                    <TextBlock Text="AIMG" Theme="{StaticResource TitleTextBlockStyle}" />
+
+                    <TextBlock Text="AI Motion Graphics" Theme="{StaticResource BodyTextBlockStyle}" />
+
+                    <TextBlock Text="{Binding CurrentVersion}" Theme="{StaticResource BodyTextBlockStyle}" />
+
+                    <TextBlock Margin="0,8,0,0"
+                               TextWrapping="Wrap"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               Text="AIMG is based on the open-source Beutl project."
+                               Theme="{StaticResource CaptionTextBlockStyle}" />
+
+                    <TextBlock Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               Text="{Binding BuildMetadata}"
+                               Theme="{StaticResource CaptionTextBlockStyle}" />
+                </StackPanel>
+
+                <!--  This page has no title, so where its edits go has a row as high as the other pages' title row: right of the name, which the left margin keeps clear, and above the button.  -->
+                <Panel x:Name="ScopeRow"
+                       Grid.Column="1"
+                       Grid.ColumnSpan="2"
+                       Margin="108,0,0,0"
+                       VerticalAlignment="Top"
+                       IsVisible="{Binding #ScopeSelector.IsVisible}">
+                    <!--  Not shown: a line of a page title, which gives the row a title row's height.  -->
+                    <TextBlock Margin="0,8"
+                               AutomationProperties.AccessibilityView="Raw"
+                               IsHitTestVisible="False"
+                               Opacity="0"
+                               Text=" "
+                               Theme="{StaticResource SimpleLargeBreadcrumbBarTextBlock}" />
+                    <local:SettingsSyncScopeSelector x:Name="ScopeSelector" />
+                </Panel>
+            </Grid>
+
+            <Border Classes="options-group">
+                <ctrls:OptionsGroupPanel>
+                    <ctrls:OptionsDisplayItem Description="{x:Static lang:SettingsStrings.AutoDownloadUpdates_Description}"
+                                              Header="{x:Static lang:SettingsStrings.AutoDownloadUpdates}"
+                                              IsVisible="{Binding CanDownloadUpdatesAutomatically}"
+                                              local:SettingsSyncRow.Keys="Update.AutoDownload">
+                        <ctrls:OptionsDisplayItem.Icon>
+                            <icons:FluentIcon Icon="ArrowDownload" />
+                        </ctrls:OptionsDisplayItem.Icon>
+                        <ctrls:OptionsDisplayItem.ActionButton>
+                            <ToggleSwitch AutomationProperties.Name="{x:Static lang:SettingsStrings.AutoDownloadUpdates}"
+                                          Classes="left"
+                                          IsChecked="{Binding AutoDownloadUpdates.Value}"
+                                          Theme="{StaticResource CompactToggleSwitchStyle}" />
+                        </ctrls:OptionsDisplayItem.ActionButton>
+                    </ctrls:OptionsDisplayItem>
+
+                    <ctrls:OptionsDisplayItem Expands="True"
+                                              Header="{x:Static lang:SettingsStrings.Links}"
+                                              Icon="Link"
+                                              IsExpanded="True">
+                        <ctrls:OptionsDisplayItem.Content>
+                            <Grid Margin="32,16" ColumnDefinitions="*,*">
+                                <StackPanel>
+                                    <HyperlinkButton Content="{x:Static lang:SettingsStrings.SourceCode}" NavigateUri="{Binding GitRepositoryUrl}" />
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="1">
+                                    <HyperlinkButton Content="{x:Static lang:SettingsStrings.License}" NavigateUri="{Binding LicenseUrl}" />
+                                    <HyperlinkButton Content="{x:Static lang:SettingsStrings.ThirdPartyLicenses}" NavigateUri="{Binding ThirdPartyNoticesUrl}" />
+                                </StackPanel>
+                            </Grid>
+                        </ctrls:OptionsDisplayItem.Content>
+                    </ctrls:OptionsDisplayItem>
+                    <ctrls:OptionsDisplayItem Expands="True"
+                                              Header="{x:Static lang:SettingsStrings.DeviceInformation}"
+                                              IsExpanded="True">
+                        <ctrls:OptionsDisplayItem.Icon>
+                            <icons:FluentIcon Icon="Desktop" />
+                        </ctrls:OptionsDisplayItem.Icon>
+                        <ctrls:OptionsDisplayItem.Content>
+                            <ctrls:OptionsGroupPanel Margin="32,16">
+                                <ctrls:OptionsGroupPanel.Styles>
+                                    <Style Selector="TextBlock,SelectableTextBlock">
+                                        <Setter Property="Margin" Value="16,8" />
+                                    </Style>
+                                </ctrls:OptionsGroupPanel.Styles>
+                                <Grid ColumnDefinitions="*,*">
+                                    <TextBlock Text="{x:Static lang:SettingsStrings.VulkanVersion}" />
+                                    <SelectableTextBlock Grid.Column="1" Text="{Binding VulkanVersion.Value}" />
+                                </Grid>
+                                <Grid ColumnDefinitions="*,*">
+                                    <TextBlock Text="{x:Static lang:SettingsStrings.SelectedGpu}" />
+                                    <SelectableTextBlock Grid.Column="1" Text="{Binding SelectedGpu.Value}" />
+                                </Grid>
+                                <Grid ColumnDefinitions="*,*">
+                                    <TextBlock Text="{x:Static lang:SettingsStrings.AvailableMemory}" />
+                                    <SelectableTextBlock Grid.Column="1" Text="{Binding AvailableMemory.Value}" />
+                                </Grid>
+                                <Grid RowDefinitions="Auto,Auto">
+                                    <TextBlock Text="{x:Static lang:SettingsStrings.AvailableGPUs}" />
+                                    <ItemsControl Grid.Row="1"
+                                                  Margin="16,0"
+                                                  ItemsSource="{Binding AvailableGpus.Value}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <SelectableTextBlock FontFamily="Cascadia Code,Consolas,Menlo,Monospace" Text="{Binding}" />
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </Grid>
+                                <Grid RowDefinitions="Auto,Auto">
+                                    <TextBlock Text="{x:Static lang:SettingsStrings.EnabledExtensions}" />
+                                    <ItemsControl Grid.Row="1"
+                                                  Margin="16,0"
+                                                  ItemsSource="{Binding EnabledExtensions.Value}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <SelectableTextBlock FontFamily="Cascadia Code,Consolas,Menlo,Monospace"
+                                                                     FontSize="11"
+                                                                     Text="{Binding}" />
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </Grid>
+                            </ctrls:OptionsGroupPanel>
+                        </ctrls:OptionsDisplayItem.Content>
+                    </ctrls:OptionsDisplayItem>
+                </ctrls:OptionsGroupPanel>
+            </Border>
+
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

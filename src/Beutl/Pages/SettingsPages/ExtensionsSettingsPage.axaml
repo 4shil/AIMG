@@ -1,0 +1,133 @@
+<UserControl x:Class="Beutl.Pages.SettingsPages.ExtensionsSettingsPage"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:config="using:Beutl.Configuration"
+             xmlns:ctrls="using:Beutl.Controls"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:local="using:Beutl.Pages.SettingsPages"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:pe="using:Beutl.Controls.PropertyEditors"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             xmlns:vm="using:Beutl.ViewModels.SettingsPages"
+             x:Name="root"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             x:DataType="vm:ExtensionsSettingsPageViewModel"
+             mc:Ignorable="d">
+    <Grid Margin="18" RowDefinitions="Auto,*">
+
+        <!--  The title, and at its row's right end where an edit made on this page goes while settings sync is on.  -->
+        <Grid ColumnDefinitions="Auto,*">
+            <TextBlock Margin="10,8"
+                       Text="{x:Static lang:Strings.Extensions}"
+                       Theme="{StaticResource SimpleLargeBreadcrumbBarTextBlock}" />
+            <local:SettingsSyncScopeSelector Grid.Column="1" Margin="0,0,10,0" />
+        </Grid>
+
+        <ScrollViewer Grid.Row="1">
+            <StackPanel Margin="10,16,10,0"
+                        VerticalAlignment="Stretch"
+                        Orientation="Vertical"
+                        Spacing="4">
+                <Border Classes="options-group">
+                    <ctrls:OptionsGroupPanel>
+                        <ctrls:OptionsDisplayItem Description="{x:Static lang:SettingsStrings.ExtensionUpdates_Description}"
+                                                  Header="{x:Static lang:SettingsStrings.ExtensionUpdates}"
+                                                  local:SettingsSyncRow.Keys="Update.ExtensionUpdates">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ComboBox AutomationProperties.Name="{x:Static lang:SettingsStrings.ExtensionUpdates}"
+                                          SelectedValue="{Binding ExtensionUpdates.Value, Mode=TwoWay}"
+                                          SelectedValueBinding="{ReflectionBinding Tag}">
+                                    <ComboBoxItem Content="{x:Static lang:SettingsStrings.ExtensionUpdates_NotifyOnly}" Tag="{x:Static config:ExtensionUpdateMode.NotifyOnly}" />
+                                    <ComboBoxItem Content="{x:Static lang:SettingsStrings.ExtensionUpdates_WithAppUpdate}" Tag="{x:Static config:ExtensionUpdateMode.WithAppUpdate}" />
+                                    <ComboBoxItem Content="{x:Static lang:SettingsStrings.ExtensionUpdates_Always}" Tag="{x:Static config:ExtensionUpdateMode.Always}" />
+                                </ComboBox>
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+                        <ctrls:OptionsDisplayItem Header="{x:Static lang:SettingsStrings.Editor_Extension_Priority}"
+                                                  Navigates="True"
+                                                  NavigationCommand="{Binding NavigateToEditorPriority}">
+                            <ctrls:OptionsDisplayItem.Icon>
+                                <icons:FluentIcon Icon="TabDesktop" />
+                            </ctrls:OptionsDisplayItem.Icon>
+
+                        </ctrls:OptionsDisplayItem>
+                        <ctrls:OptionsDisplayItem Header="{x:Static lang:SettingsStrings.DecoderPriority}"
+                                                  Navigates="True"
+                                                  NavigationCommand="{Binding NavigateToDecoderPriority}" />
+
+                        <ctrls:OptionsDisplayItem Expands="True" Header="{x:Static lang:SettingsStrings.ExtensionsSettings}">
+                            <ctrls:OptionsDisplayItem.Styles>
+                                <Style Selector="ctrls|OptionsDisplayItem /template/ ContentPresenter#ExpandedContentPresenter">
+                                    <Setter Property="Background" Value="Transparent" />
+                                </Style>
+                            </ctrls:OptionsDisplayItem.Styles>
+                            <ctrls:OptionsDisplayItem.Icon>
+                                <icons:FluentIcon Icon="Settings" />
+                            </ctrls:OptionsDisplayItem.Icon>
+
+                            <ctrls:OptionsDisplayItem.Content>
+                                <ItemsControl Margin="-12,0,-12,-12" ItemsSource="{Binding Extensions}">
+                                    <ItemsControl.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <ctrls:OptionsGroupPanel />
+                                        </ItemsPanelTemplate>
+                                    </ItemsControl.ItemsPanel>
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <ctrls:OptionsDisplayItem Background="Transparent"
+                                                                      Header="{Binding DisplayName}"
+                                                                      Navigates="True"
+                                                                      NavigationCommand="{Binding #root.DataContext.NavigateToExtensionSettings}"
+                                                                      NavigationCommandParameter="{Binding}" />
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ctrls:OptionsDisplayItem.Content>
+                        </ctrls:OptionsDisplayItem>
+                    </ctrls:OptionsGroupPanel>
+                </Border>
+
+                <!--  The builds an agent or a developer loaded from their build folders, which load at every start until removed (#5431).  -->
+                <StackPanel Margin="0,16,0,0"
+                            IsVisible="{Binding HasDevelopmentBuilds.Value}"
+                            Spacing="2"
+                            local:SettingsSyncRow.ThisEnvironmentOnly="True">
+                    <TextBlock Text="{x:Static lang:ExtensionsStrings.DevelopmentBuilds}" Theme="{StaticResource BodyStrongTextBlockStyle}" />
+                    <TextBlock Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               Text="{x:Static lang:ExtensionsStrings.DevelopmentBuilds_Description}"
+                               TextWrapping="Wrap"
+                               Theme="{StaticResource CaptionTextBlockStyle}" />
+                </StackPanel>
+                <Border Classes="options-group"
+                        IsVisible="{Binding HasDevelopmentBuilds.Value}"
+                        local:SettingsSyncRow.ThisEnvironmentOnly="True">
+                    <ItemsControl x:Name="DevelopmentBuildList" ItemsSource="{Binding DevelopmentBuilds}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <ctrls:OptionsGroupPanel />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:DevelopmentBuildViewModel">
+                                <ctrls:OptionsDisplayItem Description="{Binding Folder}" Header="{Binding Name}">
+                                    <ctrls:OptionsDisplayItem.Icon>
+                                        <icons:FluentIcon Icon="Wrench" />
+                                    </ctrls:OptionsDisplayItem.Icon>
+                                    <ctrls:OptionsDisplayItem.ActionButton>
+                                        <Button VerticalAlignment="Center"
+                                                Command="{Binding Remove}"
+                                                Content="{x:Static lang:Strings.Remove}" />
+                                    </ctrls:OptionsDisplayItem.ActionButton>
+                                </ctrls:OptionsDisplayItem>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </Border>
+
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</UserControl>
