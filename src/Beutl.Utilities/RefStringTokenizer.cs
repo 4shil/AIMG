@@ -1,0 +1,224 @@
+﻿using System.Globalization;
+using System.Numerics;
+
+namespace Beutl.Utilities;
+
+public ref struct RefStringTokenizer
+{
+    private readonly ReadOnlySpan<char> _s;
+    private readonly int _length;
+    private readonly char _separator;
+    private readonly string _exceptionMessage;
+    private readonly IFormatProvider _formatProvider;
+    private int _index;
+    private int _tokenIndex;
+    private int _tokenLength;
+
+    public RefStringTokenizer(ReadOnlySpan<char> s, IFormatProvider formatProvider, string exceptionMessage = "")
+        : this(s, TokenizerHelper.GetSeparatorFromFormatProvider(formatProvider), exceptionMessage)
+    {
+        _formatProvider = formatProvider;
+    }
+
+    public RefStringTokenizer(ReadOnlySpan<char> s, char separator = TokenizerHelper.DefaultSeparatorChar, string exceptionMessage = "")
+    {
+        _s = s;
+        _length = s.Length;
+        _separator = separator;
+        _exceptionMessage = exceptionMessage;
+        _formatProvider = CultureInfo.InvariantCulture;
+        _index = 0;
+        _tokenIndex = -1;
+        _tokenLength = 0;
+
+        while (_index < _length && char.IsWhiteSpace(_s[_index]))
+        {
+            _index++;
+        }
+    }
+
+    public readonly void Dispose()
+    {
+        if (_index != _length)
+        {
+            throw GetFormatException();
+        }
+    }
+
+    public bool TryReadInt32(out int result, char? separator = null)
+        => TryReadNumber(out result, NumberStyles.Integer, separator);
+
+    public int ReadInt32(char? separator = null)
+    {
+        if (!TryReadInt32(out int result, separator))
+        {
+            throw GetFormatException();
+        }
+
+        return result;
+    }
+
+    public bool TryReadDouble(out double result, char? separator = null)
+        => TryReadNumber(out result, NumberStyles.Float, separator);
+
+    public double ReadDouble(char? separator = null)
+    {
+        if (!TryReadDouble(out double result, separator))
+        {
+            throw GetFormatException();
+        }
+
+        return result;
+    }
+
+    public bool TryReadSingle(out float result, char? separator = null)
+        => TryReadNumber(out result, NumberStyles.Float, separator);
+
+    public float ReadSingle(char? separator = null)
+    {
+        if (!TryReadSingle(out float result, separator))
+        {
+            throw GetFormatException();
+        }
+
+        return result;
+    }
+
+    private bool TryReadNumber<T>(out T result, NumberStyles style, char? separator)
+        where T : struct, INumberBase<T>, IMinMaxValue<T>
+    {
+        if (!TryReadString(out ReadOnlySpan<char> stringResult, separator))
+        {
+            result = default;
+            return false;
+        }
+
+        if (stringResult.Equals("max", StringComparison.OrdinalIgnoreCase))
+        {
+            result = T.MaxValue;
+            return true;
+        }
+
+        if (stringResult.Equals("min", StringComparison.OrdinalIgnoreCase))
+        {
+            result = T.MinValue;
+            return true;
+        }
+
+        return T.TryParse(stringResult, style, _formatProvider, out result);
+    }
+
+    public bool TryReadString(out ReadOnlySpan<char> result, char? separator = null)
+    {
+        bool success = TryReadToken(separator ?? _separator);
+
+        if (success)
+        {
+            result = _s.Slice(_tokenIndex, _tokenLength);
+        }
+        else
+        {
+            result = default;
+        }
+
+        return success;
+    }
+
+    public ReadOnlySpan<char> ReadString(char? separator = null)
+    {
+        if (!TryReadString(out ReadOnlySpan<char> result, separator))
+        {
+            throw GetFormatException();
+        }
+
+        return result;
+    }
+
+    private bool TryReadToken(char separator)
+    {
+        _tokenIndex = -1;
+
+        if (_index >= _length)
+        {
+            return false;
+        }
+
+        int index = _index;
+        int length = 0;
+
+        while (_index < _length)
+        {
+            char c = _s[_index];
+
+            if (char.IsWhiteSpace(c) || c == separator)
+            {
+                break;
+            }
+
+            _index++;
+            length++;
+        }
+
+        SkipToNextToken(separator);
+
+        _tokenIndex = index;
+        _tokenLength = length;
+
+        if (_tokenLength < 1)
+        {
+            throw GetFormatException();
+        }
+
+        return true;
+    }
+
+    private void SkipToNextToken(char separator)
+    {
+        if (_index >= _length)
+        {
+            return;
+        }
+
+        char c = _s[_index];
+
+        if (c != separator && !char.IsWhiteSpace(c))
+        {
+            throw GetFormatException();
+        }
+
+        int length = 0;
+
+        while (_index < _length)
+        {
+            c = _s[_index];
+
+            if (c == separator)
+            {
+                length++;
+                _index++;
+
+                if (length > 1)
+                {
+                    throw GetFormatException();
+                }
+            }
+            else
+            {
+                if (!char.IsWhiteSpace(c))
+                {
+                    break;
+                }
+
+                _index++;
+            }
+        }
+
+        if (length > 0 && _index >= _length)
+        {
+            throw GetFormatException();
+        }
+    }
+
+    private readonly FormatException GetFormatException() =>
+        _exceptionMessage != null ? new FormatException(_exceptionMessage) : new FormatException();
+}
