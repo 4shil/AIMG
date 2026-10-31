@@ -1,0 +1,466 @@
+﻿using System.Collections.Specialized;
+using Avalonia.Threading;
+using Beutl.AgentHost;
+using Beutl.Agents;
+using Beutl.AgentToolkit.Rendering;
+using Beutl.Api;
+using Beutl.Api.Clients;
+using Beutl.Api.Objects;
+using Beutl.Api.Services;
+using Beutl.Configuration;
+using Beutl.Editor;
+using Beutl.Editor.Components.AgentTab;
+using Beutl.Editor.Components.Helpers;
+using Beutl.Editor.VersionControl;
+using Beutl.Logging;
+using Beutl.Media;
+using Beutl.Media.Decoding;
+using Beutl.Models;
+using Beutl.PreviewStreaming;
+using Beutl.ProjectSystem;
+using Beutl.RemoteControl;
+using Beutl.Utilities;
+using Beutl.ViewModels.Dialogs;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+
+namespace Beutl.Services;
+
+// Creating projects from templates on behalf of phones (#50).
+internal interface IRemoteProjectCreator
+{
+    Task<IReadOnlyList<RemoteProjectTemplate>> ListTemplatesAsync(CancellationToken cancellationToken);
+
+    // Creates and opens the project on the current window, and returns the new project file's full path.
+    Task<string> CreateProjectAsync(string templateId, string? name, CancellationToken cancellationToken);
+}
+
+// Lists the hosted repositories of the signed-in desktop account that are not cloned on the host yet (#5563).
+internal interface IRemoteHostedRepositorySource
+{
+    Task<IReadOnlyList<RemoteHostedRepository>> ListHostedRepositoriesAsync(CancellationToken cancellationToken);
+
+    Task<IReadOnlyList<RemoteHostedRepository>> ListHostedRepositoriesAsync(AuthenticatedUser? expectedUser,
+        CancellationToken cancellationToken)
+        => ListHostedRepositoriesAsync(cancellationToken);
+}
+
+// The app's project list for phones: the recent projects of the start screen, the projects loaded in any window, the
+// agent runtime's turns and threads, and the thumbnails; the projects phones open, loaded in the background of the
+// current window; and the Agent tab hosts of the windows, which run what phones do to threads.
+internal sealed class AppRemoteProjectSources
+    : IRemoteProjectSources, IRemoteProjectLoader, IRemoteProjectCreator, IRemoteHostedRepositorySource,
+        IRemoteHostedRepositoryLoader, IRemoteFileOfferSource, IRemoteExportHost, IRemoteThreadSource, IRemoteAgentHosts,
+        IRemoteSceneSource, IDisposable
+{
+    private static readonly ILogger s_logger = Log.CreateLogger<AppRemoteProjectSources>();
+    private const int MaxRetainedExports = 20;
+    private const int MaxRunningExports = 2;
+    private static readonly TimeSpan ExportRetention = TimeSpan.FromHours(24);
+    private readonly BeutlApplication _app;
+    private readonly ViewConfig _view;
+    private readonly AgentRuntimeManager _agents;
+    private readonly LoadedProjects _ledger;
+    private readonly SceneRenderServices _renderServices;
+    private readonly EditorConfig _editorConfig;
+    private readonly BeutlApiApplication _api;
+    private readonly GlobalConfiguration _configuration;
+    private readonly IServiceProvider? _appServices;
+    private readonly Func<string, bool> _directoryExists;
+    private readonly SemaphoreSlim _projectCreation = new(1, 1);
+    private readonly SemaphoreSlim _hostedClone = new(1, 1);
+    private readonly object _hostedClonesGate = new();
+    // Repositories cloned for a phone, kept until their projects are listed, so overlapping opens reuse one clone.
+    private readonly Dictionary<Guid, string> _hostedClones = [];
+    private readonly object _exportsGate = new();
+    private readonly Dictionary<string, ExportEntry> _exports = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _activeOffers = new(StringComparer.Ordinal);
+    private long _exportAuthorityEpoch;
+    private readonly HashSet<string> _pendingExportDeletes = new(OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase
+        : StringComparer.Ordinal);
+
+    // renderServices: what phones' scenes are rendered with, as the preview renders: the app's decoders, and its editor
+    // and proxy settings. The fonts are those of the scene's project instead, which only its session has.
+    public AppRemoteProjectSources(BeutlApplication app, ViewConfig view, AgentRuntimeManager agents, LoadedProjects ledger,
+        SceneRenderServices renderServices, EditorConfig editorConfig, BeutlApiApplication api,
+        GlobalConfiguration configuration, IServiceProvider? appServices = null,
+        Func<string, bool>? directoryExists = null)
+    {
+        _directoryExists = directoryExists ?? Directory.Exists;
+        _renderServices = renderServices;
+        _editorConfig = editorConfig;
+        _app = app;
+        _ledger = ledger;
+        _view = view;
+        _agents = agents;
+        _api = api;
+        _configuration = configuration;
+        _appServices = appServices;
+        _view.RecentProjects.CollectionChanged += OnListChanged;
+        _app.Projects.CollectionChanged += OnProjectsChanged;
+        _agents.ThreadActivityChanged += OnThreadActivityChanged;
+        _agents.ThreadsChanged += OnProjectChanged;
+        _ledger.ThumbnailSaved += OnProjectChanged;
+    }
+
+    public event Action<string?>? Changed;
+
+    public event Action<Project>? ProjectUnloaded;
+
+    // Test seam: exports with these encoders instead of the registered ones.
+    internal EncoderRegistration? Encoders { get; init; }
+
+    public Task<IReadOnlyList<string>> GetRecentProjectsAsync()
+        => OnUIThreadAsync<IReadOnlyList<string>>(() => [.. _view.RecentProjects]);
+
+    public Task<IReadOnlyList<string>> GetOpenProjectsAsync()
+        => OnUIThreadAsync<IReadOnlyList<string>>(() =>
+            [.. _app.Projects.Select(project => project.Uri is { IsFile: true } uri ? uri.LocalPath : null).OfType<string>()]);
+
+    public IReadOnlyList<AgentThreadActivity> GetActiveThreads() => _agents.GetActiveThreads();
+
+    public Task<IReadOnlyList<AgentThreadMetadata>> ListThreadsAsync(string projectFile, CancellationToken cancellationToken)
+        => _agents.ListThreadsAsync(projectFile, cancellationToken);
+
+    public string GetThumbnailPath(string projectFile) => ProjectThumbnailService.GetPath(projectFile);
+
+    public async Task<IReadOnlyList<RemoteProjectTemplate>> ListTemplatesAsync(CancellationToken cancellationToken)
+    {
+        var templates = ProjectTemplateItem.CreateBuiltIn()
+            .Select(template => ToRemoteTemplate(template, isUserTemplate: false))
+            .ToList();
+        IReadOnlyList<ProjectTemplateItem> userTemplates =
+            await ProjectTemplateLibrary.CreateDefault().LoadAsync(cancellationToken).ConfigureAwait(false);
+        templates.AddRange(userTemplates.Select(template => ToRemoteTemplate(template, isUserTemplate: true)));
+        return templates;
+    }
+
+    public Task<string> CreateProjectAsync(string templateId, string? name, CancellationToken cancellationToken)
+        => Dispatcher.UIThread.InvokeAsync(async () =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // Told at once when there is no window, without waiting for the disk.
+            _ = ProjectHost();
+            await _projectCreation.WaitAsync(cancellationToken);
+            try
+            {
+                ProjectTemplateItem? template = ProjectTemplateItem.CreateBuiltIn()
+                    .FirstOrDefault(item => item.Id == templateId);
+                if (template is null)
+                {
+                    IReadOnlyList<ProjectTemplateItem> userTemplates =
+                        await ProjectTemplateLibrary.CreateDefault().LoadAsync(cancellationToken);
+                    template = userTemplates.FirstOrDefault(item => item.Id == templateId)
+                        ?? throw new RemoteRpcException(RemoteErrorCodes.InvalidParams, "The project template is not available.");
+                }
+
+                // Default-name selection and creation run together here, so overlapping nameless requests pick
+                // distinct folders instead of racing for the same ProjectN.
+                string location = CreateNewProjectViewModel.GetDefaultLocation(_configuration);
+                string projectName;
+                if (string.IsNullOrWhiteSpace(name))
+                {
+                    projectName = await NewDocumentValidation.AskDiskAsync(
+                        () => NewDocumentValidation.UniqueName(location, "Project", _directoryExists, cancellationToken),
+                        cancellationToken);
+                }
+                else
+                {
+                    projectName = name.Trim();
+                    if (projectName.Length > 120 || projectName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                        throw new RemoteRpcException(RemoteErrorCodes.InvalidParams, "The project name is not valid.");
+                    if (await NewDocumentValidation.AskDiskAsync(
+                            () => _directoryExists(Path.Combine(location, projectName)), cancellationToken))
+                        throw new RemoteRpcException(RemoteErrorCodes.InvalidParams,
+                            "A project folder with that name already exists.");
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                // The window the request began with can have closed while the UI thread was free.
+                ProjectService projects = ProjectHost();
+                Project? project = template.IsUserTemplate
+                    ? await projects.CreateProjectFromTemplate(template.PackagePath!, projectName, location, beforeOpening: null)
+                    : await projects.CreateProject(
+                        template.Width, template.Height, FrameRateText.Parse(template.FrameRate)!.Value,
+                        template.SampleRate, projectName, location, beforeOpening: null, template.ChannelLayout);
+                if (project?.Uri is not { IsFile: true } uri)
+                    throw new RemoteRpcException(RemoteErrorCodes.InternalError, "Beutl could not create the project.");
+                return uri.LocalPath;
+            }
+            finally
+            {
+                _projectCreation.Release();
+            }
+        });
+
+    // The projects of the current window, which a project a phone creates goes to.
+    private ProjectService ProjectHost()
+    {
+        if (_ledger.Current is not { } window || !window.Services.Any())
+            throw new RemoteRpcException(RemoteErrorCodes.ProjectHostUnavailable, "Beutl has no window to create a project in.");
+        return window.Services.First().Projects;
+    }
+
+    private static RemoteProjectTemplate ToRemoteTemplate(ProjectTemplateItem template, bool isUserTemplate)
+        => new(template.Id, template.Name, template.Width, template.Height, template.FrameRate, isUserTemplate,
+            template.FrameLabel);
+
+    public async Task<IReadOnlyList<RemoteHostedRepository>> ListHostedRepositoriesAsync(CancellationToken cancellationToken)
+        => await ListHostedRepositoriesAsync(_api.AuthenticatedUser.Value, cancellationToken).ConfigureAwait(false);
+
+    public async Task<IReadOnlyList<RemoteHostedRepository>> ListHostedRepositoriesAsync(AuthenticatedUser? expectedUser,
+        CancellationToken cancellationToken)
+    {
+        if (!ReferenceEquals(expectedUser, _api.AuthenticatedUser.Value))
+            throw new RemoteRpcException(RemoteErrorCodes.InvalidParams,
+                "The desktop account changed. Reconnect to this desktop.");
+        if (expectedUser is not { } user)
+            return [];
+        HostedGitRepositoryService service = _api.GetResource<HostedGitRepositoryService>();
+        IReadOnlyList<GitRepositorySummary> repositories;
+        try
+        {
+            repositories = await service.ListAsync(cancellationToken, user).ConfigureAwait(false);
+        }
+        catch (HostedGitApiException ex)
+        {
+            throw new RemoteRpcException(RemoteErrorCodes.InternalError, ex.Message);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (!ExceptionHelpers.ContainsFatalFailure(ex))
+        {
+            throw new RemoteRpcException(RemoteErrorCodes.InternalError, ex.Message);
+        }
+
+        string[] paths = await OnUIThreadAsync(() => _view.RecentProjects.Distinct(StringComparer.Ordinal).ToArray());
+        var locator = new LocalRepositoryLocator(new GitInstallationLocator(_configuration.VersionControlConfig));
+        SharedMediaFolderService? sharedMediaFolders = _appServices?.GetService<SharedMediaFolderService>();
+        Task<Dictionary<string, Guid>> localTask =
+            locator.FindProjectRepositoriesAsync(paths, repositories, cancellationToken);
+        Task<HashSet<Guid>> sharedMediaTask = sharedMediaFolders is null
+            ? Task.FromResult(new HashSet<Guid>())
+            : SharedMediaHostedRepositories.FindLocalAsync(sharedMediaFolders.Current, repositories, cancellationToken);
+        await Task.WhenAll(localTask, sharedMediaTask).ConfigureAwait(false);
+        Dictionary<string, Guid> local = localTask.Result;
+        var cloned = local.Values.ToHashSet();
+        cloned.UnionWith(sharedMediaTask.Result);
+        var listedPaths = paths.Select(NormalizePath).ToHashSet(PathComparer);
+        lock (_hostedClonesGate)
+        {
+            foreach (Guid stale in _hostedClones.Where(pair => !File.Exists(pair.Value)).Select(pair => pair.Key).ToArray())
+                _hostedClones.Remove(stale);
+            // Keep cached clones for reuse, but only hide a repository once its project is in the recent list; a
+            // clone whose load failed stays selectable so the phone can retry.
+            cloned.UnionWith(_hostedClones
+                .Where(pair => listedPaths.Contains(NormalizePath(pair.Value)))
+                .Select(pair => pair.Key));
+        }
+        return repositories
+            .Where(repository => Guid.TryParseExact(repository.Id, "D", out Guid id)
+                && id != Guid.Empty && !cloned.Contains(id)
+                && !SharedMediaHostedRepositories.IsMedia(repository))
+            .OrderByDescending(repository => repository.UpdatedAt)
+            .Select(repository => new RemoteHostedRepository(repository.Id, repository.Name, repository.UpdatedAt))
+            .ToArray();
+    }
+
+    public async Task<string> CloneHostedRepositoryAsync(string repositoryId, CancellationToken cancellationToken)
+        => await CloneHostedRepositoryAsync(repositoryId, _api.AuthenticatedUser.Value, cancellationToken).ConfigureAwait(false);
+
+    public async Task<string> CloneHostedRepositoryAsync(string repositoryId, AuthenticatedUser? expectedUser,
+        CancellationToken cancellationToken)
+    {
+        if (!Guid.TryParseExact(repositoryId, "D", out Guid id) || id == Guid.Empty)
+            throw new RemoteRpcException(RemoteErrorCodes.InvalidParams, "The hosted repository ID is not valid.");
+        if (expectedUser is null)
+            throw new RemoteRpcException(RemoteErrorCodes.InvalidParams,
+                "Hosted repositories need an account. AIMG does not offer sign-in.");
+        if (!ReferenceEquals(expectedUser, _api.AuthenticatedUser.Value))
+            throw new RemoteRpcException(RemoteErrorCodes.InvalidParams,
+                "The desktop account changed. Reconnect to this desktop.");
+        AuthenticatedUser user = expectedUser;
+
+        HostedGitRepositoryService service = _api.GetResource<HostedGitRepositoryService>();
+        await _hostedClone.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            IReadOnlyList<GitRepositorySummary> repositories;
+            try
+            {
+                repositories = await service.ListAsync(cancellationToken, user).ConfigureAwait(false);
+            }
+            catch (HostedGitApiException ex)
+            {
+                throw HostedCloneError(ex);
+            }
+            GitRepositorySummary repository = repositories.FirstOrDefault(item =>
+                    Guid.TryParseExact(item.Id, "D", out Guid itemId) && itemId == id)
+                ?? throw new RemoteRpcException(RemoteErrorCodes.InvalidParams, "The hosted repository is not available.");
+
+            if (TryGetHostedClone(id, out string remembered))
+            {
+                var rememberedInstallation = new GitInstallationLocator(_configuration.VersionControlConfig);
+                var rememberedLocator = new LocalRepositoryLocator(rememberedInstallation, _api);
+                if (await rememberedLocator.FindProjectAsync([remembered], id, cancellationToken).ConfigureAwait(false)
+                    is { } verified)
+                {
+                    return verified;
+                }
+                ForgetHostedClone(id);
+            }
+
+            string[] paths = await OnUIThreadAsync(() => _view.RecentProjects.Distinct(StringComparer.Ordinal).ToArray());
+            var installation = new GitInstallationLocator(_configuration.VersionControlConfig);
+            var locator = new LocalRepositoryLocator(installation, _api);
+            if (await locator.FindProjectAsync(paths, id, cancellationToken).ConfigureAwait(false) is { } existing)
+            {
+                return existing;
+            }
+
+            string parent = await OnUIThreadAsync(() => CreateNewProjectViewModel.GetDefaultLocation(_configuration));
+            try
+            {
+                Directory.CreateDirectory(parent);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The phone shows this message, which names no path of the desktop.
+                s_logger.LogWarning(ex, "Could not create the folder for a hosted clone at {Directory}.", parent);
+                throw new RemoteRpcException(RemoteErrorCodes.InternalError,
+                    "The default project location is not available. Change it in Beutl's settings on the desktop.");
+            }
+            string folder = RepositoryFolderName(repository.Name);
+            string candidate = folder;
+            for (int number = 2; Directory.Exists(Path.Combine(parent, candidate)) || File.Exists(Path.Combine(parent, candidate));
+                 number++)
+            {
+                candidate = $"{folder}-{number}";
+            }
+            string destination = Path.Combine(parent, candidate);
+            await Task.Run(() => GitRepositoryCloner.CheckDestination(destination), cancellationToken).ConfigureAwait(false);
+            var cloner = new GitRepositoryCloner(installation);
+            bool cloned = false;
+            void Cleanup()
+            {
+                if (!cloned)
+                    return;
+                try
+                {
+                    // Git marks object files read-only on Windows, which blocks deleting the checkout first.
+                    var options = new EnumerationOptions
+                    {
+                        RecurseSubdirectories = true,
+                        AttributesToSkip = FileAttributes.ReparsePoint,
+                    };
+                    foreach (string file in Directory.EnumerateFiles(destination, "*", options))
+                    {
+                        FileAttributes attributes = File.GetAttributes(file);
+                        if (attributes.HasFlag(FileAttributes.ReadOnly))
+                            File.SetAttributes(file, attributes & ~FileAttributes.ReadOnly);
+                    }
+                    Directory.Delete(destination, recursive: true);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    s_logger.LogWarning(ex, "Could not remove a failed hosted clone at {Directory}.", destination);
+                }
+            }
+
+            try
+            {
+                return await HostedGitRepositoryConnection.ConfigureAsync(service, user, repository,
+                    async (remote, token) =>
+                    {
+                        await cloner.CloneAsync(remote, destination, revision: null, progress: null, token)
+                            .ConfigureAwait(false);
+                        cloned = true;
+                        // Validate the checkout inside the credential setup so a no-project or cancelled discovery
+                        // revokes the temporary write token too.
+                        string[] files = await Task.Run(
+                            () => GitRepositoryCloner.FindProjectFiles(destination, token).ToArray(),
+                            token).ConfigureAwait(false);
+                        if (files.Length == 0)
+                            throw new RemoteRpcException(RemoteErrorCodes.InvalidParams,
+                                "The hosted repository has no Beutl project.");
+                        string projectFile = files.FirstOrDefault(file => string.Equals(
+                            Path.GetFileNameWithoutExtension(file), repository.Name,
+                            StringComparison.OrdinalIgnoreCase)) ?? files[0];
+                        // Remember the checkout inside the token setup so a failure here also revokes the temporary
+                        // write token before the checkout is removed. Listing it waits until the load succeeds.
+                        RememberHostedClone(id, projectFile);
+                        return projectFile;
+                    }, cancellationToken).ConfigureAwait(false);
+            }
+            catch (HostedGitApiException ex)
+            {
+                Cleanup();
+                throw HostedCloneError(ex);
+            }
+            catch (GitOperationException ex)
+            {
+                Cleanup();
+                throw new RemoteRpcException(RemoteErrorCodes.InternalError, ex.Message);
+            }
+            catch (InvalidOperationException ex)
+            {
+                Cleanup();
+                throw new RemoteRpcException(RemoteErrorCodes.InternalError, ex.Message);
+            }
+            catch
+            {
+                Cleanup();
+                throw;
+            }
+        }
+        finally
+        {
+            _hostedClone.Release();
+        }
+    }
+
+    private static string RepositoryFolderName(string name)
+    {
+        string sanitized = PortableFileName.RemoveInvalidCharacters(name).Trim().TrimEnd('.');
+        if (sanitized.Length == 0)
+            return "Repository";
+        return PortableFileName.IsWindowsReservedName(sanitized) ? $"_{sanitized}" : sanitized;
+    }
+
+    private bool TryGetHostedClone(Guid id, out string projectFile)
+    {
+        lock (_hostedClonesGate)
+        {
+            if (_hostedClones.TryGetValue(id, out projectFile!))
+            {
+                if (File.Exists(projectFile))
+                    return true;
+                _hostedClones.Remove(id);
+            }
+        }
+        projectFile = string.Empty;
+        return false;
+    }
+
+    private void ForgetHostedClone(Guid id)
+    {
+        lock (_hostedClonesGate)
+        {
+            _hostedClones.Remove(id);
+        }
+    }
+
+    private void RememberHostedClone(Guid id, string projectFile)
+    {
+        lock (_hostedClonesGate)
+            _hostedClones[id] = projectFile;
+    }
+
+    public Task IncludeProjectAsync(string projectFile, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return OnUIThreadAsync(() =>
+        {
