@@ -1,0 +1,215 @@
+﻿using Beutl.Editor.VersionControl;
+using Beutl.Services;
+
+namespace Beutl.Services;
+
+internal partial class VersionControlCoordinator
+{
+    private Task<bool> RunBranchCycleAsync(
+        string branchName,
+        bool create,
+        CancellationToken cancellationToken)
+    {
+        return RunProjectTransitionCycleAsync(
+            async transition =>
+            {
+                Project project = GetOpenProject();
+                string projectFile = GetProjectFile(project);
+                IProjectVersionControlBackend ownedService = GetTrackedBackend();
+                return await ExecuteExclusiveOnUiThreadAsync(
+                    ownedService,
+                    async service =>
+                    {
+                        if (create)
+                        {
+                            return await CreateBranchAtCheckedOutCommitAsync(
+                                service,
+                                branchName,
+                                cancellationToken);
+                        }
+
+                        return await SwitchToBranchAsync(
+                            service,
+                            branchName,
+                            project,
+                            projectFile,
+                            transition,
+                            cancellationToken);
+                    },
+                    cancellationToken);
+            },
+            cancellationToken);
+    }
+
+    private async Task<bool> SwitchToBranchAsync(
+        IProjectVersionControlTransaction service,
+        string branchName,
+        Project project,
+        string projectFile,
+        ProjectService.ProjectTransitionScope transition,
+        CancellationToken cancellationToken)
+    {
+        if (!await SwitchTargetExistsAsync(
+                service,
+                branchName,
+                cancellationToken))
+        {
+            return false;
+        }
+
+        if (!EnsureNoOtherProjectInWorktree())
+        {
+            return false;
+        }
+
+        WorkspaceStatus status = await service.GetStatusAsync(cancellationToken);
+        if (!EnsureRepositoryIsNotConflicted(status))
+        {
+            return false;
+        }
+
+        if (string.Equals(status.Branch, branchName, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (!await ConfirmSwitchBranchAsync(branchName, cancellationToken))
+        {
+            return false;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        // Held until the project is closed, for the reason given in RestoreWithinTransactionAsync.
+        using IDisposable editorSuspension = SuspendEditorsBehindActivity(ProjectLifecycleActivity.SwitchingBranch);
+        if (!await TrySaveOpenProjectAsync(project, CancellationToken.None))
+        {
+            PublishNotification(() =>
+                _notifications.ShowError(
+                    Strings.VersionControl,
+                    MessageStrings.OperationFailed));
+            return false;
+        }
+
+        status = await service.GetStatusAsync(CancellationToken.None);
+        if (!EnsureRepositoryIsNotConflicted(status))
+        {
+            return false;
+        }
+
+        CheckedOutBranchTip? originalTip = await GetTipAfterSafetySnapshotAsync(
+            service,
+            status,
+            SwitchSafetySnapshotMessage,
+            "The branch ref changed while the switch safety snapshot was committed.");
+        if (originalTip is null)
+        {
+            return false;
+        }
+
+        if (!await SwitchTargetExistsAsync(
+                service,
+                branchName,
+                CancellationToken.None))
+        {
+            return false;
+        }
+
+        // Prefetched for the reason given in RestoreWithinTransactionAsync.
+        await service.PrefetchBranchLfsObjectsAsync(branchName, cancellationToken);
+
+        bool projectClosed = false;
+        try
+        {
+            await CloseProjectForOperationAsync(transition, CancellationToken.None);
+            projectClosed = true;
+            await service.SwitchBranchAsync(
+                branchName,
+                CancellationToken.None);
+            await ReopenProjectAsync(transition, projectFile);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            // A failed git switch leaves HEAD where it was; a project the target branch cannot
+            // reopen goes back to the original branch.
+            Exception? recoveryFailure = projectClosed
+                ? (await TryRestoreOriginalStateAsync(
+                    service,
+                    originalTip,
+                    revertCommittedRestore: false,
+                    transition,
+                    projectFile)).Failure
+                : null;
+            return HandleCycleFailure(
+                ex,
+                recoveryFailure,
+                $"branch '{branchName}'",
+                cancellationToken);
+        }
+        finally
+        {
+            FinishInternalTransition();
+        }
+    }
+
+    // Like git switch, a branch that so far exists only on origin can be switched to, which creates
+    // the local branch tracking it. The name still has to match exactly.
+    private static async Task<bool> SwitchTargetExistsAsync(
+        IProjectVersionControlTransaction service,
+        string branchName,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<BranchInfo> branches = await service.GetBranchesAsync(cancellationToken);
+        BranchInfo? target = branches.FirstOrDefault(branch =>
+            string.Equals(branch.Name, branchName, StringComparison.Ordinal));
+        return target is not null
+               && (!target.IsRemote
+                   || await service.CanCreateBranchAsync(branchName, cancellationToken));
+    }
+
+    // Like git switch -c, a new branch starts at the checked-out commit and changes no file. The
+    // project therefore stays open with its unsaved edits and undo history, and nothing needs a
+    // safety snapshot.
+    private async Task<bool> CreateBranchAtCheckedOutCommitAsync(
+        IProjectVersionControlTransaction service,
+        string branchName,
+        CancellationToken cancellationToken)
+    {
+        if (!await service.CanCreateBranchAsync(branchName, cancellationToken))
+        {
+            // A silent refusal would leave the user wondering why nothing happened. The backend answers
+            // an invalid name and a clash with an existing branch alike, so the warning names both.
+            PublishNotification(() =>
+                _notifications.ShowWarning(
+                    Strings.VersionControl,
+                    string.Format(Strings.VersionControl_BranchNameUnavailableFormat, branchName)));
+            return false;
+        }
+
+        WorkspaceStatus status = await service.GetStatusAsync(cancellationToken);
+        if (!EnsureRepositoryIsNotConflicted(status))
+        {
+            return false;
+        }
+
+        CheckedOutBranchTip tip = await service.GetCheckedOutBranchTipAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        // The new branch becomes the checked-out one, so a pull or recovery still awaiting confirmation
+        // no longer describes the branch it would change. A switch cancels those when it closes the
+        // project; creating a branch keeps the project open, so it cancels them here.
+        AdvanceProjectServiceEpoch();
+        try
+        {
+            await service.CreateBranchAsync(branchName, tip.Commit, CancellationToken.None);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            return HandleCycleFailure(
+                ex,
+                recoveryFailure: null,
+                $"branch '{branchName}'",
+                cancellationToken);
+        }
+    }
+}
