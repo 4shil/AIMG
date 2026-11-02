@@ -1,0 +1,233 @@
+<controls:LargeContentDialog x:Class="Beutl.Views.Dialogs.CreateNewProject"
+                            xmlns="https://github.com/avaloniaui"
+                            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                            xmlns:components="using:Beutl.Editor.Components.Converters"
+                            xmlns:controls="using:Beutl.Controls"
+                            xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+                            xmlns:dialogs="using:Beutl.Views.Dialogs"
+                            xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+                            xmlns:lang="using:Beutl.Language"
+                            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                            xmlns:pe="using:Beutl.Controls.PropertyEditors"
+                            xmlns:views="using:Beutl.Views"
+                            xmlns:vm="using:Beutl.ViewModels.Dialogs"
+                            Title="{x:Static lang:Strings.CreateNewProject}"
+                            d:DesignHeight="680"
+                            d:DesignWidth="920"
+                            x:CompileBindings="True"
+                            x:DataType="vm:CreateNewProjectViewModel"
+                            CloseButtonText="{x:Static lang:Strings.Cancel}"
+                            DefaultButton="Primary"
+                            DialogHeight="680"
+                            DialogWidth="920"
+                            IsPrimaryButtonEnabled="{CompiledBinding CanCreate.Value}"
+                            PrimaryButtonText="{x:Static lang:Strings.CreateNew}"
+                            mc:Ignorable="d">
+    <controls:LargeContentDialog.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.ThemeDictionaries>
+                <!-- The well the templates sit in: sunk into the dark dialog, and only a shade off white in the light one. -->
+                <ResourceDictionary x:Key="Default">
+                    <StaticResource x:Key="TemplateWellBackground" ResourceKey="SolidBackgroundFillColorTertiaryBrush" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <StaticResource x:Key="TemplateWellBackground" ResourceKey="SolidBackgroundFillColorSecondaryBrush" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+
+            <!-- The frame carries the selection and the hover, so the item itself draws nothing. -->
+            <ControlTheme x:Key="CardItemTheme" TargetType="ListBoxItem">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Padding" Value="6" />
+                <Setter Property="Template">
+                    <ControlTemplate>
+                        <ContentPresenter Name="PART_ContentPresenter"
+                                          Padding="{TemplateBinding Padding}"
+                                          Background="{TemplateBinding Background}"
+                                          Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}" />
+                    </ControlTemplate>
+                </Setter>
+            </ControlTheme>
+
+            <ItemsPanelTemplate x:Key="ThreeColumns">
+                <UniformGrid Columns="3" />
+            </ItemsPanelTemplate>
+
+            <DataTemplate x:Key="TemplateCard" x:DataType="vm:ProjectTemplateItem">
+                <StackPanel Spacing="6" ToolTip.Tip="{CompiledBinding Name}">
+                    <Panel>
+                        <views:WideFramePanel>
+                            <Border Background="{DynamicResource SubtleFillColorSecondaryBrush}"
+                                    ClipToBounds="True"
+                                    CornerRadius="{DynamicResource ControlCornerRadius}">
+                                <Panel>
+                                    <dialogs:AspectFrameView FrameHeight="{CompiledBinding Height}"
+                                                             FrameWidth="{CompiledBinding Width}"
+                                                             Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                             IsVisible="{CompiledBinding !HasThumbnail}"
+                                                             Label="{CompiledBinding FrameLabel}"
+                                                             Stroke="{DynamicResource ControlStrongStrokeColorDefaultBrush}" />
+                                    <Image RenderOptions.BitmapInterpolationMode="HighQuality"
+                                           Source="{CompiledBinding Thumbnail}"
+                                           Stretch="UniformToFill" />
+                                </Panel>
+                            </Border>
+                        </views:WideFramePanel>
+                        <Border Classes="frame-ring"
+                                CornerRadius="{DynamicResource ControlCornerRadius}"
+                                IsHitTestVisible="False" />
+                        <Border Classes="badge"
+                                IsVisible="{CompiledBinding DockLayout, Converter={x:Static ObjectConverters.IsNotNull}}"
+                                ToolTip.Tip="{x:Static lang:Strings.ProjectTemplate_IncludesDockLayout}">
+                            <icons:FluentIcon FontSize="14" Icon="LayoutColumnThree" />
+                        </Border>
+                        <Button Classes="more"
+                                AutomationProperties.Name="{x:Static lang:Strings.MoreActions}"
+                                ToolTip.Tip="{x:Static lang:Strings.MoreActions}"
+                                IsVisible="{CompiledBinding IsUserTemplate}"
+                                Theme="{StaticResource TransparentButton}">
+                            <icons:FluentIcon FontSize="16" Icon="MoreHorizontal" />
+                            <Button.Flyout>
+                                <MenuFlyout Placement="BottomEdgeAlignedRight">
+                                    <MenuItem Click="RenameTemplate_Click" Header="{x:Static lang:Strings.Rename}" />
+                                    <MenuItem Click="RevealTemplate_Click" Header="{x:Static dialogs:CreateNewProject.RevealHeader}" />
+                                    <Separator />
+                                    <MenuItem Click="DeleteTemplate_Click" Header="{x:Static lang:Strings.Delete}" />
+                                </MenuFlyout>
+                            </Button.Flyout>
+                        </Button>
+                    </Panel>
+                    <StackPanel Margin="2,0" Spacing="1">
+                        <TextBlock Text="{CompiledBinding Name}"
+                                   TextTrimming="CharacterEllipsis"
+                                   TextWrapping="NoWrap" />
+                        <TextBlock FontSize="12"
+                                   Text="{CompiledBinding Summary}"
+                                   TextTrimming="CharacterEllipsis"
+                                   Theme="{StaticResource LabelTextBlockStyle}" />
+                    </StackPanel>
+                </StackPanel>
+            </DataTemplate>
+        </ResourceDictionary>
+    </controls:LargeContentDialog.Resources>
+
+    <controls:LargeContentDialog.Styles>
+        <Style Selector="ListBox.cards">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Margin" Value="-6,0" />
+            <Setter Property="ItemContainerTheme" Value="{StaticResource CardItemTheme}" />
+            <Setter Property="ItemsPanel" Value="{StaticResource ThreeColumns}" />
+            <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
+            <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Disabled" />
+        </Style>
+        <Style Selector="Border.frame-ring">
+            <Setter Property="BorderThickness" Value="2" />
+            <Setter Property="BorderBrush" Value="Transparent" />
+        </Style>
+        <Style Selector="ListBoxItem:pointerover Border.frame-ring">
+            <Setter Property="BorderBrush" Value="{DynamicResource ControlStrongStrokeColorDefaultBrush}" />
+        </Style>
+        <Style Selector="ListBoxItem:selected Border.frame-ring">
+            <Setter Property="BorderBrush" Value="{DynamicResource AccentFillColorDefaultBrush}" />
+        </Style>
+        <Style Selector="Border.badge">
+            <Setter Property="Width" Value="22" />
+            <Setter Property="Height" Value="22" />
+            <Setter Property="Margin" Value="6" />
+            <Setter Property="HorizontalAlignment" Value="Left" />
+            <Setter Property="VerticalAlignment" Value="Top" />
+            <Setter Property="CornerRadius" Value="6" />
+            <Setter Property="Background" Value="{DynamicResource ControlOnImageFillColorDefaultBrush}" />
+        </Style>
+        <Style Selector="Button.more">
+            <Setter Property="Width" Value="28" />
+            <Setter Property="Height" Value="28" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Margin" Value="4" />
+            <Setter Property="HorizontalAlignment" Value="Right" />
+            <Setter Property="VerticalAlignment" Value="Top" />
+            <Setter Property="Background" Value="{DynamicResource ControlOnImageFillColorDefaultBrush}" />
+            <Setter Property="Opacity" Value="0" />
+        </Style>
+        <Style Selector="ListBoxItem:pointerover Button.more, Button.more:flyout-open, Button.more:focus-visible">
+            <Setter Property="Opacity" Value="1" />
+        </Style>
+        <Style Selector="TextBlock.section">
+            <Setter Property="Margin" Value="2,0,0,2" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+        </Style>
+        <Style Selector="TextBlock.field">
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <!-- The units sit in the frame rate and sample rate boxes, before the drop-down glyph. -->
+        <Style Selector="ComboBox.fps /template/ TextBox#PART_EditableTextBox">
+            <Setter Property="InnerRightContent">
+                <Template>
+                    <TextBlock Margin="0,0,2,0"
+                               VerticalAlignment="Center"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               Text="fps" />
+                </Template>
+            </Setter>
+        </Style>
+        <Style Selector="ComboBox.hz /template/ TextBox#PART_EditableTextBox">
+            <Setter Property="InnerRightContent">
+                <Template>
+                    <TextBlock Margin="0,0,2,0"
+                               VerticalAlignment="Center"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               Text="Hz" />
+                </Template>
+            </Setter>
+        </Style>
+    </controls:LargeContentDialog.Styles>
+
+    <controls:LargeContentDialog.FooterContent>
+        <CheckBox Content="{x:Static lang:Strings.VersionControl_TrackHistory}"
+                  IsChecked="{CompiledBinding TrackHistory.Value, Mode=TwoWay}"
+                  IsVisible="{CompiledBinding IsGitAvailable.Value}" />
+    </controls:LargeContentDialog.FooterContent>
+
+    <Grid ColumnDefinitions="*,340" ColumnSpacing="24">
+        <!-- Templates -->
+        <Grid RowDefinitions="Auto,*" RowSpacing="10">
+            <Grid ColumnDefinitions="*,Auto">
+                <TextBlock VerticalAlignment="Center"
+                           Text="{x:Static lang:Strings.Templates}"
+                           Theme="{StaticResource BodyStrongTextBlockStyle}" />
+                <TextBox Grid.Column="1"
+                         Width="210"
+                         KeyDown="SearchBox_KeyDown"
+                         PlaceholderText="{x:Static lang:Strings.Search}"
+                         Text="{CompiledBinding SearchText.Value, Mode=TwoWay}">
+                    <TextBox.InnerLeftContent>
+                        <icons:FluentIcon Margin="10,0,0,0"
+                                          VerticalAlignment="Center"
+                                          FontSize="16"
+                                          Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                          Icon="Search" />
+                    </TextBox.InnerLeftContent>
+                </TextBox>
+            </Grid>
+
+            <Border x:Name="TemplateWell"
+                    Grid.Row="1"
+                    Background="{DynamicResource TemplateWellBackground}"
+                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="{DynamicResource ControlCornerRadius}">
+                <ScrollViewer x:Name="TemplateScroller"
+                              Padding="12"
+                              HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel Spacing="8">
+                        <TextBlock Classes="section"
+                                   IsVisible="{CompiledBinding ShowsUserSection.Value}"
+                                   Text="{x:Static lang:Strings.ProjectTemplates_Mine}" />
+                        <!-- A deleted template can be put back until the dialog closes. -->
+                        <Border x:Name="TemplateDeletedBar"
+                                Padding="12,4,4,4"
+                                BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
