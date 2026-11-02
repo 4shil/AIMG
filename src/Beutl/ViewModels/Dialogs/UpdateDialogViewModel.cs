@@ -1,0 +1,494 @@
+﻿using System.IO.Compression;
+using System.Security.Cryptography;
+using Beutl.Api;
+using Beutl.Api.Clients;
+using Beutl.Api.Services;
+using Beutl.Configuration;
+using Beutl.Logging;
+using Beutl.Services;
+using Beutl.Utilities;
+using Microsoft.Extensions.Logging;
+using NuGet.Versioning;
+using Reactive.Bindings;
+
+namespace Beutl.ViewModels.Dialogs;
+
+public enum AppUpdatePhase
+{
+    Preparing,
+    Ready,
+    Completed,
+    Failed,
+    Canceled,
+    Installing,
+}
+
+public class UpdateDialogViewModel
+{
+    private readonly UpdateConfig _configuration;
+    // Null in a test, which can neither prepare the extensions nor install.
+    private readonly AppRuntime? _runtime;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly ILogger _logger = Log.CreateLogger<UpdateDialogViewModel>();
+    private readonly FlatpakUpdater? _flatpak;
+    private readonly TaskCompletionSource? _flatpakInstallRequested;
+    private readonly HttpClient? _httpClient;
+    private readonly Func<Task<AssetMetadataJson?>> _loadMetadata;
+    private readonly Func<bool> _claimUpdateFolders;
+    private readonly Func<string, CancellationToken, Task<int>>? _prepareExtensions;
+    private readonly TimeProvider _timeProvider;
+    private readonly ReactivePropertySlim<int> _preparedExtensionCount = new();
+    private Task? _startTask;
+    private string? _downloadFile;
+    private bool _isInstalling;
+    private bool _installationStarted;
+    private bool _installOnQuit;
+
+    // The update belongs to no window: it takes every one of them with it when it installs.
+    internal UpdateDialogViewModel(AppUpdateResponse update, UpdateConfig configuration, AppRuntime? runtime = null)
+        : this(update, configuration, FlatpakUpdater.IsRunning)
+    {
+        _runtime = runtime;
+        if (runtime is not null)
+        {
+            _prepareExtensions = async (version, token) =>
+            {
+                if (!NuGetVersion.TryParse(version, out var host)) return 0;
+                var manager = runtime.ApiApplication.GetResource<PackageManager>();
+                var result = await manager.StageExtensionUpdatesAsync(host, appUpdate: true, token);
+                return result.Staged;
+            };
+        }
+    }
+
+    // Test seam: the app passes neither flatpak nor httpClient and uses the defaults.
+    internal UpdateDialogViewModel(AppUpdateResponse update, UpdateConfig configuration, bool isFlatpak,
+        FlatpakUpdater? flatpak = null, HttpClient? httpClient = null,
+        Func<Task<AssetMetadataJson?>>? loadMetadata = null, Func<bool>? claimUpdateFolders = null,
+        Func<string, CancellationToken, Task<int>>? prepareExtensions = null, TimeProvider? timeProvider = null)
+    {
+        _configuration = configuration;
+        Update = update;
+        _flatpakInstallRequested = isFlatpak ? new(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+        _flatpak = flatpak;
+        _httpClient = httpClient;
+        _loadMetadata = loadMetadata ?? BeutlApiApplication.LoadMetadata;
+        _claimUpdateFolders = claimUpdateFolders ?? UpdateFolders.Claim;
+        _prepareExtensions = prepareExtensions;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        ExtensionUpdateSummary = _preparedExtensionCount.CombineLatest(
+            _configuration.ExtensionUpdates.GetObservable(), (_, _) => IncludedExtensions);
+        PrimaryButtonText = new(isFlatpak ? ExtensionsStrings.Install : MessageStrings.UpdateAction_RestartAndUpdate);
+    }
+
+    public AppUpdateResponse Update { get; set; }
+
+    public ReactiveProperty<string> ProgressText { get; } = new();
+
+    public IObservable<string?> ExtensionUpdateSummary { get; }
+
+    internal string? IncludedExtensions =>
+        _preparedExtensionCount.Value > 0 && _configuration.ShouldUpdateExtensions(true)
+            ? string.Format(MessageStrings.ExtensionUpdatesIncluded, _preparedExtensionCount.Value)
+            : null;
+
+    public ReactiveProperty<double> ProgressValue { get; } = new();
+
+    public ReactiveProperty<double> ProgressMax { get; } = new();
+
+    public ReactiveProperty<bool> IsIndeterminate { get; } = new();
+
+    public ReactiveProperty<bool> IsPrimaryButtonEnabled { get; } = new();
+
+    internal bool IsFlatpak => _flatpakInstallRequested != null;
+    // Test seam: tests await the started update.
+    internal Task? UpdateTask => _startTask;
+
+    // Where the update can be installed by hand when installing it from here keeps failing.
+    public Uri? ReleaseUri => Uri.TryCreate(Update.Url, UriKind.Absolute, out Uri? uri) && uri.Scheme == Uri.UriSchemeHttps
+        ? uri
+        : null;
+
+    public string VersionText => $"Beutl {BeutlApplication.Version} → {Update.LatestVersion}";
+
+    public ReactiveProperty<string> PrimaryButtonText { get; }
+
+    public ReactiveProperty<string> CloseButtonText { get; } = new(Strings.Cancel);
+
+    public ReactiveProperty<string> SecondaryButtonText { get; } = new(MessageStrings.UpdateAction_RunInBackground);
+
+    public ReactiveProperty<bool> IsSecondaryButtonEnabled { get; } = new(true);
+
+    public ReactivePropertySlim<AppUpdatePhase> Phase { get; } = new(AppUpdatePhase.Preparing);
+
+    // From 0 to 1 while a download of known size runs, and null otherwise.
+    public ReactivePropertySlim<double?> DownloadProgress { get; } = new();
+
+    // Canceled when the update is abandoned, so whatever still offers it can go away.
+    internal CancellationToken CancellationToken => _cts.Token;
+
+    // Set when the download or the preparation failed, so the user can try again without restarting Beutl.
+    public ReactiveProperty<bool> IsRetryVisible { get; } = new();
+
+    public async Task HandlePrimaryButtonClick()
+    {
+        if (_isInstalling || _installationStarted || _cts.IsCancellationRequested)
+            return;
+
+        if (_flatpakInstallRequested != null)
+        {
+            if (Phase.Value == AppUpdatePhase.Ready)
+                _flatpakInstallRequested.TrySetResult();
+            return;
+        }
+
+        _isInstalling = true;
+        IsPrimaryButtonEnabled.Value = false;
+        try
+        {
+            if (await CreateInstallerLaunchAsync(relaunch: true) is { } startInstaller)
+            {
+                _installationStarted = await InstallAndExitAsync(startInstaller);
+            }
+        }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        {
+            ProgressText.Value = MessageStrings.Canceled;
+        }
+        catch (Exception e)
+        {
+            _logger.LogError(e, "Failed to handle primary button click");
+            ProgressText.Value = DescribeFailure(MessageStrings.OperationFailed, e);
+        }
+        finally
+        {
+            _isInstalling = false;
+            IsPrimaryButtonEnabled.Value = !_installationStarted && !_cts.IsCancellationRequested;
+        }
+    }
+
+    private async Task<bool> InstallAndExitAsync(Action startInstaller)
+    {
+        _cts.Token.ThrowIfCancellationRequested();
+        if (_runtime is null)
+            throw new InvalidOperationException(MessageStrings.OperationFailed);
+
+        if (!await _runtime.ExitForUpdateAsync(() =>
+            {
+                _cts.Token.ThrowIfCancellationRequested();
+                startInstaller();
+                return true;
+            }))
+        {
+            ProgressText.Value = _runtime.WasExitDeclined ? MessageStrings.Canceled : MessageStrings.OperationFailed;
+            return false;
+        }
+
+        return true;
+    }
+
+    // Makes the prepared update install when Beutl quits. The application is left closed afterwards,
+    // since the user was leaving anyway. False when that is impossible; ProgressText says why.
+    public async Task<bool> ScheduleInstallOnQuitAsync()
+    {
+        if (IsFlatpak || Phase.Value != AppUpdatePhase.Ready
+            || _isInstalling || _installationStarted || _installOnQuit || _cts.IsCancellationRequested)
+            return false;
+
+        // Both ways of installing write the same update script, so they must not overlap.
+        _isInstalling = true;
+        try
+        {
+            if (await CreateInstallerLaunchAsync(relaunch: false) is not { } startInstaller)
+                return false;
+
+            // The update can be canceled while the script is written.
+            if (_cts.IsCancellationRequested)
+                return false;
+
+            if (_runtime is null)
+            {
+                ProgressText.Value = MessageStrings.OperationFailed;
+                return false;
+            }
+
+            _runtime.SetUpdateOnQuit(startInstaller);
+            _installOnQuit = true;
+            ProgressText.Value = MessageStrings.UpdateWillInstallOnQuit;
+            IsSecondaryButtonEnabled.Value = false;
+            CloseButtonText.Value = Strings.Close;
+            return true;
+        }
+        catch (Exception e)
+        {
+            _logger.LogError(e, "Failed to schedule the update for when Beutl quits");
+            ProgressText.Value = DescribeFailure(MessageStrings.OperationFailed, e);
+            return false;
+        }
+        finally
+        {
+            _isInstalling = false;
+        }
+    }
+
+    // How to start the installer for this platform, or null with the reason in ProgressText.
+    private async Task<Action?> CreateInstallerLaunchAsync(bool relaunch)
+    {
+        if (await _loadMetadata() is not { } metadata)
+        {
+            ProgressText.Value = MessageStrings.FailedToLoadMetadata;
+            return null;
+        }
+
+        if (OperatingSystem.IsLinux()) return await CreateLinuxInstallerLaunchAsync(metadata, relaunch);
+        ProcessStartInfo? startInfo = OperatingSystem.IsMacOS() ? await CreateMacInstallerStartInfoAsync(metadata, relaunch)
+            : OperatingSystem.IsWindows() ? CreateWindowsInstallerStartInfo(metadata, relaunch) : null;
+        return startInfo == null ? null : () => StartInstaller(startInfo);
+    }
+
+    private static void StartInstaller(ProcessStartInfo startInfo)
+    {
+        using Process process = Process.Start(startInfo)
+            ?? throw new InvalidOperationException(MessageStrings.OperationFailed);
+    }
+
+    private ProcessStartInfo? CreateWindowsInstallerStartInfo(AssetMetadataJson metadata, bool relaunch)
+    {
+        if (metadata.Type != "installer") return null;
+
+        if (_downloadFile == null)
+        {
+            ProgressText.Value = MessageStrings.DownloadFailed;
+            return null;
+        }
+
+        // /SILENT skips the wizard and still shows the progress and any error. beutl-setup.iss waits for
+        // /BeutlPid to exit before it replaces the files, and starts Beutl again for /BeutlRelaunch=1.
+        return new ProcessStartInfo(_downloadFile)
+        {
+            UseShellExecute = true,
+            Verb = "open",
+            Arguments = $"/SILENT /BeutlPid={Environment.ProcessId}{(relaunch ? " /BeutlRelaunch=1" : "")}",
+        };
+    }
+
+    private async Task<Action?> CreateLinuxInstallerLaunchAsync(AssetMetadataJson metadata, bool relaunch)
+    {
+        if (metadata.Type == "debian")
+        {
+            if (_downloadFile is not { } package)
+            {
+                ProgressText.Value = MessageStrings.DownloadFailed;
+                return null;
+            }
+
+            var debianTerminal = FindTerminal(DebianPackageInstaller.Command, DebianPackageInstaller.GetManualCommand(package));
+            return debianTerminal == null ? null : () => DebianPackageInstaller.Start(package, debianTerminal, StartInstaller);
+        }
+
+        if (metadata.Type != "zip") return null;
+        if (await WriteUpdateScriptAsync("update.sh", "Beutl.Resources.linux-update.sh") is not { } scriptPath)
+        {
+            return null;
+        }
+
+        var directory = UpdateFolders.ZipStagingDirectory;
+        var target = AppContext.BaseDirectory;
+        string executable = relaunch ? $" \"{Path.Combine(AppContext.BaseDirectory, "Beutl")}\"" : "";
+        string command = $"chmod +x \"{scriptPath}\" && \"{scriptPath}\" \"{directory}\" \"{target}\" Beutl{executable}";
+        var terminal = FindTerminal(["bash", "-c", command], command);
+        return terminal == null ? null : () => StartInstaller(terminal);
+    }
+
+    private ProcessStartInfo? FindTerminal(IReadOnlyList<string> arguments, string manualCommand)
+    {
+        if (TerminalLauncher.CreateStartInfo(arguments) is { } terminal) return terminal;
+        _logger.LogWarning("No terminal emulator was found for the update command: {Command}", manualCommand);
+        ProgressText.Value = string.Format(MessageStrings.TerminalNotFound, manualCommand);
+        return null;
+    }
+
+    private async Task<ProcessStartInfo?> CreateMacInstallerStartInfoAsync(AssetMetadataJson metadata, bool relaunch)
+    {
+        // Only the signed app updates in place; the unsigned macOS zips are no longer published.
+        if (metadata.Type != "app") return null;
+
+        if (await WriteUpdateScriptAsync("update.sh", "Beutl.Resources.osx-update.sh") is not { } scriptPath)
+        {
+            return null;
+        }
+
+        // The update unpacks to Beutl.app in the staging folder and replaces the bundle the application runs from.
+        var directory = Path.Combine(UpdateFolders.UpdateStagingRoot, "Beutl.app");
+        var target = Path.GetFullPath("../../", AppContext.BaseDirectory);
+
+        var psi = new ProcessStartInfo("bash")
+        {
+            UseShellExecute = true,
+            Verb = "open",
+            ArgumentList =
+            {
+                scriptPath,
+                directory,
+                target,
+                "Beutl",
+            }
+        };
+        if (relaunch) psi.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Beutl"));
+        return psi;
+    }
+
+    public void Start()
+    {
+        _startTask ??= Task.Run(async () =>
+        {
+            _logger.LogInformation("Starting update process");
+            AppUpdatePhase result;
+            try
+            {
+                result = await PrepareUpdateAsync();
+                if (result == AppUpdatePhase.Ready)
+                    await PrepareExtensionUpdatesAsync();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to prepare the update");
+                ProgressText.Value = DescribeFailure(MessageStrings.OperationFailed, ex);
+                result = AppUpdatePhase.Failed;
+            }
+
+            if (_cts.IsCancellationRequested)
+            {
+                Phase.Value = AppUpdatePhase.Canceled;
+                return;
+            }
+
+            switch (result)
+            {
+                case AppUpdatePhase.Failed:
+                    IsRetryVisible.Value = true;
+                    CloseButtonText.Value = Strings.Close;
+                    IsSecondaryButtonEnabled.Value = false;
+                    break;
+                case AppUpdatePhase.Completed:
+                    IsSecondaryButtonEnabled.Value = false;
+                    break;
+                case AppUpdatePhase.Ready:
+                    SecondaryButtonText.Value = MessageStrings.UpdateAction_UpdateOnQuit;
+                    IsPrimaryButtonEnabled.Value = true;
+                    break;
+            }
+
+            Phase.Value = result;
+        });
+    }
+
+    private async Task PrepareExtensionUpdatesAsync()
+    {
+        if (_prepareExtensions == null || !_configuration.ShouldUpdateExtensions(true)) return;
+        string previous = ProgressText.Value;
+        ProgressText.Value = MessageStrings.PreparingExtensionUpdates;
+        IsIndeterminate.Value = true;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30), _timeProvider);
+        using var preparation = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, deadline.Token);
+        try
+        {
+            _preparedExtensionCount.Value = await PrepareAsync(preparation.Token).WaitAsync(preparation.Token);
+        }
+        catch (OperationCanceledException) when (preparation.IsCancellationRequested)
+        {
+            // The deadline cancels only the extensions. Canceling the app update still withdraws it.
+        }
+        finally
+        {
+            IsIndeterminate.Value = false;
+            ProgressText.Value = _cts.IsCancellationRequested ? MessageStrings.Canceled : previous;
+        }
+
+        async Task<int> PrepareAsync(CancellationToken token)
+        {
+            try
+            {
+                return await _prepareExtensions(Update.LatestVersion, token);
+            }
+            catch (Exception ex)
+            {
+                // A source may finish unwinding after the app is ready to install.
+                if (!token.IsCancellationRequested)
+                    _logger.LogWarning(ex, "Could not prepare extension updates alongside Beutl.");
+                return 0;
+            }
+        }
+    }
+
+    public void Retry()
+    {
+        if (!IsRetryVisible.Value || _cts.IsCancellationRequested) return;
+
+        _logger.LogInformation("Retrying update process");
+        IsRetryVisible.Value = false;
+        CloseButtonText.Value = Strings.Cancel;
+        IsSecondaryButtonEnabled.Value = true;
+        Phase.Value = AppUpdatePhase.Preparing;
+        _startTask = null;
+        Start();
+    }
+
+    // Failed when the update could not be prepared; ProgressText says why.
+    private async Task<AppUpdatePhase> PrepareUpdateAsync()
+    {
+        if (IsFlatpak) return await PrepareFlatpakUpdateAsync();
+
+        // Read first, so an update that cannot be prepared here downloads nothing.
+        AssetMetadataJson? metadata = await _loadMetadata();
+        if (metadata == null)
+        {
+            ProgressText.Value = MessageStrings.FailedToLoadMetadata;
+            return AppUpdatePhase.Failed;
+        }
+
+        // Unpacking empties folders that every running Beutl shares, where another Beutl may have its update ready.
+        if (Unpacks(metadata) && !_claimUpdateFolders())
+        {
+            _logger.LogInformation("Another Beutl holds the update folders");
+            ProgressText.Value = MessageStrings.UpdateFoldersInUse;
+            return AppUpdatePhase.Failed;
+        }
+
+        UpdateDownloadCache? cache = UpdateDownloadCache.Open(UpdateFolders.DownloadDirectory);
+        try
+        {
+            _downloadFile = await DownloadFile(cache);
+            if (_downloadFile == null) return AppUpdatePhase.Failed;
+            if (Unpacks(metadata))
+            {
+                return await StageExtractedUpdateAsync(metadata, _downloadFile)
+                    ? AppUpdatePhase.Ready
+                    : AppUpdatePhase.Failed;
+            }
+
+            if (metadata.Type is "installer" or "debian")
+            {
+                // Keep this file available through install-on-quit. Canceling or exiting releases the folder.
+                _cts.Token.Register(cache.Dispose);
+                cache = null;
+                ProgressText.Value = MessageStrings.StartInstaller;
+                // The Windows installer runs without its wizard and starts Beutl again, as the other updates do.
+                if (metadata.Type == "debian")
+                    PrimaryButtonText.Value = MessageStrings.UpdateAction_StartInstaller;
+                return AppUpdatePhase.Ready;
+            }
+
+            ProgressText.Value = MessageStrings.OperationFailed;
+            return AppUpdatePhase.Failed;
+        }
+        finally
+        {
+            cache?.Dispose();
+        }
+    }
+
+    private async Task<AppUpdatePhase> PrepareFlatpakUpdateAsync()
+    {
+        UpdateDownloadCache? cache = null;
+        string? bundle = null;
