@@ -1,0 +1,285 @@
+﻿using System.Diagnostics;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.VisualTree;
+using Beutl.Configuration;
+using Beutl.Controls;
+using Beutl.Editor.Components.VersionControl.Views;
+using Beutl.Editor.VersionControl;
+using Beutl.Language;
+using Beutl.Logging;
+using Beutl.Services;
+using Beutl.Services.PrimitiveImpls;
+using Beutl.Services.WindowCapture;
+using Beutl.Threading;
+using Beutl.ViewModels;
+using Beutl.ViewModels.Dialogs;
+using Beutl.ViewModels.SettingsPages;
+using FluentAvalonia.UI.Controls;
+using FluentAvalonia.UI.Windowing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Reactive.Bindings.Extensions;
+
+namespace Beutl.Views;
+
+public sealed partial class MainView : UserControl, INotificationHost
+{
+    private INotificationService Notifications => (DataContext as MainViewModel)?.Services.GetService<INotificationService>()
+        ?? Beutl.Controls.ControlNotifications.GetOrDefault(this);
+
+    private readonly ILogger<MainView> _logger = Log.CreateLogger<MainView>();
+    private readonly CompositeDisposable _disposables = [];
+    private WindowCommandHandlers? _commandHandlers;
+    private WindowCaptureSession? _captureSession;
+    private readonly SingleFlightAsyncOperation _captureStop = new();
+    private ProjectListViewModel? _projectList;
+
+    // Lets a test lay the title bar out as on macOS on another platform; null follows the platform.
+    internal static bool? UseMacOSTitleBarForTesting { get; set; }
+
+    public MainView()
+    {
+        InitializeComponent();
+        AddHandler(KeyDownEvent, TabSwitcherOverlay.HandleKeyDown, RoutingStrategies.Tunnel);
+        AddHandler(KeyUpEvent, TabSwitcherOverlay.HandleKeyUp, RoutingStrategies.Tunnel, handledEventsToo: true);
+        AddHandler(PointerPressedEvent, OnProjectListOverlayPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
+        AddHandler(KeyDownEvent, OnProjectListOverlayKeyDown, RoutingStrategies.Tunnel);
+
+        ((Avalonia.Controls.Primitives.PopupFlyoutBase)OpenNotificationsButton.Flyout!).Opening += OnNotificationsFlyoutOpening;
+        if (UseMacOSTitleBarForTesting ?? OperatingSystem.IsMacOS())
+        {
+            // The branch button takes its own presses.
+            WindowTitleBarLayout.UseMacOSLayout(
+                this, Titlebar, WindowIcon, MenuBar, NotificationPanel,
+                static e => e.Source is Visual source
+                            && source.FindAncestorOfType<TitleBarBranchView>(includeSelf: true) is not null);
+
+            // Whatever comes first keeps clear of the traffic lights: the sidebar toggle or, while the start screen hides it,
+            // the breadcrumb.
+            TitleBreadcrumbBar.Margin = new(8, 0, 8, 0);
+        }
+    }
+
+    Panel INotificationHost.NotificationPanel => NotificationPanel;
+
+    Panel INotificationHost.HiddenNotificationPanel => HiddenNotificationPanel;
+
+    private void OnNotificationsFlyoutOpening(object? sender, EventArgs e)
+        => WindowTitleBarLayout.KeepEmptyFlyoutClosed(HiddenNotificationPanel, e);
+
+    protected override void OnDataContextChanged(EventArgs e)
+    {
+        base.OnDataContextChanged(e);
+        _disposables.Clear();
+        _commandHandlers = null;
+        // A list this window lets go of is no longer narrowed or limited by it.
+        if (_projectList is not null)
+        {
+            _projectList.WindowWidth.Value = double.PositiveInfinity;
+            _projectList.IsNarrow.Value = false;
+        }
+
+        _projectList = (DataContext as MainViewModel)?.ProjectList;
+        UpdateNarrow();
+        if (DataContext is MainViewModel viewModel)
+        {
+            InitializeCommands(viewModel);
+            MainMenuBuilder.AddMenus(MenuBar, viewModel.MenuItems, _disposables);
+        }
+    }
+
+    private void InitializeCommands(MainViewModel viewModel)
+    {
+        viewModel.VersionControl.RequestIdentityAsync = RequestGitIdentityAsync;
+        _commandHandlers = new WindowCommandHandlers(this, viewModel.Commands, Notifications, viewModel.ToolWindows)
+            .AddTo(_disposables);
+        viewModel.MenuBar.CollectGarbage.Subscribe(RunGcCollect).AddTo(_disposables);
+        viewModel.MenuBar.MonitorKeyModifiers.Subscribe(OpenKeyModifierMonitor).AddTo(_disposables);
+        viewModel.MenuBar.ThrowUnhandledException.Subscribe(ThrowDebugException).AddTo(_disposables);
+        viewModel.MenuBar.StartWindowCapture.Subscribe(StartWindowCapture).AddTo(_disposables);
+        viewModel.MenuBar.StopWindowCapture.Subscribe(StopWindowCapture).AddTo(_disposables);
+    }
+
+    // For a commit in a project of this window, which can end while the user is in another one.
+    private async Task<GitIdentity?> RequestGitIdentityAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var viewModel = new GitIdentityDialogViewModel();
+        var flyout = new VersionControlPickerFlyout();
+        VersionControlIdentityInput? input = await flyout.ShowIdentityAsync(
+            _commandHandlers?.GetVersionControlFlyoutAnchor() ?? this,
+            Strings.VersionControl_IdentityTitle,
+            Strings.VersionControl_IdentityName,
+            Strings.VersionControl_IdentityEmail,
+            viewModel.Name.Value,
+            viewModel.Email.Value,
+            cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (input is not { } identity)
+        {
+            return null;
+        }
+
+        viewModel.Name.Value = identity.Name;
+        viewModel.Email.Value = identity.Email;
+        return viewModel.CreateIdentity();
+    }
+
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property == BoundsProperty)
+            UpdateNarrow();
+    }
+
+    // Tells the list whether the window is too narrow to keep the pane beside the editor. Narrow, the pane spans the
+    // editor's column too, so it opens over the editor and takes no width of its own. Before the first layout the
+    // width is not known yet, and the pane stays as it is.
+    private void UpdateNarrow()
+    {
+        if (_projectList is null || Bounds.Width <= 0)
+            return;
+
+        bool narrow = Bounds.Width < ProjectListViewModel.AutoHideWidth;
+        // The width first: the pane then opens or closes at the width this window gives it.
+        _projectList.WindowWidth.Value = Bounds.Width;
+        _projectList.IsNarrow.Value = narrow;
+        Grid.SetColumnSpan(ProjectListPane, narrow ? 2 : 1);
+        ProjectListPane.Classes.Set("overlay", narrow);
+    }
+
+    // A press anywhere but on the overlay or the toggle closes it; the press goes on to what it was meant for.
+    private void OnProjectListOverlayPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (_projectList is not { IsOverlayOpen.Value: true } list || e.Source is not Visual source)
+            return;
+
+        // The pane's view is no wider than the pane, and holds the grip that resizes it too.
+        if (!Within(ProjectListPane, source) && !Within(ProjectListToggle, source))
+            list.IsOverlayOpen.Value = false;
+
+        static bool Within(Visual? container, Visual source)
+            => container is not null && (container == source || container.IsVisualAncestorOf(source));
+    }
+
+    // Escape closes the topmost thing: while something drawn above the overlay has the focus, such as the command
+    // palette, the key is left to it.
+    private void OnProjectListOverlayKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape
+            && _projectList is { IsOverlayOpen.Value: true } list
+            && !IsAboveProjectListPane(e.Source as Visual))
+        {
+            list.IsOverlayOpen.Value = false;
+            e.Handled = true;
+        }
+    }
+
+    // Whether source lies in a layer of the window's grid drawn above the sidebar pane.
+    private bool IsAboveProjectListPane(Visual? source)
+    {
+        Visual? layer = source;
+        while (layer is not null && layer.GetVisualParent() != ProjectListPane.GetVisualParent())
+            layer = layer.GetVisualParent();
+
+        return layer is not null && layer.ZIndex > ProjectListPane.ZIndex;
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+
+        if (TopLevel.GetTopLevel(this) is { } b)
+        {
+            b.Opened += OnParentWindowOpened;
+        }
+    }
+
+    private async void OnParentWindowOpened(object? sender, EventArgs e)
+    {
+        var topLevel = (TopLevel)sender!;
+        topLevel.Opened -= OnParentWindowOpened;
+        var viewModel = DataContext as MainViewModel;
+        GlobalConfiguration? configuration = viewModel?.Configuration ?? ControlConfiguration.GetConfiguration(topLevel);
+        var cm = viewModel?.ContextCommandManager;
+        cm?.Attach(this, MainViewExtension.Instance);
+
+        if (sender is FAAppWindow cw)
+            WindowTitleBarLayout.ExtendIntoTitleBar(cw, Titlebar, NotificationPanel);
+
+        if (configuration != null && viewModel?.TryBeginStartupNotices() != false)
+        {
+            StartupNotificationService.ShowTelemetryConsent(Notifications, configuration.TelemetryConfig);
+            StartupNotificationService.ShowReleaseNotes(Notifications, configuration.LastStartedVersion, BeutlApplication.Version);
+            await CheckAgentToolkitUpdateAsync();
+        }
+
+        _logger.LogInformation("Window opened.");
+    }
+
+    private async Task CheckAgentToolkitUpdateAsync()
+    {
+        if (DataContext is not MainViewModel viewModel)
+        {
+            return;
+        }
+
+        try
+        {
+            var updater = new ExternalAgentUpdater(viewModel.Configuration.AiAgentConfig);
+            IReadOnlyList<string> agents = await updater.FindAsync();
+            if (agents.Count == 0)
+            {
+                return;
+            }
+
+            Notifications.ShowInformation(
+                SettingsStrings.AiAgents_UpdateAvailable_Title,
+                string.Format(SettingsStrings.AiAgents_UpdateAvailable_Content, ExternalAgentUpdater.JoinNames(agents)),
+                expiration: TimeSpan.FromSeconds(30),
+                actions:
+                [
+                    new(agents.Count > 1 ? SettingsStrings.AiAgents_ExternalUpdateAll : ExtensionsStrings.Update,
+                        () => _ = UpdateExternalAgentsAsync(updater))
+                ]);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Agent toolkit update check failed.");
+        }
+    }
+
+    private async Task UpdateExternalAgentsAsync(ExternalAgentUpdater updater)
+    {
+        try
+        {
+            (string message, bool needsAttention) = await updater.UpdateAsync();
+            if (needsAttention)
+                Notifications.ShowWarning(SettingsStrings.AiAgents_ExternalAgents, message);
+            else
+                Notifications.ShowSuccess(SettingsStrings.AiAgents_ExternalAgents, message);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Agent toolkit update failed.");
+            Notifications.ShowError(SettingsStrings.AiAgents_ExternalAgents, ex.Message);
+        }
+    }
+
+    private void ProjectListToggle_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is MainViewModel viewModel)
+            viewModel.ProjectList.Toggle();
+    }
+
+    private void OpenFeedbackClick(object? sender, RoutedEventArgs e)
+    {
+        // AIMG does not send feedback to the upstream Beutl service. Local logs stay in the AIMG home folder.
+        string logFolder = Path.Combine(BeutlEnvironment.GetHomeDirectoryPath(), "log");
+        Directory.CreateDirectory(logFolder);
+        Process.Start(new ProcessStartInfo(logFolder) { UseShellExecute = true });
+    }
+}
