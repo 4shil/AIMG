@@ -1,0 +1,365 @@
+<UserControl x:Class="Beutl.Views.PlayerView"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:live="using:Beutl.Controls"
+             xmlns:controls="using:Beutl.Controls"
+             xmlns:controlsConverters="using:Beutl.Controls.Converters"
+             xmlns:converters="clr-namespace:Beutl.Converters;assembly=AIMG"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:local="using:Beutl.Views"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:models="using:Beutl.Models"
+             xmlns:pathEditor="using:Beutl.Editor.Components.PathEditorTab.Views"
+             xmlns:pe="using:Beutl.Controls.PropertyEditors"
+             xmlns:scaleConverters="using:Beutl.Editor.Components.Converters"
+             xmlns:usage="using:Beutl.Editor.Components.Helpers"
+             xmlns:vm="using:Beutl.ViewModels"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             x:CompileBindings="True"
+             x:DataType="vm:PlayerViewModel"
+             mc:Ignorable="d">
+    <!--  The dock leaves 2 px below the view, which makes the space under the buttons match the 3 px above them.  -->
+    <Player x:Name="Player"
+            Margin="4,4,4,1"
+            CurrentTime="{Binding CurrentTimeText.Value}"
+            EndButtonCommand="{Binding End}"
+            FrameRate="{Binding FrameRate.Value}"
+            IsPlaying="{Binding IsPlaying.Value, Mode=OneWay}"
+            IsLoopEnabled="{Binding IsLoopEnabled.Value, Mode=TwoWay}"
+            Maximum="{Binding Duration.Value, Converter={x:Static converters:MediaTimeToSecondsConverter.Instance}}"
+            NextButtonCommand="{Binding Next}"
+            PlayButtonCommand="{Binding PlayPause}"
+            PlaybackRateText="{Binding PlaybackRateText.Value}"
+            PreviousButtonCommand="{Binding Previous}"
+            StartButtonCommand="{Binding Start}"
+            TimeDisplayFormat="{Binding TimeDisplayFormat.Value}"
+            Value="{Binding CurrentFrame.Value, Converter={x:Static converters:MediaTimeToSecondsConverter.Instance}}"
+            Duration="{Binding EndTimeText.Value}">
+        <Player.InnerLeftContent>
+            <StackPanel>
+                <StackPanel.Styles>
+                    <Style Selector="RadioButton">
+                        <Setter Property="Theme" Value="{StaticResource LiteNavVerticalRadioButton}" />
+                        <Setter Property="Padding" Value="7,6,5,6" />
+                    </Style>
+                </StackPanel.Styles>
+                <local:PreviewToolButton Name="moveToolButton"
+                                         AutomationProperties.Name="{x:Static lang:Strings.Move}"
+                                         IsChecked="{Binding IsMoveMode.Value, Mode=OneWay}"
+                                         ToolTip.Tip="{x:Static lang:Strings.Move}">
+                    <icons:FluentIcon Icon="Cursor" />
+                </local:PreviewToolButton>
+                <local:PreviewToolButton Name="handToolButton"
+                                         AutomationProperties.Name="{x:Static lang:Strings.Hand}"
+                                         IsChecked="{Binding IsHandMode.Value, Mode=OneWay}"
+                                         ToolTip.Tip="{x:Static lang:Strings.Hand}">
+                    <icons:FluentIcon Icon="HandLeft" />
+                </local:PreviewToolButton>
+                <local:PreviewToolButton Name="cropToolButton"
+                                         AutomationProperties.Name="{x:Static lang:Strings.CropSelection}"
+                                         IsChecked="{Binding IsCropMode.Value, Mode=OneWay}"
+                                         ToolTip.Tip="{x:Static lang:Strings.CropSelection}">
+                    <icons:FluentIcon Icon="Crop" />
+                </local:PreviewToolButton>
+                <local:PreviewToolButton Name="cameraToolButton"
+                                         AutomationProperties.Name="{x:Static lang:Strings.Camera3DControl}"
+                                         IsChecked="{Binding IsCameraMode.Value, Mode=OneWay}"
+                                         ToolTip.Tip="{x:Static lang:Strings.Camera3DControl}">
+                    <icons:FluentIcon Icon="Video" />
+                </local:PreviewToolButton>
+                <local:PreviewToolButton Name="noteToolButton"
+                                         AutomationProperties.Name="{x:Static lang:Strings.PreviewNoteTool}"
+                                         IsChecked="{Binding IsNoteMode.Value, Mode=OneWay}"
+                                         IsVisible="{Binding CanMarkNotes}"
+                                         ToolTip.Tip="{x:Static lang:Strings.PreviewNoteTool}">
+                    <icons:FluentIcon Icon="CommentEdit" />
+                </local:PreviewToolButton>
+                <!--  The buttons that a mode brings: how a note marks the frame, the camera's gizmos, and the path editor's ways to
+                      drag a handle.  -->
+                <StackPanel controls:RevealMotion.IsShown="{Binding IsNoteMode.Value}"
+                            controls:RevealMotion.From="0,-8"
+                            controls:RevealMotion.Mode="Slide">
+                    <Border Margin="0,8,0,0"
+                            BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+                            BorderThickness="0,1,0,0" />
+                    <RadioButton Name="noteShapeButton"
+                                 Margin="0,8,0,0"
+                                 GroupName="NoteMark"
+                                 IsChecked="{Binding !DrawsNoteByHand.Value}"
+                                 AutomationProperties.Name="{x:Static lang:Strings.PreviewNoteTool_Shape}"
+                                 ToolTip.Tip="{x:Static lang:Strings.PreviewNoteTool_Shape}">
+                        <icons:FluentIcon Icon="SquareHint" />
+                    </RadioButton>
+                    <RadioButton Name="notePenButton"
+                                 GroupName="NoteMark"
+                                 IsChecked="{Binding DrawsNoteByHand.Value}"
+                                 AutomationProperties.Name="{x:Static lang:Strings.PreviewNoteTool_Pen}"
+                                 ToolTip.Tip="{x:Static lang:Strings.PreviewNoteTool_Pen}">
+                        <icons:FluentIcon Icon="InkStroke" />
+                    </RadioButton>
+                </StackPanel>
+                <StackPanel controls:RevealMotion.IsShown="{Binding IsCameraMode.Value}"
+                            controls:RevealMotion.From="0,-8"
+                            controls:RevealMotion.Mode="Slide">
+                    <Border Margin="0,8,0,0"
+                            BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+                            BorderThickness="0,1,0,0" />
+                    <RadioButton Name="gizmoTranslateButton"
+                                 Margin="0,8,0,0"
+                                 GroupName="GizmoMode"
+                                 IsChecked="{Binding SelectedGizmoMode.Value, Converter={x:Static converters:GizmoModeConverters.IsTranslate}}"
+                                 AutomationProperties.Name="{x:Static lang:Strings.Gizmo_Translate}"
+                                 ToolTip.Tip="{x:Static lang:Strings.Gizmo_Translate}">
+                        <icons:FluentIcon Icon="ArrowMove" />
+                    </RadioButton>
+                    <RadioButton Name="gizmoRotateButton"
+                                 GroupName="GizmoMode"
+                                 IsChecked="{Binding SelectedGizmoMode.Value, Converter={x:Static converters:GizmoModeConverters.IsRotate}}"
+                                 AutomationProperties.Name="{x:Static lang:Strings.Gizmo_Rotate}"
+                                 ToolTip.Tip="{x:Static lang:Strings.Gizmo_Rotate}">
+                        <icons:FluentIcon Icon="ArrowRotateClockwise" />
+                    </RadioButton>
+                    <RadioButton Name="gizmoScaleButton"
+                                 GroupName="GizmoMode"
+                                 IsChecked="{Binding SelectedGizmoMode.Value, Converter={x:Static converters:GizmoModeConverters.IsScale}}"
+                                 AutomationProperties.Name="{x:Static lang:Strings.Gizmo_Scale}"
+                                 ToolTip.Tip="{x:Static lang:Strings.Gizmo_Scale}">
+                        <icons:FluentIcon Icon="ArrowExpand" />
+                    </RadioButton>
+                    <Border Margin="0,8,0,8"
+                            BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+                            BorderThickness="0,1,0,0" />
+                    <ToggleButton Name="gizmoSpaceToggle"
+                                  Padding="5,6,5,6"
+                                  Click="OnGizmoSpaceToggleClick"
+                                  Focusable="False"
+                                  IsChecked="{Binding IsLocalGizmoSpace.Value, Mode=OneWay}"
+                                  Theme="{StaticResource TransparentToggleButton}"
+                                  AutomationProperties.Name="{x:Static lang:Strings.Gizmo_ToggleSpace}"
+                                  ToolTip.Tip="{x:Static lang:Strings.Gizmo_ToggleSpace}">
+                        <icons:FluentIcon Icon="Cube" />
+                    </ToggleButton>
+                    <ToggleButton Name="viewport3DSnapToggle"
+                                  Padding="5,6,5,6"
+                                  Focusable="False"
+                                  IsChecked="{Binding IsViewport3DSnapEnabled.Value, Mode=TwoWay}"
+                                  Theme="{StaticResource TransparentToggleButton}"
+                                  AutomationProperties.Name="{x:Static lang:Strings.Viewport3D_ToggleSnap}"
+                                  ToolTip.Tip="{x:Static lang:Strings.Viewport3D_ToggleSnap}">
+                        <Path Width="14"
+                              Height="14"
+                              Margin="1"
+                              Data="M3,2 L3,9 C3,15 13,15 13,9 L13,2 M3,5 L6,5 M10,5 L13,5"
+                              Stretch="Uniform"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ContentPresenter}}"
+                              StrokeJoin="Round"
+                              StrokeLineCap="Round"
+                              StrokeThickness="1.5" />
+                    </ToggleButton>
+                    <Button Name="viewport3DSnapSettingsButton"
+                            Padding="5,6,5,6"
+                            Focusable="False"
+                            Theme="{StaticResource TransparentButton}"
+                            AutomationProperties.Name="{x:Static lang:Strings.Viewport3D_SnapSettings}"
+                            ToolTip.Tip="{x:Static lang:Strings.Viewport3D_SnapSettings}">
+                        <Button.Flyout>
+                            <Flyout Placement="RightEdgeAlignedTop">
+                                <StackPanel Width="190" Spacing="8">
+                                    <TextBlock FontWeight="SemiBold"
+                                               Text="{x:Static lang:Strings.Viewport3D_SnapSettings}" />
+                                    <Grid ColumnDefinitions="*,72" ColumnSpacing="8">
+                                        <TextBlock VerticalAlignment="Center"
+                                                   Text="{x:Static lang:Strings.Viewport3D_SnapTranslateStep}" />
+                                        <TextBox Name="snapTranslateStepBox"
+                                                 Grid.Column="1"
+                                                 Padding="6,3"
+                                                 MinHeight="26"
+                                                 KeyDown="OnSnapStepKeyDown"
+                                                 LostFocus="OnSnapStepLostFocus" />
+                                    </Grid>
+                                    <Grid ColumnDefinitions="*,72" ColumnSpacing="8">
+                                        <TextBlock VerticalAlignment="Center"
+                                                   Text="{x:Static lang:Strings.Viewport3D_SnapRotateStep}" />
+                                        <TextBox Name="snapRotateStepBox"
+                                                 Grid.Column="1"
+                                                 Padding="6,3"
+                                                 MinHeight="26"
+                                                 KeyDown="OnSnapStepKeyDown"
+                                                 LostFocus="OnSnapStepLostFocus" />
+                                    </Grid>
+                                    <Grid ColumnDefinitions="*,72" ColumnSpacing="8">
+                                        <TextBlock VerticalAlignment="Center"
+                                                   Text="{x:Static lang:Strings.Viewport3D_SnapScaleStep}" />
+                                        <TextBox Name="snapScaleStepBox"
+                                                 Grid.Column="1"
+                                                 Padding="6,3"
+                                                 MinHeight="26"
+                                                 KeyDown="OnSnapStepKeyDown"
+                                                 LostFocus="OnSnapStepLostFocus" />
+                                    </Grid>
+                                </StackPanel>
+                            </Flyout>
+                        </Button.Flyout>
+                        <icons:FluentIcon Icon="Options" />
+                    </Button>
+                    <Button Name="frameSelected3DButton"
+                            Padding="5,6,5,6"
+                            Click="OnFrameSelected3DClick"
+                            Focusable="False"
+                            Theme="{StaticResource TransparentButton}"
+                            AutomationProperties.Name="{x:Static lang:Strings.Viewport3D_FrameSelected}"
+                            ToolTip.Tip="{x:Static lang:Strings.Viewport3D_FrameSelected}">
+                        <icons:FluentIcon Icon="ArrowFitIn" />
+                    </Button>
+                    <ToggleButton Name="viewport3DProjectionToggle"
+                                  Padding="5,6,5,6"
+                                  Click="OnToggleOrthographicPreviewClick"
+                                  Focusable="False"
+                                  IsChecked="{Binding IsOrthographicPreview.Value, Mode=OneWay}"
+                                  Theme="{StaticResource TransparentToggleButton}"
+                                  AutomationProperties.Name="{x:Static lang:Strings.Viewport3D_ToggleOrthographic}"
+                                  ToolTip.Tip="{x:Static lang:Strings.Viewport3D_ToggleOrthographic}">
+                        <icons:FluentIcon Icon="Grid" />
+                    </ToggleButton>
+                    <Button Name="viewport3DViewsButton"
+                            Padding="5,4,5,4"
+                            Focusable="False"
+                            Theme="{StaticResource TransparentButton}"
+                            AutomationProperties.Name="{x:Static lang:Strings.Viewport3D_Orthographic}"
+                            ToolTip.Tip="{x:Static lang:Strings.Viewport3D_Orthographic}">
+                        <Button.Flyout>
+                            <MenuFlyout Placement="RightEdgeAlignedTop">
+                                <MenuItem Click="OnViewport3DPresetClick"
+                                          Header="{x:Static lang:Strings.Viewport3D_ViewFront}"
+                                          Tag="Front" />
+                                <MenuItem Click="OnViewport3DPresetClick"
+                                          Header="{x:Static lang:Strings.Viewport3D_ViewBack}"
+                                          Tag="Back" />
+                                <MenuItem Click="OnViewport3DPresetClick"
+                                          Header="{x:Static lang:Strings.Viewport3D_ViewRight}"
+                                          Tag="Right" />
+                                <MenuItem Click="OnViewport3DPresetClick"
+                                          Header="{x:Static lang:Strings.Viewport3D_ViewLeft}"
+                                          Tag="Left" />
+                                <MenuItem Click="OnViewport3DPresetClick"
+                                          Header="{x:Static lang:Strings.Viewport3D_ViewTop}"
+                                          Tag="Top" />
+                                <MenuItem Click="OnViewport3DPresetClick"
+                                          Header="{x:Static lang:Strings.Viewport3D_ViewBottom}"
+                                          Tag="Bottom" />
+                                <Separator />
+                                <MenuItem Click="OnToggleOrthographicPreviewClick"
+                                          Header="{x:Static lang:Strings.Viewport3D_ToggleOrthographic}" />
+                            </MenuFlyout>
+                        </Button.Flyout>
+                        <icons:FluentIcon FontSize="12" Icon="ChevronDown" />
+                    </Button>
+                </StackPanel>
+                <StackPanel controls:RevealMotion.IsShown="{Binding PathEditor.Context.Value, Converter={x:Static ObjectConverters.IsNotNull}}"
+                            controls:RevealMotion.From="0,-8"
+                            controls:RevealMotion.Mode="Slide">
+                    <Border Margin="0,8,0,0"
+                            BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+                            BorderThickness="0,1,0,0" />
+                    <RadioButton Margin="0,8,0,0"
+                                 Click="ToggleDragModeClick"
+                                 GroupName="PathEditor_DragMode"
+                                 IsChecked="{Binding PathEditor.Symmetry.Value, Mode=OneWay}"
+                                 Tag="Symmetry"
+                                 AutomationProperties.Name="{x:Static lang:Strings.Symmetry}"
+                                 ToolTip.Tip="{x:Static lang:Strings.Symmetry}">
+                        <Border VerticalAlignment="Center">
+                            <Path Width="16"
+                                  VerticalAlignment="Center"
+                                  Data="{StaticResource PathEditor_Symmetry}"
+                                  Fill="{DynamicResource TextFillColorPrimaryBrush}"
+                                  Stretch="Uniform" />
+                        </Border>
+                    </RadioButton>
+                    <RadioButton Click="ToggleDragModeClick"
+                                 GroupName="PathEditor_DragMode"
+                                 IsChecked="{Binding PathEditor.Asymmetry.Value, Mode=OneWay}"
+                                 Tag="Asymmetry"
+                                 AutomationProperties.Name="{x:Static lang:Strings.Asymmetry}"
+                                 ToolTip.Tip="{x:Static lang:Strings.Asymmetry}">
+                        <Border VerticalAlignment="Center">
+                            <Path Width="16"
+                                  VerticalAlignment="Center"
+                                  Data="{StaticResource PathEditor_Asymmetry}"
+                                  Fill="{DynamicResource TextFillColorPrimaryBrush}"
+                                  Stretch="Uniform" />
+                        </Border>
+                    </RadioButton>
+                    <RadioButton Click="ToggleDragModeClick"
+                                 GroupName="PathEditor_DragMode"
+                                 IsChecked="{Binding PathEditor.Separately.Value, Mode=OneWay}"
+                                 Tag="Separately"
+                                 AutomationProperties.Name="{x:Static lang:Strings.Separately}"
+                                 ToolTip.Tip="{x:Static lang:Strings.Separately}">
+                        <Border VerticalAlignment="Center">
+                            <Path Width="16"
+                                  VerticalAlignment="Center"
+                                  Data="{StaticResource PathEditor_Separately}"
+                                  Fill="{DynamicResource TextFillColorPrimaryBrush}"
+                                  Stretch="Uniform" />
+                        </Border>
+                    </RadioButton>
+                </StackPanel>
+            </StackPanel>
+        </Player.InnerLeftContent>
+        <Player.InnerRightContent>
+            <StackPanel>
+                <Button Padding="5,6,5,6"
+                        Click="OnPresentationClick"
+                        Theme="{StaticResource TransparentButton}"
+                        AutomationProperties.Name="{x:Static lang:Strings.PresentationWindow}"
+                        ToolTip.Tip="{x:Static lang:Strings.PresentationWindow}">
+                    <icons:FluentIcon Icon="Desktop" />
+                </Button>
+                <Button Padding="5,6,5,6"
+                        VerticalAlignment="Top"
+                        Command="{Binding OpenPreviewSettings}"
+                        Theme="{StaticResource TransparentButton}"
+                        AutomationProperties.Name="{x:Static lang:Strings.PreviewSettings}"
+                        ToolTip.Tip="{x:Static lang:Strings.PreviewSettings}">
+                    <icons:FluentIcon Icon="Settings" />
+                </Button>
+                <Border Margin="0,8,0,8"
+                        BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+                        BorderThickness="0,1,0,0" />
+                <ToggleButton Name="guidesToggle"
+                              Padding="5,6,5,6"
+                              usage:UsageTracking.Feature="Preview.ToggleGuides"
+                              IsChecked="{Binding IsPreviewGuideEnabled.Value}"
+                              Theme="{StaticResource TransparentToggleButton}"
+                              AutomationProperties.Name="{x:Static lang:Strings.PreviewGuides}"
+                              ToolTip.Tip="{x:Static lang:Strings.TogglePreviewGuides}">
+                    <icons:FluentIcon Icon="Table" />
+                </ToggleButton>
+                <ToggleButton Name="onionSkinToggle"
+                              Padding="5,6,5,6"
+                              usage:UsageTracking.Feature="Preview.ToggleOnionSkin"
+                              IsChecked="{Binding IsOnionSkinEnabled.Value}"
+                              Theme="{StaticResource TransparentToggleButton}"
+                              AutomationProperties.Name="{x:Static lang:Strings.OnionSkin}"
+                              ToolTip.Tip="{x:Static lang:Strings.ToggleOnionSkin}">
+                    <icons:FluentIcon Icon="Layer" />
+                </ToggleButton>
+                <ToggleButton Name="checkerboardToggle"
+                              Padding="5,6,5,6"
+                              usage:UsageTracking.Feature="Preview.ToggleCheckerboard"
+                              IsChecked="{Binding IsPreviewCheckerboardEnabled.Value}"
+                              Theme="{StaticResource TransparentToggleButton}"
+                              AutomationProperties.Name="{x:Static lang:Strings.PreviewCheckerboard}"
+                              ToolTip.Tip="{x:Static lang:Strings.TogglePreviewCheckerboard}">
+                    <icons:FluentIcon Icon="TransparencySquare" />
+                </ToggleButton>
+                <ToggleButton Name="effectComparisonToggle"
+                              Padding="5,6,5,6"
+                              IsChecked="{Binding IsEffectComparisonActive.Value, Mode=OneWay}"
+                              Click="OnEffectComparisonToggleClick"
+                              Theme="{StaticResource TransparentToggleButton}"
+                              AutomationProperties.Name="{x:Static lang:Strings.CompareFilterEffect}"
