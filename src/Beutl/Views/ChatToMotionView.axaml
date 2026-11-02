@@ -1,0 +1,274 @@
+<UserControl x:Class="Beutl.Views.ChatToMotionView"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:agent="using:Beutl.Editor.Components.AgentTab.Views"
+             xmlns:beutl="using:Beutl"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:output="using:Beutl.Editor.Components.OutputTab.Views"
+             xmlns:views="using:Beutl.Views"
+             xmlns:vm="using:Beutl.ViewModels"
+             x:CompileBindings="False"
+             x:DataType="vm:ChatToMotionViewModel">
+    <UserControl.Styles>
+        <Style Selector="Button.chat-action">
+            <Setter Property="HorizontalAlignment" Value="Stretch" />
+            <Setter Property="HorizontalContentAlignment" Value="Left" />
+            <Setter Property="Padding" Value="10,8" />
+        </Style>
+        <Style Selector="Button.chip">
+            <Setter Property="Padding" Value="10,6" />
+            <Setter Property="CornerRadius" Value="16" />
+        </Style>
+    </UserControl.Styles>
+
+    <Grid ColumnDefinitions="Auto,*">
+        <Border Width="280"
+                Background="{DynamicResource DockSurfacePanelBrush}"
+                BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+                BorderThickness="0,0,1,0"
+                IsVisible="{Binding IsSidebarOpen.Value}">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Top" Margin="12,12,12,8" Spacing="8">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock VerticalAlignment="Center"
+                                   FontWeight="SemiBold"
+                                   Text="AIMG" />
+                        <Button Grid.Column="1"
+                                Width="28"
+                                Height="28"
+                                Padding="0"
+                                Click="ToggleSidebar_Click"
+                                Theme="{StaticResource TransparentButton}"
+                                ToolTip.Tip="Collapse sidebar">
+                            <icons:FluentIcon Icon="PanelLeftContract" />
+                        </Button>
+                    </Grid>
+                    <Button Classes="accent"
+                            Click="NewChat_Click"
+                            HorizontalAlignment="Stretch">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <icons:FluentIcon Icon="Add" />
+                            <TextBlock Text="New Chat" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+
+                <StackPanel DockPanel.Dock="Bottom" Margin="12,8,12,12" Spacing="4">
+                    <Button Classes="chat-action"
+                            Click="OpenProject_Click"
+                            Theme="{StaticResource TransparentButton}">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <icons:FluentIcon Icon="FolderOpen" />
+                            <TextBlock Text="{x:Static lang:Strings.OpenProject}" />
+                        </StackPanel>
+                    </Button>
+                    <Button Classes="chat-action"
+                            Click="CloneRepository_Click"
+                            Theme="{StaticResource TransparentButton}">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <icons:FluentIcon Icon="ArrowDownload" />
+                            <TextBlock Text="{x:Static lang:Strings.HostedGit_CloneRepository}" />
+                        </StackPanel>
+                    </Button>
+                    <Button Classes="chat-action"
+                            Click="Tutorials_Click"
+                            Theme="{StaticResource TransparentButton}">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <icons:FluentIcon Icon="QuestionCircle" />
+                            <TextBlock Text="{x:Static lang:Strings.Tutorials}" />
+                        </StackPanel>
+                    </Button>
+                    <Grid Margin="10,8,0,0" ColumnDefinitions="*,Auto">
+                        <TextBlock VerticalAlignment="Center"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource TextFillColorTertiaryBrush}"
+                                   Text="{x:Static beutl:BeutlApplication.Version}" />
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="2">
+                            <Button Width="28"
+                                    Height="28"
+                                    Padding="0"
+                                    Click="Social_Click"
+                                    Tag="https://github.com/b-editor/beutl"
+                                    Theme="{StaticResource TransparentButton}"
+                                    ToolTip.Tip="GitHub">
+                                <icons:FluentIcon Icon="Code" />
+                            </Button>
+                            <Button Width="28"
+                                    Height="28"
+                                    Padding="0"
+                                    Click="Social_Click"
+                                    Tag="https://x.com/yuto_daisensei"
+                                    Theme="{StaticResource TransparentButton}"
+                                    ToolTip.Tip="X">
+                                <icons:FluentIcon Icon="Chat" />
+                            </Button>
+                            <Button Width="28"
+                                    Height="28"
+                                    Padding="0"
+                                    Click="Social_Click"
+                                    Tag="https://github.com/b-editor"
+                                    Theme="{StaticResource TransparentButton}"
+                                    ToolTip.Tip="{x:Static lang:Strings.Website}">
+                                <icons:FluentIcon Icon="Link" />
+                            </Button>
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+
+                <DockPanel Margin="8,0">
+                    <TextBlock DockPanel.Dock="Top"
+                               Margin="8,4"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               Text="Recent chats" />
+                    <ListBox x:Name="recentList"
+                             ItemsSource="{Binding RecentItems}"
+                             SelectionMode="Single">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate x:DataType="vm:RecentProjectItem">
+                                <StackPanel Margin="4,6" Spacing="2">
+                                    <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock FontSize="12"
+                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                               Text="{Binding Status.Value}" />
+                                </StackPanel>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </DockPanel>
+            </DockPanel>
+        </Border>
+
+        <Grid Grid.Column="1">
+            <Button Margin="8"
+                    Width="32"
+                    Height="32"
+                    Padding="0"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Top"
+                    Click="ToggleSidebar_Click"
+                    IsVisible="{Binding !IsSidebarOpen.Value}"
+                    Theme="{StaticResource TransparentButton}"
+                    ToolTip.Tip="Open sidebar"
+                    ZIndex="2">
+                <icons:FluentIcon Icon="PanelLeftExpand" />
+            </Button>
+
+            <Grid IsVisible="{Binding IsFreshChat.Value}">
+                <StackPanel MaxWidth="720"
+                            Margin="32"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Spacing="16">
+                    <TextBlock HorizontalAlignment="Center"
+                               FontSize="28"
+                               FontWeight="SemiBold"
+                               Text="Describe your motion graphic"
+                               TextAlignment="Center" />
+                    <TextBlock HorizontalAlignment="Center"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               Text="Chat to create and refine the scene. Open the full editor whenever you want the timeline."
+                               TextAlignment="Center"
+                               TextWrapping="Wrap" />
+                    <Border Padding="12"
+                            Background="{DynamicResource SubtleFillColorSecondaryBrush}"
+                            BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+                            BorderThickness="1"
+                            CornerRadius="12">
+                        <StackPanel Spacing="8">
+                            <TextBox x:Name="freshPrompt"
+                                     AcceptsReturn="True"
+                                     MinHeight="72"
+                                     PlaceholderText="{x:Static lang:AgentStrings.Prompt}"
+                                     Text="{Binding DraftPrompt.Value, Mode=TwoWay}"
+                                     TextWrapping="Wrap" />
+                            <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto">
+                                <Button Width="32"
+                                        Height="32"
+                                        Padding="0"
+                                        Click="Attach_Click"
+                                        Theme="{StaticResource TransparentButton}"
+                                        ToolTip.Tip="{x:Static lang:AgentStrings.ComposerAdd}">
+                                    <icons:FluentIcon Icon="Add" />
+                                </Button>
+                                <ToggleButton Grid.Column="1"
+                                              Margin="6,0,0,0"
+                                              Content="{x:Static lang:AgentStrings.FullAccess}"
+                                              IsChecked="{Binding FullAccess.Value, Mode=TwoWay}" />
+                                <ToggleButton Grid.Column="2"
+                                              Margin="6,0,0,0"
+                                              Content="{x:Static lang:AgentStrings.SceneContext}"
+                                              IsChecked="{Binding IncludeSceneContext.Value, Mode=TwoWay}" />
+                                <ComboBox Grid.Column="3"
+                                          Margin="6,0,0,0"
+                                          MinWidth="140"
+                                          ItemsSource="{Binding ProviderNames}"
+                                          SelectedItem="{Binding SelectedProviderName.Value, Mode=TwoWay}" />
+                                <Button Grid.Column="5"
+                                        Classes="accent"
+                                        Click="Send_Click"
+                                        Content="{x:Static lang:AgentStrings.Send}"
+                                        IsEnabled="{Binding !IsBusy.Value}" />
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                    <ItemsControl HorizontalAlignment="Center" ItemsSource="{Binding StarterPrompts}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <WrapPanel ItemSpacing="8" LineSpacing="8" />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:ChatStarterPrompt">
+                                <Button Classes="chip" Click="Starter_Click" Content="{Binding Label}" />
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <TextBlock HorizontalAlignment="Center"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               IsVisible="{Binding StatusText.Value, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                               Text="{Binding StatusText.Value}" />
+                </StackPanel>
+            </Grid>
+
+            <Grid x:Name="activeSplit"
+                  ColumnDefinitions="45*,4,55*"
+                  IsVisible="{Binding IsActiveChat.Value}">
+                <Border x:Name="chatHost"
+                        Background="{DynamicResource MainWindowBackground}" />
+                <GridSplitter Grid.Column="1"
+                              Width="4"
+                              Background="{DynamicResource DividerStrokeColorDefaultBrush}"
+                              ResizeDirection="Columns" />
+                <Grid Grid.Column="2" RowDefinitions="Auto,*">
+                    <Border Padding="12,8"
+                            Background="{DynamicResource DockSurfacePanelBrush}"
+                            BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+                            BorderThickness="0,0,0,1">
+                        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                            <TextBlock VerticalAlignment="Center"
+                                       FontWeight="SemiBold"
+                                       Text="{Binding ChatTitle.Value}"
+                                       TextTrimming="CharacterEllipsis" />
+                            <Button Grid.Column="1"
+                                    Click="OpenInEditor_Click"
+                                    Content="Open Project" />
+                            <Button Grid.Column="2"
+                                    Classes="accent"
+                                    Content="Export">
+                                <Button.Flyout>
+                                    <Flyout Placement="BottomEdgeAlignedRight">
+                                        <Border Width="420" MaxHeight="640">
+                                            <output:OutputTabView x:Name="exportView" />
+                                        </Border>
+                                    </Flyout>
+                                </Button.Flyout>
+                            </Button>
+                        </Grid>
+                    </Border>
+                    <views:ChatMotionPreviewView x:Name="previewView" Grid.Row="1" />
+                </Grid>
+            </Grid>
+        </Grid>
+    </Grid>
+</UserControl>

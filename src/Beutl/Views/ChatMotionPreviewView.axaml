@@ -1,0 +1,59 @@
+<UserControl x:Class="Beutl.Views.ChatMotionPreviewView"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:converters="using:Beutl.Converters"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:vm="using:Beutl.ViewModels"
+             x:CompileBindings="True"
+             x:DataType="vm:PlayerViewModel">
+    <Grid RowDefinitions="*,Auto">
+        <Border x:Name="PreviewHost"
+                Background="Black"
+                ClipToBounds="True" />
+        <Border Grid.Row="1"
+                Padding="12,8"
+                Background="{DynamicResource DockSurfacePanelBrush}"
+                BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+                BorderThickness="0,1,0,0">
+            <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="8">
+                <Button Width="32"
+                        Height="32"
+                        Padding="0"
+                        Click="PlayPause_Click"
+                        Theme="{StaticResource TransparentButton}"
+                        ToolTip.Tip="Play or pause">
+                    <Panel>
+                        <icons:FluentIcon Icon="Play" IsVisible="{Binding !IsPlaying.Value}" />
+                        <icons:FluentIcon Icon="Pause" IsVisible="{Binding IsPlaying.Value}" />
+                    </Panel>
+                </Button>
+                <Slider Grid.Column="1"
+                        VerticalAlignment="Center"
+                        Minimum="0"
+                        Maximum="{Binding Duration.Value, Converter={x:Static converters:MediaTimeToSecondsConverter.Instance}}"
+                        Value="{Binding CurrentFrame.Value, Converter={x:Static converters:MediaTimeToSecondsConverter.Instance}}" />
+                <TextBlock Grid.Column="2"
+                           VerticalAlignment="Center"
+                           Text="{Binding CurrentTimeText.Value}" />
+                <ToggleButton Grid.Column="3"
+                              Width="32"
+                              Height="32"
+                              Padding="0"
+                              IsChecked="{Binding IsLoopEnabled.Value, Mode=TwoWay}"
+                              Theme="{StaticResource TransparentButton}"
+                              ToolTip.Tip="Loop">
+                    <icons:FluentIcon Icon="ArrowRepeatAll" />
+                </ToggleButton>
+                <Button Grid.Column="4"
+                        Width="32"
+                        Height="32"
+                        Padding="0"
+                        Click="Fullscreen_Click"
+                        Theme="{StaticResource TransparentButton}"
+                        ToolTip.Tip="Fullscreen">
+                    <icons:FluentIcon Icon="FullScreenMaximize" />
+                </Button>
+            </Grid>
+        </Border>
+    </Grid>
+</UserControl>
