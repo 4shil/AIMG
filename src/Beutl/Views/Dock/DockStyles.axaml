@@ -1,0 +1,523 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:acr="using:Avalonia.Controls.Recycling"
+        xmlns:converters="using:Dock.Avalonia.Converters"
+        xmlns:core="using:Dock.Model.Core"
+        xmlns:ctrls="using:Beutl.Controls"
+        xmlns:dmc="using:Dock.Model.Controls"
+        xmlns:dockVm="using:Beutl.ViewModels.Dock"
+        xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+        xmlns:lang="using:Beutl.Language"
+        xmlns:local="using:Beutl.Views.Dock"
+        xmlns:ui="using:FluentAvalonia.UI.Controls">
+    <Styles.Resources>
+        <!--
+            Dock's tab menu (ToolTabStripItem.axaml in Dock.Avalonia.Themes.Fluent) with "Pin Tab" on top for
+            tools that can be pinned to their target. "Dock as Document" is left out: no Beutl dockable allows it. In a
+            floating window "Dock" puts the tab back into the dock, and "Float" is there where it gives another window.
+        -->
+        <ContextMenu x:Key="ToolTabStripItemContextMenu"
+                     x:CompileBindings="True"
+                     x:DataType="core:IDockable">
+            <MenuItem Header="{x:Static lang:Strings.PinTab}"
+                      IsChecked="{Binding $self.((dockVm:BeutlToolDockable)DataContext).Pinnable.IsPinned.Value, Mode=TwoWay, FallbackValue=False}"
+                      IsEnabled="{Binding $self.((dockVm:BeutlToolDockable)DataContext).Pinnable.HasTarget.Value, FallbackValue=False}"
+                      IsVisible="{Binding $self.((dockVm:BeutlToolDockable)DataContext).Pinnable, Converter={x:Static ObjectConverters.IsNotNull}, FallbackValue=False}"
+                      ToggleType="CheckBox" />
+            <Separator IsVisible="{Binding $self.((dockVm:BeutlToolDockable)DataContext).Pinnable, Converter={x:Static ObjectConverters.IsNotNull}, FallbackValue=False}" />
+            <MenuItem Command="{Binding Owner.Factory.FloatDockable}"
+                      CommandParameter="{Binding}"
+                      Header="{DynamicResource ToolTabStripItemFloatString}">
+                <MenuItem.IsVisible>
+                    <MultiBinding Converter="{x:Static BoolConverters.And}">
+                        <MultiBinding Converter="{x:Static converters:DockCapabilityConverters.CanFloatMultiConverter}">
+                            <Binding />
+                            <Binding Path="CanFloat" />
+                            <Binding Path="DockCapabilityOverrides.CanFloat" />
+                            <Binding Path="((core:IDock)Owner).DockCapabilityPolicy.CanFloat" />
+                        </MultiBinding>
+                        <MultiBinding Converter="{x:Static converters:CanRemoveDockableConverter.Instance}">
+                            <Binding FallbackValue="{x:True}" Path="((core:IDock)Owner).CanCloseLastDockable" />
+                            <Binding FallbackValue="0" Path="((core:IDock)Owner).VisibleDockables.Count" />
+                        </MultiBinding>
+                        <MultiBinding Converter="{x:Static local:FloatingTabConverters.CanFloatAway}">
+                            <Binding FallbackValue="{x:False}" Path="$parent[HostWindow].ToolChromeControlsWholeWindow" />
+                            <Binding FallbackValue="0" Path="((core:IDock)Owner).VisibleDockables.Count" />
+                        </MultiBinding>
+                    </MultiBinding>
+                </MenuItem.IsVisible>
+            </MenuItem>
+            <MenuItem Command="{Binding Owner.Factory.FloatAllDockables}"
+                      CommandParameter="{Binding}"
+                      Header="{DynamicResource ToolTabStripItemFloatAllString}">
+                <MenuItem.IsVisible>
+                    <MultiBinding Converter="{x:Static BoolConverters.And}">
+                        <MultiBinding Converter="{x:Static converters:DockCapabilityConverters.CanFloatMultiConverter}">
+                            <Binding />
+                            <Binding Path="CanFloat" />
+                            <Binding Path="DockCapabilityOverrides.CanFloat" />
+                            <Binding Path="((core:IDock)Owner).DockCapabilityPolicy.CanFloat" />
+                        </MultiBinding>
+                        <MultiBinding Converter="{x:Static converters:CanRemoveDockableConverter.Instance}">
+                            <Binding FallbackValue="{x:True}" Path="((core:IDock)Owner).CanCloseLastDockable" />
+                            <Binding FallbackValue="0" Path="((core:IDock)Owner).VisibleDockables.Count" />
+                        </MultiBinding>
+                        <Binding Converter="{x:Static BoolConverters.Not}"
+                                 FallbackValue="{x:True}"
+                                 Path="$parent[HostWindow].ToolChromeControlsWholeWindow" />
+                    </MultiBinding>
+                </MenuItem.IsVisible>
+            </MenuItem>
+            <MenuItem Command="{Binding Owner.((dockVm:BeutlDockFactory)Factory).DockBack}"
+                      CommandParameter="{Binding}"
+                      Header="{DynamicResource ToolTabStripItemDockString}"
+                      IsVisible="{Binding $parent[HostWindow], Converter={x:Static ObjectConverters.IsNotNull}, FallbackValue=False}" />
+            <MenuItem Command="{Binding Owner.Factory.PinDockable}"
+                      CommandParameter="{Binding}"
+                      Header="{DynamicResource ToolTabStripItemDockString}"
+                      IsEnabled="{Binding OriginalOwner, Converter={x:Static ObjectConverters.IsNotNull}, FallbackValue=False}">
+                <MenuItem.IsVisible>
+                    <MultiBinding Converter="{x:Static BoolConverters.And}">
+                        <MultiBinding Converter="{x:Static converters:DockCapabilityConverters.CanPinMultiConverter}">
+                            <Binding />
+                            <Binding Path="CanPin" />
+                            <Binding Path="DockCapabilityOverrides.CanPin" />
+                            <Binding Path="((core:IDock)Owner).DockCapabilityPolicy.CanPin" />
+                        </MultiBinding>
+                        <Binding Converter="{x:Static ObjectConverters.IsNull}" Path="$parent[HostWindow]" />
+                    </MultiBinding>
+                </MenuItem.IsVisible>
+            </MenuItem>
+            <MenuItem Command="{Binding Owner.Factory.PinDockable}"
+                      CommandParameter="{Binding}"
+                      Header="{DynamicResource ToolTabStripItemAutoHideString}"
+                      IsEnabled="{Binding OriginalOwner, Converter={x:Static ObjectConverters.IsNull}, FallbackValue=False}">
+                <MenuItem.IsVisible>
+                    <MultiBinding Converter="{x:Static BoolConverters.And}">
+                        <MultiBinding Converter="{x:Static converters:DockCapabilityConverters.CanPinMultiConverter}">
+                            <Binding />
+                            <Binding Path="CanPin" />
+                            <Binding Path="DockCapabilityOverrides.CanPin" />
+                            <Binding Path="((core:IDock)Owner).DockCapabilityPolicy.CanPin" />
+                        </MultiBinding>
+                        <Binding Converter="{x:Static ObjectConverters.IsNull}" Path="$parent[HostWindow]" />
+                    </MultiBinding>
+                </MenuItem.IsVisible>
+            </MenuItem>
+            <MenuItem Command="{Binding Owner.Factory.CloseDockable}"
+                      CommandParameter="{Binding}"
+                      Header="{DynamicResource ToolTabStripItemCloseString}">
+                <MenuItem.IsVisible>
+                    <MultiBinding Converter="{x:Static BoolConverters.And}">
+                        <MultiBinding Converter="{x:Static converters:DockCapabilityConverters.CanCloseMultiConverter}">
+                            <Binding />
+                            <Binding Path="CanClose" />
+                            <Binding Path="DockCapabilityOverrides.CanClose" />
+                            <Binding Path="((core:IDock)Owner).DockCapabilityPolicy.CanClose" />
+                        </MultiBinding>
+                        <MultiBinding Converter="{x:Static converters:CanRemoveDockableConverter.Instance}">
+                            <Binding FallbackValue="{x:True}" Path="((core:IDock)Owner).CanCloseLastDockable" />
+                            <Binding FallbackValue="0" Path="((core:IDock)Owner).VisibleDockables.Count" />
+                        </MultiBinding>
+                    </MultiBinding>
+                </MenuItem.IsVisible>
+            </MenuItem>
+        </ContextMenu>
+
+        <!--  The default Fluent theme hides PART_ItemsPresenter on :singleitem; keep the lone tab visible so it can be dragged to another zone.  -->
+        <ControlTheme x:Key="{x:Type ToolTabStrip}"
+                      BasedOn="{StaticResource {x:Type ToolTabStrip}}"
+                      TargetType="ToolTabStrip">
+            <Setter Property="Template">
+                <ControlTemplate x:CompileBindings="True" x:DataType="dmc:IToolDock">
+                    <Panel>
+                        <!--
+                            One baseline along the whole strip, drawn under the tabs, so the selected tab's accent
+                            underline covers it wherever that tab is drawn. This replaces Dock's PART_BorderLeftFill
+                            and PART_BorderRightFill, which Dock moves around the selected tab from layout events:
+                            an event it misses (it stops listening once the strip leaves the visual tree, for one)
+                            leaves them covering part of the underline.
+                        -->
+                        <Border Name="PART_Baseline"
+                                BorderBrush="{DynamicResource DockSeparatorBrush}"
+                                BorderThickness="0,0,0,1"
+                                IsHitTestVisible="False" />
+                        <Border Name="PART_Border"
+                                Padding="{TemplateBinding Padding}"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="{TemplateBinding CornerRadius}">
+                            <ScrollViewer x:Name="PART_ScrollViewer">
+                                <ItemsPresenter Name="PART_ItemsPresenter"
+                                                ItemsPanel="{TemplateBinding ItemsPanel}" />
+                            </ScrollViewer>
+                        </Border>
+                        <!--
+                            Dock positions this overlay with a margin derived from arranged bounds.
+                            Keep it out of measurement so that margin cannot retain a closed tab's width.
+                        -->
+                        <Canvas>
+                            <Panel Width="{Binding #PART_Border.Bounds.Width}"
+                                   Height="{Binding #PART_Border.Bounds.Height}">
+                                <Border Name="PART_BorderFill"
+                                        DockProperties.IsDropArea="True"
+                                        DockProperties.IsDockTarget="True"
+                                        DockProperties.ShowDockIndicatorOnly="True"
+                                        DockProperties.IndicatorDockOperation="Fill">
+                                    <Border.Margin>
+                                        <MultiBinding Converter="{x:Static converters:BorderFillMarginConverter.Instance}">
+                                            <Binding Path="#PART_ItemsPresenter.Bounds.Width" />
+                                            <Binding Path="#PART_ItemsPresenter.Bounds.Height" />
+                                            <Binding Path="#PART_ItemsPresenter.IsVisible" />
+                                            <Binding Path="#PART_ItemsPresenter.VerticalAlignment" />
+                                            <Binding Path="#PART_ItemsPresenter.HorizontalAlignment" />
+                                        </MultiBinding>
+                                    </Border.Margin>
+                                </Border>
+                            </Panel>
+                        </Canvas>
+                    </Panel>
+                </ControlTemplate>
+            </Setter>
+
+            <Setter Property="ItemsPanel">
+                <ItemsPanelTemplate>
+                    <local:ToolTabsPanel />
+                </ItemsPanelTemplate>
+            </Setter>
+
+            <Style Selector="^:singleitem /template/ ItemsPresenter#PART_ItemsPresenter">
+                <Setter Property="IsVisible" Value="True" />
+            </Style>
+        </ControlTheme>
+
+        <!--  Dock's template (ProportionalDockControl.axaml), with panes that take their places over time: see DockPane.  -->
+        <ControlTheme x:Key="{x:Type ProportionalDockControl}"
+                      x:DataType="dmc:IProportionalDock"
+                      BasedOn="{StaticResource {x:Type ProportionalDockControl}}"
+                      TargetType="ProportionalDockControl">
+            <Setter Property="ClipToBounds" Value="False" />
+            <Setter Property="Template">
+                <ControlTemplate x:CompileBindings="True">
+                    <DockableControl TrackingMode="Visible">
+                        <local:DockPanesControl Name="PART_ItemsControl"
+                                                Classes="ProportionalStackPanel"
+                                                ItemsSource="{Binding VisibleDockables}">
+                            <ItemsControl.Styles>
+                                <Style Selector="ItemsControl.ProportionalStackPanel > ContentPresenter" x:DataType="core:IDockable">
+                                    <Setter Property="(ProportionalStackPanel.Proportion)" Value="{Binding Proportion, Mode=TwoWay}" />
+                                    <Setter Property="(ProportionalStackPanel.CollapsedProportion)" Value="{Binding CollapsedProportion, Mode=TwoWay}" />
+                                    <Setter Property="(ProportionalStackPanel.IsCollapsed)">
+                                        <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                            <Binding Path="IsCollapsable" />
+                                            <Binding Path="IsEmpty" />
+                                        </MultiBinding>
+                                    </Setter>
+                                    <Setter Property="MinWidth" Value="{Binding MinWidth}" />
+                                    <Setter Property="MaxWidth" Value="{Binding MaxWidth}" />
+                                    <Setter Property="MinHeight" Value="{Binding MinHeight}" />
+                                    <Setter Property="MaxHeight" Value="{Binding MaxHeight}" />
+                                </Style>
+                            </ItemsControl.Styles>
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <ProportionalStackPanel Background="Transparent"
+                                                            DockProperties.IsDropArea="True"
+                                                            Orientation="{Binding Orientation, Converter={x:Static converters:OrientationConverter.Instance}}" />
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                        </local:DockPanesControl>
+                    </DockableControl>
+                </ControlTemplate>
+            </Setter>
+        </ControlTheme>
+
+        <!--
+            Dock's targets (DockTarget.axaml, GlobalDockTarget.axaml) without marks to aim at: where the pointer is in a
+            pane tells where the tab goes. Near a side it splits the pane, in the middle and in the header it joins the
+            tabs, and at an edge of the window it goes beside everything. One highlight goes from zone to zone.
+
+            PART_*Indicator are the places that the highlight shows, PART_*Selector where the pointer has to be for them.
+        -->
+        <ControlTheme x:Key="{x:Type DockTarget}"
+                      BasedOn="{StaticResource {x:Type DockTarget}}"
+                      TargetType="DockTarget">
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Panel>
+                        <!--
+                            Dock goes through the parts in the order of their names (Top, Bottom, Left, Right, Center) and
+                            takes the last one that the pointer is in. Joining the tabs is what the whole pane does where no
+                            side lies over it, so it has the first name, and the top side has the one that is left.
+                        -->
+                        <Grid x:Name="PART_IndicatorGrid"
+                              ColumnDefinitions="*,*"
+                              RowDefinitions="*,*">
+                            <local:DropZone x:Name="PART_TopIndicator"
+                                            Grid.RowSpan="2"
+                                            Grid.ColumnSpan="2"
+                                            DockProperties.IndicatorDockOperation="Fill" />
+                            <local:DropZone x:Name="PART_BottomIndicator"
+                                            Grid.Row="1"
+                                            Grid.ColumnSpan="2"
+                                            DockProperties.IndicatorDockOperation="Bottom"
+                                            IsVisible="{TemplateBinding ShowVerticalTargets}" />
+                            <local:DropZone x:Name="PART_LeftIndicator"
+                                            Grid.RowSpan="2"
+                                            DockProperties.IndicatorDockOperation="Left"
+                                            IsVisible="{TemplateBinding ShowHorizontalTargets}" />
+                            <local:DropZone x:Name="PART_RightIndicator"
+                                            Grid.RowSpan="2"
+                                            Grid.Column="1"
+                                            DockProperties.IndicatorDockOperation="Right"
+                                            IsVisible="{TemplateBinding ShowHorizontalTargets}" />
+                            <local:DropZone x:Name="PART_CenterIndicator"
+                                            Grid.ColumnSpan="2"
+                                            DockProperties.IndicatorDockOperation="Top"
+                                            IsVisible="{TemplateBinding ShowVerticalTargets}" />
+                        </Grid>
+                        <!--  An edge of the window lies over the pane beside it.  -->
+                        <local:DropHighlight IsOutranked="{TemplateBinding IsGlobalDockActive}">
+                            <Border />
+                        </local:DropHighlight>
+                        <Panel x:Name="PART_SelectorPanel">
+                            <!--  The first row is the header of the pane (PART_TabHeader).  -->
+                            <Grid ColumnDefinitions="*,2*,*" RowDefinitions="28,28*,44*,28*">
+                                <local:DropArea x:Name="PART_TopSelector"
+                                                Grid.RowSpan="4"
+                                                Grid.ColumnSpan="3"
+                                                DockProperties.IndicatorDockOperation="Fill" />
+                                <local:DropArea x:Name="PART_BottomSelector"
+                                                Grid.Row="3"
+                                                Grid.Column="1"
+                                                DockProperties.IndicatorDockOperation="Bottom" />
+                                <local:DropArea x:Name="PART_LeftSelector"
+                                                Grid.Row="1"
+                                                Grid.RowSpan="3"
+                                                DockProperties.IndicatorDockOperation="Left" />
+                                <local:DropArea x:Name="PART_RightSelector"
+                                                Grid.Row="1"
+                                                Grid.RowSpan="3"
+                                                Grid.Column="2"
+                                                DockProperties.IndicatorDockOperation="Right" />
+                                <local:DropArea x:Name="PART_CenterSelector"
+                                                Grid.Row="1"
+                                                Grid.Column="1"
+                                                DockProperties.IndicatorDockOperation="Top" />
+                            </Grid>
+                        </Panel>
+                    </Panel>
+                </ControlTemplate>
+            </Setter>
+
+            <Style Selector="^ /template/ local|DropZone, ^ /template/ local|DropArea">
+                <Setter Property="Opacity" Value="0" />
+            </Style>
+        </ControlTheme>
+
+        <ControlTheme x:Key="{x:Type GlobalDockTarget}"
+                      BasedOn="{StaticResource {x:Type GlobalDockTarget}}"
+                      TargetType="GlobalDockTarget">
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Panel>
+                        <ProportionalStackPanel Orientation="Horizontal">
+                            <local:DropZone x:Name="PART_LeftIndicator"
+                                            DockProperties.IndicatorDockOperation="Left"
+                                            ProportionalStackPanel.Proportion="{x:Static DockSettings.GlobalDockingProportion}" />
+                            <Border />
+                            <local:DropZone x:Name="PART_RightIndicator"
+                                            DockProperties.IndicatorDockOperation="Right"
+                                            ProportionalStackPanel.Proportion="{x:Static DockSettings.GlobalDockingProportion}" />
+                        </ProportionalStackPanel>
+                        <ProportionalStackPanel Orientation="Vertical">
+                            <local:DropZone x:Name="PART_TopIndicator"
+                                            DockProperties.IndicatorDockOperation="Top"
+                                            ProportionalStackPanel.Proportion="{x:Static DockSettings.GlobalDockingProportion}" />
+                            <Border />
+                            <local:DropZone x:Name="PART_BottomIndicator"
+                                            DockProperties.IndicatorDockOperation="Bottom"
+                                            ProportionalStackPanel.Proportion="{x:Static DockSettings.GlobalDockingProportion}" />
+                        </ProportionalStackPanel>
+                        <local:DropHighlight>
+                            <Border />
+                        </local:DropHighlight>
+                        <Panel x:Name="PART_SelectorPanel">
+                            <!--  Thinner at the top, where the headers of the panes are.  -->
+                            <local:DropArea x:Name="PART_TopSelector"
+                                            Depth="8"
+                                            VerticalAlignment="Top"
+                                            DockProperties.IndicatorDockOperation="Top" />
+                            <local:DropArea x:Name="PART_BottomSelector"
+                                            Depth="14"
+                                            VerticalAlignment="Bottom"
+                                            DockProperties.IndicatorDockOperation="Bottom" />
+                            <local:DropArea x:Name="PART_LeftSelector"
+                                            Depth="14"
+                                            HorizontalAlignment="Left"
+                                            DockProperties.IndicatorDockOperation="Left" />
+                            <local:DropArea x:Name="PART_RightSelector"
+                                            Depth="14"
+                                            HorizontalAlignment="Right"
+                                            DockProperties.IndicatorDockOperation="Right" />
+                        </Panel>
+                    </Panel>
+                </ControlTemplate>
+            </Setter>
+
+            <Style Selector="^ /template/ local|DropZone, ^ /template/ local|DropArea">
+                <Setter Property="Opacity" Value="0" />
+            </Style>
+        </ControlTheme>
+
+        <!--
+            What the pointer carries along: the name of the tab, and beside it that it would float where it is now, or the key
+            that floats it there as well (see TabDrag). Where it would dock is what the highlight shows. Dock keeps the size
+            that this has at first for the window around it, so the two texts take the room of the longer one.
+        -->
+        <ControlTheme x:Key="{x:Type DragPreviewControl}" TargetType="DragPreviewControl">
+            <Setter Property="ContentTemplate">
+                <DataTemplate DataType="core:IDockable">
+                    <TextBlock MaxWidth="180"
+                               Text="{Binding Title}"
+                               TextTrimming="CharacterEllipsis" />
+                </DataTemplate>
+            </Setter>
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Grid Height="30"
+                          HorizontalAlignment="Left"
+                          VerticalAlignment="Top"
+                          ColumnDefinitions="Auto,Auto"
+                          TextElement.FontSize="{DynamicResource DockFontSizeNormal}"
+                          TextElement.Foreground="{DynamicResource TextFillColorPrimaryBrush}">
+                        <Border x:Name="PART_Surface"
+                                Grid.ColumnSpan="2"
+                                Background="{DynamicResource FlyoutPresenterBackground}"
+                                BorderBrush="{DynamicResource DockBorderStrongBrush}"
+                                BorderThickness="1"
+                                CornerRadius="{DynamicResource ControlCornerRadius}" />
+                        <ContentPresenter Margin="12,0"
+                                          VerticalAlignment="Center"
+                                          Content="{TemplateBinding DataContext}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}" />
+                        <StackPanel Grid.Column="1"
+                                    Margin="0,0,12,0"
+                                    Orientation="Horizontal"
+                                    Spacing="12">
+                            <Rectangle Width="1"
+                                       Height="14"
+                                       Fill="{DynamicResource DockBorderStrongBrush}" />
+                            <Panel VerticalAlignment="Center">
+                                <TextBlock x:Name="PART_Float"
+                                           Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                           Opacity="0"
+                                           Text="{DynamicResource DragPreviewControlFloatString}" />
+                                <TextBlock x:Name="PART_FloatKey"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           Text="{x:Static lang:DockStrings.DragPreviewControlFloatKeyString}" />
+                            </Panel>
+                        </StackPanel>
+                    </Grid>
+                </ControlTemplate>
+            </Setter>
+
+            <Style Selector="^[Status=Float] /template/ TextBlock#PART_Float">
+                <Setter Property="Opacity" Value="1" />
+            </Style>
+            <Style Selector="^[Status=Float] /template/ TextBlock#PART_FloatKey">
+                <Setter Property="Opacity" Value="0" />
+            </Style>
+        </ControlTheme>
+
+        <!--  Dock's template for the window of a tool (HostWindow.axaml), with the buttons of the window over the row of the tabs.  -->
+        <DataTemplate x:Key="FloatingWindowContentTemplate" DataType="dmc:IRootDock">
+            <Panel Margin="{Binding $parent[HostWindow].OffScreenMargin}">
+                <OverlayHost VisualTreeLifecycleBehavior.IsEnabled="True">
+                    <DockControl Layout="{Binding}" />
+                </OverlayHost>
+                <local:FloatingWindowButtons HorizontalAlignment="Right" VerticalAlignment="Top" />
+            </Panel>
+        </DataTemplate>
+
+        <!--  Dock's template (RootDockControl.axaml), with edge strips that open for the first tool that hides there.  -->
+        <ControlTheme x:Key="{x:Type RootDockControl}"
+                      x:DataType="dmc:IRootDock"
+                      BasedOn="{StaticResource {x:Type RootDockControl}}"
+                      TargetType="RootDockControl">
+            <Setter Property="Template">
+                <ControlTemplate x:CompileBindings="True">
+                    <DockableControl TrackingMode="Visible">
+                        <DockPanel Background="Transparent" DockProperties.IsDropArea="False">
+                            <ctrls:RevealHost DockPanel.Dock="Left"
+                                              IsOpen="{Binding !!LeftPinnedDockables?.Count, TargetNullValue={x:False}, FallbackValue={x:False}}"
+                                              From="Left"
+                                              Pace="{x:Static local:MotionFrames.Pace}">
+                                <ctrls:RevealHost.ChildTemplate>
+                                    <Template>
+                                        <ToolPinnedControl ItemsSource="{Binding LeftPinnedDockables}" Orientation="Vertical" />
+                                    </Template>
+                                </ctrls:RevealHost.ChildTemplate>
+                            </ctrls:RevealHost>
+                            <ctrls:RevealHost DockPanel.Dock="Right"
+                                              IsOpen="{Binding !!RightPinnedDockables?.Count, TargetNullValue={x:False}, FallbackValue={x:False}}"
+                                              From="Right"
+                                              Pace="{x:Static local:MotionFrames.Pace}">
+                                <ctrls:RevealHost.ChildTemplate>
+                                    <Template>
+                                        <ToolPinnedControl ItemsSource="{Binding RightPinnedDockables}" Orientation="Vertical" />
+                                    </Template>
+                                </ctrls:RevealHost.ChildTemplate>
+                            </ctrls:RevealHost>
+                            <ctrls:RevealHost DockPanel.Dock="Top"
+                                              IsOpen="{Binding !!TopPinnedDockables?.Count, TargetNullValue={x:False}, FallbackValue={x:False}}"
+                                              From="Top"
+                                              Pace="{x:Static local:MotionFrames.Pace}">
+                                <ctrls:RevealHost.ChildTemplate>
+                                    <Template>
+                                        <ToolPinnedControl ItemsSource="{Binding TopPinnedDockables}" Orientation="Horizontal" />
+                                    </Template>
+                                </ctrls:RevealHost.ChildTemplate>
+                            </ctrls:RevealHost>
+                            <ctrls:RevealHost DockPanel.Dock="Bottom"
+                                              IsOpen="{Binding !!BottomPinnedDockables?.Count, TargetNullValue={x:False}, FallbackValue={x:False}}"
+                                              From="Bottom"
+                                              Pace="{x:Static local:MotionFrames.Pace}">
+                                <ctrls:RevealHost.ChildTemplate>
+                                    <Template>
+                                        <ToolPinnedControl ItemsSource="{Binding BottomPinnedDockables}" Orientation="Horizontal" />
+                                    </Template>
+                                </ctrls:RevealHost.ChildTemplate>
+                            </ctrls:RevealHost>
+                            <PinnedDockHostPanel PinnedDockAlignment="{Binding PinnedDock?.Alignment, TargetNullValue={x:Static core:Alignment.Unset}, FallbackValue={x:Static core:Alignment.Unset}}" PinnedDockDisplayMode="{Binding PinnedDockDisplayMode}">
+                                <DeferredContentControl Name="PART_MainContent" Content="{Binding ActiveDockable}" />
+                                <PinnedDockControl />
+                            </PinnedDockHostPanel>
+                        </DockPanel>
+                    </DockableControl>
+                </ControlTemplate>
+            </Setter>
+        </ControlTheme>
+
+        <ControlTheme x:Key="{x:Type ToolPinnedControl}"
+                      x:DataType="dmc:IRootDock"
+                      BasedOn="{StaticResource {x:Type ToolPinnedControl}}"
+                      TargetType="ToolPinnedControl">
+            <Setter Property="ItemsPanel">
+                <ItemsPanelTemplate>
+                    <local:ToolTabsPanel x:CompileBindings="True"
+                                         DockProperties.IsDropArea="True"
+                                         Orientation="{Binding $parent[ToolPinnedControl].Orientation}" />
+                </ItemsPanelTemplate>
+            </Setter>
+        </ControlTheme>
+
+        <!--  Dock's template (PinnedDockControl.axaml), in which the tool slides out from its edge.  -->
+        <ControlTheme x:Key="{x:Type PinnedDockControl}"
+                      x:DataType="dmc:IRootDock"
+                      BasedOn="{StaticResource {x:Type PinnedDockControl}}"
+                      TargetType="PinnedDockControl">
+            <Setter Property="Template">
+                <ControlTemplate x:CompileBindings="True">
+                    <local:PinnedDockSlide>
