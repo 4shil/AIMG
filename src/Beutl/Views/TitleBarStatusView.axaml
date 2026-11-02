@@ -1,0 +1,162 @@
+<UserControl x:Class="Beutl.Views.TitleBarStatusView"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:output="using:Beutl.Editor.Components.OutputTab.ViewModels"
+             xmlns:views="using:Beutl.Views"
+             xmlns:vm="using:Beutl.ViewModels"
+             d:DesignHeight="32"
+             d:DesignWidth="32"
+             x:CompileBindings="True"
+             x:DataType="vm:TitleBarStatusViewModel"
+             mc:Ignorable="d">
+    <UserControl.Styles>
+        <Style Selector="StackPanel.section > TextBlock.header">
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Margin" Value="0,0,0,2" />
+        </Style>
+        <Style Selector="Grid.rows > TextBlock">
+            <Setter Property="TextWrapping" Value="Wrap" />
+        </Style>
+        <Style Selector="Grid.rows > TextBlock.label">
+            <Setter Property="MaxWidth" Value="148" />
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+        </Style>
+        <Style Selector="TextBlock.status">
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+        </Style>
+        <Style Selector="TextBlock.warning">
+            <Setter Property="Foreground" Value="{DynamicResource SystemFillColorCautionBrush}" />
+        </Style>
+    </UserControl.Styles>
+
+    <Button x:Name="StatusButton"
+            AutomationProperties.Name="{x:Static lang:StatusStrings.Title}"
+            HorizontalContentAlignment="Stretch"
+            VerticalContentAlignment="Stretch"
+            ToolTip.Tip="{Binding ToolTip.Value}"
+            Theme="{StaticResource TitleBarButtonStyle}">
+        <Button.Flyout>
+            <Flyout Closed="OnFlyoutClosed"
+                    FlyoutPresenterTheme="{StaticResource CompactFlyoutPresenterTheme}"
+                    Opening="OnFlyoutOpening"
+                    Placement="BottomEdgeAlignedRight">
+                <ScrollViewer MaxHeight="640" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel Width="320"
+                                Margin="12,8"
+                                Grid.IsSharedSizeScope="True"
+                                Spacing="16">
+                        <TextBlock Text="{x:Static lang:StatusStrings.Title}" Theme="{StaticResource BodyStrongTextBlockStyle}" />
+
+                        <!--  描画環境  -->
+                        <StackPanel Classes="section" Spacing="4">
+                            <TextBlock Classes="header" Text="{x:Static lang:StatusStrings.Rendering}" />
+                            <TextBlock Classes="warning"
+                                       IsVisible="{Binding IsGraphicsUnavailable.Value}"
+                                       Text="{x:Static lang:StatusStrings.GraphicsUnavailable}"
+                                       TextWrapping="Wrap" />
+                            <Grid Classes="rows"
+                                  ColumnSpacing="12"
+                                  RowDefinitions="Auto,Auto,Auto,Auto,Auto"
+                                  RowSpacing="4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" SharedSizeGroup="Label" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Classes="label" Text="{x:Static lang:StatusStrings.Gpu}" />
+                                <TextBlock Grid.Column="1" Text="{Binding GpuText.Value}" />
+                                <TextBlock Grid.Row="1"
+                                           Classes="label"
+                                           Text="{x:Static lang:StatusStrings.GraphicsApi}" />
+                                <TextBlock Grid.Row="1"
+                                           Grid.Column="1"
+                                           Text="{Binding GraphicsApiText.Value}" />
+                                <TextBlock Grid.Row="2"
+                                           Classes="label"
+                                           Text="{x:Static lang:StatusStrings.VideoMemory}" />
+                                <TextBlock Grid.Row="2"
+                                           Grid.Column="1"
+                                           Text="{Binding VideoMemoryText.Value}" />
+                                <TextBlock Grid.Row="3"
+                                           Classes="label"
+                                           Text="{x:Static lang:StatusStrings.Rendering3D}" />
+                                <TextBlock Grid.Row="3"
+                                           Grid.Column="1"
+                                           Classes.warning="{Binding IsRendering3DUnavailable.Value}"
+                                           Text="{Binding Rendering3DText.Value}" />
+                                <TextBlock Grid.Row="4"
+                                           Classes="label"
+                                           Text="{x:Static lang:StatusStrings.MaxRenderBufferSize}" />
+                                <TextBlock Grid.Row="4"
+                                           Grid.Column="1"
+                                           Text="{Binding MaxRenderBufferSizeText.Value}" />
+                            </Grid>
+                        </StackPanel>
+
+                        <!--  リソース使用量  -->
+                        <StackPanel Classes="section" Spacing="4">
+                            <TextBlock Classes="header" Text="{x:Static lang:StatusStrings.Resources}" />
+                            <Grid Classes="rows"
+                                  ColumnSpacing="12"
+                                  RowDefinitions="Auto,Auto,Auto"
+                                  RowSpacing="4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" SharedSizeGroup="Label" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Classes="label" Text="{x:Static lang:StatusStrings.ProcessMemory}" />
+                                <TextBlock Grid.Column="1" Text="{Binding ProcessMemoryText.Value}" />
+                                <TextBlock Grid.Row="1"
+                                           Classes="label"
+                                           Text="{x:Static lang:StatusStrings.ManagedHeap}" />
+                                <TextBlock Grid.Row="1"
+                                           Grid.Column="1"
+                                           Text="{Binding ManagedHeapText.Value}" />
+                                <TextBlock Grid.Row="2"
+                                           Classes="label"
+                                           Text="{x:Static lang:Strings.FrameCache}" />
+                                <TextBlock Grid.Row="2"
+                                           Grid.Column="1"
+                                           Text="{Binding FrameCacheText.Value}" />
+                            </Grid>
+                        </StackPanel>
+
+                        <!--  バックグラウンド処理  -->
+                        <StackPanel Classes="section" Spacing="4">
+                            <TextBlock Classes="header" Text="{x:Static lang:StatusStrings.BackgroundTasks}" />
+                            <Grid Classes="rows"
+                                  ColumnSpacing="12"
+                                  RowDefinitions="Auto,Auto"
+                                  RowSpacing="4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" SharedSizeGroup="Label" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Classes="label" Text="{x:Static lang:StatusStrings.Startup}" />
+                                <TextBlock Grid.Column="1" Text="{Binding StartupText.Value}" />
+                                <TextBlock Grid.Row="1"
+                                           Classes="label"
+                                           Text="{x:Static lang:Strings.Output}" />
+                                <TextBlock Grid.Row="1"
+                                           Grid.Column="1"
+                                           Text="{Binding OutputsText.Value}" />
+                            </Grid>
+                            <ItemsControl x:Name="RunningOutputRows"
+                                          Margin="0,4,0,8"
+                                          IsVisible="{Binding HasRunningOutputs.Value}"
+                                          ItemsSource="{Binding RunningOutputs}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <StackPanel Spacing="12" />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="output:RunningOutputViewModel">
+                                        <Grid ColumnDefinitions="*,Auto"
+                                              ColumnSpacing="8"
+                                              RowDefinitions="Auto,Auto,Auto"
+                                              RowSpacing="4">
