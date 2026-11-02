@@ -1,0 +1,18 @@
+<Window x:Class="Beutl.Views.MacWindow"
+        xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:local="using:Beutl.Views"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:vm="using:Beutl.ViewModels"
+        Title="{Binding WindowTitle.Value}"
+        d:DesignHeight="720"
+        d:DesignWidth="1280"
+        x:DataType="vm:MainViewModel"
+        Background="{DynamicResource MainWindowBackground}"
+        mc:Ignorable="d">
+    <NativeMenu.Menu>
+        <NativeMenu />
+    </NativeMenu.Menu>
+    <local:MainView x:Name="mainView" />
+</Window>

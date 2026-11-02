@@ -1,0 +1,243 @@
+﻿<UserControl x:Class="Beutl.Views.MainView"
+             x:Name="Root"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="using:Beutl.Controls"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             xmlns:tutorial="using:Beutl.Views.Tutorial"
+             xmlns:views="using:Beutl.Views"
+             xmlns:vm="using:Beutl.ViewModels"
+             xmlns:wnd="using:FluentAvalonia.UI.Windowing"
+             Padding="0"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             x:CompileBindings="True"
+             x:DataType="vm:MainViewModel"
+             Focusable="True"
+             mc:Ignorable="d">
+
+    <Design.DataContext>
+        <vm:MainViewModel />
+    </Design.DataContext>
+
+    <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,1,*">
+        <Grid x:Name="Titlebar"
+              Grid.ColumnSpan="2"
+              Background="Transparent"
+              ColumnDefinitions="Auto,Auto,Auto,*,Auto">
+            <Image Name="WindowIcon"
+                   MaxWidth="24"
+                   MaxHeight="24"
+                   Margin="8,0"
+                   VerticalAlignment="Center"
+                   RenderOptions.BitmapInterpolationMode="HighQuality"
+                   Source="{DynamicResource AppIconImage}" />
+
+            <!-- Opens and closes the project list beside the editor area. The start screen lists the projects
+                 itself and shows no pane, so there is nothing to toggle then. -->
+            <Button x:Name="ProjectListToggle"
+                    Grid.Column="1"
+                    Classes.expanded="{Binding ProjectList.ShowsPane.Value}"
+                    Click="ProjectListToggle_Click"
+                    IsVisible="{Binding ChatToMotion.ShowsFullEditor.Value}"
+                    Theme="{StaticResource TitleBarButtonStyle}"
+                    WindowDecorationProperties.ElementRole="User">
+                <Button.Styles>
+                    <Style Selector="Button#ProjectListToggle">
+                        <Setter Property="ToolTip.Tip" Value="{x:Static lang:Strings.ProjectList_Expand}" />
+                        <Setter Property="AutomationProperties.Name" Value="{x:Static lang:Strings.ProjectList_Expand}" />
+                    </Style>
+                    <Style Selector="Button#ProjectListToggle.expanded">
+                        <Setter Property="ToolTip.Tip" Value="{x:Static lang:Strings.ProjectList_Collapse}" />
+                        <Setter Property="AutomationProperties.Name" Value="{x:Static lang:Strings.ProjectList_Collapse}" />
+                    </Style>
+                    <Style Selector="Button#ProjectListToggle > icons|FluentIcon">
+                        <Setter Property="Icon" Value="PanelLeftExpand" />
+                    </Style>
+                    <Style Selector="Button#ProjectListToggle.expanded > icons|FluentIcon">
+                        <Setter Property="Icon" Value="PanelLeftContract" />
+                    </Style>
+                </Button.Styles>
+                <icons:FluentIcon />
+            </Button>
+
+            <Menu x:Name="MenuBar"
+                  Grid.Column="2"
+                  IsTabStop="True"
+                  WindowDecorationProperties.ElementRole="User" />
+
+            <!-- Left-aligned, the star column is as wide as the breadcrumb wants and no wider than the room left
+                 beside the buttons, so the breadcrumb trims instead of running under them. -->
+            <Grid x:Name="TitleBreadcrumbHost"
+                  Grid.Column="3"
+                  HorizontalAlignment="Left"
+                  ColumnDefinitions="*,Auto">
+                <views:TitleBreadcrumbBar Name="TitleBreadcrumbBar"
+                                          Margin="8,0,8,0"
+                                          MinWidth="0"
+                                          WindowDecorationProperties.ElementRole="User"
+                                          DataContext="{Binding TitleBreadcrumbBar}" />
+                <views:TitleBarBranchView x:Name="TitleBarBranchWidget"
+                                          Grid.Column="1"
+                                          Margin="8,0,0,0"
+                                          VerticalAlignment="Center"
+                                          WindowDecorationProperties.ElementRole="User"
+                                          DataContext="{Binding TitleBarBranch}" />
+            </Grid>
+
+            <StackPanel x:Name="TitlebarActions"
+                        Grid.Column="4"
+                        Margin="0,0,4,0"
+                        HorizontalAlignment="Right"
+                        Orientation="Horizontal"
+                        Spacing="8">
+                <TextBlock VerticalAlignment="Center"
+                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                           IsVisible="{CompiledBinding IsDebuggerAttached}"
+                           Text="{x:Static lang:Strings.Debug}" />
+
+                <Button WindowDecorationProperties.ElementRole="User"
+                        Click="OpenFeedbackClick"
+                        ToolTip.Tip="{x:Static lang:Strings.Feedback}"
+                        Theme="{StaticResource TitleBarButtonStyle}">
+                    <icons:FluentIcon Icon="Chat" Margin="0,0,0,2" />
+                </Button>
+
+                <views:TitleBarStatusView WindowDecorationProperties.ElementRole="User"
+                                          DataContext="{Binding Status}" />
+
+                <Button x:Name="OpenNotificationsButton"
+                        HorizontalContentAlignment="Stretch"
+                        VerticalContentAlignment="Stretch"
+                        WindowDecorationProperties.ElementRole="User"
+                        Theme="{StaticResource TitleBarButtonStyle}">
+                    <Button.Flyout>
+                        <Flyout FlyoutPresenterTheme="{StaticResource CompactFlyoutPresenterTheme}">
+                            <ScrollViewer>
+                                <StackPanel x:Name="HiddenNotificationPanel" Spacing="4" />
+                            </ScrollViewer>
+                        </Flyout>
+                    </Button.Flyout>
+                    <Panel>
+                        <icons:FluentIcon HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"
+                                          Icon="Alert" />
+                        <ui:FAInfoBadge Width="8"
+                                      Height="8"
+                                      Margin="0,4,4,0"
+                                      HorizontalAlignment="Right"
+                                      VerticalAlignment="Top"
+                                      controls:RevealMotion.Mode="Pop"
+                                      IsVisible="{Binding !!#HiddenNotificationPanel.Children.Count}" />
+                    </Panel>
+                </Button>
+            </StackPanel>
+        </Grid>
+        <Border Grid.Row="1"
+                Grid.ColumnSpan="2"
+                HorizontalAlignment="Stretch"
+                Background="{DynamicResource TitleBarBottomBorderBrush}" />
+
+        <!-- In a narrow window the pane opens over the editor: it spans the editor's column too, so it takes no
+             width of its own, and the editor dims behind it. A click outside it or Escape closes it. -->
+        <Border x:Name="ProjectListScrim"
+                Grid.Row="2"
+                Grid.ColumnSpan="2"
+                ZIndex="1"
+                Background="{DynamicResource SmokeFillColorDefaultBrush}"
+                controls:RevealMotion.Mode="Fade"
+                IsVisible="{Binding ProjectList.IsOverlayOpen.Value}" />
+
+        <views:ProjectListView x:Name="ProjectListPane"
+                               Grid.Row="2"
+                               HorizontalAlignment="Left"
+                               ZIndex="1"
+                               IsVisible="{Binding #Root.DataContext.ChatToMotion.ShowsFullEditor.Value}"
+                               DataContext="{Binding ProjectList}">
+            <views:ProjectListView.Styles>
+                <!-- Over the editor, the pane's surface needs the window's own beneath it. -->
+                <Style Selector="views|ProjectListView.overlay">
+                    <Setter Property="Background" Value="{DynamicResource MainWindowBackground}" />
+                </Style>
+            </views:ProjectListView.Styles>
+        </views:ProjectListView>
+
+        <views:EditorHostView Name="EditorHost"
+                              Grid.Row="2"
+                              Grid.Column="1"
+                              DataContext="{Binding EditorHost.SelectedTabItem.Value.Context.Value}"
+                              IsEnabled="{Binding !#ProjectLifecycleOverlay.IsVisible}"
+                              IsVisible="{Binding #Root.DataContext.ChatToMotion.ShowsFullEditor.Value}" />
+
+        <views:ChatToMotionView x:Name="ChatToMotionHome"
+                                Grid.Row="2"
+                                Grid.Column="0"
+                                Grid.ColumnSpan="2"
+                                DataContext="{Binding ChatToMotion}"
+                                IsEnabled="{Binding !#ProjectLifecycleOverlay.IsVisible}"
+                                IsVisible="{Binding ShowsHome.Value}" />
+
+        <!-- Covers the editor area while it waits for project and version-control operations. -->
+        <Border x:Name="ProjectLifecycleOverlay"
+                Grid.Row="2"
+                Grid.Column="1"
+                Background="{DynamicResource MainWindowBackground}"
+                controls:RevealMotion.Mode="Fade"
+                IsVisible="{Binding EditorHost.LifecycleProgress.Value, Converter={x:Static ObjectConverters.IsNotNull}}">
+            <StackPanel MaxWidth="560"
+                        Margin="32"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        Spacing="12">
+                <ui:FAProgressRing Width="40"
+                                   Height="40"
+                                   HorizontalAlignment="Center"
+                                   IsIndeterminate="{Binding #ProjectLifecycleOverlay.IsVisible}" />
+                <TextBlock x:Name="ProjectLifecycleTitle"
+                           HorizontalAlignment="Center"
+                           Text="{Binding EditorHost.LifecycleProgress.Value.Title}"
+                           TextAlignment="Center"
+                           TextWrapping="Wrap"
+                           Theme="{StaticResource SubtitleTextBlockStyle}" />
+                <TextBlock x:Name="ProjectLifecycleMessage"
+                           HorizontalAlignment="Center"
+                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                           Text="{Binding EditorHost.LifecycleProgress.Value.Message}"
+                           TextAlignment="Center"
+                           TextWrapping="Wrap" />
+            </StackPanel>
+        </Border>
+
+        <StackPanel x:Name="NotificationPanel"
+                    Grid.RowSpan="3"
+                    Grid.ColumnSpan="2"
+                    ZIndex="2"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Top"
+                    Spacing="4">
+            <StackPanel.Styles>
+                <StyleInclude Source="/Views/NotificationPanelStyles.axaml" />
+            </StackPanel.Styles>
+        </StackPanel>
+
+        <tutorial:TutorialOverlay x:Name="TutorialOverlayPanel"
+                                  Grid.RowSpan="3"
+                                  Grid.ColumnSpan="2"
+                                  ZIndex="2" />
+
+        <views:CommandPaletteView Grid.RowSpan="3"
+                                  Grid.ColumnSpan="2"
+                                  ZIndex="2"
+                                  DataContext="{Binding CommandPalette}" />
+        <views:TabSwitcherView x:Name="TabSwitcherOverlay"
+                               Grid.RowSpan="3"
+                               Grid.ColumnSpan="2"
+                               ZIndex="2"
+                               DataContext="{Binding TabSwitcher}" />
+    </Grid>
+
+</UserControl>
