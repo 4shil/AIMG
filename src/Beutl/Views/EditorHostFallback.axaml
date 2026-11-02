@@ -1,0 +1,243 @@
+<UserControl x:Class="Beutl.Views.EditorHostFallback"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:beutl="using:Beutl"
+             xmlns:controls="using:Beutl.Controls"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:icons="using:FluentIcons.Avalonia.Fluent"
+             xmlns:lang="using:Beutl.Language"
+             xmlns:local="using:Beutl.Views"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             xmlns:vm="using:Beutl.ViewModels"
+             xmlns:xaml="using:Avalonia.Markup.Xaml.MarkupExtensions"
+             d:DesignHeight="720"
+             d:DesignWidth="1280"
+             mc:Ignorable="d">
+    <UserControl.Resources>
+        <!-- An empty frame in the corner marks of a camera's viewfinder: nothing has been shot here yet. -->
+        <ControlTheme x:Key="ViewfinderTheme" TargetType="ContentControl">
+            <Setter Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Panel>
+                        <Border Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}" />
+                        <Border Classes="viewfinder-mark"
+                                HorizontalAlignment="Left"
+                                VerticalAlignment="Top"
+                                BorderThickness="1.5,1.5,0,0" />
+                        <Border Classes="viewfinder-mark"
+                                HorizontalAlignment="Right"
+                                VerticalAlignment="Top"
+                                BorderThickness="0,1.5,1.5,0" />
+                        <Border Classes="viewfinder-mark"
+                                HorizontalAlignment="Left"
+                                VerticalAlignment="Bottom"
+                                BorderThickness="1.5,0,0,1.5" />
+                        <Border Classes="viewfinder-mark"
+                                HorizontalAlignment="Right"
+                                VerticalAlignment="Bottom"
+                                BorderThickness="0,0,1.5,1.5" />
+                        <ContentPresenter HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"
+                                          Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}" />
+                    </Panel>
+                </ControlTemplate>
+            </Setter>
+        </ControlTheme>
+
+        <!-- The frame carries the selection in the grid, so the cell itself draws nothing. -->
+        <ControlTheme x:Key="RecentGridItemTheme" TargetType="ListBoxItem">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Padding" Value="8" />
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <ContentPresenter Name="PART_ContentPresenter"
+                                      Padding="{TemplateBinding Padding}"
+                                      HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                      VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}"
+                                      Background="{TemplateBinding Background}"
+                                      Content="{TemplateBinding Content}"
+                                      ContentTemplate="{TemplateBinding ContentTemplate}" />
+                </ControlTemplate>
+            </Setter>
+        </ControlTheme>
+
+        <DataTemplate x:Key="RepositorySourceTemplate" x:DataType="vm:RecentProjectItem">
+            <StackPanel Orientation="Horizontal" Spacing="4">
+                <icons:FluentIcon FontSize="13"
+                                  VerticalAlignment="Center"
+                                  Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                  Icon="{CompiledBinding RepositoryIcon}" />
+                <TextBlock VerticalAlignment="Center"
+                           FontSize="12"
+                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                           Text="{CompiledBinding RepositoryLabel.Value}" />
+            </StackPanel>
+        </DataTemplate>
+
+        <DataTemplate x:Key="RecentGridItemTemplate" x:DataType="vm:RecentProjectItem">
+            <StackPanel Classes.missing="{CompiledBinding IsMissing.Value}"
+                        Spacing="8"
+                        ToolTip.Tip="{CompiledBinding ToolTipText}">
+                <local:WideFramePanel>
+                    <Border Background="{DynamicResource SubtleFillColorSecondaryBrush}"
+                            ClipToBounds="True"
+                            CornerRadius="{DynamicResource ControlCornerRadius}">
+                        <Panel>
+                            <ContentControl Background="Transparent"
+                                            IsVisible="{CompiledBinding HasNoThumbnail.Value}"
+                                            Theme="{StaticResource ViewfinderTheme}">
+                                <icons:FluentIcon FontSize="28"
+                                                  Foreground="{DynamicResource TextFillColorTertiaryBrush}"
+                                                  Icon="VideoClip" />
+                            </ContentControl>
+                            <Border Background="{DynamicResource AccentFillColorDefaultBrush}" Opacity="0.10"
+                                    IsVisible="{CompiledBinding ShowRemotePlaceholder.Value}" />
+                            <icons:FluentIcon FontSize="32" Icon="CloudArrowDown"
+                                              Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}"
+                                              IsVisible="{CompiledBinding ShowRemotePlaceholder.Value}" />
+                            <Image Classes="recent-thumb" RenderOptions.BitmapInterpolationMode="HighQuality" Source="{CompiledBinding Thumbnail.Value}" />
+                            <Border Background="{DynamicResource ControlOnImageFillColorDefaultBrush}" IsVisible="{Binding #openingRing.IsVisible}" />
+                            <ui:FAProgressRing x:Name="openingRing"
+                                               Width="32"
+                                               Height="32"
+                                               IsIndeterminate="{CompiledBinding $self.IsVisible}">
+                                <ui:FAProgressRing.IsVisible>
+                                    <MultiBinding Converter="{x:Static ObjectConverters.AreAllEqual}">
+                                        <xaml:CompiledBindingExtension Path="OpeningKey" />
+                                        <xaml:CompiledBindingExtension Path="$parent[local:EditorHostFallback].OpeningFile" />
+                                    </MultiBinding>
+                                </ui:FAProgressRing.IsVisible>
+                            </ui:FAProgressRing>
+                        </Panel>
+                    </Border>
+                    <Border Classes="frame-ring"
+                            CornerRadius="{DynamicResource ControlCornerRadius}"
+                            IsHitTestVisible="False" />
+                </local:WideFramePanel>
+                <StackPanel Margin="2,0" Spacing="1">
+                    <TextBlock Text="{CompiledBinding Name}"
+                               TextTrimming="CharacterEllipsis"
+                               TextWrapping="NoWrap" />
+                    <DockPanel>
+                        <ContentControl DockPanel.Dock="Left"
+                                        Margin="0,0,10,0"
+                                        Content="{CompiledBinding}"
+                                        ContentTemplate="{StaticResource RepositorySourceTemplate}"
+                                        IsVisible="{CompiledBinding RepositoryLabel.Value, Converter={x:Static ObjectConverters.IsNotNull}}" />
+                        <TextBlock VerticalAlignment="Center" FontSize="12"
+                                   Text="{CompiledBinding Status.Value}" TextTrimming="CharacterEllipsis"
+                                   Theme="{StaticResource LabelTextBlockStyle}" />
+                    </DockPanel>
+                </StackPanel>
+            </StackPanel>
+        </DataTemplate>
+
+        <DataTemplate x:Key="RecentListItemTemplate" x:DataType="vm:RecentProjectItem">
+            <Grid Margin="0,4"
+                  Classes.missing="{CompiledBinding IsMissing.Value}"
+                  ColumnDefinitions="Auto,*,Auto"
+                  ColumnSpacing="12"
+                  ToolTip.Tip="{CompiledBinding ToolTipText}">
+                <Border Width="64"
+                        Height="36"
+                        VerticalAlignment="Center"
+                        Background="{DynamicResource SubtleFillColorSecondaryBrush}"
+                        ClipToBounds="True"
+                        CornerRadius="4">
+                    <Panel>
+                        <icons:FluentIcon FontSize="16"
+                                          Foreground="{DynamicResource TextFillColorTertiaryBrush}"
+                                          Icon="VideoClip"
+                                          IsVisible="{CompiledBinding HasNoThumbnail.Value}" />
+                        <Border Background="{DynamicResource AccentFillColorDefaultBrush}" Opacity="0.10"
+                                IsVisible="{CompiledBinding ShowRemotePlaceholder.Value}" />
+                        <icons:FluentIcon FontSize="18" Icon="CloudArrowDown"
+                                          Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}"
+                                          IsVisible="{CompiledBinding ShowRemotePlaceholder.Value}" />
+                        <Image RenderOptions.BitmapInterpolationMode="HighQuality" Source="{CompiledBinding Thumbnail.Value}" />
+                    </Panel>
+                </Border>
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock Text="{CompiledBinding Name}"
+                               TextTrimming="CharacterEllipsis"
+                               TextWrapping="NoWrap" />
+                    <DockPanel>
+                        <ContentControl DockPanel.Dock="Left"
+                                        Margin="0,0,10,0"
+                                        Content="{CompiledBinding}"
+                                        ContentTemplate="{StaticResource RepositorySourceTemplate}"
+                                        IsVisible="{CompiledBinding RepositoryLabel.Value, Converter={x:Static ObjectConverters.IsNotNull}}" />
+                        <TextBlock VerticalAlignment="Center"
+                                   FontSize="12"
+                                   Text="{CompiledBinding DirectoryName}"
+                                   TextTrimming="PathSegmentEllipsis"
+                                   TextWrapping="NoWrap"
+                                   Theme="{StaticResource LabelTextBlockStyle}" />
+                    </DockPanel>
+                </StackPanel>
+                <Panel Grid.Column="2" VerticalAlignment="Center">
+                    <TextBlock MaxWidth="104" VerticalAlignment="Center" FontSize="12"
+                               IsVisible="{Binding !#openingRing.IsVisible}"
+                               Text="{CompiledBinding Status.Value}" TextTrimming="CharacterEllipsis"
+                               Theme="{StaticResource LabelTextBlockStyle}" />
+                    <ui:FAProgressRing x:Name="openingRing"
+                                       Width="20"
+                                       Height="20"
+                                       HorizontalAlignment="Right"
+                                       IsIndeterminate="{CompiledBinding $self.IsVisible}">
+                        <ui:FAProgressRing.IsVisible>
+                            <MultiBinding Converter="{x:Static ObjectConverters.AreAllEqual}">
+                                <xaml:CompiledBindingExtension Path="OpeningKey" />
+                                <xaml:CompiledBindingExtension Path="$parent[local:EditorHostFallback].OpeningFile" />
+                            </MultiBinding>
+                        </ui:FAProgressRing.IsVisible>
+                    </ui:FAProgressRing>
+                </Panel>
+            </Grid>
+        </DataTemplate>
+    </UserControl.Resources>
+
+    <UserControl.Styles>
+        <Style Selector="Border.viewfinder-mark">
+            <Setter Property="Width" Value="16" />
+            <Setter Property="Height" Value="16" />
+            <Setter Property="Margin" Value="12" />
+            <Setter Property="BorderBrush" Value="{DynamicResource ControlStrongStrokeColorDefaultBrush}" />
+        </Style>
+
+        <Style Selector="Border.frame-ring">
+            <Setter Property="BorderThickness" Value="2" />
+            <Setter Property="BorderBrush" Value="Transparent" />
+        </Style>
+        <Style Selector="Image.recent-thumb">
+            <Setter Property="RenderTransform" Value="scale(1)" />
+            <Setter Property="Transitions">
+                <Transitions>
+                    <TransformOperationsTransition Easing="0,0 0,1"
+                                                   Property="RenderTransform"
+                                                   Duration="00:00:00.200" />
+                </Transitions>
+            </Setter>
+        </Style>
+        <Style Selector="ListBoxItem:pointerover Image.recent-thumb">
+            <Setter Property="RenderTransform" Value="scale(1.03)" />
+        </Style>
+        <Style Selector="ListBoxItem:pointerover Border.frame-ring">
+            <Setter Property="BorderBrush" Value="{DynamicResource ControlStrongStrokeColorDefaultBrush}" />
+        </Style>
+        <Style Selector="ListBoxItem:selected Border.frame-ring">
+            <Setter Property="BorderBrush" Value="{DynamicResource AccentFillColorDefaultBrush}" />
+        </Style>
+        <Style Selector=":is(Control).missing local|WideFramePanel, Grid.missing > Border">
+            <Setter Property="Opacity" Value="0.5" />
+        </Style>
+
+        <Style Selector="ListBox#recentList">
+            <Setter Property="ItemTemplate" Value="{StaticResource RecentListItemTemplate}" />
+        </Style>
+        <!-- A removal near the end clamps the offset: the list comes down with the rows. -->
+        <Style Selector="ListBox#recentList /template/ ScrollViewer">
+            <Setter Property="controls:ImplicitMotion.AnimatesClamps" Value="True" />
