@@ -597,3 +597,602 @@ public sealed class BrowserTools(IBrowserDriver driver) : ToolBase
                             "The tab has no file to save.", "ref", "Give ref, from browser_read_page or browser_find, or url.");
                     }
 
+                    last = null;
+                    await page.StartDownloadAsync(null, cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            DateTime started = DateTime.UtcNow;
+            TimeSpan wait = TimeSpan.FromSeconds(Math.Clamp(waitSeconds, 1, 600));
+            while (true)
+            {
+                BrowserDownload download = last ?? await page.ReadDownloadAsync(cancellationToken).ConfigureAwait(false);
+                last = null;
+                TimeSpan waited = DateTime.UtcNow - started;
+                if (download.State == BrowserDownloadState.Failed)
+                {
+                    throw new ReconcileException(new ToolError(
+                        ErrorCode.BrowserDownloadFailed, "The file was not saved. " + download.Error, null,
+                        "The address may lead to a page instead of a file, or need a sign-in. Look at the page before trying again."));
+                }
+
+                if (download.State == BrowserDownloadState.None && waited >= (wait < s_downloadStartTimeout ? wait : s_downloadStartTimeout))
+                {
+                    IReadOnlyList<BrowserTabInfo>? opened = await OpenedSinceAsync(before, cancellationToken).ConfigureAwait(false);
+                    throw new ReconcileException(new ToolError(
+                        ErrorCode.BrowserDownloadFailed,
+                        opened is null
+                            ? "The click started no download."
+                            : $"The click opened {string.Join(", ", opened.Select(tab => tab.TabId))} and started no download here.",
+                        "ref",
+                        "Read the page: it may show another step, such as a format to choose or a sign-in."));
+                }
+
+                if (download.State == BrowserDownloadState.Completed || (download.State == BrowserDownloadState.Running && waited >= wait))
+                {
+                    return new BrowserDownloadResponse(
+                        State(page.Tab), download.State == BrowserDownloadState.Completed ? "completed" : "running",
+                        download.FileName, download.FilePath, download.ReceivedBytes, download.TotalBytes)
+                    {
+                        OfferedDownload = await page.ReadOfferedDownloadAsync(cancellationToken).ConfigureAwait(false),
+                        Dialogs = dialogs
+                    };
+                }
+
+                await page.DelayAsync(s_downloadPollInterval, cancellationToken).ConfigureAwait(false);
+            }
+        });
+
+    [McpServerTool(Name = "browser_upload_file")]
+    [Description("Puts files into a file field of the page a browser tab shows, or drops them on an area that takes a drop. Many pages hide the field behind a button: browser_find with the selector input[type=file] lists it all the same. Most pages only take the files then and send them with a button of their own, so read the page afterwards. The user is asked each time, except for images, videos and sounds in the project's resources folder. Upload only what the user asked to send to this site." + DialogNote + Untrusted)]
+    public ValueTask<ToolResult<BrowserUploadResponse>> BrowserUploadFile(
+        [Description("Ref of the file field, its label, or the area to drop files on, from browser_read_page or browser_find.")]
+        string @ref,
+        [Description("Absolute paths of the files, 20 at most and 100 MB together.")]
+        string[] paths,
+        [Description(TabIdDescription)]
+        string? tabId = null,
+        CancellationToken cancellationToken = default)
+        => ExecuteAsync(async () =>
+        {
+            if (string.IsNullOrWhiteSpace(@ref))
+                throw ReconcileException.Rejected("ref must name the file field.", nameof(@ref));
+            if (paths is not { Length: > 0 and <= BrowserUploads.MaxFiles })
+                throw ReconcileException.Rejected($"Give 1 to {BrowserUploads.MaxFiles} paths.", nameof(paths));
+            string elementRef = @ref.Trim();
+            string[] files = paths.Select(path => ToolPaths.RequireAbsolute(path, nameof(paths))).ToArray();
+
+            await using IBrowserPage page = await driver
+                .AcquirePageAsync(tabId, new BrowserPageRequest(BrowserAccess.Act), cancellationToken).ConfigureAwait(false);
+            // Before the user is asked about files the page would not take.
+            BrowserScriptAnswer target = await BrowserFrames.CallAsync(
+                page, "uploadTarget", new JsonObject { ["ref"] = elementRef, ["count"] = files.Length }, cancellationToken).ConfigureAwait(false);
+            string site = target.Host;
+            if (site.Length == 0)
+                throw ReconcileException.Rejected("The frame has no site to send a file to.", nameof(@ref));
+
+            IReadOnlyList<BrowserUpload> uploads = await page
+                .OpenUploadsAsync(files, site, BrowserUploads.MaxBytes, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                JsonElement result = (await BrowserUploads.SendAsync(page, elementRef, site, uploads, cancellationToken).ConfigureAwait(false)).Result;
+                BrowserTabInfo tab = await page.SettleAsync(s_settleTimeout, cancellationToken).ConfigureAwait(false);
+                return new BrowserUploadResponse(
+                    State(tab), Text(result, "element"), uploads.Select(file => new BrowserUploadedFile(file.Name, file.Length)).ToArray())
+                {
+                    Dialogs = Dialogs(result)
+                };
+            }
+            finally
+            {
+                foreach (BrowserUpload upload in uploads) upload.Dispose();
+            }
+        });
+
+    [McpServerTool(Name = "browser_hover")]
+    [Description("Moves the pointer onto an element of the page a browser tab shows, by ref or at a viewport point, which opens menus and previews that scripts show on hover. The pointer is made of script events: what a page shows on hover with CSS alone does not appear. The pointer stays there until the next hover or click." + DialogNote + Untrusted)]
+    public ValueTask<ToolResult<BrowserHoverResponse>> BrowserHover(
+        [Description(RefDescription + " Give this, or x and y.")]
+        string? @ref = null,
+        [Description("Viewport x in CSS pixels, with y, instead of ref.")]
+        double? x = null,
+        [Description("Viewport y in CSS pixels.")]
+        double? y = null,
+        [Description(TabIdDescription)]
+        string? tabId = null,
+        CancellationToken cancellationToken = default)
+        => ExecuteAsync(async () =>
+        {
+            JsonObject arguments = Target(@ref, x, y, required: true);
+            await using IBrowserPage page = await driver
+                .AcquirePageAsync(tabId, new BrowserPageRequest(BrowserAccess.Act), cancellationToken).ConfigureAwait(false);
+            (JsonElement result, string? frame) = await BrowserFrames.CallAsync(page, "hover", arguments, cancellationToken).ConfigureAwait(false);
+            return new BrowserHoverResponse(State(page.Tab, result.GetProperty("page"), frame), Text(result, "element"), Text(result, "obscuredBy"))
+            {
+                Dialogs = Dialogs(result)
+            };
+        });
+
+    [McpServerTool(Name = "browser_handle_dialog")]
+    [Description("Chooses the answer to a dialog (alert, confirm or prompt) that the next action on the page a browser tab shows opens: OK with accept true, with promptText as what a prompt returns. Without this call a confirm or prompt is answered as cancelled. The choice is for the next action only and for one dialog: it is gone after that action, whether a dialog opened or not. Pass message, from the dialogs of the action that was cancelled, so that only that dialog is answered. A dialog the page opens on its own, or after the user's own input, is left for the user.")]
+    public ValueTask<ToolResult<BrowserHandleDialogResponse>> BrowserHandleDialog(
+        [Description("True to answer OK, false to cancel.")]
+        bool accept,
+        [Description("What a prompt returns when accepted. Omit to return the page's own default.")]
+        string? promptText = null,
+        [Description("Text the dialog's message must contain for the answer to apply.")]
+        string? message = null,
+        [Description(TabIdDescription)]
+        string? tabId = null,
+        CancellationToken cancellationToken = default)
+        => ExecuteAsync(async () =>
+        {
+            var arguments = new JsonObject { ["accept"] = accept };
+            if (promptText is not null) arguments["promptText"] = promptText;
+            if (!string.IsNullOrEmpty(message)) arguments["message"] = message;
+            await using IBrowserPage page = await driver
+                .AcquirePageAsync(tabId, new BrowserPageRequest(BrowserAccess.Act), cancellationToken).ConfigureAwait(false);
+            JsonElement result = await CallAsync(page, "handleDialog", arguments, cancellationToken).ConfigureAwait(false);
+            return new BrowserHandleDialogResponse(State(page.Tab, result.GetProperty("page"))) { Dialogs = Dialogs(result) };
+        });
+
+    [McpServerTool(Name = "browser_wait_for", ReadOnly = true)]
+    [Description("Waits on the page a browser tab shows until text appears (text), text is gone (textGone), an element matches a CSS selector (selector), or seconds have passed. With several conditions the first to hold ends the wait; with none it simply waits. satisfied is false when the time ran out first. Text is matched against what the page shows, ignoring case.")]
+    public ValueTask<ToolResult<BrowserWaitResponse>> BrowserWaitFor(
+        [Description("Text to wait for.")]
+        string? text = null,
+        [Description("Text to wait for to disappear.")]
+        string? textGone = null,
+        [Description("CSS selector of an element to wait for.")]
+        string? selector = null,
+        [Description("Longest wait, 0.1 to 30 seconds. Default 10.")]
+        double seconds = 10,
+        [Description(TabIdDescription)]
+        string? tabId = null,
+        CancellationToken cancellationToken = default)
+        => ExecuteAsync(async () =>
+        {
+            if (!double.IsFinite(seconds))
+                throw ReconcileException.Rejected("seconds must be a number.", nameof(seconds));
+            TimeSpan limit = TimeSpan.FromSeconds(Math.Clamp(seconds, 0.1, 30));
+            var arguments = new JsonObject();
+            if (!string.IsNullOrWhiteSpace(text)) arguments["text"] = text;
+            if (!string.IsNullOrWhiteSpace(textGone)) arguments["textGone"] = textGone;
+            if (!string.IsNullOrWhiteSpace(selector)) arguments["selector"] = selector;
+
+            await using IBrowserPage page = await driver
+                .AcquirePageAsync(tabId, new BrowserPageRequest(BrowserAccess.Read), cancellationToken).ConfigureAwait(false);
+            long started = Environment.TickCount64;
+            double Waited() => Math.Round((Environment.TickCount64 - started) / 1000.0, 1);
+            if (arguments.Count == 0)
+            {
+                await page.DelayAsync(limit, cancellationToken).ConfigureAwait(false);
+                return new BrowserWaitResponse(State(page.Tab), true, "time", null, Waited());
+            }
+
+            // Every poll sends the same script, which carries the whole page library.
+            string probeScript = BrowserPageScript.Call("waitProbe", arguments, page.Host);
+            while (true)
+            {
+                // A page that is being replaced answers nothing for a moment; the wait goes on in the next one.
+                string? raw = await page.RunScriptAsync(probeScript, cancellationToken).ConfigureAwait(false);
+                if (BrowserPageScript.TryParse(raw, out JsonElement probe) && Text(probe, "matched") is { } matched)
+                    return new BrowserWaitResponse(State(page.Tab, probe.GetProperty("page")), true, matched, Text(probe, "element"), Waited());
+
+                if (Environment.TickCount64 - started >= limit.TotalMilliseconds)
+                    return new BrowserWaitResponse(State(page.Tab), false, null, null, Waited());
+
+                await page.DelayAsync(s_waitPollInterval, cancellationToken).ConfigureAwait(false);
+            }
+        });
+
+    [McpServerTool(Name = "browser_type")]
+    [Description("Types text into a text field of the page a browser tab shows: the field ref names, or the focused one. For a list (select), text is the label or value of the option to choose. clear replaces what the field holds. pressEnter presses Enter afterwards, which submits a search or a form. Passwords, sign-in codes and payment card fields are refused: ask the user to fill those in the tab." + DialogNote + Untrusted)]
+    public ValueTask<ToolResult<BrowserTypeResponse>> BrowserType(
+        [Description("Text to type.")]
+        string text,
+        [Description(RefDescription + " Omit to type into the focused field.")]
+        string? @ref = null,
+        [Description(TabIdDescription)]
+        string? tabId = null,
+        [Description("Replace the field's content instead of adding to it.")]
+        bool clear = false,
+        bool pressEnter = false,
+        CancellationToken cancellationToken = default)
+        => ExecuteAsync(async () =>
+        {
+            JsonObject arguments = Target(@ref, null, null, required: false);
+            arguments["text"] = text;
+            arguments["clear"] = clear;
+
+            await using IBrowserPage page = await driver
+                .AcquirePageAsync(tabId, new BrowserPageRequest(BrowserAccess.Act), cancellationToken).ConfigureAwait(false);
+            // Opened tabs are reported only after an Enter.
+            HashSet<string>? before = pressEnter ? await TabIdsAsync(cancellationToken).ConfigureAwait(false) : null;
+            JsonElement result = (await BrowserFrames.CallAsync(page, "type", arguments, cancellationToken).ConfigureAwait(false)).Result;
+            IReadOnlyList<BrowserDialog>? dialogs = Dialogs(result);
+            string? enterAction = null;
+            if (pressEnter)
+            {
+                JsonObject enter = Target(@ref, null, null, required: false);
+                enter["key"] = "Enter";
+                // The Enter belongs to the typing: an answer chosen for a dialog is still good for it.
+                enter["sameAction"] = true;
+                JsonElement pressed = (await BrowserFrames.CallAsync(page, "pressKey", enter, cancellationToken).ConfigureAwait(false)).Result;
+                enterAction = Text(pressed, "action");
+                if (Dialogs(pressed) is { } more) dialogs = [.. dialogs ?? [], .. more];
+            }
+
+            BrowserTabInfo tab = pressEnter
+                ? await page.SettleAsync(s_settleTimeout, cancellationToken).ConfigureAwait(false)
+                : page.Tab;
+            return new BrowserTypeResponse(
+                State(tab), Text(result, "element"), Text(result, "value"), enterAction,
+                pressEnter ? await OpenedSinceAsync(before!, cancellationToken).ConfigureAwait(false) : null)
+            {
+                Dialogs = dialogs
+            };
+        });
+
+    [McpServerTool(Name = "browser_fill_form")]
+    [Description("Fills several fields of the page a browser tab shows in one call: text fields, lists, checkboxes, radio buttons and switches. Each field has its ref and one of text, options and checked. A field that cannot be filled has an error, and the others are filled all the same, so look at failed. Nothing is submitted: click the form's button afterwards. Passwords, sign-in codes and payment card fields are refused: ask the user to fill those in the tab." + DialogNote + Untrusted)]
+    public ValueTask<ToolResult<BrowserFillFormResponse>> BrowserFillForm(
+        [Description("The fields, 50 at most, in the order to fill them.")]
+        BrowserFormField[] fields,
+        [Description(TabIdDescription)]
+        string? tabId = null,
+        CancellationToken cancellationToken = default)
+        => ExecuteAsync(async () =>
+        {
+            if (fields is not { Length: > 0 and <= MaxFormFields })
+                throw ReconcileException.Rejected($"Give 1 to {MaxFormFields} fields.", nameof(fields));
+            foreach (BrowserFormField field in fields)
+            {
+                if (string.IsNullOrWhiteSpace(field?.Ref))
+                    throw ReconcileException.Rejected("Each field needs a ref.", nameof(fields));
+                if ((field.Text is null ? 0 : 1) + (field.Options is null ? 0 : 1) + (field.Checked is null ? 0 : 1) != 1)
+                    throw ReconcileException.Rejected($"Give one of text, options and checked for {field.Ref}.", nameof(fields));
+            }
+
+            await using IBrowserPage page = await driver
+                .AcquirePageAsync(tabId, new BrowserPageRequest(BrowserAccess.Act), cancellationToken).ConfigureAwait(false);
+            var filled = new List<BrowserFilledField>();
+            var dialogs = new List<BrowserDialog>();
+            await CallAsync(page, "beginAction", [], cancellationToken).ConfigureAwait(false);
+            foreach (BrowserFormField field in fields)
+            {
+                string elementRef = field.Ref.Trim();
+                var arguments = new JsonObject { ["ref"] = elementRef, ["sameAction"] = true };
+                if (field.Text is not null) arguments["text"] = field.Text;
+                if (field.Options is not null) arguments["options"] = new JsonArray(field.Options.Select(name => (JsonNode?)name).ToArray());
+                if (field.Checked is not null) arguments["checked"] = field.Checked;
+                try
+                {
+                    JsonElement result = (await BrowserFrames.CallAsync(page, "fill", arguments, cancellationToken).ConfigureAwait(false)).Result;
+                    filled.Add(new BrowserFilledField(elementRef, Text(result, "element"), Text(result, "value"), null));
+                    if (Dialogs(result) is { } more) dialogs.AddRange(more);
+                }
+                catch (ReconcileException ex) when (ex.Error.Code is ErrorCode.ValidationRejected or ErrorCode.StaleHandle)
+                {
+                    filled.Add(new BrowserFilledField(elementRef, null, null, ex.Error.Message));
+                }
+            }
+
+            BrowserTabInfo tab = await page.SettleAsync(s_settleTimeout, cancellationToken).ConfigureAwait(false);
+            return new BrowserFillFormResponse(State(tab), filled, filled.Count(field => field.Error is not null))
+            {
+                Dialogs = dialogs.Count > 0 ? dialogs : null
+            };
+        });
+
+    [McpServerTool(Name = "browser_press_key")]
+    [Description("Presses a key on the focused element of the page a browser tab shows, or on ref. key is a name such as Enter, Tab, Escape, Backspace, Delete, Space, ArrowDown, PageDown, Home or End, or one character, with modifiers written as Control+A. The page receives script key events; the usual effect of Enter, Space, Tab, Backspace, arrow and paging keys is then carried out, and action reports it (submit, click, focus, insertText, delete, scroll, selectAll or none). Shortcuts of the browser itself, such as copy and paste, do nothing. Use browser_type for text." + DialogNote + Untrusted)]
+    public ValueTask<ToolResult<BrowserPressKeyResponse>> BrowserPressKey(
+        [Description("Key name or one character, optionally with modifiers: Enter, Shift+Tab, Control+A.")]
+        string key,
+        [Description(RefDescription + " Omit to press the key on the focused element.")]
+        string? @ref = null,
+        [Description(TabIdDescription)]
+        string? tabId = null,
+        [Description("Times to press the key, 1 to 50. Default 1.")]
+        int count = 1,
+        CancellationToken cancellationToken = default)
+        => ExecuteAsync(async () =>
+        {
+            if (string.IsNullOrEmpty(key))
+                throw ReconcileException.Rejected("key must not be empty.", nameof(key));
+            JsonObject arguments = Target(@ref, null, null, required: false);
+            arguments["key"] = key;
+            arguments["count"] = Math.Clamp(count, 1, 50);
+
+            await using IBrowserPage page = await driver
+                .AcquirePageAsync(tabId, new BrowserPageRequest(BrowserAccess.Act), cancellationToken).ConfigureAwait(false);
+            HashSet<string> before = await TabIdsAsync(cancellationToken).ConfigureAwait(false);
+            JsonElement result = (await BrowserFrames.CallAsync(page, "pressKey", arguments, cancellationToken).ConfigureAwait(false)).Result;
+            BrowserTabInfo tab = await page.SettleAsync(s_settleTimeout, cancellationToken).ConfigureAwait(false);
+            return new BrowserPressKeyResponse(
+                State(tab), Text(result, "element"), Text(result, "focused"), Text(result, "action") ?? "none",
+                result.GetProperty("handledByPage").GetBoolean(),
+                await OpenedSinceAsync(before, cancellationToken).ConfigureAwait(false))
+            {
+                Dialogs = Dialogs(result)
+            };
+        });
+
+    [McpServerTool(Name = "browser_scroll")]
+    [Description("Scrolls the page a browser tab shows, or the scrollable area that holds ref or the point x, y: by direction and amount, to the top or bottom, or, with ref alone, until that element is in view. moved is false at the end of the scroll range.")]
+    public ValueTask<ToolResult<BrowserScrollResponse>> BrowserScroll(
+        [Description("up, down, left or right.")]
+        string? direction = null,
+        [Description("Distance in CSS pixels. Default: most of the viewport.")]
+        int? amount = null,
+        [Description("top or bottom, instead of direction.")]
+        string? to = null,
+        [Description(RefDescription + " Alone, it is scrolled into view.")]
+        string? @ref = null,
+        [Description("Viewport x of a point inside the area to scroll, with y.")]
+        double? x = null,
+        [Description("Viewport y of that point.")]
+        double? y = null,
+        [Description(TabIdDescription)]
+        string? tabId = null,
+        CancellationToken cancellationToken = default)
+        => ExecuteAsync(async () =>
+        {
+            if (direction is not (null or "up" or "down" or "left" or "right"))
+                throw ReconcileException.Rejected("direction must be up, down, left or right.", nameof(direction));
+            if (to is not (null or "top" or "bottom"))
+                throw ReconcileException.Rejected("to must be top or bottom.", nameof(to));
+            if (direction is not null && to is not null)
+                throw ReconcileException.Rejected("Give direction or to, not both.", nameof(to));
+            if (direction is null && to is null && string.IsNullOrWhiteSpace(@ref))
+                throw ReconcileException.Rejected("Give direction, to, or a ref to bring into view.", nameof(direction));
+
+            JsonObject arguments = Target(@ref, x, y, required: false);
+            if (direction is not null) arguments["direction"] = direction;
+            if (to is not null) arguments["to"] = to;
+            if (amount is > 0) arguments["amount"] = Math.Min(amount.Value, 100_000);
+
+            // Scrolling changes nothing a site keeps, but it does make lazy pages load more.
+            await using IBrowserPage page = await driver
+                .AcquirePageAsync(tabId, new BrowserPageRequest(BrowserAccess.Read), cancellationToken).ConfigureAwait(false);
+            (JsonElement result, string? frame) = await BrowserFrames.CallAsync(page, "scroll", arguments, cancellationToken).ConfigureAwait(false);
+            return new BrowserScrollResponse(
+                State(page.Tab, result.GetProperty("page"), frame),
+                result.GetProperty("moved").GetBoolean(),
+                Text(result, "scrolled") ?? "page",
+                result.GetProperty("scrollLeft").GetInt32(), result.GetProperty("scrollTop").GetInt32(),
+                result.GetProperty("maxScrollLeft").GetInt32(), result.GetProperty("maxScrollTop").GetInt32());
+        });
+
+    [McpServerTool(Name = "browser_console_messages", ReadOnly = true)]
+    [Description("Lists the console messages of the page a browser tab shows, newest first, to find out why a page does not work. Errors the page did not catch are kept from when it loaded; what it writes to the console itself, from the first tool call on it. Frames of other sites are not included." + Untrusted)]
+    public ValueTask<ToolResult<BrowserConsoleMessagesResponse>> BrowserConsoleMessages(
+        [Description("error, warning, info (default) or debug: messages of this level and the more serious ones.")]
+        string level = "info",
+        [Description("Only messages that contain this text, ignoring case.")]
+        string? query = null,
+        [Description(TabIdDescription)]
+        string? tabId = null,
+        [Description("Most messages to return, 1 to 200. Default 50.")]
+        int limit = 50,
+        CancellationToken cancellationToken = default)
+        => ExecuteAsync(async () =>
+        {
+            int rank = Array.IndexOf(["error", "warning", "info", "debug"], level?.Trim().ToLowerInvariant());
+            if (rank < 0)
+                throw ReconcileException.Rejected("level must be error, warning, info or debug.", nameof(level));
+
+            await using IBrowserPage page = await driver
+                .AcquirePageAsync(tabId, new BrowserPageRequest(BrowserAccess.Read), cancellationToken).ConfigureAwait(false);
+            var arguments = new JsonObject { ["rank"] = rank, ["limit"] = Math.Clamp(limit, 1, 200), ["maxChars"] = MaxConsoleChars };
+            if (!string.IsNullOrWhiteSpace(query)) arguments["query"] = query.Trim();
+
+            JsonElement result = await CallAsync(page, "console", arguments, cancellationToken).ConfigureAwait(false);
+            BrowserConsoleMessage[] messages = result.GetProperty("messages").EnumerateArray().Select(message => new BrowserConsoleMessage(
+                message.GetProperty("level").GetString()!, message.GetProperty("text").GetString()!, Text(message, "source"),
+                message.GetProperty("secondsAgo").GetDouble())).ToArray();
+            return new BrowserConsoleMessagesResponse(
+                State(page.Tab, result.GetProperty("page")), messages, result.GetProperty("total").GetInt32(), UntrustedNotice);
+        });
+
+    [McpServerTool(Name = "browser_evaluate")]
+    [Description("Runs JavaScript in the page a browser tab shows and returns its result as JSON text, cut off with truncated true when it is very long. script is an expression (document.title), or statements that end with return; await works in both. Regular expression literals, the division operator and comments are not accepted (use new RegExp(\"...\"), multiply instead of dividing); a slash inside a string or template literal is fine. An element in the result comes back as its outline line with a ref. exception carries what the script threw. The user is asked the first time an agent uses the browser." + Untrusted)]
+    public ValueTask<ToolResult<BrowserEvaluateResponse>> BrowserEvaluate(
+        [Description("JavaScript: an expression, or statements with return.")]
+        string script,
+        [Description(TabIdDescription)]
+        string? tabId = null,
+        [Description("Longest wait for the script and the promise it returns, 1 to 60 seconds. Default 10.")]
+        int timeoutSeconds = 10,
+        CancellationToken cancellationToken = default)
+        => ExecuteAsync(async () =>
+        {
+            if (string.IsNullOrWhiteSpace(script))
+                throw ReconcileException.Rejected("script must not be empty.", nameof(script));
+            if (BrowserPageScript.CheckEvaluatedCode(script) is { } unsafeCode)
+                throw ReconcileException.Rejected(unsafeCode, nameof(script), BrowserPageScript.EvaluatedCodeHint);
+
+            await using IBrowserPage page = await driver
+                .AcquirePageAsync(tabId, new BrowserPageRequest(BrowserAccess.Act), cancellationToken).ConfigureAwait(false);
+            string host = page.Host;
+
+            // A script that is not an expression fails to parse as one, and nothing of it runs. An answer that was
+            // lost looks the same, so the page is told that the second script is the first one's again.
+            string run = Guid.NewGuid().ToString("N");
+            string? raw = await page
+                .RunScriptAsync(BrowserPageScript.Evaluate(script, asExpression: true, MaxEvaluateChars, host, run), cancellationToken)
+                .ConfigureAwait(false);
+            if (!BrowserPageScript.TryParse(raw, out JsonElement started))
+            {
+                raw = await page
+                    .RunScriptAsync(BrowserPageScript.Evaluate(script, asExpression: false, MaxEvaluateChars, host, run), cancellationToken)
+                    .ConfigureAwait(false);
+                if (!BrowserPageScript.TryParse(raw, out started))
+                    throw await SyntaxErrorAsync(page, script, host, cancellationToken).ConfigureAwait(false);
+            }
+
+            string id = started.GetProperty("pending").GetString()!;
+            DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds, 1, 60));
+            // Every poll but the last sends the same script, which carries the whole page library.
+            string? poll = null;
+            while (true)
+            {
+                bool last = DateTime.UtcNow >= deadline;
+                string pollScript = last
+                    ? BrowserPageScript.Call("evaluatePoll", new JsonObject { ["id"] = id, ["abandon"] = true }, host)
+                    : (poll ??= BrowserPageScript.Call("evaluatePoll", new JsonObject { ["id"] = id, ["abandon"] = false }, host));
+                JsonElement polled = BrowserPageScript.Parse(
+                    await page.RunScriptAsync(pollScript, cancellationToken).ConfigureAwait(false));
+                if (!polled.TryGetProperty("pending", out _))
+                {
+                    BrowserTabInfo tab = await page.SettleAsync(s_settleTimeout, cancellationToken).ConfigureAwait(false);
+                    JsonElement value = polled.TryGetProperty("result", out JsonElement r) ? r : default;
+                    return new BrowserEvaluateResponse(
+                        State(tab),
+                        value.ValueKind == JsonValueKind.Object ? Text(value, "json") : null,
+                        value.ValueKind == JsonValueKind.Object ? Text(value, "type") : null,
+                        value.ValueKind == JsonValueKind.Object && value.GetProperty("truncated").GetBoolean(),
+                        Text(polled, "exception"),
+                        UntrustedNotice)
+                    {
+                        Dialogs = Dialogs(polled)
+                    };
+                }
+
+                if (last)
+                {
+                    throw new ReconcileException(new ToolError(
+                        ErrorCode.BrowserScriptFailed,
+                        $"The script did not finish within {Math.Clamp(timeoutSeconds, 1, 60)} seconds.",
+                        nameof(timeoutSeconds),
+                        "The script was not stopped and can still change the page. Check the page before running it again; "
+                        + "for a slow script, raise timeoutSeconds."));
+                }
+
+                await page.DelayAsync(s_evaluatePollInterval, cancellationToken).ConfigureAwait(false);
+            }
+        });
+
+    private static async ValueTask<ReconcileException> SyntaxErrorAsync(
+        IBrowserPage page, string script, string? host, CancellationToken cancellationToken)
+    {
+        string? detail = null;
+        string? raw = await page.RunScriptAsync(
+            BrowserPageScript.Call("syntaxError", new JsonObject { ["code"] = "return (async function(){\n" + script + "\n});", ["lines"] = BrowserPageScript.LibraryLines }, host),
+            cancellationToken).ConfigureAwait(false);
+        if (BrowserPageScript.TryParse(raw, out JsonElement result))
+            detail = Text(result, "message");
+
+        return new ReconcileException(new ToolError(
+            ErrorCode.ValidationRejected,
+            detail is null ? "The script could not be run. It most likely has a syntax error." : "The script has a syntax error. " + detail,
+            "script",
+            "Pass an expression, or statements that end with return."));
+    }
+
+    private static async ValueTask<JsonElement> CallAsync(
+        IBrowserPage page, string operation, JsonObject arguments, CancellationToken cancellationToken)
+        => BrowserPageScript.Parse(await page
+            .RunScriptAsync(BrowserPageScript.Call(operation, arguments, page.Host), cancellationToken).ConfigureAwait(false));
+
+    private async ValueTask<HashSet<string>> TabIdsAsync(CancellationToken cancellationToken)
+        => (await driver.ListTabsAsync(cancellationToken).ConfigureAwait(false)).Select(tab => tab.TabId).ToHashSet(StringComparer.Ordinal);
+
+    private async ValueTask<IReadOnlyList<BrowserTabInfo>?> OpenedSinceAsync(HashSet<string> before, CancellationToken cancellationToken)
+    {
+        BrowserTabInfo[] opened = (await driver.ListTabsAsync(cancellationToken).ConfigureAwait(false))
+            .Where(tab => !before.Contains(tab.TabId)).ToArray();
+        return opened.Length == 0 ? null : opened;
+    }
+
+    private static BrowserPageState State(BrowserTabInfo tab) => new(tab.TabId, tab.Url, tab.Title, tab.IsLoading);
+
+    // The page's own account of its address and title is newer than the tab's after a same-page navigation.
+    // A frame's account is of itself, not of the page around it.
+    private static BrowserPageState State(BrowserTabInfo tab, JsonElement page, string? frame = null)
+        => frame is not null ? State(tab) : new(tab.TabId, Text(page, "url") ?? tab.Url, Text(page, "title") is { Length: > 0 } title ? title : tab.Title, tab.IsLoading);
+
+    private static BrowserViewport Viewport(JsonElement page)
+        => new(
+            page.GetProperty("scrollX").GetInt32(), page.GetProperty("scrollY").GetInt32(),
+            page.GetProperty("viewportWidth").GetInt32(), page.GetProperty("viewportHeight").GetInt32(),
+            page.GetProperty("pageWidth").GetInt32(), page.GetProperty("pageHeight").GetInt32());
+
+    private static BrowserRect Rect(JsonElement rect)
+        => new(
+            rect.GetProperty("x").GetInt32(), rect.GetProperty("y").GetInt32(),
+            rect.GetProperty("width").GetInt32(), rect.GetProperty("height").GetInt32());
+
+    private static IReadOnlyList<BrowserDialog>? Dialogs(JsonElement result)
+        => result.TryGetProperty("dialogs", out JsonElement dialogs) && dialogs.ValueKind == JsonValueKind.Array
+            ? dialogs.EnumerateArray().Select(dialog => new BrowserDialog(
+                Text(dialog, "type") ?? "", Text(dialog, "message") ?? "",
+                dialog.TryGetProperty("accepted", out JsonElement accepted) && accepted.ValueKind == JsonValueKind.True)).ToArray()
+            : null;
+
+    private static string? Text(JsonElement element, string name)
+        => element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private static JsonObject Target(string? elementRef, double? x, double? y, bool required)
+    {
+        var arguments = new JsonObject();
+        bool hasRef = !string.IsNullOrWhiteSpace(elementRef);
+        if (x.HasValue != y.HasValue)
+            throw ReconcileException.Rejected("Give x and y together.", x.HasValue ? "y" : "x");
+        if (hasRef && x.HasValue)
+            throw ReconcileException.Rejected("Give ref, or x and y, not both.", "ref");
+        if (required && !hasRef && !x.HasValue)
+            throw ReconcileException.Rejected("Give ref, or x and y.", "ref", "browser_read_page and browser_find return refs.");
+
+        if (hasRef)
+        {
+            arguments["ref"] = elementRef!.Trim();
+        }
+        else if (x.HasValue)
+        {
+            if (!double.IsFinite(x.Value) || !double.IsFinite(y!.Value))
+                throw ReconcileException.Rejected("x and y must be numbers.", "x");
+            arguments["x"] = x.Value;
+            arguments["y"] = y.Value;
+        }
+
+        return arguments;
+    }
+
+    private static BrowserNavigation ParseNavigation(string? url, string? action)
+    {
+        bool hasUrl = !string.IsNullOrWhiteSpace(url);
+        if (string.IsNullOrWhiteSpace(action))
+        {
+            return hasUrl
+                ? BrowserNavigation.Url
+                : throw ReconcileException.Rejected("Give url, or action (back, forward, reload or stop).", nameof(url));
+        }
+
+        if (hasUrl)
+            throw ReconcileException.Rejected("Give url or action, not both.", nameof(action));
+
+        return action.Trim().ToLowerInvariant() switch
+        {
+            "back" => BrowserNavigation.Back,
+            "forward" => BrowserNavigation.Forward,
+            "reload" => BrowserNavigation.Reload,
+            "stop" => BrowserNavigation.Stop,
+            _ => throw ReconcileException.Rejected("action must be back, forward, reload or stop.", nameof(action))
+        };
+    }
+
+    // Pages only: files, scripts and app links are no business of a browsing agent.
+    private static Uri ParseUrl(string url)
+    {
+        if (Uri.TryCreate(url.Trim(), UriKind.Absolute, out Uri? uri)
+            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+            && !string.IsNullOrEmpty(uri.Host))
+        {
+            return uri;
+        }
+
+        throw ReconcileException.Rejected("url must be an absolute http or https address.", nameof(url));
+    }
+}

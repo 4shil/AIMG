@@ -234,3 +234,239 @@ public sealed class App : Application
     }
 
     // The process-wide hooks and registrations that the app and the UI tests share.
+    internal static void RegisterProcessServices(LibraryService libraryService, Func<ContextCommandManager?> commands, Action? alongside = null)
+    {
+        PropertyEditorControls.Install();
+        AppHelper.GetContextCommandManager = commands;
+        GraphSnapshot.PostToDocumentThread = static write =>
+        {
+            if (Dispatcher.UIThread.CheckAccess())
+                write();
+            else
+                Dispatcher.UIThread.Post(write);
+        };
+
+        // They are slow, so alongside runs with them, first: Parallel.Invoke runs that one on the calling thread.
+        Action[] actions = alongside is null
+            ? [() => LibraryRegistrar.RegisterAll(libraryService), NodesRegistrar.RegisterAll]
+            : [alongside, () => LibraryRegistrar.RegisterAll(libraryService), NodesRegistrar.RegisterAll];
+        Parallel.Invoke(actions);
+
+        ReactivePropertyScheduler.SetDefault(UiThreadScheduler.Instance);
+    }
+
+    public override void OnFrameworkInitializationCompleted()
+    {
+        MacOSKeyBindings.Install(this);
+        ShowSettingsGestureInApplicationMenu();
+        Program.ActivationBroker?.SetHandler(HandleBeutlLink);
+        if (this.TryGetFeature<IActivatableLifetime>() is { } activatableLifetime)
+        {
+            activatableLifetime.Activated += (_, args) =>
+            {
+                if (args is ProtocolActivatedEventArgs protocol)
+                    HandleBeutlLink(protocol.Uri.OriginalString);
+            };
+        }
+
+        if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+        {
+            if (OperatingSystem.IsMacOS())
+                NativeContextMenus.Install();
+
+            MainWindows windows = GetWindows();
+            var launches = new LaunchRequests(windows, WaitStartupTask().AsTask(), HandleBeutlLink);
+            // A later start asks for a window over the pipe of the links. It is answered once the first window is there.
+            Program.ActivationBroker?.SetWindowHandler(launches.AnswerAsync, launches.AnswerLate);
+            // The lifetime shows it.
+            windows.CreateWindow(GetFirstViewModel());
+            _firstViewModel = null;
+            _fontWatcher = new Media.FontWatcher(_fonts, _configuration.FontConfig);
+            desktop.Exit += (_, _) =>
+            {
+                launches.Stop();
+                _activationCts.Cancel();
+                _fontWatcher.Dispose();
+                windows.Dispose();
+                _appServices.Dispose();
+                _componentNotifier.Dispose();
+                _componentRecorder.Dispose();
+                _components.Dispose();
+                _sharedMediaFolderService.Dispose();
+                _sharedMediaRepositoryService.Dispose();
+                _objectTemplateService.Dispose();
+                _libraryService.Dispose();
+            };
+            launches.OpenArguments(desktop.Args ?? []);
+        }
+
+        base.OnFrameworkInitializationCompleted();
+    }
+
+    internal void HandleBeutlLink(string value)
+    {
+        if (BeutlLinkRequest.TryParse(value, out BeutlLinkRequest? request))
+            Dispatcher.UIThread.Post(() => OpenBeutlLinkAsync(request));
+    }
+
+    private async void OpenBeutlLinkAsync(BeutlLinkRequest request)
+    {
+        CancellationToken token = _activationCts.Token;
+        bool entered = false;
+        try
+        {
+            await _beutlLinkGate.WaitAsync(token);
+            entered = true;
+            MainWindows windows = GetWindows();
+            await windows.Opened.WaitAsync(token);
+            // Authentication and extension registration must finish before creating the store models.
+            await WaitStartupTask().AsTask().WaitAsync(token);
+            if (GetRuntime().LastUsedWindow is null)
+                return;
+
+            this.TryGetFeature<IActivatableLifetime>()?.TryLeaveBackground();
+            await windows.OpenLinkAsync(request, GetRuntime().ApiApplication, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        catch (Exception e)
+        {
+            s_logger.LogError(e, "Failed to open a Beutl protocol link.");
+            await e.Handle(_notifications);
+        }
+        finally
+        {
+            if (entered)
+                _beutlLinkGate.Release();
+        }
+    }
+
+    // windows are mainWindow's own, whenever they are looked at.
+    internal static async Task OpenPackageAsync(PackageInstallRequest request,
+        IEnumerable<Window> windows, Window mainWindow, MainViewModel main,
+        BeutlApiApplication clients, CancellationToken token)
+    {
+        var package = await clients.GetResource<DiscoverService>().GetPackage(request.PackageName, token);
+        token.ThrowIfCancellationRequested();
+
+        ExtensionsPage? page = windows.OfType<ExtensionsPage>().FirstOrDefault();
+        if (page == null)
+        {
+            var viewModel = new ExtensionsPageViewModel(clients, main.EditorService, main.ProjectService);
+            if (ToolWindowLauncher.CreateWindow(viewModel.Extension, viewModel, mainWindow, ControlNotifications.GetOrDefault(mainWindow))
+                is ExtensionsPage created)
+            {
+                created.Closed += (_, _) => viewModel.Dispose();
+                created.OpenPackage(package, request.Version);
+                _ = created.ShowDialog(mainWindow);
+            }
+        }
+        else
+        {
+            page.OpenPackage(package, request.Version);
+            if (page.WindowState == WindowState.Minimized)
+                page.WindowState = WindowState.Normal;
+            page.Activate();
+        }
+    }
+
+    public static ContextCommandManager? GetContextCommandManager()
+    {
+        return ((App)Current!).GetRuntime().ContextCommandManager;
+    }
+
+    public static FluentAvaloniaTheme? GetFATheme()
+    {
+        return (Current as App)?._theme;
+    }
+
+    public static async ValueTask WaitStartupTask()
+    {
+        if (Current is App { _startUp: { } obj })
+        {
+            await obj.WaitAll();
+        }
+    }
+
+    public static async ValueTask WaitLoadingExtensions()
+    {
+        if (Current is App { _startUp: { } obj })
+        {
+            await obj.WaitLoadingExtensions();
+        }
+        else if (Current is App { _sideloadExtensionTask: { } sideloadTask })
+        {
+            await sideloadTask.WaitForAcceptedLoadingAsync();
+        }
+    }
+
+    public static async ValueTask WaitWindowOpened()
+    {
+        if (Current is App app)
+        {
+            await app.GetWindows().Opened.ConfigureAwait(false);
+        }
+    }
+
+    internal static void CloseEveryWindow()
+    {
+        (Current as App)?._windows?.CloseAll();
+    }
+
+    private AppRuntime GetRuntime()
+    {
+        return _runtime ??= new AppRuntime(_appServices, _sessionId);
+    }
+
+    private MainWindows GetWindows()
+    {
+        return _windows ??= new MainWindows(GetRuntime(), ApplicationLifetime as IClassicDesktopStyleApplicationLifetime);
+    }
+
+    // Only until its window is made: no window is the main one after that.
+    private MainViewModel GetFirstViewModel()
+    {
+        return _firstViewModel ??= GetWindows().CreateViewModel();
+    }
+
+    private void AboutBeutlClicked(object? sender, EventArgs e)
+    {
+        _runtime?.LastUsedWindow?.MenuBar.ShowInformation.Execute();
+    }
+
+    private void OpenSettingsClicked(object? sender, EventArgs e)
+    {
+        // AppKit gives the entry its key before the key map's flyout sees it, and the key is then the one being assigned.
+        if (sender is NativeMenuItem { Gesture: { } gesture }
+            && (ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.MainWindow is { } window
+            && FocusedEditCommand.IsCurrentEventKeyDown(window)
+            && KeyMapFlyout.TakeMenuKey(gesture))
+        {
+            return;
+        }
+
+        _runtime?.LastUsedWindow?.MenuBar.ShowSettings.Execute();
+    }
+
+    // The application menu's entry shows the command's gesture, which is known once the commands are registered, and
+    // follows the key map after that.
+    private void ShowSettingsGestureInApplicationMenu()
+    {
+        if (NativeMenu.GetMenu(this)?.Items.OfType<NativeMenuItem>().FirstOrDefault(item => item.Header == Strings.OpenSettingsMenu) is not { } settings)
+            return;
+
+        void Show() => settings.Gesture = GetCommandGestureExtension.GetKeyGesture(
+            typeof(MainViewExtension), MainViewExtension.ShowSettingsCommandId);
+
+        Task registered = _startUp?.GetTask<LoadPrimitiveExtensionTask>().Task ?? Task.CompletedTask;
+        registered.ContinueWith(
+            _ => Dispatcher.UIThread.Post(() =>
+            {
+                Show();
+                if (AppHelper.GetContextCommandManager?.Invoke() is { } commands)
+                    commands.GesturesChanged += (_, _) => Dispatcher.UIThread.Post(Show);
+            }),
+            TaskScheduler.Default);
+    }
+}

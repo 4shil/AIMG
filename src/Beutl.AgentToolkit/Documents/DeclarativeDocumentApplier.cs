@@ -533,3 +533,538 @@ internal sealed partial class DeclarativeDocumentApplier(FontManager fonts)
                 && SerializeCurrent(transition) is var held
                 && !JsonNode.DeepEquals(held, json))
             {
+                payload[property.Name] = held;
+                transitions.Add((transition, json));
+            }
+        }
+
+        return transitions;
+    }
+
+    private static void KeepChangedFollowTarget<T>(IProperty<T> target, JsonObject payload)
+    {
+        // A merge patch keeps the old anchor field when it sets the other kind. Apply only changes so the
+        // previous anchor cannot take over again. The patch also removes the key when it clears an anchor.
+        JsonNode? current = JsonSerializer.SerializeToNode(target.Value, JsonHelper.SerializerOptions);
+        if (JsonNode.DeepEquals(payload[target.Name], current))
+            payload.Remove(target.Name);
+        else
+            payload.TryAdd(target.Name, null);
+    }
+
+    private void ApplySceneInput(SceneInput input, JsonObject desired, bool isNew)
+    {
+        JsonObject payload = (JsonObject)desired.DeepClone();
+        // The scene's file holds an input and its value, so a document can give them no file of their own.
+        payload.Remove("Uri");
+        (payload[nameof(SceneInput.Holder)] as JsonObject)?.Remove("Uri");
+        NormalizeRegisteredPropertyValues(input, payload);
+
+        // A changed holder stays the object that the links lead to.
+        List<(CoreObject Value, JsonObject Desired)> changedValues = TakeChangedValuesOfTheSameObject(input, payload);
+        CoreSerializer.PopulateFromJsonObject(input, input.GetType(), payload, CreateOptions(input));
+        foreach ((CoreObject value, JsonObject valueDesired) in changedValues)
+        {
+            ApplyCoreObject(value, valueDesired, isNew);
+        }
+    }
+
+    private void ApplyMarker(Marker marker, JsonObject desired, bool isNew)
+    {
+        JsonObject payload = (JsonObject)desired.DeepClone();
+        if (!isNew)
+        {
+            StripUnchangedMediaTimeProperties(marker, payload);
+        }
+
+        NormalizeRegisteredPropertyValues(marker, payload);
+        CoreSerializer.PopulateFromJsonObject(marker, marker.GetType(), payload, CreateOptions(marker));
+        if (!isNew)
+        {
+            // Merge patches clear nullable properties by removing their key, so absent or null keys
+            // reset a scene pin or property target back to null.
+            if (marker is SceneMarker sceneMarker
+                && (!desired.TryGetPropertyValue(nameof(SceneMarker.Position), out JsonNode? posNode) || posNode is null))
+            {
+                sceneMarker.Position.Value = null;
+            }
+            else if (marker is ElementMarker elementMarker)
+            {
+                if (!desired.TryGetPropertyValue(nameof(ElementMarker.ObjectId), out JsonNode? objIdNode) || objIdNode is null)
+                {
+                    elementMarker.ObjectId.Value = null;
+                }
+
+                if (!desired.TryGetPropertyValue(nameof(ElementMarker.PropertyName), out JsonNode? propNameNode) || propNameNode is null)
+                {
+                    elementMarker.PropertyName.Value = null;
+                }
+            }
+        }
+    }
+
+    private void ApplyEngineObject(EngineObject target, JsonObject desired, bool isNew)
+    {
+        Uri? previousModelSourceUri = target is Model3D { Source.Value: { HasUri: true } existingSource }
+            ? existingSource.Uri
+            : null;
+        bool shouldRegenerateModelChildren = false;
+        if (target is Model3D modelBeforePopulate)
+        {
+            bool hasChildrenProperty = desired.TryGetPropertyValue(nameof(Group3D.Children), out JsonNode? desiredChildrenNode);
+            if (!hasChildrenProperty)
+            {
+                shouldRegenerateModelChildren = true;
+            }
+            else if (desiredChildrenNode is JsonArray desiredChildrenArray)
+            {
+                if (isNew)
+                {
+                    shouldRegenerateModelChildren = desiredChildrenArray.Count == 0;
+                }
+                else
+                {
+                    JsonObject currentModelJson = SerializeCurrent(modelBeforePopulate);
+                    shouldRegenerateModelChildren = JsonNode.DeepEquals(currentModelJson[nameof(Group3D.Children)], desiredChildrenArray);
+                }
+            }
+        }
+
+        JsonObject payload = (JsonObject)desired.DeepClone();
+        payload.Remove("Animations");
+        payload.Remove("Expressions");
+        payload.Remove("Uri");
+
+        // A new graph deserializes as a unit. Reconcile the two lists of a live graph by Id below.
+        if (!isNew && target is GraphModel)
+        {
+            payload.Remove(nameof(GraphModel.Nodes));
+            payload.Remove(nameof(GraphModel.AllConnections));
+        }
+
+        if (!isNew && target is GraphNode)
+        {
+            JsonObject current = SerializeCurrent(target);
+            // Nodes populate their own ports and backing objects. Re-reading one can replace
+            // its brushes or drop its resolved port references even when nothing changed.
+            foreach ((string key, JsonNode? value) in current)
+            {
+                if (value is JsonArray or JsonObject && JsonNode.DeepEquals(value, payload[key]))
+                    payload.Remove(key);
+            }
+        }
+
+        // GroupNode saves its nested GraphGroup under a custom key. Apply it through the
+        // same identity-aware path as the root graph instead of replacing its nodes.
+        if (!isNew && target is GroupNode group && payload["node-tree"] is JsonObject inner)
+        {
+            payload.Remove("node-tree");
+            ApplyCoreObject(group.Group.Value, inner);
+        }
+
+        // A list saved as a base field, like GraphNode.Items, stays in the payload: its owner reads it, as a node its ports by name.
+        foreach (IListProperty listProperty in target.Properties.OfType<IListProperty>().Where(list => !target.IsBaseField(list)))
+        {
+            payload.Remove(listProperty.Name);
+        }
+
+        if (!isNew)
+        {
+            StripUnchangedMediaTimeProperties(target, payload);
+        }
+
+        NormalizeRegisteredPropertyValues(target, payload);
+        NormalizeEnginePropertyValues(target, payload);
+        List<(CoreObject Value, JsonObject Desired)> changedValues = TakeChangedValuesOfTheSameObject(target, payload);
+        CoreSerializer.PopulateFromJsonObject(target, target.GetType(), payload, CreateOptions(target));
+        if (!isNew)
+        {
+            ClearAbsentRegisteredObjectProperties(target, desired, payload);
+            ResetAbsentObjectProperties(target, desired, payload);
+        }
+
+        // The values of a new object, like the brush a TextBlock's constructor creates, are new as well.
+        foreach ((CoreObject value, JsonObject valueDesired) in changedValues)
+        {
+            ApplyCoreObject(value, valueDesired, isNew);
+        }
+
+        // Model3D suppresses SourceChanged during Deserialize to preserve persisted children; when a document
+        // swaps Source without explicitly editing Children, regenerate Children so they match the new model.
+        bool regeneratedModelChildren = false;
+        if (target is Model3D modelAfterPopulate)
+        {
+            bool useFileUnits = isNew && !desired.ContainsKey(nameof(Model3D.Scale));
+            Uri? currentModelSourceUri = modelAfterPopulate.Source.Value is { HasUri: true } updatedSource
+                ? updatedSource.Uri
+                : null;
+            if (shouldRegenerateModelChildren && currentModelSourceUri != previousModelSourceUri)
+            {
+                modelAfterPopulate.SourceChanged(useFileUnits);
+                regeneratedModelChildren = true;
+            }
+            else if (useFileUnits)
+            {
+                // A new model that brings its own children keeps them; only its untouched scale is initialized.
+                modelAfterPopulate.ApplyInitialFileUnits();
+            }
+        }
+
+        if (!isNew && target is GraphModel graph)
+        {
+            // Ports and links refer to one another. Resolve them only after both lists are attached.
+            // A port omitted from the populate above is still an endpoint in the live graph.
+            var scope = new JsonSerializationContext(graph.GetType(), options: CreateOptions(graph));
+            using (ThreadLocalSerializationContext.Enter(scope))
+            {
+                if (desired.TryGetPropertyValue(nameof(GraphModel.Nodes), out JsonNode? nodes))
+                    ApplyIdentityList(graph.Nodes, typeof(GraphNode), graph.Nodes.Name, RequireArrayMember(nodes, graph.Nodes.Name), graph);
+                if (desired.TryGetPropertyValue(nameof(GraphModel.AllConnections), out JsonNode? connections))
+                    ApplyIdentityList(graph.AllConnections, typeof(Connection), graph.AllConnections.Name,
+                        RequireArrayMember(connections, graph.AllConnections.Name), graph);
+
+                var members = new JsonSerializationContext(typeof(NodeMember), scope);
+                foreach (NodeMember port in graph.Nodes.SelectMany(node => node.EnumerateMembers()).OfType<NodeMember>())
+                    members.AfterDeserialized(port);
+                scope.AfterDeserialized(graph);
+            }
+        }
+
+        ApplyListProperties(target, desired, isNew, skipProperty: regeneratedModelChildren ? nameof(Group3D.Children) : null);
+        ApplyAnimations(target, desired);
+        ApplyExpressions(target, desired);
+    }
+
+    // The populate would replace these values with new objects. A value saved as text is left out when unchanged, so no
+    // edit is recorded, whatever its type: a class of an extension that has no value equality would otherwise be replaced
+    // by a new, equal object each time. A changed value of the same type and Id is taken out to apply in place and keep
+    // unknown members.
+    private List<(CoreObject Value, JsonObject Desired)> TakeChangedValuesOfTheSameObject(
+        CoreObject target, JsonObject payload)
+    {
+        var values = new List<(CoreObject, JsonObject)>();
+        JsonObject? current = null;
+        foreach (IProperty property in target.Properties)
+        {
+            // A string and a value type equal the value read from the same text, so the populate keeps them as they are.
+            if (!CoreObject.IsAutoSerialized(property) || property.Value is not { } held || held is string or ValueType)
+            {
+                continue;
+            }
+
+            switch (payload[property.Name])
+            {
+                case JsonValue text:
+                    current ??= SerializeCurrent(target);
+                    if (JsonNode.DeepEquals(current[property.Name], text))
+                    {
+                        payload.Remove(property.Name);
+                    }
+
+                    break;
+                // A member its type reads itself may be set even when left out of the payload, so the populate reads it.
+                case JsonObject json when held is CoreObject value
+                                          && value is not (IFallback or IEnumerable)
+                                          && CoreSerializer.ResolveActualType(json, property.ValueType) == value.GetType()
+                                          && IdentityMatches(value, json)
+                                          && !JsonNode.DeepEquals(SerializeCurrent(value), json):
+                    payload.Remove(property.Name);
+                    values.Add((value, json));
+                    break;
+            }
+        }
+
+        return values;
+    }
+
+    private void ApplyRegisteredProperties(CoreObject target, JsonObject desired, IReadOnlySet<string> excluded)
+    {
+        // The entries of a list are checked before the first change, as a scene's markers are: a direct Documents.Write has no
+        // rollback, and the list is applied entry by entry, so a late rejection would leave the entries before it applied.
+        foreach (IProperty field in SavedBaseFields(target))
+        {
+            if (field is IListProperty
+                && !excluded.Contains(field.Name)
+                && desired.TryGetPropertyValue(field.Name, out JsonNode? listNode))
+            {
+                JsonArray entries = RequireArrayMember(listNode, field.Name);
+                for (int index = 0; index < entries.Count; index++)
+                {
+                    if (entries[index] is not JsonObject)
+                    {
+                        string entryPath = CreateIdentityListItemPath(field.Name, index);
+                        throw new ReconcileException(new ToolError(
+                            ErrorCode.ValidationRejected,
+                            $"List entry at '{entryPath}' is not an object.",
+                            entryPath,
+                            $"Each {field.Name} member must be a JSON object; remove null/primitive entries."));
+                    }
+                }
+            }
+        }
+
+        foreach (IProperty field in SavedBaseFields(target))
+        {
+            if (excluded.Contains(field.Name) || !desired.TryGetPropertyValue(field.Name, out JsonNode? fieldNode))
+            {
+                continue;
+            }
+
+            // A list, like Scene.Layers, is applied by Id as the lists of an element are: an entry whose Id the list holds updates
+            // that item in place, and a value it leaves out keeps what it was.
+            if (field is IListProperty listField)
+            {
+                ApplyIdentityList(listField, listField.ElementType, field.Name, RequireArrayMember(fieldNode, field.Name), target);
+                continue;
+            }
+
+            if (field.Value is MediaTime currentTime && IsUnchangedDocumentTime(fieldNode, currentTime))
+            {
+                continue;
+            }
+
+            field.Value = fieldNode is null
+                ? null
+                : EnumJsonValueNormalizer.Deserialize(fieldNode, field.ValueType, CreateOptions(target));
+        }
+    }
+
+    private static void NormalizeRegisteredPropertyValues(CoreObject target, JsonObject payload)
+    {
+        foreach (IProperty field in target.Properties.Where(target.IsBaseField))
+        {
+            NormalizePropertyValue(payload, field.Name, field.ValueType);
+        }
+    }
+
+    private static void NormalizeEnginePropertyValues(EngineObject target, JsonObject payload)
+    {
+        foreach (IProperty property in target.Properties.Where(property => !target.IsBaseField(property)))
+        {
+            NormalizePropertyValue(payload, property.Name, property.ValueType);
+        }
+    }
+
+    // The base fields saved with target.
+    private static IEnumerable<IProperty> SavedBaseFields(CoreObject target)
+        => target.Properties.Where(property => target.IsBaseField(property) && CoreObject.IsAutoSerialized(property));
+
+    private static void NormalizePropertyValue(JsonObject payload, string propertyName, Type valueType)
+    {
+        if (payload.TryGetPropertyValue(propertyName, out JsonNode? valueNode) && valueNode is not null)
+        {
+            payload[propertyName] = EnumJsonValueNormalizer.Normalize(valueNode, valueType);
+        }
+    }
+
+    // Serializes the live object as Documents.Read wrote it into the document being applied, so its
+    // members can be compared with the desired JSON.
+    private JsonObject SerializeCurrent(CoreObject target)
+    {
+        return CoreSerializer.SerializeToJsonObject(
+            target,
+            new CoreSerializerOptions
+            {
+                BaseUri = ResolveBaseUri(target) ?? _documentBaseUri,
+                Mode = CoreSerializationMode.EmbedReferencedObjects,
+                KeepUnknownMembers = false
+            });
+    }
+
+    private static void ClearAbsentRegisteredObjectProperties(
+        CoreObject target,
+        JsonObject desired,
+        JsonObject serializedPayload)
+    {
+        // Lists (e.g. Element.Objects, KeyFrames) are cleared by their specialized handlers, never by nulling, and an
+        // unsaved field never appears in a document, so its absence carries no intent.
+        foreach (IProperty field in SavedBaseFields(target))
+        {
+            if (field.ValueType.IsValueType
+                || field.ValueType == typeof(string)
+                || typeof(ICoreList).IsAssignableFrom(field.ValueType)
+                || desired.ContainsKey(field.Name)
+                || serializedPayload.ContainsKey(field.Name))
+            {
+                continue;
+            }
+
+            field.Value = null;
+        }
+    }
+
+    // A merge patch's null deletes the member, so an absent member is how a property is cleared. It returns the
+    // property to its default, not to null, since some defaults are not null. A property that is not saved never appears
+    // in a document, so its absence carries no intent.
+    private static void ResetAbsentObjectProperties(
+        EngineObject target,
+        JsonObject desired,
+        JsonObject serializedPayload)
+    {
+        foreach (IProperty property in target.Properties.Where(property => !target.IsBaseField(property)))
+        {
+            if (property is IListProperty
+                || !target.SavesProperty(property)
+                || property.ValueType.IsValueType
+                || property.ValueType == typeof(string)
+                || desired.ContainsKey(property.Name)
+                || serializedPayload.ContainsKey(property.Name))
+            {
+                continue;
+            }
+
+            property.Value = property.DefaultValue;
+        }
+    }
+
+    private static JsonObject NormalizeCoreSerializableJson(JsonObject json, Type baseType)
+    {
+        JsonObject normalized = (JsonObject)EnumJsonValueNormalizer.Normalize(json, baseType);
+        Type? actualType = CoreSerializer.ResolveActualType(normalized, baseType);
+        if (actualType is null)
+        {
+            return normalized;
+        }
+
+        if (typeof(Element).IsAssignableFrom(actualType))
+        {
+            NormalizeIdentityArray(normalized, nameof(Element.Objects), typeof(EngineObject));
+        }
+        else if (typeof(IKeyFrameAnimation).IsAssignableFrom(actualType))
+        {
+            NormalizeIdentityArray(normalized, nameof(IKeyFrameAnimation.KeyFrames), typeof(IKeyFrame));
+        }
+
+        return normalized;
+    }
+
+    private static void NormalizeIdentityArray(JsonObject obj, string propertyName, Type elementBaseType)
+    {
+        if (!obj.TryGetPropertyValue(propertyName, out JsonNode? node) || node is not JsonArray array)
+        {
+            return;
+        }
+
+        var normalizedArray = new JsonArray();
+        foreach (JsonNode? item in array)
+        {
+            normalizedArray.Add(item is JsonObject child
+                ? NormalizeCoreSerializableJson(child, elementBaseType)
+                : item?.DeepClone());
+        }
+
+        obj[propertyName] = normalizedArray;
+    }
+
+    private static void AssignNewElementUri(Scene scene, Element element)
+    {
+        if (scene.Uri is null)
+        {
+            throw new InvalidOperationException("Scene must have a Uri before elements can be inserted.");
+        }
+
+        // Assign a URI value only. This runs inside the validation sandbox (a dry-run) and before the
+        // apply-time rehome, so it must not touch the filesystem; the directory is created at Save.
+        string sceneDirectory = Path.GetDirectoryName(scene.Uri.LocalPath)
+                                ?? throw new InvalidOperationException("Scene Uri must have a directory.");
+
+        string path = Path.Combine(sceneDirectory, $"{element.Id.Value:N}.{EditorConstants.ElementFileExtension}");
+        for (int index = 1; File.Exists(path) || scene.Children.Any(item => item.Uri?.LocalPath == path); index++)
+        {
+            path = Path.Combine(sceneDirectory, $"{element.Id.Value:N}-{index}.{EditorConstants.ElementFileExtension}");
+        }
+
+        element.Uri = UriHelper.CreateFromPath(path);
+    }
+
+    // The element file the incoming element was read from, unless another element of the scene uses it. Like
+    // AssignNewElementUri, it reads nothing from the filesystem.
+    private static bool TryKeepIncomingElementUri(Scene scene, Element element, Uri? incoming)
+    {
+        if (incoming is not { IsFile: true }
+            || !incoming.LocalPath.EndsWith($".{EditorConstants.ElementFileExtension}", StringComparison.OrdinalIgnoreCase)
+            || scene.Children.Any(item => item.Uri?.LocalPath == incoming.LocalPath))
+        {
+            return false;
+        }
+
+        element.Uri = UriHelper.CreateFromPath(incoming.LocalPath);
+        return true;
+    }
+
+    private static bool IdentityMatches(CoreObject current, JsonObject desired)
+    {
+        return !CollectionReconciler.TryGetId(desired, out Guid id) || current.Id.Value == id;
+    }
+
+    private static bool TypeMatches(CoreObject current, JsonObject desired)
+    {
+        return !desired.TryGetPropertyValue("$type", out JsonNode? typeNode)
+               || typeNode?.GetValue<string>() == IdentityHelper.WriteDiscriminator(current.GetType());
+    }
+
+    // Applies an object created for the document. It is populated before it is inserted, so it cannot reach the
+    // base its relative file sources were written against through HierarchicalParent, and baseUri stands in.
+    private void ApplyNewObject(CoreObject target, JsonObject desired, Uri? baseUri)
+    {
+        Uri? previous = _documentBaseUri;
+        _documentBaseUri = baseUri ?? previous;
+        try
+        {
+            ApplyCoreObject(target, desired, isNew: true);
+        }
+        finally
+        {
+            _documentBaseUri = previous;
+        }
+    }
+
+    private static Uri? ResolveIncomingBaseUri(Uri? parentBaseUri, JsonObject itemJson)
+    {
+        return itemJson["Uri"] is JsonValue value
+               && value.TryGetValue(out string? relative)
+            ? UriHelper.ResolvePersistedReference(relative, parentBaseUri)
+            : null;
+    }
+
+    private CoreSerializerOptions CreateOptions(CoreObject? target)
+    {
+        return CreateOptions(ResolveBaseUri(target) ?? _documentBaseUri);
+    }
+
+    // Applying a document keeps no member Beutl does not know. A document leaves out the ones an object kept from
+    // its file, and populating leaves those on the object; a key the agent adds that Beutl does not know is
+    // dropped, as it was before objects kept unknown members.
+    internal static CoreSerializerOptions CreateOptions(Uri? baseUri)
+    {
+        return new CoreSerializerOptions
+        {
+            BaseUri = baseUri,
+            Mode = CoreSerializationMode.Read | CoreSerializationMode.EmbedReferencedObjects,
+            PreserveUnchangedValues = true,
+            KeepUnknownMembers = false
+        };
+    }
+
+    // Mirrors the serializer's context chain: a nested object inherits the BaseUri of the nearest
+    // ancestor that owns a Uri, which is what its relative file-source URIs were written against.
+    internal static Uri? ResolveBaseUri(CoreObject? target)
+    {
+        if (target?.Uri is { } own)
+        {
+            return own;
+        }
+
+        for (IHierarchical? parent = (target as IHierarchical)?.HierarchicalParent;
+             parent is not null;
+             parent = parent.HierarchicalParent)
+        {
+            if (parent is CoreObject { Uri: not null } owner)
+            {
+                return owner.Uri;
+            }
+        }
+
+        return null;
+    }
+}
