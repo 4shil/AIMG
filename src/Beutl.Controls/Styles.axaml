@@ -135,3 +135,141 @@
                     <!--  Defined in TextBoxStyles  -->
                     <Setter Property="ContextFlyout" Value="{StaticResource DefaultTextBoxContextFlyout}" />
                 </Style>
+            </ControlTheme>
+        </ResourceDictionary>
+    </Styles.Resources>
+
+    <StyleInclude Source="/Styling/OptionsDisplayGroup.axaml" />
+
+    <StyleInclude Source="avares://Beutl.Controls/Styling/ToolTabNavigation.axaml" />
+    <StyleInclude Source="/Styling/ToolTip.axaml" />
+
+    <Style Selector="MenuFlyoutPresenter /template/ Border#LayoutRoot">
+        <Setter Property="Background" Value="{DynamicResource AcrylicInAppFillColorDefaultBrush}" />
+    </Style>
+
+    <!--  Opacity rather than IsVisible: the row must not change height when actions appear.  -->
+    <Style Selector="ListBoxItem :is(Button).row-action">
+        <Setter Property="Opacity" Value="0" />
+        <Setter Property="IsHitTestVisible" Value="False" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <DoubleTransition Easing="0,0 0,1"
+                                  Property="Opacity"
+                                  Duration="00:00:00.120" />
+            </Transitions>
+        </Setter>
+    </Style>
+    <Style Selector="ListBoxItem:pointerover :is(Button).row-action">
+        <Setter Property="Opacity" Value="1" />
+        <Setter Property="IsHitTestVisible" Value="True" />
+    </Style>
+    <Style Selector="ListBoxItem:selected :is(Button).row-action">
+        <Setter Property="Opacity" Value="1" />
+        <Setter Property="IsHitTestVisible" Value="True" />
+    </Style>
+
+    <!--  A name too long for its row scrolls while the pointer is over it or it is selected.  -->
+    <!--  Here rather than in a presenter's ControlTheme, whose styles do not reach DataTemplate content.  -->
+    <Style Selector="ListBoxItem:pointerover local|MarqueeTextBlock, ListBoxItem:selected local|MarqueeTextBlock">
+        <Setter Property="IsMarqueeActive" Value="True" />
+    </Style>
+
+    <!--  A tile's thumbnail plays while the pointer is over it or it is selected, for the same reason.  -->
+    <Style Selector="ListBoxItem:pointerover local|AnimatedThumbnail, ListBoxItem:selected local|AnimatedThumbnail">
+        <Setter Property="IsPlaying" Value="True" />
+    </Style>
+
+    <!--  A tree node that opens reveals its children as the rows below it move down to make room, and the rows below
+          one that closes move up instead of jumping. A close near the end brings the list down with them, and rows
+          that move up draw past the nodes that hold them, which have already shrunk.  -->
+    <Style Selector="TreeViewItem">
+        <Setter Property="local:ImplicitMotion.AnimatesOffset" Value="True" />
+    </Style>
+    <Style Selector="TreeViewItem /template/ ItemsPresenter#PART_ItemsPresenter">
+        <Setter Property="local:RevealMotion.Mode" Value="Slide" />
+    </Style>
+    <Style Selector="TreeView /template/ ScrollViewer">
+        <Setter Property="local:ImplicitMotion.AnimatesClamps" Value="True" />
+        <Setter Property="local:ImplicitMotion.UnclipsMoves" Value="True" />
+    </Style>
+
+    <Style Selector="Border.OverlayCard">
+        <Setter Property="Background" Value="{DynamicResource SolidBackgroundFillColorBaseBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource ControlStrokeColorDefaultBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="{DynamicResource OverlayCornerRadius}" />
+        <Setter Property="BoxShadow" Value="0 8 32 0 #40000000" />
+    </Style>
+
+    <Style Selector=":is(InputElement).transparent">
+        <Setter Property="Opacity" Value="0" />
+        <Setter Property="IsHitTestVisible" Value="False" />
+    </Style>
+
+    <Style Selector="ToggleSwitch">
+        <Setter Property="OnContent" Value="{x:Static lang:Strings.On}" />
+        <Setter Property="OffContent" Value="{x:Static lang:Strings.Off}" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+    <Style Selector="TextBox">
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+    <!-- A box that takes several lines starts them at the top, where a single-line box shows its line. -->
+    <Style Selector="TextBox[AcceptsReturn=True]">
+        <Setter Property="VerticalContentAlignment" Value="Top" />
+    </Style>
+    <Style Selector="CheckBox">
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+    <Style Selector="ComboBox /template/ ContentPresenter#ContentPresenter">
+        <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <!-- FluentAvalonia's template would draw the selected item under the text of an editable combo box. -->
+    <Style Selector="ComboBox[IsEditable=True] /template/ ContentPresenter#ContentPresenter">
+        <Setter Property="IsVisible" Value="False" />
+    </Style>
+    <Style Selector="TextBlock">
+        <Setter Property="ClipToBounds" Value="False" />
+    </Style>
+
+    <Style Selector="TextBlock.shortcut, :is(ui|FAMenuFlyoutItem) /template/ TextBlock#KeyboardAcceleratorTextBlock, MenuItem /template/ TextBlock#PART_InputGestureText">
+        <Setter Property="FontFamily" Value="{DynamicResource BeutlShortcutFontFamily}" />
+    </Style>
+
+    <Style Selector=":is(Control).size-24x24">
+        <Setter Property="Width" Value="24" />
+        <Setter Property="Height" Value="24" />
+    </Style>
+
+    <Style Selector="StackPanel.simple-breadcrumb-bar">
+        <Setter Property="Orientation" Value="Horizontal" />
+        <Setter Property="Spacing" Value="16" />
+
+        <Style Selector="^ &gt; Separator">
+            <Setter Property="Theme" Value="{StaticResource SimpleLargeBreadcrumbBarSeparator}" />
+        </Style>
+        <Style Selector="^ &gt; Button">
+            <Setter Property="Theme" Value="{StaticResource SimpleLargeBreadcrumbBarButton}" />
+        </Style>
+        <Style Selector="^ &gt; TextBlock">
+            <Setter Property="Theme" Value="{StaticResource SimpleLargeBreadcrumbBarTextBlock}" />
+        </Style>
+    </Style>
+
+    <Style Selector="ui|FAContentDialog /template/ ContentControl#Title">
+        <Setter Property="FontFamily" Value="{DynamicResource ContentControlThemeFontFamily}" />
+    </Style>
+
+    <!-- Keep the close button in the top-right corner on tall notifications; the property condition wins over FluentAvalonia's template-level VerticalAlignment="Center". -->
+    <Style Selector="ui|FAInfoBar[IsClosable=True] /template/ Button#CloseButton">
+        <Setter Property="HorizontalAlignment" Value="Right" />
+        <Setter Property="VerticalAlignment" Value="Top" />
+    </Style>
+
+    <Style Selector=":is(icons|FluentIcon)">
+        <Setter Property="FontSize" Value="16" />
+    </Style>
+
+    <StyleInclude Source="avares://Beutl.Controls/Styling/Placeholder.axaml" />
+</Styles>

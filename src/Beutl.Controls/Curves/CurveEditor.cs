@@ -268,3 +268,273 @@ public partial class CurveEditor : Control
         InvalidateVisual();
     }
 
+    private void EndDrag()
+    {
+        StopDrag();
+        DragCompleted?.Invoke(this, EventArgs.Empty);
+    }
+
+    private (int Index, DragTarget Target) HitTest(AvaPoint screenPos)
+    {
+        if (Points is null) return (-1, DragTarget.None);
+
+        const double pointRadius = 6;
+        const double handleRadius = 3;
+
+        // 選択されたポイントのハンドルを優先的にチェック
+        if (_selectedIndex >= 0 && _selectedIndex < Points.Count)
+        {
+            var selectedPoint = Points[_selectedIndex];
+
+            var leftHandlePos = Denormalize(selectedPoint.AbsoluteLeftHandle);
+            if (IsWithin(leftHandlePos, screenPos, handleRadius) &&
+                _selectedIndex != 0)
+            {
+                return (_selectedIndex, DragTarget.LeftHandle);
+            }
+
+            var rightHandlePos = Denormalize(selectedPoint.AbsoluteRightHandle);
+            if (IsWithin(rightHandlePos, screenPos, handleRadius) &&
+                _selectedIndex != Points.Count - 1)
+            {
+                return (_selectedIndex, DragTarget.RightHandle);
+            }
+        }
+
+        for (int i = 0; i < Points.Count; i++)
+        {
+            var pos = Denormalize(Points[i].Point);
+            if (IsWithin(pos, screenPos, pointRadius))
+            {
+                return (i, DragTarget.Point);
+            }
+        }
+
+        return (-1, DragTarget.None);
+    }
+
+    private static bool IsWithin(AvaPoint point, AvaPoint center, double radius)
+    {
+        return Math.Abs(point.X - center.X) <= radius && Math.Abs(point.Y - center.Y) <= radius;
+    }
+
+    private int InsertPoint(BtlPoint norm)
+    {
+        if (Points is null) return -1;
+
+        int index = 0;
+        while (index < Points.Count && Points[index].Point.X < norm.X)
+        {
+            index++;
+        }
+
+        // 隣接するポイントを参考にハンドルを計算
+        BtlPoint leftHandle = default;
+        BtlPoint rightHandle = default;
+
+        if (index > 0 && index < Points.Count)
+        {
+            // 前後のポイントがある場合、その方向に基づいてハンドルを設定
+            var prevPoint = Points[index - 1].Point;
+            var nextPoint = Points[index].Point;
+
+            // 前後のポイントへの距離の1/4をハンドルの長さとする
+            float leftDist = (norm.X - prevPoint.X) * 0.25f;
+            float rightDist = (nextPoint.X - norm.X) * 0.25f;
+
+            float slope = (nextPoint.Y - prevPoint.Y) / (nextPoint.X - prevPoint.X);
+
+            leftHandle = new BtlPoint(-leftDist, -leftDist * slope);
+            rightHandle = new BtlPoint(rightDist, rightDist * slope);
+        }
+        else if (index > 0)
+        {
+            var prevPoint = Points[index - 1].Point;
+            float dist = (norm.X - prevPoint.X) * 0.25f;
+            leftHandle = new BtlPoint(-dist, 0);
+        }
+        else if (index < Points.Count)
+        {
+            var nextPoint = Points[index].Point;
+            float dist = (nextPoint.X - norm.X) * 0.25f;
+            rightHandle = new BtlPoint(dist, 0);
+        }
+
+        Points.Insert(index, new CurveControlPoint(norm, leftHandle, rightHandle));
+        return index;
+    }
+
+    private void SortPoints()
+    {
+        if (Points is null) return;
+
+        // Sort the indices, so the dragged point is found again after it passes a neighbor.
+        int[] order = Enumerable.Range(0, Points.Count).OrderBy(i => Points[i].Point.X).ToArray();
+        CurveControlPoint[] sorted = order.Select(i => Points[i]).ToArray();
+        for (int i = 0; i < sorted.Length; i++)
+        {
+            Points[i] = sorted[i];
+        }
+
+        if (_selectedIndex >= 0 && _draggingIndex >= 0)
+        {
+            _draggingIndex = Array.IndexOf(order, _draggingIndex);
+            _selectedIndex = _draggingIndex;
+        }
+    }
+
+    public override void Render(DrawingContext context)
+    {
+        base.Render(context);
+
+        var bounds = new AvaRect(Bounds.Size);
+
+        VisualizationRenderer?.Draw(context, bounds, Visualization);
+
+        DrawGrid(context, bounds);
+        DrawMarkers(context, bounds);
+
+        if (Points is { Count: > 0 })
+        {
+            DrawCurve(context, Points);
+            DrawSelectedHandles(context, Points);
+            DrawPoints(context, Points);
+        }
+    }
+
+    private static void DrawGrid(DrawingContext context, AvaRect bounds)
+    {
+        for (int i = 1; i < 4; i++)
+        {
+            double x = bounds.Width / 4 * i;
+            double y = bounds.Height / 4 * i;
+            context.DrawLine(s_axisPen, new AvaPoint(x, 0), new AvaPoint(x, bounds.Height));
+            context.DrawLine(s_axisPen, new AvaPoint(0, y), new AvaPoint(bounds.Width, y));
+        }
+    }
+
+    private void DrawMarkers(DrawingContext context, AvaRect bounds)
+    {
+        if (MarkerPosition is { } position && double.IsFinite(position))
+        {
+            double range = Math.Clamp(MarkerRange, 0, 1);
+            if (range > 0)
+            {
+                double start = position - range / 2;
+                double end = position + range / 2;
+                if (start < 0)
+                {
+                    DrawSpan(context, bounds, start + 1, 1);
+                    DrawSpan(context, bounds, 0, end);
+                }
+                else if (end > 1)
+                {
+                    DrawSpan(context, bounds, start, 1);
+                    DrawSpan(context, bounds, 0, end - 1);
+                }
+                else
+                {
+                    DrawSpan(context, bounds, start, end);
+                }
+
+                DrawVertical(context, bounds, s_markerRangeEdgePen, WrapPosition(start));
+                DrawVertical(context, bounds, s_markerRangeEdgePen, WrapPosition(end));
+            }
+
+            DrawVertical(context, bounds, s_markerShadowPen, position);
+            DrawVertical(context, bounds, s_markerPen, position);
+        }
+
+        if (HoverPosition is { } hover && double.IsFinite(hover))
+        {
+            DrawVertical(context, bounds, s_hoverPen, hover);
+        }
+
+        static double WrapPosition(double x) => x is >= 0 and <= 1 ? x : x - Math.Floor(x);
+
+        static void DrawSpan(DrawingContext context, AvaRect bounds, double from, double to)
+        {
+            context.DrawRectangle(s_markerRangeBrush, null,
+                new AvaRect(from * bounds.Width, 0, Math.Max(0, to - from) * bounds.Width, bounds.Height));
+        }
+
+        static void DrawVertical(DrawingContext context, AvaRect bounds, IPen pen, double x)
+        {
+            double at = Math.Clamp(x, 0, 1) * bounds.Width;
+            context.DrawLine(pen, new AvaPoint(at, 0), new AvaPoint(at, bounds.Height));
+        }
+    }
+
+    private void DrawCurve(DrawingContext context, IList<CurveControlPoint> points)
+    {
+        if (points.Count > 1)
+        {
+            var geometry = new StreamGeometry();
+            using (var gctx = geometry.Open())
+            {
+                var firstPoint = Denormalize(points[0].Point);
+                gctx.BeginFigure(firstPoint, false);
+
+                for (int i = 1; i < points.Count; i++)
+                {
+                    var prev = points[i - 1];
+                    var curr = points[i];
+
+                    if (prev.HasHandles || curr.HasHandles)
+                    {
+                        var cp1 = Denormalize(prev.AbsoluteRightHandle);
+                        var cp2 = Denormalize(curr.AbsoluteLeftHandle);
+                        var endPoint = Denormalize(curr.Point);
+                        gctx.CubicBezierTo(cp1, cp2, endPoint);
+                    }
+                    else
+                    {
+                        gctx.LineTo(Denormalize(curr.Point));
+                    }
+                }
+
+                gctx.EndFigure(false);
+            }
+
+            context.DrawGeometry(null, s_curvePen, geometry);
+        }
+    }
+
+    private void DrawSelectedHandles(DrawingContext context, IList<CurveControlPoint> points)
+    {
+        if (_selectedIndex >= 0 && _selectedIndex < points.Count)
+        {
+            var selectedPoint = points[_selectedIndex];
+            var mainPos = Denormalize(selectedPoint.Point);
+
+            var leftHandlePos = Denormalize(selectedPoint.AbsoluteLeftHandle);
+            context.DrawLine(s_handleLinePen, mainPos, leftHandlePos);
+            context.DrawEllipse(s_handleBrush, s_handleLinePen, leftHandlePos, 4, 4);
+
+            var rightHandlePos = Denormalize(selectedPoint.AbsoluteRightHandle);
+            context.DrawLine(s_handleLinePen, mainPos, rightHandlePos);
+            context.DrawEllipse(s_handleBrush, s_handleLinePen, rightHandlePos, 4, 4);
+        }
+    }
+
+    private void DrawPoints(DrawingContext context, IList<CurveControlPoint> points)
+    {
+        for (int i = 0; i < points.Count; i++)
+        {
+            var pt = Denormalize(points[i].Point);
+            var brush = i == _selectedIndex ? Brushes.Yellow : Brushes.White;
+            context.DrawEllipse(brush, s_curvePen, pt, 4, 4);
+        }
+    }
+
+    private BtlPoint Normalize(AvaPoint pos)
+    {
+        if (Bounds.Width <= 0 || Bounds.Height <= 0) return default;
+        return new BtlPoint((float)(pos.X / Bounds.Width), (float)(1 - (pos.Y / Bounds.Height)));
+    }
+
+    private AvaPoint Denormalize(BtlPoint pos)
+    {
+        return new AvaPoint(pos.X * Bounds.Width, (1 - pos.Y) * Bounds.Height);
+    }
+}

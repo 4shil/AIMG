@@ -228,3 +228,234 @@ public static partial class ImplicitMotion
                 if (resumed || _disposed) return;
                 resumed = true;
                 if (--_suspensions > 0) return;
+
+                if (_resumeAtOnce && !UiMotion.IsReduced(_owner)
+                    && ElementComposition.GetElementVisual(_owner) is { } visual)
+                {
+                    Activate(visual);
+                }
+                else
+                    Arm();
+            });
+        }
+
+        private TimeSpan Duration() => DurationOf(_owner);
+
+        private void OnAttached(object? sender, VisualTreeAttachmentEventArgs e) => Arm();
+
+        private void OnDetached(object? sender, VisualTreeAttachmentEventArgs e)
+        {
+            // The composition visual goes with the window; the next one starts over.
+            Deactivate();
+            _resumeAtOnce = false;
+        }
+
+        private void OnPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+        {
+            if (e.Property == Visual.IsVisibleProperty)
+            {
+                // A visual shown again is drawn where it is now, not where it was when it was hidden.
+                if (e.GetNewValue<bool>()) Arm();
+            }
+            else if (e.Property == StyledElement.DataContextProperty)
+            {
+                // A container that now shows another item (a virtualizing list recycles them) goes straight to its
+                // new place rather than moving from the old item's.
+                Arm();
+            }
+            else if (e.Property == Visual.BoundsProperty)
+            {
+                // Motion was reduced since the animation went on. The compositor takes the new place after this, so
+                // this move is a jump already.
+                if (_active != null && UiMotion.IsReduced(_owner))
+                    Deactivate();
+
+                if (_active == null)
+                {
+                    // Waiting for a first arrange it had not had yet, such as inside a panel that was hidden.
+                    Schedule();
+                }
+                else if (e.GetOldValue<Rect>().Width != e.GetNewValue<Rect>().Width)
+                {
+                    JumpIfResized();
+                }
+            }
+        }
+
+        // Lets a new width from a resize, as a window or a pane brings, take the visual straight to its place: text above
+        // it that wraps anew moves it in the same pass, and the contents that wrapped jump there too. A width of its own,
+        // as a tab whose label shows has, or one that widened content gives the rows of a list, still moves. The scroll
+        // viewer takes its new viewport after it has arranged its content, so its check waits for the end of the pass;
+        // a window has its new client size before the pass and its new bounds after it.
+        private void JumpIfResized()
+        {
+            if (_owner.FindAncestorOfType<ScrollContentPresenter>() is { } presenter)
+            {
+                if (_viewport == null && _owner is Layoutable layoutable)
+                {
+                    _viewport = (presenter, presenter.Viewport.Width);
+                    layoutable.LayoutUpdated += OnLayoutUpdated;
+                }
+            }
+            else if (TopLevel.GetTopLevel(_owner) is { } topLevel && topLevel.ClientSize.Width != topLevel.Bounds.Width)
+            {
+                Arm();
+            }
+        }
+
+        private void OnLayoutUpdated(object? sender, EventArgs e)
+        {
+            ((Layoutable)_owner).LayoutUpdated -= OnLayoutUpdated;
+            (ScrollContentPresenter presenter, double width) = _viewport!.Value;
+            _viewport = null;
+            if (_active != null && presenter.Viewport.Width != width)
+                Arm();
+        }
+
+        // Turns the animation off now and on again once the visual has been drawn where layout puts it, so that its
+        // first position (or the first after a recycle, a re-show) is not animated from the origin or a stale place.
+        private void Arm()
+        {
+            // Its old place no longer counts, so the end of a suspension waits for the new one too.
+            _resumeAtOnce = false;
+            Deactivate();
+            _awaitingLayout = true;
+            Schedule();
+        }
+
+        private void Schedule()
+        {
+            if (_scheduled || _disposed || _suspensions > 0 || TopLevel.GetTopLevel(_owner) is not { } topLevel)
+                return;
+
+            // The next change of its bounds asks again, by when the setting may be off.
+            if (UiMotion.IsReduced(_owner))
+                return;
+
+            _scheduled = true;
+            // A frame begins with these callbacks, before its layout and before the compositor takes the positions:
+            // a visual drawn in the last frame has the position it was arranged at, but a move made since is still
+            // to come in this one.
+            topLevel.RequestAnimationFrame(_ => Check());
+        }
+
+        private void Check()
+        {
+            _scheduled = false;
+            if (_disposed || _suspensions > 0 || _active != null || TopLevel.GetTopLevel(_owner) is null)
+                return;
+
+            // What armed it (a new item, a re-show) is usually laid out in this frame, often with a move: turned on
+            // now, the animation would take that move from the stale place.
+            if (_awaitingLayout)
+            {
+                _awaitingLayout = false;
+                Schedule();
+                return;
+            }
+
+            // Hidden: its bounds change, or IsVisible does, when it is shown, and that checks again.
+            if (!_owner.IsEffectivelyVisible)
+                return;
+
+            // Not arranged yet, or not in the compositor yet: this frame's layout and commit see to both.
+            if (_owner is Layoutable { IsArrangeValid: false } || ElementComposition.GetElementVisual(_owner) is not { } visual)
+            {
+                Schedule();
+                return;
+            }
+
+            // The compositor has not taken this position yet (it was arranged outside a frame, or it moved in this
+            // one); check again after it has.
+            Rect bounds = _owner.Bounds;
+            if (visual.Offset != new Vector3D(bounds.X, bounds.Y, 0))
+            {
+                Schedule();
+                return;
+            }
+
+            Activate(visual);
+        }
+
+        private void Activate(CompositionVisual visual)
+        {
+            visual.ImplicitAnimations = GetCollection(visual.Compositor, Duration());
+            _active = visual;
+            Unclip();
+        }
+
+        // Turns off the clipping between the visual and the viewport of a scroll viewer that asks for it. Another
+        // scroll viewer on the way keeps its own viewport, and the controls in it keep clipping.
+        private void Unclip()
+        {
+            Visual? parent = _owner.GetVisualParent();
+            Visual? visual = parent;
+            while (visual is not null and not ScrollContentPresenter)
+                visual = visual.GetVisualParent();
+
+            if (visual is not ScrollContentPresenter { TemplatedParent: ScrollViewer scrollViewer } || !GetUnclipsMoves(scrollViewer))
+                return;
+
+            for (Visual? ancestor = parent; ancestor != visual; ancestor = ancestor.GetVisualParent())
+            {
+                if (ancestor!.ClipToBounds) ancestor.ClipToBounds = false;
+            }
+        }
+
+        private void Deactivate()
+        {
+            if (_active is { } visual)
+            {
+                visual.ImplicitAnimations = null;
+                _active = null;
+            }
+        }
+    }
+
+    // Moves a scroll viewer's content to the offset that a shrinking extent clamps it to. See GetAnimatesClamps.
+    private sealed class ClampTracker : IDisposable
+    {
+        private readonly ScrollViewer _owner;
+        // The viewport as of the last layout pass: a clamp in a pass that changes it comes from a resize.
+        private Size _viewport;
+
+        public ClampTracker(ScrollViewer owner)
+        {
+            _owner = owner;
+            _viewport = owner.Viewport;
+            _owner.PropertyChanged += OnPropertyChanged;
+            _owner.LayoutUpdated += OnLayoutUpdated;
+        }
+
+        public void Dispose()
+        {
+            _owner.PropertyChanged -= OnPropertyChanged;
+            _owner.LayoutUpdated -= OnLayoutUpdated;
+        }
+
+        private void OnLayoutUpdated(object? sender, EventArgs e) => _viewport = _owner.Viewport;
+
+        private void OnPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+        {
+            if (e.Property != ScrollViewer.OffsetProperty || _owner.Presenter?.Child is not { } content) return;
+
+            // A clamp brings the offset down to the new end from a place past it, which scrolling never starts from.
+            // Content that was replaced has no rows moving yet, and goes straight to its place like its rows.
+            double end = Math.Max(_owner.Extent.Height - _owner.Viewport.Height, 0);
+            if (e.GetNewValue<Vector>().Y == end
+                && e.GetOldValue<Vector>().Y > end
+                && _owner.Viewport == _viewport
+                && !UiMotion.IsReduced(_owner)
+                && content.GetValue(TrackerProperty) is null
+                && content.GetVisualDescendants().Any(v => v.GetValue(TrackerProperty)?.IsMoving == true))
+            {
+                MoveOnce(content, DurationOf(_owner));
+            }
+            else
+            {
+                // Scrolling or a resize before the compositor has taken a clamp's move must not join that move.
+                CancelMoveOnce(content);
+            }
+        }
+    }
+}

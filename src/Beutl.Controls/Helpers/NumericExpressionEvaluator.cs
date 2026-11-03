@@ -396,3 +396,401 @@ internal static class NumericExpressionEvaluator
                 SkipWhitespace();
                 if (_pos >= _text.Length || _text[_pos] is not ('+' or '-'))
                 {
+                    return EvalStatus.Success;
+                }
+
+                char op = _text[_pos++];
+                _hasExpressionSyntax = true;
+                status = ParseMultiplicative(out T right);
+                if (status != EvalStatus.Success)
+                {
+                    return status;
+                }
+
+                status = _arithmetic.Add(op, value, right, out value);
+                if (status != EvalStatus.Success)
+                {
+                    return status;
+                }
+            }
+        }
+
+        private EvalStatus ParseMultiplicative(out T value)
+        {
+            EvalStatus status = ParseUnary(out value, unaryCount: 0);
+            if (status != EvalStatus.Success)
+            {
+                return status;
+            }
+
+            while (true)
+            {
+                SkipWhitespace();
+                if (_pos >= _text.Length || _text[_pos] is not ('*' or '/' or '%'))
+                {
+                    return EvalStatus.Success;
+                }
+
+                char op = _text[_pos++];
+                _hasExpressionSyntax = true;
+                status = ParseUnary(out T right, unaryCount: 0);
+                if (status != EvalStatus.Success)
+                {
+                    return status;
+                }
+
+                if (op is '/' or '%' && right == T.Zero)
+                {
+                    return EvalStatus.SyntaxOrMathError;
+                }
+
+                status = _arithmetic.Multiply(op, value, right, out value);
+                if (status != EvalStatus.Success)
+                {
+                    return status;
+                }
+            }
+        }
+
+        private EvalStatus ParseUnary(out T value, int unaryCount)
+        {
+            SkipWhitespace();
+            if (_pos < _text.Length && _text[_pos] is '+' or '-')
+            {
+                char op = _text[_pos++];
+                if (unaryCount > 0)
+                {
+                    _hasExpressionSyntax = true;
+                }
+
+                if (++_depth > MaxDepth)
+                {
+                    value = T.Zero;
+                    return EvalStatus.SyntaxOrMathError;
+                }
+
+                EvalStatus status = ParseUnary(out value, unaryCount + 1);
+                _depth--;
+                if (status != EvalStatus.Success)
+                {
+                    return status;
+                }
+
+                if (op == '-')
+                {
+                    value = -value;
+                }
+
+                return EvalStatus.Success;
+            }
+
+            return ParsePower(out value);
+        }
+
+        private EvalStatus ParsePower(out T value)
+        {
+            EvalStatus status = ParsePrimary(out value);
+            if (status != EvalStatus.Success)
+            {
+                return status;
+            }
+
+            SkipWhitespace();
+            if (_pos < _text.Length && _text[_pos] == '^')
+            {
+                _pos++;
+                _hasExpressionSyntax = true;
+                if (++_depth > MaxDepth)
+                {
+                    return EvalStatus.SyntaxOrMathError;
+                }
+
+                status = ParseUnary(out T exponent, unaryCount: 0);
+                _depth--;
+                if (status != EvalStatus.Success)
+                {
+                    return status;
+                }
+
+                return _arithmetic.Power(value, exponent, out value);
+            }
+
+            return EvalStatus.Success;
+        }
+
+        private EvalStatus ParsePrimary(out T value)
+        {
+            SkipWhitespace();
+            if (_pos >= _text.Length)
+            {
+                value = T.Zero;
+                return EvalStatus.SyntaxOrMathError;
+            }
+
+            if (_text[_pos] == '(')
+            {
+                _pos++;
+                _hasExpressionSyntax = true;
+                if (++_depth > MaxDepth)
+                {
+                    value = T.Zero;
+                    return EvalStatus.SyntaxOrMathError;
+                }
+
+                EvalStatus status = ParseAdditive(out value);
+                _depth--;
+                if (status != EvalStatus.Success)
+                {
+                    return status;
+                }
+
+                SkipWhitespace();
+                if (_pos >= _text.Length || _text[_pos] != ')')
+                {
+                    return EvalStatus.SyntaxOrMathError;
+                }
+
+                _pos++;
+                return EvalStatus.Success;
+            }
+
+            if (!TryScanNumber(_text, ref _pos, out ReadOnlySpan<char> token))
+            {
+                value = T.Zero;
+                return EvalStatus.SyntaxOrMathError;
+            }
+
+            return _arithmetic.ParseNumber(token, out value);
+        }
+
+        private void SkipWhitespace()
+        {
+            while (_pos < _text.Length && char.IsWhiteSpace(_text[_pos]))
+            {
+                _pos++;
+            }
+        }
+    }
+
+    // Falls back to double where decimal overflows or loses precision double keeps, and notes an inexact division
+    // for the rounding to an integer.
+    private struct DecimalArithmetic : IArithmetic<decimal>
+    {
+        private bool _hasInexactDivision;
+
+        public readonly bool HasInexactDivision => _hasInexactDivision;
+
+        public readonly EvalStatus ParseNumber(ReadOnlySpan<char> token, out decimal value)
+        {
+            if (TryParseDecimalLiteral(token, out value))
+            {
+                if ((value == 0m || IsBelowAccurateDecimalMagnitude(value))
+                    && TryParseDoubleLiteral(token, out double doubleValue)
+                    && (double)value != doubleValue)
+                {
+                    return EvalStatus.NeedsDoubleFallback;
+                }
+
+                return EvalStatus.Success;
+            }
+
+            return TryParseDoubleLiteral(token, out _)
+                ? EvalStatus.NeedsDoubleFallback
+                : EvalStatus.SyntaxOrMathError;
+        }
+
+        public readonly EvalStatus Add(char op, decimal left, decimal right, out decimal value)
+        {
+            try
+            {
+                value = op == '+' ? left + right : left - right;
+                return EvalStatus.Success;
+            }
+            catch (OverflowException)
+            {
+                value = 0;
+                return EvalStatus.NeedsDoubleFallback;
+            }
+        }
+
+        public EvalStatus Multiply(char op, decimal left, decimal right, out decimal value)
+        {
+            try
+            {
+                value = op switch
+                {
+                    '*' => left * right,
+                    '/' => left / right,
+                    _ => left % right,
+                };
+                if (op == '*')
+                {
+                    if (left != 0m && right != 0m && LostToDecimal(value, (double)left * (double)right))
+                    {
+                        return EvalStatus.NeedsDoubleFallback;
+                    }
+                }
+                else if (op == '/')
+                {
+                    if (left != 0m && LostToDecimal(value, (double)left / (double)right))
+                    {
+                        return EvalStatus.NeedsDoubleFallback;
+                    }
+
+                    if (!_hasInexactDivision && IsInexactQuotient(value, right, left))
+                    {
+                        _hasInexactDivision = true;
+                    }
+                }
+
+                return EvalStatus.Success;
+            }
+            catch (OverflowException)
+            {
+                value = 0;
+                return EvalStatus.NeedsDoubleFallback;
+            }
+        }
+
+        public EvalStatus Power(decimal baseValue, decimal exponent, out decimal value)
+            => TryPowDecimal(baseValue, exponent, out value, ref _hasInexactDivision);
+
+        private static EvalStatus TryPowDecimal(decimal baseValue, decimal exponent, out decimal result, ref bool hasInexactDivision)
+        {
+            if (exponent == 0m)
+            {
+                result = 1m;
+                return EvalStatus.Success;
+            }
+
+            if (baseValue == 0m && exponent < 0m)
+            {
+                result = 0m;
+                return EvalStatus.SyntaxOrMathError;
+            }
+
+            if (exponent != decimal.Truncate(exponent))
+            {
+                result = 0m;
+                return EvalStatus.NeedsDoubleFallback;
+            }
+
+            if (baseValue == 1m)
+            {
+                result = 1m;
+                return EvalStatus.Success;
+            }
+
+            if (baseValue == 0m)
+            {
+                result = 0m;
+                return EvalStatus.Success;
+            }
+
+            if (baseValue == -1m)
+            {
+                result = exponent % 2m == 0m ? 1m : -1m;
+                return EvalStatus.Success;
+            }
+
+            if (exponent < -1000m || exponent > 1000m)
+            {
+                result = 0m;
+                return EvalStatus.NeedsDoubleFallback;
+            }
+
+            int n = (int)exponent;
+            bool negative = n < 0;
+            int remaining = negative ? -n : n;
+
+            try
+            {
+                decimal acc = 1m;
+                decimal factor = baseValue;
+                while (remaining > 0)
+                {
+                    if ((remaining & 1) != 0)
+                    {
+                        decimal prevAcc = acc;
+                        acc *= factor;
+                        if (LostToDecimal(acc, (double)prevAcc * (double)factor))
+                        {
+                            result = 0m;
+                            return EvalStatus.NeedsDoubleFallback;
+                        }
+                    }
+
+                    remaining >>= 1;
+                    if (remaining > 0)
+                    {
+                        decimal prevFactor = factor;
+                        factor *= factor;
+                        if (LostToDecimal(factor, (double)prevFactor * (double)prevFactor))
+                        {
+                            result = 0m;
+                            return EvalStatus.NeedsDoubleFallback;
+                        }
+                    }
+                }
+
+                if (negative)
+                {
+                    result = 1m / acc;
+                    if (LostToDecimal(result, 1d / (double)acc))
+                    {
+                        return EvalStatus.NeedsDoubleFallback;
+                    }
+
+                    if (!hasInexactDivision && IsInexactQuotient(result, acc, 1m))
+                    {
+                        hasInexactDivision = true;
+                    }
+                }
+                else
+                {
+                    result = acc;
+                }
+
+                return EvalStatus.Success;
+            }
+            catch (OverflowException)
+            {
+                result = 0m;
+                return EvalStatus.NeedsDoubleFallback;
+            }
+        }
+    }
+
+    // Fails on any result that isn't finite.
+    private readonly struct DoubleArithmetic : IArithmetic<double>
+    {
+        public EvalStatus ParseNumber(ReadOnlySpan<char> token, out double value)
+            => TryParseDoubleLiteral(token, out value) ? EvalStatus.Success : EvalStatus.SyntaxOrMathError;
+
+        public EvalStatus Add(char op, double left, double right, out double value)
+        {
+            value = op == '+' ? left + right : left - right;
+            return Finite(value);
+        }
+
+        public EvalStatus Multiply(char op, double left, double right, out double value)
+        {
+            value = op switch
+            {
+                '*' => left * right,
+                '/' => left / right,
+                _ => left % right,
+            };
+            return Finite(value);
+        }
+
+        public EvalStatus Power(double baseValue, double exponent, out double value)
+        {
+            value = Math.Pow(baseValue, exponent);
+            return Finite(value);
+        }
+
+        private static EvalStatus Finite(double value)
+            => double.IsFinite(value) ? EvalStatus.Success : EvalStatus.SyntaxOrMathError;
+    }
+}
