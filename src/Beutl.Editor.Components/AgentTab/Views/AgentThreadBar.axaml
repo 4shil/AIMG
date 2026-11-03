@@ -111,3 +111,117 @@
                                                             <MenuItem Header="{Binding ArchiveLabel}" Click="OnToggleRowArchive" />
                                                         </MenuFlyout>
                                                     </Button.Flyout>
+                                                </Button>
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
+                        </StackPanel>
+                    </Flyout>
+                </Button.Flyout>
+                <FlyoutBase.AttachedFlyout>
+                    <Flyout Placement="BottomEdgeAlignedLeft" FlyoutPresenterClasses="agent-thread-picker"
+                            Opened="OnThreadActionOpened" Closed="OnThreadActionClosed">
+                        <Panel Width="248">
+                            <StackPanel x:Name="RenameForm" Spacing="8">
+                                <TextBlock Text="{x:Static lang:AgentStrings.RenameThread}" FontSize="13" FontWeight="SemiBold" />
+                                <TextBox x:Name="RenameTextBox" PlaceholderText="{x:Static lang:AgentStrings.ThreadName}"
+                                         AutomationProperties.Name="{x:Static lang:AgentStrings.ThreadName}" />
+                                <Button Click="OnCommitThreadAction" Classes="accent"
+                                        IsEnabled="{Binding #RenameTextBox.Text, Converter={x:Static conv:StringConverters.IsNotNullOrEmpty}}"
+                                        Content="{x:Static lang:AgentStrings.Save}" HorizontalAlignment="Right" />
+                            </StackPanel>
+                            <StackPanel x:Name="DeleteForm" Spacing="8">
+                                <TextBlock Text="{x:Static lang:AgentStrings.DeleteConfirm}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                <TextBlock x:Name="DeleteTitle" Classes="agent-secondary" TextTrimming="CharacterEllipsis" />
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="5">
+                                    <Button Click="OnCancelThreadAction" Content="{x:Static lang:AgentStrings.Cancel}" />
+                                    <Button Click="OnCommitThreadAction" Foreground="{DynamicResource SystemFillColorCriticalBrush}"
+                                            Content="{x:Static lang:AgentStrings.Delete}" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Panel>
+                    </Flyout>
+                </FlyoutBase.AttachedFlyout>
+            </Button>
+
+            <Border Grid.Column="1" x:Name="ContextMeter" IsVisible="{Binding ShowContextMeter}" Padding="4,3" Background="Transparent"
+                    PointerEntered="OnContextMeterEntered"
+                    VerticalAlignment="Center" AutomationProperties.Name="{Binding ContextMeterSummary}">
+                <ToolTip.Tip>
+                    <StackPanel Spacing="3" MinWidth="142">
+                        <TextBlock Text="{Binding ContextMeterSummary}" FontWeight="SemiBold" />
+                        <TextBlock Text="{Binding ContextMeterInput}" />
+                        <TextBlock Text="{Binding ContextMeterOutput}" />
+                        <TextBlock Text="{Binding ContextMeterCache}" />
+                        <ItemsControl x:Name="UsageLimitRows" ItemsSource="{Binding UsageLimits}" IsVisible="{Binding HasUsageLimits}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="vm:AgentUsageLimitRow">
+                                    <StackPanel Spacing="4" Margin="0,7,0,0">
+                                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="18">
+                                            <TextBlock Text="{Binding Label}" />
+                                            <TextBlock Grid.Column="1" Text="{Binding Detail}"
+                                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                        </Grid>
+                                        <ProgressBar Classes="agent-usage" Classes.warning="{Binding IsWarning}" Height="3" Value="{Binding UsedPercent, Mode=OneWay}"
+                                                     AutomationProperties.Name="{Binding Label}" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+                </ToolTip.Tip>
+                <StackPanel Orientation="Horizontal" Spacing="4">
+                    <views:AgentContextRing Width="16" Height="16" Progress="{Binding ContextMeterProgress}"
+                                            Classes.warning="{Binding IsContextWarning}" Classes.critical="{Binding IsContextCritical}" />
+                    <TextBlock Text="{Binding ContextMeterLabel}" IsVisible="{Binding ShowContextMeterLabel}" Classes="agent-caption" FontSize="11"
+                               VerticalAlignment="Center" />
+                </StackPanel>
+            </Border>
+            <Button Grid.Column="2" Theme="{StaticResource ToolTabBarIconButtonTheme}" Command="{Binding NewThreadAsync}"
+                    IsEnabled="{Binding CanManage}" Width="26" Height="26" Padding="0"
+                    ToolTip.Tip="{Binding NewThreadTooltip}" AutomationProperties.Name="{x:Static lang:AgentStrings.NewThread}">
+                <icons:FluentIcon Icon="Add" FontSize="15" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+            </Button>
+            <ToggleButton Grid.Column="3" Theme="{StaticResource ToolTabVisibilityToggleButtonTheme}"
+                          IsChecked="{Binding FollowLiveMcpEdits, Mode=TwoWay}" Width="26" Height="26" Padding="0"
+                          ToolTip.Tip="{x:Static lang:AgentStrings.FollowEdits}" AutomationProperties.Name="{x:Static lang:AgentStrings.FollowEdits}" />
+            <Button Grid.Column="4" x:Name="ThreadActionsButton" Theme="{StaticResource ToolTabBarIconButtonTheme}" IsEnabled="{Binding CanManage}" IsVisible="{Binding ShowComposer}"
+                    Width="26" Height="26" Padding="0" ToolTip.Tip="{x:Static lang:AgentStrings.ThreadActions}"
+                    AutomationProperties.Name="{x:Static lang:AgentStrings.ThreadActions}">
+                <icons:FluentIcon Icon="MoreHorizontal" FontSize="15" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                <Button.Flyout>
+                    <MenuFlyout Placement="BottomEdgeAlignedRight">
+                        <MenuItem Header="{x:Static lang:AgentStrings.RenameThread}" Click="OnBeginRename" IsEnabled="{Binding CanManageSelected}">
+                            <MenuItem.Icon><icons:FluentIcon Icon="Edit" FontSize="14" /></MenuItem.Icon>
+                        </MenuItem>
+                        <MenuItem Header="{x:Static lang:AgentStrings.RegenerateThreadTitle}" Command="{Binding RegenerateTitleAsync}" IsEnabled="{Binding CanRegenerateTitle}" />
+                        <MenuItem Header="{x:Static lang:AgentStrings.ForkThread}" Command="{Binding ForkThreadAsync}" IsEnabled="{Binding CanManageContext}" />
+                        <MenuItem Header="{Binding ThreadPinLabel}" Command="{Binding ToggleCurrentPinAsync}" IsEnabled="{Binding CanManageSelected}" />
+                        <MenuItem Header="{Binding ThreadArchiveLabel}" Command="{Binding ToggleCurrentArchiveAsync}" IsEnabled="{Binding CanManageSelected}" />
+                        <Separator />
+                        <MenuItem Header="{x:Static lang:AgentStrings.CompactContext}" Command="{Binding CompactContextAsync}" IsEnabled="{Binding CanManageContext}" />
+                        <MenuItem Header="{x:Static lang:AgentStrings.ClearContext}" Command="{Binding ClearContextAsync}" IsEnabled="{Binding CanManageContext}" />
+                        <Separator />
+                        <MenuItem Header="{x:Static lang:AgentStrings.DeleteThread}" Click="OnBeginDelete" IsEnabled="{Binding CanDeleteSelected}">
+                            <MenuItem.Icon><icons:FluentIcon Icon="Delete" FontSize="14" /></MenuItem.Icon>
+                        </MenuItem>
+                        <Separator />
+                        <MenuItem Header="{x:Static lang:AgentStrings.ProjectInstructions}" Click="OnEditInstructions">
+                            <MenuItem.Icon><icons:FluentIcon Icon="DocumentText" FontSize="14" /></MenuItem.Icon>
+                        </MenuItem>
+                        <MenuItem Header="{x:Static lang:AgentStrings.RefreshThreads}" Command="{Binding RefreshThreadsAsync}">
+                            <MenuItem.Icon><icons:FluentIcon Icon="ArrowClockwise" FontSize="14" /></MenuItem.Icon>
+                        </MenuItem>
+                    </MenuFlyout>
+                </Button.Flyout>
+            </Button>
+            <Button Grid.Column="4" x:Name="StopForPermission" Theme="{StaticResource ToolTabBarIconButtonTheme}"
+                    Width="26" Height="26" Padding="0" IsVisible="{Binding !ShowComposer}" IsEnabled="{Binding CanStop}"
+                    Command="{Binding StopAsync}" ToolTip.Tip="{Binding StopTooltip}" AutomationProperties.Name="{x:Static lang:AgentStrings.Stop}">
+                <icons:FluentIcon Icon="Stop" IconVariant="Filled" FontSize="11" />
+            </Button>
+        </Grid>
+    </controls:ToolTabBar>
+</UserControl>

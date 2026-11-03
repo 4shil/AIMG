@@ -320,3 +320,325 @@ internal sealed class AgentRows : Panel
             foreach (Row other in run.Leaving.Where(other => other.Top > row.Top))
                 other.Top -= row.Height;
             if (run is { Rows.Count: 0, Leaving.Count: 0 })
+                _runs.Remove(run);
+            Drop(row);
+            InvalidateMeasure();
+            return row;
+        }
+
+        return null;
+    }
+
+    // Takes the row's control out, and what else knows of the row.
+    private void Drop(Row row)
+    {
+        Children.Remove(row.View);
+        if (Timeline is { } timeline && timeline.LeavingRows.GetValueOrDefault(row.Item) == this)
+            timeline.LeavingRows.Remove(row.Item);
+    }
+
+    private AgentTimelineView? Timeline => this.FindAncestorOfType<AgentTimelineView>();
+
+    // Puts the row's control right before that of the row below it, for the keyboard to find them in the order of the rows. What
+    // leaves its place to the row is above it then, and is drawn under it.
+    private void AddView(Row row)
+    {
+        Row? below = _runs.SelectMany(run => run.Rows).SkipWhile(other => other != row).Skip(1).FirstOrDefault();
+        Children.Insert(below is null ? Children.Count : Children.IndexOf(below.View), row.View);
+    }
+
+    protected override Size MeasureOverride(Size availableSize)
+    {
+        if (ReplacesAtOnce && _runs.Count > 0 && _runs.All(run => run.IsFresh) && _runs.Any(run => run.Leaving.Count > 0))
+        {
+            Settle();
+            Replaced?.Invoke();
+        }
+
+        Size constraint = availableSize.WithHeight(double.PositiveInfinity);
+        double scale = LayoutHelper.GetLayoutScale(this);
+        double width = 0, total = 0;
+        bool isFirst = true, moves = false;
+        foreach (Run run in _runs)
+        {
+            double target = 0, moved = 0;
+            foreach (Row row in run.Rows)
+            {
+                row.View.Measure(constraint);
+                row.Space = isFirst ? 0 : Spacing;
+                double height = row.Space + row.View.DesiredSize.Height;
+                // What a row gets a moment after it has come, as a reply does its text, is part of its coming in. What changes in
+                // it after that moves by itself.
+                if (!row.IsComingIn)
+                    moved += height - row.Height;
+                row.Height = height;
+                width = Math.Max(width, row.View.DesiredSize.Width);
+                target += height;
+                isFirst = false;
+            }
+
+            foreach (Row row in run.Leaving)
+                row.View.Measure(constraint);
+
+            run.Target = target;
+            if (run.Moves)
+                run.Height.Set(run.Height.Value + moved, run.Height.Velocity);
+            else
+                run.Height.Set(target);
+            // It sets off in its second frame, as the other heights do: the first comes after what may be a slow layout.
+            run.AwaitsStart |= run.Moves && !run.WasMoving;
+            run.WasMoving = run.Moves;
+            run.IsFresh = false;
+            run.Shown = run.Height.ToPixels(target, scale);
+            total += run.Shown;
+            moves |= run.Moves || run.Leaving.Count > 0 || run.Rows.Any(row => row.IsFading);
+        }
+
+        if (moves)
+            AwaitFrame();
+        else
+            _lastFrame = null;
+        return new Size(width, total);
+    }
+
+    protected override Size ArrangeOverride(Size finalSize)
+    {
+        double top = 0;
+        foreach (Run run in _runs)
+        {
+            double y = top;
+            foreach (Row row in run.Rows)
+            {
+                Arrange(row, y + row.Space);
+                y += row.Height;
+            }
+
+            // With nothing in their place, rows slide up under the one above as they close.
+            double slide = run.Rows.Count == 0 && run.Leaving.Count > 0
+                ? run.Shown - run.Leaving.Max(row => row.Top + row.Height)
+                : 0;
+            foreach (Row row in run.Leaving)
+            {
+                Arrange(row, top + slide + row.Top + row.Space);
+                // Where motion is reduced the room it had is already closed, so a leaving row kept
+                // only to hand over is not drawn over the rows that moved up.
+                if (!run.Moves)
+                    row.View.Clip = new RectangleGeometry(new Rect(0, 0, 0, 0));
+            }
+
+            top += run.Shown;
+
+            void Arrange(Row row, double at)
+            {
+                double height = row.View.DesiredSize.Height;
+                row.View.Arrange(new Rect(0, at, finalSize.Width, height));
+                double from = Math.Max(top - at, 0);
+                double to = Math.Min(top + run.Shown - at, height);
+                // Wide enough for what a row draws past its sides.
+                row.View.Clip = (run.Moves || run.Leaving.Count > 0) && (from > 0 || to < height)
+                    ? new RectangleGeometry(new Rect(-20, from, finalSize.Width + 40, Math.Max(to - from, 0)))
+                    : null;
+            }
+        }
+
+        _laidOut = true;
+        return finalSize;
+    }
+
+    private void AwaitFrame()
+    {
+        if (_awaitsFrame || TopLevel.GetTopLevel(this) is not { } topLevel)
+            return;
+
+        _awaitsFrame = true;
+        topLevel.RequestAnimationFrame(OnFrame);
+    }
+
+    private void OnFrame(TimeSpan now)
+    {
+        _awaitsFrame = false;
+        TimeSpan elapsed = now - (_lastFrame ?? now);
+        _lastFrame = now;
+        for (int i = _runs.Count - 1; i >= 0; i--)
+        {
+            Run run = _runs[i];
+            // What has begun to move since the last layout sets off after the next.
+            if (run.IsFresh && !run.WasMoving)
+                continue;
+
+            if (run.AwaitsStart)
+            {
+                run.AwaitsStart = false;
+                continue;
+            }
+
+            foreach (Row row in run.Rows)
+                row.Fade(elapsed);
+            foreach (Row row in run.Leaving.ToArray())
+            {
+                row.Fade(elapsed);
+                if (row.IsFading)
+                    continue;
+                run.Leaving.Remove(row);
+                Drop(row);
+            }
+
+            if (run is { Moves: false, Rows.Count: 0, Leaving.Count: 0 })
+            {
+                _runs.RemoveAt(i);
+                continue;
+            }
+
+            if (!run.Moves)
+                continue;
+            // One that has changed since the last layout has not arrived, whatever is left of its way until then.
+            run.Moves = !run.Height.Step(run.Target, elapsed) || run.Leaving.Count > 0 || run.IsFresh;
+            run.WasMoving = run.Moves;
+            if (run is { Moves: false, Rows.Count: 0 })
+                _runs.RemoveAt(i);
+        }
+
+        // Measuring asks for the next frame.
+        InvalidateMeasure();
+    }
+
+    // Rows that move as one: those that came in or went in one update, or one that is at rest.
+    private sealed class Run(Row row)
+    {
+        public List<Row> Rows { get; } = [row];
+
+        // Rows that have gone from the list and still show, with where they were in the run.
+        public List<Row> Leaving { get; } = [];
+
+        public MotionSpring Height;
+
+        // What its rows took together in the last layout, which the height goes to.
+        public double Target { get; set; }
+
+        public double Shown { get; set; }
+
+        public bool Moves { get; set; }
+
+        // Changed since the last layout.
+        public bool IsFresh { get; set; }
+
+        // Was moving in the last layout already.
+        public bool WasMoving { get; set; }
+
+        public bool AwaitsStart { get; set; }
+
+        public void Add(Room room)
+        {
+            Height.Set(Height.Value + room.Height, Height.Velocity + room.Speed);
+            Target += room.Target;
+            WasMoving |= room.IsMoving;
+        }
+
+        public Room Take(double share)
+        {
+            var room = new Room(Height.Value * share, Height.Velocity * share, Target * share, WasMoving);
+            Height.Set(Height.Value - room.Height, Height.Velocity - room.Speed);
+            Target -= room.Target;
+            return room;
+        }
+
+        // Leaves the rows before the offset in a run at rest, and returns the others.
+        public Run SplitAt(int offset)
+        {
+            var rest = new Run(Rows[offset]);
+            rest.Rows.AddRange(Rows.Skip(offset + 1));
+            Rows.RemoveRange(offset, Rows.Count - offset);
+            rest.Add(Take(Target > 0 ? rest.Rows.Sum(row => row.Height) / Target : 0));
+            return rest;
+        }
+
+        public void Append(Run next)
+        {
+            foreach (Row row in next.Leaving)
+                row.Top += Height.Value;
+            Rows.AddRange(next.Rows);
+            Leaving.AddRange(next.Leaving);
+            Moves = IsFresh = true;
+            Add(next.Take(1));
+        }
+    }
+
+    // The height that rows have, how fast it changes, and where the last layout had it go.
+    private readonly record struct Room(double Height, double Speed, double Target, bool IsMoving);
+
+    private sealed class Row(object item, AgentRow view)
+    {
+        private TimeSpan _fading;
+        private TimeSpan _duration;
+        private double _from;
+        private double _to = 1;
+        private bool _isEven;
+
+        public object Item { get; } = item;
+
+        public AgentRow View { get; } = view;
+
+        // The space above the row, and the height it takes with it.
+        public double Space { get; set; }
+
+        public double Height { get; set; }
+
+        // Where it was in its run as it left.
+        public double Top { get; set; }
+
+        // Whether it has not been laid out yet.
+        public bool IsNew => Height == 0;
+
+        public bool IsFading { get; private set; }
+
+        public bool IsComingIn => IsNew || (IsFading && _to > 0);
+
+        public void Show()
+        {
+            IsFading = false;
+            View.Opacity = 1;
+            View.IsHitTestVisible = true;
+        }
+
+        // One that takes the place of others lets them go first, or the text of both would be in the way of each other.
+        public void FadeIn(bool inPlace)
+        {
+            Fade(IsNew ? 0 : View.Opacity, 1, s_fadeIn, inPlace);
+            // One that comes over from another list was leaving it.
+            View.IsHitTestVisible = true;
+        }
+
+        public void FadeOut()
+        {
+            Fade(View.Opacity, 0, s_fadeOut);
+            View.IsHitTestVisible = false;
+        }
+
+        public void Fade(TimeSpan elapsed)
+        {
+            if (!IsFading)
+                return;
+
+            _fading += elapsed;
+            double progress = Math.Clamp(_fading / _duration, 0, 1);
+            if (!_isEven)
+                progress = UiMotion.Decelerate.Ease(progress);
+            View.Opacity = _from + ((_to - _from) * progress);
+            IsFading = _fading < _duration;
+        }
+
+        private void Fade(double from, double to, TimeSpan duration, bool isEven = false)
+        {
+            _from = from;
+            _to = to;
+            _duration = duration;
+            _isEven = isEven;
+            _fading = default;
+            IsFading = true;
+            View.Opacity = from;
+        }
+    }
+}
+
+/// <summary>Holds what shows an item in <see cref="AgentRows"/>.</summary>
+internal sealed class AgentRow : Decorator;

@@ -344,3 +344,350 @@ public sealed class ElementPropertyTabViewModel : IPinnableToolContext, IPropert
         Items.RemoveRange(index, count);
     }
 
+    public IReadOnlyReactiveProperty<string> Header { get; }
+
+    public ReactiveProperty<Element?> Element { get; } = new();
+
+    // The selected elements while there are several and the tab is not pinned, which it edits together.
+    public ReactivePropertySlim<MultiElementEditSession?> MultipleElements { get; } = new();
+
+    // Says what an edit of the selected elements leaves out: the locked ones, or all of them when they share nothing. Null
+    // while it leaves out nothing.
+    public IReadOnlyReactiveProperty<string?> EditNote { get; }
+
+    // What the items show: Element, or the copy that stands for the selected elements.
+    public ReadOnlyReactivePropertySlim<Element?> DisplayedElement { get; }
+
+    public ReadOnlyReactivePropertySlim<bool> CanEdit { get; }
+
+    public CoreList<EngineObjectPropertyViewModel> Items { get; } = [];
+
+    // Whether the panel has a part for each of several objects.
+    public ReadOnlyReactivePropertySlim<bool> HasSeveralObjects { get; }
+
+    // What is in the element while the panel shows one group.
+    internal ReactivePropertySlim<GroupContentViewModel?> GroupContent { get; } = new();
+
+    // The first line of the panel while it shows one element.
+    internal ReactivePropertySlim<ElementHeadViewModel?> Head { get; } = new();
+
+    // The first line of the panel while it shows several elements: how many, and their names.
+    public ReadOnlyReactivePropertySlim<string?> SelectionTitle { get; }
+
+    public ReadOnlyReactivePropertySlim<string?> SelectionNames { get; }
+
+    // What the list of all properties belongs to.
+    public ReadOnlyReactivePropertySlim<string?> AllPropertiesTitle { get; }
+
+    // Whether the tab lists every property of the element, instead of showing the panel.
+    public ReactivePropertySlim<bool> ShowsAllProperties { get; } = new();
+
+    // What the user types to search that list.
+    public ReactivePropertySlim<string?> SearchInput { get; } = new("");
+
+    // The part of a name that the rows of that list have to hold; empty for all of them.
+    public ReadOnlyReactivePropertySlim<string> SearchText { get; }
+
+    public ReadOnlyReactivePropertySlim<bool> IsNothingFound { get; }
+
+    public ToolTabExtension Extension => ElementPropertyTabExtension.Instance;
+
+    IPropertyLinkSelection? IPropertyLinkSelectionHost.LinkSelection => _linkSelection;
+
+    public IReactiveProperty<bool> IsSelected { get; } = new ReactivePropertySlim<bool>();
+
+    public IReactiveProperty<bool> IsPinned => _pin.IsPinned;
+
+    public IReadOnlyReactiveProperty<bool> HasTarget => _pin.HasTarget;
+
+    // Asks the view to scroll an object (and, when known, one of its properties) into view and
+    // flash it.
+    public ReactiveCommand<(EngineObjectPropertyViewModel Item, IPropertyEditorContext? Property)> RevealRequested { get; } = new();
+
+    // Expands and reveals the editor showing `target`, an object inside the shown element.
+    // Returns false when the target is the element itself or not shown here.
+    public bool Reveal(CoreObject target, string? propertyName)
+    {
+        foreach (EngineObjectPropertyViewModel item in Items)
+        {
+            if (!IsWithin(target, item.Model))
+                continue;
+
+            if (!ShowsAllProperties.Value)
+            {
+                IPropertyEditorContext? field = item.IsPartOfGroup.Value ? null : item.Fields.Find(target, propertyName);
+                if (field is not null || (ReferenceEquals(target, item.Model) && propertyName is null && !item.IsPartOfGroup.Value))
+                {
+                    RevealRequested.Execute((item, field));
+                    return true;
+                }
+
+                // Only the list has what the panel does not show.
+                ShowsAllProperties.Value = true;
+            }
+
+            // A search that hides the row ends.
+            if (item.FindPropertyEditor(target, propertyName, item.FindRows(SearchText.Value)) is null) SearchInput.Value = "";
+            item.IsExpanded.Value = true;
+            RevealRequested.Execute((item, item.FindPropertyEditor(target, propertyName)));
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static bool IsWithin(CoreObject target, IHierarchical root)
+    {
+        return (target as IHierarchical)?.EnumerateAncestors<IHierarchical>().Any(h => ReferenceEquals(h, root)) == true;
+    }
+
+    public void Dispose()
+    {
+        if (_stateOwner != null)
+        {
+            SaveState(_stateOwner, flush: true);
+            _stateOwner = null;
+        }
+        FlushAllPendingWrites();
+        Element.Value = null;
+        _isDisposed = true;
+        _disposables.Dispose();
+        _disposable1?.Dispose();
+        // While the tab shows several elements, Element going null leaves the copy displayed, so its items stay.
+        ClearItems();
+        Head.Value?.Dispose();
+        Head.Value = null;
+        GroupContent.Value?.Dispose();
+        GroupContent.Value = null;
+        MultipleElements.Value?.Dispose();
+        MultipleElements.Value = null;
+
+        CanEdit.Dispose();
+        _pin.Dispose();
+        MultipleElements.Dispose();
+        RevealRequested.Dispose();
+        Element.Dispose();
+        _editorContext = null!;
+    }
+
+    private static string? JoinNotes(string? locked, string? nothingInCommon)
+        => locked is null || nothingInCommon is null ? locked ?? nothingInCommon : $"{locked}\n{nothingInCommon}";
+
+    private static string ViewStateFile(Element element)
+    {
+        string viewStateDir = EditorConstants.GetViewStateDirectoryPath(element.Uri!);
+        string name = Path.GetFileNameWithoutExtension(element.Uri!.LocalPath);
+        return Path.Combine(viewStateDir, $"{name}.property.config");
+    }
+
+    private void SaveState(Element element, bool flush = false)
+    {
+        string viewStateFile = ViewStateFile(element);
+        var json = new JsonArray();
+        foreach (EngineObjectPropertyViewModel item in Items)
+        {
+            json.Add(item.SaveState());
+        }
+
+        string serialized = json.ToJsonString();
+        s_viewStateCache[viewStateFile] = serialized;
+        s_pendingWrites[viewStateFile] = serialized;
+
+        if (flush)
+        {
+            FlushPath(viewStateFile);
+        }
+        else if (Interlocked.CompareExchange(ref s_writeScheduled, 1, 0) == 0)
+        {
+            _ = Task.Run(FlushPendingWrites);
+        }
+    }
+
+    private static void FlushAllPendingWrites()
+    {
+        foreach (string path in s_pendingWrites.Keys)
+        {
+            FlushPath(path);
+        }
+    }
+
+    private static bool FlushPath(string viewStateFile)
+    {
+        object pathLock = s_pathWriteLocks.GetOrAdd(viewStateFile, static _ => new object());
+        lock (pathLock)
+        {
+            if (!s_pendingWrites.TryGetValue(viewStateFile, out string? content))
+                return false;
+
+            if (!WriteViewStateFileAtomic(viewStateFile, content))
+                return false;
+
+            // Only clear the queue entry if no newer snapshot arrived while writing.
+            s_pendingWrites.TryRemove(new KeyValuePair<string, string>(viewStateFile, content));
+            return true;
+        }
+    }
+
+    private static void FlushPendingWrites()
+    {
+        try
+        {
+            while (true)
+            {
+                bool attempted = false;
+                bool progressed = false;
+                foreach (string path in s_pendingWrites.Keys)
+                {
+                    attempted = true;
+                    if (FlushPath(path))
+                    {
+                        progressed = true;
+                    }
+                }
+
+                Interlocked.Exchange(ref s_writeScheduled, 0);
+                if (s_pendingWrites.IsEmpty)
+                    break;
+                if (attempted && !progressed)
+                    break;
+
+                if (Interlocked.CompareExchange(ref s_writeScheduled, 1, 0) != 0)
+                    break;
+            }
+        }
+        catch
+        {
+            Interlocked.Exchange(ref s_writeScheduled, 0);
+        }
+    }
+
+    private static bool WriteViewStateFileAtomic(string viewStateFile, string serialized)
+    {
+        string? tempFile = null;
+        try
+        {
+            if (Path.GetDirectoryName(viewStateFile) is { Length: > 0 } dir)
+                Directory.CreateDirectory(dir);
+            tempFile = $"{viewStateFile}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+            File.WriteAllText(tempFile, serialized);
+            File.Move(tempFile, viewStateFile, overwrite: true);
+            tempFile = null;
+            return true;
+        }
+        catch
+        {
+            if (tempFile is not null)
+            {
+                try { File.Delete(tempFile); }
+                catch { }
+            }
+            return false;
+        }
+    }
+
+    private static void RestoreState(Element element, IReadOnlyList<EngineObjectPropertyViewModel> items)
+    {
+        string viewStateFile = ViewStateFile(element);
+
+        if (!s_viewStateCache.TryGetValue(viewStateFile, out string? cached))
+        {
+            cached = MissingViewStateSentinel;
+            if (File.Exists(viewStateFile))
+            {
+                try
+                {
+                    cached = File.ReadAllText(viewStateFile);
+                }
+                catch
+                {
+                    cached = MissingViewStateSentinel;
+                }
+            }
+            s_viewStateCache[viewStateFile] = cached;
+        }
+
+        if (cached.Length == 0) return;
+
+        JsonNode? json;
+        try
+        {
+            json = JsonNode.Parse(cached);
+        }
+        catch
+        {
+            return;
+        }
+
+        if (json is JsonArray array)
+        {
+            int count = Math.Min(array.Count, items.Count);
+            for (int i = 0; i < count; i++)
+            {
+                if (array[i] is { } item)
+                {
+                    items[i].RestoreState(item);
+                }
+            }
+        }
+    }
+
+    private void ClearItems()
+    {
+        foreach (EngineObjectPropertyViewModel item in Items.AsSpan())
+        {
+            item.Dispose();
+        }
+        Items.Clear();
+    }
+
+    public void ReadFromJson(JsonObject json)
+    {
+        // Who works in the list of all properties finds it again.
+        if (json.TryGetPropertyValueAsJsonValue(ShowsAllPropertiesJsonKey, out bool showsAll))
+            ShowsAllProperties.Value = showsAll;
+
+        // A pinned tab comes back on its element, or unpinned when that element is gone.
+        if (ToolTabPin.WasPinned(json)
+            && json.TryGetPropertyValueAsJsonValue(PinnedElementJsonKey, out Guid id)
+            && _editorContext.GetService<Scene>()?.FindById(id) is Element element)
+        {
+            Element.Value = element;
+            _pin.IsPinned.Value = true;
+        }
+        else if (_stateOwner != null)
+        {
+            RestoreState(_stateOwner, Items);
+        }
+    }
+
+    public void WriteToJson(JsonObject json)
+    {
+        if (_stateOwner != null)
+        {
+            SaveState(_stateOwner, flush: true);
+        }
+
+        json[ShowsAllPropertiesJsonKey] = ShowsAllProperties.Value;
+        _pin.WriteToJson(json);
+        if (IsPinned.Value && Element.Value is { } element)
+            json[PinnedElementJsonKey] = element.Id.Value;
+        else
+            json.Remove(PinnedElementJsonKey);
+    }
+
+    public object? GetService(Type serviceType)
+    {
+        if (serviceType == typeof(Element))
+            return DisplayedElement.Value;
+        if (serviceType == typeof(IPropertyEditorMirror))
+            return MultipleElements.Value?.Mirror;
+        if (serviceType == typeof(MultiElementEditSession))
+            return MultipleElements.Value;
+        if (serviceType == typeof(ElementTimeLineViewModel))
+            return Head.Value?.TimeLine;
+        if (serviceType == typeof(ElementPropertyTabViewModel))
+            return this;
+
+        return _editorContext.GetService(serviceType);
+    }
+}

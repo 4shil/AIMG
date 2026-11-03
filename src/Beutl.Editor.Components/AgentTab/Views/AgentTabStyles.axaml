@@ -168,3 +168,174 @@
     <Style Selector="FlyoutPresenter.agent-model-picker">
         <Setter Property="Padding" Value="0" />
         <Setter Property="MaxWidth" Value="520" />
+    </Style>
+    <Style Selector="FlyoutPresenter.agent-background-work">
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="MinWidth" Value="0" />
+        <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
+        <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Disabled" />
+    </Style>
+    <Style Selector="FlyoutPresenter.agent-background-work /template/ ScrollViewer">
+        <Setter Property="HorizontalScrollBarVisibility" Value="Disabled" />
+        <Setter Property="VerticalScrollBarVisibility" Value="Disabled" />
+    </Style>
+    <Style Selector="Panel.agent-task-actions">
+        <Setter Property="IsVisible" Value="False" />
+    </Style>
+    <Style Selector="FlyoutPresenter.agent-background-work Panel.agent-task-actions">
+        <Setter Property="IsVisible" Value="True" />
+    </Style>
+    <Style Selector="Grid.agent-attachment-card">
+        <Setter Property="Height" Value="96" />
+        <Setter Property="Width" Value="104" />
+    </Style>
+    <Style Selector="Grid.agent-attachment-card.pasted-text">
+        <Setter Property="Height" Value="73" />
+        <Setter Property="Width" Value="152" />
+    </Style>
+    <Style Selector="Button.agent-scene-chip icons|FluentIcon.agent-scene-icon-hover">
+        <Setter Property="IsVisible" Value="False" />
+    </Style>
+    <Style Selector="Button.agent-scene-chip:pointerover icons|FluentIcon.agent-scene-icon-idle">
+        <Setter Property="IsVisible" Value="False" />
+    </Style>
+    <Style Selector="Button.agent-scene-chip:pointerover icons|FluentIcon.agent-scene-icon-hover">
+        <Setter Property="IsVisible" Value="True" />
+    </Style>
+    <Style Selector="Grid.agent-attachment-card Border.agent-attachment-remove">
+        <Setter Property="Opacity" Value="0" />
+        <Setter Property="IsHitTestVisible" Value="False" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <DoubleTransition Property="Opacity" Duration="0:0:0.12" />
+            </Transitions>
+        </Setter>
+    </Style>
+    <Style Selector="Grid.agent-attachment-card:pointerover Border.agent-attachment-remove, Grid.agent-attachment-card:focus-within Border.agent-attachment-remove">
+        <Setter Property="Opacity" Value="1" />
+        <Setter Property="IsHitTestVisible" Value="True" />
+    </Style>
+    <Style Selector="TextBlock.agent-secondary, SelectableTextBlock.agent-secondary">
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+    </Style>
+    <Style Selector="TextBlock.agent-caption, SelectableTextBlock.agent-caption">
+        <Setter Property="FontSize" Value="11" />
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+    </Style>
+    <Style Selector="TextBlock.agent-message-time">
+        <Setter Property="FontSize" Value="10.5" />
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorTertiaryBrush}" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Margin" Value="0,0,5,0" />
+    </Style>
+    <Style Selector="Button.agent-message-action">
+        <Setter Property="Theme" Value="{StaticResource ToolTabBarIconButtonTheme}" />
+        <Setter Property="Width" Value="23" />
+        <Setter Property="Height" Value="23" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorTertiaryBrush}" />
+    </Style>
+    <Style Selector=".agent-message:pointerover Button.agent-message-action, Button.agent-message-action:focus">
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+    </Style>
+    <!-- A message's time and actions show while the pointer is over the message or the keyboard is in them. They keep their
+         room while hidden, so showing them never moves what is under the pointer, and they take no clicks until then. -->
+    <Style Selector="StackPanel.agent-message-footer">
+        <Setter Property="Opacity" Value="0" />
+        <Setter Property="IsHitTestVisible" Value="False" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <DoubleTransition Property="Opacity" Duration="0:0:0.12" />
+            </Transitions>
+        </Setter>
+    </Style>
+    <Style Selector=".agent-message:pointerover StackPanel.agent-message-footer, .agent-message:focus-within StackPanel.agent-message-footer, StackPanel.agent-message-footer.menu-open">
+        <Setter Property="Opacity" Value="1" />
+        <Setter Property="IsHitTestVisible" Value="True" />
+    </Style>
+    <Style Selector="views|AgentShimmerTextBlock">
+        <Setter Property="MutedBrush" Value="{DynamicResource TextFillColorTertiaryBrush}" />
+        <Setter Property="HighlightBrush" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+    </Style>
+    <!-- The name of a thread, but for the time in which it is given another. -->
+    <Style Selector="views|AgentShimmerTextBlock.agent-thread-title:not(.naming)">
+        <Setter Property="MutedBrush" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+    </Style>
+    <Style Selector="ToggleButton.agent-disclosure">
+        <Setter Property="Theme" Value="{StaticResource AgentDisclosureToggleTheme}" />
+    </Style>
+    <Style Selector="ToggleButton.agent-disclosure views|AgentShimmerTextBlock">
+        <Setter Property="MutedBrush" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+    </Style>
+    <Style Selector="views|AgentContextRing">
+        <Setter Property="TrackBrush" Value="{DynamicResource ControlStrokeColorDefaultBrush}" />
+        <Setter Property="IndicatorBrush" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+    </Style>
+    <Style Selector="views|AgentContextRing.warning">
+        <Setter Property="IndicatorBrush" Value="{DynamicResource SystemFillColorCautionBrush}" />
+    </Style>
+    <Style Selector="views|AgentContextRing.critical">
+        <Setter Property="IndicatorBrush" Value="{DynamicResource SystemFillColorCriticalBrush}" />
+    </Style>
+    <Style Selector="Grid.agent-thread-row.archived">
+        <Setter Property="Opacity" Value="0.72" />
+    </Style>
+    <Style Selector="TextBlock.agent-turn-time">
+        <Setter Property="FontSize" Value="12.5" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+        <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    </Style>
+    <Style Selector="Border.agent-turn-divider">
+        <Setter Property="Height" Value="1" />
+        <Setter Property="Background" Value="{DynamicResource DividerStrokeColorDefaultBrush}" />
+    </Style>
+    <Style Selector="icons|FluentIcon.agent-status">
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorTertiaryBrush}" />
+    </Style>
+    <Style Selector="icons|FluentIcon.agent-status.success">
+        <Setter Property="Foreground" Value="{DynamicResource SystemFillColorSuccessBrush}" />
+    </Style>
+    <Style Selector="ProgressBar.agent-usage.warning">
+        <Setter Property="Foreground" Value="{DynamicResource SystemFillColorCautionBrush}" />
+    </Style>
+    <Style Selector="icons|FluentIcon.agent-status.warning">
+        <Setter Property="Foreground" Value="{DynamicResource SystemFillColorCautionBrush}" />
+    </Style>
+    <Style Selector="icons|FluentIcon.agent-status.critical">
+        <Setter Property="Foreground" Value="{DynamicResource SystemFillColorCriticalBrush}" />
+    </Style>
+    <Style Selector="icons|FluentIcon.agent-status.active">
+        <Setter Property="Foreground" Value="{DynamicResource AccentTextFillColorPrimaryBrush}" />
+    </Style>
+    <Style Selector="icons|FluentIcon.agent-chevron">
+        <Setter Property="Icon" Value="ChevronRight" />
+        <Setter Property="FontSize" Value="10" />
+        <Setter Property="RenderTransform" Value="rotate(0deg)" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.12" />
+            </Transitions>
+        </Setter>
+    </Style>
+    <Style Selector="ToggleButton:checked icons|FluentIcon.agent-chevron">
+        <Setter Property="RenderTransform" Value="rotate(90deg)" />
+    </Style>
+    <Style Selector="ToggleButton.agent-disclosure:pointerover TextBlock.agent-disclosure-label">
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+    </Style>
+    <Style Selector="ToggleButton.agent-disclosure:pointerover icons|FluentIcon.agent-disclosure-glyph">
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+    </Style>
+    <Style Selector="ToggleButton.agent-disclosure:pointerover views|AgentShimmerTextBlock">
+        <Setter Property="MutedBrush" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+    </Style>
+    <Style Selector="Button#ScrollToBottomButton:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="Background" Value="{DynamicResource SolidBackgroundFillColorTertiaryBrush}" />
+    </Style>
+    <Style Selector="Button#ScrollToBottomButton:pressed /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="Background" Value="{DynamicResource SolidBackgroundFillColorBaseBrush}" />
+    </Style>
+</Styles>
