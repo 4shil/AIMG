@@ -291,3 +291,296 @@ public static class ProjectOperations
         string canonicalProjectDirectory,
         IReadOnlySet<string> inUse)
     {
+        // Back in a scene, or in another one.
+        if (element.HierarchicalParent is not null)
+        {
+            return null;
+        }
+
+        // A recovered element keeps the file its retained bytes are restored to, as in the editor.
+        if (element.SuppressedStorageSource is not null || element.Uri is not { IsFile: true } uri)
+        {
+            return null;
+        }
+
+        string canonicalPath = ResolveSidecarPath(uri);
+        return !inUse.Contains(canonicalPath)
+               && FilePathComparison.IsSameOrDescendantCanonicalPath(canonicalSceneDirectory, canonicalPath)
+               && FilePathComparison.IsSameOrDescendantCanonicalPath(canonicalProjectDirectory, canonicalPath)
+            ? uri.LocalPath
+            : null;
+    }
+
+    private static void NullDuplicateSidecarUris(Project project)
+    {
+        var used = new HashSet<string>(StringComparer.FromComparison(PathBoundary.Comparison));
+        foreach (Scene scene in project.Items.OfType<Scene>())
+        {
+            if (scene.Uri is not null && !used.Add(ResolveSidecarPath(scene.Uri)))
+            {
+                scene.Uri = null;
+            }
+
+            foreach (Element element in scene.Children)
+            {
+                if (element.Uri is not null && !used.Add(ResolveSidecarPath(element.Uri)))
+                {
+                    element.Uri = null;
+                }
+            }
+        }
+    }
+
+    private static string ResolveSidecarPath(Uri uri)
+    {
+        return FilePathComparison.ResolveCanonicalPath(Path.GetFullPath(uri.LocalPath));
+    }
+
+    private static string ResolveDirectoryPath(string directory)
+    {
+        return Path.TrimEndingDirectorySeparator(FilePathComparison.ResolveCanonicalPath(Path.GetFullPath(directory)));
+    }
+
+    private static void RehomeSidecarsOutsideProject(Project project, string projectDirectory, Scene scene)
+    {
+        string? previousSceneDirectory = scene.Uri is { IsFile: true } previousSceneUri
+            ? Path.GetDirectoryName(previousSceneUri.LocalPath)
+            : null;
+        if (scene.Uri is not null && !IsInsideDirectory(projectDirectory, scene.Uri.LocalPath))
+        {
+            scene.Uri = null;
+            EnsureSceneUri(project, scene);
+        }
+
+        if (scene.Uri is null)
+        {
+            return;
+        }
+
+        string sceneDirectory = GetSceneDirectory(scene.Uri);
+        var usedPaths = scene.Children
+            .Where(element => element.Uri is not null
+                              && IsInsideDirectory(projectDirectory, element.Uri.LocalPath))
+            .Select(element => ResolveSidecarPath(element.Uri!))
+            .ToHashSet(StringComparer.FromComparison(PathBoundary.Comparison));
+        foreach (Element element in scene.Children)
+        {
+            if (element.Uri is not null && !IsInsideDirectory(projectDirectory, element.Uri.LocalPath))
+            {
+                element.Uri = CreateFileUri(
+                    ReserveRehomedElementPath(element.Uri, previousSceneDirectory, sceneDirectory, usedPaths, checkDisk: true));
+            }
+        }
+    }
+
+    // Keeps the sidecar's scene-relative layout while it stays inside the scene directory, then
+    // suffixes the name until it is free among the scene's other sidecars and, with checkDisk, on disk.
+    internal static string ReserveRehomedElementPath(
+        Uri elementUri,
+        string? previousSceneDirectory,
+        string sceneDirectory,
+        HashSet<string> usedPaths,
+        bool checkDisk)
+    {
+        string relativePath = previousSceneDirectory is not null
+            ? Path.GetRelativePath(previousSceneDirectory, elementUri.LocalPath)
+            : Path.GetFileName(elementUri.LocalPath);
+        string candidate = Path.GetFullPath(Path.Combine(sceneDirectory, relativePath));
+        if (!IsInsideDirectory(sceneDirectory, candidate))
+        {
+            candidate = Path.Combine(sceneDirectory, Path.GetFileName(elementUri.LocalPath));
+        }
+
+        string uniqueCandidate = candidate;
+        string name = Path.GetFileNameWithoutExtension(candidate);
+        string extension = Path.GetExtension(candidate);
+        for (int suffix = 2;
+             (checkDisk && FileSystemEntryExists(uniqueCandidate))
+             || !usedPaths.Add(ResolveSidecarPath(UriHelper.CreateFromPath(uniqueCandidate)));
+             suffix++)
+        {
+            uniqueCandidate = Path.Combine(
+                Path.GetDirectoryName(candidate)!,
+                $"{name}-{suffix}{extension}");
+        }
+
+        return uniqueCandidate;
+    }
+
+    private static string GetProjectDirectory(Uri projectUri)
+    {
+        return Path.GetDirectoryName(projectUri.LocalPath)
+               ?? throw new InvalidOperationException("Project Uri must have a directory.");
+    }
+
+    private static string GetSceneDirectory(Uri sceneUri)
+    {
+        return Path.GetDirectoryName(sceneUri.LocalPath)
+               ?? throw new InvalidOperationException("Scene Uri must have a directory.");
+    }
+
+    private static bool IsInsideDirectory(string directory, string candidate)
+    {
+        // Resolve both sides through symlinks: a purely textual check would accept an in-project
+        // sidecar Uri that names a symlink whose target is outside, letting StoreToUri write through
+        // the link and preserve the boundary escape.
+        return FilePathComparison.IsSameOrDescendant(Path.GetFullPath(directory), Path.GetFullPath(candidate));
+    }
+
+    // apply_edit must have no filesystem side effects (a dry-run/rejected edit must leave the disk
+    // untouched, and apply must not require a writable path), so this only rehomes out-of-project
+    // scene/element sidecar URIs to in-project *values* — keeping the eventual Save in the project
+    // tree even for a hand-edited escaping scene Uri — and leaves directory creation to Save.
+    internal static void NormalizeSidecarUrisWithinProject(Scene scene)
+    {
+        ArgumentNullException.ThrowIfNull(scene);
+
+        if (scene.FindHierarchicalParent<Project>() is { Uri: { } projectUri } project)
+        {
+            string projectDirectory = GetProjectDirectory(projectUri);
+            RehomeSidecarsOutsideProject(project, projectDirectory, scene);
+            EnsureSceneUri(project, scene);
+        }
+
+        // A live/unsaved scene may still have no Uri (no parent project Uri to derive one from), so
+        // there is nowhere to home sidecars yet; skip rather than throw. Save assigns element URIs
+        // once the scene has one.
+        if (scene.Uri is not null)
+        {
+            AssignMissingElementUris(scene, createDirectory: false);
+        }
+    }
+
+    internal static void EnsureElementUris(Scene scene)
+    {
+        ArgumentNullException.ThrowIfNull(scene);
+        AssignMissingElementUris(scene, createDirectory: true);
+    }
+
+    private static void AssignMissingElementUris(Scene scene, bool createDirectory)
+    {
+        if (scene.Uri is null)
+        {
+            throw new InvalidOperationException("Scene must have a Uri before its elements can be saved.");
+        }
+
+        string sceneDirectory = GetSceneDirectory(scene.Uri);
+        if (createDirectory)
+        {
+            Directory.CreateDirectory(sceneDirectory);
+        }
+
+        foreach (Element element in scene.Children)
+        {
+            if (element.Uri is null)
+            {
+                element.Uri = CreateFileUri(GenerateUniquePath(sceneDirectory, EditorConstants.ElementFileExtension));
+            }
+        }
+    }
+
+    private static void EnsureSceneUri(Project project, Scene scene)
+    {
+        if (scene.Uri is not null)
+        {
+            return;
+        }
+
+        string projectDirectory = GetProjectDirectory(project.Uri!);
+        string sceneName = string.IsNullOrWhiteSpace(scene.Name.Value) ? $"Scene{project.Items.IndexOf(scene) + 1}" : scene.Name.Value;
+        ValidateSceneName(sceneName);
+        scene.Uri = DeriveUniqueSceneUri(project, projectDirectory, sceneName, exclude: scene);
+    }
+
+    // Two scenes with the same name would otherwise resolve to the same <name>/<name>.scene sidecar
+    // and overwrite each other on save; disambiguate the directory when it is already taken.
+    private static Uri DeriveUniqueSceneUri(Project project, string projectDirectory, string sceneName, Scene? exclude)
+    {
+        var used = project.Items.OfType<Scene>()
+            .Where(item => !ReferenceEquals(item, exclude) && item.Uri is not null)
+            .Select(item => Path.GetDirectoryName(item.Uri!.LocalPath))
+            .Where(dir => dir is not null)
+            .Select(dir => Path.GetFullPath(dir!))
+            .ToHashSet(StringComparer.FromComparison(PathBoundary.Comparison));
+
+        return CreateFileUri(ReserveUniqueScenePath(projectDirectory, sceneName, used));
+    }
+
+    internal static string ReserveUniqueScenePath(string sidecarRootDirectory, string sceneName, ISet<string> usedDirectories)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sidecarRootDirectory);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sceneName);
+        ArgumentNullException.ThrowIfNull(usedDirectories);
+
+        string candidateDir = Path.GetFullPath(Path.Combine(sidecarRootDirectory, sceneName));
+        string? scenePath = null;
+        for (int suffix = 2; !TryReserveSceneDirectory(candidateDir, sceneName, usedDirectories, out scenePath); suffix++)
+        {
+            candidateDir = Path.GetFullPath(Path.Combine(sidecarRootDirectory, $"{sceneName}-{suffix}"));
+        }
+
+        return scenePath!;
+    }
+
+    private static bool TryReserveSceneDirectory(
+        string candidateDir,
+        string sceneName,
+        ISet<string> usedDirectories,
+        out string? scenePath)
+    {
+        scenePath = Path.Combine(candidateDir, $"{sceneName}.{EditorConstants.SceneFileExtension}");
+        if (usedDirectories.Contains(candidateDir)
+            || FileSystemEntryExists(candidateDir)
+            || FileSystemEntryExists(scenePath))
+        {
+            scenePath = null;
+            return false;
+        }
+
+        usedDirectories.Add(candidateDir);
+        return true;
+    }
+
+    private static bool FileSystemEntryExists(string path)
+    {
+        return Path.Exists(path) || new FileInfo(path).LinkTarget is not null;
+    }
+
+    // The name becomes a directory/file segment under the project, so it must be a single path
+    // component or the derived Uri could escape the project directory.
+    internal static bool IsValidSceneName(string name)
+        => !string.IsNullOrWhiteSpace(name)
+           && name is not ("." or "..")
+           && !Path.IsPathRooted(name)
+           && !name.Contains(Path.DirectorySeparatorChar)
+           && !name.Contains(Path.AltDirectorySeparatorChar)
+           && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
+
+    private static void ValidateSceneName(string name)
+    {
+        if (!IsValidSceneName(name))
+        {
+            throw new ReconcileException(new ToolError(
+                ErrorCode.ValidationRejected,
+                $"Invalid scene name '{name}'. Scene names must be a single path segment without separators or traversal.",
+                name));
+        }
+    }
+
+    private static string GenerateUniquePath(string directory, string extension)
+    {
+        string path;
+        do
+        {
+            path = Path.Combine(directory, $"{Guid.NewGuid():N}.{extension}");
+        }
+        while (File.Exists(path));
+
+        return path;
+    }
+
+    private static Uri CreateFileUri(string path)
+    {
+        return UriHelper.CreateFromPath(Path.GetFullPath(path));
+    }
+}

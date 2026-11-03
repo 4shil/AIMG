@@ -477,3 +477,483 @@ public sealed partial class SchemaGenerator
         };
         Element cubeElement = CreateElement("Hero cube", zIndex: 11, s_exampleElementLength, cube);
 
+        var keyLight = new DirectionalLight3D
+        {
+            Name = { Value = "Key light" },
+            Direction = { Value = new Vector3(0.5f, 1f, 1f) },
+            Intensity = { Value = 1.5f },
+            CastsShadow = { Value = true }
+        };
+        Element keyLightElement = CreateElement("Key light", zIndex: 12, s_exampleElementLength, keyLight);
+
+        var fillLight = new PointLight3D
+        {
+            Name = { Value = "Fill light" },
+            Position = { Value = new Vector3(-380f, -260f, -420f) },
+            Color = { Value = Color.Parse("#ffffd9a8") },
+            Intensity = { Value = 1.2f },
+            Range = { Value = 3000f }
+        };
+        Element fillLightElement = CreateElement("Fill light", zIndex: 13, s_exampleElementLength, fillLight);
+
+        return new DeclarativeExample(
+            "insert-scene3d-cube-and-lights",
+            "Minimal 3D scene setup using timeline portal flow: the Scene3D Element at ZIndex 10 holds PortalObject(Count=3) + Scene3D with a PerspectiveCamera, and pulls the Cube3D, DirectionalLight3D, and PointLight3D Elements from ZIndex 11..13 so each can be retimed independently. Beutl 3D uses +X right, +Y down, +Z away from the viewer (1 unit = 1 px at z = 0 for a 1080 px render height under the default camera at '0,0,-935.3074' with Up='0,-1,0'; other render heights scale proportionally). Inspect the evaluated hierarchy and projected bounds with read_scene3d; 3D rendering requires a GPU context.",
+            new JsonObject
+            {
+                ["Elements"] = new JsonArray(
+                    SerializeWithoutIds(sceneElement),
+                    SerializeWithoutIds(cubeElement),
+                    SerializeWithoutIds(keyLightElement),
+                    SerializeWithoutIds(fillLightElement))
+            });
+    }
+
+    private static DeclarativeExample CreateScene3DCameraKeyframesExample()
+    {
+        var camera = new PerspectiveCamera
+        {
+            Position = { Value = new Vector3(0, 0, -935.3074f) },
+            Target = { Value = Vector3.Zero },
+            Up = { Value = -Vector3.UnitY },
+            FieldOfView = { Value = 60f }
+        };
+        JsonObject cameraJson = SerializeWithoutIds(camera);
+        AddVector3Animation(
+            cameraJson,
+            nameof(Camera3D.Position),
+            (0, new Vector3(0, 0, -935.3074f), typeof(LinearEasing)),
+            (4, new Vector3(280, -160, -760), typeof(SineEaseInOut)),
+            (8, new Vector3(0, -60, -640), typeof(CubicEaseOut)));
+        AddVector3Animation(
+            cameraJson,
+            nameof(Camera3D.Target),
+            (0, Vector3.Zero, typeof(LinearEasing)),
+            (8, new Vector3(0, -40, 0), typeof(SineEaseInOut)));
+        JsonObject fovAnimation = CreateFloatAnimationWithLocalClock(
+            (0, 60f, typeof(LinearEasing)),
+            (8, 45f, typeof(SineEaseInOut)));
+        ((JsonObject)cameraJson["Animations"]!)[nameof(PerspectiveCamera.FieldOfView)] = fovAnimation;
+
+        return new DeclarativeExample(
+            "animate-scene3d-camera-keyframes",
+            "Targeted merge patch for animating a Scene3D's PerspectiveCamera across Position (Vector3), Target (Vector3), and FieldOfView (float). Replace <element-id> and <scene3d-id> with Ids from read_scene3d or read_document_summary. Keep Up='0,-1,0' because Beutl 3D uses +Y down. Keyframes also accept the compact $kf shorthand (e.g. {\"$kf\": [[0, \"0,0,-935.3074\"], [4, \"280,-160,-760\", \"SineEaseInOut\"]]}).",
+            new JsonObject
+            {
+                ["Elements"] = new JsonArray(new JsonObject
+                {
+                    [nameof(CoreObject.Id)] = "<element-id>",
+                    [nameof(Element.Objects)] = new JsonArray(new JsonObject
+                    {
+                        [nameof(CoreObject.Id)] = "<scene3d-id>",
+                        [nameof(Scene3D.Camera)] = cameraJson
+                    })
+                })
+            });
+    }
+
+    private static DeclarativeExample CreateSwap3DMaterialExample()
+    {
+        var material = new PBRMaterial
+        {
+            Albedo = { Value = Color.Parse("#ffe6b84c") },
+            Metallic = { Value = 0.85f },
+            Roughness = { Value = 0.22f },
+            Emissive = { Value = Color.Parse("#ff1a0d00") },
+            EmissiveIntensity = { Value = 0.4f }
+        };
+
+        return new DeclarativeExample(
+            "swap-3d-material",
+            "Targeted merge patch for replacing the Material of a direct Object3D inside Element.Objects (such as Cube3D, Sphere3D, or Extrusion3D). Replace <element-id> and <object3d-id> with Ids from read_scene3d. To override a MeshObject3D child inside Model3D.Children (or Group3D.Children), target the parent Model3D/Group3D Id in Element.Objects and nest the child Id under its Children array, through every Group3D that read_scene3d shows between them, instead of placing the child Id directly in Element.Objects. Omit Id on the new Material object so apply_edit swaps the material cleanly across PBRMaterial, BasicMaterial, UnlitMaterial, and TransparentMaterial.",
+            new JsonObject
+            {
+                ["Elements"] = new JsonArray(new JsonObject
+                {
+                    [nameof(CoreObject.Id)] = "<element-id>",
+                    [nameof(Element.Objects)] = new JsonArray(new JsonObject
+                    {
+                        [nameof(CoreObject.Id)] = "<object3d-id>",
+                        [nameof(Object3D.Material)] = SerializeWithoutIds(material)
+                    })
+                })
+            });
+    }
+
+    private static DeclarativeExample CreateSwap3DModelExample()
+    {
+        return new DeclarativeExample(
+            "swap-3d-model",
+            "Targeted merge patch for swapping a Model3D's Source file (e.g. .glb, .gltf, .obj) and adjusting its Scale. Replace <element-id>, <model3d-id>, and <path-to-model.glb> (absolute or project-relative path). Changing Source regenerates Model3D.Children (MeshObject3D parts, inside a Group3D where the file groups them); call read_scene3d after applying to discover the generated child MeshObject3D Ids before overriding individual part materials.",
+            new JsonObject
+            {
+                ["Elements"] = new JsonArray(new JsonObject
+                {
+                    [nameof(CoreObject.Id)] = "<element-id>",
+                    [nameof(Element.Objects)] = new JsonArray(new JsonObject
+                    {
+                        [nameof(CoreObject.Id)] = "<model3d-id>",
+                        [nameof(Model3D.Source)] = "<path-to-model.glb>",
+                        [nameof(Object3D.Scale)] = "100,100,100"
+                    })
+                })
+            });
+    }
+
+    private static DeclarativeExample CreateScene3DCameraRigExample()
+    {
+        var scene3D = new Scene3D
+        {
+            Name = { Value = "[role:camera-rig-3d] Shot camera" },
+            AmbientIntensity = { Value = 0.25f },
+            Camera =
+            {
+                Value = new PerspectiveCamera
+                {
+                    Position = { Value = new Vector3(0, 0, -935.3074f) },
+                    Target = { Value = Vector3.Zero },
+                    Up = { Value = -Vector3.UnitY },
+                    FieldOfView = { Value = 60f }
+                }
+            }
+        };
+        Element rigElement = CreateElement("[role:camera-rig-3d] Shot rig", zIndex: 10, s_exampleElementLength, scene3D);
+        ((PortalObject)rigElement.Objects[0]).Count.Value = 3;
+
+        JsonObject rigJson = SerializeWithoutIds(rigElement);
+        string scene3DDiscriminator = IdentityHelper.WriteDiscriminator(typeof(Scene3D));
+        JsonObject scene3DJson = ((JsonArray)rigJson[nameof(Element.Objects)]!)
+            .OfType<JsonObject>()
+            .Single(obj => string.Equals(obj["$type"]?.GetValue<string>(), scene3DDiscriminator, StringComparison.Ordinal));
+        JsonObject cameraJson = (JsonObject)scene3DJson[nameof(Scene3D.Camera)]!;
+        AddVector3Animation(
+            cameraJson,
+            nameof(Camera3D.Position),
+            (0, new Vector3(-160, -40, -980), typeof(LinearEasing)),
+            (8, new Vector3(140, -90, -760), typeof(SineEaseInOut)));
+        AddVector3Animation(
+            cameraJson,
+            nameof(Camera3D.Target),
+            (0, new Vector3(0, 0, -40), typeof(LinearEasing)),
+            (8, new Vector3(0, -20, 40), typeof(SineEaseInOut)));
+        ((JsonObject)cameraJson["Animations"]!)[nameof(PerspectiveCamera.FieldOfView)] = CreateFloatAnimationWithLocalClock(
+            (0, 60f, typeof(LinearEasing)),
+            (8, 50f, typeof(SineEaseInOut)));
+
+        var group = new Group3D
+        {
+            Name = { Value = "Subject group" },
+            Position = { Value = new Vector3(0, 40, 120) },
+            Children =
+            {
+                new Cube3D
+                {
+                    Name = { Value = "Subject cube" },
+                    Width = { Value = 220f },
+                    Height = { Value = 220f },
+                    Depth = { Value = 220f },
+                    Rotation = { Value = new Vector3(12f, 28f, 0f) },
+                    Material =
+                    {
+                        Value = new PBRMaterial
+                        {
+                            Albedo = { Value = Color.Parse("#ff3b82f6") },
+                            Metallic = { Value = 0.3f },
+                            Roughness = { Value = 0.35f }
+                        }
+                    }
+                }
+            }
+        };
+        Element subjectElement = CreateElement("3D subject", zIndex: 11, s_exampleElementLength, group);
+
+        var title = new TextBlock
+        {
+            Name = { Value = "Foreground title" },
+            Text = { Value = "3D Camera Rig" },
+            Size = { Value = 96 },
+            Fill = { Value = new SolidColorBrush(Colors.White) }
+        };
+        var card = new DrawableObject3D
+        {
+            Name = { Value = "Foreground title card" },
+            Position = { Value = new Vector3(0, -140, -140) }
+        };
+        Element titleCardElement = CreateElement("Foreground title card", zIndex: 12, s_exampleElementLength, title);
+        titleCardElement.AddObject(card);
+
+        var light = new DirectionalLight3D
+        {
+            Name = { Value = "Key light" },
+            Direction = { Value = new Vector3(0.4f, 1f, 0.9f) },
+            Intensity = { Value = 1.6f },
+            CastsShadow = { Value = true }
+        };
+        Element lightElement = CreateElement("Key light", zIndex: 13, s_exampleElementLength, light);
+
+        return new DeclarativeExample(
+            "insert-scene3d-camera-rig",
+            "3D camera rig using timeline portal flow, mirroring insert-camera-rig-portal in true 3D space. The [role:camera-rig-3d] Element at ZIndex 10 holds PortalObject(Count=3) + Scene3D with an animated PerspectiveCamera (dolly/orbit push-in on Position, Target, and FieldOfView). Rows ZIndex 11..13 supply a Group3D subject at z=+120, a foreground 2D TextBlock card wrapped by DrawableObject3D at z=-140 for depth parallax, and a DirectionalLight3D. Each row keeps its own Start/Length; inspect evaluated transforms and screen projections with read_scene3d.",
+            new JsonObject
+            {
+                ["Elements"] = new JsonArray(
+                    rigJson,
+                    SerializeWithoutIds(subjectElement),
+                    SerializeWithoutIds(titleCardElement),
+                    SerializeWithoutIds(lightElement))
+            });
+    }
+
+    private static DeclarativeExample CreateTextWordStaggerExample()
+    {
+        var translate = new TranslateTransform();
+        var transformEffect = new TransformEffect
+        {
+            Transform = { Value = new TransformGroup { Children = { translate } } }
+        };
+        var opacityEffect = new OpacityEffect();
+        var delay = new DelayAnimationEffect
+        {
+            Delay = { Value = 80 },
+            DelayMode = { Value = DelayAnimationMode.PerStep },
+            Unit = { Value = TextAnimationUnit.Words },
+            Effect = { Value = new FilterEffectGroup { Children = { transformEffect, opacityEffect } } }
+        };
+        var title = new TextBlock
+        {
+            Name = { Value = "Word stagger title" },
+            Text = { Value = "Make every word land" },
+            Size = { Value = 96 },
+            Fill = { Value = new SolidColorBrush(Colors.White) },
+            SplitByCharacters = { Value = true },
+            FilterEffect = { Value = delay }
+        };
+        Element element = CreateElement("Word stagger title", zIndex: 10, s_exampleElementLength, title);
+        JsonObject elementJson = SerializeWithoutIds(element);
+        JsonObject textJson = GetFirstObjectJson(elementJson);
+        JsonObject delayJson = (JsonObject)textJson[nameof(Drawable.FilterEffect)]!;
+        JsonObject groupJson = (JsonObject)delayJson[nameof(DelayAnimationEffect.Effect)]!;
+        JsonArray childrenJson = (JsonArray)groupJson[nameof(FilterEffectGroup.Children)]!;
+        JsonObject transformJson = childrenJson
+            .OfType<JsonObject>()
+            .Single(obj => DiscriminatorEquals(obj, typeof(TransformEffect)));
+        JsonObject opacityJson = childrenJson
+            .OfType<JsonObject>()
+            .Single(obj => DiscriminatorEquals(obj, typeof(OpacityEffect)));
+        JsonObject transformGroupJson = (JsonObject)transformJson[nameof(TransformEffect.Transform)]!;
+        JsonObject translateJson = (JsonObject)((JsonArray)transformGroupJson[nameof(TransformGroup.Children)]!)[0]!;
+
+        AddLocalFloatAnimation(
+            translateJson,
+            nameof(TranslateTransform.Y),
+            (0, 48, new LinearEasing()),
+            (0.7, 0, new SpringEasing(mass: 1, stiffness: 300, damping: 24)));
+        AddLocalFloatAnimation(
+            opacityJson,
+            nameof(OpacityEffect.Opacity),
+            (0, 0, new LinearEasing()),
+            (0.2, 100, new CubicEaseOut()));
+
+        return new DeclarativeExample(
+            "insert-text-word-stagger",
+            "Words of one TextBlock enter one after another: SplitByCharacters=true and a DelayAnimationEffect (Unit=Words, Delay=80 ms, DelayMode=PerStep). Its Effect is a FilterEffectGroup with a TransformEffect that raises each word by 48 px with a SpringEasing (Stiffness 300, Damping 24, ~5% overshoot, 0 to 0.7 s) and an OpacityEffect from 0 to 100 over 0.2 s. The child keyframes describe one word, and a word holds the first keyframe value before its delayed turn. Change Unit to Characters or Lines, Order, or DelayMode=Total to cap the whole cascade at Delay milliseconds. A word is a run of non-whitespace characters counted across lines; unspaced scripts give one word per line, so use Characters or Lines there.",
+            new JsonObject
+            {
+                ["Elements"] = new JsonArray(elementJson)
+            });
+    }
+
+    private static DeclarativeExample CreateWordSyncedCaptionExample()
+    {
+        const int WordCount = 4;
+        const float SlotPercent = 100f / WordCount;
+        var range = new RangeAnimatorEffect
+        {
+            RangeStart = { Value = 0 },
+            RangeEnd = { Value = SlotPercent },
+            Smoothness = { Value = 0 },
+            Shape = { Value = RangeAnimatorShape.Square },
+            Unit = { Value = TextAnimationUnit.Words },
+            Color = { Value = Color.Parse("#ffff5c33") },
+            ColorAmount = { Value = 100 },
+            Scale = { Value = 104 }
+        };
+        var caption = new TextBlock
+        {
+            Name = { Value = "Word-synced caption" },
+            Text = { Value = "Highlight spoken words now" },
+            Size = { Value = 96 },
+            Fill = { Value = new SolidColorBrush(Colors.White) },
+            TextAlignment = { Value = TextAlignment.Center },
+            SplitByCharacters = { Value = true },
+            FilterEffect = { Value = range }
+        };
+        Element element = CreateElement("Word-synced caption", zIndex: 10, s_exampleElementLength, caption);
+        JsonObject elementJson = SerializeWithoutIds(element);
+        JsonObject captionJson = GetFirstObjectJson(elementJson);
+        JsonObject rangeJson = (JsonObject)captionJson[nameof(Drawable.FilterEffect)]!;
+        rangeJson["Animations"] = new JsonObject
+        {
+            [nameof(RangeAnimatorEffect.RangeOffset)] = CreateLocalFloatAnimation(
+                (0, -100, typeof(LinearEasing)),
+                (0.20, 0, typeof(HoldEasing)),
+                (0.55, SlotPercent, typeof(HoldEasing)),
+                (0.80, SlotPercent * 2, typeof(HoldEasing)),
+                (1.45, SlotPercent * 3, typeof(HoldEasing)))
+        };
+
+        return new DeclarativeExample(
+            "insert-word-synced-caption",
+            "One caption Element highlights the word being spoken. With SplitByCharacters=true, RangeAnimatorEffect (Unit=Words, Shape=Square, Smoothness=0, ColorAmount=100, Scale=104) selects one word: with N words, RangeStart=0 and RangeEnd=100/N make one slot, so RangeOffset=k*100/N selects word k (from 0); RangeOffset=-100 selects none. RangeOffset keyframes with HoldEasing jump at each word start (here 0.20, 0.55, 0.80 and 1.45 s from the Element's start). Word times come from transcribe_audio's words or any word-timed transcript, minus the Element start and earlier cuts. Scale enlarges each character around its own center, so larger values close the gaps between letters. To keep spoken words coloured, set RangeStart=0 and RangeOffset=0 and animate RangeEnd=(k+1)*100/N at the same times. Use Characters or Lines for unspaced text.",
+            new JsonObject
+            {
+                ["Elements"] = new JsonArray(elementJson)
+            });
+    }
+
+    private static DeclarativeExample CreateScene3DTextCardsExample()
+    {
+        const float CameraDistance = 935.3074f;
+        const float BackZ = 360f;
+        const float FrontZ = -240f;
+        var camera = new PerspectiveCamera
+        {
+            Position = { Value = new Vector3(-260, 40, -1130) },
+            Target = { Value = new Vector3(0, 0, 40) },
+            Up = { Value = -Vector3.UnitY },
+            FieldOfView = { Value = 60f }
+        };
+        var scene3D = new Scene3D
+        {
+            Name = { Value = "Text card depth scene" },
+            Camera = { Value = camera }
+        };
+        Element rigElement = CreateElement("3D text card rig", zIndex: 10, s_exampleElementLength, scene3D);
+        ((PortalObject)rigElement.Objects[0]).Count.Value = 3;
+
+        JsonObject rigJson = SerializeWithoutIds(rigElement);
+        JsonObject scene3DJson = ((JsonArray)rigJson[nameof(Element.Objects)]!)
+            .OfType<JsonObject>()
+            .Single(obj => DiscriminatorEquals(obj, typeof(Scene3D)));
+        JsonObject cameraJson = (JsonObject)scene3DJson[nameof(Scene3D.Camera)]!;
+        AddVector3Animation(
+            cameraJson,
+            nameof(Camera3D.Position),
+            (0, new Vector3(-260, 40, -1130), typeof(LinearEasing)),
+            (6, new Vector3(150, -50, -880), typeof(SineEaseInOut)));
+        AddVector3Animation(
+            cameraJson,
+            nameof(Camera3D.Target),
+            (0, new Vector3(0, 0, 40), typeof(LinearEasing)),
+            (6, new Vector3(0, -10, 20), typeof(SineEaseInOut)));
+
+        var backText = new TextBlock
+        {
+            Name = { Value = "Back card text" },
+            Text = { Value = "Back" },
+            Size = { Value = 84 },
+            Fill = { Value = new SolidColorBrush(Color.Parse("#ff38bdf8")) }
+        };
+        var backCard = new DrawableObject3D
+        {
+            Name = { Value = "Back card" },
+            Position = { Value = new Vector3(-430, -220, BackZ) },
+            Scale = { Value = new Vector3((CameraDistance + BackZ) / CameraDistance) }
+        };
+        Element backElement = CreateElement("Back card element", zIndex: 11, s_exampleElementLength, backText);
+        backElement.AddObject(backCard);
+
+        var middlePlate = new RectShape
+        {
+            Name = { Value = "Middle card plate" },
+            Width = { Value = 520 },
+            Height = { Value = 180 },
+            Fill = { Value = new SolidColorBrush(Color.Parse("#ffff9f1c")) }
+        };
+        var middleText = new TextBlock
+        {
+            Name = { Value = "Middle card text" },
+            Text = { Value = "Middle" },
+            Size = { Value = 88 },
+            Fill = { Value = new SolidColorBrush(Color.Parse("#ff1f2937")) }
+        };
+        var middleCard = new DrawableObject3D
+        {
+            Name = { Value = "Middle card" },
+            Position = { Value = new Vector3(-20, 20, 0) },
+            Scale = { Value = Vector3.One }
+        };
+        Element middleElement = CreateElement("Middle card element", zIndex: 12, s_exampleElementLength, middlePlate);
+        middleElement.AddObject(middleText);
+        middleElement.AddObject(middleCard);
+
+        var frontText = new TextBlock
+        {
+            Name = { Value = "Front card text" },
+            Text = { Value = "Front" },
+            Size = { Value = 96 },
+            Fill = { Value = new SolidColorBrush(Color.Parse("#ff22c55e")) }
+        };
+        var frontCard = new DrawableObject3D
+        {
+            Name = { Value = "Front card" },
+            Position = { Value = new Vector3(400, 220, FrontZ) },
+            Scale = { Value = new Vector3((CameraDistance + FrontZ) / CameraDistance) }
+        };
+        Element frontElement = CreateElement("Front card element", zIndex: 13, s_exampleElementLength, frontText);
+        frontElement.AddObject(frontCard);
+
+        JsonObject backJson = SerializeCardElement(backElement);
+        JsonObject middleJson = SerializeCardElement(middleElement);
+        JsonObject frontJson = SerializeCardElement(frontElement);
+
+        return new DeclarativeExample(
+            "insert-scene3d-text-cards",
+            "Three 2D text cards at distinct depths in a Scene3D: a back TextBlock card at z=360, a middle TextBlock over a RectShape backing in the same Element at z=0, and a front TextBlock card at z=-240. Each card is its own Element at ZIndex 11..13, pulled in by PortalObject(Count=3). A PerspectiveCamera pushes in and orbits slightly with SineEaseInOut keyframes on Position and Target over 6 s. DrawableObject3D uses its built-in unlit material, so no light is needed; drawables before it in the Element become the card. Object3D.Scale is a ratio: set each card's Scale to (935.3 + z) / 935.3 to keep its 2D size at depth (~1.385 back, ~0.743 front). See insert-scene3d-camera-rig for a cube, light and single-card rig; inspect projections with read_scene3d.",
+            new JsonObject
+            {
+                ["Elements"] = new JsonArray(rigJson, backJson, middleJson, frontJson)
+            });
+    }
+
+    private static JsonObject SerializeCardElement(Element element)
+    {
+        JsonObject elementJson = SerializeWithoutIds(element);
+        JsonObject cardJson = ((JsonArray)elementJson[nameof(Element.Objects)]!)
+            .OfType<JsonObject>()
+            .Single(obj => DiscriminatorEquals(obj, typeof(DrawableObject3D)));
+        // The card always carries its own unlit material.
+        cardJson.Remove(nameof(Object3D.Material));
+        return elementJson;
+    }
+
+    private static bool DiscriminatorEquals(JsonObject obj, Type type)
+    {
+        return string.Equals(obj["$type"]?.GetValue<string>(),
+            IdentityHelper.WriteDiscriminator(type), StringComparison.Ordinal);
+    }
+
+    private static void AddLocalFloatAnimation(
+        JsonObject target,
+        string property,
+        params (double Seconds, float Value, Easing Easing)[] keyframes)
+    {
+        JsonObject animations = target["Animations"] as JsonObject ?? [];
+        animations[property] = CreateLocalFloatAnimation(keyframes);
+        target["Animations"] = animations;
+    }
+
+    private static JsonObject CreateLocalFloatAnimation(params (double Seconds, float Value, Easing Easing)[] keyframes)
+    {
+        JsonObject animation = CreateFloatAnimation(keyframes);
+        animation[nameof(IKeyFrameAnimation.UseGlobalClock)] = false;
+        return animation;
+    }
+
+    private static JsonObject CreateLocalFloatAnimation(params (double Seconds, float Value, Type Easing)[] keyframes)
+    {
+        JsonObject animation = CreateFloatAnimation(keyframes);
+        animation[nameof(IKeyFrameAnimation.UseGlobalClock)] = false;
+        return animation;
+    }
+}

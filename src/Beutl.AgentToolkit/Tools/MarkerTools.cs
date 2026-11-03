@@ -403,3 +403,408 @@ public sealed class MarkerTools(AgentSessionManager sessions) : ToolBase
                     string? nextPropertyName = elementMarker.PropertyName.Value;
                     if (clearPropertyTarget)
                     {
+                        nextObjectId = null;
+                        nextPropertyName = null;
+                    }
+                    else if (parsedObjectId.HasValue)
+                    {
+                        IProperty property = ResolvePropertyOnElement(element, parsedObjectId.Value, propertyName!);
+                        nextObjectId = ((CoreObject)property.GetOwnerObject()!).Id.Value;
+                        nextPropertyName = property.Name;
+                    }
+
+                    bool changed = nextTime != elementMarker.Time.Value
+                                   || !string.Equals(nextName, elementMarker.Name.Value, StringComparison.Ordinal)
+                                   || !string.Equals(nextNote, elementMarker.Note.Value, StringComparison.Ordinal)
+                                   || nextColor != elementMarker.Color.Value
+                                   || nextObjectId != elementMarker.ObjectId.Value
+                                   || !string.Equals(nextPropertyName, elementMarker.PropertyName.Value, StringComparison.Ordinal);
+                    if (!changed)
+                    {
+                        return (false, new EditMarkerResponse(false, CreateElementMarkerEntry(element, elementMarker)));
+                    }
+
+                    history.ExecuteInTransaction(() =>
+                    {
+                        if (nextTime != elementMarker.Time.Value) elementMarker.Time.Value = nextTime;
+                        if (!string.Equals(nextName, elementMarker.Name.Value, StringComparison.Ordinal)) elementMarker.Name.Value = nextName;
+                        if (!string.Equals(nextNote, elementMarker.Note.Value, StringComparison.Ordinal)) elementMarker.Note.Value = nextNote;
+                        if (nextColor != elementMarker.Color.Value) elementMarker.Color.Value = nextColor;
+                        if (nextObjectId != elementMarker.ObjectId.Value) elementMarker.ObjectId.Value = nextObjectId;
+                        if (!string.Equals(nextPropertyName, elementMarker.PropertyName.Value, StringComparison.Ordinal))
+                            elementMarker.PropertyName.Value = nextPropertyName;
+                    }, CommandNames.EditMarker, cancellationToken: cancellationToken);
+
+                    return (true, new EditMarkerResponse(true, CreateElementMarkerEntry(element, elementMarker)));
+                }
+            }, cancellationToken).ConfigureAwait(false);
+        });
+
+    [McpServerTool(Name = "remove_marker")]
+    [Description("Removes a scene, frame, element, or property marker by markerId in one undo step. Element and property markers honor clip and layer locks. In a file session, follow with save_project.")]
+    public ValueTask<ToolResult<RemoveMarkerResponse>> RemoveMarker(
+        [Description("Marker ID from list_markers, add_marker, or read_document.")]
+        string markerId,
+        CancellationToken cancellationToken = default)
+        => ExecuteAsync(async () =>
+        {
+            Guid id = ParseRequiredId(markerId, nameof(markerId));
+            IEditingSession session = sessions.RequireSession();
+            return await MutateSceneAsync(session, (scene, history) =>
+            {
+                (Marker marker, Element? owner) = FindMarker(scene, id);
+                if (marker is SceneMarker sceneMarker)
+                {
+                    string scope = sceneMarker.IsPinned ? ScopeFrame : ScopeScene;
+                    history.ExecuteInTransaction(() => scene.Markers.Remove(sceneMarker), CommandNames.RemoveMarker, cancellationToken: cancellationToken);
+                    return (true, new RemoveMarkerResponse(id.ToString(), scope));
+                }
+
+                var elementMarker = (ElementMarker)marker;
+                Element element = owner!;
+                if (scene.IsElementLocked(element)) throw LockedEdit(scene, element);
+                string elementScope = elementMarker.TargetsProperty ? ScopeProperty : ScopeElement;
+                history.ExecuteInTransaction(() => element.Markers.Remove(elementMarker), CommandNames.RemoveMarker, cancellationToken: cancellationToken);
+                return (true, new RemoveMarkerResponse(id.ToString(), elementScope, element.Id.Value.ToString()));
+            }, cancellationToken).ConfigureAwait(false);
+        });
+
+    private static string DefaultName(int count) => $"Marker {count + 1}";
+
+    private static MarkerEntry CreateSceneMarkerEntry(SceneMarker marker)
+    {
+        Point? pos = marker.Position.Value;
+        return new MarkerEntry(
+            Id: marker.Id.Value.ToString(),
+            Scope: pos.HasValue ? ScopeFrame : ScopeScene,
+            TimeSeconds: marker.Time.Value.ToSeconds(),
+            Name: marker.Name.Value,
+            Note: marker.Note.Value,
+            Color: marker.Color.Value.ToString(),
+            Position: pos is { } p ? new MarkerPoint(p.X, p.Y) : null);
+    }
+
+    private static MarkerEntry CreateElementMarkerEntry(Element element, ElementMarker marker)
+    {
+        double elementSeconds = marker.Time.Value.ToSeconds();
+        double timelineSeconds = (element.Start.Value + marker.Time.Value).ToSeconds();
+        bool outOfRange = marker.Time.Value > element.Length.Value;
+
+        if (!marker.TargetsProperty)
+        {
+            return new MarkerEntry(
+                Id: marker.Id.Value.ToString(),
+                Scope: ScopeElement,
+                TimeSeconds: timelineSeconds,
+                Name: marker.Name.Value,
+                Note: marker.Note.Value,
+                Color: marker.Color.Value.ToString(),
+                ElementTimeSeconds: elementSeconds,
+                ElementId: element.Id.Value.ToString(),
+                ElementName: element.Name.Value,
+                OutOfElementRange: outOfRange ? true : null);
+        }
+
+        IProperty? resolved = marker.FindTarget(element);
+        CoreObject? targetOwner = resolved?.GetOwnerObject() as CoreObject;
+        return new MarkerEntry(
+            Id: marker.Id.Value.ToString(),
+            Scope: ScopeProperty,
+            TimeSeconds: timelineSeconds,
+            Name: marker.Name.Value,
+            Note: marker.Note.Value,
+            Color: marker.Color.Value.ToString(),
+            ElementTimeSeconds: elementSeconds,
+            ElementId: element.Id.Value.ToString(),
+            ElementName: element.Name.Value,
+            ObjectId: marker.ObjectId.Value?.ToString(),
+            ObjectName: targetOwner?.Name.Value,
+            ObjectType: targetOwner?.GetType().Name,
+            PropertyName: marker.PropertyName.Value,
+            TargetResolved: resolved is not null,
+            OutOfElementRange: outOfRange ? true : null);
+    }
+
+    private static (Marker Marker, Element? Owner) FindMarker(Scene scene, Guid markerId)
+    {
+        (Marker Marker, Element? Owner)? found = null;
+        foreach (SceneMarker marker in scene.Markers)
+        {
+            if (marker.Id.Value != markerId) continue;
+            if (found is not null)
+            {
+                throw ReconcileException.Rejected(
+                    $"More than one marker has ID '{markerId}' in the target scene.",
+                    markerId.ToString());
+            }
+
+            found = (marker, null);
+        }
+
+        foreach (Element element in scene.Children)
+        {
+            foreach (ElementMarker marker in element.Markers)
+            {
+                if (marker.Id.Value != markerId) continue;
+                if (found is not null)
+                {
+                    throw ReconcileException.Rejected(
+                        $"More than one marker has ID '{markerId}' in the target scene.",
+                        markerId.ToString());
+                }
+
+                found = (marker, element);
+            }
+        }
+
+        return found ?? throw new ReconcileException(new ToolError(
+            ErrorCode.StaleHandle,
+            $"Marker '{markerId}' was not found in the target scene.",
+            markerId.ToString(),
+            "Call list_markers to inspect current marker IDs."));
+    }
+
+    private static (Element Element, IProperty? Property) ResolveElementAndPropertyTarget(
+        Scene scene,
+        Guid? elementId,
+        Guid? objectId,
+        string? propertyName)
+    {
+        if (elementId is { } eid)
+        {
+            Element element = RequireElement(scene.Children.Where(item => item.Id.Value == eid), eid);
+            IProperty? prop = objectId is { } oid ? ResolvePropertyOnElement(element, oid, propertyName!) : null;
+            return (element, prop);
+        }
+
+        // elementId was omitted, so objectId + propertyName must uniquely identify an element.
+        Guid targetObjectId = objectId!.Value;
+        var matches = new List<(Element Element, CoreObject Owner)>();
+        foreach (Element element in scene.Children)
+        {
+            CoreObject? owner = FindObjectInElement(element, targetObjectId);
+            if (owner is not null)
+            {
+                matches.Add((element, owner));
+            }
+        }
+
+        if (matches.Count == 0)
+        {
+            throw new ReconcileException(new ToolError(
+                ErrorCode.StaleHandle,
+                $"Object '{targetObjectId}' was not found in any element of the target scene.",
+                targetObjectId.ToString(),
+                "Pass an objectId belonging to an element in the scene from read_document_summary or read_document."));
+        }
+
+        if (matches.Count > 1)
+        {
+            throw ReconcileException.Rejected(
+                $"Object '{targetObjectId}' appears in more than one element; pass elementId to select which element owns the marker.",
+                targetObjectId.ToString());
+        }
+
+        (Element matchedElement, CoreObject matchedOwner) = matches[0];
+        return (matchedElement, RequireProperty(matchedElement, matchedOwner, propertyName!));
+    }
+
+    private static IProperty ResolvePropertyOnElement(Element element, Guid objectId, string propertyName)
+    {
+        CoreObject? owner = FindObjectInElement(element, objectId);
+        if (owner is null)
+        {
+            throw new ReconcileException(new ToolError(
+                ErrorCode.StaleHandle,
+                $"Object '{objectId}' was not found in element '{element.Id.Value}'.",
+                objectId.ToString(),
+                "Pass an objectId belonging to an object inside the specified element (the element itself, an item in Objects, or a nested object such as Fill, Transform, or FilterEffect)."));
+        }
+
+        return RequireProperty(element, owner, propertyName);
+    }
+
+    private static CoreObject? FindObjectInElement(Element element, Guid objectId)
+    {
+        foreach (CoreObject obj in ChildObjects.Walk(element, static item => item is ProjectItem).OfType<CoreObject>())
+        {
+            if (obj.Id.Value == objectId && obj is not ElementMarker)
+            {
+                return obj;
+            }
+        }
+
+        return null;
+    }
+
+    private static IProperty RequireProperty(Element element, CoreObject owner, string propertyName)
+    {
+        foreach (IProperty property in owner.Properties)
+        {
+            if (string.Equals(property.Name, propertyName, StringComparison.Ordinal))
+            {
+                return property;
+            }
+        }
+
+        throw ReconcileException.Rejected(
+            $"Property '{propertyName}' was not found on '{owner.GetType().Name}' ({owner.Id.Value}) in element '{element.Id.Value}'.",
+            nameof(propertyName),
+            $"Call get_schema(type: '{owner.GetType().Name}') or read_document(rootId: '{owner.Id.Value}') for valid PascalCase property names.");
+    }
+
+    private static MediaTime ResolveElementMarkerTime(
+        Scene scene,
+        Element element,
+        double? timeSeconds,
+        double? elementTimeSeconds)
+    {
+        MediaTime localTime;
+        if (elementTimeSeconds.HasValue)
+        {
+            localTime = ReadFrameTime(scene, elementTimeSeconds.Value, nameof(elementTimeSeconds));
+            if (localTime > element.Length.Value)
+            {
+                throw ReconcileException.Rejected(
+                    FormattableString.Invariant(
+                        $"elementTimeSeconds ({localTime.ToSeconds():0.###}s) exceeds element '{element.Id.Value}' length ({element.Length.Value.ToSeconds():0.###}s)."),
+                    nameof(elementTimeSeconds),
+                    FormattableString.Invariant($"Use a value between 0 and {element.Length.Value.ToSeconds():0.###} seconds."));
+            }
+
+            return localTime;
+        }
+
+        MediaTime sceneTime = ReadFrameTime(scene, timeSeconds!.Value, nameof(timeSeconds));
+        localTime = sceneTime - element.Start.Value;
+        if (localTime < MediaTime.Zero || localTime > element.Length.Value)
+        {
+            throw ReconcileException.Rejected(
+                FormattableString.Invariant(
+                    $"timeSeconds ({sceneTime.ToSeconds():0.###}s) is outside element '{element.Id.Value}' range [{element.Start.Value.ToSeconds():0.###}s, {element.Range.End.ToSeconds():0.###}s]."),
+                nameof(timeSeconds),
+                FormattableString.Invariant(
+                    $"Use a timeline time within [{element.Start.Value.ToSeconds():0.###}, {element.Range.End.ToSeconds():0.###}] seconds, or pass elementTimeSeconds within [0, {element.Length.Value.ToSeconds():0.###}]."));
+        }
+
+        return localTime;
+    }
+
+    private static Point ValidateFramePosition(Scene scene, MarkerPoint point, string paramName)
+    {
+        if (!double.IsFinite(point.X) || !double.IsFinite(point.Y))
+        {
+            throw ReconcileException.Rejected("position coordinates must be finite numbers.", paramName);
+        }
+
+        PixelSize size = scene.FrameSize.Value;
+        if (point.X < 0 || point.Y < 0 || point.X > size.Width || point.Y > size.Height)
+        {
+            throw ReconcileException.Rejected(
+                FormattableString.Invariant(
+                    $"position ({point.X:0.##}, {point.Y:0.##}) is outside the scene frame (0..{size.Width}, 0..{size.Height})."),
+                paramName,
+                FormattableString.Invariant($"Use scene pixel coordinates within [0, {size.Width}] x [0, {size.Height}]."));
+        }
+
+        return new Point((float)point.X, (float)point.Y);
+    }
+
+    private static Color ParseColor(string value, string paramName)
+    {
+        if (string.IsNullOrWhiteSpace(value) || !Color.TryParse(value.Trim(), out Color parsed))
+        {
+            throw ReconcileException.Rejected(
+                $"Invalid marker color '{value}'.",
+                paramName,
+                "Pass a hex color such as '#FFCC00' or '#FFFFCC00', or a named color such as 'Yellow', 'Red', or 'Blue'.");
+        }
+
+        return parsed;
+    }
+
+    private static HashSet<string>? ParseScopeFilter(string[]? scopes)
+    {
+        if (scopes is null || scopes.Length == 0)
+        {
+            return null;
+        }
+
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string raw in scopes)
+        {
+            string normalized = (raw ?? string.Empty).Trim().ToLowerInvariant();
+            if (normalized is not (ScopeScene or ScopeFrame or ScopeElement or ScopeProperty))
+            {
+                throw ReconcileException.Rejected(
+                    $"Unknown marker scope '{raw}'.",
+                    nameof(scopes),
+                    "Use any combination of 'scene', 'frame', 'element', and 'property'.");
+            }
+
+            set.Add(normalized);
+        }
+
+        return set;
+    }
+
+    private static void ValidateTimeWindow(double? startSeconds, double? endSeconds)
+    {
+        if (startSeconds.HasValue && (!double.IsFinite(startSeconds.Value) || startSeconds.Value < 0))
+        {
+            throw ReconcileException.Rejected("startSeconds must be a finite, non-negative number.", nameof(startSeconds));
+        }
+
+        if (endSeconds.HasValue && (!double.IsFinite(endSeconds.Value) || endSeconds.Value < 0))
+        {
+            throw ReconcileException.Rejected("endSeconds must be a finite, non-negative number.", nameof(endSeconds));
+        }
+
+        if (startSeconds.HasValue && endSeconds.HasValue && startSeconds.Value > endSeconds.Value)
+        {
+            throw ReconcileException.Rejected("startSeconds cannot be greater than endSeconds.", nameof(startSeconds));
+        }
+    }
+
+    private static bool MatchesFilters(
+        string scope,
+        double timeSeconds,
+        HashSet<string>? scopeFilter,
+        double? startSeconds,
+        double? endSeconds)
+    {
+        if (scopeFilter is not null && !scopeFilter.Contains(scope))
+        {
+            return false;
+        }
+
+        if (startSeconds.HasValue && timeSeconds < startSeconds.Value)
+        {
+            return false;
+        }
+
+        if (endSeconds.HasValue && timeSeconds > endSeconds.Value)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static int ScopeOrder(string scope) => scope switch
+    {
+        ScopeScene => 0,
+        ScopeFrame => 1,
+        ScopeElement => 2,
+        ScopeProperty => 3,
+        _ => 4
+    };
+
+    private static Guid ParseRequiredId(string value, string paramName)
+        => Guid.TryParse(value, out Guid id) && id != Guid.Empty
+            ? id
+            : throw ReconcileException.Rejected($"Supply a valid non-empty GUID for {paramName}.", paramName);
+
+    private static Guid? ParseOptionalId(string? value, string paramName)
+        => string.IsNullOrWhiteSpace(value) ? null : ParseRequiredId(value, paramName);
+}
