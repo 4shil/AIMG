@@ -252,3 +252,258 @@ internal sealed class ElementStructureService : IElementStructureService
     // Only the user's locks stop a removal. Recovery protection does not: removing a protected element
     // leaves its retained file alone, so deleting it is how the user gets rid of content they cannot repair.
     private static Element[] RemovableElements(Scene scene, IReadOnlyList<Element> elements)
+        => elements.Where(e => !scene.IsElementLockedByUser(e)).ToArray();
+
+    // Ids with no matching element cannot be locked and pass through unchanged.
+    private static IReadOnlyCollection<Guid> FilterUnlockedIds(Scene scene, IReadOnlyCollection<Guid> ids)
+    {
+        if (ids.Count == 0) return ids;
+
+        HashSet<Guid>? locked = CollectLockedIds(scene);
+        if (locked is null) return ids;
+        return ids.Where(id => !locked.Contains(id)).ToArray();
+    }
+
+    // Null when nothing is locked, so callers can skip filtering without allocating a set.
+    private static HashSet<Guid>? CollectLockedIds(Scene scene)
+    {
+        HashSet<Guid>? lockedIds = null;
+        foreach (Element child in scene.Children)
+        {
+            if (scene.IsElementLocked(child)) (lockedIds ??= []).Add(child.Id.Value);
+        }
+
+        return lockedIds;
+    }
+
+    // Each marker stays with the piece it lies in, so a note is not repeated in both. One at the cut goes to the back
+    // piece, which starts with the cut's frame; the back piece's markers count from the cut, as its keyframes do.
+    // The back piece is a copy of the front, so it holds the same markers in the same order.
+    private static void SplitMarkers(Element front, Element back, MediaTime cut)
+    {
+        for (int i = back.Markers.Count - 1; i >= 0; i--)
+        {
+            ElementMarker marker = back.Markers[i];
+            if (marker.Time.Value < cut)
+                back.Markers.RemoveAt(i);
+            else
+                marker.Time.Value -= cut;
+        }
+
+        for (int i = front.Markers.Count - 1; i >= 0; i--)
+        {
+            if (front.Markers[i].Time.Value >= cut)
+                front.Markers.RemoveAt(i);
+        }
+    }
+
+    internal static bool ShiftLocalKeyFrames(object root, MediaTime delta)
+    {
+        bool shifted = false;
+        foreach (IKeyFrameAnimation anim in ChildObjects.Walk(root, static obj => obj is ProjectItem)
+                     .OfType<IKeyFrameAnimation>()
+                     .Where(anim => !anim.UseGlobalClock.Value))
+        {
+            foreach (IKeyFrame keyframe in anim.KeyFrames.ToArray())
+            {
+                keyframe.KeyTime.Value += delta;
+                shifted = true;
+            }
+        }
+
+        return shifted;
+    }
+
+    private static void RestoreGroupTiming(EngineObject group)
+    {
+        IEnumerable<EngineObject> children = group switch
+        {
+            SoundGroup sound => sound.Children,
+            Drawable drawable => DrawableChildren(drawable),
+            _ => [],
+        };
+        foreach (EngineObject child in children)
+        {
+            if (!child.IsTimeAnchor.Value)
+            {
+                child.TimeRange.Value = group.TimeRange.Value;
+                child.ZIndex.Value = group.ZIndex.Value;
+            }
+            if (child is SoundGroup or DrawableGroup or DrawableDecorator) RestoreGroupTiming(child);
+        }
+    }
+
+    private static IEnumerable<Drawable> DrawableChildren(Drawable drawable) => drawable switch
+    {
+        DrawableGroup group => group.Children,
+        DrawableDecorator decorator => decorator.Children,
+        _ => [],
+    };
+
+    // Group children share their clip's clock, but each source needs its own speed-aware
+    // offset. Stop at scene references: their contents belong to the referenced scene.
+    internal static List<ISplittable> OwnedSplittables(Element element)
+    {
+        var result = new List<ISplittable>();
+        var effects = new HashSet<FilterEffect>(ReferenceEqualityComparer.Instance);
+        foreach (EngineObject obj in element.Objects) Add(obj);
+        return result;
+
+        void Add(EngineObject obj)
+        {
+            if (obj is ISplittable splittable) result.Add(splittable);
+            if (obj is SoundGroup group)
+                foreach (Sound child in group.Children) Add(child);
+            if (obj is Drawable drawable)
+                AddDrawable(drawable);
+        }
+
+        // An effect counting from its drawable's start continues across the cut, unless the drawable keeps its own start (#4913).
+        void AddDrawable(Drawable drawable)
+        {
+            AddEffect(drawable.FilterEffect.Value);
+            foreach (Drawable child in DrawableChildren(drawable))
+            {
+                if (!child.IsTimeAnchor.Value) Add(child);
+            }
+        }
+
+        void AddEffect(FilterEffect? effect)
+        {
+            if (effect is null || !effects.Add(effect)) return;
+            if (effect is ISplittable splittable) result.Add(splittable);
+            foreach (FilterEffect nested in effect.GetNestedEffects()) AddEffect(nested);
+        }
+    }
+
+    private readonly record struct SplitSource(
+        ISplittable Source, MediaTime PositionAtCut, MediaTime ContextAtCut, bool Supported, SlippableMedia.Target? AtCut = null);
+
+    private static List<SplitSource> CaptureSplitSources(Element element, MediaTime forwardDuration, SplitBatch? batch, DecoderRegistry decoders)
+    {
+        List<ISplittable> splittables = OwnedSplittables(element);
+        var sources = new List<SplitSource>(splittables.Count);
+        if (splittables.Count == 0) return sources;
+
+        Dictionary<ISplittable, SlippableMedia.Target> targets = CollectSplitTargets(element, splittables, batch, decoders);
+        foreach (ISplittable splittable in splittables)
+        {
+            if (!targets.TryGetValue(splittable, out SlippableMedia.Target? target) || !target.IsMappingSupported
+                || target.AtMoment(forwardDuration) is not { } atCut)
+            {
+                sources.Add(new(splittable, MediaTime.Zero, MediaTime.Zero, false));
+                continue;
+            }
+
+            sources.Add(new(
+                splittable,
+                atCut.SourcePosition(forwardDuration),
+                atCut.ContextTime(forwardDuration),
+                true,
+                atCut));
+        }
+
+        return sources;
+    }
+
+    private static Dictionary<ISplittable, SlippableMedia.Target> CollectSplitTargets(
+        Element element, IReadOnlyList<ISplittable> splittables, SplitBatch? batch, DecoderRegistry decoders)
+    {
+        var targets = new Dictionary<ISplittable, SlippableMedia.Target>(ReferenceEqualityComparer.Instance);
+        if (splittables.Count == 0) return targets;
+
+        var owned = new HashSet<ISplittable>(splittables, ReferenceEqualityComparer.Instance);
+        var conflicts = new HashSet<ISplittable>(ReferenceEqualityComparer.Instance);
+        foreach (SlippableMedia.Target target in SlippableMedia.Collect(element, decoders, batch: batch))
+        {
+            if (target.Offset.GetOwnerObject() is not ISplittable owner || !owned.Contains(owner)) continue;
+            if (!targets.TryAdd(owner, target))
+                conflicts.Add(owner);
+        }
+
+        foreach (ISplittable owner in conflicts)
+            targets.Remove(owner);
+        return targets;
+    }
+
+    private static void ApplySplitSourceDeltas(
+        Element backward, IReadOnlyList<SplitSource> sources, MediaTime forwardDuration, SplitBatch? batch, DecoderRegistry decoders)
+    {
+        List<ISplittable> copies = OwnedSplittables(backward);
+        if (copies.Count != sources.Count
+            || !copies.Zip(sources).All(pair => pair.First.GetType() == pair.Second.Source.GetType()))
+        {
+            foreach (ISplittable copy in copies)
+                copy.NotifySplitted(true, forwardDuration, -forwardDuration);
+            return;
+        }
+
+        // A copy plays the same timeline as its original, so a batch reads each file's length once.
+        if (batch != null)
+        {
+            for (int i = 0; i < copies.Count; i++)
+            {
+                if (copies[i] is ITimeMappedSource copy && sources[i].Source is ITimeMappedSource original
+                    && batch.SourceDurations.TryGetValue(original, out MediaTime? duration))
+                    batch.SourceDurations.TryAdd(copy, duration);
+            }
+        }
+
+        Dictionary<ISplittable, SlippableMedia.Target> backTargets = CollectSplitTargets(backward, copies, batch, decoders);
+        if (ContinueControllerFrames(copies, sources, backTargets, forwardDuration))
+            backTargets = CollectSplitTargets(backward, copies, batch, decoders);
+        var supported = new bool[copies.Count];
+        bool shifted = false;
+        for (int i = 0; i < copies.Count; i++)
+        {
+            SplitSource source = sources[i];
+            if (!source.Supported || !backTargets.TryGetValue(copies[i], out SlippableMedia.Target? backTarget)
+                || backTarget.AtMoment(MediaTime.Zero) is not { } atStart)
+                continue;
+
+            MediaTime additional = atStart.ContextTime(MediaTime.Zero) - source.ContextAtCut + forwardDuration;
+            if (additional != MediaTime.Zero)
+                shifted |= ShiftLocalKeyFrames(copies[i], additional);
+            supported[i] = true;
+        }
+
+        if (shifted)
+            backTargets = CollectSplitTargets(backward, copies, batch, decoders);
+
+        for (int i = 0; i < copies.Count; i++)
+        {
+            if (!supported[i] || !backTargets.TryGetValue(copies[i], out SlippableMedia.Target? backTarget)
+                || backTarget.AtMoment(MediaTime.Zero) is not { } atStart)
+            {
+                copies[i].NotifySplitted(true, forwardDuration, -forwardDuration);
+                continue;
+            }
+
+            MediaTime delta = sources[i].PositionAtCut - atStart.SourcePosition(MediaTime.Zero);
+            copies[i].NotifySplitted(true, delta, -forwardDuration);
+        }
+    }
+
+    // A controller that counts frames goes on counting them where the uncut clip did, before the offsets are measured (#3894).
+    private static bool ContinueControllerFrames(IReadOnlyList<ISplittable> copies, IReadOnlyList<SplitSource> sources,
+        Dictionary<ISplittable, SlippableMedia.Target> backTargets, MediaTime forwardDuration)
+    {
+        var written = new HashSet<DrawableTimeController>(ReferenceEqualityComparer.Instance);
+        for (int i = 0; i < copies.Count; i++)
+        {
+            if (sources[i] is not { Supported: true, AtCut: { } atCut }
+                || !backTargets.TryGetValue(copies[i], out SlippableMedia.Target? backTarget)
+                || backTarget.AtMoment(MediaTime.Zero) is not { } atStart
+                || atCut.Mapping.ContinuedGridOffsets(forwardDuration, atStart.Mapping) is not { } offsets)
+                continue;
+
+            foreach ((DrawableTimeController controller, MediaTime offset) in offsets)
+            {
+                if (written.Add(controller))
+                    controller.GridOffset.Value = offset;
+            }
+        }
+
+        return written.Count > 0;
+    }
+}

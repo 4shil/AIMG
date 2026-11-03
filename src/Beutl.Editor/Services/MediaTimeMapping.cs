@@ -245,3 +245,251 @@ internal sealed partial class MediaTimeMapping
         if (_loopAnimation is not KeyFrameAnimation<bool> keys) return (true, true);
         if (keys.KeyFrames.Count == 0) return (false, true);
         int modes = (_loopAnimation.Interpolate(time.Min) ? 1 : 2) | (_loopAnimation.Interpolate(time.Max) ? 1 : 2);
+        KeyFrame<bool>? previous = null;
+        foreach (IKeyFrame frame in keys.KeyFrames)
+        {
+            if (frame is not KeyFrame<bool> key) return (true, true);
+            if (key.KeyTime.Value < time.Min) previous = key;
+            else
+            {
+                // Linear/hold boolean interpolation keeps the preceding value until
+                // the next key. Other easings can reach the next value early.
+                if (key.KeyTime.Value > time.Max && key.Easing.Value is LinearEasing or HoldEasing) break;
+                modes |= key.Value.Value ? 1 : 2;
+                if (key.KeyTime.Value > time.Max) break;
+            }
+        }
+        if (previous != null) modes |= previous.Value.Value ? 1 : 2;
+        return ((modes & 1) != 0, (modes & 2) != 0);
+    }
+
+    private sealed class Clock
+    {
+        private readonly TimeRange _range;
+        private readonly TimeRange _elementRange;
+        private readonly bool _followsElement;
+        private readonly TrimRole? _elementRole;
+        private readonly TrimRole? _ownerRole;
+
+        public bool ChangesWithElement => _followsElement;
+
+        public bool UsesPeerClock { get; }
+
+        public Clock(Element element, EngineObject obj, IReadOnlySet<Element>? timingPeers = null,
+            IReadOnlyDictionary<Element, TrimRole>? timingRoles = null)
+        {
+            _range = obj.TimeRange.Value;
+            _elementRange = element.Range;
+            // Top-level objects always receive Element.Range. Descendants can opt out
+            // using IsTimeAnchor; presenter references can belong to another element.
+            IHierarchical? current = obj;
+            Element? clockOwner = null;
+            while (current != null)
+            {
+                if (current is EngineObject engine)
+                {
+                    bool ownedHere = element.Objects.Contains(engine);
+                    Element? peerOwner = ownedHere ? null : timingPeers?.FirstOrDefault(peer => peer.Objects.Contains(engine));
+                    if (ownedHere || peerOwner != null)
+                    {
+                        _followsElement = true;
+                        UsesPeerClock = !ownedHere;
+                        clockOwner = ownedHere ? element : peerOwner;
+                        break;
+                    }
+                    if (engine.IsTimeAnchor.Value) break;
+                }
+                if (current == element || current is Element peer && timingPeers?.Contains(peer) == true)
+                {
+                    _followsElement = true;
+                    UsesPeerClock = current != element;
+                    clockOwner = (Element)current;
+                    break;
+                }
+                current = current.HierarchicalParent;
+            }
+            if (timingRoles?.TryGetValue(element, out TrimRole elementRole) == true) _elementRole = elementRole;
+            if (clockOwner != null && timingRoles?.TryGetValue(clockOwner, out TrimRole ownerRole) == true) _ownerRole = ownerRole;
+        }
+
+        public TimeRange GetRange(TimeRange elementRange)
+        {
+            if (!_followsElement) return _range;
+            MediaTime startDelta = elementRange.Start - _elementRange.Start;
+            MediaTime lengthDelta = elementRange.Duration - _elementRange.Duration;
+            if (UsesPeerClock && _elementRole is { } role && _ownerRole is { } ownerRole)
+            {
+                // Fronts grow, middles move, and backs move while shrinking. A
+                // reference to another role cannot reuse this element's geometry.
+                MediaTime delta = role == TrimRole.Front ? lengthDelta : startDelta;
+                startDelta = ownerRole == TrimRole.Front ? MediaTime.Zero : delta;
+                lengthDelta = ownerRole switch
+                {
+                    TrimRole.Front => delta,
+                    TrimRole.Back => -delta,
+                    _ => MediaTime.Zero
+                };
+            }
+            return new TimeRange(_range.Start + startDelta, _range.Duration + lengthDelta);
+        }
+    }
+
+    private sealed class Controller
+    {
+        private readonly Clock _clock;
+        private readonly Clock? _targetClock;
+        private readonly DrawableTimeController _controller;
+        private readonly bool _ignoreLoops;
+        private SpeedMap _speed;
+        private MediaTime _offset;
+        private bool _adjust;
+        private bool _reverse;
+        private bool _loop;
+        private bool _holdFirst;
+        private bool _holdLast;
+        private float _frameRate;
+        private MediaTime _gridOffset;
+        private readonly bool _hasMappingExpression;
+
+        public bool IsSupported => !_hasMappingExpression && _speed.IsSupported;
+
+        public bool IsMappingSupported => _speed.IsMappingSupported;
+
+        public bool HasVariableDuration => _targetClock?.ChangesWithElement == true && (_loop || _reverse || _holdLast);
+
+        public bool HasSharedClock => _clock.UsesPeerClock || _targetClock?.UsesPeerClock == true;
+
+        public DrawableTimeController Owner => _controller;
+
+        public bool CountsFrames => _frameRate > 0;
+
+        public MediaTime GridOffset => _gridOffset;
+
+        public Controller WithGridOffset(MediaTime offset)
+        {
+            var copy = (Controller)MemberwiseClone();
+            copy._gridOffset = offset;
+            return copy;
+        }
+
+        public (long Phase, long DurationOffset)? DurationLoopPhase(Interval time, TimeRange elementRange, MediaTime originalLength)
+        {
+            if (!_loop || _targetClock?.ChangesWithElement != true || !IsSupported) return null;
+            TimeRange target = _targetClock.GetRange(elementRange);
+            TimeRange owner = _clock.GetRange(elementRange);
+            Interval raw = _speed.Map(time.Shift(_offset - (_adjust ? target.Start : owner.Start)), owner.Start);
+            long phase = raw.Min.Flicks == long.MinValue ? long.MaxValue : Math.Abs(raw.Min.Flicks);
+            return (phase, (target.Duration - originalLength).Flicks);
+        }
+
+        public Controller(Element element, DrawableTimeController controller, Drawable target, IReadOnlySet<Element>? timingPeers, bool ignoreLoops,
+            IReadOnlyDictionary<Element, TrimRole>? timingRoles)
+        {
+            _clock = new Clock(element, controller, timingPeers, timingRoles);
+            _targetClock = new Clock(element, target, timingPeers, timingRoles);
+            _controller = controller;
+            _ignoreLoops = ignoreLoops;
+            _speed = new SpeedMap(controller.Speed, 60, videoPlayback: true);
+            _offset = controller.OffsetPosition.Value;
+            _adjust = controller.AdjustTimeRange.Value;
+            _reverse = controller.Reverse.Value;
+            _loop = !ignoreLoops && controller.Loop.Value;
+            _holdFirst = controller.HoldFirstFrame.Value;
+            _holdLast = controller.HoldLastFrame.Value;
+            _frameRate = controller.FrameRate.Value;
+            _gridOffset = controller.GridOffset.Value;
+            _hasMappingExpression = HasMappingExpression(controller);
+        }
+
+        // This controller as it plays time, with each expression at the value it gives then.
+        public Controller? AtMoment(MediaTime time, TimeRange elementRange)
+        {
+            var moment = (Controller)MemberwiseClone();
+            if (_hasMappingExpression)
+            {
+                var context = new EvaluationContext(time);
+                moment._offset = _controller.OffsetPosition.Evaluate(context);
+                moment._adjust = _controller.AdjustTimeRange.Evaluate(context);
+                moment._reverse = _controller.Reverse.Evaluate(context);
+                moment._loop = !_ignoreLoops && _controller.Loop.Evaluate(context);
+                moment._holdFirst = _controller.HoldFirstFrame.Evaluate(context);
+                moment._holdLast = _controller.HoldLastFrame.Evaluate(context);
+                moment._frameRate = _controller.FrameRate.Evaluate(context);
+            }
+            TimeRange origin = moment._adjust ? _targetClock!.GetRange(elementRange) : _clock.GetRange(elementRange);
+            if (_speed.AtMoment(time, Add(time, moment._offset - origin.Start)) is not { } speed) return null;
+            moment._speed = speed;
+            return moment;
+        }
+
+        public Interval Map(Interval time, TimeRange elementRange) => Map(time, elementRange, out _);
+
+        // continuesBeforeStart: a frame the uncut clip began before the cut, which SourceVideo reads back from its offset.
+        public Interval Map(Interval time, TimeRange elementRange, out bool continuesBeforeStart)
+        {
+            continuesBeforeStart = false;
+            if (MapBeforeFrames(time, elementRange) is not ({ } local, var targetStart))
+                return time;
+            if (_frameRate > 0)
+            {
+                var counted = new Interval(Quantize(local.Min), Quantize(local.Max));
+                continuesBeforeStart = _gridOffset > MediaTime.Zero && local.Min >= MediaTime.Zero && counted.Min < MediaTime.Zero;
+                local = counted;
+            }
+            return local.Shift(targetStart);
+        }
+
+        // The time from its target's start that this controller plays at time, before it counts frames.
+        public MediaTime? TimeBeforeFrames(Interval time, TimeRange elementRange)
+            => MapBeforeFrames(time, elementRange) is ({ } local, _) ? local.Min : null;
+
+        private (Interval? Local, MediaTime TargetStart) MapBeforeFrames(Interval time, TimeRange elementRange)
+        {
+            TimeRange? targetRange = _targetClock?.GetRange(elementRange);
+            if (targetRange is not { Duration: var duration } target || duration <= MediaTime.Zero)
+                return (null, default);
+
+            TimeRange owner = _clock.GetRange(elementRange);
+            time = _speed.Map(time.Shift(_offset - (_adjust ? target.Start : owner.Start)), owner.Start);
+            if (_reverse)
+                time = new Interval(duration - time.Max, duration - time.Min);
+            if (_loop)
+            {
+                time = Loop(time, duration);
+            }
+            if (_holdFirst)
+                time = new Interval(Max(time.Min, MediaTime.Zero), Max(time.Max, MediaTime.Zero));
+            if (_holdLast)
+                time = new Interval(Min(time.Min, duration), Min(time.Max, duration));
+            return (time, target.Start);
+        }
+
+        private MediaTime Quantize(MediaTime time)
+            => MediaTime.FromSeconds(Math.Floor((time + _gridOffset).ToSeconds() * _frameRate) / _frameRate) - _gridOffset;
+
+    }
+
+    private static MediaTime Min(MediaTime a, MediaTime b) => a < b ? a : b;
+    private static MediaTime Max(MediaTime a, MediaTime b) => a > b ? a : b;
+
+    private static MediaTime Add(MediaTime a, MediaTime b)
+        => new MediaTime((long)Math.Clamp((decimal)a.Flicks + b.Flicks, long.MinValue + 1m, long.MaxValue));
+
+    private static Interval Loop(Interval time, MediaTime duration)
+    {
+        long period = duration.Flicks;
+        long minCycle = (long)Math.Floor(time.Min.Flicks / (double)period);
+        long maxCycle = (long)Math.Floor(time.Max.Flicks / (double)period);
+        // A wrap inside the interval reaches both ends, even if its two endpoints
+        // happen to request the very same frame.
+        return minCycle == maxCycle
+            ? new Interval(Modulo(time.Min), Modulo(time.Max))
+            : new Interval(MediaTime.Zero, duration);
+
+        MediaTime Modulo(MediaTime value)
+        {
+            long remainder = value.Flicks % period;
+            return new MediaTime(remainder < 0 ? remainder + period : remainder);
+        }
+    }
+}

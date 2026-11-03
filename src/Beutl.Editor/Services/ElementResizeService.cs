@@ -260,3 +260,265 @@ internal sealed partial class ElementResizeService : IElementResizeService
             TimeRange range = req.Element.Range;
             foreach (int layer in RippleHelper.GetLayers(scene, req.Element))
             {
+                // What is in the part cut off a group stays, so nothing closes up over it on its layer.
+                bool endIsFree = layer == oldZ || range.End >= oldEnd
+                                 || !scene.ElementIndex.Intersects(layer, TimeRange.FromRange(range.End, oldEnd));
+                bool startIsFree = layer == oldZ || range.Start <= oldStart
+                                   || !scene.ElementIndex.Intersects(layer, TimeRange.FromRange(oldStart, range.Start));
+                if (endIsFree && (!rippleEnds.TryGetValue((layer, oldEnd), out MediaTime end) || range.End > end))
+                    rippleEnds[(layer, oldEnd)] = range.End;
+                if (startIsFree && (!rippleStarts.TryGetValue((layer, oldStart), out MediaTime start) || range.Start < start))
+                    rippleStarts[(layer, oldStart)] = range.Start;
+            }
+        }
+
+        Element[] resized = requests.Select(r => r.Element).ToArray();
+        foreach (ElementResizeRequest req in requests)
+        {
+            (int oldZ, MediaTime oldStart, MediaTime oldEnd) = oldBounds[req.Element];
+            if (req.Element.ZIndex.Value != oldZ) continue;
+
+            // Consume each shared edge once while keeping the request order for distinct edges.
+            int[] layers = [.. RippleHelper.GetLayers(scene, req.Element)];
+            // A group's edge is on all of its layers, which shift together.
+            foreach (var step in layers.GroupBy(layer => rippleEnds.Remove((layer, oldEnd), out MediaTime end) ? end : oldEnd))
+                RippleHelper.ShiftAfter(scene, step, oldEnd, step.Key - oldEnd, resized);
+            foreach (var step in layers.GroupBy(layer => rippleStarts.Remove((layer, oldStart), out MediaTime start) ? start : oldStart))
+                RippleHelper.ShiftBefore(scene, step, oldStart, step.Key - oldStart, resized);
+        }
+
+        if (autoAdjustSceneDuration)
+        {
+            ExtendSceneDurationToIncludeChildren(scene);
+        }
+    }
+
+    private sealed record ResizePeerGroup(bool LeftEdge, HashSet<Element> Elements);
+
+    private static bool IsLeftEdgeResize(ElementResizeRequest request)
+        => request.NewStart != request.Element.Start.Value && request.NewStart + request.NewLength == request.Element.Range.End;
+
+    private static (bool LeftEdge, MediaTime Before, MediaTime After)? GetResizeEdge(ElementResizeRequest request)
+    {
+        Element element = request.Element;
+        if (IsLeftEdgeResize(request))
+            return (true, element.Start.Value, request.NewStart);
+        if (request.NewStart == element.Start.Value && request.NewLength != element.Length.Value)
+            return (false, element.Range.End, request.NewStart + request.NewLength);
+        return null;
+    }
+
+    private static ElementResizeRequest[] ClampSharedResizeEdges(IReadOnlyList<ElementResizeRequest> requests,
+        IReadOnlyList<ResizePeerGroup> groups, Dictionary<Element, SlippableMedia.ResizeConstraints> constraints)
+    {
+        ElementResizeRequest[] result = requests.ToArray();
+        foreach (ResizePeerGroup group in groups)
+        {
+            var limits = group.Elements.Select(element => constraints.GetValueOrDefault(element))
+                .OfType<SlippableMedia.ResizeConstraints>().ToArray();
+            if (!limits.Any(limit => limit.HasSharedClock)) continue;
+            int[] indices = Enumerable.Range(0, result.Length).Where(i => group.Elements.Contains(result[i].Element)).ToArray();
+            MediaTime delta = indices.Select(i => group.LeftEdge
+                    ? result[i].NewStart - result[i].Element.Start.Value
+                    : result[i].NewLength - result[i].Element.Length.Value)
+                .MinBy(value => Math.Abs(value.Flicks));
+            delta = SlippableMedia.ClampSharedResizeDelta(limits, delta, group.LeftEdge);
+            foreach (int i in indices)
+            {
+                Element element = result[i].Element;
+                result[i] = group.LeftEdge
+                    ? result[i] with { NewStart = element.Start.Value + delta, NewLength = element.Length.Value - delta }
+                    : result[i] with { NewLength = element.Length.Value + delta };
+            }
+        }
+        return result;
+    }
+
+    private static void ExtendSceneDurationToIncludeChildren(Scene scene)
+    {
+        MediaTime sceneEnd = scene.Start.Value + scene.Duration.Value;
+        foreach (Element child in scene.Children)
+        {
+            if (sceneEnd < child.Range.End)
+            {
+                sceneEnd = child.Range.End;
+            }
+        }
+
+        scene.Duration.Value = sceneEnd - scene.Start.Value;
+    }
+
+    private static ElementResizeRequest ClampMedia(ElementResizeRequest req,
+        SlippableMedia.ResizeConstraints constraints, MediaTime minLength)
+    {
+        if (IsLeftEdgeResize(req))
+        {
+            MediaTime start = constraints.ClampStart(req.NewStart);
+            return req with { NewStart = start, NewLength = req.Element.Range.End - start };
+        }
+        MediaTime length = constraints.ClampLength(req.NewLength, req.NewStart);
+        return req with { NewLength = length < minLength ? minLength : length };
+    }
+
+    private static ElementResizeRequest[] NormalizeRequests(IReadOnlyList<ElementResizeRequest> requests, bool ripple, MediaTime minLength)
+    {
+        var normalized = new ElementResizeRequest[requests.Count];
+        for (int i = 0; i < requests.Count; i++)
+        {
+            ElementResizeRequest req = requests[i];
+            MediaTime start = req.NewStart < MediaTime.Zero ? MediaTime.Zero : req.NewStart;
+            MediaTime length = req.NewLength;
+            if (ripple && req.NewStart < MediaTime.Zero && length > MediaTime.Zero)
+            {
+                // Preserve the requested end so clamping a left-edge drag does not ripple followers.
+                length += req.NewStart;
+            }
+
+            if (length < minLength)
+            {
+                // A changed start with the original end identifies a fixed-right-edge resize.
+                MediaTime end = req.Element.Range.End;
+                if (req.NewStart >= MediaTime.Zero && req.NewStart != req.Element.Start.Value
+                    && req.NewLength == end - req.NewStart)
+                {
+                    start = end > minLength ? end - minLength : MediaTime.Zero;
+                }
+
+                length = minLength;
+            }
+            normalized[i] = req with { NewStart = start, NewLength = length };
+        }
+
+        return normalized;
+    }
+
+    // Limits a same-layer left-edge grow so the rigid ripple shift cannot push any upstream element
+    // below zero or onto a locked clip, keeping the requested end. Clamps rather than throws: UI
+    // callers run on an async-void pointer path, and frame rounding at submission can dip below the
+    // preview floor.
+    private static (MediaTime Start, MediaTime Length) ClampRippleStart(
+        Scene scene, ElementResizeRequest req, IReadOnlyCollection<Element> resized, MediaTime minLength)
+    {
+        if (req.ZIndex != req.Element.ZIndex.Value) return (req.NewStart, req.NewLength);
+
+        MediaTime startDelta = req.NewStart - req.Element.Start.Value;
+        if (startDelta >= MediaTime.Zero) return (req.NewStart, req.NewLength);
+
+        // Collect the locked-element ends of each layer that shifts once and sort them; a locked element is an
+        // immovable barrier the upstream shift cannot cross, so each element's floor is one binary search.
+        Dictionary<int, List<MediaTime>> lockedEnds =
+            RippleHelper.GetLayers(scene, req.Element).ToDictionary(layer => layer, _ => new List<MediaTime>());
+        foreach (Element e in scene.Children)
+        {
+            if (lockedEnds.TryGetValue(e.ZIndex.Value, out List<MediaTime>? ends) && scene.IsElementLocked(e)) ends.Add(e.Range.End);
+        }
+
+        foreach (List<MediaTime> ends in lockedEnds.Values)
+            ends.Sort();
+
+        // Every upstream clip shifts left by the same delta, so the grow is bounded by the tightest
+        // room: each clip can move left only to the timeline start or the end of the nearest locked
+        // clip in front of it (locked clips are immovable and must not be overlapped). Seed the bound
+        // with the resized clip's own room so its left edge is clamped even with no free upstream clip.
+        MediaTime maxGrow = req.Element.Start.Value
+                            - NearestLockedEndAtOrBefore(lockedEnds[req.Element.ZIndex.Value], req.Element.Start.Value);
+        foreach (Element e in scene.Children)
+        {
+            if (!lockedEnds.TryGetValue(e.ZIndex.Value, out List<MediaTime>? ends) || resized.Contains(e)
+                || scene.IsElementLocked(e) || e.Range.End > req.Element.Start.Value)
+            {
+                continue;
+            }
+
+            MediaTime room = e.Start.Value - NearestLockedEndAtOrBefore(ends, e.Start.Value);
+            if (room < maxGrow) maxGrow = room;
+        }
+
+        if (startDelta >= -maxGrow)
+        {
+            return (req.NewStart, req.NewLength);
+        }
+
+        MediaTime clampedStart = req.Element.Start.Value - maxGrow;
+        MediaTime clampedLength = req.NewStart + req.NewLength - clampedStart;
+        // If the requested end is too close to or before the barrier, keep a positive minimum.
+        if (clampedLength < minLength) clampedLength = minLength;
+
+        return (clampedStart, clampedLength);
+    }
+
+    // Largest end in the sorted list that is at or before start, or zero (the timeline floor) when
+    // none qualifies.
+    private static MediaTime NearestLockedEndAtOrBefore(List<MediaTime> sortedEnds, MediaTime start)
+    {
+        int lo = 0, hi = sortedEnds.Count - 1;
+        MediaTime floor = MediaTime.Zero;
+        while (lo <= hi)
+        {
+            int mid = (lo + hi) >>> 1;
+            if (sortedEnds[mid] <= start)
+            {
+                floor = sortedEnds[mid];
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+
+        return floor;
+    }
+
+    // Limits a same-layer right-edge grow so the ripple shift cannot push any follower onto a
+    // locked follower, which stays anchored. The rightmost non-locked follower before the lock
+    // hits it first, so the growing run may only advance until that element touches the lock. On its
+    // own layer the element itself can touch it too; on the layers a group holds, only followers can.
+    private static MediaTime ClampRippleEnd(
+        Scene scene, ElementResizeRequest req, MediaTime start, MediaTime length, IReadOnlyCollection<Element> resized)
+    {
+        if (req.ZIndex != req.Element.ZIndex.Value) return length;
+
+        MediaTime oldEnd = req.Element.Range.End;
+        MediaTime newEnd = start + length;
+        if (newEnd <= oldEnd) return length;
+
+        HashSet<int> layers = [.. RippleHelper.GetLayers(scene, req.Element)];
+        var lockStarts = new Dictionary<int, MediaTime>();
+        foreach (Element e in scene.Children)
+        {
+            if (!layers.Contains(e.ZIndex.Value) || e.Start.Value < oldEnd || !scene.IsElementLocked(e)) continue;
+            if (!lockStarts.TryGetValue(e.ZIndex.Value, out MediaTime cur) || e.Start.Value < cur)
+                lockStarts[e.ZIndex.Value] = e.Start.Value;
+        }
+
+        if (lockStarts.Count == 0) return length;
+
+        var blockingEnds = new Dictionary<int, MediaTime> { [req.Element.ZIndex.Value] = oldEnd };
+        foreach (Element e in scene.Children)
+        {
+            if (lockStarts.TryGetValue(e.ZIndex.Value, out MediaTime lockStart) && !scene.IsElementLocked(e) && !resized.Contains(e)
+                && e.Start.Value >= oldEnd && e.Start.Value < lockStart
+                && (!blockingEnds.TryGetValue(e.ZIndex.Value, out MediaTime blockingEnd) || e.Range.End > blockingEnd))
+            {
+                blockingEnds[e.ZIndex.Value] = e.Range.End;
+            }
+        }
+
+        MediaTime maxEnd = newEnd;
+        foreach ((int layer, MediaTime lockStart) in lockStarts)
+        {
+            if (blockingEnds.TryGetValue(layer, out MediaTime blockingEnd) && oldEnd + (lockStart - blockingEnd) is var end && end < maxEnd)
+                maxEnd = end;
+        }
+
+        if (newEnd <= maxEnd) return length;
+
+        MediaTime clampedEnd = maxEnd > oldEnd ? maxEnd : oldEnd;
+        // A start past the clamp point (e.g. the element also moved right onto the lock) would make
+        // the clamped length non-positive and corrupt the range; leave the length to the caller's
+        // move validation instead of forcing a bad value here.
+        MediaTime clampedLength = clampedEnd - start;
+        return clampedLength > MediaTime.Zero ? clampedLength : length;
+    }
+}

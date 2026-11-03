@@ -300,3 +300,305 @@ public sealed partial class ObjectTemplateService : IDisposable
                     }
                     break;
                 }
+                catch (IOException) when (File.Exists(filePath))
+                {
+                    // Try the next available name.
+                }
+                catch (Exception ex) when (!OperatingSystem.IsWindows()
+                    && ex is IOException or UnauthorizedAccessException)
+                {
+                    // The file system has no hard links (such as exFAT), so fall back to a move.
+                    File.Move(temporaryPath, filePath, overwrite: false);
+                    break;
+                }
+            }
+
+            item.FilePath = filePath;
+            item.LastWriteTimeUtc = File.GetLastWriteTimeUtc(filePath);
+            item.CanonicalFilePath = ResolveCanonicalPathOrNull(filePath);
+            _logger.LogInformation("Saved ObjectTemplateItem to file: {FilePath}", filePath);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to save ObjectTemplateItem: {Name}", item.Name.Value);
+            return false;
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(temporaryPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(ex, "Failed to remove temporary template file {FilePath}.", temporaryPath);
+            }
+        }
+    }
+
+    // Internal as a test seam: tests reload the items after changing the template files.
+    internal void RestoreItems()
+    {
+        try
+        {
+            if (!Directory.Exists(_directoryPath))
+            {
+                _logger.LogInformation("Templates directory not found: {DirectoryPath}", _directoryPath);
+                return;
+            }
+
+            lock (_lock)
+            {
+                _items.Clear();
+                string[] diskFiles = Directory.EnumerateFiles(
+                        _directoryPath,
+                        "*.json",
+                        SearchOption.AllDirectories)
+                    .ToArray();
+                CanonicalPathSet diskPaths = CanonicalPathSet.FromEnumeratedFiles(diskFiles);
+                var loadedPaths = new CanonicalPathSet();
+                foreach (string filePath in diskPaths.GetPreferredPaths(diskFiles))
+                {
+                    diskPaths.TryGetExact(filePath, out string? canonicalPath);
+                    if (loadedPaths.ContainsKnown(filePath, canonicalPath)) continue;
+
+                    var item = LoadFromFile(filePath);
+                    if (item != null)
+                    {
+                        _items.Add(item);
+                        loadedPaths.AddKnown(filePath, canonicalPath);
+                    }
+                }
+
+                _logger.LogInformation("Restored {Count} ObjectTemplateItem from directory: {DirectoryPath}",
+                    _items.Count, _directoryPath);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "An exception has occurred while restoring templates.");
+        }
+    }
+
+    private void StartWatching()
+    {
+        try
+        {
+            Directory.CreateDirectory(_directoryPath);
+            _watcher = new FileSystemWatcher(_directoryPath)
+            {
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite,
+                Filter = "*",
+                IncludeSubdirectories = true
+            };
+
+            _watcher.Created += OnFileSystemEvent;
+            _watcher.Deleted += OnFileSystemEvent;
+            _watcher.Renamed += OnFileSystemEvent;
+            _watcher.Changed += OnFileSystemEvent;
+            _watcher.EnableRaisingEvents = true;
+
+            _logger.LogInformation("Started watching templates directory: {DirectoryPath}", _directoryPath);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to create FileSystemWatcher for {Path}", _directoryPath);
+        }
+    }
+
+    private ObjectTemplateItem? FindByFilePathLocked(string filePath)
+    {
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(filePath);
+        }
+        catch (Exception ex) when (IsPathResolutionFailure(ex))
+        {
+            return null;
+        }
+
+        string? canonicalPath = ResolveCanonicalPathOrNull(fullPath);
+        foreach (ObjectTemplateItem item in _items)
+        {
+            if (item.FilePath is not { } itemFilePath)
+            {
+                continue;
+            }
+
+            if (string.Equals(Path.GetFullPath(itemFilePath), fullPath, StringComparison.Ordinal)
+                || canonicalPath is not null
+                && string.Equals(
+                    item.CanonicalFilePath,
+                    canonicalPath,
+                    StringComparison.Ordinal))
+            {
+                return item;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ResolveCanonicalPathOrNull(string path)
+    {
+        try
+        {
+            return FilePathComparison.ResolveCanonicalPath(path);
+        }
+        catch (Exception ex) when (IsPathResolutionFailure(ex))
+        {
+            return null;
+        }
+    }
+
+    // The path APIs report malformed, inaccessible or unsupported paths through these
+    // exception types; any other exception is a real fault and must keep propagating.
+    private static bool IsPathResolutionFailure(Exception ex)
+        => ex is IOException
+            or UnauthorizedAccessException
+            or ArgumentException
+            or NotSupportedException;
+
+    private void OnFileSystemEvent(object sender, FileSystemEventArgs e)
+    {
+        lock (_lock)
+        {
+            if (_disposed) return;
+
+            _debounceCts?.Cancel();
+            _debounceCts?.Dispose();
+            _debounceCts = new CancellationTokenSource();
+            CancellationToken token = _debounceCts.Token;
+
+            Task.Delay(s_debounceInterval, token).ContinueWith(_ =>
+                {
+                    if (!token.IsCancellationRequested)
+                    {
+                        RefreshFromFileSystem();
+                    }
+                },
+                token,
+                TaskContinuationOptions.OnlyOnRanToCompletion,
+                TaskScheduler.Default);
+        }
+    }
+
+    internal void RefreshFromFileSystem()
+    {
+        try
+        {
+            if (!Directory.Exists(_directoryPath)) return;
+
+            lock (_lock)
+            {
+                // A disk snapshot taken before a local save would remove the newly cached template.
+                string[] diskFiles = Directory.GetFiles(_directoryPath, "*.json", SearchOption.AllDirectories);
+                CanonicalPathSet diskPaths = CanonicalPathSet.FromEnumeratedFiles(diskFiles);
+                RemoveItemsWithoutFileLocked(diskPaths);
+                CanonicalPathSet loadedPaths = ReloadChangedItemsLocked(diskPaths);
+                AddNewFilesLocked(diskPaths.GetPreferredPaths(diskFiles), diskPaths, loadedPaths);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to refresh templates from filesystem.");
+        }
+    }
+
+    private void RemoveItemsWithoutFileLocked(CanonicalPathSet diskPaths)
+    {
+        for (int i = _items.Count - 1; i >= 0; i--)
+        {
+            ObjectTemplateItem item = _items[i];
+            if (item.FilePath == null
+                || !diskPaths.TryMatch(item.FilePath, out _))
+            {
+                _items.RemoveAt(i);
+                _logger.LogInformation("Removed template (file gone): {FilePath}", item.FilePath);
+            }
+        }
+    }
+
+    // Returns the identities that stay loaded, so new-file discovery skips their aliases.
+    private CanonicalPathSet ReloadChangedItemsLocked(CanonicalPathSet diskPaths)
+    {
+        var loadedPaths = new CanonicalPathSet();
+        for (int i = 0; i < _items.Count; i++)
+        {
+            ObjectTemplateItem item = _items[i];
+            if (item.FilePath is not { } filePath) continue;
+
+            diskPaths.TryMatch(filePath, out string? currentCanonicalPath);
+            if (currentCanonicalPath is not null
+                && diskPaths.TryGetPreferredPath(
+                    currentCanonicalPath,
+                    out string? preferredPath)
+                && preferredPath is not null
+                && !string.Equals(
+                    filePath,
+                    preferredPath,
+                    StringComparison.Ordinal))
+            {
+                ObjectTemplateItem? preferred = LoadFromFile(preferredPath);
+                if (preferred is not null)
+                {
+                    _items[i] = item = preferred;
+                    filePath = preferredPath;
+                    currentCanonicalPath = preferred.CanonicalFilePath;
+                    _logger.LogInformation(
+                        "Reloaded template from preferred path: {FilePath}",
+                        preferredPath);
+                }
+            }
+
+            if (loadedPaths.ContainsKnown(filePath, currentCanonicalPath))
+            {
+                _items.RemoveAt(i--);
+                _logger.LogInformation(
+                    "Removed duplicate template identity: {FilePath}",
+                    filePath);
+                continue;
+            }
+
+            loadedPaths.AddKnown(filePath, currentCanonicalPath);
+
+            DateTime diskTime = GetLastWriteTimeOrDefault(filePath);
+            bool targetChanged = !string.Equals(
+                currentCanonicalPath,
+                item.CanonicalFilePath,
+                StringComparison.Ordinal);
+            if (!targetChanged
+                && (diskTime == default || diskTime <= item.LastWriteTimeUtc))
+                continue;
+
+            ObjectTemplateItem? reloaded = LoadFromFile(filePath);
+            if (reloaded != null)
+            {
+                _items[i] = reloaded;
+                _logger.LogInformation("Reloaded template (file changed): {FilePath}", filePath);
+            }
+        }
+
+        return loadedPaths;
+    }
+
+    private void AddNewFilesLocked(
+        IEnumerable<string> preferredDiskFiles, CanonicalPathSet diskPaths, CanonicalPathSet loadedPaths)
+    {
+        foreach (string filePath in preferredDiskFiles)
+        {
+            diskPaths.TryGetExact(filePath, out string? canonicalPath);
+            if (loadedPaths.ContainsKnown(filePath, canonicalPath)) continue;
+
+            ObjectTemplateItem? newItem = LoadFromFile(filePath);
+            if (newItem != null)
+            {
+                _items.Add(newItem);
+                loadedPaths.AddKnown(filePath, canonicalPath);
+                _logger.LogInformation("Added template (new file): {FilePath}", filePath);
+            }
+        }
+    }
+}
