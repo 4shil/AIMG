@@ -435,3 +435,441 @@ public sealed partial class SchemaGenerator
     {
         return note.Contains("Requires shader source", StringComparison.OrdinalIgnoreCase)
                || note.Contains("validate_shader", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static EffectRecipeSpec CreateSingleEffectRecipe(Type type)
+    {
+        FilterEffect effect = CreateRecipeEffectInstance(type);
+        EffectMetadata metadata = GetEffectMetadata(type);
+        string displayName = TypeNameToWords(type.Name);
+        string name = $"effect-{ToKebabCase(type.Name)}";
+        IEnumerable<string> recipeTags = metadata.IntentTags;
+        if (type == typeof(SKSLScriptEffect))
+        {
+            recipeTags = recipeTags
+                .Where(tag => !string.Equals(tag, "organic", StringComparison.OrdinalIgnoreCase))
+                .Concat(["blank", "scaffold"]);
+        }
+
+        string[] tags = recipeTags
+            .Append("single-effect")
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        string[] notes = type == typeof(SKSLScriptEffect)
+            ? metadata.Notes
+                .Append("This recipe is a blank pass-through SKSL scaffold for authoring your own shader; use organic-shader-field for a ready-made organic field and the built-in FilmGrain effect (fine-film-grain-field) for grain.")
+                .Append("Colour space: the shader runs in LINEAR, premultiplied-alpha space. src.eval() returns linear premultiplied values and main must return the same; the sRGB encode happens after the effect. An sRGB constant pasted straight into the shader therefore reads far brighter than intended — convert it (roughly pow(c, 2.2)) before mixing, and un-premultiply before any operation that assumes straight alpha.")
+                .Distinct(StringComparer.Ordinal)
+                .ToArray()
+            : metadata.Notes.ToArray();
+        string description = type == typeof(SKSLScriptEffect)
+            ? "Single-effect recipe for SKSL script effect. This is a blank pass-through scaffold for authoring your own shader; use organic-shader-field for a ready-made organic field or the built-in FilmGrain effect for grain."
+            : $"Single-effect recipe for {displayName}. Use this when you want to intentionally exercise the {type.Name} filter.";
+        JsonObject patch = type == typeof(FilterEffectGroup)
+            ? CreateEffectPatch((FilterEffectGroup)effect)
+            : CreateEffectPatch(CreateFilterEffectGroup(effect));
+
+        return new EffectRecipeSpec(
+            new EffectRecipeSummary(
+                name,
+                description,
+                tags,
+                [type.Name],
+                notes),
+            patch);
+    }
+
+    private static FilterEffect CreateRecipeEffectInstance(Type type)
+    {
+        FilterEffect effect = Activator.CreateInstance(type) as FilterEffect
+                              ?? throw new InvalidOperationException($"Filter effect '{type.FullName}' does not have a usable parameterless constructor.");
+
+        TuneEffectDefaults(effect);
+        return effect;
+    }
+
+    private static void TuneEffectDefaults(FilterEffect effect)
+    {
+        switch (effect)
+        {
+            case FilterEffectGroup group:
+                group.Children.Add(CreateBlur(4));
+                group.Children.Add(CreateBrightness(108));
+                break;
+            case Bokeh bokeh:
+                bokeh.Radius.Value = 10;
+                bokeh.Shape.Value = BokehShape.Polygon;
+                bokeh.Highlight.Value = 200;
+                break;
+            case Blur blur:
+                blur.Sigma.Value = new Size(8, 8);
+                break;
+            case Sharpen sharpen:
+                sharpen.Amount.Value = 150;
+                sharpen.Radius.Value = 3;
+                break;
+            case DropShadow dropShadow:
+                dropShadow.Position.Value = new Point(8, 10);
+                dropShadow.Sigma.Value = new Size(18, 18);
+                dropShadow.Color.Value = Color.Parse("#aa36f0ff");
+                break;
+            case InnerShadow innerShadow:
+                innerShadow.Position.Value = new Point(10, 12);
+                innerShadow.Sigma.Value = new Size(18, 18);
+                innerShadow.Color.Value = Color.Parse("#aa000000");
+                break;
+            case FlatShadow flatShadow:
+                flatShadow.Angle.Value = 138;
+                flatShadow.Length.Value = 34;
+                flatShadow.Brush.Value = new SolidColorBrush(Color.Parse("#aa05121f"));
+                break;
+            case StrokeEffect stroke:
+                stroke.Pen.Value = CreatePen("#ff36f0ff", 6);
+                break;
+            case Clipping clipping:
+                clipping.Left.Value = 16;
+                clipping.Top.Value = 16;
+                clipping.Right.Value = 16;
+                clipping.Bottom.Value = 16;
+                break;
+            case Dilate dilate:
+                dilate.RadiusX.Value = 6;
+                dilate.RadiusY.Value = 6;
+                break;
+            case Erode erode:
+                erode.RadiusX.Value = 4;
+                erode.RadiusY.Value = 4;
+                break;
+            case HighContrast highContrast:
+                highContrast.Contrast.Value = 18;
+                break;
+            case HueRotate hueRotate:
+                hueRotate.Angle.Value = 24;
+                break;
+            case Lighting lighting:
+                lighting.Multiply.Value = Color.Parse("#ffffffff");
+                lighting.Add.Value = Color.Parse("#221ad8ff");
+                break;
+            case Saturate saturate:
+                saturate.Amount.Value = 136;
+                break;
+            case Threshold threshold:
+                threshold.Value.Value = 52;
+                threshold.Smoothness.Value = 18;
+                threshold.Strength.Value = 70;
+                break;
+            case EdgeDetection edgeDetection:
+                edgeDetection.Thickness.Value = 1.5f;
+                edgeDetection.Original.Value = EdgeDetectionOriginal.Behind;
+                break;
+            case Brightness brightness:
+                brightness.Amount.Value = 116;
+                break;
+            case OpacityEffect opacity:
+                opacity.Opacity.Value = 55;
+                break;
+            case Gamma gamma:
+                gamma.Amount.Value = 92;
+                gamma.Strength.Value = 65;
+                break;
+            case ToneMapping toneMapping:
+                toneMapping.Operator.Value = ToneMappingOperator.Aces;
+                toneMapping.Exposure.Value = 1f;
+                break;
+            case ColorGrading colorGrading:
+                colorGrading.Temperature.Value = -8;
+                colorGrading.Tint.Value = 5;
+                colorGrading.Contrast.Value = 12;
+                colorGrading.Saturation.Value = 18;
+                colorGrading.Vibrance.Value = 20;
+                break;
+            case Invert invert:
+                invert.Amount.Value = 80;
+                invert.ExcludeAlphaChannel.Value = true;
+                break;
+            case BlendEffect blend:
+                blend.Brush.Value = new SolidColorBrush(Color.Parse("#7736f0ff"));
+                blend.BlendMode.Value = BlendMode.Plus;
+                break;
+            case Negaposi negaposi:
+                negaposi.Red.Value = 255;
+                negaposi.Blue.Value = 255;
+                negaposi.Strength.Value = 65;
+                break;
+            case ChromaKey chromaKey:
+                chromaKey.Color.Value = Color.Parse("#ff00ff00");
+                chromaKey.HueRange.Value = 12;
+                chromaKey.SaturationRange.Value = 35;
+                chromaKey.Boundary.Value = 3;
+                chromaKey.SpillSuppression.Value = 50;
+                break;
+            case ColorKey colorKey:
+                colorKey.Color.Value = Color.Parse("#ffffffff");
+                colorKey.Range.Value = 18;
+                colorKey.Boundary.Value = 3;
+                break;
+            case LumaKey lumaKey:
+                lumaKey.Lower.Value = 30;
+                lumaKey.Softness.Value = 10;
+                break;
+            case SplitEffect split:
+                split.HorizontalDivisions.Value = 3;
+                split.VerticalDivisions.Value = 2;
+                split.HorizontalSpacing.Value = 12;
+                split.VerticalSpacing.Value = 8;
+                break;
+            case RepeatEffect repeat:
+                repeat.Columns.Value = 4;
+                repeat.Rows.Value = 3;
+                repeat.Spacing.Value = new Size(16, 16);
+                break;
+            case TransformEffect transform:
+                transform.Transform.Value = new RotationTransform(8);
+                transform.TransformOrigin.Value = RelativePoint.Center;
+                break;
+            case MosaicEffect mosaic:
+                mosaic.TileSize.Value = new Size(18, 18);
+                break;
+            case ColorShift colorShift:
+                colorShift.RedOffset.Value = new PixelPoint(12, 0);
+                colorShift.BlueOffset.Value = new PixelPoint(-12, 0);
+                break;
+            case LensChromaticAberration lensChromaticAberration:
+                lensChromaticAberration.Amount.Value = 8f;
+                break;
+            case ShakeEffect shake:
+                shake.StrengthX.Value = 18;
+                shake.StrengthY.Value = 7;
+                shake.Speed.Value = 120;
+                break;
+            case DisplacementMapEffect displacement:
+                if (displacement.Transform.Value is DisplacementMapTranslateTransform translate)
+                {
+                    translate.X.Value = 18;
+                    translate.Y.Value = 10;
+                }
+
+                displacement.Signed.Value = true;
+                break;
+            case MeshWarp meshWarp:
+                // An identity mesh renders as a pass-through. Push the center point gently up and to the right.
+                MeshWarpGrid grid = meshWarp.Mesh.Value;
+                Point center = grid.GetRestPoint(grid.Rows / 2, grid.Columns / 2);
+                meshWarp.Mesh.Value = grid.WithPoint(grid.Rows / 2, grid.Columns / 2, new Point(center.X + 0.04f, center.Y - 0.06f));
+                break;
+            case CornerPin cornerPin:
+                cornerPin.TopLeft.Value = new RelativePoint(0.23f, 0.22f, RelativeUnit.Relative);
+                cornerPin.TopRight.Value = new RelativePoint(0.83f, 0.07f, RelativeUnit.Relative);
+                break;
+            case Puppet puppet:
+                // Pins left at their rest positions render as a pass-through. Hold the left and the middle, and lift the right.
+                puppet.Pins.Add(CreatePuppetPin(new Point(0.2f, 0.5f), new Point(0.2f, 0.5f)));
+                puppet.Pins.Add(CreatePuppetPin(new Point(0.5f, 0.5f), new Point(0.5f, 0.5f)));
+                puppet.Pins.Add(CreatePuppetPin(new Point(0.8f, 0.5f), new Point(0.8f, 0.42f)));
+                break;
+            case Curves curves:
+                // An S-curve: darker shadows and brighter highlights.
+                curves.MasterCurve.Value = new CurveMap(
+                [
+                    new CurveControlPoint(0, 0),
+                    new CurveControlPoint(0.25f, 0.16f),
+                    new CurveControlPoint(0.75f, 0.84f),
+                    new CurveControlPoint(1, 1),
+                ]);
+                break;
+            case PathFollowEffect pathFollow:
+                pathFollow.Geometry.Value = PathGeometry.Parse("M 0 0 Q 100 -80 200 0");
+                pathFollow.Progress.Value = 42;
+                pathFollow.FollowRotation.Value = true;
+                break;
+            case DelayAnimationEffect delay:
+                delay.Delay.Value = 55;
+                delay.Unit.Value = TextAnimationUnit.Lines;
+                delay.Effect.Value = CreateDropShadow(0, 0, 18, "#9936f0ff");
+                break;
+            case RangeAnimatorEffect range:
+                range.RangeStart.Value = 20;
+                range.RangeEnd.Value = 65;
+                range.Unit.Value = TextAnimationUnit.Words;
+                range.Position.Value = new Point(0, -30);
+                range.Opacity.Value = 55;
+                break;
+            case PixelSortEffect pixelSort:
+                pixelSort.Direction.Value = PixelSortDirection.Horizontal;
+                pixelSort.SortKey.Value = PixelSortKey.Hue;
+                pixelSort.ThresholdMin.Value = 18;
+                pixelSort.ThresholdMax.Value = 82;
+                break;
+            case SKSLScriptEffect sksl:
+                sksl.Script.Value = CreateNeutralShaderScript();
+                break;
+        }
+    }
+
+    private static JsonObject CreateEffectPatch(FilterEffectGroup effects)
+    {
+        return CreateEffectPatch(effects, blendMode: null, opacity: null);
+    }
+
+    private static JsonObject CreateEffectPatch(FilterEffectGroup effects, BlendMode? blendMode, float? opacity)
+    {
+        var drawable = new JsonObject
+        {
+            [nameof(CoreObject.Id)] = "<drawable-id>",
+            [nameof(Drawable.FilterEffect)] = SerializeWithoutIds(effects)
+        };
+
+        if (blendMode is { } mode)
+        {
+            drawable[nameof(Drawable.BlendMode)] = (int)mode;
+        }
+
+        if (opacity is { } value)
+        {
+            drawable[nameof(Drawable.Opacity)] = value;
+        }
+
+        return new JsonObject
+        {
+            ["Elements"] = new JsonArray(new JsonObject
+            {
+                [nameof(CoreObject.Id)] = "<element-id>",
+                [nameof(Element.Objects)] = new JsonArray(drawable)
+            })
+        };
+    }
+
+    private static FilterEffectGroup CreateFilterEffectGroup(params FilterEffect[] effects)
+    {
+        var group = new FilterEffectGroup();
+        foreach (FilterEffect effect in effects)
+        {
+            group.Children.Add(effect);
+        }
+
+        return group;
+    }
+
+    private static SKSLScriptEffect CreateOrganicShaderEffect()
+    {
+        var effect = new SKSLScriptEffect();
+        effect.Script.Value = CreateOrganicShaderScript();
+        return effect;
+    }
+
+    private static string CreateOrganicShaderScript()
+    {
+        return """
+               uniform shader src;
+               uniform float time;
+               uniform float progress;
+               uniform float2 iResolution;
+
+               half4 main(float2 fragCoord) {
+                   float2 res = float2(max(iResolution.x, 1.0), max(iResolution.y, 1.0));
+                   float2 uv = fragCoord / res;
+                   float wave = sin(uv.x * 14.0 + time * 1.2) * 0.5 + 0.5;
+                   float plume = sin((uv.x + uv.y) * 9.0 - time * 0.9) * 0.5 + 0.5;
+                   half4 base = src.eval(fragCoord);
+                   half luminance = dot(base.rgb, half3(0.2126, 0.7152, 0.0722));
+                   half contrast = half(0.90 + wave * 0.22);
+                   half lift = half((plume - 0.5) * 0.10);
+                   half3 modulated = (base.rgb - half3(luminance)) * contrast + half3(luminance + lift);
+                   half3 field = clamp(modulated * half3(1.05, 1.0, 0.95), half3(0.0), half3(1.0));
+                   return half4(mix(base.rgb, field, 0.2), base.a);
+               }
+               """;
+    }
+
+    private static string CreateNeutralShaderScript()
+    {
+        return """
+               uniform shader src;
+
+               half4 main(float2 fragCoord) {
+                   return src.eval(fragCoord);
+               }
+               """;
+    }
+
+    private static string ToKebabCase(string name)
+    {
+        var builder = new StringBuilder(name.Length + 8);
+        for (int i = 0; i < name.Length; i++)
+        {
+            char c = name[i];
+            if (char.IsUpper(c) && i > 0 && (char.IsLower(name[i - 1]) || (i + 1 < name.Length && char.IsLower(name[i + 1]))))
+            {
+                builder.Append('-');
+            }
+
+            builder.Append(char.ToLowerInvariant(c));
+        }
+
+        return builder.ToString();
+    }
+
+    private static string TypeNameToWords(string name)
+    {
+        return ToKebabCase(name).Replace('-', ' ');
+    }
+
+    private static ColorGrading CreateColorGrading(
+        float temperature,
+        float saturation = 0,
+        float contrast = 0,
+        float vibrance = 0,
+        float tint = 0)
+    {
+        var colorGrading = new ColorGrading();
+        colorGrading.Temperature.Value = temperature;
+        colorGrading.Saturation.Value = saturation;
+        colorGrading.Contrast.Value = contrast;
+        colorGrading.Vibrance.Value = vibrance;
+        colorGrading.Tint.Value = tint;
+        return colorGrading;
+    }
+
+    private static ShakeEffect CreateShake(float strengthX, float strengthY, float speed)
+    {
+        var shake = new ShakeEffect();
+        shake.StrengthX.Value = strengthX;
+        shake.StrengthY.Value = strengthY;
+        shake.Speed.Value = speed;
+        return shake;
+    }
+
+    private static StrokeEffect CreateStroke(string color, float thickness)
+    {
+        var stroke = new StrokeEffect();
+        stroke.Pen.Value = CreatePen(color, thickness);
+        return stroke;
+    }
+
+    private static FlatShadow CreateFlatShadow(float angle, float length, string color)
+    {
+        var flatShadow = new FlatShadow();
+        flatShadow.Angle.Value = angle;
+        flatShadow.Length.Value = length;
+        flatShadow.Brush.Value = new SolidColorBrush(Color.Parse(color));
+        return flatShadow;
+    }
+
+    private static PuppetPin CreatePuppetPin(Point restPosition, Point position)
+    {
+        var pin = new PuppetPin();
+        pin.RestPosition.Value = restPosition;
+        pin.Position.Value = position;
+        return pin;
+    }
+
+    private static PixelSortEffect CreatePixelSort()
+    {
+        var pixelSort = new PixelSortEffect();
+        pixelSort.Direction.Value = PixelSortDirection.Horizontal;
+        pixelSort.SortKey.Value = PixelSortKey.Hue;
+        pixelSort.ThresholdMin.Value = 18;
+        pixelSort.ThresholdMax.Value = 82;
+        return pixelSort;
+    }
+}

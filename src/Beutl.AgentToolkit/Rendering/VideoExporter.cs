@@ -264,3 +264,269 @@ public sealed class VideoExporter(EncoderRegistration encoders, DecoderRegistry 
 
     internal static void ApplyEncoderSettings(EncodingController controller, ExportEncoderSettings settings)
     {
+        if (controller.VideoSettings is FFmpegVideoEncoderSettings video)
+        {
+            if (settings.VideoCodec is { } videoCodec)
+            {
+                video.Codec.Value = new CodecRecord(videoCodec, videoCodec);
+            }
+
+            if (settings.ColorPrimaries is { } primaries)
+            {
+                video.ColorPrimaries.Value = primaries;
+            }
+
+            if (settings.ColorTransfer is { } transfer)
+            {
+                video.ColorTrc.Value = transfer;
+            }
+
+            if (settings.ColorMatrix is { } matrix)
+            {
+                video.ColorSpace.Value = matrix;
+            }
+
+            if (settings.ColorRange is { } range)
+            {
+                video.ColorRange.Value = range;
+            }
+
+            ApplyOptionOverrides(video.Options.Value, settings.EncoderOptions);
+            ApplyOptionOverrides(video.ContainerOptions.Value, settings.ContainerOptions);
+        }
+
+        if (controller.AudioSettings is FFmpegAudioEncoderSettings audio)
+        {
+            if (settings.AudioCodec is { } audioCodec)
+            {
+                audio.Codec.Value = new CodecRecord(audioCodec, audioCodec);
+                // The default sample format suits the default AAC encoder; let the worker pick one the chosen encoder
+                // takes, as libopus takes no planar float.
+                audio.Format.Value = FFmpegAudioEncoderSettings.AudioFormat.Default;
+            }
+
+            if (settings.AudioBitrate is { } audioBitrate)
+            {
+                audio.Bitrate.Value = audioBitrate;
+            }
+        }
+
+        if (controller is FFmpegEncodingControllerProxy proxy)
+        {
+            if (settings.PixelFormat is { } pixelFormat)
+            {
+                proxy.PixelFormatName = pixelFormat;
+            }
+
+            proxy.RejectUnknownOptions = settings.HasAnySettings;
+            proxy.ExplicitVideoOptions = settings.EncoderOptions is { } named
+                ? [.. named.Where(option => !string.IsNullOrEmpty(option.Value)).Select(option => option.Key)]
+                : [];
+        }
+    }
+
+    internal static ExportedEncoderSettings CreateExportedEncoderSettings(FFmpegEncodingControllerProxy proxy)
+    {
+        FFmpegVideoEncoderSettings video = proxy.VideoSettings;
+        // An audio-only file, such as WAV or MP3, has no video stream, so it reports no video settings.
+        bool wroteVideo = proxy.VideoCodecName is not null;
+        // The worker reports what it wrote: options it left out or corrected, and the color tags it filled in.
+        IReadOnlyDictionary<string, string> encoderOptions = !wroteVideo
+            ? new Dictionary<string, string>()
+            : proxy.WrittenVideoOptions ?? ToOptionDictionary(video.Options.Value);
+        int? videoBitrate = wroteVideo
+            && video.Bitrate.Value > 0
+            && !encoderOptions.Keys.Any(name => string.Equals(name, "crf", StringComparison.OrdinalIgnoreCase))
+            ? video.Bitrate.Value
+            : null;
+        return new ExportedEncoderSettings(
+            proxy.VideoCodecName,
+            wroteVideo ? proxy.PixelFormatName : null,
+            wroteVideo ? proxy.WrittenColorPrimaries ?? ExportColorNames.ToFfmpegName(video.ColorPrimaries.Value) : null,
+            wroteVideo ? proxy.WrittenColorTransfer ?? ExportColorNames.ToFfmpegName(video.ColorTrc.Value) : null,
+            wroteVideo ? proxy.WrittenColorMatrix ?? ExportColorNames.ToFfmpegName(video.ColorSpace.Value) : null,
+            wroteVideo ? proxy.WrittenColorRange ?? ExportColorNames.ToFfmpegName(video.ColorRange.Value) : null,
+            encoderOptions,
+            videoBitrate,
+            proxy.AudioCodecName,
+            proxy.AudioBitrate,
+            ToOptionDictionary(video.ContainerOptions.Value));
+    }
+
+    private static void ApplyOptionOverrides(
+        CoreList<AdditionalOption> options, IReadOnlyDictionary<string, string>? overrides)
+    {
+        if (overrides is null) return;
+        foreach ((string name, string value) in overrides)
+        {
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            if (string.IsNullOrEmpty(value))
+            {
+                RemoveOption(options, name);
+            }
+            else
+            {
+                SetOption(options, name, value);
+            }
+        }
+    }
+
+    private static Dictionary<string, string> ToOptionDictionary(IEnumerable<AdditionalOption> options)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (AdditionalOption option in options)
+        {
+            if (string.IsNullOrWhiteSpace(option.Name.Value)) continue;
+            result[option.Name.Value] = option.Value.Value;
+        }
+
+        return result;
+    }
+
+    // Final export forces original media, so fail fast on missing sources (as StillRenderer does).
+    // CollectRenderableSources walks the mutable scene graph, so run it on the render thread.
+    private static async ValueTask ThrowIfExportSourcesMissingAsync(
+        Scene scene, TimeRange range, Rational frameRate, bool includeVideo, bool includeAudio,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlySet<string> renderableSources = await RenderThread.Dispatcher.InvokeAsync(
+            () => Beutl.Editor.ExportSourceValidator.CollectRenderableSources(
+                scene, range, includeVideo, includeAudio, frameRate),
+            ct: cancellationToken).ConfigureAwait(false);
+        IReadOnlyList<string> missingSources = Beutl.Editor.ExportSourceValidator.GetMissingPaths(renderableSources);
+        if (missingSources.Count > 0)
+        {
+            throw new RenderingUnavailableException(
+                $"Missing source files required to export: {string.Join(", ", missingSources)}");
+        }
+    }
+
+    internal static IReadOnlyList<string> ApplyQualitySettings(
+        VideoEncoderSettings settings,
+        int? crf,
+        int? bitrate)
+    {
+        if (settings is FFmpegVideoEncoderSettings ffmpeg)
+        {
+            if (crf is int crfValue)
+            {
+                SetOption(ffmpeg.Options.Value, "crf", crfValue.ToString(CultureInfo.InvariantCulture));
+            }
+
+            if (bitrate is int bitrateValue)
+            {
+                settings.Bitrate.Value = bitrateValue;
+                // libx264 ignores the target bitrate while a crf option is present, so drop crf for ABR.
+                RemoveOption(ffmpeg.Options.Value, "crf");
+            }
+
+            return [];
+        }
+
+        if (settings is AVFVideoEncoderSettings)
+        {
+            if (bitrate is int bitrateValue)
+            {
+                settings.Bitrate.Value = bitrateValue;
+            }
+
+            return crf.HasValue
+                ?
+                [
+                    "AVFoundation ignored the requested crf parameter because its VideoToolbox encoder "
+                    + "has no CRF control; use bitrate to request an average data rate."
+                ]
+                : [];
+        }
+
+        if (bitrate is int fallbackBitrate)
+        {
+            settings.Bitrate.Value = fallbackBitrate;
+        }
+
+        return [];
+    }
+
+    internal static string? CreateAvFoundationBitrateWarning(
+        string outputPath,
+        MediaTime duration,
+        int requestedBitrate,
+        int? configuredAudioBitrate = null)
+    {
+        if (requestedBitrate <= 0
+            || duration <= MediaTime.Zero
+            || !File.Exists(outputPath))
+        {
+            return null;
+        }
+
+        double containerBitrate = new FileInfo(outputPath).Length * 8d / duration.ToSeconds();
+        double measuredVideoBitrate = configuredAudioBitrate is > 0
+            ? Math.Max(0, containerBitrate - configuredAudioBitrate.Value)
+            : containerBitrate;
+        if (measuredVideoBitrate >= requestedBitrate * 0.5d)
+            return null;
+
+        if (configuredAudioBitrate is > 0)
+        {
+            return FormattableString.Invariant(
+                $"AVFoundation produced an estimated average video bitrate of {Math.Round(measuredVideoBitrate):F0} bit/s after subtracting the configured {configuredAudioBitrate.Value} bit/s audio stream from the {Math.Round(containerBitrate):F0} bit/s container rate. This is below 50% of the requested {requestedBitrate} bit/s; VideoToolbox treats the bitrate as a target rather than a guaranteed floor.");
+        }
+
+        return FormattableString.Invariant(
+            $"AVFoundation produced an average container bitrate of {Math.Round(containerBitrate):F0} bit/s, below 50% of the requested {requestedBitrate} bit/s. This container-wide approximation includes audio and muxing overhead because the audio stream bitrate is not known; VideoToolbox treats the bitrate as a target rather than a guaranteed floor.");
+    }
+
+    // Reads back what was written: lossy encoding can raise the true peak above the mix's.
+    private AudioLoudnessReadings? MeasureExportedAudio(
+        string outputPath, List<string> warnings, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return AudioLoudnessReadings.From(
+                _loudnessAnalyzer.AnalyzeFile(outputPath, new AudioLoudnessOptions(), cancellationToken).Overall);
+        }
+        catch (Exception ex)
+        {
+            // The export is already in place, so it succeeds without the readings, also when it is cancelled here.
+            s_logger.LogWarning(ex, "The exported audio could not be measured.");
+            warnings.Add("The exported audio could not be measured, so the result has no audioIntegratedLufs and audioTruePeakDbtp.");
+            return null;
+        }
+    }
+
+    private static string GetEncoderName(ControllableEncodingExtension encoder)
+    {
+        return encoder switch
+        {
+            FFmpegHeadlessEncodingExtension => "FFmpeg",
+            AVFEncodingExtension => "AVFoundation",
+            _ => encoder.GetType().Name,
+        };
+    }
+
+    private static void SetOption(CoreList<AdditionalOption> options, string name, string value)
+    {
+        foreach (AdditionalOption option in options)
+        {
+            if (string.Equals(option.Name.Value, name, StringComparison.OrdinalIgnoreCase))
+            {
+                option.Value.Value = value;
+                return;
+            }
+        }
+
+        options.Add(new AdditionalOption(name, value));
+    }
+
+    private static void RemoveOption(CoreList<AdditionalOption> options, string name)
+    {
+        for (int i = options.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(options[i].Name.Value, name, StringComparison.OrdinalIgnoreCase))
+            {
+                options.RemoveAt(i);
+            }
+        }
+    }
+}

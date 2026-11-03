@@ -1027,3 +1027,1033 @@ internal sealed class UnloadedObjectSceneCapture
                             childRelativeTime,
                             path,
                             visited,
+                            visitedWindows,
+                            sink,
+                            ref blockedScenes);
+                    }
+                }
+            }
+
+            if (hiddenStartTransition)
+            {
+                AddTransitionIncidents(element.Incidents, UnloadedTransitionIncident.Start, sink);
+            }
+
+            if (hiddenEndTransition)
+            {
+                AddTransitionIncidents(element.Incidents, UnloadedTransitionIncident.End, sink);
+            }
+        }
+
+        sink.AddRange(_sceneIncidents);
+        return blockedScenes;
+    }
+
+    private static void EnterEmbeddedAtTime(
+        EmbeddedSceneReference embed,
+        MediaTime childRelativeTime,
+        List<UnloadedObjectSceneCapture> path,
+        Dictionary<(UnloadedObjectSceneCapture Scene, MediaTime RelativeTime, UnloadedIncidentTarget Target), List<VisitedTimeEntry>> visitedTimes,
+        Dictionary<(UnloadedObjectSceneCapture Scene, UnloadedIncidentTarget Target), List<VisitedWindowEntry>> visitedWindows,
+        List<UnloadedIncident> sink,
+        ref HashSet<UnloadedObjectSceneCapture>? blockedScenes)
+    {
+        if (!CanEnter(embed.Scene, path, out bool blockedByCycle))
+        {
+            if (blockedByCycle)
+            {
+                AddBlockedScene(ref blockedScenes, embed.Scene);
+            }
+
+            return;
+        }
+
+        int entryDepth = path.Count;
+        var key = (embed.Scene, childRelativeTime, embed.Target);
+        if (visitedTimes.TryGetValue(key, out List<VisitedTimeEntry>? entries))
+        {
+            foreach (VisitedTimeEntry entry in entries)
+            {
+                if (entry.Depth <= entryDepth && IsBlockedByCovered(entry.BlockedBy, path))
+                {
+                    MergeBlockedConstraints(ref blockedScenes, entry.BlockedBy);
+                    return;
+                }
+            }
+        }
+
+        HashSet<UnloadedObjectSceneCapture>? childBlocked;
+        path.Add(embed.Scene);
+        try
+        {
+            childBlocked = embed.Scene.CollectForTimeInto(
+                childRelativeTime,
+                embed.Target,
+                path,
+                visitedTimes,
+                visitedWindows,
+                sink);
+        }
+        finally
+        {
+            path.RemoveAt(path.Count - 1);
+        }
+
+        BlockedSceneConstraint[]? entryBlockedBy = BuildBlockedConstraints(childBlocked, path);
+        MergeBlockedConstraints(ref blockedScenes, entryBlockedBy);
+        if (entries is null)
+        {
+            entries = [];
+            visitedTimes[key] = entries;
+        }
+        else if (entryBlockedBy is null)
+        {
+            entries.RemoveAll(e => e.Depth >= entryDepth);
+        }
+
+        entries.Add(new VisitedTimeEntry(entryDepth, entryBlockedBy));
+    }
+
+    private HashSet<UnloadedObjectSceneCapture>? CollectForWindowInto(
+        MediaTime windowStart,
+        MediaTime windowEnd,
+        UnloadedIncidentTarget requestedTargets,
+        List<UnloadedObjectSceneCapture> path,
+        Dictionary<(UnloadedObjectSceneCapture Scene, UnloadedIncidentTarget Target), List<VisitedWindowEntry>> visitedWindows,
+        Dictionary<(UnloadedObjectSceneCapture Scene, MediaTime RelativeTime, UnloadedIncidentTarget Target), List<VisitedTimeEntry>> visitedTimes,
+        List<UnloadedIncident> sink)
+    {
+        if (windowEnd <= windowStart)
+        {
+            return null;
+        }
+
+        HashSet<UnloadedObjectSceneCapture>? blockedScenes = null;
+        Dictionary<int, List<TimeRange>>? activeMatteWindows = (requestedTargets & UnloadedIncidentTarget.Graphics) != 0
+            ? MatteGraph?.ResolveActiveMatteWindows(windowStart, windowEnd)
+            : null;
+        foreach (UnloadedElement element in _elements)
+        {
+            UnloadedIncidentTarget activeTargets = element.AllowedTargets & requestedTargets;
+            if (activeTargets != UnloadedIncidentTarget.None)
+            {
+                CollectElementOverWindow(
+                    element,
+                    windowStart,
+                    windowEnd,
+                    activeTargets,
+                    path,
+                    visitedWindows,
+                    visitedTimes,
+                    sink,
+                    ref blockedScenes);
+            }
+
+            if ((requestedTargets & UnloadedIncidentTarget.Graphics) != 0)
+            {
+                if (element.HiddenStartTransitionRegion is { } hiddenStart
+                    && hiddenStart.End > windowStart
+                    && hiddenStart.Start < windowEnd)
+                {
+                    AddTransitionIncidents(element.Incidents, UnloadedTransitionIncident.Start, sink);
+                }
+
+                if (element.HiddenEndTransitionRegion is { } hiddenEnd
+                    && hiddenEnd.End > windowStart
+                    && hiddenEnd.Start < windowEnd)
+                {
+                    AddTransitionIncidents(element.Incidents, UnloadedTransitionIncident.End, sink);
+                }
+            }
+
+            if ((requestedTargets & UnloadedIncidentTarget.Graphics) != 0
+                && element.CanSupplyMatteGraphics
+                && activeMatteWindows?.TryGetValue(element.ZIndex, out List<TimeRange>? layerWindows) == true)
+            {
+                foreach (TimeRange matteWindow in layerWindows)
+                {
+                    CollectElementOverWindow(
+                        element,
+                        matteWindow.Start,
+                        matteWindow.End,
+                        UnloadedIncidentTarget.Graphics,
+                        path,
+                        visitedWindows,
+                        visitedTimes,
+                        sink,
+                        ref blockedScenes);
+                }
+            }
+        }
+
+        sink.AddRange(_sceneIncidents);
+        return blockedScenes;
+    }
+
+    private static void CollectElementOverWindow(
+        UnloadedElement element,
+        MediaTime windowStart,
+        MediaTime windowEnd,
+        UnloadedIncidentTarget activeTargets,
+        List<UnloadedObjectSceneCapture> path,
+        Dictionary<(UnloadedObjectSceneCapture Scene, UnloadedIncidentTarget Target), List<VisitedWindowEntry>> visitedWindows,
+        Dictionary<(UnloadedObjectSceneCapture Scene, MediaTime RelativeTime, UnloadedIncidentTarget Target), List<VisitedTimeEntry>> visitedTimes,
+        List<UnloadedIncident> sink,
+        ref HashSet<UnloadedObjectSceneCapture>? blockedScenes)
+    {
+        if (element.Range.Duration <= MediaTime.Zero)
+        {
+            return;
+        }
+
+        MediaTime activeStart = element.Range.Start > windowStart ? element.Range.Start : windowStart;
+        MediaTime activeEnd = element.Range.End < windowEnd ? element.Range.End : windowEnd;
+        if (activeEnd > activeStart)
+        {
+            AddMatchingIncidents(element.Incidents, activeTargets, sink);
+
+            UnloadedIncidentTarget audioTargets = activeTargets & UnloadedIncidentTarget.Audio;
+            if (audioTargets != UnloadedIncidentTarget.None)
+            {
+                CollectEmbeddedWindow(
+                    element.EmbeddedScenes,
+                    activeStart,
+                    activeEnd,
+                    audioTargets,
+                    path,
+                    visitedWindows,
+                    visitedTimes,
+                    sink,
+                    ref blockedScenes);
+            }
+
+            UnloadedIncidentTarget graphicsTargets = activeTargets & UnloadedIncidentTarget.Graphics;
+            if (graphicsTargets != UnloadedIncidentTarget.None)
+            {
+                if (element.TransitionEndRegion is { } hold)
+                {
+                    MediaTime beforeEnd = activeEnd < hold.Start ? activeEnd : hold.Start;
+                    if (beforeEnd > activeStart)
+                    {
+                        CollectEmbeddedWindow(
+                            element.EmbeddedScenes,
+                            activeStart,
+                            beforeEnd,
+                            graphicsTargets,
+                            path,
+                            visitedWindows,
+                            visitedTimes,
+                            sink,
+                            ref blockedScenes);
+                    }
+
+                    MediaTime afterStart = activeStart > hold.End ? activeStart : hold.End;
+                    if (activeEnd > afterStart)
+                    {
+                        CollectEmbeddedWindow(
+                            element.EmbeddedScenes,
+                            afterStart,
+                            activeEnd,
+                            graphicsTargets,
+                            path,
+                            visitedWindows,
+                            visitedTimes,
+                            sink,
+                            ref blockedScenes);
+                    }
+                }
+                else
+                {
+                    CollectEmbeddedWindow(
+                        element.EmbeddedScenes,
+                        activeStart,
+                        activeEnd,
+                        graphicsTargets,
+                        path,
+                        visitedWindows,
+                        visitedTimes,
+                        sink,
+                        ref blockedScenes);
+                }
+            }
+        }
+
+        if ((activeTargets & UnloadedIncidentTarget.Graphics) != 0)
+        {
+            if (element.TransitionStartRegion is { } trStart
+                && trStart.End > windowStart
+                && trStart.Start < windowEnd)
+            {
+                AddMatchingIncidents(element.Incidents, UnloadedIncidentTarget.Graphics, sink);
+                CollectEmbeddedAtTime(
+                    element.EmbeddedScenes,
+                    element.Range.Start,
+                    UnloadedIncidentTarget.Graphics,
+                    path,
+                    visitedWindows,
+                    visitedTimes,
+                    sink,
+                    ref blockedScenes);
+            }
+
+            if (element.TransitionEndRegion is { } trEnd
+                && trEnd.End > windowStart
+                && trEnd.Start < windowEnd)
+            {
+                AddMatchingIncidents(element.Incidents, UnloadedIncidentTarget.Graphics, sink);
+                CollectEmbeddedAtTime(
+                    element.EmbeddedScenes,
+                    element.LastFrameTime,
+                    UnloadedIncidentTarget.Graphics,
+                    path,
+                    visitedWindows,
+                    visitedTimes,
+                    sink,
+                    ref blockedScenes);
+            }
+        }
+    }
+
+    private static void CollectEmbeddedAtTime(
+        EmbeddedSceneReference[] embeddedScenes,
+        MediaTime evalTime,
+        UnloadedIncidentTarget activeTargets,
+        List<UnloadedObjectSceneCapture> path,
+        Dictionary<(UnloadedObjectSceneCapture Scene, UnloadedIncidentTarget Target), List<VisitedWindowEntry>> visitedWindows,
+        Dictionary<(UnloadedObjectSceneCapture Scene, MediaTime RelativeTime, UnloadedIncidentTarget Target), List<VisitedTimeEntry>> visitedTimes,
+        List<UnloadedIncident> sink,
+        ref HashSet<UnloadedObjectSceneCapture>? blockedScenes)
+    {
+        foreach (EmbeddedSceneReference embed in embeddedScenes)
+        {
+            if ((embed.Target & activeTargets) == UnloadedIncidentTarget.None)
+            {
+                continue;
+            }
+
+            if (embed.DynamicTiming)
+            {
+                (MediaTime dynamicStart, MediaTime dynamicEnd) = embed.Scene.CapturedWindow();
+                if (dynamicEnd > dynamicStart)
+                {
+                    EnterEmbeddedWindow(
+                        embed,
+                        dynamicStart,
+                        dynamicEnd,
+                        path,
+                        visitedWindows,
+                        visitedTimes,
+                        sink,
+                        ref blockedScenes);
+                }
+                continue;
+            }
+
+            if (!TryMapRelativeTime(
+                    evalTime,
+                    embed.OwnerStart,
+                    embed.OffsetPosition,
+                    out MediaTime childRelativeTime))
+            {
+                continue;
+            }
+
+            EnterEmbeddedAtTime(
+                embed,
+                childRelativeTime,
+                path,
+                visitedTimes,
+                visitedWindows,
+                sink,
+                ref blockedScenes);
+        }
+    }
+
+    private static void CollectEmbeddedWindow(
+        EmbeddedSceneReference[] embeddedScenes,
+        MediaTime activeStart,
+        MediaTime activeEnd,
+        UnloadedIncidentTarget activeTargets,
+        List<UnloadedObjectSceneCapture> path,
+        Dictionary<(UnloadedObjectSceneCapture Scene, UnloadedIncidentTarget Target), List<VisitedWindowEntry>> visitedWindows,
+        Dictionary<(UnloadedObjectSceneCapture Scene, MediaTime RelativeTime, UnloadedIncidentTarget Target), List<VisitedTimeEntry>> visitedTimes,
+        List<UnloadedIncident> sink,
+        ref HashSet<UnloadedObjectSceneCapture>? blockedScenes)
+    {
+        foreach (EmbeddedSceneReference embed in embeddedScenes)
+        {
+            if ((embed.Target & activeTargets) == UnloadedIncidentTarget.None)
+            {
+                continue;
+            }
+
+            if (embed.DynamicTiming)
+            {
+                (MediaTime dynamicStart, MediaTime dynamicEnd) = embed.Scene.CapturedWindow();
+                if (dynamicEnd > dynamicStart)
+                {
+                    EnterEmbeddedWindow(
+                        embed,
+                        dynamicStart,
+                        dynamicEnd,
+                        path,
+                        visitedWindows,
+                        visitedTimes,
+                        sink,
+                        ref blockedScenes);
+                }
+                continue;
+            }
+
+            if (!TryMapWindow(embed, activeStart, activeEnd, out MediaTime childStart, out MediaTime childEnd))
+            {
+                continue;
+            }
+
+            EnterEmbeddedWindow(
+                embed,
+                childStart,
+                childEnd,
+                path,
+                visitedWindows,
+                visitedTimes,
+                sink,
+                ref blockedScenes);
+        }
+    }
+
+    private static void EnterEmbeddedWindow(
+        EmbeddedSceneReference embed,
+        MediaTime childStart,
+        MediaTime childEnd,
+        List<UnloadedObjectSceneCapture> path,
+        Dictionary<(UnloadedObjectSceneCapture Scene, UnloadedIncidentTarget Target), List<VisitedWindowEntry>> visitedWindows,
+        Dictionary<(UnloadedObjectSceneCapture Scene, MediaTime RelativeTime, UnloadedIncidentTarget Target), List<VisitedTimeEntry>> visitedTimes,
+        List<UnloadedIncident> sink,
+        ref HashSet<UnloadedObjectSceneCapture>? blockedScenes)
+    {
+        if (!CanEnter(embed.Scene, path, out bool blockedByCycle))
+        {
+            if (blockedByCycle)
+            {
+                AddBlockedScene(ref blockedScenes, embed.Scene);
+            }
+
+            return;
+        }
+
+        int entryDepth = path.Count;
+        var key = (embed.Scene, embed.Target);
+        if (visitedWindows.TryGetValue(key, out List<VisitedWindowEntry>? ranges))
+        {
+            foreach (VisitedWindowEntry range in ranges)
+            {
+                if (range.Start <= childStart
+                    && range.End >= childEnd
+                    && range.Depth <= entryDepth
+                    && IsBlockedByCovered(range.BlockedBy, path))
+                {
+                    MergeBlockedConstraints(ref blockedScenes, range.BlockedBy);
+                    return;
+                }
+            }
+        }
+
+        HashSet<UnloadedObjectSceneCapture>? childBlocked;
+        path.Add(embed.Scene);
+        try
+        {
+            childBlocked = embed.Scene.CollectForWindowInto(
+                childStart,
+                childEnd,
+                embed.Target,
+                path,
+                visitedWindows,
+                visitedTimes,
+                sink);
+        }
+        finally
+        {
+            path.RemoveAt(path.Count - 1);
+        }
+
+        BlockedSceneConstraint[]? entryBlockedBy = BuildBlockedConstraints(childBlocked, path);
+        MergeBlockedConstraints(ref blockedScenes, entryBlockedBy);
+        if (ranges is null)
+        {
+            ranges = [];
+            visitedWindows[key] = ranges;
+        }
+        else if (entryBlockedBy is null)
+        {
+            ranges.RemoveAll(r => r.Start >= childStart && r.End <= childEnd && r.Depth >= entryDepth);
+        }
+
+        ranges.Add(new VisitedWindowEntry(childStart, childEnd, entryDepth, entryBlockedBy));
+    }
+
+    private static bool TryFromSeconds(double seconds, out MediaTime result)
+    {
+        if (!double.IsFinite(seconds))
+        {
+            result = default;
+            return false;
+        }
+
+        double flicks = Math.Round(seconds * MediaTime.FlicksPerSecond, MidpointRounding.AwayFromZero);
+        if (flicks < long.MinValue || flicks >= 9_223_372_036_854_775_808d)
+        {
+            result = default;
+            return false;
+        }
+
+        result = new MediaTime((long)flicks);
+        return true;
+    }
+
+    private static bool TryMapRelativeTime(
+        MediaTime evalTime,
+        MediaTime ownerStart,
+        MediaTime offset,
+        out MediaTime result)
+    {
+        Int128 flicks = (Int128)evalTime.Flicks - ownerStart.Flicks + offset.Flicks;
+        if (flicks < long.MinValue || flicks > long.MaxValue)
+        {
+            result = default;
+            return false;
+        }
+
+        result = new MediaTime((long)flicks);
+        return true;
+    }
+
+    private static bool TryMapWindow(
+        EmbeddedSceneReference embed,
+        MediaTime activeStart,
+        MediaTime activeEnd,
+        out MediaTime childStart,
+        out MediaTime childEnd)
+    {
+        if (embed.SpeedRatio == 1.0)
+        {
+            Int128 sceneStartFlicks = embed.Scene.SceneStart.Flicks;
+            Int128 startFlicks = sceneStartFlicks + ((Int128)activeStart.Flicks - embed.OwnerStart.Flicks) + embed.OffsetPosition.Flicks;
+            Int128 endFlicks = sceneStartFlicks + ((Int128)activeEnd.Flicks - embed.OwnerStart.Flicks) + embed.OffsetPosition.Flicks;
+            if (embed.ClampToDuration)
+            {
+                Int128 sceneEndFlicks = sceneStartFlicks + embed.Scene.SceneDuration.Flicks;
+                if (startFlicks < sceneStartFlicks)
+                {
+                    startFlicks = sceneStartFlicks;
+                }
+
+                if (endFlicks > sceneEndFlicks)
+                {
+                    endFlicks = sceneEndFlicks;
+                }
+            }
+
+            if (endFlicks <= startFlicks || startFlicks < long.MinValue || endFlicks > long.MaxValue)
+            {
+                childStart = default;
+                childEnd = default;
+                return false;
+            }
+
+            childStart = new MediaTime((long)startFlicks);
+            childEnd = new MediaTime((long)endFlicks);
+            return true;
+        }
+
+        double sceneStartSec = embed.Scene.SceneStart.ToSeconds();
+        double localStartSec = ((double)((Int128)activeStart.Flicks - embed.OwnerStart.Flicks)) / MediaTime.FlicksPerSecond;
+        double localEndSec = ((double)((Int128)activeEnd.Flicks - embed.OwnerStart.Flicks)) / MediaTime.FlicksPerSecond;
+        double offsetSec = embed.OffsetPosition.ToSeconds();
+        double childStartSec = sceneStartSec + localStartSec * embed.SpeedRatio + offsetSec;
+        double childEndSec = sceneStartSec + localEndSec * embed.SpeedRatio + offsetSec;
+        if (embed.ClampToDuration)
+        {
+            double sceneEndSec = sceneStartSec + embed.Scene.SceneDuration.ToSeconds();
+            if (childStartSec < sceneStartSec)
+            {
+                childStartSec = sceneStartSec;
+            }
+
+            if (childEndSec > sceneEndSec)
+            {
+                childEndSec = sceneEndSec;
+            }
+        }
+
+        if (!double.IsFinite(childStartSec)
+            || !double.IsFinite(childEndSec)
+            || childEndSec <= childStartSec
+            || !TryFromSeconds(childStartSec, out childStart)
+            || !TryFromSeconds(childEndSec, out childEnd)
+            || childEnd <= childStart)
+        {
+            childStart = default;
+            childEnd = default;
+            return false;
+        }
+
+        return true;
+    }
+
+    private static void AddMatchingIncidents(
+        UnloadedIncident[] incidents,
+        UnloadedIncidentTarget activeTargets,
+        List<UnloadedIncident> sink)
+    {
+        foreach (UnloadedIncident incident in incidents)
+        {
+            if ((incident.Target & activeTargets) != UnloadedIncidentTarget.None)
+            {
+                sink.Add(incident);
+            }
+        }
+    }
+
+    private static void AddTransitionIncidents(
+        UnloadedIncident[] incidents,
+        UnloadedTransitionIncident side,
+        List<UnloadedIncident> sink)
+    {
+        foreach (UnloadedIncident incident in incidents)
+        {
+            if ((incident.Transition & side) != UnloadedTransitionIncident.None
+                && (incident.Target & UnloadedIncidentTarget.Graphics) != UnloadedIncidentTarget.None)
+            {
+                sink.Add(incident);
+            }
+        }
+    }
+
+    private static IReadOnlyList<RecoveryIncident> SelectDistinct(List<UnloadedIncident> incidents)
+    {
+        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var result = new List<RecoveryIncident>(incidents.Count);
+        foreach (UnloadedIncident incident in incidents)
+        {
+            if (seen.Add(incident.Source))
+            {
+                result.Add(incident.Incident);
+            }
+        }
+
+        return result;
+    }
+}
+
+internal sealed record UnloadedIncident(
+    RecoveryIncident Incident,
+    object Source,
+    UnloadedIncidentTarget Target)
+{
+    public UnloadedTransitionIncident Transition { get; init; }
+}
+
+[Flags]
+internal enum UnloadedTransitionIncident
+{
+    None = 0,
+    Start = 1,
+    End = 2,
+    Both = Start | End,
+}
+
+internal sealed record EmbeddedSceneReference(
+    UnloadedIncidentTarget Target,
+    MediaTime OwnerStart,
+    MediaTime OffsetPosition,
+    double SpeedRatio,
+    bool ClampToDuration,
+    bool DynamicTiming,
+    UnloadedObjectSceneCapture Scene);
+
+internal sealed record MatteClipInfo(
+    int ZIndex,
+    TimeRange Range,
+    TimeRange? TransitionStartRegion,
+    TimeRange? TransitionEndRegion)
+{
+    public bool CoversTime(MediaTime time)
+        => Range.Contains(time)
+            || TransitionStartRegion?.Contains(time) == true
+            || TransitionEndRegion?.Contains(time) == true;
+}
+
+internal sealed record MatteConsumerInfo(
+    int ZIndex,
+    TimeRange Range,
+    TimeRange? TransitionStartRegion,
+    TimeRange? TransitionEndRegion,
+    bool VisibleInOutput,
+    bool SkippedBySolo,
+    MatteSourceKind SourceKind,
+    int? SourceZIndex)
+{
+    public bool IsActiveAt(MediaTime time)
+        => Range.Contains(time)
+            || TransitionStartRegion?.Contains(time) == true
+            || TransitionEndRegion?.Contains(time) == true;
+}
+
+internal sealed class CapturedMatteGraph(
+    IReadOnlyList<MatteClipInfo> clips,
+    IReadOnlyList<MatteConsumerInfo> consumers)
+{
+    public HashSet<int>? ResolveActiveMatteLayersAt(MediaTime time)
+    {
+        Queue<MatteConsumerInfo>? queue = null;
+        foreach (MatteConsumerInfo consumer in consumers)
+        {
+            if (consumer.VisibleInOutput && !consumer.SkippedBySolo && consumer.IsActiveAt(time))
+            {
+                queue ??= new Queue<MatteConsumerInfo>();
+                queue.Enqueue(consumer);
+            }
+        }
+
+        if (queue is null)
+        {
+            return null;
+        }
+
+        var activeLayers = new HashSet<int>();
+        var visitedConsumers = new HashSet<MatteConsumerInfo>(ReferenceEqualityComparer.Instance);
+        while (queue.TryDequeue(out MatteConsumerInfo? consumer))
+        {
+            if (!visitedConsumers.Add(consumer))
+            {
+                continue;
+            }
+
+            int? targetZ = consumer.SourceKind switch
+            {
+                MatteSourceKind.Layer => consumer.SourceZIndex,
+                MatteSourceKind.Above => FindNearestLayer(consumer.ZIndex, time, above: true),
+                MatteSourceKind.Below => FindNearestLayer(consumer.ZIndex, time, above: false),
+                _ => null,
+            };
+            if (targetZ is { } z && activeLayers.Add(z))
+            {
+                foreach (MatteConsumerInfo chained in consumers)
+                {
+                    if (chained.ZIndex == z && chained.IsActiveAt(time))
+                    {
+                        queue.Enqueue(chained);
+                    }
+                }
+            }
+        }
+
+        return activeLayers.Count > 0 ? activeLayers : null;
+    }
+
+    private readonly record struct MatteSweepEvent(
+        MediaTime Time,
+        bool IsStart,
+        int? ClipZIndex,
+        MatteConsumerInfo? Consumer);
+
+    public Dictionary<int, List<TimeRange>>? ResolveActiveMatteWindows(MediaTime windowStart, MediaTime windowEnd)
+    {
+        if (windowEnd <= windowStart)
+        {
+            return null;
+        }
+
+        var events = new List<MatteSweepEvent>((clips.Count + consumers.Count) * 2);
+        foreach (MatteClipInfo clip in clips)
+        {
+            AddClipEvents(events, clip.ZIndex, clip.Range, windowStart, windowEnd);
+            AddClipEvents(events, clip.ZIndex, clip.TransitionStartRegion, windowStart, windowEnd);
+            AddClipEvents(events, clip.ZIndex, clip.TransitionEndRegion, windowStart, windowEnd);
+        }
+
+        foreach (MatteConsumerInfo consumer in consumers)
+        {
+            AddConsumerEvents(events, consumer, consumer.Range, windowStart, windowEnd);
+            AddConsumerEvents(events, consumer, consumer.TransitionStartRegion, windowStart, windowEnd);
+            AddConsumerEvents(events, consumer, consumer.TransitionEndRegion, windowStart, windowEnd);
+        }
+
+        if (events.Count == 0)
+        {
+            return null;
+        }
+
+        events.Sort(static (a, b) => a.Time.CompareTo(b.Time));
+
+        var layerRefCounts = new Dictionary<int, int>();
+        var activeClipLayers = new SortedSet<int>();
+        var consumerRefCounts = new Dictionary<MatteConsumerInfo, int>(ReferenceEqualityComparer.Instance);
+        var activeRootConsumers = new HashSet<MatteConsumerInfo>(ReferenceEqualityComparer.Instance);
+        var activeConsumersByLayer = new Dictionary<int, HashSet<MatteConsumerInfo>>();
+        var queue = new Queue<MatteConsumerInfo>();
+        var activeMatteLayers = new HashSet<int>();
+        var visitedConsumers = new HashSet<MatteConsumerInfo>(ReferenceEqualityComparer.Instance);
+
+        Dictionary<int, List<TimeRange>>? windows = null;
+        int i = 0;
+        while (i < events.Count)
+        {
+            MediaTime t = events[i].Time;
+            if (t >= windowEnd)
+            {
+                break;
+            }
+
+            while (i < events.Count && events[i].Time == t)
+            {
+                MatteSweepEvent ev = events[i++];
+                if (ev.ClipZIndex is { } clipZ)
+                {
+                    if (ev.IsStart)
+                    {
+                        int count = layerRefCounts.GetValueOrDefault(clipZ) + 1;
+                        layerRefCounts[clipZ] = count;
+                        if (count == 1)
+                        {
+                            activeClipLayers.Add(clipZ);
+                        }
+                    }
+                    else
+                    {
+                        int count = layerRefCounts[clipZ] - 1;
+                        if (count == 0)
+                        {
+                            layerRefCounts.Remove(clipZ);
+                            activeClipLayers.Remove(clipZ);
+                        }
+                        else
+                        {
+                            layerRefCounts[clipZ] = count;
+                        }
+                    }
+                }
+                else if (ev.Consumer is { } consumer)
+                {
+                    if (ev.IsStart)
+                    {
+                        int count = consumerRefCounts.GetValueOrDefault(consumer) + 1;
+                        consumerRefCounts[consumer] = count;
+                        if (count == 1)
+                        {
+                            if (!activeConsumersByLayer.TryGetValue(consumer.ZIndex, out HashSet<MatteConsumerInfo>? byLayer))
+                            {
+                                byLayer = new HashSet<MatteConsumerInfo>(ReferenceEqualityComparer.Instance);
+                                activeConsumersByLayer[consumer.ZIndex] = byLayer;
+                            }
+
+                            byLayer.Add(consumer);
+                            if (consumer.VisibleInOutput && !consumer.SkippedBySolo)
+                            {
+                                activeRootConsumers.Add(consumer);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        int count = consumerRefCounts[consumer] - 1;
+                        if (count == 0)
+                        {
+                            consumerRefCounts.Remove(consumer);
+                            activeRootConsumers.Remove(consumer);
+                            if (activeConsumersByLayer.TryGetValue(consumer.ZIndex, out HashSet<MatteConsumerInfo>? byLayer))
+                            {
+                                byLayer.Remove(consumer);
+                                if (byLayer.Count == 0)
+                                {
+                                    activeConsumersByLayer.Remove(consumer.ZIndex);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            consumerRefCounts[consumer] = count;
+                        }
+                    }
+                }
+            }
+
+            MediaTime nextT = i < events.Count && events[i].Time < windowEnd ? events[i].Time : windowEnd;
+            if (nextT <= t || activeRootConsumers.Count == 0)
+            {
+                continue;
+            }
+
+            queue.Clear();
+            activeMatteLayers.Clear();
+            visitedConsumers.Clear();
+            foreach (MatteConsumerInfo root in activeRootConsumers)
+            {
+                queue.Enqueue(root);
+            }
+
+            while (queue.TryDequeue(out MatteConsumerInfo? consumer))
+            {
+                if (!visitedConsumers.Add(consumer))
+                {
+                    continue;
+                }
+
+                int? targetZ = consumer.SourceKind switch
+                {
+                    MatteSourceKind.Layer => consumer.SourceZIndex,
+                    MatteSourceKind.Above => FindNearestActiveLayer(activeClipLayers, consumer.ZIndex, above: true),
+                    MatteSourceKind.Below => FindNearestActiveLayer(activeClipLayers, consumer.ZIndex, above: false),
+                    _ => null,
+                };
+                if (targetZ is { } z
+                    && activeMatteLayers.Add(z)
+                    && activeConsumersByLayer.TryGetValue(z, out HashSet<MatteConsumerInfo>? chainedSet))
+                {
+                    foreach (MatteConsumerInfo chained in chainedSet)
+                    {
+                        queue.Enqueue(chained);
+                    }
+                }
+            }
+
+            if (activeMatteLayers.Count == 0)
+            {
+                continue;
+            }
+
+            windows ??= [];
+            foreach (int z in activeMatteLayers)
+            {
+                if (!windows.TryGetValue(z, out List<TimeRange>? list))
+                {
+                    list = [];
+                    windows[z] = list;
+                }
+
+                if (list.Count > 0 && list[^1].End == t)
+                {
+                    list[^1] = TimeRange.FromRange(list[^1].Start, nextT);
+                }
+                else
+                {
+                    list.Add(TimeRange.FromRange(t, nextT));
+                }
+            }
+        }
+
+        return windows;
+    }
+
+    private int? FindNearestLayer(int consumerZ, MediaTime time, bool above)
+    {
+        int? nearest = null;
+        foreach (MatteClipInfo clip in clips)
+        {
+            bool closer = above
+                ? clip.ZIndex < consumerZ && (nearest is null || clip.ZIndex > nearest)
+                : clip.ZIndex > consumerZ && (nearest is null || clip.ZIndex < nearest);
+            if (closer && clip.CoversTime(time))
+            {
+                nearest = clip.ZIndex;
+            }
+        }
+
+        return nearest;
+    }
+
+    private static int? FindNearestActiveLayer(SortedSet<int> activeClipLayers, int consumerZ, bool above)
+    {
+        if (activeClipLayers.Count == 0)
+        {
+            return null;
+        }
+
+        if (above)
+        {
+            if (consumerZ == int.MinValue)
+            {
+                return null;
+            }
+
+            foreach (int z in activeClipLayers.GetViewBetween(int.MinValue, consumerZ - 1).Reverse())
+            {
+                return z;
+            }
+
+            return null;
+        }
+
+        if (consumerZ == int.MaxValue)
+        {
+            return null;
+        }
+
+        foreach (int z in activeClipLayers.GetViewBetween(consumerZ + 1, int.MaxValue))
+        {
+            return z;
+        }
+
+        return null;
+    }
+
+    private static void AddClipEvents(
+        List<MatteSweepEvent> events,
+        int zIndex,
+        TimeRange? range,
+        MediaTime windowStart,
+        MediaTime windowEnd)
+    {
+        if (range is not { } r)
+        {
+            return;
+        }
+
+        MediaTime clampedStart = r.Start > windowStart ? r.Start : windowStart;
+        MediaTime clampedEnd = r.End < windowEnd ? r.End : windowEnd;
+        if (clampedEnd <= clampedStart)
+        {
+            return;
+        }
+
+        events.Add(new MatteSweepEvent(clampedStart, IsStart: true, zIndex, Consumer: null));
+        events.Add(new MatteSweepEvent(clampedEnd, IsStart: false, zIndex, Consumer: null));
+    }
+
+    private static void AddConsumerEvents(
+        List<MatteSweepEvent> events,
+        MatteConsumerInfo consumer,
+        TimeRange? range,
+        MediaTime windowStart,
+        MediaTime windowEnd)
+    {
+        if (range is not { } r)
+        {
+            return;
+        }
+
+        MediaTime clampedStart = r.Start > windowStart ? r.Start : windowStart;
+        MediaTime clampedEnd = r.End < windowEnd ? r.End : windowEnd;
+        if (clampedEnd <= clampedStart)
+        {
+            return;
+        }
+
+        events.Add(new MatteSweepEvent(clampedStart, IsStart: true, ClipZIndex: null, consumer));
+        events.Add(new MatteSweepEvent(clampedEnd, IsStart: false, ClipZIndex: null, consumer));
+    }
+}
+
+internal sealed record UnloadedElement(
+    TimeRange Range,
+    UnloadedIncidentTarget AllowedTargets,
+    UnloadedIncident[] Incidents,
+    EmbeddedSceneReference[] EmbeddedScenes,
+    TimeRange? TransitionStartRegion = null,
+    TimeRange? TransitionEndRegion = null,
+    MediaTime LastFrameTime = default,
+    int ZIndex = 0,
+    bool CanSupplyMatteGraphics = false,
+    TimeRange? HiddenStartTransitionRegion = null,
+    TimeRange? HiddenEndTransitionRegion = null);
