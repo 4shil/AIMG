@@ -244,3 +244,250 @@ internal static class AgentTurnTime
         var culture = CultureInfo.CurrentCulture;
         if (seconds >= 3600)
             return string.Format(culture, AgentStrings.TurnDurationHours, seconds / 3600, seconds / 60 % 60, seconds % 60);
+        if (seconds >= 60)
+            return string.Format(culture, AgentStrings.TurnDurationMinutes, seconds / 60, seconds % 60);
+        return string.Format(culture, AgentStrings.TurnDuration, fractionalSeconds ? elapsed / 1000d : seconds);
+    }
+}
+
+internal sealed class AgentModelChangeItem(AgentThreadModelChanged entry) : AgentTimelineItemViewModel(entry.TurnId)
+{
+    public AgentThreadModelChanged Entry { get; } = entry;
+}
+
+internal sealed class AgentProviderChangeItem(AgentThreadProviderChanged entry) : AgentTimelineItemViewModel(entry.TurnId)
+{
+    public AgentThreadProviderChanged Entry { get; } = entry;
+}
+
+internal sealed class AgentTimelineDividerItem(Guid? turnId, string text, Icon icon) : AgentTimelineItemViewModel(turnId)
+{
+    public string Text { get; } = text;
+    public Icon Icon { get; } = icon;
+}
+
+internal sealed class AgentTurnWorkItem(AgentTurnStatsItem header, bool expanded, Action<bool> setExpanded)
+    : AgentTimelineItemViewModel(header.TurnId)
+{
+    private bool _wasRunning = header.IsRunning;
+
+    public AgentTurnStatsItem Header { get; } = header;
+    public ObservableCollection<AgentTimelineItemViewModel> Entries { get; } = [];
+    public bool IsExpanded
+    {
+        get;
+        set
+        {
+            if (Set(ref field, value))
+                setExpanded(value);
+        }
+    } = expanded;
+
+    internal void SyncRunningState(bool manuallyExpanded)
+    {
+        if (Header.IsRunning)
+        {
+            _wasRunning = true;
+            return;
+        }
+        if (!_wasRunning)
+            return;
+        _wasRunning = false;
+        if (IsExpanded != manuallyExpanded)
+            IsExpanded = manuallyExpanded;
+    }
+}
+
+// Says at the end of the timeline what the agent is doing, from the moment a message is sent until its turn ends, unless a row
+// in sight says it already.
+internal sealed class AgentLiveStatusItem() : AgentTimelineItemViewModel(null)
+{
+    public AgentLiveStatus? Status { get; private set => Set(ref field, value); }
+
+    // Another activity is another status. Time that goes by in the same one only changes what it says.
+    public void Update(AgentThreadTimeline transcript)
+    {
+        if (Status is { } status && Equals(status.Activity, transcript.Activity))
+            status.Text = transcript.LiveStatus;
+        else
+            Status = new AgentLiveStatus(transcript.Activity, transcript.LiveStatusIcon, transcript.LiveStatus);
+    }
+
+    public void Clear() => Status = null;
+}
+
+internal sealed class AgentLiveStatus(object activity, Icon icon, string text) : AgentBindable
+{
+    public object Activity { get; } = activity;
+    public Icon Icon { get; } = icon;
+    public string Text { get; set => Set(ref field, value); } = text;
+}
+
+internal sealed class AgentPlanItem(AgentPlanUpdated entry) : AgentTimelineItemViewModel(entry.TurnId)
+{
+    public IReadOnlyList<AgentPlanRow> Steps => Entry.Steps.Select(step => new AgentPlanRow(step.Text, step.Status)).ToArray();
+    public string? Explanation => Entry.Explanation;
+    public string Progress => $"{Entry.Steps.Count(step => step.Status == AgentPlanStepStatus.Completed)}/{Entry.Steps.Count}";
+
+    public AgentPlanUpdated Entry
+    {
+        get;
+        set
+        {
+            field = value;
+            Notify(nameof(Steps), nameof(Explanation), nameof(Progress));
+        }
+    } = entry;
+}
+
+internal sealed record AgentPlanRow(string Text, AgentPlanStepStatus Status)
+{
+    public bool IsCompleted => Status == AgentPlanStepStatus.Completed;
+    public bool IsInProgress => Status == AgentPlanStepStatus.InProgress;
+    public Icon StatusIcon => Status switch
+    {
+        AgentPlanStepStatus.Completed => Icon.CheckmarkCircle,
+        AgentPlanStepStatus.InProgress => Icon.CircleHalfFill,
+        _ => Icon.Circle
+    };
+    public string StatusText => Status switch
+    {
+        AgentPlanStepStatus.Completed => AgentStrings.Completed,
+        AgentPlanStepStatus.InProgress => AgentStrings.Running,
+        _ => AgentStrings.Pending
+    };
+}
+
+internal sealed class AgentNoticeItem(Guid? turnId, string message, FAInfoBarSeverity severity) : AgentTimelineItemViewModel(turnId)
+{
+    public string Message { get; } = message;
+    public FAInfoBarSeverity Severity { get; } = severity;
+    public string DisplayMessage => Severity == FAInfoBarSeverity.Error ? AgentStrings.TurnFailed : Message;
+    public Icon StatusIcon => Severity is FAInfoBarSeverity.Error or FAInfoBarSeverity.Warning ? Icon.Warning : Icon.Info;
+}
+
+internal sealed class AgentHistoryRecordItem(AgentTurnHistoryRecorded entry) : AgentTimelineItemViewModel(entry.TurnId)
+{
+    public AgentTurnHistoryRecorded Entry { get; } = entry;
+}
+
+// Asks what becomes of the scene when a conversation goes back to before turns that edited it.
+internal sealed class AgentGoBackMenu(
+    AgentTurnEdits edits, string revertLabel, string keepLabel, Icon keepIcon, bool tellsCount, Func<bool, Task> go)
+{
+    public string RevertLabel { get; } = revertLabel;
+    public bool CanRevert => edits.Obstacle is null;
+    // Why the scene cannot go back, or how much goes back with it.
+    public string? RevertDetail => edits.Obstacle ?? (tellsCount
+        ? string.Format(CultureInfo.CurrentCulture, AgentStrings.TurnEditsToUndo, edits.TurnCount, edits.TransactionCount) : null);
+    public string KeepLabel { get; } = keepLabel;
+    public Icon KeepIcon { get; } = keepIcon;
+
+    public Task RevertAsync() => go(true);
+    public Task KeepAsync() => go(false);
+}
+
+// What an AgentHistoryItem asks of its tab.
+internal sealed record AgentTurnHistoryActions(
+    Func<AgentHistoryItem, Task> Revert, Action<VersionChangeTarget> Open, Func<Guid, PixelSize?> FindFrameSize,
+    Func<Guid, Task<AgentTurnFrames?>> RenderAsync);
+
+internal sealed class AgentHistoryItem(AgentTurnHistoryRecorded entry, string? scene, AgentTurnHistoryActions actions)
+    : AgentTimelineItemViewModel(entry.TurnId), IDisposable
+{
+    private bool _wasExpanded;
+
+    public AgentTurnHistoryRecorded Entry => entry;
+    public int TransactionCount => entry.TransactionCount;
+    // Whether it is known of every scene what the edits came to. An earlier version did not record that.
+    private bool IsDescribed => entry.Scenes is { Count: > 0 } scenes && scenes.All(edits => edits.ChangeCount.HasValue);
+    // By element, what the edits came to, or else the names of the edits.
+    public IReadOnlyList<AgentTurnChangeRow> Rows => field ??= IsDescribed ? AgentTurnChangeRow.Create(entry.Scenes, scene, actions.Open) : [];
+    public IReadOnlyList<string> Changes => IsDescribed ? [] : entry.Changes ?? [];
+    public bool HasChanges => Rows.Count > 0 || Changes.Count > 0;
+    // Null until the row is opened, and where there are none.
+    public AgentTurnPictures? Pictures { get; private set => Set(ref field, value); }
+    internal Task PicturesShown { get; private set; } = Task.CompletedTask;
+
+    public bool IsExpanded
+    {
+        get;
+        set
+        {
+            if (Set(ref field, value) && value && !_wasExpanded)
+            {
+                _wasExpanded = true;
+                PicturesShown = ShowPicturesAsync();
+            }
+        }
+    }
+
+    private int ElementCount => entry.Scenes?.Sum(edits => edits.ElementCount ?? 0) ?? 0;
+    private int ChangeCount => entry.Scenes?.Sum(edits => edits.ChangeCount ?? 0) ?? 0;
+    private int MoreCount => Rows.Count > 0
+        ? ChangeCount - Rows.Sum(row => row switch { AgentChangeRow change => change.Count, AgentChangedElementRow { HasBadge: true } => 1, _ => 0 })
+        : TransactionCount - Changes.Count;
+    public bool HasMoreChanges => HasChanges && MoreCount > 0;
+    public string MoreChanges => string.Format(CultureInfo.CurrentCulture, AgentStrings.MoreHistoryChanges, MoreCount);
+
+    public string Summary
+    {
+        get
+        {
+            var culture = CultureInfo.CurrentCulture;
+            // Names the scenes when the turn edited one other than the tab's.
+            var others = entry.Scenes is { Count: > 0 } scenes && (scenes.Count > 1 || scenes[0].Scene != scene) ? scenes : null;
+            if (IsDescribed && ElementCount > 0)
+            {
+                return others is null ? string.Format(culture, AgentStrings.TurnChangeCount, ElementCount, ChangeCount)
+                    : string.Format(culture, AgentStrings.TurnChangeCountByScene, ElementCount, ChangeCount,
+                        string.Join(AgentStrings.SceneListSeparator, others.Select(edits => edits.Scene)));
+            }
+            return others is null ? string.Format(culture, AgentStrings.TurnEditCount, TransactionCount)
+                : string.Format(culture, AgentStrings.TurnEditCountByScene, TransactionCount,
+                    string.Join(AgentStrings.SceneListSeparator, others.Select(edits =>
+                        string.Format(culture, AgentStrings.SceneEditCount, edits.Scene, edits.TransactionCount))));
+        }
+    }
+    public string DisplayText => Result ?? Summary;
+    public bool CanRevert
+    {
+        get;
+        set => Set(ref field, value);
+    }
+
+    public string? Result
+    {
+        get;
+        set
+        {
+            if (Set(ref field, value))
+                Notify(nameof(DisplayText));
+        }
+    }
+
+    public Task RevertAsync() => actions.Revert(this);
+
+    private async Task ShowPicturesAsync()
+    {
+        if (TurnId is not { } turnId || actions.FindFrameSize(turnId) is not { } size)
+            return;
+        var pictures = new AgentTurnPictures(size);
+        Pictures = pictures;
+        var frames = await actions.RenderAsync(turnId);
+        // It can have left the thread meanwhile.
+        if (Pictures != pictures)
+            return;
+        if (frames is null)
+            Pictures = null;
+        else
+            pictures.Show(frames);
+    }
+
+    public void Dispose()
+    {
+        var pictures = Pictures;
+        Pictures = null;
+        pictures?.Dispose();
+    }
+}

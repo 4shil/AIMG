@@ -493,3 +493,498 @@ internal sealed class AgentComposerMarkdownDocument
 
             var lines = new List<(int Start, int Length)>(fenced.Lines.Count);
             for (int i = 0; i < fenced.Lines.Count; i++)
+            {
+                StringLine line = fenced.Lines.Lines[i];
+                int start = line.Slice.Start;
+                int end = Math.Min(line.Slice.End + 1, text.Length);
+                if (start > end || start < 0)
+                    continue;
+
+                Mark(start, end, AgentComposerStyle.CodeBlock);
+                lines.Add((start, end - start));
+                AddHanging(LineStart(start), SkipSpaces(start, end));
+            }
+
+            if (!string.IsNullOrWhiteSpace(fenced.Info) && lines.Count > 0)
+                _codeSections.Add(new AgentComposerCodeSection(fenced.Info.Trim(), lines));
+
+            _blocks.Add(new AgentComposerBlock(AgentComposerBlockKind.Code, openStart, blockEnd));
+        }
+
+        // The fence characters keep the code font while they show, like the code they enclose.
+        private void MarkFencePrefix(int start, int end) => Mark(start, end, AgentComposerStyle.CodeBlock);
+
+        private void VisitIndentedCode(CodeBlock code)
+        {
+            if (code.Lines.Count == 0)
+                return;
+
+            // The card starts at the code itself, after any quote or list prefix on its first line.
+            int first = code.Lines.Lines[0].Slice.Start;
+            int lastLine = code.Lines.Lines[code.Lines.Count - 1].Slice.Start;
+            for (int i = 0; i < code.Lines.Count; i++)
+            {
+                StringLine line = code.Lines.Lines[i];
+                int start = line.Slice.Start;
+                int end = Math.Min(line.Slice.End + 1, text.Length);
+                if (start > end || start < 0)
+                    continue;
+
+                Mark(start, end, AgentComposerStyle.CodeBlock);
+                AddHanging(LineStart(start), SkipSpaces(start, end));
+            }
+
+            _blocks.Add(new AgentComposerBlock(AgentComposerBlockKind.Code, first, LineEnd(lastLine)));
+        }
+
+        private void VisitTable(Table table)
+        {
+            int start = table.Span.Start;
+            int end = Math.Min(table.Span.End + 1, text.Length);
+            while (end > start && text[end - 1] is '\n' or '\r')
+                end--;
+            if (end <= start)
+                return;
+
+            var rows = new List<AgentComposerTableRow>();
+            var cellRanges = new List<AgentComposerTableCell>();
+            foreach (Block child in table)
+            {
+                if (child is not TableRow row)
+                    continue;
+
+                var cells = new List<AgentComposerTableCell>(row.Count);
+                foreach (Block cellBlock in row)
+                {
+                    if (cellBlock is not TableCell cell)
+                        continue;
+
+                    int cellStart = cell.Span.Start;
+                    int cellEnd = Math.Min(cell.Span.End + 1, text.Length);
+                    while (cellStart < cellEnd && text[cellStart] is ' ' or '\t')
+                        cellStart++;
+                    while (cellEnd > cellStart && text[cellEnd - 1] is ' ' or '\t')
+                        cellEnd--;
+                    var range = new AgentComposerTableCell(cellStart, cellEnd);
+                    cells.Add(range);
+                    cellRanges.Add(range);
+
+                    foreach (Block content in cell)
+                        VisitBlock(content, 0, 0);
+                }
+
+                rows.Add(new AgentComposerTableRow(row.IsHeader, cells));
+            }
+
+            if (rows.Count == 0)
+                return;
+
+            var columns = table.ColumnDefinitions
+                .Select(column => column.Alignment switch
+                {
+                    TableColumnAlign.Left => AgentComposerColumnAlignment.Left,
+                    TableColumnAlign.Center => AgentComposerColumnAlignment.Center,
+                    TableColumnAlign.Right => AgentComposerColumnAlignment.Right,
+                    _ => AgentComposerColumnAlignment.Default,
+                })
+                .ToArray();
+
+            Mark(start, end, AgentComposerStyle.TableSource);
+            int cellIndex = 0;
+            cellRanges.Sort(static (left, right) => left.Start.CompareTo(right.Start));
+            for (int i = start; i < end; i++)
+            {
+                while (cellIndex < cellRanges.Count && cellRanges[cellIndex].End <= i)
+                    cellIndex++;
+                bool inCell = cellIndex < cellRanges.Count && i >= cellRanges[cellIndex].Start;
+                if (!inCell && !char.IsWhiteSpace(text[i]))
+                    _styles[i] |= AgentComposerStyle.Muted;
+            }
+
+            Add(new AgentComposerMarker(AgentComposerMarkerKind.Table, start, end, start, TableRevealEnd(end))
+            {
+                Table = new AgentComposerTable(rows, columns),
+            });
+        }
+
+        // While a table is typed, the caret is often just past what Markdig counts as the table: after
+        // trailing spaces on its last line, or on a new line where the next row has no cell yet. The source
+        // keeps showing there, so the table does not flash into a grid between keystrokes.
+        private int TableRevealEnd(int end)
+        {
+            int lastLineEnd = LineEnd(end - 1);
+            int next = NextLineStart(lastLineEnd);
+            if (next > text.Length)
+                return lastLineEnd;
+
+            int nextEnd = LineEnd(next);
+            int first = SkipSpaces(next, nextEnd);
+            return first >= nextEnd || text[first] == '|' ? nextEnd : lastLineEnd;
+        }
+
+        private void VisitQuote(QuoteBlock quote, int depth)
+        {
+            int start = quote.Span.Start;
+            int end = LineEnd(Math.Min(quote.Span.End, Math.Max(0, text.Length - 1)));
+            bool foundMarker = false;
+
+            int line = LineStart(start);
+            while (line <= end && line < text.Length)
+            {
+                int lineEnd = LineEnd(line);
+                int position = line == LineStart(start)
+                    ? start
+                    : SkipSpaces(_quoteCursors.TryGetValue(line, out int cursor) ? cursor : line, lineEnd);
+                if (position < lineEnd && text[position] == '>')
+                {
+                    int markerEnd = position + 1;
+                    if (markerEnd < lineEnd && text[markerEnd] is ' ' or '\t')
+                        markerEnd++;
+
+                    // A quote line with nothing after its '>' shows the marker while the caret is on the line;
+                    // once a space follows, "> " draws as soon as it is typed, as a list marker does.
+                    bool revealsLine = RevealsLine(position + 1, lineEnd);
+                    var marker = new AgentComposerMarker(
+                        AgentComposerMarkerKind.Quote, position, markerEnd,
+                        revealsLine ? line : position,
+                        revealsLine ? lineEnd : markerEnd - 1)
+                    {
+                        Level = depth,
+                    };
+                    Add(marker);
+                    _quoteCursors[line] = markerEnd;
+                    AddHanging(line, SkipSpaces(markerEnd, lineEnd));
+                    foundMarker = true;
+                }
+
+                line = NextLineStart(lineEnd);
+                if (line <= lineEnd)
+                    break;
+            }
+
+            if (foundMarker)
+                _blocks.Add(new AgentComposerBlock(AgentComposerBlockKind.Quote, start, end, depth));
+
+            foreach (Block child in quote)
+                VisitBlock(child, depth, 0);
+        }
+
+        private void VisitList(ListBlock list, int quoteDepth, int listDepth)
+        {
+            int shape = list.Column / 2 % 4;
+            int ordinal = 0;
+            foreach (Block child in list)
+            {
+                if (child is not ListItemBlock item)
+                    continue;
+
+                ordinal++;
+                int bulletStart = item.Span.Start;
+                if (bulletStart < 0 || bulletStart >= text.Length)
+                    continue;
+
+                int lineStart = LineStart(bulletStart);
+                int lineEnd = LineEnd(bulletStart);
+                int markerEnd = bulletStart;
+                if (list.IsOrdered)
+                {
+                    while (markerEnd < lineEnd && char.IsAsciiLetterOrDigit(text[markerEnd]))
+                        markerEnd++;
+                    if (markerEnd < lineEnd && text[markerEnd] is '.' or ')')
+                        markerEnd++;
+                }
+                else
+                {
+                    markerEnd++;
+                }
+
+                int contentStart = markerEnd;
+                int spaces = 0;
+                while (contentStart < lineEnd && text[contentStart] is ' ' or '\t' && spaces < 4)
+                {
+                    contentStart++;
+                    spaces++;
+                }
+
+                if (SkipSpaces(contentStart, lineEnd) >= lineEnd)
+                    contentStart = lineEnd;
+
+                // The marker takes the indentation before it, so nested items line up in list columns
+                // the way the renderer lays nested lists out.
+                int markerStart;
+                int columns;
+                if (_listCursors.TryGetValue(lineStart, out int listCursor) && listCursor <= bulletStart)
+                {
+                    markerStart = listCursor;
+                    columns = 1;
+                }
+                else
+                {
+                    markerStart = _quoteCursors.TryGetValue(lineStart, out int quoteCursor) && quoteCursor <= bulletStart
+                        ? quoteCursor
+                        : lineStart;
+                    columns = listDepth + 1;
+                }
+
+                if (SkipSpaces(markerStart, bulletStart) < bulletStart)
+                {
+                    markerStart = bulletStart;
+                    columns = 1;
+                }
+
+                // A task box that opens the item takes the bullet's place. The bullet and the box then show
+                // their syntax together, and wrapped lines hang past the box, under the item's text.
+                int taskEnd = TaskBulletEnd(item, contentStart);
+                bool revealsLine = RevealsLine(markerEnd, lineEnd);
+                int revealStart = revealsLine ? lineStart : markerStart;
+                int revealEnd = revealsLine ? lineEnd : contentStart - 1;
+                if (taskEnd >= 0)
+                {
+                    revealEnd = RevealsLine(taskEnd, lineEnd) ? lineEnd : taskEnd - 1;
+                    _taskBullets[contentStart] = revealStart;
+                }
+
+                _listCursors[lineStart] = contentStart;
+                Add(new AgentComposerMarker(
+                    list.IsOrdered ? AgentComposerMarkerKind.Number : AgentComposerMarkerKind.Bullet,
+                    markerStart, contentStart, revealStart, revealEnd)
+                {
+                    Level = shape,
+                    Columns = columns,
+                    Group = list.Span.Start,
+                    // The renderer numbers every list from 1, whatever its source says.
+                    Label = list.IsOrdered ? ordinal.ToString(CultureInfo.InvariantCulture) + "." : null,
+                    IsTaskBullet = taskEnd >= 0,
+                });
+
+                int itemEnd = LineEnd(Math.Min(item.Span.End, Math.Max(0, text.Length - 1)));
+                AddHanging(lineStart, taskEnd >= 0 ? taskEnd : contentStart);
+                for (int line = NextLineStart(lineEnd); line <= itemEnd && line < text.Length;)
+                {
+                    int end = LineEnd(line);
+                    AddHanging(line, SkipSpaces(_quoteCursors.TryGetValue(line, out int cursor) ? cursor : line, end));
+                    int next = NextLineStart(end);
+                    if (next <= line)
+                        break;
+                    line = next;
+                }
+
+                foreach (Block content in item)
+                    VisitBlock(content, quoteDepth, listDepth + 1);
+            }
+        }
+
+        // The end of the task box that takes the item's bullet's place, or -1. The box has to start the
+        // item's text on the bullet's line, where the bullet would be drawn.
+        private int TaskBulletEnd(ListItemBlock item, int contentStart)
+        {
+            if (item.Count == 0 || item[0] is not ParagraphBlock { Inline.FirstChild: TaskList task } || !IsTaskBullet(task))
+                return -1;
+
+            int end = Math.Min(task.Span.End + 1, text.Length);
+            return task.Span.Start == contentStart && end - contentStart == 3 ? end : -1;
+        }
+
+        private void VisitInlines(ContainerInline? container)
+        {
+            if (container is null)
+                return;
+
+            foreach (Inline inline in container)
+                VisitInline(inline);
+        }
+
+        private void VisitInline(Inline inline)
+        {
+            switch (inline)
+            {
+                case EmphasisInline emphasis:
+                    VisitEmphasis(emphasis);
+                    return;
+                case CodeInline code:
+                    VisitCode(code);
+                    return;
+                case LinkInline link:
+                    VisitLink(link);
+                    return;
+                case AutolinkInline autolink:
+                    VisitAutolink(autolink);
+                    return;
+                case TaskList task:
+                    VisitTask(task);
+                    return;
+                case LiteralInline { IsFirstCharacterEscaped: true } literal when IsAt(literal.Span.Start, '\\'):
+                    AddMarker(AgentComposerMarkerKind.Inline, literal.Span.Start, literal.Span.Start + 1,
+                        literal.Span.Start, Math.Min(literal.Span.Start + 2, text.Length));
+                    return;
+                case LineBreakInline { IsBackslash: true } lineBreak when IsAt(lineBreak.Span.Start, '\\'):
+                    AddMarker(AgentComposerMarkerKind.Inline, lineBreak.Span.Start, lineBreak.Span.Start + 1,
+                        lineBreak.Span.Start, lineBreak.Span.Start + 1);
+                    return;
+                case ContainerInline container:
+                    VisitInlines(container);
+                    return;
+            }
+        }
+
+        private void VisitEmphasis(EmphasisInline emphasis)
+        {
+            int start = emphasis.Span.Start;
+            int end = emphasis.Span.End + 1;
+            int count = emphasis.DelimiterCount;
+            if (count <= 0 || end - start < count * 2 || end > text.Length)
+            {
+                VisitInlines(emphasis);
+                return;
+            }
+
+            AddMarker(AgentComposerMarkerKind.Inline, start, start + count, start, end);
+            AddMarker(AgentComposerMarkerKind.Inline, end - count, end, start, end);
+            AgentComposerStyle style = (emphasis.DelimiterChar, count) switch
+            {
+                ('*' or '_', 1) => AgentComposerStyle.Italic,
+                ('*' or '_', 2) => AgentComposerStyle.Bold,
+                ('~', 2) => AgentComposerStyle.Strikethrough,
+                _ => AgentComposerStyle.None,
+            };
+            Mark(start + count, end - count, style);
+            VisitInlines(emphasis);
+        }
+
+        private void VisitCode(CodeInline code)
+        {
+            int start = code.Span.Start;
+            int end = code.Span.End + 1;
+            int count = code.DelimiterCount;
+            if (count <= 0 || end - start < count * 2 || end > text.Length)
+                return;
+
+            AddMarker(AgentComposerMarkerKind.CodeDelimiter, start, start + count, start, end);
+            AddMarker(AgentComposerMarkerKind.CodeDelimiter, end - count, end, start, end);
+            Mark(start + count, end - count, AgentComposerStyle.InlineCode);
+            _blocks.Add(new AgentComposerBlock(AgentComposerBlockKind.InlineCode, start, end));
+        }
+
+        private void VisitLink(LinkInline link)
+        {
+            int start = link.Span.Start;
+            int end = Math.Min(link.Span.End + 1, text.Length);
+            if (link.IsAutoLink)
+            {
+                Mark(start, end, AgentComposerStyle.Link);
+                VisitInlines(link);
+                return;
+            }
+
+            (int textStart, int textEnd) = InlineExtent(link);
+            if (textStart < 0 || textStart <= start || textEnd >= end)
+            {
+                VisitInlines(link);
+                return;
+            }
+
+            AddMarker(AgentComposerMarkerKind.Inline, start, textStart, start, end);
+            AddMarker(AgentComposerMarkerKind.Inline, textEnd, end, start, end);
+            if (!link.IsImage)
+                Mark(textStart, textEnd, AgentComposerStyle.Link);
+            VisitInlines(link);
+        }
+
+        private void VisitAutolink(AutolinkInline autolink)
+        {
+            int start = autolink.Span.Start;
+            int end = Math.Min(autolink.Span.End + 1, text.Length);
+            if (end - start < 3 || !IsAt(start, '<') || !IsAt(end - 1, '>'))
+                return;
+
+            AddMarker(AgentComposerMarkerKind.Inline, start, start + 1, start, end);
+            AddMarker(AgentComposerMarkerKind.Inline, end - 1, end, start, end);
+            Mark(start + 1, end - 1, AgentComposerStyle.Link);
+        }
+
+        private void VisitTask(TaskList task)
+        {
+            int start = task.Span.Start;
+            int end = Math.Min(task.Span.End + 1, text.Length);
+            if (end - start != 3)
+                return;
+
+            int lineEnd = LineEnd(start);
+            bool isTaskBullet = _taskBullets.TryGetValue(start, out int bulletRevealStart);
+            Add(new AgentComposerMarker(
+                AgentComposerMarkerKind.Task, start, end, isTaskBullet ? bulletRevealStart : start,
+                RevealsLine(end, lineEnd) ? lineEnd : end - 1)
+            {
+                IsChecked = task.Checked,
+                IsTaskBullet = isTaskBullet,
+            });
+        }
+
+        private void AddMarker(AgentComposerMarkerKind kind, int start, int end, int revealStart, int revealEnd)
+            => Add(new AgentComposerMarker(kind, start, Math.Min(end, text.Length), revealStart, revealEnd));
+
+        // A marker found outside the parse, such as an item whose marker is still being typed.
+        public void AddMarker(AgentComposerMarker marker) => Add(marker);
+
+        // Whether a list marker, task box or quote '>' that ends at syntaxEnd shows on its whole line: while
+        // nothing follows it yet. Once a space follows, "-" becomes "- " and draws as soon as it is typed,
+        // even before the item has text.
+        private static bool RevealsLine(int syntaxEnd, int lineEnd) => syntaxEnd >= lineEnd;
+
+        private void Add(AgentComposerMarker marker)
+        {
+            if (marker.Start >= 0 && marker.Length > 0 && marker.End <= text.Length)
+                _markers.Add(marker);
+        }
+
+        private void AddHanging(int lineStart, int contentStart)
+        {
+            if (contentStart <= lineStart)
+                return;
+
+            _hanging[lineStart] = _hanging.TryGetValue(lineStart, out int existing)
+                ? Math.Max(existing, contentStart)
+                : contentStart;
+        }
+
+        private void Mark(int start, int end, AgentComposerStyle style)
+        {
+            if (style == AgentComposerStyle.None)
+                return;
+
+            for (int i = Math.Max(0, start); i < Math.Min(end, _styles.Length); i++)
+                _styles[i] |= style;
+        }
+
+        private void MarkHeading(int start, int end, int level)
+        {
+            for (int i = Math.Max(0, start); i < Math.Min(end, _headings.Length); i++)
+                _headings[i] = (byte)level;
+        }
+
+        private static (int Start, int End) InlineExtent(ContainerInline? container)
+        {
+            if (container?.FirstChild is not { } first || container.LastChild is not { } last)
+                return (-1, -1);
+
+            int start = first.Span.Start;
+            int end = last.Span.End + 1;
+            return start >= 0 && end > start ? (start, end) : (-1, -1);
+        }
+
+        private bool IsAt(int index, char c) => index >= 0 && index < text.Length && text[index] == c;
+
+        private int LineStart(int index) => AgentComposerListText.LineStart(text, Math.Clamp(index, 0, text.Length));
+
+        // The end of the line holding index, before its '\r\n' or '\n'.
+        private int LineEnd(int index) => AgentComposerListText.LineEnd(text, Math.Clamp(index, 0, text.Length));
+
+        private int NextLineStart(int index)
+        {
+            int newline = text.IndexOf('\n', Math.Clamp(index, 0, text.Length));
+            return newline < 0 ? text.Length + 1 : newline + 1;
+        }
+
+        private int SkipSpaces(int start, int end) => AgentComposerListText.SkipSpaces(text, start, end);
+    }
+}

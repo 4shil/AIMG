@@ -251,3 +251,257 @@ internal readonly record struct AgentComposerListIndent(int Start, int End, stri
                 {
                     target = level;
                     break;
+                }
+            }
+
+            delta = target - indent;
+        }
+        else
+        {
+            // Under the item before it in the same list, at that item's text.
+            AgentComposerMarker? sibling = null;
+            foreach (AgentComposerMarker marker in document.Markers)
+            {
+                if (marker.Start < first && marker.Group == item.Group && IsItem(document, marker))
+                    sibling = marker;
+            }
+
+            delta = sibling is null ? 0 : TextColumn(text, sibling) - indent;
+        }
+
+        if (outdent ? delta >= 0 : delta <= 0)
+            return unchanged;
+
+        // The lines that move: the selected ones, and after the last of them the lines nested under it. A
+        // selection that ends at the start of a line leaves that line where it is. Past a blank line, a line
+        // is nested only when it is indented to the item's text, as Markdown reads it; blank lines move only
+        // with a nested line after them.
+        int last = LineStart(text, high > first && high == LineStart(text, high) ? high - 1 : high);
+        int lastIndent = Indentation(text, last);
+        int nestedIndent = ItemOn(document, last) is { } lastItem ? TextColumn(text, lastItem) : lastIndent + 1;
+        int end = LineEnd(text, last);
+        QuoteEnd(text, last, end, out int lastDepth);
+        bool afterBlank = false;
+        for (int scan = end; scan < text.Length;)
+        {
+            int newline = text.IndexOf('\n', scan);
+            if (newline < 0)
+                break;
+
+            // Nothing after the end of the item's quote, or in a quote of its own, is nested under it.
+            int next = newline + 1;
+            int nextEnd = LineEnd(text, next);
+            int nextStart = QuoteEnd(text, next, nextEnd, out int nextDepth);
+            if (nextDepth != lastDepth)
+                break;
+
+            if (IsSpaces(text, nextStart, nextEnd))
+            {
+                afterBlank = true;
+            }
+            else if (Indentation(text, next) is var nextIndent && nextIndent > lastIndent && (!afterBlank || nextIndent >= nestedIndent))
+            {
+                end = nextEnd;
+                afterBlank = false;
+            }
+            else
+            {
+                break;
+            }
+
+            scan = nextEnd;
+        }
+
+        var builder = new StringBuilder();
+        var shifts = new List<(int At, int Change)>();
+        for (int line = first; ;)
+        {
+            int lineEnd = LineEnd(text, line);
+            int indentStart = QuoteEnd(text, line, lineEnd);
+            int indentEnd = SkipSpaces(text, indentStart, lineEnd);
+            builder.Append(text, line, indentStart - line);
+            int change = indentEnd >= lineEnd ? 0 : delta > 0 ? delta : -Math.Min(-delta, indentEnd - indentStart);
+            if (change > 0)
+                builder.Append(' ', change);
+            builder.Append(text, indentStart - Math.Min(0, change), lineEnd - indentStart + Math.Min(0, change));
+            if (change != 0)
+                shifts.Add((indentStart, change));
+
+            if (lineEnd >= end)
+                break;
+
+            int next = text.IndexOf('\n', lineEnd) + 1;
+            builder.Append(text, lineEnd, next - lineEnd);
+            line = next;
+        }
+
+        return new AgentComposerListIndent(first, end, builder.ToString(), Map(shifts, selectionStart), Map(shifts, selectionEnd));
+    }
+
+    // Tab adds a quote marker in front of each selected quoted line; Shift+Tab takes the outermost one off a
+    // line that is in more than one quote. A line in a single quote stays, as a top-level list item does.
+    private static AgentComposerListIndent? ForQuote(
+        AgentComposerMarkdownDocument document, int selectionStart, int selectionEnd, int first, int high, bool outdent)
+    {
+        string text = document.Text;
+        int last = LineStart(text, high > first && high == LineStart(text, high) ? high - 1 : high);
+        int end = LineEnd(text, last);
+        var builder = new StringBuilder();
+        var shifts = new List<(int At, int Change)>();
+        for (int line = first; ;)
+        {
+            int lineEnd = LineEnd(text, line);
+            AgentComposerMarker? quote = QuoteOn(document, line);
+            if (quote is not null && !outdent)
+            {
+                builder.Append(text, line, quote.Start - line).Append("> ").Append(text, quote.Start, lineEnd - quote.Start);
+                shifts.Add((quote.Start, 2));
+            }
+            else if (quote is not null && AgentComposerListEnter.QuotePrefixEnd(document, line, lineEnd) > quote.End)
+            {
+                builder.Append(text, line, quote.Start - line).Append(text, quote.End, lineEnd - quote.End);
+                shifts.Add((quote.Start, quote.Start - quote.End));
+            }
+            else
+            {
+                builder.Append(text, line, lineEnd - line);
+            }
+
+            if (lineEnd >= end)
+                break;
+
+            int next = text.IndexOf('\n', lineEnd) + 1;
+            builder.Append(text, lineEnd, next - lineEnd);
+            line = next;
+        }
+
+        return shifts.Count == 0
+            ? null
+            : new AgentComposerListIndent(first, end, builder.ToString(), Map(shifts, selectionStart), Map(shifts, selectionEnd));
+    }
+
+    // Where a position moves to when spaces or markers are added (a positive change) or taken away at
+    // the given positions: a position inside what was taken away lands where it was.
+    private static int Map(List<(int At, int Change)> shifts, int position)
+    {
+        int moved = position;
+        foreach ((int at, int change) in shifts)
+        {
+            if (position < at)
+                break;
+            moved += change > 0 ? change : -Math.Min(-change, position - at);
+        }
+
+        return moved;
+    }
+
+    // The outermost quote marker on the line starting at lineStart.
+    private static AgentComposerMarker? QuoteOn(AgentComposerMarkdownDocument document, int lineStart)
+    {
+        int lineEnd = LineEnd(document.Text, lineStart);
+        foreach (AgentComposerMarker marker in document.Markers)
+        {
+            if (marker.Start >= lineEnd)
+                break;
+            if (marker.Start >= lineStart && marker.Kind == AgentComposerMarkerKind.Quote)
+                return marker;
+        }
+
+        return null;
+    }
+
+    // The outermost list item on the line starting at lineStart.
+    private static AgentComposerMarker? ItemOn(AgentComposerMarkdownDocument document, int lineStart)
+    {
+        int lineEnd = LineEnd(document.Text, lineStart);
+        foreach (AgentComposerMarker marker in document.Markers)
+        {
+            if (marker.Start >= lineEnd)
+                break;
+            if (marker.Start >= lineStart && marker.Kind is AgentComposerMarkerKind.Bullet or AgentComposerMarkerKind.Number)
+                return marker;
+        }
+
+        return null;
+    }
+
+    private static bool IsItem(AgentComposerMarkdownDocument document, AgentComposerMarker marker)
+        => marker.Kind is AgentComposerMarkerKind.Bullet or AgentComposerMarkerKind.Number
+            && ItemOn(document, LineStart(document.Text, marker.Start)) == marker;
+
+    // Where an item's text starts, counted from the end of its line's quote markers: where an item nested
+    // under it has its bullet.
+    private static int TextColumn(string text, AgentComposerMarker item)
+    {
+        int lineStart = LineStart(text, item.Start);
+        int lineEnd = LineEnd(text, lineStart);
+        int indentStart = QuoteEnd(text, lineStart, lineEnd);
+        int bullet = SkipSpaces(text, indentStart, lineEnd);
+        int markerEnd = bullet + 1;
+        if (item.Kind == AgentComposerMarkerKind.Number)
+        {
+            while (markerEnd < lineEnd && text[markerEnd - 1] is not ('.' or ')'))
+                markerEnd++;
+        }
+
+        return Math.Max(item.End, markerEnd + 1) - indentStart;
+    }
+
+    // The spaces at the start of a line, after its quote markers.
+    private static int Indentation(string text, int lineStart)
+    {
+        int lineEnd = LineEnd(text, lineStart);
+        int indentStart = QuoteEnd(text, lineStart, lineEnd);
+        return SkipSpaces(text, indentStart, lineEnd) - indentStart;
+    }
+}
+
+// Line arithmetic over a prompt's raw text, shared by the list edits.
+internal static class AgentComposerListText
+{
+    public static int LineStart(string text, int index)
+        => index == 0 ? 0 : text.LastIndexOf('\n', index - 1) + 1;
+
+    // The end of the line starting at lineStart, before its '\r\n' or '\n'.
+    public static int LineEnd(string text, int lineStart)
+    {
+        int end = text.IndexOf('\n', lineStart);
+        if (end < 0)
+            end = text.Length;
+        if (end > lineStart && text[end - 1] == '\r')
+            end--;
+        return end;
+    }
+
+    public static int SkipSpaces(string text, int start, int end)
+    {
+        int position = start;
+        while (position < end && text[position] is ' ' or '\t')
+            position++;
+        return position;
+    }
+
+    public static bool IsSpaces(string text, int start, int end) => SkipSpaces(text, start, end) >= end;
+
+    // Where a line's quote markers end: after each '>' and the space that may follow it.
+    public static int QuoteEnd(string text, int lineStart, int lineEnd) => QuoteEnd(text, lineStart, lineEnd, out _);
+
+    // The same, with the number of quote markers.
+    public static int QuoteEnd(string text, int lineStart, int lineEnd, out int depth)
+    {
+        int position = lineStart;
+        depth = 0;
+        while (true)
+        {
+            int quote = position;
+            while (quote < lineEnd && quote - position < 3 && text[quote] == ' ')
+                quote++;
+            if (quote >= lineEnd || text[quote] != '>')
+                return position;
+            depth++;
+            position = quote + 1;
+            if (position < lineEnd && text[position] == ' ')
+                position++;
+        }
+    }
+}

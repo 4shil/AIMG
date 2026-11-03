@@ -308,3 +308,314 @@ internal sealed class AgentEmbeddedToolCard : AgentLiveCard
             SetCaption(GetTargetName(target));
         }
         else
+        {
+            if (!_follow)
+            {
+                foreach (IHierarchical item in _lastKnown)
+                    Watch(item, attached: true);
+                // A card first shown while its pinned target is gone, whether the object or only its effect is missing, has
+                // nothing to watch, so it follows the scene until the tool can bind again. The card shows no tool then, so
+                // checking after a change rebuilds nothing until the target is back.
+                if (_lastKnown.Length == 0 && (_pinnedByUser ?? _node.Target) is { } missing && _owner is { } tab
+                    && _tool is { } tool)
+                {
+                    AgentUiToolTarget sought = tab.FindElementId(missing) is { } element
+                        ? missing with { ElementId = element }
+                        : missing;
+                    if (tab.RetryChangesFor(sought) is { } changes)
+                        RetryOn(changes, () => tool.FindTarget(_owner?.FindToolTarget(sought)?.Object) is not null);
+                }
+            }
+
+            _context.IsSelected.Value = false;
+            _body.IsVisible = false;
+            _body.Children.Clear();
+            if (_follow)
+                ShowNote(AgentStrings.SurfaceToolNothingSelected, AgentStrings.SurfaceToolNoSelection);
+            else
+                ShowNote(AgentStrings.SurfaceNotFound, AgentStrings.SurfaceToolTargetUnavailable);
+            SetCaption(null);
+        }
+
+        Classes.Set("agent-tool-target-live", target is not null);
+        Classes.Set("agent-tool-target-unavailable", target is null);
+        if (_jump is not null)
+        {
+            _jump.IsVisible = target is not null;
+            if (target is not null)
+                _jump.Tag = AgentMarkdownLink.FormatObject(
+                    target.Id.Value, CoreObjectHelper.GetOwnerElement(target)?.Id.Value, _node.Target?.SceneId);
+        }
+        if (_open is not null)
+            _open.IsEnabled = target is not null;
+    }
+
+    private void Release()
+    {
+        _releasing = true;
+        try
+        {
+            if (_registered)
+            {
+                _registered = false;
+                _owner?.EmbeddedToolSlots.SetEligible(this, false);
+            }
+            _selection?.Dispose();
+            _selection = null;
+            _heightInputs?.Dispose();
+            _heightInputs = null;
+            Unwatch();
+            if (_context is not null)
+            {
+                _settings = AgentEmbeddableTool.ReadSettings(_context);
+                _context.IsSelected.Value = false;
+            }
+            _body.Children.Clear();
+            if (_view is not null)
+                _view.DataContext = null;
+            (_view as IDisposable)?.Dispose();
+            _context?.Dispose();
+            DisposeSnapshot();
+            _context = null;
+            _view = null;
+            _target = null;
+            _live = false;
+            Classes.Set("agent-tool-paused", false);
+        }
+        finally
+        {
+            _releasing = false;
+        }
+    }
+
+    private void OnEffectiveViewportChanged(object? sender, EffectiveViewportChangedEventArgs e)
+    {
+        _viewport = e.EffectiveViewport;
+        UpdateEligibility();
+    }
+
+    // A monitor may compute while it is attached, shown, and at least partly in sight.
+    private void UpdateEligibility()
+    {
+        if (_tool is not { IsMonitor: true } || _owner is null || _context is null)
+            return;
+
+        var bounds = new Rect(Bounds.Size);
+        bool eligible = this.IsAttachedToVisualTree() && IsEffectivelyVisible
+            && bounds.Width > 0 && bounds.Height > 0 && _viewport.Intersects(bounds);
+        if (eligible == _registered)
+            return;
+        _registered = eligible;
+        _owner.EmbeddedToolSlots.SetEligible(this, eligible);
+    }
+
+    private void CaptureSnapshot()
+    {
+        if (_view is not { Bounds: { Width: >= 1, Height: >= 1 } bounds } view || !view.IsAttachedToVisualTree())
+            return;
+
+        try
+        {
+            double scale = TopLevel.GetTopLevel(this)?.RenderScaling ?? 1;
+            var bitmap = new RenderTargetBitmap(
+                new PixelSize((int)Math.Ceiling(bounds.Width * scale), (int)Math.Ceiling(bounds.Height * scale)),
+                new Vector(96 * scale, 96 * scale));
+            try
+            {
+                bitmap.Render(view);
+            }
+            catch
+            {
+                bitmap.Dispose();
+                throw;
+            }
+            DisposeSnapshot();
+            _snapshot = bitmap;
+        }
+        catch (Exception ex) when (!Beutl.Utilities.ExceptionHelpers.ContainsFatalFailure(ex))
+        {
+            s_logger.LogDebug(ex, "Could not keep the last frame of a paused embedded tool.");
+        }
+    }
+
+    private void DisposeSnapshot()
+    {
+        _snapshot?.Dispose();
+        _snapshot = null;
+    }
+
+    private Control CreatePausedOverlay()
+    {
+        var panel = new Panel { Name = "ToolPaused" };
+        if (_snapshot is not null)
+        {
+            panel.Children.Add(new Image
+            {
+                Name = "ToolLastFrame",
+                Source = _snapshot,
+                Stretch = Stretch.Fill,
+                Opacity = 0.35,
+                IsHitTestVisible = false
+            });
+        }
+
+        var resume = new Button
+        {
+            Name = "ToolResumeButton",
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Background = Brushes.Transparent,
+            BorderThickness = default,
+            Content = new StackPanel
+            {
+                Spacing = 4,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Children =
+                {
+                    new FluentIcon { Icon = Icon.Play, FontSize = 20, HorizontalAlignment = HorizontalAlignment.Center },
+                    new TextBlock
+                    {
+                        Text = AgentStrings.SurfaceToolPaused, FontSize = 12.5, FontWeight = FontWeight.SemiBold,
+                        HorizontalAlignment = HorizontalAlignment.Center
+                    }
+                }
+            }
+        };
+        // Why it paused and how to resume it is the button's tooltip.
+        AutomationProperties.SetName(resume, AgentStrings.SurfaceToolResume);
+        ToolTip.SetTip(resume, AgentStrings.SurfaceToolResume);
+        resume.Click += (_, _) => Resume();
+        panel.Children.Add(resume);
+        return panel;
+    }
+
+    private Control CreateHeader()
+    {
+        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 8 };
+        header.Children.Add(new FluentIcon
+        {
+            Icon = _tool?.Icon ?? Icon.Wrench,
+            FontSize = 15,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+
+        // Just the tool's name; what it edits is the name's tooltip.
+        _caption = AgentCardChrome.SectionHeader(Title);
+        _caption.Name = "ToolTitle";
+        Grid.SetColumn(_caption, 1);
+        header.Children.Add(_caption);
+
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        if (_tool is { IsTargetBound: true })
+        {
+            ToggleButton follow = AgentCardChrome.IconToggle("ToolFollowSelectionButton", Icon.CursorClick,
+                AgentStrings.SurfaceToolFollowSelection, AgentStrings.SurfaceToolFollowSelectionTip);
+            follow.IsChecked = _follow;
+            follow.IsCheckedChanged += (_, _) => SetFollowSelection(follow.IsChecked == true);
+            buttons.Children.Add(follow);
+
+            _jump = AgentCardChrome.IconButton("ToolJumpButton", Icon.ArrowForward, AgentStrings.SurfaceJump);
+            _jump.IsVisible = false;
+            _jump.Click += (_, _) =>
+            {
+                if (_jump.Tag is string uri)
+                    _invokeAction(new AgentUiNavigateAction(AgentStrings.SurfaceJump, uri), _jump);
+            };
+            buttons.Children.Add(_jump);
+        }
+
+        _open = AgentCardChrome.IconButton("ToolOpenInTabButton", Icon.Open, AgentStrings.SurfaceToolOpenInTab);
+        _open.IsEnabled = _tool is not null && _editor is not null;
+        _open.Click += (_, _) => OpenInTab();
+        buttons.Children.Add(_open);
+        Grid.SetColumn(buttons, 2);
+        header.Children.Add(buttons);
+        return header;
+    }
+
+    private void SetCaption(string? caption)
+    {
+        if (_caption is null) return;
+        ToolTip.SetTip(_caption, string.IsNullOrEmpty(caption) ? Title : $"{Title} · {caption}");
+    }
+
+    private void ShowNote(string label, string explanation)
+    {
+        if (_message is null) return;
+        _message.Text = label;
+        if (_message.Parent is Control note)
+        {
+            note.IsVisible = true;
+            ToolTip.SetTip(note, explanation);
+            AutomationProperties.SetHelpText(note, explanation);
+        }
+        if (_open is not null) _open.IsEnabled = false;
+    }
+
+    private void HideNote()
+    {
+        if (_message?.Parent is Control note) note.IsVisible = false;
+    }
+
+    // The element's name with the target's, as the timeline and the properties name them.
+    private static string GetTargetName(CoreObject target)
+    {
+        string name = CoreObjectHelper.GetObjectName(target);
+        return CoreObjectHelper.GetOwnerElement(target) is { } element
+            ? $"{CoreObjectHelper.GetObjectName(element)} · {name}"
+            : name;
+    }
+
+    // Holds the tool's view at the height its tool asks for at the card's width, worked out again when the width changes.
+    private sealed class ToolBody : Panel
+    {
+        private double _width = double.NaN;
+        private double _height;
+
+        // Measures the height again at the same width, after a setting that changes it.
+        public void Remeasure()
+        {
+            _width = double.NaN;
+            InvalidateMeasure();
+        }
+
+        public Func<double, double>? HeightForWidth
+        {
+            get;
+            set
+            {
+                field = value;
+                _width = double.NaN;
+                InvalidateMeasure();
+            }
+        }
+
+        protected override void ChildrenChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+        {
+            base.ChildrenChanged(sender, e);
+            _width = double.NaN;
+        }
+
+        protected override Size MeasureOverride(Size availableSize)
+        {
+            double width = double.IsFinite(availableSize.Width) ? availableSize.Width : 320;
+            if (width != _width)
+            {
+                _width = width;
+                _height = HeightForWidth?.Invoke(width) ?? 0;
+            }
+            foreach (Control child in Children)
+                child.Measure(new Size(width, _height));
+            return new Size(width, _height);
+        }
+
+        protected override Size ArrangeOverride(Size finalSize)
+        {
+            foreach (Control child in Children)
+                child.Arrange(new Rect(finalSize));
+            return finalSize;
+        }
+    }
+}

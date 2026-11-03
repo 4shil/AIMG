@@ -477,3 +477,482 @@ internal sealed class AgentComposerDisplay
                 return new AgentComposerHiddenRun(marker.Length, properties, typography.MeasureWidth(raw));
             case AgentComposerMarkerKind.Bullet:
                 {
+                    double column = typography.ListColumn;
+                    double width = Math.Max(typography.MeasureWidth(raw), column * marker.Columns);
+                    // A task box that takes the bullet's place fills the bullet's column, so its item's text
+                    // starts where the other items' text does.
+                    return marker.IsTaskBullet
+                        ? new AgentComposerHiddenRun(marker.Length, properties, width - column)
+                        : new AgentComposerBulletRun(marker.Length, properties, width, typography, marker.Level, column);
+                }
+            case AgentComposerMarkerKind.Number when marker.Label is { } label:
+                {
+                    double gap = Math.Round(typography.FontSize * 0.35);
+                    double last = Math.Max(typography.ListColumn, numberColumns.GetValueOrDefault(marker.Group));
+                    double width = Math.Max(typography.MeasureWidth(raw), typography.ListColumn * (marker.Columns - 1) + last);
+                    return new AgentComposerNumberRun(marker.Length, properties, width, typography, label, gap);
+                }
+            case AgentComposerMarkerKind.Task:
+                {
+                    double size = AgentComposerTaskRun.BoxSize(typography);
+                    if (marker.IsTaskBullet)
+                    {
+                        // In the bullet's column, centered where the bullet would be.
+                        double column = typography.ListColumn;
+                        double boxX = Math.Max(0, AgentComposerBulletRun.CenterInColumn(column) - size / 2);
+                        return new AgentComposerTaskRun(marker.Length, properties, column, typography, marker.IsChecked, boxX);
+                    }
+
+                    // Checked and unchecked boxes take the same width, so their items' text lines up.
+                    double width = Math.Max(
+                        Math.Max(typography.MeasureWidth("[ ]"), typography.MeasureWidth("[x]")),
+                        size + 2);
+                    return new AgentComposerTaskRun(marker.Length, properties, width, typography, marker.IsChecked, 0);
+                }
+            case AgentComposerMarkerKind.FenceOpen when marker.Label is { Length: > 0 } label:
+                var labelLayout = new TextLayout(
+                    label, typography.Typeface, Math.Max(1, typography.FontSize - 2), typography.Muted,
+                    maxWidth: double.IsFinite(maxWidth) ? Math.Max(1, maxWidth - 16) : double.PositiveInfinity,
+                    textTrimming: TextTrimming.CharacterEllipsis);
+                return new AgentComposerLabelRun(marker.Length, properties, label, labelLayout, typography);
+            case AgentComposerMarkerKind.Table when marker.Table is { } table:
+                double prefix = typography.MeasureWidth(LinePrefix(document.Text, marker.Start));
+                double available = double.IsFinite(maxWidth) ? maxWidth - prefix - 1 : 100_000;
+                var tableLayout = AgentComposerTableLayout.Create(table, document, typography, Math.Max(80, available));
+                return new AgentComposerTableRun(marker.Length, properties, tableLayout, typography);
+            default:
+                return new AgentComposerHiddenRun(marker.Length, properties);
+        }
+    }
+
+    private static string LinePrefix(string text, int position)
+        => text[AgentComposerListText.LineStart(text, position)..position];
+}
+
+// Hands a TextLayout the composer's runs: styled text between the hidden syntax, and one inline object
+// for each piece of hidden syntax.
+internal sealed class AgentComposerTextSource(
+    string text, AgentComposerTextSource.Segment[] segments, AgentComposerTypography? typography = null) : ITextSource
+{
+    // A stretch of text in one style, or an inline object. Key is the style the text's properties were
+    // made from, so a selection can take the same style in the selection color.
+    internal readonly record struct Segment(
+        int Start, int Length, TextRunProperties? Properties, DrawableTextRun? Run, AgentComposerRunKey Key = default);
+
+    // The text drawn in the selection color, from Start up to End.
+    public (int Start, int End) Selection { get; set; }
+
+    // The first position where these segments and another source's differ, or -1 when they are the same.
+    // Inline objects that draw the same count as the same.
+    public int FirstDifference(AgentComposerTextSource other)
+    {
+        Segment[] mine = segments;
+        Segment[] theirs = other.Segments;
+        int count = Math.Min(mine.Length, theirs.Length);
+        for (int i = 0; i < count; i++)
+        {
+            Segment a = mine[i];
+            Segment b = theirs[i];
+            bool same = a.Start == b.Start
+                && a.Key == b.Key
+                && ReferenceEquals(a.Properties, b.Properties)
+                && (a.Run, b.Run) switch
+                {
+                    (null, null) => true,
+                    (AgentComposerRun run, AgentComposerRun earlier) => run.SameAs(earlier),
+                    _ => false,
+                };
+            if (!same)
+                return Math.Min(a.Start, b.Start);
+
+            // Text in one style stays the same as far as the shorter stretch goes, as when typing at the end of
+            // a plain prompt makes its one stretch longer. Inline objects that draw the same have one length.
+            if (a.Length != b.Length)
+                return Math.Min(a.Start + a.Length, b.Start + b.Length);
+        }
+
+        if (mine.Length == theirs.Length)
+            return -1;
+        return mine.Length > count ? mine[count].Start : theirs[count].Start;
+    }
+
+    private Segment[] Segments => segments;
+
+    public TextRun? GetTextRun(int textSourceIndex)
+    {
+        if ((uint)textSourceIndex >= (uint)text.Length || segments.Length == 0)
+            return null;
+
+        int low = 0;
+        int high = segments.Length - 1;
+        while (low < high)
+        {
+            int middle = (low + high + 1) / 2;
+            if (segments[middle].Start <= textSourceIndex)
+                low = middle;
+            else
+                high = middle - 1;
+        }
+
+        Segment segment = segments[low];
+        int end = segment.Start + segment.Length;
+        if (segment.Run is { } run)
+        {
+            return textSourceIndex == segment.Start
+                ? run
+                : new AgentComposerHiddenRun(end - textSourceIndex, run.Properties!);
+        }
+
+        TextRunProperties properties = segment.Properties!;
+        (int selectionStart, int selectionEnd) = Selection;
+        if (typography is not null && selectionEnd > selectionStart)
+        {
+            if (textSourceIndex < selectionStart)
+            {
+                end = Math.Min(end, selectionStart);
+            }
+            else if (textSourceIndex < selectionEnd)
+            {
+                end = Math.Min(end, selectionEnd);
+                properties = typography.Get(segment.Key with { Selected = true });
+            }
+        }
+
+        return new TextCharacters(text.AsMemory(textSourceIndex, end - textSourceIndex), properties);
+    }
+}
+
+// A pipe table laid out as the timeline renders it: a rounded card, column widths from the cells' text,
+// a rule under every row and a heavier one under the header, and the column alignments from the
+// delimiter row. Cells show their inline Markdown formatted, without its syntax.
+internal sealed class AgentComposerTableLayout
+{
+    private const double PaddingX = 8;
+    private const double PaddingY = 6;
+    private const double CellPaddingRight = 10;
+    private const double CellPaddingY = 3;
+    private const double MinimumColumnWidth = 24;
+
+    private readonly AgentComposerTypography _typography;
+    private readonly Row[] _rows;
+    private readonly double[] _columnLefts;
+    private readonly double[] _columnWidths;
+    private readonly IReadOnlyList<AgentComposerColumnAlignment> _alignments;
+
+    private AgentComposerTableLayout(
+        AgentComposerTypography typography, Row[] rows, double[] columnWidths,
+        IReadOnlyList<AgentComposerColumnAlignment> alignments)
+    {
+        _typography = typography;
+        _rows = rows;
+        _columnWidths = columnWidths;
+        _alignments = alignments;
+        _columnLefts = new double[columnWidths.Length];
+        double x = PaddingX;
+        for (int i = 0; i < columnWidths.Length; i++)
+        {
+            _columnLefts[i] = x;
+            x += columnWidths[i] + CellPaddingRight;
+        }
+
+        double y = PaddingY;
+        foreach (Row row in rows)
+        {
+            row.Top = y;
+            y += row.Height;
+        }
+
+        Size = new Size(Math.Ceiling(x + PaddingX), Math.Ceiling(y + PaddingY));
+    }
+
+    public Size Size { get; }
+
+    public static AgentComposerTableLayout Create(
+        AgentComposerTable table,
+        AgentComposerMarkdownDocument document,
+        AgentComposerTypography typography,
+        double availableWidth)
+    {
+        int columns = Math.Max(table.Columns.Count, table.Rows.Max(row => row.Cells.Count));
+        var cells = table.Rows
+            .Select(row => row.Cells.Select(cell => CellContent.Create(document, cell, row.IsHeader)).ToArray())
+            .ToArray();
+
+        var natural = new double[columns];
+        var header = new double[columns];
+        for (int r = 0; r < cells.Length; r++)
+        {
+            for (int c = 0; c < cells[r].Length && c < columns; c++)
+            {
+                double width = cells[r][c].Measure(typography);
+                natural[c] = Math.Max(natural[c], width);
+                if (table.Rows[r].IsHeader)
+                    header[c] = Math.Max(header[c], width);
+            }
+        }
+
+        double content = Math.Max(columns * MinimumColumnWidth, availableWidth - PaddingX * 2 - CellPaddingRight * columns);
+        double[] widths = FitColumns(natural, header, content);
+
+        var rows = new Row[cells.Length];
+        for (int r = 0; r < cells.Length; r++)
+        {
+            var layouts = new TextLayout?[columns];
+            var cellsOfRow = new CellContent?[columns];
+            double height = typography.Ascent + typography.Descent;
+            for (int c = 0; c < cells[r].Length && c < columns; c++)
+            {
+                TextLayout layout = cells[r][c].Layout(typography, widths[c]);
+                layouts[c] = layout;
+                cellsOfRow[c] = cells[r][c];
+                height = Math.Max(height, layout.Height);
+            }
+
+            bool isHeader = table.Rows[r].IsHeader;
+            rows[r] = new Row(isHeader, layouts, cellsOfRow, height + CellPaddingY * 2 + (isHeader ? 2 : 1));
+        }
+
+        return new AgentComposerTableLayout(typography, rows, widths, table.Columns);
+    }
+
+    // Column widths: the cells' own widths when they fit; otherwise headers keep their width and the
+    // rest is shared by how much more the body cells want, so one long cell wraps instead of squeezing
+    // every column.
+    private static double[] FitColumns(double[] natural, double[] header, double available)
+    {
+        int count = natural.Length;
+        var widths = new double[count];
+        double total = 0;
+        for (int i = 0; i < count; i++)
+        {
+            widths[i] = Math.Max(MinimumColumnWidth, Math.Ceiling(natural[i]));
+            total += widths[i];
+        }
+
+        if (total <= available)
+            return widths;
+
+        var minimums = new double[count];
+        double minimumTotal = 0;
+        for (int i = 0; i < count; i++)
+        {
+            minimums[i] = Math.Clamp(Math.Ceiling(header[i]), MinimumColumnWidth, widths[i]);
+            minimumTotal += minimums[i];
+        }
+
+        if (minimumTotal >= available)
+        {
+            double scale = available / minimumTotal;
+            for (int i = 0; i < count; i++)
+                widths[i] = Math.Max(MinimumColumnWidth, Math.Floor(minimums[i] * scale));
+            return widths;
+        }
+
+        double extra = available - minimumTotal;
+        double weightTotal = 0;
+        var weights = new double[count];
+        for (int i = 0; i < count; i++)
+        {
+            weights[i] = Math.Sqrt(Math.Max(0, widths[i] - minimums[i]));
+            weightTotal += weights[i];
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            double share = weightTotal > 0 ? extra * weights[i] / weightTotal : extra / count;
+            widths[i] = Math.Floor(Math.Min(widths[i], minimums[i] + share));
+        }
+
+        return widths;
+    }
+
+    public void Draw(DrawingContext context, Point origin)
+    {
+        var bounds = new Rect(origin, Size);
+        context.DrawRectangle(_typography.TableBackground, new Pen(_typography.TableBorder, 1), bounds.Deflate(0.5), 6, 6);
+
+        foreach (Row row in _rows)
+        {
+            double top = origin.Y + row.Top;
+            for (int c = 0; c < row.Layouts.Length; c++)
+            {
+                if (row.Layouts[c] is not { } layout || row.Cells[c] is not { } cell)
+                    continue;
+
+                double free = Math.Max(0, _columnWidths[c] - layout.WidthIncludingTrailingWhitespace);
+                double offset = (c < _alignments.Count ? _alignments[c] : AgentComposerColumnAlignment.Default) switch
+                {
+                    AgentComposerColumnAlignment.Center => free / 2,
+                    AgentComposerColumnAlignment.Right => free,
+                    _ => 0,
+                };
+                double rule = row.IsHeader ? 2 : 1;
+                var textOrigin = new Point(
+                    origin.X + _columnLefts[c] + offset,
+                    top + row.Height - rule - CellPaddingY - layout.Height);
+                cell.DrawChips(context, layout, textOrigin, _typography.CodeChip);
+                layout.Draw(context, textOrigin);
+            }
+
+            double thickness = row.IsHeader ? 2 : 1;
+            double y = top + row.Height - thickness / 2;
+            context.DrawLine(
+                new Pen(_typography.TableBorder, thickness),
+                new Point(origin.X + PaddingX, y),
+                new Point(origin.X + Size.Width - PaddingX, y));
+        }
+    }
+
+    // The source position of the cell under a point given relative to the table's top left.
+    public bool TryHitCell(Point point, out int position)
+    {
+        position = -1;
+        foreach (Row row in _rows)
+        {
+            if (point.Y < row.Top || point.Y >= row.Top + row.Height)
+                continue;
+
+            int column = 0;
+            for (int c = 0; c < _columnLefts.Length; c++)
+            {
+                if (point.X >= _columnLefts[c] - CellPaddingRight / 2)
+                    column = c;
+            }
+
+            for (int c = column; c >= 0; c--)
+            {
+                if (row.Cells[c] is { } cell)
+                {
+                    position = cell.SourceStart;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private sealed class Row(bool isHeader, TextLayout?[] layouts, CellContent?[] cells, double height)
+    {
+        public bool IsHeader { get; } = isHeader;
+
+        public TextLayout?[] Layouts { get; } = layouts;
+
+        public CellContent?[] Cells { get; } = cells;
+
+        public double Height { get; } = height;
+
+        public double Top { get; set; }
+    }
+
+    // A cell's text without its inline syntax, with each character's style.
+    private sealed class CellContent
+    {
+        private readonly string _text;
+        private readonly AgentComposerStyle[] _styles;
+        private readonly bool _isHeader;
+
+        private CellContent(string text, AgentComposerStyle[] styles, bool isHeader, int sourceStart)
+        {
+            _text = text;
+            _styles = styles;
+            _isHeader = isHeader;
+            SourceStart = sourceStart;
+        }
+
+        public int SourceStart { get; }
+
+        public static CellContent Create(AgentComposerMarkdownDocument document, AgentComposerTableCell cell, bool isHeader)
+        {
+            var text = new StringBuilder(cell.End - cell.Start);
+            var styles = new List<AgentComposerStyle>(cell.End - cell.Start);
+            // The cell's syntax is the markers that start in it. Markers are sorted by start, so the scan
+            // starts at the first of them, past the table's own marker and the earlier cells' markers.
+            IReadOnlyList<AgentComposerMarker> markers = document.Markers;
+            int markerIndex = FirstMarkerFrom(markers, cell.Start);
+            int hiddenEnd = cell.Start;
+            for (int i = cell.Start; i < cell.End; i++)
+            {
+                for (; markerIndex < markers.Count && markers[markerIndex].Start <= i; markerIndex++)
+                {
+                    if (markers[markerIndex].Kind != AgentComposerMarkerKind.Table)
+                        hiddenEnd = Math.Max(hiddenEnd, markers[markerIndex].End);
+                }
+
+                if (i < hiddenEnd)
+                    continue;
+
+                text.Append(document.Text[i]);
+                styles.Add(document.Styles[i] & ~(AgentComposerStyle.TableSource | AgentComposerStyle.Muted));
+            }
+
+            return new CellContent(text.ToString(), styles.ToArray(), isHeader, cell.Start);
+        }
+
+        private static int FirstMarkerFrom(IReadOnlyList<AgentComposerMarker> markers, int position)
+        {
+            int low = 0;
+            int high = markers.Count;
+            while (low < high)
+            {
+                int middle = low + (high - low) / 2;
+                if (markers[middle].Start < position)
+                    low = middle + 1;
+                else
+                    high = middle;
+            }
+
+            return low;
+        }
+
+        public double Measure(AgentComposerTypography typography)
+        {
+            using TextLayout layout = Layout(typography, double.PositiveInfinity);
+            return layout.WidthIncludingTrailingWhitespace;
+        }
+
+        public TextLayout Layout(AgentComposerTypography typography, double width)
+        {
+            var segments = new List<AgentComposerTextSource.Segment>();
+            int start = 0;
+            while (start < _text.Length)
+            {
+                AgentComposerStyle style = _styles[start] | (_isHeader ? AgentComposerStyle.Bold : AgentComposerStyle.None);
+                int end = start + 1;
+                while (end < _text.Length && (_styles[end] | (_isHeader ? AgentComposerStyle.Bold : AgentComposerStyle.None)) == style)
+                    end++;
+                segments.Add(new AgentComposerTextSource.Segment(
+                    start, end - start, typography.Get(new AgentComposerRunKey(style, 0, AgentComposerRunRole.Text, false, 0)), null));
+                start = end;
+            }
+
+            var paragraph = new GenericTextParagraphProperties(
+                typography.Get(new AgentComposerRunKey(_isHeader ? AgentComposerStyle.Bold : AgentComposerStyle.None, 0, AgentComposerRunRole.Text, false, 0)),
+                TextAlignment.Left,
+                double.IsFinite(width) ? TextWrapping.Wrap : TextWrapping.NoWrap);
+            return new TextLayout(
+                new AgentComposerTextSource(_text, segments.ToArray()), paragraph, null,
+                double.IsFinite(width) ? Math.Max(1, width) : double.PositiveInfinity);
+        }
+
+        public void DrawChips(DrawingContext context, TextLayout layout, Point origin, IBrush brush)
+        {
+            int start = 0;
+            while (start < _styles.Length)
+            {
+                if ((_styles[start] & AgentComposerStyle.InlineCode) == 0)
+                {
+                    start++;
+                    continue;
+                }
+
+                int end = start;
+                while (end < _styles.Length && (_styles[end] & AgentComposerStyle.InlineCode) != 0)
+                    end++;
+                foreach (Rect rect in layout.HitTestTextRange(start, end - start))
+                    context.DrawRectangle(brush, null, rect.Translate(origin).Inflate(new Thickness(3, 0)), 4, 4);
+                start = end;
+            }
+        }
+    }
+}

@@ -418,3 +418,423 @@ internal sealed class AgentFormNumberEditor : AgentFormFieldEditor
 
     public override void FocusInput() => Box.Focus();
 
+    private void SetValue(double value)
+    {
+        if (_updating || !double.IsFinite(value))
+            return;
+        _updating = true;
+        try
+        {
+            Value = Snap(value);
+            Slider.Value = Value;
+            Box.Value = (decimal)Value;
+        }
+        finally
+        {
+            _updating = false;
+        }
+        ClearError();
+    }
+
+    private double Snap(double value)
+    {
+        value = Math.Clamp(value, _field.Min, _field.Max);
+        if (_field.Step is { } step)
+        {
+            // When the range is not a whole number of steps, the last grid point lies below Max; never round up past it.
+            // The tolerance keeps a decimal Max such as 0.3 = 3 × 0.1 reachable despite floating-point error.
+            double tolerance = step * 1e-9;
+            double steps = Math.Round((value - _field.Min) / step);
+            if (_field.Min + steps * step > _field.Max + tolerance)
+                steps = Math.Floor((_field.Max - _field.Min + tolerance) / step);
+            value = Math.Clamp(_field.Min + steps * step, _field.Min, _field.Max);
+        }
+        return Math.Clamp(Math.Round(value, _decimals), _field.Min, _field.Max);
+    }
+}
+
+// A swatch button that opens Beutl's color picker; the color follows the picker as it changes.
+internal sealed class AgentFormColorEditor : AgentFormFieldEditor
+{
+    private readonly Border _swatch;
+    private readonly TextBlock _text = new() { FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
+    private readonly AgentFormColorPicker _picker = new();
+
+    public AgentFormColorEditor(AgentUiColorField field) : base(field)
+    {
+        _swatch = new Border
+        {
+            Width = 22,
+            Height = 22,
+            CornerRadius = new CornerRadius(4),
+            BorderThickness = new Thickness(1),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _swatch.Bind(Border.BorderBrushProperty, _swatch.GetResourceObservable("ControlStrongStrokeColorDefaultBrush"));
+        Button = new Button
+        {
+            Name = "FormColorButton",
+            Padding = new Thickness(5, 4, 10, 4),
+            Content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7, Children = { _swatch, _text } }
+        };
+        AgentCardChrome.UseQuietActionTheme(Button);
+        Button.Click += (_, _) => _picker.Toggle(Button, Color ?? 0xFFFFFFFF, SetColor);
+        Color = AgentUiFormValues.TryParseColor(field.Default, out uint argb) ? argb : null;
+        UpdateView();
+        Build(Button);
+    }
+
+    internal Button Button { get; }
+    internal uint? Color { get; private set; }
+    internal SimpleColorPickerFlyout? Flyout => _picker.Flyout;
+
+    public override JsonNode? GetValue() => Color is { } argb ? JsonValue.Create(AgentUiFormValues.FormatColor(argb)) : null;
+
+    public override void FocusInput() => Button.Focus();
+
+    public override void Detach() => _picker.Hide();
+
+    internal void SetColor(uint argb)
+    {
+        Color = argb;
+        UpdateView();
+        ClearError();
+    }
+
+    private void UpdateView()
+    {
+        if (Color is { } argb)
+        {
+            _swatch.Background = new SolidColorBrush(Avalonia.Media.Color.FromUInt32(argb));
+            _text.Text = AgentUiFormValues.FormatColor(argb);
+            _text.Classes.Set("agent-caption", false);
+        }
+        else
+        {
+            _swatch.Bind(Border.BackgroundProperty, _swatch.GetResourceObservable("ControlAltFillColorTertiaryBrush"));
+            _text.Text = AgentStrings.SurfaceFormPickColor;
+            _text.Classes.Set("agent-caption", true);
+        }
+    }
+}
+
+// Swatches that each open the color picker, with a remove button beside each and an add button up to the maximum.
+internal sealed class AgentFormPaletteEditor : AgentFormFieldEditor
+{
+    private readonly AgentUiPaletteField _field;
+    private readonly List<uint> _colors = [];
+    private readonly WrapPanel _panel = new() { ItemSpacing = 6, LineSpacing = 6 };
+    private readonly AgentFormColorPicker _picker = new();
+
+    public AgentFormPaletteEditor(AgentUiPaletteField field) : base(field)
+    {
+        _field = field;
+        foreach (string color in field.Default ?? [])
+        {
+            if (AgentUiFormValues.TryParseColor(color, out uint argb))
+                _colors.Add(argb);
+        }
+        AddButton = AgentCardChrome.TextButton("PaletteAdd", Icon.Add, AgentStrings.SurfaceFormPaletteAdd, primary: false);
+        AddButton.Click += (_, _) => AddColor(_colors.Count > 0 ? _colors[^1] : 0xFFFFFFFF, openPicker: true);
+        Rebuild();
+        Build(_panel);
+    }
+
+    internal Button AddButton { get; }
+    internal IReadOnlyList<uint> Colors => _colors;
+    internal SimpleColorPickerFlyout? Flyout => _picker.Flyout;
+    internal IReadOnlyList<Button> SwatchButtons => _panel.Children.OfType<StackPanel>()
+        .Select(group => group.Children.OfType<Button>().First()).ToArray();
+
+    public override JsonNode? GetValue()
+        => _colors.Count == 0
+            ? null
+            : new JsonArray(_colors.Select(argb => (JsonNode?)JsonValue.Create(AgentUiFormValues.FormatColor(argb))).ToArray());
+
+    public override bool HasAnswer => _colors.Count > 0;
+
+    public override void FocusInput() => (SwatchButtons.FirstOrDefault() ?? AddButton).Focus();
+
+    public override void Detach() => _picker.Hide();
+
+    internal void AddColor(uint argb, bool openPicker = false)
+    {
+        if (_colors.Count >= _field.MaxColors)
+            return;
+        _colors.Add(argb);
+        Rebuild();
+        ClearError();
+        if (openPicker)
+            Edit(_colors.Count - 1);
+    }
+
+    internal void SetColor(int index, uint argb)
+    {
+        if (index < 0 || index >= _colors.Count)
+            return;
+        _colors[index] = argb;
+        if (SwatchButtons[index].Content is Border swatch)
+            swatch.Background = new SolidColorBrush(Color.FromUInt32(argb));
+        ToolTip.SetTip(SwatchButtons[index], AgentUiFormValues.FormatColor(argb));
+        ClearError();
+    }
+
+    internal void RemoveColor(int index)
+    {
+        if (index < 0 || index >= _colors.Count)
+            return;
+        _picker.Hide();
+        _colors.RemoveAt(index);
+        Rebuild();
+    }
+
+    private void Edit(int index)
+    {
+        Button swatch = SwatchButtons[index];
+        _picker.Toggle(swatch, _colors[index], argb => SetColor(index, argb));
+    }
+
+    private void Rebuild()
+    {
+        _panel.Children.Clear();
+        for (int i = 0; i < _colors.Count; i++)
+        {
+            int index = i;
+            string hex = AgentUiFormValues.FormatColor(_colors[i]);
+            var swatch = new Button
+            {
+                Name = "PaletteSwatch",
+                Padding = new Thickness(3),
+                Content = CreateSwatch(_colors[i], 22)
+            };
+            swatch.Bind(StyledElement.ThemeProperty, swatch.GetResourceObservable("TransparentButton"));
+            AutomationProperties.SetName(swatch, hex);
+            ToolTip.SetTip(swatch, hex);
+            swatch.Click += (_, _) => Edit(index);
+
+            var remove = new Button
+            {
+                Name = "PaletteRemove",
+                Padding = new Thickness(3),
+                MinHeight = 0,
+                VerticalAlignment = VerticalAlignment.Center,
+                Content = new FluentIcon { Icon = Icon.Dismiss, FontSize = 10 }
+            };
+            remove.Bind(StyledElement.ThemeProperty, remove.GetResourceObservable("TransparentButton"));
+            AutomationProperties.SetName(remove, AgentStrings.SurfaceFormPaletteRemove);
+            ToolTip.SetTip(remove, AgentStrings.SurfaceFormPaletteRemove);
+            remove.Click += (_, _) => RemoveColor(index);
+
+            _panel.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 1, Children = { swatch, remove } });
+        }
+        AddButton.IsEnabled = _colors.Count < _field.MaxColors;
+        _panel.Children.Add(AddButton);
+        ApplyHelp();
+    }
+}
+
+// Opens Beutl's color picker under a button and reports each color it shows until it closes.
+internal sealed class AgentFormColorPicker
+{
+    private Action<uint>? _apply;
+
+    public SimpleColorPickerFlyout? Flyout { get; private set; }
+
+    public void Toggle(Control target, uint argb, Action<uint> apply)
+    {
+        if (Flyout is { IsOpen: true } open)
+        {
+            bool sameTarget = ReferenceEquals(open.Target, target);
+            open.Hide();
+            if (sameTarget)
+                return;
+        }
+
+        if (Flyout is null)
+        {
+            Flyout = new SimpleColorPickerFlyout();
+            Flyout.ColorPicker.ColorChanged += (_, args) => _apply?.Invoke(ToArgb(args.NewValue));
+            Flyout.ColorPicker.ColorConfirmed += (_, args) => _apply?.Invoke(ToArgb(args.NewValue));
+            Flyout.Closed += (_, _) => _apply = null;
+        }
+
+        _apply = null;
+        Flyout.ColorPicker.Color = Color.FromUInt32(argb);
+        _apply = apply;
+        Flyout.ShowHideButtons(false);
+        Flyout.Placement = PlacementMode.Bottom;
+        Flyout.ShowAt(target);
+    }
+
+    public void Hide()
+    {
+        if (Flyout is { IsOpen: true } flyout)
+            flyout.Hide();
+    }
+
+    private static uint ToArgb(FluentAvalonia.UI.Media.Color2 color) => ((Color)color).ToUInt32();
+}
+
+// A time typed as Beutl's timecodes are, read at the scene's frame rate and answered in seconds.
+internal sealed class AgentFormDurationEditor : AgentFormFieldEditor
+{
+    private readonly string? _defaultText;
+    private readonly AgentUiDurationField _field;
+    private readonly AgentUiSurfaceServices _services;
+
+    public AgentFormDurationEditor(AgentUiDurationField field, AgentUiSurfaceServices services) : base(field)
+    {
+        _field = field;
+        _services = services;
+        Box = new TextBox
+        {
+            Name = "FormDurationBox",
+            PlaceholderText = "00:00:02.50 · 75f · 2.5s",
+            Text = _defaultText = field.Default is { } seconds ? AgentFormAnswers.FormatDuration(seconds, services.FrameRate) : null,
+            MaxLength = 64
+        };
+        ClearErrorOnTextChange(Box);
+        Build(Box);
+    }
+
+    internal TextBox Box { get; }
+
+    // The default is shown rounded to the display format, so an untouched box answers the exact default.
+    public override JsonNode? GetValue()
+        => _field.Default is { } exact && Box.Text == _defaultText ? JsonValue.Create(exact)
+            : AgentFormAnswers.TryParseDuration(Box.Text, _services.FrameRate, out double seconds) && IsInRange(seconds)
+                ? JsonValue.Create(seconds) : null;
+
+    public override bool HasAnswer => !string.IsNullOrWhiteSpace(Box.Text);
+
+    public override void FocusInput() => Box.Focus();
+
+    protected override string? GetValidationError()
+    {
+        if (string.IsNullOrWhiteSpace(Box.Text))
+            return Field.Required ? AgentStrings.SurfaceFormRequiredError : null;
+        Rational frameRate = _services.FrameRate;
+        if (!AgentFormAnswers.TryParseDuration(Box.Text, frameRate, out double seconds))
+            return AgentStrings.SurfaceFormDurationInvalid;
+        if (!IsInRange(seconds))
+        {
+            return string.Format(CultureInfo.CurrentCulture, AgentStrings.SurfaceFormOutOfRange,
+                AgentFormAnswers.FormatDuration(_field.Min ?? 0, frameRate),
+                AgentFormAnswers.FormatDuration(_field.Max ?? AgentUiSurfaceLimits.MaxKeyTimeSeconds, frameRate));
+        }
+        return null;
+    }
+
+    private bool IsInRange(double seconds)
+        => seconds >= (_field.Min ?? 0) && seconds <= (_field.Max ?? AgentUiSurfaceLimits.MaxKeyTimeSeconds);
+}
+
+// The candidate families, each written in its own font when it is installed.
+internal sealed class AgentFormFontEditor : AgentFormFieldEditor
+{
+    private readonly AgentUiFontField _field;
+    private readonly TextBlock[] _names;
+    private readonly ComboBoxItem[] _items;
+    private readonly bool[] _installed;
+
+    public AgentFormFontEditor(AgentUiFontField field) : base(field)
+    {
+        _field = field;
+        _names = new TextBlock[field.Options.Count];
+        _items = new ComboBoxItem[field.Options.Count];
+        _installed = Enumerable.Repeat(true, field.Options.Count).ToArray();
+        for (int i = 0; i < field.Options.Count; i++)
+        {
+            _names[i] = new TextBlock { Text = field.Options[i], FontSize = 14, TextTrimming = TextTrimming.CharacterEllipsis };
+            _items[i] = new ComboBoxItem { Name = "FormFontOption", Content = _names[i] };
+            AutomationProperties.SetName(_items[i], field.Options[i]);
+        }
+        Picker = new ComboBox
+        {
+            Name = "FormFontPicker",
+            ItemsSource = _items,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            PlaceholderText = AgentStrings.SurfaceFormChooseFont,
+            SelectedIndex = field.Default is { } value ? field.Options.ToList().IndexOf(value) : -1
+        };
+        Picker.SelectionChanged += (_, _) => ClearError();
+        Build(Picker);
+    }
+
+    internal ComboBox Picker { get; }
+    internal IReadOnlyList<TextBlock> OptionNames => _names;
+    internal IReadOnlyList<bool> InstalledStates => _installed;
+
+    public override JsonNode? GetValue()
+        => Picker.SelectedIndex >= 0 ? JsonValue.Create(_field.Options[Picker.SelectedIndex]) : null;
+
+    public override void FocusInput() => Picker.Focus();
+
+    // Beutl's own fonts are reachable only from the tree the card is in.
+    public override void Attach(Control host)
+    {
+        Beutl.Media.FontManager? fonts = ControlFonts.GetFonts(host);
+        var system = FontManager.Current.SystemFonts;
+        for (int i = 0; i < _field.Options.Count; i++)
+        {
+            string name = _field.Options[i];
+            bool installed = system.TryGetGlyphTypeface(name, FontStyle.Normal, FontWeight.Normal, FontStretch.Normal, out _)
+                || fonts?.FontFamilies.Any(family => family.Name == name) == true;
+            _names[i].FontFamily = installed
+                ? BeutlFontFamilyToAvaloniaConverter.ToAvalonia(new Beutl.Media.FontFamily(name), fonts)
+                : AvaloniaFontFamily.Default;
+            // A family that is not installed is dimmed, and its tooltip says why.
+            _installed[i] = installed;
+            _names[i].Opacity = installed ? 1 : 0.5;
+            ToolTip.SetTip(_items[i], installed ? null : AgentStrings.SurfaceFormFontNotInstalled);
+            AutomationProperties.SetHelpText(_items[i], installed ? null : AgentStrings.SurfaceFormFontNotInstalled);
+        }
+    }
+}
+
+internal sealed class AgentFormToggleEditor : AgentFormFieldEditor
+{
+    public AgentFormToggleEditor(AgentUiToggleField field) : base(field)
+    {
+        Switch = new ToggleSwitch
+        {
+            Name = "FormToggle",
+            IsChecked = field.Default,
+            OnContent = AgentStrings.SurfaceFormOn,
+            OffContent = AgentStrings.SurfaceFormOff
+        };
+        // The switch sits beside its label, so its own top and bottom margins add no gap above it.
+        Switch.HorizontalAlignment = HorizontalAlignment.Right;
+        BuildBeside(Switch);
+    }
+
+    internal ToggleSwitch Switch { get; }
+
+    public override JsonNode? GetValue() => JsonValue.Create(Switch.IsChecked == true);
+
+    public override void FocusInput() => Switch.Focus();
+}
+
+internal sealed class AgentFormTextEditor : AgentFormFieldEditor
+{
+    public AgentFormTextEditor(AgentUiTextField field) : base(field)
+    {
+        Box = new TextBox
+        {
+            Name = "FormTextBox",
+            Text = field.Default,
+            PlaceholderText = field.Placeholder,
+            MaxLength = field.MaxLength,
+            TextWrapping = TextWrapping.Wrap
+        };
+        ClearErrorOnTextChange(Box);
+        Build(Box);
+    }
+
+    internal TextBox Box { get; }
+
+    public override JsonNode? GetValue()
+        => Box.Text?.Trim() is { Length: > 0 } text ? JsonValue.Create(text) : null;
+
+    public override void FocusInput() => Box.Focus();
+}

@@ -241,3 +241,247 @@ internal sealed class AgentComposerTextPresenter : TextPresenter
 
     private bool[] ComputeReveal(AgentComposerMarkdownDocument document)
     {
+        IReadOnlyList<AgentComposerMarker> markers = document.Markers;
+        var reveal = new bool[markers.Count];
+        if (!IsRevealActive)
+            return reveal;
+
+        int caret = CaretIndex;
+        int tableEnd = -1;
+        for (int i = 0; i < markers.Count; i++)
+        {
+            AgentComposerMarker marker = markers[i];
+            // A table being edited shows all of its source.
+            if (marker.Start < tableEnd || marker.IsRevealedBy(caret))
+            {
+                reveal[i] = true;
+                if (marker.Kind == AgentComposerMarkerKind.Table)
+                    tableEnd = Math.Max(tableEnd, marker.End);
+            }
+        }
+
+        return reveal;
+    }
+
+    private void UpdateDisplay(AgentComposerDisplay? display, AgentComposerMarkdownDocument? document, bool[] reveal)
+    {
+        Display = display;
+        _layoutDocument = document;
+        _layoutReveal = reveal;
+    }
+
+    private AgentComposerTypography CreateTypography()
+    {
+        var typeface = new Typeface(FontFamily, FontStyle, FontWeight, FontStretch, FontVariations);
+        return new AgentComposerTypography(typeface, FontSize, FontFeatures)
+        {
+            Foreground = Foreground,
+            Muted = ResolveBrush("TextFillColorSecondaryBrush", Color.FromRgb(140, 140, 140)),
+            Link = ResolveBrush("AccentTextFillColorPrimaryBrush", Color.FromRgb(0, 120, 212)),
+            SelectionForeground = ShowSelectionHighlight ? SelectionForegroundBrush : null,
+            TaskBorder = ResolveBrush("DividerStrokeColorDefaultBrush", Color.FromArgb(48, 128, 128, 128)),
+            // The timeline's task boxes keep LiveMarkdown's colors: a DodgerBlue box with a check in the text color.
+            TaskCheckedFill = Brushes.DodgerBlue,
+            TaskCheckMark = ResolveBrush("TextFillColorPrimaryBrush", Colors.White),
+            TableBackground = ResolveBrush("ControlFillColorDefaultBrush", Color.FromArgb(16, 128, 128, 128)),
+            TableBorder = ResolveBrush("DividerStrokeColorDefaultBrush", Color.FromArgb(48, 128, 128, 128)),
+            CodeChip = ResolveBrush("SubtleFillColorSecondaryBrush", Color.FromArgb(24, 128, 128, 128)),
+        };
+    }
+
+    private IBrush ResolveBrush(string key, Color fallback)
+        => this.TryFindResource(key, ActualThemeVariant, out object? value) && value is IBrush brush
+            ? brush
+            : new ImmutableSolidColorBrush(fallback);
+
+    // Lays the display out, hanging the wrapped lines of list items, quotes and code under their content.
+    // A TextLayout has one paragraph indent for all of its lines, so each line's indent comes from a
+    // paragraph property that TextFormatter reads once as it starts the line. Whether a line wraps
+    // depends on its indent, so the indents are computed from a flush layout and refined until the lines
+    // they produce ask for the same indents. If they never settle, or the lines did not take the indents,
+    // the flush layout is kept, so a wrong indent is never shown.
+    private TextLayout CreateLayout(AgentComposerDisplay display, AgentComposerTypography typography, double maxWidth)
+    {
+        TextRunCache cache = _runCache;
+        TextLayout Build(double[]? indents) => new(
+            display.Source,
+            new ParagraphProperties(typography.Default, TextAlignment, TextWrapping, FlowDirection, LineHeight, LetterSpacing, indents),
+            null,
+            maxWidth,
+            double.PositiveInfinity,
+            0,
+            cache);
+
+        // The same display in the same paragraph settles on the same indents, so a layout made again for it,
+        // as on each measure and each caret or selection change, takes them without settling them again.
+        var paragraph = new HangingParagraph(display, maxWidth, TextWrapping, TextAlignment, FlowDirection, LetterSpacing);
+        if (_hanging is { } settled && settled.Paragraph == paragraph)
+            return Build(settled.Indents);
+
+        TextLayout layout = SettleIndents(Build, display, maxWidth, out double[]? indents);
+        _hanging = new SettledIndents(paragraph, indents);
+        return layout;
+    }
+
+    private TextLayout SettleIndents(
+        Func<double[]?, TextLayout> build, AgentComposerDisplay display, double maxWidth, out double[]? settled)
+    {
+        settled = null;
+        TextLayout flush = build(null);
+        if (TextWrapping == TextWrapping.NoWrap
+            || !double.IsFinite(maxWidth)
+            || FlowDirection != FlowDirection.LeftToRight
+            || TextAlignment is not (TextAlignment.Left or TextAlignment.Start)
+            || display.Document.HangingContentStarts.Count == 0)
+        {
+            return flush;
+        }
+
+        double[] indents = HangingIndents(flush, display, maxWidth);
+        if (Array.TrueForAll(indents, indent => indent == 0))
+            return flush;
+
+        for (int pass = 0; pass < 3; pass++)
+        {
+            TextLayout candidate = build(indents);
+            double[] wanted = HangingIndents(candidate, display, maxWidth);
+            if (HasIndents(candidate, wanted))
+            {
+                flush.Dispose();
+                settled = indents;
+                return candidate;
+            }
+
+            candidate.Dispose();
+            indents = wanted;
+        }
+
+        return flush;
+    }
+
+    private static double[] HangingIndents(TextLayout layout, AgentComposerDisplay display, double maxWidth)
+    {
+        IReadOnlyList<TextLine> lines = layout.TextLines;
+        var indents = new double[lines.Count];
+        int sourceLine = -1;
+        int contentStart = -1;
+        TextLine? first = null;
+        for (int i = 0; i < lines.Count; i++)
+        {
+            TextLine line = lines[i];
+            int lineStart = AgentComposerListText.LineStart(
+                display.Text, Math.Clamp(line.FirstTextSourceIndex, 0, display.Text.Length));
+            if (lineStart != sourceLine)
+            {
+                sourceLine = lineStart;
+                first = line;
+                contentStart = display.HangingContentStart(lineStart);
+                continue;
+            }
+
+            if (first is null || contentStart <= lineStart)
+                continue;
+
+            int hit = Math.Clamp(contentStart, first.FirstTextSourceIndex, first.FirstTextSourceIndex + first.Length);
+            double x = first.GetDistanceFromCharacterHit(new CharacterHit(hit)) - first.Start;
+            indents[i] = Math.Clamp(Math.Round(x), 0, Math.Floor(maxWidth / 2));
+        }
+
+        return indents;
+    }
+
+    private static bool HasIndents(TextLayout layout, double[] indents)
+    {
+        IReadOnlyList<TextLine> lines = layout.TextLines;
+        if (lines.Count != indents.Length)
+            return false;
+
+        for (int i = 0; i < lines.Count; i++)
+        {
+            if (Math.Abs(lines[i].Start - indents[i]) > 0.5)
+                return false;
+        }
+
+        return true;
+    }
+
+    private sealed class ParagraphProperties(
+        TextRunProperties defaultProperties,
+        TextAlignment textAlignment,
+        TextWrapping textWrapping,
+        FlowDirection flowDirection,
+        double lineHeight,
+        double letterSpacing,
+        double[]? indents) : TextParagraphProperties
+    {
+        private int _line;
+
+        public override FlowDirection FlowDirection => flowDirection;
+
+        public override TextAlignment TextAlignment => textAlignment;
+
+        public override double LineHeight => lineHeight;
+
+        public override bool FirstLineInParagraph => false;
+
+        public override TextRunProperties DefaultTextRunProperties => defaultProperties;
+
+        public override TextWrapping TextWrapping => textWrapping;
+
+        public override double Indent => 0;
+
+        public override double LetterSpacing => letterSpacing;
+
+        public override double ParagraphIndent
+        {
+            get
+            {
+                int line = _line++;
+                return indents is not null && line < indents.Length ? indents[line] : 0;
+            }
+        }
+    }
+
+    // A display laid out in a paragraph of the given width and settings.
+    private readonly record struct HangingParagraph(
+        AgentComposerDisplay Display,
+        double MaxWidth,
+        TextWrapping Wrapping,
+        TextAlignment Alignment,
+        FlowDirection FlowDirection,
+        double LetterSpacing);
+
+    // The indents a paragraph's layout settled on; null for none.
+    private sealed record SettledIndents(HangingParagraph Paragraph, double[]? Indents);
+
+    // What a display was made from, apart from the selection, which a display can change on its own. A
+    // layout for the same inputs shows the same display.
+    private sealed record DisplayInputs(
+        AgentComposerMarkdownDocument Document,
+        bool[] Reveal,
+        string? Preedit,
+        int Caret,
+        double MaxWidth,
+        ThemeVariant Theme,
+        double LetterSpacing,
+        FlowDirection FlowDirection,
+        AgentComposerTypography Typography)
+    {
+        // The caret counts through the syntax it shows, and for an IME composition, which sits at it.
+        public bool Matches(DisplayInputs other)
+            => ReferenceEquals(Document, other.Document)
+                && Reveal.AsSpan().SequenceEqual(other.Reveal)
+                && string.Equals(Preedit, other.Preedit, StringComparison.Ordinal)
+                && (string.IsNullOrEmpty(Preedit) || Caret == other.Caret)
+                && MaxWidth.Equals(other.MaxWidth)
+                && Equals(Theme, other.Theme)
+                && ShapesLike(other);
+
+        // Whether runs shaped for a display made from these inputs fit one made from the other's wherever
+        // the two show the same: the same run properties, letter spacing and flow direction.
+        public bool ShapesLike(DisplayInputs other)
+            => ReferenceEquals(Typography, other.Typography)
+                && LetterSpacing.Equals(other.LetterSpacing)
+                && FlowDirection == other.FlowDirection;
+    }
+}
