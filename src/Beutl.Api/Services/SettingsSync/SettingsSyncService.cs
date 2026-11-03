@@ -328,3 +328,334 @@ internal sealed partial class SettingsSyncService : IDisposable
     // Takes the cycle off the queue, and tells whether it is a full one.
     private bool ClearQueued(TaskCompletionSource queued)
     {
+        lock (_gate)
+        {
+            if (_queuedCycle == queued)
+                _queuedCycle = null;
+
+            return _queuedCycleIsFull;
+        }
+    }
+
+    // The end of every cycle, also of one that found sync off or failed: the activation floor counts from here, and the
+    // timer is armed again.
+    private void OnCycleEnded()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+
+            _lastCycleEnded = _time.GetTimestamp();
+            _periodicTimer.Change(PeriodicInterval, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private void OnAccountChanged(SettingsSyncAccount? account)
+    {
+        SettingsSyncAccount? previous = Interlocked.Exchange(ref _account, account);
+        // What this process applied belongs to the account that was signed in.
+        if (previous?.Id != account?.Id)
+            ForgetAppliedRevisions();
+
+        bool signedInAgain = false;
+        try
+        {
+            if (account is not null)
+            {
+                bool switched = _store.Locked(() =>
+                {
+                    SettingsSyncStateFile state = _store.ReadState();
+                    if (!state.Enabled || state.AccountId is null || state.AccountId == account.Id)
+                        return false;
+
+                    // Another account: its edits are not this one's to push, and sync asks to be turned on again.
+                    TurnOff(_store.ReadOutbox());
+                    return true;
+                });
+
+                if (switched)
+                    _logger.LogInformation("Another account signed in, so settings sync was turned off and its pending changes dropped.");
+                else
+                    signedInAgain = previous?.Id != account.Id;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Could not check settings sync against the signed-in account.");
+        }
+
+        PublishStatus();
+
+        bool started;
+        lock (_gate)
+            started = _started;
+
+        // Signed out with sync on, the outbox kept recording; signing in to the same account pushes it.
+        if (signedInAgain && started)
+            Trigger(full: true);
+    }
+
+    private void OnLocalChanged(SettingsSyncDocument document, IReadOnlyList<SettingsSyncLocalChange> changes)
+    {
+        try
+        {
+            SettingsSyncEditScope scope = _editScope;
+            bool recorded = Record(document, state =>
+            {
+                HashSet<string> splitKeys = [.. state.SplitKeys];
+                return [.. changes.SelectMany(change => document.ToWrites(change, scope, splitKeys))];
+            });
+
+            if (recorded)
+                ScheduleDebouncedSync();
+        }
+        catch (Exception ex)
+        {
+            // Raised inside a setter or before settings.json is saved, so nothing may escape.
+            _logger.LogError(ex, "Could not record a change for settings sync.");
+        }
+    }
+
+    // Writes to the outbox while sync is on for the document, also while signed out. False when it is off.
+    private bool Record(SettingsSyncDocument document, Func<SettingsSyncStateFile, IReadOnlyList<SettingsSyncWrite>> writes)
+        => _store.Locked(() =>
+        {
+            SettingsSyncStateFile state = _store.ReadState();
+            if (!IsRecording(state, document.Name))
+                return false;
+
+            IReadOnlyList<SettingsSyncWrite> list = writes(state);
+            if (list.Count == 0)
+                return false;
+
+            SettingsSyncOutboxFile outbox = _store.ReadOutbox();
+            if (outbox.AccountId != state.AccountId)
+            {
+                outbox.AccountId = state.AccountId;
+                outbox.Entries.Clear();
+            }
+
+            foreach (SettingsSyncWrite write in list)
+            {
+                // The last entry per document, key, slot and environment is kept; one for every environment replaces
+                // them all.
+                outbox.Entries.RemoveAll(entry => entry.Document == document.Name && entry.Key == write.Key
+                                                  && (write.Slot == SettingsSyncSlot.Every
+                                                      || (entry.Slot == write.Slot && entry.EnvironmentId == write.EnvironmentId)));
+                outbox.Entries.Add(new SettingsSyncOutboxEntry(
+                    document.Name, write.Key, write.Slot, write.Value?.DeepClone(), write.Removed, outbox.NextSequence++,
+                    write.EnvironmentId));
+            }
+
+            _store.WriteOutbox(outbox);
+            if (ReferenceEquals(document, _settings) && UpdateSplitKeys(state.SplitKeys, list))
+                _store.WriteState(state);
+
+            // What is here no longer is the revision this process applied, whatever becomes of the entries: another
+            // process on the home can replace them and push a value the cloud already has, which changes no revision.
+            ForgetAppliedRevisions(document.Name);
+            return true;
+        });
+
+    // Keeps the split keys in step with the writes, so that the next edit of a key just split goes to the same slot.
+    private static bool UpdateSplitKeys(List<string> splitKeys, IEnumerable<SettingsSyncWrite> writes)
+    {
+        bool changed = false;
+        foreach (SettingsSyncWrite write in writes)
+        {
+            // A write for another environment splits the key there, not here.
+            if (write.EnvironmentId is not null || !SettingsSyncScopes.IsShared(write.Key))
+                continue;
+
+            if (write is { Slot: SettingsSyncSlot.Environment, Removed: false })
+            {
+                if (!splitKeys.Contains(write.Key))
+                {
+                    splitKeys.Add(write.Key);
+                    changed = true;
+                }
+            }
+            else if (write.Slot is SettingsSyncSlot.Environment or SettingsSyncSlot.Every)
+            {
+                changed |= splitKeys.Remove(write.Key);
+            }
+        }
+
+        return changed;
+    }
+
+    private void ScheduleDebouncedSync()
+    {
+        lock (_gate)
+        {
+            // The first edit opens the window and later ones join it, so a stream of edits cannot hold the push back.
+            if (_disposed || _debounceTimer is not null)
+                return;
+
+            _debounceTimer = _time.CreateTimer(_ => OnDebounceElapsed(), null, DebounceDelay, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private void OnDebounceElapsed()
+    {
+        lock (_gate)
+        {
+            _debounceTimer?.Dispose();
+            _debounceTimer = null;
+            if (_disposed)
+                return;
+        }
+
+        Trigger(full: false);
+    }
+
+    private void Trigger(bool full, bool onThreadPool = false)
+    {
+        Task sync = QueueCycle(full, onThreadPool);
+        lock (_gate)
+            _triggeredSync = sync;
+    }
+
+    // Sync on, not stopped, and on for the document. The account need not be signed in.
+    private static bool IsRecording(SettingsSyncStateFile state, string document)
+        => state is { Enabled: true, StopReason: null, AccountId: not null } && IsDocumentEnabled(state, document);
+
+    private static bool IsDocumentEnabled(SettingsSyncStateFile state, string document)
+        => state.Documents.TryGetValue(document, out SettingsSyncDocumentState? documentState)
+           && documentState is { Enabled: true, StopReason: null };
+
+    private static SettingsSyncDocumentState DocumentState(SettingsSyncStateFile state, string document)
+    {
+        if (!state.Documents.TryGetValue(document, out SettingsSyncDocumentState? documentState))
+            state.Documents[document] = documentState = new SettingsSyncDocumentState();
+
+        return documentState;
+    }
+
+    // Sync off: nothing is recorded or pushed, and what this home knew of the cloud is forgotten. Nothing else here or in
+    // the cloud is deleted. Callers hold the state lock.
+    private void TurnOff(SettingsSyncOutboxFile outbox)
+    {
+        _store.WriteState(new SettingsSyncStateFile());
+        // The sequence keeps counting, so a cycle still running elsewhere cannot take a new entry for one it sent.
+        outbox.AccountId = null;
+        outbox.Entries.Clear();
+        _store.WriteOutbox(outbox);
+        _store.DeleteDocuments();
+        ForgetAppliedRevisions();
+    }
+
+    // Since the revision, what is here may have changed without the outbox knowing: sync was off, or off for the
+    // document, or the account changed. A light cycle then syncs the document again. Every one when null.
+    private void ForgetAppliedRevisions(string? document = null)
+    {
+        lock (_gate)
+        {
+            if (document is null)
+                _appliedRevisions.Clear();
+            else
+                _appliedRevisions.Remove(document);
+        }
+    }
+
+    private void SetSyncing(bool syncing)
+    {
+        lock (_gate)
+            _syncing = syncing;
+
+        PublishStatus();
+    }
+
+    private void PublishStatus()
+    {
+        SettingsSyncStateFile state;
+        try
+        {
+            state = _store.Locked(_store.ReadState);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not read the settings sync state.");
+            return;
+        }
+
+        SettingsSyncAccount? account = Volatile.Read(ref _account);
+        bool syncing;
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+
+            syncing = _syncing;
+        }
+
+        SettingsSyncStatus status = ComputeStatus(state, account, syncing);
+        lock (_statusGate)
+            _status.Value = status;
+    }
+
+    private SettingsSyncStatus ComputeStatus(SettingsSyncStateFile state, SettingsSyncAccount? account, bool syncing)
+    {
+        if (!state.Enabled)
+            return SettingsSyncStatus.Off;
+
+        string[] enabled = [.. _documents.Select(document => document.Name).Where(name => IsDocumentEnabled(state, name))];
+        if (state.StopReason is { } reason)
+            return new SettingsSyncStatus(SettingsSyncStatusKind.Stopped, state.LastSyncAt, StopReason: reason, EnabledDocuments: enabled);
+
+        if (account is null || account.Id != state.AccountId)
+            return new SettingsSyncStatus(SettingsSyncStatusKind.SignedOut, state.LastSyncAt, EnabledDocuments: enabled);
+
+        if (syncing)
+            return new SettingsSyncStatus(SettingsSyncStatusKind.Syncing, state.LastSyncAt, EnabledDocuments: enabled);
+
+        if (state.LastError is { } error)
+        {
+            return new SettingsSyncStatus(
+                SettingsSyncStatusKind.Error, state.LastSyncAt, error, state.LastErrorDocument, EnabledDocuments: enabled);
+        }
+
+        // A document sync turned off by itself, such as one that grew too large, until the user turns it on again.
+        foreach (SettingsSyncDocument document in _documents)
+        {
+            if (state.Documents.TryGetValue(document.Name, out SettingsSyncDocumentState? documentState)
+                && documentState.StopReason is { } stopped)
+            {
+                return new SettingsSyncStatus(
+                    SettingsSyncStatusKind.Error, state.LastSyncAt, stopped, document.Name, EnabledDocuments: enabled);
+            }
+        }
+
+        return new SettingsSyncStatus(SettingsSyncStatusKind.Idle, state.LastSyncAt, EnabledDocuments: enabled)
+        {
+            PartsLeftLocal = PartsLeftLocal(state),
+        };
+    }
+
+    private async Task<T> OnUiThreadAsync<T>(Func<T> function)
+    {
+        T result = default!;
+        await _runOnUiThread(() => result = function()).ConfigureAwait(false);
+        return result;
+    }
+
+    private void RaiseUICultureChanged()
+        => UICultureChangedBySync?.Invoke(this, _configuration.ViewConfig.UICulture.Value);
+
+    private SettingsSyncEnvironmentFile EnvironmentSnapshot()
+    {
+        lock (_gate)
+        {
+            return new SettingsSyncEnvironmentFile
+            {
+                Id = _environment.Id,
+                MachineName = _environment.MachineName,
+                MachineIdHash = _environment.MachineIdHash,
+                Os = _environment.Os,
+                HomePath = _environment.HomePath,
+                Name = _environment.Name,
+            };
+        }
+    }
+}

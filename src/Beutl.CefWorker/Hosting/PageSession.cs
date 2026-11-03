@@ -1293,3 +1293,1299 @@ internal sealed class PageSession : IPageEvents
     public PageSession(PageOptions options)
     {
         _options = options;
+        _files = new PageFiles(options.RootDirectory, options.EntryFile);
+        _client = new PageClient(this);
+        _observer = new DevToolsObserver(this);
+    }
+
+    public PageFiles Files => _files;
+
+    // The picture behind the clips of the render that is being drawn; served to the page while its script reads it.
+    private PageBackdrop? _backdrop;
+
+    PageBackdrop? IPageEvents.ActiveBackdrop => Volatile.Read(ref _backdrop);
+
+    // Takes the picture away after the frame. A page that could not be reached to say so is a fault of the render that follows.
+    private async Task RemoveBackdropAsync()
+    {
+        try
+        {
+            await EvaluateAsync(RemoveBackdropScript, awaitPromise: false, CancellationToken.None);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or TimeoutException or OperationCanceledException)
+        {
+            _warnings.Add("the picture behind the clips could not be taken away: " + ex.Message);
+        }
+    }
+
+    public cef_rect_t ViewRect => new() { x = 0, y = 0, width = _options.Width, height = _options.Height };
+
+    public float DeviceScaleFactor => _options.DeviceScaleFactor;
+
+    public int PixelWidth => (int)Math.Round(_options.Width * (double)_options.DeviceScaleFactor);
+
+    public int PixelHeight => (int)Math.Round(_options.Height * (double)_options.DeviceScaleFactor);
+
+    public bool IsFaulted => _fault is not null;
+
+    /// <summary>
+    /// The page's own length in seconds (<c>window.__hf.duration</c>) as it said it last: when it was opened, and after each seek that a
+    /// request made, which is where a page that loads again for new variables says the length that comes from them. Null where it gives none.
+    /// </summary>
+    public double? Duration { get; private set; }
+
+    public bool HasFrameContract { get; private set; }
+
+    // ---- opening and closing ----
+
+    public async Task<PageInfo> OpenAsync(CancellationToken ct)
+    {
+        var watch = Stopwatch.StartNew();
+        if (!File.Exists(Path.Combine(_files.RootDirectory, _files.EntryFile.Replace('/', Path.DirectorySeparatorChar))))
+        {
+            throw new FileNotFoundException("The page's HTML file does not exist.", Path.Combine(_files.RootDirectory, _files.EntryFile));
+        }
+
+        _created = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _load = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        CreateBrowser();
+        await WaitAsync(_created.Task, ct, _options.ReadyTimeout, "the browser to be created");
+
+        // The blank page the browser starts on loads first; wait it out so the load below is the page's own.
+        if (BrowserIsLoading())
+        {
+            await WaitAsync(_load.Task, ct, _options.ReadyTimeout, "the blank page");
+        }
+
+        await CallAsync("Page.enable", "{}", ct);
+        await CallAsync("Runtime.enable", "{}", ct);
+        await AddScriptAsync(IsolationScript, ct);
+        await AddScriptAsync(VariableBindingScript, ct);
+        if (s_watchChanges)
+        {
+            await AddScriptAsync(ChangeWatchScript, ct);
+        }
+
+        await AddScriptAsync(PageHelpersScript, ct);
+        await InstallBootstrapAsync(_options.VariablesJson, ct);
+
+        PageInfo info = await LoadAsync(ct);
+        Duration = info.Duration;
+        HasFrameContract = info.HasFrameContract;
+        return info with { LoadMilliseconds = watch.Elapsed.TotalMilliseconds, SharedTextureKind = _exporter?.Kind };
+    }
+
+    private async Task<PageInfo> LoadAsync(CancellationToken ct)
+    {
+        _warnings.BeginLoad();
+        _load = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await CallAsync("Page.navigate", $"{{\"url\":{JsonSerializer.Serialize(_files.EntryUrl)}}}", ct);
+        bool loaded = await WaitAsync(_load.Task, ct, _options.ReadyTimeout, "the page to load");
+        if (!loaded)
+        {
+            throw new InvalidOperationException($"The page could not be loaded: {_fault ?? "unknown error"}.");
+        }
+
+        PageInfo info = await WaitForFrameContractAsync(ct);
+        // What the page said while it loaded, and what its frame contract was missing: both are said once with the first frame that
+        // draws the page, and in that order, so that the cause is before the symptom.
+        return info with { Warnings = _warnings.CompleteLoad(info.Warnings) };
+    }
+
+    private async Task<PageInfo> WaitForFrameContractAsync(CancellationToken ct)
+    {
+        var warnings = new List<string>();
+        var watch = Stopwatch.StartNew();
+        // A page that defines the contract does so while it loads. One that has not by the time it has loaded and a
+        // moment has passed does not define it at all; it is drawn as it is, with a warning.
+        TimeSpan grace = TimeSpan.FromMilliseconds(Math.Min(1500, _options.ReadyTimeout.TotalMilliseconds));
+        bool hasSeek = false;
+        bool ready = false;
+        double? duration = null;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            JsonElement state = await EvaluateAsync(ReadyScript, awaitPromise: false, ct);
+            if (state.TryGetProperty("error", out JsonElement error))
+            {
+                throw new InvalidOperationException($"The page failed to start: {error.GetString()}");
+            }
+
+            hasSeek = state.TryGetProperty("hasSeek", out JsonElement hs) && hs.GetBoolean();
+            duration = state.TryGetProperty("duration", out JsonElement du) && du.ValueKind == JsonValueKind.Number ? du.GetDouble() : null;
+            ready = state.TryGetProperty("ready", out JsonElement rd) && rd.GetBoolean();
+            if (ready)
+            {
+                break;
+            }
+
+            bool complete = state.TryGetProperty("complete", out JsonElement cp) && cp.GetBoolean()
+                && state.TryGetProperty("url", out JsonElement url) && _files.IsPageUrl(url.GetString());
+            TimeSpan limit = hasSeek ? _options.ReadyTimeout : grace;
+            // After the document loaded, an explicit zero can be the result of the supplied variables.
+            // A missing duration can still arrive from an asynchronous setup.
+            if (complete && (watch.Elapsed >= limit || (hasSeek && duration == 0)))
+            {
+                warnings.Add(hasSeek
+                    ? "window.__hf.duration did not become greater than 0; the page is drawn as it is."
+                    : "The page does not define window.__hf; it is drawn as it is, without seeking.");
+                break;
+            }
+
+            if (watch.Elapsed >= _options.ReadyTimeout)
+            {
+                warnings.Add("The page did not finish loading in time; it is drawn as it is.");
+                break;
+            }
+
+            await Task.Delay(10, ct);
+        }
+
+        JsonElement declarations = await EvaluateAsync(DeclarationsScript, awaitPromise: false, ct);
+        string? declarationsJson = declarations.ValueKind == JsonValueKind.Array && declarations.GetArrayLength() > 0
+            ? declarations.GetRawText()
+            : null;
+        // Whether the page keeps the whole contract, a seek and a duration above zero, and not whether it has a seek: a page that
+        // gave up waiting for its duration is drawn as it is, and says so.
+        return new PageInfo(ready, duration, declarationsJson, warnings, 0);
+    }
+
+    public async Task CloseAsync()
+    {
+        if (_closing)
+        {
+            return;
+        }
+
+        _closing = true;
+        foreach (TaskCompletionSource<JsonDocument> waiter in _pending.Values)
+        {
+            waiter.TrySetException(new OperationCanceledException("The page was closed."));
+        }
+
+        _pending.Clear();
+        _paint?.TrySetException(new OperationCanceledException("The page was closed."));
+        if (BeginClose())
+        {
+            await Task.WhenAny(_closed!.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+        }
+
+        ReleaseHostObjects();
+        if (s_checkReferences)
+        {
+            WorkerLog.Information($"browser released by CEF: {await WaitForSoleReferenceAsync()}");
+        }
+
+        ReleaseBrowser();
+
+        _observer.Release();
+        _client.ReleaseAll();
+        _exporter?.Dispose();
+        _exporter = null;
+    }
+
+    // CEF drops its own references to the browser some turns after it has closed; what is left then is ours, and what a callback kept.
+    private async Task<bool> WaitForSoleReferenceAsync()
+    {
+        var waited = Stopwatch.StartNew();
+        while (!HasSoleReference())
+        {
+            if (waited.Elapsed > TimeSpan.FromSeconds(3))
+            {
+                return false;
+            }
+
+            await Task.Delay(20);
+        }
+
+        return true;
+    }
+
+    private unsafe bool HasSoleReference() => _browser == null || _browser->@base.has_one_ref(&_browser->@base) != 0;
+
+    // ---- frames ----
+
+    /// <summary>
+    /// Draws the page at <paramref name="seconds"/> into <paramref name="destination"/>, whose size is
+    /// <see cref="PixelWidth"/> × <see cref="PixelHeight"/> pixels of 4 bytes each.
+    /// </summary>
+    public Task<PageFrameResult> RenderAsync(double seconds, string? variablesJson, nint destination, int capacity, CancellationToken ct)
+        => RenderAsync(seconds, variablesJson, selection: null, destination, capacity, requirePixels: false, ct);
+
+    /// <summary>
+    /// Draws one clip of the composition, or the page without its clips (<paramref name="clipId"/> empty), as the frame above does the page.
+    /// Where the page hands its frames over as textures of the GPU, the result names the texture and <paramref name="destination"/> is
+    /// left alone, unless <paramref name="requirePixels"/> asks for the pixels.
+    /// </summary>
+    public Task<PageFrameResult> RenderAsync(
+        double seconds, string? variablesJson, string? clipId, nint destination, int capacity, bool requirePixels, CancellationToken ct)
+        => RenderAsync(seconds, variablesJson, ClipSelection.FromClipId(clipId), destination, capacity, requirePixels, ct);
+
+    /// <summary>
+    /// Draws the parts of the composition that <paramref name="selection"/> names, in one render, composed by the page; null draws the
+    /// whole page. The texture and the pixels are as for the overload with a clip id.
+    /// </summary>
+    public Task<PageFrameResult> RenderAsync(
+        double seconds, string? variablesJson, ClipSelection? selection, nint destination, int capacity, bool requirePixels,
+        CancellationToken ct)
+        => RenderAsync(seconds, variablesJson, selection, destination, capacity, requirePixels, backdrop: null, ct);
+
+    /// <summary>
+    /// Draws the parts that <paramref name="selection"/> names over <paramref name="backdrop"/>, a picture of what is behind them: it is the
+    /// bottom of the composition for this frame, so that a clip that blends with or filters what is behind it reads that. The page itself is
+    /// not part of such a render, whose selection says what the clips are.
+    /// </summary>
+    public async Task<PageFrameResult> RenderAsync(
+        double seconds, string? variablesJson, ClipSelection? selection, nint destination, int capacity, bool requirePixels,
+        PageBackdrop? backdrop, CancellationToken ct)
+        => await RenderAsync(seconds, variablesJson, selection, destination, capacity, requirePixels, backdrop, since: 0, ct);
+
+    /// <summary>
+    /// Draws the parts that <paramref name="selection"/> names as the render above does, unless <paramref name="since"/> is the stamp of
+    /// the frame of the same parts that the page drew last, and the page is as it was then: nothing is drawn, and the result says so.
+    /// </summary>
+    /// <remarks>
+    /// "As it was" is what the watch of the document says after the seek of this request (see <see cref="ChangeWatchScript"/>); a page that
+    /// cannot be told gives no stamp, so that it is drawn every time. A render over a picture is never taken for another.
+    /// </remarks>
+    public async Task<PageFrameResult> RenderAsync(
+        double seconds, string? variablesJson, ClipSelection? selection, nint destination, int capacity, bool requirePixels,
+        PageBackdrop? backdrop, long since, CancellationToken ct)
+    {
+        if (_fault is not null)
+        {
+            throw new InvalidOperationException($"The page is no longer usable: {_fault}");
+        }
+
+        int needed = checked(PixelWidth * PixelHeight * 4);
+        if (capacity < needed)
+        {
+            throw new ArgumentOutOfRangeException(nameof(capacity), $"The frame needs {needed} bytes.");
+        }
+
+        _warnings.BeginRender();
+        // The host has opened the texture of the last frame before it asks for this one, and has a reference of its own to it.
+        _exporter?.ReleaseExported();
+        var watch = Stopwatch.StartNew();
+        QuerySeekState? reusedQuery = _lastQuerySeek;
+        _lastQuerySeek = null;
+
+        bool reloaded = await EnsureVariablesLoadedAsync(variablesJson, ct);
+        // A reload for new variables captured its own load warnings; the renders after this one must not keep what the page
+        // reported while this one was drawn.
+        _warnings.ClearAfterLoad();
+        bool reuseSeek = s_watchChanges
+            && !reloaded
+            && reusedQuery is not null
+            && BitConverter.DoubleToInt64Bits(reusedQuery.Time) == BitConverter.DoubleToInt64Bits(seconds)
+            && string.Equals(reusedQuery.Variables, EffectiveVariables(variablesJson), StringComparison.Ordinal);
+
+        string selected = SerializeSelection(selection);
+        bool applyIsolation = selection is not null || _isolationApplied;
+        bool shouldProbe = backdrop is null && s_watchChanges;
+        WatchState? state = await PrepareFrameAsync(
+            seconds,
+            applyIsolation,
+            selected,
+            shouldProbe,
+            reuseSeek ? reusedQuery : null,
+            ct);
+
+        if (state is { Stable: true } stable
+            && since != 0
+            && _paints.TryGetValue(selected, out PaintRecord record)
+            && record.Stamp == since
+            && record.Epoch == stable.Epoch
+            && string.Equals(record.Doc, stable.Doc, StringComparison.Ordinal))
+        {
+            return new PageFrameResult(
+                PixelWidth, PixelHeight, watch.Elapsed.TotalMilliseconds, 0, _warnings.TakeFrameWarnings(), Stamp: since, Unchanged: true);
+        }
+
+        if (backdrop is not null)
+        {
+            if (backdrop.Width != PixelWidth || backdrop.Height != PixelHeight)
+            {
+                throw new ArgumentException(
+                    $"The picture behind the clips is {backdrop.Width} by {backdrop.Height} pixels, and a frame of the page is {PixelWidth} by {PixelHeight}.",
+                    nameof(backdrop));
+            }
+
+            // The page reads the picture while the script runs, and not after: it is served for that long.
+            Volatile.Write(ref _backdrop, backdrop);
+            try
+            {
+                string cssWidth = _options.Width.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                string cssHeight = _options.Height.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                await EvaluateAsync(
+                    $"{InstallBackdropScript}{backdrop.Width},{backdrop.Height},{cssWidth},{cssHeight},{JsonSerializer.Serialize(_files.BackdropUrl)})",
+                    awaitPromise: true,
+                    ct);
+            }
+            finally
+            {
+                Volatile.Write(ref _backdrop, null);
+            }
+        }
+
+        double seekMs = watch.Elapsed.TotalMilliseconds;
+        watch.Restart();
+        _target = destination;
+        _targetCapacity = capacity;
+        _paintedWidth = 0;
+        _exported = null;
+        _requirePixels = requirePixels;
+        try
+        {
+            await PaintAsync(ct);
+        }
+        finally
+        {
+            _target = 0;
+            if (backdrop is not null)
+            {
+                // What is behind the clips of one frame is not behind those of the next, and the page is asked for the same time again.
+                await RemoveBackdropAsync();
+            }
+        }
+
+        double paintMs = watch.Elapsed.TotalMilliseconds;
+        long stamp = 0;
+        if (state is { Stable: true } painted)
+        {
+            if (_paints.Count >= MaxPaintRecords)
+            {
+                _paints.Clear();
+            }
+
+            stamp = ++_nextStamp;
+            _paints[selected] = new PaintRecord(stamp, painted.Doc, painted.Epoch);
+        }
+
+        return new PageFrameResult(_paintedWidth, _paintedHeight, seekMs, paintMs, _warnings.TakeFrameWarnings(), _exported, stamp);
+    }
+
+    private string EffectiveVariables(string? variablesJson) => variablesJson ?? _loadedVariablesJson ?? "";
+
+    private async Task<bool> EnsureVariablesLoadedAsync(string? variablesJson, CancellationToken ct)
+    {
+        // No variables in the request leaves the page as it is; an empty object sets every variable to its default.
+        if (variablesJson is not null && !string.Equals(variablesJson, _loadedVariablesJson ?? "", StringComparison.Ordinal))
+        {
+            // A page reads its variables while it starts, so a new set starts it again.
+            await ReloadAsync(variablesJson, ct);
+            return true;
+        }
+
+        return false;
+    }
+
+    // Runs seek (or validates and reuses a saved QueryAsync seek when page state is unchanged), optional clip isolation
+    // and optional change probe in a single CDP evaluation via the pre-installed __beutl helper.
+    private async Task<WatchState?> PrepareFrameAsync(
+        double seconds, bool applyIsolation, string selectedJson, bool shouldProbe, QuerySeekState? candidateReuse, CancellationToken ct)
+    {
+        string t = seconds.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+        string expr = candidateReuse is not null
+            ? $"window.__beutl?window.__beutl.prepareFrame({t},false,{(applyIsolation ? "true" : "false")},{selectedJson},{(shouldProbe ? "true" : "false")},{JsonSerializer.Serialize(candidateReuse.Watch.Doc)},{candidateReuse.Watch.Epoch},{candidateReuse.TimeoutTicks}):null"
+            : $"window.__beutl?window.__beutl.prepareFrame({t},true,{(applyIsolation ? "true" : "false")},{selectedJson},{(shouldProbe ? "true" : "false")},null,null,null):null";
+        JsonElement result = await EvaluateAsync(expr, awaitPromise: true, ct);
+        if (result.ValueKind == JsonValueKind.Object)
+        {
+            bool sought = !result.TryGetProperty("sought", out JsonElement soughtProp) || soughtProp.ValueKind != JsonValueKind.False;
+            if (sought)
+            {
+                ReadSeek(result);
+            }
+            else if (candidateReuse is not null)
+            {
+                foreach (string warning in candidateReuse.Warnings)
+                {
+                    _warnings.Add(warning);
+                }
+
+                Duration = candidateReuse.Duration;
+            }
+
+            if (applyIsolation)
+            {
+                _isolationApplied = result.TryGetProperty("isolated", out JsonElement iso) && iso.ValueKind == JsonValueKind.True;
+            }
+
+            return shouldProbe && result.TryGetProperty("probe", out JsonElement probe) ? ReadProbe(probe) : null;
+        }
+
+        // Fallback if the pre-installed helper is absent.
+        ReadSeek(await EvaluateAsync(SeekScript + t + ")", awaitPromise: true, ct));
+        if (applyIsolation)
+        {
+            await EvaluateAsync(WatchBegin + IsolationStyleScript + selectedJson + ")" + WatchEnd, awaitPromise: false, ct);
+            _isolationApplied = selectedJson != "null";
+        }
+
+        return shouldProbe ? await ProbeAsync(ct) : null;
+    }
+
+    // The watch of the document says whether it is as it was at the question before. Null where there is no watch, which is a page
+    // that replaced it or a document that was not made for it: that page is drawn every time.
+    private async Task<WatchState?> ProbeAsync(CancellationToken ct)
+    {
+        try
+        {
+            JsonElement answer = await EvaluateAsync(ProbeScript, awaitPromise: false, ct);
+            return ReadProbe(answer);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or KeyNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    private WatchState? ReadProbe(JsonElement answer)
+    {
+        if (answer.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        try
+        {
+            bool stable = answer.GetProperty("stable").GetBoolean();
+            if (s_trace)
+            {
+                string said = stable
+                    ? $"the page is as it was: {(answer.GetProperty("cause").GetString() is { Length: > 0 } cause ? "no, " + cause : "yes")}"
+                    : $"the page cannot be told to be as it was: {answer.GetProperty("why").GetString()}";
+                WorkerLog.Information(said);
+                _warnings.Add(said);
+            }
+
+            return new WatchState(answer.GetProperty("doc").GetString() ?? "", answer.GetProperty("epoch").GetInt64(), stable);
+        }
+        catch (KeyNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    // Puts the page at the time, with the variables, and waits for what the seek leaves pending.
+    private async Task SeekAsync(double seconds, string? variablesJson, CancellationToken ct)
+    {
+        await EnsureVariablesLoadedAsync(variablesJson, ct);
+
+        string t = seconds.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+        ReadSeek(await EvaluateAsync($"window.__beutl?window.__beutl.seek({t}):{SeekScript}{t})", awaitPromise: true, ct));
+    }
+
+    // What a seek says: that the page's seek threw, and the length that the page has when it is over.
+    private void ReadSeek(JsonElement seek)
+    {
+        if (seek.ValueKind != JsonValueKind.Object)
+        {
+            return;
+        }
+
+        if (seek.TryGetProperty("failure", out JsonElement failure) && failure.ValueKind == JsonValueKind.String)
+        {
+            _warnings.Add("seek threw: " + failure.GetString());
+        }
+
+        Duration = seek.TryGetProperty("duration", out JsonElement duration) && duration.ValueKind == JsonValueKind.Number
+            ? duration.GetDouble()
+            : null;
+        HasFrameContract = Duration > 0 && seek.TryGetProperty("hasSeek", out JsonElement hasSeek) && hasSeek.GetBoolean();
+    }
+
+    private static string SerializeSelection(ClipSelection? selection)
+    {
+        if (selection is null)
+        {
+            return "null";
+        }
+
+        var builder = new StringBuilder("{\"page\":").Append(selection.IncludePage ? "true" : "false").Append(",\"clips\":[");
+        for (int i = 0; i < selection.ClipIds.Count; i++)
+        {
+            if (i > 0)
+            {
+                builder.Append(',');
+            }
+
+            builder.Append(JsonSerializer.Serialize(selection.ClipIds[i]));
+        }
+
+        return builder.Append("]}").ToString();
+    }
+
+    /// <summary>
+    /// Says where the browser paints each top-level timed clip of the page at <paramref name="seconds"/>: the page is put at the time,
+    /// and the browser is asked for the paint order of the boxes it holds, which counts the stacking contexts and z-indexes of the page.
+    /// Nothing is painted.
+    /// </summary>
+    public async Task<IReadOnlyList<PageClipFact>> QueryAsync(
+        double seconds, string? variablesJson, bool includeStyles, CancellationToken ct)
+    {
+        if (_fault is not null)
+        {
+            throw new InvalidOperationException($"The page is no longer usable: {_fault}");
+        }
+
+        _warnings.BeginAuxiliaryQuery();
+        _lastQuerySeek = null;
+        await EnsureVariablesLoadedAsync(variablesJson, ct);
+        // A reload for new variables leaves its own load warnings for the next frame; what the query said is not the frame's.
+        _warnings.ClearAfterLoad();
+
+        string t = seconds.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+        bool clearIsolation = _isolationApplied;
+        string expr = $"window.__beutl?window.__beutl.prepareQuery({t},{(clearIsolation ? "true" : "false")},{(includeStyles ? "true" : "false")},{(s_watchChanges ? "true" : "false")}):null";
+        JsonElement prepared = await EvaluateAsync(expr, awaitPromise: true, ct);
+
+        List<string> ids;
+        JsonElement stylesElement = default;
+        bool hasStylesElement = false;
+        if (prepared.ValueKind == JsonValueKind.Object)
+        {
+            ReadSeek(prepared);
+            if (clearIsolation)
+            {
+                _isolationApplied = false;
+            }
+
+            if (s_watchChanges
+                && prepared.TryGetProperty("probe", out JsonElement queryProbe)
+                && ReadProbe(queryProbe) is { Stable: true } stableQuery
+                && prepared.TryGetProperty("timeoutTicks", out JsonElement ticksProp)
+                && ticksProp.TryGetInt64(out long timeoutTicks)
+                && timeoutTicks >= 0)
+            {
+                _lastQuerySeek = new QuerySeekState(seconds, EffectiveVariables(variablesJson), Duration, _warnings.ToArray(), stableQuery, timeoutTicks);
+            }
+
+            if (!prepared.TryGetProperty("ids", out JsonElement foundIds) || foundIds.ValueKind != JsonValueKind.Array || foundIds.GetArrayLength() == 0)
+            {
+                return [];
+            }
+
+            ids = new List<string>(foundIds.GetArrayLength());
+            foreach (JsonElement id in foundIds.EnumerateArray())
+            {
+                if (id.GetString() is { Length: > 0 } text)
+                {
+                    ids.Add(text);
+                }
+            }
+
+            if (includeStyles && prepared.TryGetProperty("styles", out JsonElement st) && st.ValueKind == JsonValueKind.Array)
+            {
+                stylesElement = st;
+                hasStylesElement = true;
+            }
+        }
+        else
+        {
+            ReadSeek(await EvaluateAsync(SeekScript + t + ")", awaitPromise: true, ct));
+            if (_isolationApplied)
+            {
+                await EvaluateAsync(WatchBegin + IsolationStyleScript + "null)" + WatchEnd, awaitPromise: false, ct);
+                _isolationApplied = false;
+            }
+
+            JsonElement found = await EvaluateAsync(ClipIdsScript, awaitPromise: false, ct);
+            if (found.ValueKind != JsonValueKind.Array || found.GetArrayLength() == 0)
+            {
+                return [];
+            }
+
+            ids = new List<string>(found.GetArrayLength());
+            foreach (JsonElement id in found.EnumerateArray())
+            {
+                if (id.GetString() is { Length: > 0 } text)
+                {
+                    ids.Add(text);
+                }
+            }
+        }
+
+        using JsonDocument snapshot = await CallAsync(
+            "DOMSnapshot.captureSnapshot", "{\"computedStyles\":[],\"includePaintOrder\":true}", ct);
+        IReadOnlyList<PageClipFact> facts = PageSessionSupport.ReadPaintOrder(snapshot.RootElement.GetProperty("result"), ids);
+        if (!includeStyles || facts.Count == 0)
+        {
+            return facts;
+        }
+
+        if (hasStylesElement)
+        {
+            return WithStyles(facts, stylesElement);
+        }
+
+        JsonElement styles = await EvaluateAsync(ClipStylesScript + JsonSerializer.Serialize(ids) + ")", awaitPromise: false, ct);
+        return styles.ValueKind == JsonValueKind.Array ? WithStyles(facts, styles) : facts;
+    }
+
+    // The facts with what each clip's style says, matched by id; a clip whose element the script did not find has none.
+    private static IReadOnlyList<PageClipFact> WithStyles(IReadOnlyList<PageClipFact> facts, JsonElement styles)
+    {
+        var byId = new Dictionary<string, PageClipStyle>(StringComparer.Ordinal);
+        foreach (JsonElement item in styles.EnumerateArray())
+        {
+            if (!item.TryGetProperty("id", out JsonElement id) || id.GetString() is not { } name)
+            {
+                continue;
+            }
+
+            byId[name] = new PageClipStyle(
+                StringOf(item, "blend") is { Length: > 0 } blend ? blend : "normal",
+                StringOf(item, "backdrop"),
+                item.TryGetProperty("opacity", out JsonElement opacity) && opacity.ValueKind == JsonValueKind.Number ? opacity.GetDouble() : 1,
+                Numbers(item, "box"),
+                Numbers(item, "radii"),
+                Flag(item, "backdropRoot"),
+                Flag(item, "shaped"),
+                Flag(item, "descendantBlend"),
+                Flag(item, "descendantBackdrop"));
+        }
+
+        var result = new List<PageClipFact>(facts.Count);
+        foreach (PageClipFact fact in facts)
+        {
+            result.Add(byId.TryGetValue(fact.Id, out PageClipStyle? style) ? fact with { Style = style } : fact);
+        }
+
+        return result;
+    }
+
+    private static string StringOf(JsonElement item, string name)
+        => item.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() ?? "" : "";
+
+    private static bool Flag(JsonElement item, string name)
+        => item.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.True;
+
+    private static double[] Numbers(JsonElement item, string name)
+    {
+        if (!item.TryGetProperty(name, out JsonElement value) || value.ValueKind != JsonValueKind.Array)
+        {
+            return [];
+        }
+
+        var numbers = new double[value.GetArrayLength()];
+        int i = 0;
+        foreach (JsonElement number in value.EnumerateArray())
+        {
+            numbers[i++] = number.ValueKind == JsonValueKind.Number ? number.GetDouble() : 0;
+        }
+
+        return numbers;
+    }
+
+    /// <summary>
+    /// <summary>
+    /// Says where the browser lays out some elements of the page at <paramref name="seconds"/>, and what it does to them, without
+    /// drawing the page.
+    /// </summary>
+    public async Task<PageMeasureResult> MeasureClipsAsync(
+        double seconds, string? variablesJson, IReadOnlyList<string> clipIds, CancellationToken ct)
+    {
+        if (_fault is not null)
+        {
+            throw new InvalidOperationException($"The page is no longer usable: {_fault}");
+        }
+
+        _warnings.BeginAuxiliaryQuery();
+        _lastQuerySeek = null;
+        if (variablesJson is not null && !string.Equals(variablesJson, _loadedVariablesJson ?? "", StringComparison.Ordinal))
+        {
+            await ReloadAsync(variablesJson, ct);
+            // A reload for new variables leaves its own load warnings for the next frame; what the measure said is not the frame's.
+            _warnings.ClearAfterLoad();
+        }
+
+        string t = seconds.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+        ReadSeek(await EvaluateAsync(SeekScript + t + ")", awaitPromise: true, ct));
+
+        // A clip that was drawn alone before is measured as the page has it.
+        if (_isolationApplied)
+        {
+            await EvaluateAsync(WatchBegin + IsolationStyleScript + "null)" + WatchEnd, awaitPromise: false, ct);
+            _isolationApplied = false;
+        }
+
+        JsonElement measured = await EvaluateAsync(MeasureScript + JsonSerializer.Serialize(clipIds) + ")", awaitPromise: false, ct);
+        var clips = new List<PageClipMeasure>();
+        if (measured.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in measured.EnumerateArray())
+            {
+                clips.Add(new PageClipMeasure(
+                    Text(item, "clipId"),
+                    Flag(item, "found"),
+                    Text(item, "tag"),
+                    Flag(item, "visible"),
+                    Numbers(item, "box"),
+                    Numbers(item, "matrix"),
+                    Numbers(item, "content"),
+                    Text(item, "objectFit"),
+                    Text(item, "objectPosition"),
+                    item.TryGetProperty("opacity", out JsonElement opacity) && opacity.ValueKind == JsonValueKind.Number ? opacity.GetDouble() : 1,
+                    Number(item, "naturalWidth"),
+                    Number(item, "naturalHeight"),
+                    item.TryGetProperty("unsupported", out JsonElement bad) && bad.ValueKind == JsonValueKind.Array
+                        ? [.. bad.EnumerateArray().Select(x => x.GetString() ?? "")]
+                        : []));
+            }
+        }
+
+        return new PageMeasureResult(clips, _warnings.ToArray());
+
+        static string Text(JsonElement e, string name)
+            => e.TryGetProperty(name, out JsonElement v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+
+        static bool Flag(JsonElement e, string name)
+            => e.TryGetProperty(name, out JsonElement v) && v.ValueKind == JsonValueKind.True;
+
+        static double Number(JsonElement e, string name)
+            => e.TryGetProperty(name, out JsonElement v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : 0;
+
+        static double[] Numbers(JsonElement e, string name)
+            => e.TryGetProperty(name, out JsonElement v) && v.ValueKind == JsonValueKind.Array
+                ? [.. v.EnumerateArray().Select(x => x.ValueKind == JsonValueKind.Number ? x.GetDouble() : 0)]
+                : [];
+    }
+
+    private async Task ReloadAsync(string? variablesJson, CancellationToken ct)
+    {
+        await InstallBootstrapAsync(variablesJson, ct);
+        PageInfo page = await LoadAsync(ct);
+        foreach (string warning in page.Warnings)
+        {
+            _warnings.Add(warning);
+        }
+
+        // A new document has none of the style the old one had, and is none of the states that frames were drawn for.
+        _isolationApplied = false;
+        _lastQuerySeek = null;
+        _paints.Clear();
+    }
+
+    // The script that runs in every document before its own scripts do. A set of values is one script; the one before it goes.
+    private async Task InstallBootstrapAsync(string? variablesJson, CancellationToken ct)
+    {
+        // Built first: values that are not an object leave the page as it was.
+        string source = PageSessionSupport.BuildBootstrap(variablesJson);
+        if (_bootstrapId is not null)
+        {
+            using JsonDocument removed = await CallAsync(
+                "Page.removeScriptToEvaluateOnNewDocument", $"{{\"identifier\":{JsonSerializer.Serialize(_bootstrapId)}}}", ct);
+        }
+
+        _bootstrapId = await AddScriptAsync(source, ct);
+        _loadedVariablesJson = variablesJson;
+    }
+
+    private async Task<string?> AddScriptAsync(string source, CancellationToken ct)
+    {
+        using JsonDocument added = await CallAsync(
+            "Page.addScriptToEvaluateOnNewDocument", $"{{\"source\":{JsonSerializer.Serialize(source)}}}", ct);
+        return added.RootElement.GetProperty("result").GetProperty("identifier").GetString();
+    }
+
+    [ExcludeFromCodeCoverage(Justification = "CEF pages are covered by the real-CEF tests; CI coverage jobs run without CEF.")]
+    private async Task PaintAsync(CancellationToken ct)
+    {
+        var deadline = Stopwatch.StartNew();
+        using CefMainThread.BusyScope busy = CefMainThread.Current!.Busy();
+
+        // Paint callbacks have no request id. Ignore the barrier's paints until a frame is asked for.
+        _paint = null;
+
+        await RunBarrierAsync(deadline, ct);
+
+        // A page has no begin frame after its frame, so asking for the frame it holds gives its current pixels. A dropped request is retried.
+        // The capture request of a page can be dropped soon after another capture, so the first wait is short
+        // and each one after it twice as long, up to a quarter of a second, for every page that refreshes.
+        double wait = 25;
+        int drop = s_dropRefreshes;
+        try
+        {
+            while (true)
+            {
+                var waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _paint = waiter;
+                _testDropPaints = drop;
+                if (drop > 0)
+                {
+                    drop--;
+                }
+
+                RequestRefresh();
+                try
+                {
+                    await WaitAsync(waiter.Task, ct, TimeSpan.FromMilliseconds(wait), "a frame");
+                    // The frames that come now are not for anybody: they are lent and gone.
+                    _paint = null;
+                    return;
+                }
+                catch (TimeoutException) when (deadline.Elapsed < _options.FrameTimeout)
+                {
+                    // A capture that is slow and not dropped can have answered after the wait ran out and before this code ran. That answer
+                    // is the frame that was asked for: take it instead of asking again, which would copy two frames for one render into textures.
+                    if (waiter.Task.IsCompleted)
+                    {
+                        await waiter.Task;
+                        _paint = null;
+                        return;
+                    }
+
+                    _paint = null;
+                    RequestFrame();
+                    if (s_trace)
+                    {
+                        _warnings.Add($"the browser's frame did not come within {wait} ms; it was asked for again");
+                    }
+
+                    wait = Math.Min(250, wait * 2);
+                }
+                catch (TimeoutException)
+                {
+                    throw new TimeoutException($"The page did not paint within {_options.FrameTimeout.TotalSeconds:0.#} seconds.");
+                }
+            }
+        }
+        finally
+        {
+            _testDropPaints = 0;
+        }
+    }
+
+    // Run the page's animation callbacks before requesting the compositor capture.
+    private async Task RunBarrierAsync(Stopwatch deadline, CancellationToken ct)
+    {
+        Task<JsonElement> barrier = EvaluateAsync(BarrierScript, awaitPromise: true, ct);
+        long nextBeginFrameAt = 0;
+        long beginFrameInterval = Math.Max(1, Stopwatch.Frequency / 4000); // 0.25 ms
+        int turns = 0;
+        while (!barrier.IsCompleted)
+        {
+            turns++;
+            // A begin frame that is sent while the last one is unfinished is dropped; pacing avoids hammering CEF thousands of times per frame.
+            long now = Stopwatch.GetTimestamp();
+            if (now >= nextBeginFrameAt)
+            {
+                RequestFrame();
+                nextBeginFrameAt = now + beginFrameInterval;
+            }
+
+            await Task.Yield();
+            if (deadline.Elapsed >= _options.FrameTimeout)
+            {
+                throw new TimeoutException($"The page did not run an animation frame within {_options.FrameTimeout.TotalSeconds:0.#} seconds.");
+            }
+        }
+
+        await barrier;
+        if (s_trace)
+        {
+            WorkerLog.Information($"[{s_clock.Elapsed.TotalMilliseconds:0.0}] barrier done after {turns} turns, {deadline.Elapsed.TotalMilliseconds:0.0} ms");
+        }
+    }
+
+    // ---- DevTools ----
+
+    private async Task<JsonElement> EvaluateAsync(string expression, bool awaitPromise, CancellationToken ct)
+    {
+        string parameters = $"{{\"expression\":{JsonSerializer.Serialize(expression)},\"awaitPromise\":{(awaitPromise ? "true" : "false")},\"returnByValue\":true}}";
+        using JsonDocument document = await CallAsync("Runtime.evaluate", parameters, ct);
+        JsonElement result = document.RootElement.GetProperty("result");
+        if (result.TryGetProperty("exceptionDetails", out JsonElement details))
+        {
+            string text = details.TryGetProperty("exception", out JsonElement exception)
+                && exception.TryGetProperty("description", out JsonElement description)
+                    ? description.GetString() ?? "script error"
+                    : details.GetProperty("text").GetString() ?? "script error";
+            throw new InvalidOperationException(text);
+        }
+
+        return result.GetProperty("result").TryGetProperty("value", out JsonElement value) ? value.Clone() : default;
+    }
+
+    private async Task<JsonDocument> CallAsync(string method, string parametersJson, CancellationToken ct)
+    {
+        int id = ++_messageId;
+        var waiter = new TaskCompletionSource<JsonDocument>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pending[id] = waiter;
+        byte[] bytes = Encoding.UTF8.GetBytes($"{{\"id\":{id},\"method\":\"{method}\",\"params\":{parametersJson}}}");
+        if (!SendDevToolsMessage(bytes))
+        {
+            _pending.Remove(id);
+            throw new InvalidOperationException($"The DevTools message {method} could not be sent.");
+        }
+
+        using CefMainThread.BusyScope busy = CefMainThread.Current!.Busy();
+        try
+        {
+            JsonDocument answer;
+            try
+            {
+                answer = await WaitAsync(waiter.Task, ct, _options.FrameTimeout, method);
+            }
+            catch (TimeoutException ex)
+            {
+                // A page that does not answer in time is stuck (a script that never ends), and every later call would wait too.
+                _fault = ex.Message;
+                throw;
+            }
+
+            if (answer.RootElement.TryGetProperty("error", out JsonElement error))
+            {
+                string message = error.TryGetProperty("message", out JsonElement m) ? m.GetString() ?? "" : error.GetRawText();
+                answer.Dispose();
+                throw new InvalidOperationException($"{method}: {message}");
+            }
+
+            return answer;
+        }
+        finally
+        {
+            _pending.Remove(id);
+        }
+    }
+
+    private static async Task<T> WaitAsync<T>(Task<T> task, CancellationToken ct, TimeSpan timeout, string what)
+    {
+        await WaitAsync((Task)task, ct, timeout, what);
+        return await task;
+    }
+
+    private static async Task WaitAsync(Task task, CancellationToken ct, TimeSpan timeout, string what)
+    {
+        if (task.IsCompleted)
+        {
+            await task;
+            return;
+        }
+
+        using var delayCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task delay = Task.Delay(timeout, delayCancellation.Token);
+        Task finished = await Task.WhenAny(task, delay);
+        if (finished != task)
+        {
+            ct.ThrowIfCancellationRequested();
+            throw new TimeoutException($"Timed out waiting for {what}.");
+        }
+
+        delayCancellation.Cancel();
+        await task;
+    }
+
+    // ---- the calls into CEF; kept apart because an async method cannot hold a pointer ----
+
+    private unsafe void CreateBrowser()
+    {
+        // Frames as textures of the GPU, where the host wants them and this system has a way to share them. Without a way CEF is not
+        // told to make them, and the frames come to OnPaint.
+        if (_options.SharedTextures)
+        {
+            _exporter = SharedTextureExporters.TryCreate(out _sharedTextureNote);
+            if (_exporter is null)
+            {
+                WorkerLog.Information("Frames are not shared as textures: " + _sharedTextureNote);
+            }
+        }
+
+        void* windowInfo = PlatformArguments.CreateOffscreenWindowInfo(_options.Width, _options.Height, _exporter is not null);
+        var settings = default(cef_browser_settings_t);
+        settings.size = (nuint)sizeof(cef_browser_settings_t);
+        // Transparent where the page paints nothing: windowless browsers paint on a clear background when this is 0.
+        settings.background_color = 0;
+        settings.windowless_frame_rate = 60;
+        settings.javascript_access_clipboard = 2; // STATE_DISABLED
+        settings.javascript_dom_paste = 2;
+        using var blank = new ScopedCefString("about:blank");
+
+        try
+        {
+            _browser = CefLibrary.cef_browser_host_create_browser_sync(windowInfo, _client.Share(), blank.Pointer, &settings, null, null);
+        }
+        finally
+        {
+            NativeMemory.Free(windowInfo);
+        }
+
+        if (_browser == null)
+        {
+            throw new InvalidOperationException("CEF could not create a browser.");
+        }
+
+        _host = _browser->get_host(_browser);
+        _registration = _host->add_dev_tools_message_observer(_host, _observer.Share());
+    }
+
+    private unsafe bool BrowserIsLoading() => _browser != null && _browser->is_loading(_browser) != 0;
+
+    private unsafe bool BeginClose()
+    {
+        if (_browser == null || _host == null)
+        {
+            return false;
+        }
+
+        _closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _host->close_browser(_host, 1);
+        return true;
+    }
+
+    // The observer's registration and the host are other views of the browser, and hold references to it as well.
+    private unsafe void ReleaseHostObjects()
+    {
+        if (_registration != null)
+        {
+            CefObjects.Release(_registration);
+            _registration = null;
+        }
+
+        if (_host != null)
+        {
+            CefObjects.Release(_host);
+            _host = null;
+        }
+    }
+
+    private unsafe void ReleaseBrowser()
+    {
+        if (_browser != null)
+        {
+            CefObjects.Release(_browser);
+            _browser = null;
+        }
+    }
+
+    private unsafe void RequestFrame()
+    {
+        _host->send_external_begin_frame(_host);
+    }
+
+    // Asks the browser for the frame it holds again; the paint comes back without a begin frame.
+    private unsafe void RequestRefresh()
+    {
+        if (s_trace)
+        {
+            WorkerLog.Information($"[{s_clock.Elapsed.TotalMilliseconds:0.0}] refresh");
+        }
+
+        _host->invalidate(_host, PaintElementView);
+    }
+
+    private unsafe bool SendDevToolsMessage(byte[] bytes)
+    {
+        if (_host == null)
+        {
+            return false;
+        }
+
+        fixed (byte* pointer = bytes)
+        {
+            return _host->send_dev_tools_message(_host, pointer, (nuint)bytes.Length) != 0;
+        }
+    }
+
+    // ---- events from CEF, on the CEF thread ----
+
+    [ExcludeFromCodeCoverage(Justification = "CEF pages are covered by the real-CEF tests; CI coverage jobs run without CEF.")]
+    unsafe void IPageEvents.OnPaint(int type, void* buffer, int width, int height)
+    {
+        if (s_trace)
+        {
+            WorkerLog.Information($"[{s_clock.Elapsed.TotalMilliseconds:0.0}] OnPaint {width}x{height} target={(_target != 0)} waiting={(_paint is { Task.IsCompleted: false })}");
+        }
+
+        // A second callback can arrive before the continuation of the first one clears _paint.
+        // Leave a completed frame alone, just as OnAcceleratedPaint does.
+        if (_testDropPaints > 0 || _target == 0 || _paint is not { Task.IsCompleted: false })
+        {
+            return;
+        }
+
+        long bytes = (long)width * height * 4;
+        if (bytes > _targetCapacity)
+        {
+            _paint.TrySetException(new InvalidOperationException($"The page painted {width}x{height}, which does not fit the frame."));
+            return;
+        }
+
+        Buffer.MemoryCopy(buffer, (void*)_target, _targetCapacity, bytes);
+        _paintedWidth = width;
+        _paintedHeight = height;
+        _paint.TrySetResult();
+    }
+
+    unsafe void IPageEvents.OnAcceleratedPaint(int type, void* info)
+    {
+        if (s_trace)
+        {
+            WorkerLog.Information($"[{s_clock.Elapsed.TotalMilliseconds:0.0}] OnAcceleratedPaint target={(_target != 0)} waiting={(_paint is { Task.IsCompleted: false })}");
+        }
+
+        // The frames that come while nobody waits (the begin frames of the barrier, a repeat of the one that was taken, an extra one at the
+        // start) are lent and gone: nothing to keep, and copying them would make a texture each for nothing.
+        if (_testDropPaints > 0 || _target == 0 || _paint is not { Task.IsCompleted: false } || _exporter is not { } exporter)
+        {
+            return;
+        }
+
+        // A frame that is kept is copied here, inside the callback: the texture goes back to CEF's pool when this returns.
+        if (!_requirePixels && !_sharedTexturesFailed)
+        {
+            if (exporter.TryExport(info, out SharedTextureFrame frame, out string? failure))
+            {
+                _exported = frame;
+                _paintedWidth = frame.Width;
+                _paintedHeight = frame.Height;
+                _paint.TrySetResult();
+                return;
+            }
+
+            // The page goes on with pixels: this frame is read into the target below, and so are the ones after it.
+            _sharedTexturesFailed = true;
+            WorkerLog.Warning("A frame could not be shared as a texture; the page's frames are read into memory instead: " + failure);
+            _warnings.Add("shared textures are off for this page: " + failure);
+        }
+
+        if (exporter.TryReadPixels(info, (void*)_target, _targetCapacity, out int width, out int height, out string? reason))
+        {
+            // These pixels are the frame: a texture that an earlier paint of this render named is not.
+            _exported = null;
+            _paintedWidth = width;
+            _paintedHeight = height;
+            _paint.TrySetResult();
+        }
+        else
+        {
+            // Neither a texture nor pixels could be had from CEF's frame, so the next page is not opened for textures at all.
+            SharedTextureExporters.MarkUnusable(reason ?? "CEF's frame could not be read.");
+            _paint.TrySetException(new InvalidOperationException("The frame could not be read: " + reason));
+        }
+    }
+
+    unsafe void IPageEvents.OnAfterCreated(cef_browser_t* browser) => _created?.TrySetResult();
+
+    void IPageEvents.OnBeforeClose() => _closed?.TrySetResult();
+
+    void IPageEvents.OnLoadingStateChange(bool isLoading)
+    {
+        if (!isLoading)
+        {
+            _load?.TrySetResult(true);
+        }
+    }
+
+    void IPageEvents.OnLoadError(bool isMainFrame, int errorCode, string? errorText, string? failedUrl)
+    {
+        if (!isMainFrame)
+        {
+            // A frame of the page that was refused or did not load is the page's matter, and a warning.
+            _warnings.Add($"a frame did not load: {errorText} for {failedUrl}");
+            return;
+        }
+
+        // -3 is a navigation that another one replaced; anything else means the page did not arrive.
+        if (errorCode != -3)
+        {
+            _fault = $"{errorText} ({errorCode}) for {failedUrl}";
+            _load?.TrySetResult(false);
+        }
+    }
+
+    void IPageEvents.OnConsoleMessage(int level, string? message, string? source, int line)
+    {
+        // CEF's log severities: 3 is a warning, 4 an error.
+        if (level >= 4 && message is not null)
+        {
+            _warnings.AddConsoleError(message, source, line);
+        }
+    }
+
+    void IPageEvents.OnRenderProcessTerminated(int status, int errorCode, string? errorText)
+    {
+        _fault = $"The page's process ended ({status}): {errorText}";
+        foreach (TaskCompletionSource<JsonDocument> waiter in _pending.Values)
+        {
+            waiter.TrySetException(new InvalidOperationException(_fault));
+        }
+
+        _paint?.TrySetException(new InvalidOperationException(_fault));
+        _load?.TrySetResult(false);
+    }
+
+    void IPageEvents.OnDevToolsMessage(ReadOnlySpan<byte> message)
+    {
+        if (_pending.Count == 0
+            || !TryPeekResponseId(message, out int number)
+            || !_pending.TryGetValue(number, out TaskCompletionSource<JsonDocument>? waiter))
+        {
+            return;
+        }
+
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(message.ToArray());
+        }
+        catch (JsonException)
+        {
+            return;
+        }
+
+        waiter.TrySetResult(document);
+    }
+
+    // Skips unsolicited DevTools events without copying or parsing their JSON into a JsonDocument.
+    private static bool TryPeekResponseId(ReadOnlySpan<byte> message, out int id)
+    {
+        id = 0;
+        try
+        {
+            var reader = new Utf8JsonReader(message);
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            {
+                return false;
+            }
+
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.EndObject)
+                {
+                    return false;
+                }
+
+                if (reader.TokenType == JsonTokenType.PropertyName)
+                {
+                    if (reader.ValueTextEquals("id"u8))
+                    {
+                        return reader.Read() && reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out id);
+                    }
+
+                    // Events carry "method" first and no "id"; bail out immediately without scanning the event payload.
+                    if (reader.ValueTextEquals("method"u8))
+                    {
+                        return false;
+                    }
+
+                    if (!reader.TrySkip())
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        catch (JsonException)
+        {
+        }
+
+        return false;
+    }
+
+    // On the IO thread of CEF for a request, on its main thread for a navigation; the list takes its own lock.
+    void IPageEvents.OnBlockedRequest(string? url) => _warnings.Add("blocked request: " + url);
+}

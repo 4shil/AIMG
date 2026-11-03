@@ -359,3 +359,364 @@ internal sealed unsafe class DisplayHandler : CefHandler<cef_display_handler_t>
 }
 
 /// <summary>Keeps a page on its own origin: no navigation elsewhere, and every request filtered.</summary>
+internal sealed unsafe class RequestHandler : CefHandler<cef_request_handler_t>
+{
+    private readonly IPageEvents _events;
+    private readonly PageResourceRequestHandler _resources;
+
+    public RequestHandler(IPageEvents events)
+    {
+        _events = events;
+        _resources = new PageResourceRequestHandler(events);
+    }
+
+    protected override void Fill(cef_request_handler_t* native)
+    {
+        native->on_before_browse = &OnBeforeBrowse;
+        native->on_open_urlfrom_tab = &OnOpenUrlFromTab;
+        native->get_resource_request_handler = &GetResourceRequestHandler;
+        native->on_render_process_terminated = &OnRenderProcessTerminated;
+        native->on_render_process_unresponsive = &OnRenderProcessUnresponsive;
+    }
+
+    public new void Release()
+    {
+        _resources.Release();
+        base.Release();
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int OnBeforeBrowse(
+        cef_request_handler_t* self, cef_browser_t* browser, cef_frame_t* frame, cef_request_t* request, int userGesture, int isRedirect)
+    {
+        try
+        {
+            RequestHandler handler = Of<RequestHandler>(self);
+            string? url = CefObjects.Consume(request->get_url(request));
+            if (RequestPolicy.AllowsNavigation(url, handler._events.Files))
+            {
+                return 0;
+            }
+
+            handler._events.OnBlockedRequest(url);
+            return 1;
+        }
+        finally
+        {
+            CefObjects.Release(request);
+            CefObjects.Release(frame);
+            CefObjects.Release(browser);
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int OnOpenUrlFromTab(
+        cef_request_handler_t* self, cef_browser_t* browser, cef_frame_t* frame, cef_string_t* targetUrl, int targetDisposition, int userGesture)
+    {
+        try
+        {
+            Of<RequestHandler>(self)._events.OnBlockedRequest(CefObjects.ToManaged(targetUrl));
+            return 1;
+        }
+        finally
+        {
+            CefObjects.Release(frame);
+            CefObjects.Release(browser);
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static cef_resource_request_handler_t* GetResourceRequestHandler(
+        cef_request_handler_t* self, cef_browser_t* browser, cef_frame_t* frame, cef_request_t* request, int isNavigation,
+        int isDownload, cef_string_t* requestInitiator, int* disableDefaultHandling)
+    {
+        try
+        {
+            return Of<RequestHandler>(self)._resources.Share();
+        }
+        finally
+        {
+            CefObjects.Release(request);
+            CefObjects.Release(frame);
+            CefObjects.Release(browser);
+        }
+    }
+
+    // A page that stops answering is ended, and the page reports that its process was terminated.
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int OnRenderProcessUnresponsive(
+        cef_request_handler_t* self, cef_browser_t* browser, cef_unresponsive_process_callback_t* callback)
+    {
+        try
+        {
+            callback->terminate(callback);
+            return 1;
+        }
+        finally
+        {
+            CefObjects.Release(callback);
+            CefObjects.Release(browser);
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void OnRenderProcessTerminated(
+        cef_request_handler_t* self, cef_browser_t* browser, int status, int errorCode, cef_string_t* errorString)
+    {
+        try
+        {
+            Of<RequestHandler>(self)._events.OnRenderProcessTerminated(status, errorCode, CefObjects.ToManaged(errorString));
+        }
+        finally
+        {
+            CefObjects.Release(browser);
+        }
+    }
+}
+
+internal sealed unsafe class PageResourceRequestHandler : CefHandler<cef_resource_request_handler_t>
+{
+    private const int ReturnCancel = 0;
+    private const int ReturnContinue = 1;
+
+    private readonly IPageEvents _events;
+
+    public PageResourceRequestHandler(IPageEvents events)
+    {
+        _events = events;
+    }
+
+    protected override void Fill(cef_resource_request_handler_t* native)
+    {
+        native->on_before_resource_load = &OnBeforeResourceLoad;
+        native->get_resource_handler = &GetResourceHandler;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int OnBeforeResourceLoad(
+        cef_resource_request_handler_t* self, cef_browser_t* browser, cef_frame_t* frame, cef_request_t* request, cef_callback_t* callback)
+    {
+        try
+        {
+            IPageEvents events = Of<PageResourceRequestHandler>(self)._events;
+            string? url = CefObjects.Consume(request->get_url(request));
+            if (RequestPolicy.AllowsRequest(url, events.Files))
+            {
+                return ReturnContinue;
+            }
+
+            events.OnBlockedRequest(url);
+            return ReturnCancel;
+        }
+        finally
+        {
+            CefObjects.Release(callback);
+            CefObjects.Release(request);
+            CefObjects.Release(frame);
+            CefObjects.Release(browser);
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static cef_resource_handler_t* GetResourceHandler(
+        cef_resource_request_handler_t* self, cef_browser_t* browser, cef_frame_t* frame, cef_request_t* request)
+    {
+        try
+        {
+            IPageEvents events = Of<PageResourceRequestHandler>(self)._events;
+            string? url = CefObjects.Consume(request->get_url(request));
+            if (!events.Files.IsPageUrl(url))
+            {
+                return null;
+            }
+
+            // What the host put behind the clips for this render is served from where it lies. When no render has one, the name is a 404.
+            FileResourceHandler handler;
+            if (events.Files.IsBackdropUrl(url))
+            {
+                handler = events.ActiveBackdrop is { } backdrop ? new FileResourceHandler(backdrop) : new FileResourceHandler((string?)null);
+            }
+            else
+            {
+                handler = new FileResourceHandler(events.Files.Resolve(url!));
+            }
+
+            // The handler lives as long as CEF keeps its reference; the one it started with is handed over.
+            cef_resource_handler_t* native = handler.Native;
+            return native;
+        }
+        finally
+        {
+            CefObjects.Release(request);
+            CefObjects.Release(frame);
+            CefObjects.Release(browser);
+        }
+    }
+}
+
+/// <summary>What a page may ask for: its own files, and data that it carries itself.</summary>
+internal static class RequestPolicy
+{
+    public static bool AllowsRequest(string? url, PageFiles files)
+    {
+        if (string.IsNullOrEmpty(url))
+        {
+            return false;
+        }
+
+        if (files.IsPageUrl(url))
+        {
+            // The URL is checked when the file is served; a path outside the folder is answered with 404.
+            return true;
+        }
+
+        return url.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+            || url.StartsWith("blob:" + files.Origin, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(url, "about:blank", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool AllowsNavigation(string? url, PageFiles files)
+        => string.Equals(url, "about:blank", StringComparison.OrdinalIgnoreCase) || files.IsPageUrl(url);
+}
+
+internal sealed unsafe class PermissionHandler : CefHandler<cef_permission_handler_t>
+{
+    private const int ResultDeny = 2;
+
+    protected override void Fill(cef_permission_handler_t* native)
+    {
+        native->on_request_media_access_permission = &OnRequestMediaAccessPermission;
+        native->on_show_permission_prompt = &OnShowPermissionPrompt;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int OnRequestMediaAccessPermission(
+        cef_permission_handler_t* self, cef_browser_t* browser, cef_frame_t* frame, cef_string_t* requestingUrl, uint requestedPermissions,
+        cef_media_access_callback_t* callback)
+    {
+        try
+        {
+            callback->cancel(callback);
+            return 1;
+        }
+        finally
+        {
+            CefObjects.Release(callback);
+            CefObjects.Release(frame);
+            CefObjects.Release(browser);
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int OnShowPermissionPrompt(
+        cef_permission_handler_t* self, cef_browser_t* browser, ulong promptId, cef_string_t* requestingOrigin, uint requestedPermissions,
+        cef_permission_prompt_callback_t* callback)
+    {
+        try
+        {
+            callback->cont(callback, ResultDeny);
+            return 1;
+        }
+        finally
+        {
+            CefObjects.Release(callback);
+            CefObjects.Release(browser);
+        }
+    }
+}
+
+internal sealed unsafe class JsDialogHandler : CefHandler<cef_jsdialog_handler_t>
+{
+    protected override void Fill(cef_jsdialog_handler_t* native)
+    {
+        native->on_jsdialog = &OnJsDialog;
+        native->on_before_unload_dialog = &OnBeforeUnloadDialog;
+    }
+
+    // alert(), confirm() and prompt() would wait for a person; the page goes on as if they were dismissed.
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int OnJsDialog(
+        cef_jsdialog_handler_t* self, cef_browser_t* browser, cef_string_t* originUrl, int dialogType, cef_string_t* messageText,
+        cef_string_t* defaultPromptText, void* callback, int* suppressMessage)
+    {
+        *suppressMessage = 1;
+        // The callback is a reference CEF gave to this call, and is never answered.
+        CefObjects.Release(callback);
+        CefObjects.Release(browser);
+        return 0;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int OnBeforeUnloadDialog(
+        cef_jsdialog_handler_t* self, cef_browser_t* browser, cef_string_t* messageText, int isReload, void* callback)
+    {
+        CefObjects.Release(callback);
+        CefObjects.Release(browser);
+        return 0;
+    }
+}
+
+internal sealed unsafe class DownloadHandler : CefHandler<cef_download_handler_t>
+{
+    protected override void Fill(cef_download_handler_t* native)
+    {
+        native->can_download = &CanDownload;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int CanDownload(cef_download_handler_t* self, cef_browser_t* browser, cef_string_t* url, cef_string_t* requestMethod)
+    {
+        CefObjects.Release(browser);
+        return 0;
+    }
+}
+
+internal sealed unsafe class ContextMenuHandler : CefHandler<cef_context_menu_handler_t>
+{
+    protected override void Fill(cef_context_menu_handler_t* native)
+    {
+        native->run_context_menu = &RunContextMenu;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int RunContextMenu(
+        cef_context_menu_handler_t* self, cef_browser_t* browser, cef_frame_t* frame, void* parameters, void* model, void* callback)
+    {
+        CefObjects.Release(callback);
+        CefObjects.Release(model);
+        CefObjects.Release(parameters);
+        CefObjects.Release(frame);
+        CefObjects.Release(browser);
+        return 0;
+    }
+}
+
+/// <summary>Receives the DevTools protocol messages of a page: the answers to its calls, and its events.</summary>
+internal sealed unsafe class DevToolsObserver : CefHandler<cef_dev_tools_message_observer_t>
+{
+    private readonly IPageEvents _events;
+
+    public DevToolsObserver(IPageEvents events)
+    {
+        _events = events;
+    }
+
+    protected override void Fill(cef_dev_tools_message_observer_t* native)
+    {
+        native->on_dev_tools_message = &OnDevToolsMessage;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int OnDevToolsMessage(cef_dev_tools_message_observer_t* self, cef_browser_t* browser, void* message, nuint messageSize)
+    {
+        try
+        {
+            Of<DevToolsObserver>(self)._events.OnDevToolsMessage(new ReadOnlySpan<byte>(message, (int)messageSize));
+            return 1;
+        }
+        finally
+        {
+            CefObjects.Release(browser);
+        }
+    }
+}
