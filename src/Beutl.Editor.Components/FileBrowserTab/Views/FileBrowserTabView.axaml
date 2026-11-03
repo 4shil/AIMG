@@ -310,3 +310,316 @@
                         ToolTip.Tip="{x:Static lang:Strings.Menu}">
                     <icons:FluentIcon FontSize="16" Icon="MoreVertical" />
                 </Button>
+            </Grid>
+        </controls:ToolTabBar>
+
+        <!--  コンテンツ領域  -->
+        <ContentControl x:Name="StorageContent"
+                        Grid.Row="1"
+                        Content="{Binding StorageBrowser.Value}"
+                        IsVisible="{Binding ShowStorageBrowser.Value}" />
+        <Panel Grid.Row="1" IsVisible="{Binding IsProjectAssetsView.Value}">
+            <local:ProjectAssetsView Name="ProjectAssetsContent" DataContext="{Binding ActiveProjectAssets.Value}" />
+        </Panel>
+        <Panel Grid.Row="1" IsVisible="{Binding ShowLocalBrowser.Value}">
+            <!--  ホームビュー  -->
+            <!--  The sections below one that opens or closes move to their new place instead of jumping, on the reveal's
+                  curve, and a close near the end brings the list down with them.  -->
+            <ScrollViewer controls:ImplicitMotion.AnimatesClamps="True"
+                          controls:ImplicitMotion.Duration="{x:Static controls:UiMotion.Slow}"
+                          IsVisible="{Binding IsHomeView.Value}">
+                <StackPanel Classes="sections" Background="Transparent" Spacing="0">
+                    <StackPanel.Styles>
+                        <Style Selector="StackPanel.sections > Grid">
+                            <Setter Property="controls:ImplicitMotion.AnimatesOffset" Value="True" />
+                            <Setter Property="controls:ImplicitMotion.Duration" Value="{x:Static controls:UiMotion.Slow}" />
+                        </Style>
+                    </StackPanel.Styles>
+                    <!--  お気に入りセクション  -->
+                    <Grid x:Name="favoritesSection" RowDefinitions="Auto,Auto">
+                        <ToggleButton x:Name="favoritesToggle"
+                                      Margin="8,4"
+                                      IsChecked="True"
+                                      Theme="{DynamicResource PropertyEditorMiniExpanderToggleButton}">
+                            <TextBlock FontWeight="DemiBold" Text="{x:Static lang:Strings.Favorites}" />
+                            <ToggleButton.Tag>
+                                <ToggleButton Padding="4"
+                                              IsChecked="{Binding IsFavoritesIconView.Value}"
+                                              Theme="{StaticResource TransparentButton}">
+                                    <Panel>
+                                        <icons:FluentIcon FontSize="14"
+                                                          Icon="Grid"
+                                                          IsVisible="{Binding IsFavoritesIconView.Value}" />
+                                        <icons:FluentIcon FontSize="14"
+                                                          Icon="TextBulletList"
+                                                          IsVisible="{Binding !IsFavoritesIconView.Value}" />
+                                    </Panel>
+                                </ToggleButton>
+                            </ToggleButton.Tag>
+                        </ToggleButton>
+                        <Panel x:Name="favoritesContent" Grid.Row="1">
+                            <ListBox IsVisible="{Binding !IsFavoritesIconView.Value}"
+                                     ItemTemplate="{StaticResource ListItemTemplate}"
+                                     ItemsSource="{Binding FavoriteItems}"
+                                     SelectedItems="{Binding SelectedItems}"
+                                     SelectionMode="Multiple">
+                                <Interaction.Behaviors>
+                                    <local:FileSelectionBehavior />
+                                </Interaction.Behaviors>
+                                <ListBox.Styles>
+                                    <Style Selector="ListBoxItem">
+                                        <Setter Property="Padding" Value="0" />
+                                    </Style>
+                                </ListBox.Styles>
+                            </ListBox>
+                            <ListBox Classes="icon-view"
+                                     IsVisible="{Binding IsFavoritesIconView.Value}"
+                                     ItemTemplate="{StaticResource FileItemTemplate}"
+                                     ItemsSource="{Binding FavoriteItems}"
+                                     SelectedItems="{Binding SelectedItems}"
+                                     SelectionMode="Multiple">
+                                <Interaction.Behaviors>
+                                    <local:FileSelectionBehavior />
+                                </Interaction.Behaviors>
+                                <ListBox.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <WrapPanel Margin="4" />
+                                    </ItemsPanelTemplate>
+                                </ListBox.ItemsPanel>
+                                <ListBox.Styles>
+                                    <Style Selector="ListBoxItem">
+                                        <Setter Property="Padding" Value="0" />
+                                        <Setter Property="VerticalContentAlignment" Value="Stretch" />
+                                    </Style>
+                                </ListBox.Styles>
+                            </ListBox>
+                            <TextBlock Margin="24,4"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                       IsVisible="{Binding !FavoriteItems.Count}"
+                                       Text="{x:Static lang:Strings.NoFavorites}" />
+                        </Panel>
+                    </Grid>
+
+                    <!--  プロジェクトディレクトリセクション  -->
+                    <Grid x:Name="projectDirectorySection" RowDefinitions="Auto,Auto">
+                        <ToggleButton x:Name="projectDirToggle"
+                                      Margin="8,4"
+                                      IsChecked="True"
+                                      Theme="{DynamicResource PropertyEditorMiniExpanderToggleButton}">
+                            <TextBlock FontWeight="DemiBold" Text="{x:Static lang:Strings.ProjectDirectory}" />
+                            <ToggleButton.Tag>
+                                <ToggleButton Padding="4"
+                                              IsChecked="{Binding IsProjectDirIconView.Value}"
+                                              Theme="{StaticResource TransparentButton}">
+                                    <Panel>
+                                        <icons:FluentIcon FontSize="14"
+                                                          Icon="Grid"
+                                                          IsVisible="{Binding IsProjectDirIconView.Value}" />
+                                        <icons:FluentIcon FontSize="14"
+                                                          Icon="TextBulletList"
+                                                          IsVisible="{Binding !IsProjectDirIconView.Value}" />
+                                    </Panel>
+                                </ToggleButton>
+                            </ToggleButton.Tag>
+                        </ToggleButton>
+                        <Panel x:Name="projectDirContent" Grid.Row="1">
+                            <ListBox IsVisible="{Binding !IsProjectDirIconView.Value}"
+                                     ItemTemplate="{StaticResource ListItemTemplate}"
+                                     ItemsSource="{Binding ProjectDirectoryItems}"
+                                     SelectedItems="{Binding SelectedItems}"
+                                     SelectionMode="Multiple">
+                                <Interaction.Behaviors>
+                                    <local:FileSelectionBehavior />
+                                </Interaction.Behaviors>
+                                <ListBox.Styles>
+                                    <Style Selector="ListBoxItem">
+                                        <Setter Property="Padding" Value="0" />
+                                    </Style>
+                                </ListBox.Styles>
+                            </ListBox>
+                            <ListBox Classes="icon-view"
+                                     IsVisible="{Binding IsProjectDirIconView.Value}"
+                                     ItemTemplate="{StaticResource FileItemTemplate}"
+                                     ItemsSource="{Binding ProjectDirectoryItems}"
+                                     SelectedItems="{Binding SelectedItems}"
+                                     SelectionMode="Multiple">
+                                <Interaction.Behaviors>
+                                    <local:FileSelectionBehavior />
+                                </Interaction.Behaviors>
+                                <ListBox.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <WrapPanel Margin="4" />
+                                    </ItemsPanelTemplate>
+                                </ListBox.ItemsPanel>
+                                <ListBox.Styles>
+                                    <Style Selector="ListBoxItem">
+                                        <Setter Property="Padding" Value="0" />
+                                        <Setter Property="VerticalContentAlignment" Value="Stretch" />
+                                    </Style>
+                                </ListBox.Styles>
+                            </ListBox>
+                        </Panel>
+                    </Grid>
+
+                    <!--  メディアファイルセクション  -->
+                    <Grid x:Name="mediaFilesSection" RowDefinitions="Auto,Auto">
+                        <ToggleButton x:Name="mediaFilesToggle"
+                                      Margin="8,4"
+                                      IsChecked="True"
+                                      Theme="{DynamicResource PropertyEditorMiniExpanderToggleButton}">
+                            <TextBlock FontWeight="DemiBold" Text="{x:Static lang:Strings.MediaFiles}" />
+                            <ToggleButton.Tag>
+                                <ToggleButton Padding="4"
+                                              IsChecked="{Binding IsMediaFilesIconView.Value}"
+                                              Theme="{StaticResource TransparentButton}">
+                                    <Panel>
+                                        <icons:FluentIcon FontSize="14"
+                                                          Icon="Grid"
+                                                          IsVisible="{Binding IsMediaFilesIconView.Value}" />
+                                        <icons:FluentIcon FontSize="14"
+                                                          Icon="TextBulletList"
+                                                          IsVisible="{Binding !IsMediaFilesIconView.Value}" />
+                                    </Panel>
+                                </ToggleButton>
+                            </ToggleButton.Tag>
+                        </ToggleButton>
+                        <Panel x:Name="mediaFilesContent" Grid.Row="1">
+                            <StackPanel Margin="8"
+                                        HorizontalAlignment="Center"
+                                        IsVisible="{Binding IsLoadingMediaFiles.Value}"
+                                        Orientation="Horizontal"
+                                        Spacing="8">
+                                <ui:FAProgressRing Width="20"
+                                                   Height="20"
+                                                   IsIndeterminate="True" />
+                                <TextBlock VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           Text="{x:Static lang:Strings.SearchingMediaFiles}" />
+                            </StackPanel>
+                            <Panel IsVisible="{Binding !IsLoadingMediaFiles.Value}">
+                                <ListBox IsVisible="{Binding !IsMediaFilesIconView.Value}"
+                                         ItemTemplate="{StaticResource ListItemTemplate}"
+                                         ItemsSource="{Binding MediaFileItems}"
+                                         SelectedItems="{Binding SelectedItems}"
+                                         SelectionMode="Multiple">
+                                    <Interaction.Behaviors>
+                                        <local:FileSelectionBehavior />
+                                    </Interaction.Behaviors>
+                                    <ListBox.Styles>
+                                        <Style Selector="ListBoxItem">
+                                            <Setter Property="Padding" Value="0" />
+                                        </Style>
+                                    </ListBox.Styles>
+                                </ListBox>
+                                <ListBox Classes="icon-view"
+                                         IsVisible="{Binding IsMediaFilesIconView.Value}"
+                                         ItemTemplate="{StaticResource FileItemTemplate}"
+                                         ItemsSource="{Binding MediaFileItems}"
+                                         SelectedItems="{Binding SelectedItems}"
+                                         SelectionMode="Multiple">
+                                    <Interaction.Behaviors>
+                                        <local:FileSelectionBehavior />
+                                    </Interaction.Behaviors>
+                                    <ListBox.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <WrapPanel Margin="4" />
+                                        </ItemsPanelTemplate>
+                                    </ListBox.ItemsPanel>
+                                    <ListBox.Styles>
+                                        <Style Selector="ListBoxItem">
+                                            <Setter Property="Padding" Value="0" />
+                                            <Setter Property="VerticalContentAlignment" Value="Stretch" />
+                                        </Style>
+                                    </ListBox.Styles>
+                                </ListBox>
+                            </Panel>
+                            <TextBlock Margin="24,4"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                       IsVisible="{Binding HasNoMediaFiles.Value}"
+                                       Text="{x:Static lang:Strings.NoMediaFilesFound}" />
+                        </Panel>
+                    </Grid>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!--  ディレクトリブラウズビュー  -->
+            <Panel IsVisible="{Binding !IsHomeView.Value}">
+                <ListBox x:Name="IconListBox"
+                         Classes="icon-view"
+                         IsVisible="{Binding ViewMode.Value, Converter={x:Static vm:FileBrowserViewModeConverters.IsIcon}}"
+                         ItemTemplate="{StaticResource FileItemTemplate}"
+                         ItemsSource="{Binding Items}"
+                         SelectedItems="{Binding SelectedItems}"
+                         SelectionMode="Multiple">
+                    <Interaction.Behaviors>
+                        <local:FileSelectionBehavior />
+                    </Interaction.Behaviors>
+                    <ListBox.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <WrapPanel Margin="4" />
+                        </ItemsPanelTemplate>
+                    </ListBox.ItemsPanel>
+                    <ListBox.Styles>
+                        <Style Selector="ListBoxItem">
+                            <Setter Property="Padding" Value="0" />
+                            <Setter Property="VerticalContentAlignment" Value="Stretch" />
+                        </Style>
+                    </ListBox.Styles>
+                </ListBox>
+
+                <ListBox x:Name="ListViewListBox"
+                         IsVisible="{Binding ViewMode.Value, Converter={x:Static vm:FileBrowserViewModeConverters.IsList}}"
+                         ItemTemplate="{StaticResource ListItemTemplate}"
+                         ItemsSource="{Binding Items}"
+                         SelectedItems="{Binding SelectedItems}"
+                         SelectionMode="Multiple">
+                    <Interaction.Behaviors>
+                        <local:FileSelectionBehavior />
+                    </Interaction.Behaviors>
+                    <ListBox.Styles>
+                        <Style Selector="ListBoxItem">
+                            <Setter Property="Padding" Value="4,2" />
+                        </Style>
+                    </ListBox.Styles>
+                </ListBox>
+
+                <TreeView IsVisible="{Binding ViewMode.Value, Converter={x:Static vm:FileBrowserViewModeConverters.IsTree}}"
+                          ItemsSource="{Binding TreeRootItems}"
+                          SelectedItems="{Binding SelectedItems}"
+                          SelectionMode="Multiple">
+                    <Interaction.Behaviors>
+                        <local:FileSelectionBehavior />
+                    </Interaction.Behaviors>
+                    <TreeView.Styles>
+                        <Style x:DataType="vm:FileSystemItemViewModel" Selector="TreeViewItem">
+                            <Setter Property="IsExpanded" Value="{Binding IsExpanded.Value, Mode=TwoWay}" />
+                        </Style>
+                    </TreeView.Styles>
+                    <TreeView.ItemTemplate>
+                        <TreeDataTemplate x:DataType="vm:FileSystemItemViewModel" ItemsSource="{Binding Children}">
+                            <Border Background="Transparent"
+                                    Classes="file-item"
+                                    DoubleTapped="OnItemDoubleTapped"
+                                    ToolTip.Tip="{Binding MediaInfoText.Value}">
+                                <Interaction.Behaviors>
+                                    <local:FileItemDragBehavior />
+                                </Interaction.Behaviors>
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Panel Width="24" Height="24">
+                                        <Image IsVisible="{Binding HasThumbnail.Value}"
+                                               Source="{Binding Thumbnail.Value}"
+                                               Stretch="Uniform" />
+                                        <icons:FluentIcon FontSize="20"
+                                                          Icon="{Binding IconSymbol.Value}"
+                                                          IsVisible="{Binding !HasThumbnail.Value}" />
+                                    </Panel>
+                                    <TextBlock VerticalAlignment="Center" Text="{Binding Name.Value}" />
+                                </StackPanel>
+                            </Border>
+                        </TreeDataTemplate>
+                    </TreeView.ItemTemplate>
+                </TreeView>
+            </Panel>
+        </Panel>
+    </Grid>
+</UserControl>

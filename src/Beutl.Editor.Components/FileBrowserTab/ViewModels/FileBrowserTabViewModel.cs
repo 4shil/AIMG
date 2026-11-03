@@ -293,3 +293,298 @@ public sealed partial class FileBrowserTabViewModel : IToolContext
         {
             ReconcileCurrentView();
             return;
+        }
+
+        RefreshDirectoryEntries(paths.Select(Path.GetDirectoryName).OfType<string>());
+    }
+
+    private void RefreshDirectoryEntries(IEnumerable<string> directories)
+    {
+        bool home = IsHomeView.Value;
+        string? root = home ? _projectDirectory : RootPath.Value;
+        var items = home ? ProjectDirectoryItems : ViewMode.Value == FileBrowserViewMode.Tree ? TreeRootItems : Items;
+        if (!string.IsNullOrEmpty(root) && !Directory.Exists(root))
+        {
+            ReconcileCurrentView();
+            return;
+        }
+
+        try
+        {
+            // A recursive deletion reports children too. Remove vanished parent entries before
+            // inspecting their children so one missing directory cannot abort the batch.
+            foreach (string directory in directories.Select(path => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)))
+                         .Distinct(StringComparer.Ordinal).OrderBy(directory => directory.Length))
+            {
+                if (!string.IsNullOrEmpty(root)
+                    && string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)), directory, StringComparison.Ordinal)
+                    && FileSystemEnumerator.HasEntriesChanged(items, root))
+                {
+                    ReconcileCurrentView();
+                    return;
+                }
+
+                // Check only the affected directory, including collapsed tree placeholders.
+                // Unchanged autosaves keep the existing items, selection and thumbnail work.
+                foreach (var item in items)
+                    item.RefreshEntriesForDirectory(directory);
+                if (home)
+                    foreach (var item in FavoriteItems)
+                        item.RefreshEntriesForDirectory(directory);
+            }
+        }
+        catch (DirectoryNotFoundException) when (!string.IsNullOrEmpty(root) && !Directory.Exists(root))
+        {
+            ReconcileCurrentView();
+            return;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning(ex, "Failed to check file browser entries");
+        }
+        RemoveDisposedSelections();
+    }
+
+    private bool ShouldReconcileHomeView(IReadOnlyCollection<string> paths)
+    {
+        return paths.Any(path =>
+            FavoriteItems.Any(item => string.Equals(item.FullPath, path, StringComparison.Ordinal)
+                && !(item.IsDirectory ? Directory.Exists(path) : File.Exists(path)))
+            || MediaFileItems.Any(item => item.FullPath.StartsWith(
+                path + Path.DirectorySeparatorChar, StringComparison.Ordinal)));
+    }
+
+    private void RemoveDisposedSelections()
+    {
+        for (int i = SelectedItems.Count - 1; i >= 0; i--)
+        {
+            if (SelectedItems[i].IsDisposed)
+                SelectedItems.RemoveAt(i);
+        }
+    }
+
+    private void RefreshItems()
+    {
+        FileSystemEnumerator.DisposeAndClear(Items);
+        FileSystemEnumerator.DisposeAndClear(TreeRootItems);
+        SelectedItems.Clear();
+
+        if (string.IsNullOrEmpty(RootPath.Value) || !Directory.Exists(RootPath.Value))
+            return;
+
+        try
+        {
+            if (ViewMode.Value == FileBrowserViewMode.Tree)
+            {
+                FileSystemEnumerator.PopulateCollection(_thumbnails, TreeRootItems, RootPath.Value);
+            }
+            else
+            {
+                FileSystemEnumerator.PopulateCollection(_thumbnails, Items, RootPath.Value);
+            }
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            _logger.LogError(ex, "Access denied to directory {Path}", RootPath.Value);
+            _editorContext.GetRequiredService<INotificationService>().ShowWarning(Strings.FileBrowser, ex.Message);
+        }
+        catch (IOException ex)
+        {
+            _logger.LogError(ex, "IO error accessing directory {Path}", RootPath.Value);
+            _editorContext.GetRequiredService<INotificationService>().ShowWarning(Strings.FileBrowser, ex.Message);
+        }
+    }
+
+    public void NavigateToBreadcrumb(int index)
+    {
+        if (index >= 0 && index < BreadcrumbItems.Count)
+        {
+            RootPath.Value = BreadcrumbItems[index].FullPath;
+        }
+    }
+
+    private void UpdateBreadcrumbItems(string path)
+    {
+        BreadcrumbItems.Clear();
+
+        if (string.IsNullOrEmpty(path))
+            return;
+
+        string? root = Path.GetPathRoot(path);
+        if (root == null)
+            return;
+
+        BreadcrumbItems.Add(new BreadcrumbPathItem(root, root));
+
+        string relativePart = path[root.Length..];
+        string[] segments = relativePart.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
+
+        string accumulated = root;
+        foreach (string segment in segments)
+        {
+            accumulated = Path.Combine(accumulated, segment);
+            BreadcrumbItems.Add(new BreadcrumbPathItem(
+                PackageInstaller.FindDataPackageDisplayName(accumulated) ?? segment, accumulated));
+        }
+    }
+
+    // The store can rename the package of the browsed directory, or of one above it, under the same path.
+    private void RefreshPackageNames()
+    {
+        for (int i = 1; i < BreadcrumbItems.Count; i++)
+        {
+            BreadcrumbPathItem item = BreadcrumbItems[i];
+            string name = PackageInstaller.FindDataPackageDisplayName(item.FullPath) ?? Path.GetFileName(item.FullPath);
+            if (name != item.Name)
+                BreadcrumbItems[i] = new BreadcrumbPathItem(name, item.FullPath);
+        }
+
+        _packageNameRefreshes.Value++;
+    }
+
+    public void NavigateToHome()
+    {
+        ShowLocalFiles();
+        IsHomeView.Value = true;
+    }
+
+    public void OpenItem(FileSystemItemViewModel item)
+    {
+        if (item.IsDirectory)
+        {
+            IsHomeView.Value = false;
+            RootPath.Value = item.FullPath;
+        }
+        else
+        {
+            OpenFile(item.FullPath);
+        }
+    }
+
+    public void Refresh()
+    {
+        if (IsHomeView.Value)
+        {
+            RefreshHomeView();
+        }
+        else
+        {
+            RefreshPackageNames();
+            RefreshItems();
+        }
+    }
+
+    private void RefreshHomeView(bool preserveExisting = false)
+    {
+        _projectDirectory = EditorContextDirectories.GetProjectOrSceneDirectory(_editorContext);
+
+        _favoritesManager.RefreshFavoriteItems(preserveExisting);
+
+        if (!string.IsNullOrEmpty(_projectDirectory) && Directory.Exists(_projectDirectory))
+        {
+            try
+            {
+                if (preserveExisting)
+                    FileSystemEnumerator.RefreshCollection(_thumbnails, ProjectDirectoryItems, _projectDirectory);
+                else
+                    FileSystemEnumerator.PopulateCollection(_thumbnails, ProjectDirectoryItems, _projectDirectory);
+            }
+            catch (DirectoryNotFoundException)
+            {
+                FileSystemEnumerator.DisposeAndClear(ProjectDirectoryItems);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to enumerate project directory {Path}", _projectDirectory);
+                _editorContext.GetRequiredService<INotificationService>().ShowWarning(Strings.FileBrowser, ex.Message);
+            }
+        }
+        else
+        {
+            FileSystemEnumerator.DisposeAndClear(ProjectDirectoryItems);
+        }
+
+        _mediaSearcher.SearchAsync(_projectDirectory, preserveExisting);
+        RemoveDisposedSelections();
+    }
+
+    public void ToggleFavorite(string path)
+    {
+        _favoritesManager.ToggleFavorite(path);
+    }
+
+    public void AddPathsToFavorites(IEnumerable<string> paths)
+    {
+        _favoritesManager.AddRange(paths);
+    }
+
+    public void WriteToJson(JsonObject json)
+    {
+        json["RootPath"] = RootPath.Value;
+        json["ViewMode"] = (int)ViewMode.Value;
+        json["IsHomeView"] = IsHomeView.Value;
+        json["IsFavoritesIconView"] = IsFavoritesIconView.Value;
+        json["IsProjectDirIconView"] = IsProjectDirIconView.Value;
+        json["IsMediaFilesIconView"] = IsMediaFilesIconView.Value;
+    }
+
+    public void ReadFromJson(JsonObject json)
+    {
+        if (json.TryGetPropertyValueAsJsonValue("RootPath", out string? rootPath)
+            && !string.IsNullOrEmpty(rootPath) && Directory.Exists(rootPath))
+        {
+            RootPath.Value = rootPath;
+        }
+
+        if (json.TryGetPropertyValueAsJsonValue("ViewMode", out int viewModeInt)
+            && Enum.IsDefined(typeof(FileBrowserViewMode), viewModeInt))
+        {
+            ViewMode.Value = (FileBrowserViewMode)viewModeInt;
+        }
+
+        if (json.TryGetPropertyValueAsJsonValue("IsHomeView", out bool isHome))
+        {
+            IsHomeView.Value = isHome;
+        }
+
+        if (json.TryGetPropertyValueAsJsonValue("IsFavoritesIconView", out bool favIcon))
+        {
+            IsFavoritesIconView.Value = favIcon;
+        }
+
+        if (json.TryGetPropertyValueAsJsonValue("IsProjectDirIconView", out bool projIcon))
+        {
+            IsProjectDirIconView.Value = projIcon;
+        }
+
+        if (json.TryGetPropertyValueAsJsonValue("IsMediaFilesIconView", out bool mediaIcon))
+        {
+            IsMediaFilesIconView.Value = mediaIcon;
+        }
+    }
+
+    public object? GetService(Type serviceType)
+    {
+        return null;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _transferCancellation.Cancel();
+        CloseProjectAssets();
+        CloseStorageBrowser();
+        _thumbnails.Decoders.DecodersChanged -= OnDecodersChanged;
+        PackageDisplayNames.Default.Changed -= OnPackageDisplayNamesChanged;
+        _mediaSearcher.Dispose();
+        _favoritesManager.Dispose();
+        _directoryWatcher.Dispose();
+
+        FileSystemEnumerator.DisposeAndClear(Items);
+        FileSystemEnumerator.DisposeAndClear(TreeRootItems);
+        FileSystemEnumerator.DisposeAndClear(ProjectDirectoryItems);
+
+        _disposables.Dispose();
+    }
+}

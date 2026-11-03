@@ -240,3 +240,246 @@
 
                 <views:BpmGridOverlay x:Name="BpmGrid"
                                       VerticalAlignment="Stretch"
+                                      BeatBrush="{DynamicResource TextFillColorSecondaryBrush}"
+                                      BpmOptions="{Binding Options.Value.BpmGrid}"
+                                      Scale="{Binding Options.Value.Scale}"
+                                      SubdivisionBrush="{DynamicResource TextFillColorTertiaryBrush}"
+                                      Viewport="{Binding #scroll.Viewport, Mode=OneWay}"
+                                      ZIndex="1"
+                                      Offset="{Binding #scroll.Offset, Mode=OneWay}" />
+
+                <!--  Vector, Pointなど複数の値を持つ型のためにビューを分ける  -->
+                <ItemsControl IsVisible="{Binding !IsSpeedGraph.Value}" x:Name="views"
+                              Margin="{Binding Margin.Value}"
+                              HorizontalAlignment="Stretch"
+                              VerticalAlignment="Stretch"
+                              ClipToBounds="False"
+                              ItemsSource="{Binding Views}">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <Panel />
+                        </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="viewModel:GraphEditorViewViewModel">
+                            <Panel IsEnabled="{Binding IsSelected.Value}" IsHitTestVisible="{Binding IsSelected.Value}">
+                                <Panel.Styles>
+                                    <Style Selector="local|EaseLine:disabled">
+                                        <Setter Property="Opacity" Value="0.5" />
+                                    </Style>
+                                </Panel.Styles>
+                                <ItemsControl HorizontalAlignment="Left"
+                                              VerticalAlignment="Stretch"
+                                              ClipToBounds="False"
+                                              ItemTemplate="{StaticResource GraphEditorEaseLineTemplate}"
+                                              ItemsSource="{Binding KeyFrames}">
+                                    <ItemsControl.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <Panel />
+                                        </ItemsPanelTemplate>
+                                    </ItemsControl.ItemsPanel>
+                                </ItemsControl>
+
+                                <ItemsControl HorizontalAlignment="Left"
+                                              VerticalAlignment="Stretch"
+                                              ClipToBounds="False"
+                                              IsVisible="{Binding IsSelected.Value}"
+                                              ItemTemplate="{StaticResource GraphEditorKeyFramePointsTemplate}"
+                                              ItemsSource="{Binding KeyFrames}">
+                                    <ItemsControl.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <Panel />
+                                        </ItemsPanelTemplate>
+                                    </ItemsControl.ItemsPanel>
+                                </ItemsControl>
+                            </Panel>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <views:TimelineOverlay x:Name="overlay"
+                                       VerticalAlignment="Stretch"
+                                       EndingBarBrush="{DynamicResource SystemFillColorCriticalBrush}"
+                                       EndingBarMargin="{Binding EndingBarMargin.Value}"
+                                       SeekBarBrush="{DynamicResource AccentFillColorDefaultBrush}"
+                                       SeekBarMargin="{Binding SeekBarMargin.Value}"
+                                       StartingBarBrush="{DynamicResource SystemFillColorCriticalBrush}"
+                                       StartingBarMargin="{Binding StartingBarMargin.Value}"
+                                       Viewport="{Binding #scroll.Viewport, Mode=OneWay}"
+                                       ZIndex="6"
+                                       Offset="{Binding #scroll.Offset, Mode=OneWay}" />
+
+                <Border Width="{Binding ElementWidth.Value, Mode=OneWay}"
+                        Margin="{Binding ElementMargin.Value, Mode=OneWay}"
+                        HorizontalAlignment="Left"
+                        VerticalAlignment="Stretch"
+                        BorderBrush="{Binding ElementColor.Value}"
+                        BorderThickness="1,0"
+                        IsVisible="{Binding Element, Converter={x:Static ObjectConverters.IsNotNull}}" />
+
+            </Panel>
+        </ScrollViewer>
+        <controls:ToolTabBar Grid.Row="2" Grid.ColumnSpan="2"
+                             BorderThickness="0,1,0,0">
+            <WrapPanel x:Name="GraphToolbar" ItemSpacing="4" LineSpacing="4">
+                <WrapPanel.Styles>
+                    <Style Selector="Button"><Setter Property="Theme" Value="{StaticResource ToolTabBarIconButtonTheme}" /></Style>
+                    <Style Selector="ToggleButton">
+                        <Setter Property="Theme" Value="{StaticResource ColorPickerTypeTransparentToggleButtonStyle}" />
+                        <Setter Property="Padding" Value="{DynamicResource ToolTabBarIconButtonPadding}" />
+                    </Style>
+                    <Style Selector="Path">
+                        <Setter Property="Stroke" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ContentPresenter}}" />
+                        <Setter Property="StrokeThickness" Value="1" />
+                        <Setter Property="StrokeLineCap" Value="Round" />
+                        <Setter Property="StrokeJoin" Value="Round" />
+                        <Setter Property="Width" Value="14" /><Setter Property="Height" Value="14" />
+                        <Setter Property="Margin" Value="1" />
+                        <Setter Property="Stretch" Value="Uniform" />
+                    </Style>
+                </WrapPanel.Styles>
+
+                <ComboBox x:Name="GraphTypePicker" VerticalAlignment="Center"
+                          Theme="{StaticResource LiteComboBoxStyle}"
+                          SelectionChanged="GraphTypeSelectionChanged"
+                          ToolTip.Tip="{x:Static lang:Strings.GraphTypeHint}"
+                          AutomationProperties.Name="{x:Static lang:Strings.GraphTypeHint}">
+                    <ComboBoxItem Content="{x:Static lang:Strings.GraphValueGraph}" />
+                    <ComboBoxItem Content="{x:Static lang:Strings.GraphSpeedGraph}" />
+                </ComboBox>
+
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <ToggleButton Tag="Snap" IsChecked="{Binding Snap.Value}" ToolTip.Tip="{x:Static lang:Strings.GraphSnap}"
+                                  AutomationProperties.Name="{x:Static lang:Strings.GraphSnap}">
+                        <Path Data="M3,2 L3,9 C3,15 13,15 13,9 L13,2 M3,5 L6,5 M10,5 L13,5" />
+                    </ToggleButton>
+                    <ToggleButton Tag="TransformBox" IsChecked="{Binding ShowTransformBox.Value}" ToolTip.Tip="{x:Static lang:Strings.GraphTransformBox}"
+                                  AutomationProperties.Name="{x:Static lang:Strings.GraphTransformBox}">
+                        <Path Data="M3,3 L13,3 13,13 3,13 Z M1,1 L5,1 5,5 1,5 Z M11,11 L15,11 15,15 11,15 Z" />
+                    </ToggleButton>
+                    <ToggleButton Tag="AutoHeight" IsChecked="{Binding AutoZoomHeight.Value}" ToolTip.Tip="{x:Static lang:Strings.GraphAutoZoomHeight}"
+                                  AutomationProperties.Name="{x:Static lang:Strings.GraphAutoZoomHeight}">
+                        <Path Data="M8,1 L8,15 M5,4 L8,1 11,4 M5,12 L8,15 11,12 M1,1 L3,1 M13,15 L15,15" />
+                    </ToggleButton>
+                </StackPanel>
+
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="fitAllButton"
+                            usage:UsageTracking.Feature="GraphEditor.FitAll"
+                            AutomationProperties.Name="{x:Static lang:Strings.GraphFitAll}"
+                            Click="GraphActionClick"
+                            Tag="FitAll">
+                        <ToolTip.Tip>
+                            <StackPanel Orientation="Horizontal" Spacing="12">
+                                <TextBlock Text="{x:Static lang:Strings.GraphFitAll}" />
+                                <TextBlock x:Name="fitAllGesture" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                        </ToolTip.Tip>
+                        <Path Data="M1,6 L1,1 6,1 M10,1 L15,1 15,6 M15,10 L15,15 10,15 M6,15 L1,15 1,10 M4,11 C8,11 8,5 12,5" />
+                    </Button>
+                    <Button x:Name="fitSelectionButton"
+                            usage:UsageTracking.Feature="GraphEditor.FitSelection"
+                            AutomationProperties.Name="{x:Static lang:Strings.GraphFitSelection}"
+                            Click="GraphActionClick"
+                            IsEnabled="{Binding HasSelection.Value}"
+                            Tag="FitSelection">
+                        <ToolTip.Tip>
+                            <StackPanel Orientation="Horizontal" Spacing="12">
+                                <TextBlock Text="{x:Static lang:Strings.GraphFitSelection}" />
+                                <TextBlock x:Name="fitSelectionGesture" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                        </ToolTip.Tip>
+                        <Path Data="M1,5 L1,1 5,1 M11,1 L15,1 15,5 M15,11 L15,15 11,15 M5,15 L1,15 1,11 M8,4 L12,8 8,12 4,8 Z" />
+                    </Button>
+                </StackPanel>
+
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button usage:UsageTracking.Feature="GraphEditor.Linear"
+                            AutomationProperties.Name="{x:Static lang:Strings.Linear}"
+                            Click="GraphActionClick"
+                            IsEnabled="{Binding CanEditSelection.Value}"
+                            Tag="Linear"
+                            ToolTip.Tip="{x:Static lang:Strings.Linear}">
+                        <Path Data="M2,13 L14,3 M1,12 L3,12 3,14 1,14 Z M13,2 L15,2 15,4 13,4 Z" />
+                    </Button>
+                    <Button usage:UsageTracking.Feature="GraphEditor.Ease"
+                            AutomationProperties.Name="{x:Static lang:Strings.GraphEasyEase}"
+                            Click="GraphActionClick"
+                            IsEnabled="{Binding CanEditSelection.Value}"
+                            Tag="Ease"
+                            ToolTip.Tip="{x:Static lang:Strings.GraphEasyEase}">
+                        <Path Data="M1,13 C12,13 4,3 15,3 M1,11 L1,15 M15,1 L15,5" />
+                    </Button>
+                    <Button usage:UsageTracking.Feature="GraphEditor.EaseIn"
+                            AutomationProperties.Name="{x:Static lang:Strings.GraphEasyEaseIn}"
+                            Click="GraphActionClick"
+                            IsEnabled="{Binding CanEditSelection.Value}"
+                            Tag="EaseIn"
+                            ToolTip.Tip="{x:Static lang:Strings.GraphEasyEaseIn}">
+                        <Path Data="M1,13 C5,7 8,3 15,3 M15,1 L15,5" />
+                    </Button>
+                    <Button usage:UsageTracking.Feature="GraphEditor.EaseOut"
+                            AutomationProperties.Name="{x:Static lang:Strings.GraphEasyEaseOut}"
+                            Click="GraphActionClick"
+                            IsEnabled="{Binding CanEditSelection.Value}"
+                            Tag="EaseOut"
+                            ToolTip.Tip="{x:Static lang:Strings.GraphEasyEaseOut}">
+                        <Path Data="M1,13 C8,13 11,9 15,3 M1,11 L1,15" />
+                    </Button>
+                    <Button usage:UsageTracking.Feature="GraphEditor.Hold"
+                            AutomationProperties.Name="{x:Static lang:Strings.Hold}"
+                            Click="GraphActionClick"
+                            IsEnabled="{Binding CanEditSelection.Value}"
+                            Tag="Hold"
+                            ToolTip.Tip="{x:Static lang:Strings.Hold}">
+                        <Path Data="M1,13 L8,13 8,3 15,3" />
+                    </Button>
+                </StackPanel>
+
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="VelocityButton"
+                            usage:UsageTracking.Feature="GraphEditor.Velocity"
+                            AutomationProperties.Name="{x:Static lang:Strings.GraphVelocity}"
+                            Click="GraphActionClick"
+                            IsEnabled="{Binding CanEditSelection.Value}"
+                            Tag="Velocity"
+                            ToolTip.Tip="{x:Static lang:Strings.GraphVelocity}">
+                        <Path Data="M2,14 L2,2 M2,12 C8,12 6,4 12,4 M10,7 L14,7 M12,5 L12,9" />
+                    </Button>
+                    <Button x:Name="SpringButton"
+                            usage:UsageTracking.Feature="GraphEditor.Spring"
+                            AutomationProperties.Name="{x:Static lang:Strings.GraphSpring}"
+                            Click="GraphActionClick"
+                            IsEnabled="{Binding CanEditSpringSelection.Value}"
+                            Tag="Spring"
+                            ToolTip.Tip="{x:Static lang:Strings.GraphSpring}">
+                        <Path Data="M1,8 L3,8 C4,2 6,2 7,8 C8,14 10,14 11,8 L13,8" />
+                    </Button>
+                    <Button Tag="TangentMode" ToolTip.Tip="{x:Static lang:Strings.GraphHandleMode}" AutomationProperties.Name="{x:Static lang:Strings.GraphHandleMode}">
+                        <Path Data="M1,12 L15,4 M1,10 L1,14 M15,2 L15,6 M8,6 L10,8 8,10 6,8 Z" />
+                        <Button.Flyout>
+                            <ui:FAMenuFlyout>
+                                <ui:FARadioMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Symmetry"
+                                                          Click="GraphActionClick"
+                                                          Text="{x:Static lang:Strings.Symmetry}"
+                                                          IsChecked="{Binding Symmetry.Value, Mode=OneWay}"
+                                                          Tag="Symmetry" />
+                                <ui:FARadioMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Asymmetry"
+                                                          Click="GraphActionClick"
+                                                          Text="{x:Static lang:Strings.Asymmetry}"
+                                                          IsChecked="{Binding Asymmetry.Value, Mode=OneWay}"
+                                                          Tag="Asymmetry" />
+                                <ui:FARadioMenuFlyoutItem usage:UsageTracking.Feature="GraphEditor.Separately"
+                                                          Click="GraphActionClick"
+                                                          Text="{x:Static lang:Strings.Separately}"
+                                                          IsChecked="{Binding Separately.Value, Mode=OneWay}"
+                                                          Tag="Separately" />
+                            </ui:FAMenuFlyout>
+                        </Button.Flyout>
+                    </Button>
+                </StackPanel>
+            </WrapPanel>
+        </controls:ToolTabBar>
+    </Grid>
+</UserControl>

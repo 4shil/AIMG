@@ -315,3 +315,320 @@ public sealed partial class FileBrowserTabViewModel
 
                         int skippedLinks = FileCopyService.CopyDirectoryRecursive(localPath, destPath, allowedRoot, CopyFile, cancellationToken);
                         if (skippedLinks > 0)
+                        {
+                            _logger.LogWarning("Skipped {Count} folder links copying {Source} to {Dest}", skippedLinks, localPath, destPath);
+                            failures += skippedLinks;
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to copy {Source} to {Dest}", localPath, destPath);
+                failures++;
+            }
+        }
+
+        return failures;
+    }
+
+    public Task TransferFilesToResourcesAsync(IEnumerable<(string LocalPath, bool IsDirectory)> files, bool move)
+    {
+        if (string.IsNullOrEmpty(_projectDirectory))
+            return Task.CompletedTask;
+
+        string projectDirectory = _projectDirectory;
+        return TransferFilesAsync(
+            move, files, Path.Combine(projectDirectory, ResourcesDirectoryName), projectDirectory, () => EnsureResourcesDirectory(projectDirectory));
+    }
+
+    // Runs on the thread pool. A failure is logged and counted, so the caller reports it on the UI thread.
+    private int MoveFilesToDirectoryCore(
+        IReadOnlyList<(string LocalPath, bool IsDirectory)> files,
+        string targetDir,
+        List<string> notMoved,
+        CancellationToken cancellationToken)
+    {
+        string normalizedTargetDir = Path.GetFullPath(targetDir);
+        // バッチ全体で1つのコンテキストを使い、正規化で読むディレクトリ一覧を使い回す
+        FilePathComparison.ResolutionContext paths = FilePathComparison.CreateResolutionContext();
+        string? canonicalTargetDir = null;
+        int failures = 0;
+
+        foreach (var (localPath, isDir) in files)
+        {
+            // A move across volumes copies the whole entry first, so the batch stops between entries.
+            if (cancellationToken.IsCancellationRequested)
+                break;
+
+            string normalizedSource = Path.GetFullPath(localPath);
+            string destPath = Path.Combine(normalizedTargetDir, Path.GetFileName(normalizedSource));
+
+            try
+            {
+                canonicalTargetDir ??= paths.ResolveCanonicalPath(normalizedTargetDir);
+
+                // 同じ親ディレクトリ内での自己ドロップはスキップ（大文字小文字の区別はファイルシステムに従う）
+                string? sourceParent = Path.GetDirectoryName(normalizedSource);
+                if (sourceParent != null
+                    && string.Equals(paths.ResolveCanonicalPath(sourceParent), canonicalTargetDir, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                // ディレクトリを自身または子孫に移動することはできない。
+                // Directory.Move はリンクそのものを移動するので、リンクはリンク先の中にも移動できる
+                if (isDir
+                    && new DirectoryInfo(normalizedSource).LinkTarget == null
+                    && FilePathComparison.IsSameOrDescendantCanonicalPath(
+                        paths.ResolveCanonicalPath(normalizedSource), canonicalTargetDir))
+                {
+                    _logger.LogError("Cannot move {Source} into itself or a descendant directory.", normalizedSource);
+                    failures++;
+                    continue;
+                }
+
+                if (!isDir)
+                {
+                    if (!File.Exists(destPath))
+                    {
+                        File.Move(normalizedSource, destPath);
+                    }
+                }
+                else if (Directory.Exists(normalizedSource))
+                {
+                    if (!Directory.Exists(destPath))
+                    {
+                        Directory.Move(normalizedSource, destPath);
+                    }
+                    else
+                    {
+                        notMoved.Add(Path.GetFileName(normalizedSource));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to move {Source} to {Dest}", normalizedSource, destPath);
+                failures++;
+            }
+        }
+
+        return failures;
+    }
+
+    /// <summary>
+    /// Copies or moves dropped files without blocking the UI thread.
+    /// </summary>
+    /// <remarks>
+    /// Footage copied from an external drive can take minutes, so the transfer runs on the thread pool.
+    /// It keeps the project-file write reservation until it ends, so no worktree mutation lands on files
+    /// it is still writing. A long transfer shows a notification that cancels it before its next entry.
+    /// Failures are reported on the UI thread once the transfer is over.
+    /// </remarks>
+    private async Task TransferFilesAsync(
+        bool move,
+        IEnumerable<(string LocalPath, bool IsDirectory)> files,
+        string plannedTargetDir,
+        string? allowedRoot,
+        Func<string> getTargetDirectory)
+    {
+        string operation = move ? Strings.Move : Strings.Copy;
+        string runningMessage = move ? Strings.FileBrowser_MovingFiles : Strings.FileBrowser_CopyingFiles;
+        (string LocalPath, bool IsDirectory)[] entries = files.ToArray();
+        // The document keeps reading a moved file at its old path, so a file it uses stays, as it does for a rename.
+        if (move && !CanMutateAll(entries))
+            return;
+
+        HashSet<string> merging = [];
+        if (!move)
+        {
+            // Asked before the write starts, as the dialog can stay open, so Cancel copies nothing.
+            foreach ((string localPath, bool isDir) in entries)
+            {
+                string name = Path.GetFileName(localPath);
+                if (!isDir || !Directory.Exists(localPath) || !Directory.Exists(Path.Combine(plannedTargetDir, name)))
+                    continue;
+
+                FAContentDialogResult answer = await ConfirmAsync(CreateFolderConflictDialog(name));
+                if (answer == FAContentDialogResult.None)
+                    return;
+                if (answer == FAContentDialogResult.Primary)
+                    merging.Add(localPath);
+            }
+        }
+
+        var notMoved = new List<string>();
+        Func<IReadOnlyList<(string LocalPath, bool IsDirectory)>, string, CancellationToken, int> transfer = move
+            ? (items, target, token) => MoveFilesToDirectoryCore(items, target, notMoved, token)
+            : (items, target, token) => CopyFilesToDirectoryCore(items, target, allowedRoot, merging, token);
+        if (!TryBeginProjectFileWrite(operation, out IProjectFileWriteLease? fileWrite))
+            return;
+
+        int failures;
+        string? targetDir = null;
+        using (fileWrite)
+        using (var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_transferCancellation.Token))
+        {
+            Task<int> work = Task.Run(
+                () =>
+                {
+                    targetDir = getTargetDirectory();
+                    return transfer(entries, targetDir, cancellation.Token);
+                },
+                CancellationToken.None);
+            try
+            {
+                failures = await WaitShowingCancellationAsync(work, operation, runningMessage, cancellation);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to transfer files dropped on the File Browser.");
+                failures = 1;
+            }
+        }
+
+        if (targetDir is not null && !_disposed)
+            ReloadTransferredItems(entries, targetDir);
+
+        foreach (string name in notMoved)
+            _editorContext.GetRequiredService<INotificationService>().ShowWarning(operation, string.Format(Strings.FileBrowser_FolderNotMoved, name));
+
+        if (failures > 0)
+            _editorContext.GetRequiredService<INotificationService>().ShowError(operation, MessageStrings.OperationFailed);
+    }
+
+    // Merge copies only the files the folder is missing; Skip leaves it; Cancel copies nothing.
+    internal static FAContentDialog CreateFolderConflictDialog(string folderName)
+    {
+        return new FAContentDialog
+        {
+            Title = Strings.Copy,
+            Content = string.Format(Strings.FileBrowser_FolderExists, folderName),
+            PrimaryButtonText = Strings.FileBrowser_MergeFolder,
+            SecondaryButtonText = Strings.FileBrowser_SkipFolder,
+            CloseButtonText = Strings.Cancel,
+            DefaultButton = FAContentDialogButton.Primary
+        };
+    }
+
+    private async Task<int> WaitShowingCancellationAsync(
+        Task<int> work,
+        string operation,
+        string runningMessage,
+        CancellationTokenSource cancellation)
+    {
+        using (var delayCancellation = new CancellationTokenSource())
+        {
+            Task delay = Task.Delay(TransferNotificationDelay, delayCancellation.Token);
+            if (await Task.WhenAny(work, delay) == work)
+            {
+                delayCancellation.Cancel();
+                return await work;
+            }
+        }
+
+        using var dismissal = new CancellationTokenSource();
+        _editorContext.GetRequiredService<INotificationService>().Show(new Notification(
+            operation,
+            runningMessage,
+            Expiration: Timeout.InfiniteTimeSpan,
+            // A file being copied finishes before Cancel takes effect, so the notification stays
+            // until the transfer has stopped.
+            Actions:
+            [
+                new NotificationAction(
+                    Strings.Cancel,
+                    () => CancelTransfer(cancellation),
+                    DismissOnInvoke: false),
+            ])
+        {
+            CancellationToken = dismissal.Token,
+        });
+        try
+        {
+            return await work;
+        }
+        finally
+        {
+            dismissal.Cancel();
+        }
+    }
+
+    // The listing can show a file the transfer was still writing, with the size and details of the
+    // part written so far. The watcher keeps that item when only a project, scene or element file
+    // changed, so the transferred items read theirs again; the rest of the listing stays as it is.
+    private void ReloadTransferredItems(
+        IEnumerable<(string LocalPath, bool IsDirectory)> entries,
+        string targetDir)
+    {
+        string[] destinations = entries
+            .Select(entry => Path.GetFullPath(Path.Combine(targetDir, Path.GetFileName(entry.LocalPath))))
+            .ToArray();
+        IEnumerable<FileSystemItemViewModel> items = IsHomeView.Value
+            ? ProjectDirectoryItems.Concat(FavoriteItems)
+            : ViewMode.Value == FileBrowserViewMode.Tree ? TreeRootItems : Items;
+        foreach (FileSystemItemViewModel item in items)
+            item.ReloadDetailsAtOrBelow(destinations);
+    }
+
+    private static void CancelTransfer(CancellationTokenSource cancellation)
+    {
+        // The notification can be clicked after the transfer has finished and released it.
+        try
+        {
+            cancellation.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private const string ResourcesDirectoryName = "resources";
+
+    private static string EnsureResourcesDirectory(string projectDirectory)
+    {
+        string resourcesDir = Path.Combine(projectDirectory, ResourcesDirectoryName);
+        Directory.CreateDirectory(resourcesDir);
+        return resourcesDir;
+    }
+
+    /// <summary>
+    /// Reserves the project workspace for one write, or reports why the write cannot start.
+    /// </summary>
+    /// <remarks>
+    /// Taken right before the write, after any confirmation dialog, so a confirmation that closes
+    /// during a branch switch, pull, or restore cannot land its write on the tree Git is replacing.
+    /// The admission comes from the host that owns the editor context, not from the context itself: an
+    /// out-of-tree editor context cannot serve it, and a context no host owns is refused, not admitted.
+    /// </remarks>
+    private bool TryBeginProjectFileWrite(
+        string operation,
+        [NotNullWhen(true)] out IProjectFileWriteLease? fileWrite)
+    {
+        fileWrite = null;
+        if (_disposed)
+            return false;
+
+        IProjectFileWriteAdmission? admission = HostProjectFileWriteAdmission.Resolve(_editorContext);
+        if (admission is null)
+        {
+            _logger.LogError(
+                "No host owns this editor context, so no write admission governs it; refusing {Operation}.",
+                operation);
+            _editorContext.GetRequiredService<INotificationService>().ShowError(operation, MessageStrings.OperationFailed);
+            return false;
+        }
+
+        fileWrite = admission.TryBeginProjectFileWrite();
+        if (fileWrite is not null)
+            return true;
+
+        _editorContext.GetRequiredService<INotificationService>().ShowWarning(operation, Strings.FileBrowser_WorkspaceBusy);
+        return false;
+    }
+}

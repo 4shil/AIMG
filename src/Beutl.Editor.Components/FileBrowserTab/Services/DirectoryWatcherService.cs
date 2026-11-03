@@ -332,3 +332,337 @@ internal sealed partial class DirectoryWatcherService : IDisposable
                 {
                     // Resync changes from this request, unless navigation superseded it.
                     if (!_disposed && request == _watchRequest)
+                        Changed?.Invoke();
+                }
+            });
+        }
+    }
+
+    internal Task<bool> TryRearmAfterErrorAsync(object? sourceWatcher = null)
+    {
+        return Task.Run(() =>
+        {
+            lock (_watchSetupSync)
+            {
+                return TryRearmAfterError(sourceWatcher);
+            }
+        });
+    }
+
+    private bool TryRearmAfterError(object? sourceWatcher)
+    {
+        string? requestedPath;
+        string? canonicalPath;
+        FileSystemWatcher? watcher;
+        CancellationTokenSource? debounce;
+        long request;
+        bool includeSubdirectories;
+        lock (_stateSync)
+        {
+            if (_disposed || sourceWatcher is not null && !IsCurrentWatcher(sourceWatcher))
+                return false;
+
+            request = _watchRequest;
+            watcher = _watcher;
+            includeSubdirectories = watcher?.IncludeSubdirectories ?? true;
+            requestedPath = _watchedRequestedPath ?? watcher?.Path;
+            canonicalPath = _watchedCanonicalPath ?? watcher?.Path;
+            _watcher = null;
+            _watchedCanonicalPath = null;
+            _watchedRequestedPath = null;
+            debounce = _debounceCts;
+            _debounceCts = null;
+            ClearPendingChanges();
+            _stateGeneration++;
+        }
+
+        CancelAndDispose(debounce);
+        watcher?.Dispose();
+        _configuredSpecialDirectoryIdentities.Clear();
+        _directoryIdentities.Clear();
+
+        if (requestedPath is null || canonicalPath is null)
+        {
+            return false;
+        }
+
+        lock (_stateSync)
+        {
+            if (_disposed || request != _watchRequest)
+                return false;
+
+            _failingCanonicalPath ??= canonicalPath;
+        }
+
+        // Watch swallows a construction failure, and with no watcher no further Error can arrive to
+        // spend what is left of the budget.
+        while (true)
+        {
+            lock (_stateSync)
+            {
+                if (_disposed || request != _watchRequest || _errorRearmCount >= MaxErrorRearms)
+                {
+                    break;
+                }
+
+                _errorRearmCount++;
+            }
+
+            Watch(requestedPath, includeSubdirectories, isErrorRearm: true, request);
+            lock (_stateSync)
+            {
+                if (request != _watchRequest)
+                    return false;
+                if (_watcher is not null)
+                    return true;
+            }
+        }
+
+        _logger.LogWarning(
+            "FileSystemWatcher for {Path} could not be rebuilt in {Count} attempts; leaving it off until the folder changes",
+            requestedPath,
+            GetErrorRearmCount());
+        return false;
+    }
+
+    private int GetErrorRearmCount()
+    {
+        lock (_stateSync)
+        {
+            return _errorRearmCount;
+        }
+    }
+
+    private bool IsCurrentWatcher(object sender)
+    {
+        lock (_stateSync)
+        {
+            return !_disposed && _watcherRequest == _watchRequest && ReferenceEquals(_watcher, sender);
+        }
+    }
+
+    private bool TryResolveWatchPath(string? path, out string? canonicalPath)
+    {
+        canonicalPath = null;
+        if (string.IsNullOrEmpty(path))
+        {
+            return true;
+        }
+
+        try
+        {
+            canonicalPath = FilePathComparison.ResolveCanonicalPath(path);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException
+                                   or UnauthorizedAccessException
+                                   or ArgumentException
+                                   or NotSupportedException)
+        {
+            _logger.LogWarning(
+                ex,
+                "Failed to resolve watched directory path {Path}",
+                path);
+            return false;
+        }
+    }
+
+    internal void OnFileSystemEvent(object sender, FileSystemEventArgs e)
+    {
+        if (IsCurrentWatcher(sender))
+        {
+            // Windows also reports a parent directory's last-write change for child writes.
+            // Child name/write events already describe the update; the duplicate would make
+            // an atomic editor save trigger a rescan of the whole view.
+            if (e.ChangeType == WatcherChangeTypes.Changed && Directory.Exists(e.FullPath))
+                return;
+
+            if (e.Name is not null)
+                NotifyPathChanged(e.FullPath, sender);
+            if (e is RenamedEventArgs { OldName: not null } renamed)
+                NotifyPathChanged(renamed.OldFullPath, sender);
+        }
+    }
+
+    // Test seam: tests raise events without a watcher, so the null sourceWatcher branches serve only them.
+    internal void NotifyPathChanged(string path) => NotifyPathChanged(path, sourceWatcher: null);
+
+    private void NotifyPathChanged(string path, object? sourceWatcher)
+    {
+        lock (_stateSync)
+        {
+            if (_disposed || sourceWatcher is not null && !IsCurrentWatcher(sourceWatcher))
+                return;
+        }
+
+        bool entriesOnly;
+        try
+        {
+            entriesOnly = ShouldExcludePath(path);
+            if (entriesOnly && !ShouldCheckEntries(path))
+                return;
+        }
+        catch (Exception ex) when (ex is IOException
+                                   or UnauthorizedAccessException
+                                   or ArgumentException
+                                   or NotSupportedException)
+        {
+            _logger.LogWarning(ex, "Failed to classify filesystem event path {Path}", path);
+            return;
+        }
+
+        var nextDebounce = new CancellationTokenSource();
+        CancellationToken token = nextDebounce.Token;
+        CancellationTokenSource? previousDebounce;
+        long deliveryGeneration;
+        lock (_stateSync)
+        {
+            if (_disposed
+                || sourceWatcher is not null && !IsCurrentWatcher(sourceWatcher))
+            {
+                nextDebounce.Dispose();
+                return;
+            }
+
+            deliveryGeneration = ++_stateGeneration;
+            if (entriesOnly)
+            {
+                // The watcher uses a canonical root; the displayed items retain the requested
+                // spelling (including directory aliases such as /var on macOS).
+                string requestedPath = sourceWatcher is FileSystemWatcher watcher && _watchedRequestedPath is { } root
+                    ? Path.GetFullPath(Path.Combine(root, Path.GetRelativePath(watcher.Path, path)))
+                    : Path.GetFullPath(path);
+                _pendingEntryPaths.Add(requestedPath);
+            }
+            else
+            {
+                _pendingContentChange = true;
+            }
+            previousDebounce = _debounceCts;
+            _debounceCts = nextDebounce;
+            _ = PostDeliveryAfterDelayAsync(nextDebounce, token, deliveryGeneration);
+        }
+
+        CancelAndDispose(previousDebounce);
+    }
+
+    private async Task PostDeliveryAfterDelayAsync(
+        CancellationTokenSource debounce,
+        CancellationToken token,
+        long deliveryGeneration)
+    {
+        try
+        {
+            await Task.Delay(_debounceInterval, token).ConfigureAwait(false);
+            _postDelivery(() => TryDeliver(debounce, deliveryGeneration));
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            ClearFailedDelivery(debounce, deliveryGeneration);
+            _logger.LogWarning(ex, "Failed to deliver a file browser change notification");
+        }
+    }
+
+    private void ClearFailedDelivery(
+        CancellationTokenSource debounce,
+        long deliveryGeneration)
+    {
+        bool ownsDebounce;
+        lock (_stateSync)
+        {
+            ownsDebounce = deliveryGeneration == _stateGeneration
+                           && ReferenceEquals(_debounceCts, debounce);
+            if (ownsDebounce)
+            {
+                _debounceCts = null;
+                ClearPendingChanges();
+            }
+        }
+
+        if (ownsDebounce)
+        {
+            debounce.Dispose();
+        }
+    }
+
+    private void TryDeliver(CancellationTokenSource debounce, long deliveryGeneration)
+    {
+        lock (_stateSync)
+        {
+            if (_disposed
+                || deliveryGeneration != _stateGeneration
+                || !ReferenceEquals(_debounceCts, debounce))
+            {
+                return;
+            }
+
+            _debounceCts = null;
+            _errorRearmCount = 0;
+            _failingCanonicalPath = null;
+            debounce.Dispose();
+            bool contentChanged = _pendingContentChange;
+            string[] entryPaths = _pendingEntryPaths.ToArray();
+            ClearPendingChanges();
+            if (contentChanged)
+                Changed?.Invoke();
+            else
+                EntriesChanged?.Invoke(entryPaths);
+        }
+    }
+
+    // Called while holding _stateSync.
+    private void ClearPendingChanges()
+    {
+        _pendingEntryPaths.Clear();
+        _pendingContentChange = false;
+    }
+
+    public void Dispose()
+    {
+        CancellationTokenSource? debounce;
+        FileSystemWatcher? watcher;
+        lock (_stateSync)
+        {
+            if (_disposed)
+                return;
+
+            _disposed = true;
+            _stateGeneration++;
+            debounce = _debounceCts;
+            _debounceCts = null;
+            ClearPendingChanges();
+            watcher = _watcher;
+            _watcher = null;
+            _watchedCanonicalPath = null;
+            _watchedRequestedPath = null;
+        }
+
+        // A start already in progress owns the watcher until it returns. Closing the tab must
+        // invalidate callbacks immediately without waiting for that filesystem work.
+        _ = Task.Run(() =>
+        {
+            lock (_watchSetupSync)
+            {
+                ReleaseDetached(debounce, watcher);
+            }
+        });
+    }
+
+    private static void CancelAndDispose(CancellationTokenSource? cancellation)
+    {
+        if (cancellation is null)
+            return;
+
+        try
+        {
+            cancellation.Cancel();
+        }
+        finally
+        {
+            cancellation.Dispose();
+        }
+    }
+}

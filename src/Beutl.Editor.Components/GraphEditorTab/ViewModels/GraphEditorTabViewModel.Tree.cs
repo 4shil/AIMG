@@ -220,3 +220,225 @@ public sealed partial class GraphEditorTabViewModel
             return;
         }
 
+        var item = GetTreeItem(path, name ?? Property.GetLocalizedName(property), parent, used);
+        item.Property = property;
+        item.Adapter = null;
+        UpdatePropertyItem(item, property is IExpressionProperty { IsAnimatable: true }, used, ancestors);
+        result.Add(item);
+    }
+
+    private void AppendCoreChildren(CoreObject obj, GraphEditorTreeItemViewModel? parent, string path,
+        List<GraphEditorTreeItemViewModel> result, HashSet<string> used, HashSet<object> ancestors)
+    {
+        foreach (IProperty field in obj.Properties.Where(obj.IsBaseField))
+        {
+            if (field.ValueType.IsValueType || field.ValueType == typeof(string)) continue;
+            AppendValue(field.Value, parent, $"{path}/core:{field.Name}", result, used, ancestors);
+        }
+    }
+
+    private void UpdatePropertyItem(GraphEditorTreeItemViewModel item, bool canAnimate, HashSet<string> used, HashSet<object> ancestors)
+    {
+        var engineProperty = item.Property ?? item.Adapter?.GetEngineProperty();
+        var pair = item.Adapter as PropertyPair;
+        IReadOnlyList<IProperty>? separated = pair != null
+            ? pair.IsSeparated.Value ? pair.Properties : null
+            : (engineProperty?.GetPropertyAnimation() as IComponentAnimation)?.Components;
+        item.CanSeparateComponents.Value = pair != null
+            ? canAnimate && pair.CanStandAsOne.Value
+            : canAnimate && ComponentSeparation.CanSeparate(engineProperty);
+        item.HasSeparatedComponents.Value = separated != null;
+        item.HasExpression.Value = pair != null
+            ? pair.HasExpression
+            : engineProperty is IExpressionProperty { HasExpression: true }
+                || item.Adapter is IExpressionPropertyAdapter { HasExpression: true };
+        if (separated != null)
+        {
+            item.CanAnimate.Value = false;
+            item.CanRemoveAnimation.Value = false;
+            item.HasAnimation.Value = pair == null || pair.Adapters.Any(adapter => adapter.Animation != null);
+            var components = new List<GraphEditorTreeItemViewModel>();
+            foreach (var property in separated)
+            {
+                var child = GetTreeItem($"{item.Key}/component:{property.Name}", Property.GetLocalizedName(property), item, used);
+                child.Property = property;
+                child.AnimationOwner = item.AnimationOwner;
+                UpdatePropertyItem(child, canAnimate, used, ancestors);
+                components.Add(child);
+            }
+            Synchronize(item.Children, components);
+            return;
+        }
+        var factory = item.ValueType is { } valueType ? GraphEditorViewViewModelFactory.GetFactory(valueType) : null;
+        item.CanAnimate.Value = canAnimate && factory != null;
+        // Removing an animation that holds what could not be loaded repairs a recovery-protected clip.
+        item.CanRemoveAnimation.Value = item.Animation != null && ElementEditability.CanRepair(Element.Value, item.Animation);
+        item.HasAnimation.Value = item.Animation != null;
+        var children = new List<GraphEditorTreeItemViewModel>();
+        if (item.ValueType is { } type)
+        {
+            var channels = factory?.ChannelNames;
+            if (channels is { Count: > 1 })
+                foreach (string name in channels)
+                {
+                    var channel = GetTreeItem($"{item.Key}/channel:{name}", GraphEditorViewViewModel.GetDisplayName(name), item, used);
+                    channel.PropertyItem = item;
+                    if (channel.ChannelName != name)
+                    {
+                        channel.ChannelName = name;
+                        channel.ChannelBrush.Value = new SolidColorBrush(GraphEditorViewViewModel.GetChannelColor(name));
+                    }
+                    channel.HasAnimation.Value = item.HasAnimation.Value;
+                    children.Add(channel);
+                }
+        }
+
+        // A property holding a single object (Fill, Transform, ...) is already its label.
+        // Put that object's properties directly under it instead of adding an extra type row.
+        object? value = item.Value;
+        if (value is EngineObject nested && ancestors.Add(nested))
+        {
+            UpdateObjectChildren(nested, item, used, ancestors);
+            children.AddRange(item.Children);
+            ancestors.Remove(nested);
+        }
+        else AppendValue(value, item, item.Key, children, used, ancestors);
+        Synchronize(item.Children, children);
+    }
+
+    private static void Synchronize(CoreList<GraphEditorTreeItemViewModel> collection, List<GraphEditorTreeItemViewModel> items)
+    {
+        if (collection.SequenceEqual(items)) return;
+        collection.Clear();
+        collection.AddRange(items);
+    }
+
+    private void SelectTreeItem(GraphEditorTreeItemViewModel? item)
+    {
+        var property = item?.PropertyItem ?? item;
+        SelectedItem.Value = property?.Animation is IKeyFrameAnimation animation ? Items.FirstOrDefault(x => x.Object == animation) : null;
+        if (SelectedAnimation.Value is not { } graph) return;
+        string? channelName = item?.ChannelName;
+        if (channelName != null && graph.Views.FirstOrDefault(x => x.Name == channelName) is { } channel)
+            graph.SelectedView.Value = channel;
+    }
+
+    private static void ExpandAncestors(GraphEditorTreeItemViewModel item)
+    {
+        for (var parent = item.Parent; parent != null; parent = parent.Parent)
+            parent.IsExpanded.Value = true;
+    }
+
+    private void UpdateKeyFrameStates()
+    {
+        if (_disposed) return;
+        Rational rate = (Shown?.FindHierarchicalParent<Scene>()).GetFrameRate();
+        MediaTime globalTime = _clock.CurrentTime.Value;
+        foreach (var item in _treeCache.Values)
+        {
+            var property = item.PropertyItem ?? item;
+            if (property.Animation is not IKeyFrameAnimation animation)
+            {
+                item.HasKeyFrame.Value = false;
+                continue;
+            }
+            MediaTime keyTime = (globalTime - AnimationOperations.GetTimeOrigin(animation, property.AnimationOwner))
+                .RoundToFrame(rate, MidpointRounding.AwayFromZero);
+            item.HasKeyFrame.Value = animation.KeyFrames.FindKeyFrameOnFrame(keyTime, rate) != null;
+        }
+    }
+
+    public void ToggleComponentSeparation(GraphEditorTreeItemViewModel item)
+    {
+        if (!item.CanSeparateComponents.Value || Shown == null || !ElementEditability.IsEditable(Shown as Element)
+            || !_treeCache.TryGetValue(item.Key, out var current) || current != item) return;
+
+        bool separated;
+        if (item.Adapter is PropertyPair pair)
+        {
+            // Only the view changes: the properties were separate all along.
+            separated = pair.IsSeparated.Value;
+            pair.SetKeepsSeparated(!separated);
+        }
+        else if ((item.Property ?? item.Adapter?.GetEngineProperty()) is { } property)
+        {
+            separated = property.GetPropertyAnimation() is IComponentAnimation;
+            _editorContext.GetRequiredService<HistoryManager>().ExecuteInTransaction(() =>
+            {
+                if (separated) ComponentAnimations.Unseparate(property, _clock.CurrentTime.Value);
+                else ComponentAnimations.Separate(property);
+            }, separated ? Strings.UnseparateComponents : Strings.SeparateComponents);
+        }
+        else
+        {
+            return;
+        }
+
+        Refresh();
+        ExpandAncestors(item);
+        if (!separated) item.IsExpanded.Value = true;
+        SelectedTreeItem.Value = separated ? item
+            : item.Children.FirstOrDefault(child => child.Animation != null) ?? item.Children.FirstOrDefault() ?? item;
+    }
+
+    public void ToggleKeyFrame(GraphEditorTreeItemViewModel item)
+    {
+        var property = item.PropertyItem ?? item;
+        if (!property.CanAnimate.Value || !_treeCache.TryGetValue(property.Key, out var current) || current != property) return;
+        if (property.Animation == null)
+        {
+            EnableAnimation(item);
+            return;
+        }
+        if (property.Animation is not IKeyFrameAnimation animation) return;
+        SelectedTreeItem.Value = item;
+        SelectTreeItem(item);
+        if (SelectedAnimation.Value is not { } graph) return;
+        MediaTime globalTime = _clock.CurrentTime.Value;
+        MediaTime keyTime = graph.ConvertKeyTime(globalTime);
+        IKeyFrame? keyFrame = animation.KeyFrames.FindKeyFrameOnFrame(keyTime, graph.Scene.GetFrameRate());
+        if (keyFrame != null) graph.DeleteKeyFrames([keyFrame]);
+        else graph.InsertKeyFrame(new SplineEasing(), globalTime);
+        UpdateKeyFrameStates();
+    }
+
+    public void RemoveAnimation(GraphEditorTreeItemViewModel item)
+    {
+        var property = item.PropertyItem ?? item;
+        if (!property.CanRemoveAnimation.Value || property.Animation == null
+            || !ElementEditability.CanRepair(Element.Value, property.Animation)
+            || !_treeCache.TryGetValue(property.Key, out var current) || current != property) return;
+        HistoryManager history = _editorContext.GetRequiredService<HistoryManager>();
+        history.ExecuteInTransaction(() =>
+        {
+            property.Animation = null;
+            if (Element.Value is { } element) ElementRecoveryService.TryCompleteRepair(element, history);
+        }, Strings.RemoveAnimation);
+        Refresh();
+    }
+
+    public void EnableAnimation(GraphEditorTreeItemViewModel item)
+    {
+        var property = item.PropertyItem ?? item;
+        if (!property.CanAnimate.Value || Shown == null || property.ValueType is not { } type
+            || !ElementEditability.IsEditable(Shown as Element)
+            || !_treeCache.TryGetValue(property.Key, out var current) || current != property) return;
+        if (property.Animation == null)
+        {
+            var animation = (IKeyFrameAnimation)Activator.CreateInstance(typeof(KeyFrameAnimation<>).MakeGenericType(type))!;
+            var key = (IKeyFrame)Activator.CreateInstance(typeof(KeyFrame<>).MakeGenericType(type))!;
+            key.Value = property.Value;
+            key.Easing.Value = new SplineEasing();
+            key.KeyTime.Value = MediaTime.Zero;
+            animation.KeyFrames.Add(key);
+            _editorContext.GetRequiredService<HistoryManager>().ExecuteInTransaction(() =>
+            {
+                property.Animation = animation;
+            }, CommandNames.EditKeyFrame);
+        }
+        Refresh();
+        ExpandAncestors(item);
+        SelectedTreeItem.Value = item;
+        SelectTreeItem(item);
+    }
+}
