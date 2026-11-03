@@ -296,3 +296,302 @@ public partial class NodeGraphView : UserControl
         }
 
         Control? CreateNodeItem(GraphNodeRegistry.RegistryItem item)
+        {
+            if (!isAvailable(item.Type)) return null;
+            var menuItem = new FAMenuFlyoutItem { Text = item.DisplayName, DataContext = item };
+            menuItem.Click += AddNodeClick;
+            return menuItem;
+        }
+    }
+
+    private static Control? CreateMenuItem(GraphNodeRegistry.BaseRegistryItem item,
+        Func<GraphNodeRegistry.RegistryItem, Control?> createNodeItem)
+    {
+        if (item is GraphNodeRegistry.GroupableRegistryItem group)
+        {
+            var subMenu = new FAMenuFlyoutSubItem { Text = group.DisplayName };
+            foreach (GraphNodeRegistry.BaseRegistryItem child in group.Items)
+            {
+                if (CreateMenuItem(child, createNodeItem) is { } childItem)
+                    subMenu.Items.Add(childItem);
+            }
+            return subMenu.Items.Count > 0 ? subMenu : null;
+        }
+
+        return item is GraphNodeRegistry.RegistryItem node ? createNodeItem(node) : null;
+    }
+
+    internal void ShowCompatibleNodeMenu(NodePortViewModel source, Point canvasPoint)
+    {
+        if (DataContext is not NodeGraphViewModel viewModel
+            || source.GraphNodeViewModel.NodeGraphViewModel != viewModel
+            || source.Model is not { } sourcePort
+            || canvas.TranslatePoint(canvasPoint, zoomBorder) is not { } viewportPoint
+            || !new Rect(zoomBorder.Bounds.Size).Contains(viewportPoint))
+            return;
+
+        _portDropMenu?.Hide();
+        LibraryService? library = viewModel.EditorContext.GetService<LibraryService>();
+        IList<GraphNodeRegistry.BaseRegistryItem> registered = NodeMenuCatalog.GetItems(library);
+        var candidates = CompatibleNodeFinder.Find(viewModel.NodeGraph, sourcePort, registered);
+        FAMenuFlyout? menu = null;
+        var items = new List<Control>();
+        foreach (GraphNodeRegistry.BaseRegistryItem registry in registered)
+        {
+            if (CreateMenuItem(registry, CreateCandidateItem) is { } item) items.Add(item);
+        }
+        if (items.Count == 0) return;
+
+        menu = new FAMenuFlyout { Placement = PlacementMode.Pointer };
+        foreach (var item in items) menu.Items.Add(item);
+        menu.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_portDropMenu, menu)) _portDropMenu = null;
+        };
+        _portDropMenu = menu;
+        menu.ShowAt(canvas, true);
+
+        Control? CreateCandidateItem(GraphNodeRegistry.RegistryItem nodeRegistry)
+        {
+            if (!candidates.TryGetValue(nodeRegistry, out CompatibleNodeFinder.Candidate? candidate))
+                return null;
+
+            if (candidate.Ports.Count == 1)
+            {
+                var nodeItem = new FAMenuFlyoutItem { Text = nodeRegistry.DisplayName };
+                CompatibleNodeFinder.PortChoice? port = candidate.Ports[0];
+                nodeItem.Click += (_, _) => AddConnectedNode(candidate, port);
+                return nodeItem;
+            }
+            else
+            {
+                var nodeItem = new FAMenuFlyoutSubItem { Text = nodeRegistry.DisplayName };
+                foreach (CompatibleNodeFinder.PortChoice? port in candidate.Ports)
+                {
+                    var portItem = new FAMenuFlyoutItem { Text = port!.DisplayName };
+                    portItem.Click += (_, _) => AddConnectedNode(candidate, port);
+                    nodeItem.Items.Add(portItem);
+                }
+                return nodeItem;
+            }
+        }
+
+        void AddConnectedNode(CompatibleNodeFinder.Candidate candidate, CompatibleNodeFinder.PortChoice? choice)
+        {
+            try
+            {
+                if (DataContext == viewModel && source.Model == sourcePort)
+                    viewModel.TryAddSuggestedNode(candidate, choice, sourcePort, canvasPoint);
+            }
+            finally
+            {
+                menu?.Hide();
+            }
+        }
+    }
+
+    private void AddNodeClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is NodeGraphViewModel viewModel
+            && sender is FAMenuFlyoutItem { DataContext: GraphNodeRegistry.RegistryItem item })
+        {
+            viewModel.AddNodePort(item.Type, _rightClickedPosition);
+        }
+    }
+
+    // Listed each time the menu opens, however it is opened: templates are files, saved from any graph.
+    private void CanvasMenuOpened(object? sender, EventArgs e)
+    {
+        if (DataContext is not NodeGraphViewModel viewModel)
+            return;
+
+        templatesMenu.Items.Clear();
+        foreach (Beutl.NodeGraph.Nodes.Group.GroupNodeTemplate template in viewModel.Templates.List())
+        {
+            var item = new FAMenuFlyoutItem { Text = template.Name };
+            item.Click += (_, _) => viewModel.AddTemplate(template, _rightClickedPosition);
+            templatesMenu.Items.Add(item);
+        }
+
+        if (templatesMenu.Items.Count == 0)
+            templatesMenu.Items.Add(new FAMenuFlyoutItem { Text = NodeGraphStrings.Template_None, IsEnabled = false });
+    }
+
+    private void ResetZoomClick(object? sender, RoutedEventArgs e)
+    {
+        zoomBorder.Zoom(1, zoomBorder.OffsetX, zoomBorder.OffsetY);
+    }
+
+    internal static ConnectionLine CreateLine(ConnectionViewModel connVM)
+    {
+        var line = new ConnectionLine()
+        {
+            [!Line.StartPointProperty] = connVM.InputPortPosition.ToBinding(),
+            [!Line.EndPointProperty] = connVM.OutputPortPosition.ToBinding(),
+            [!ConnectionLine.InputPortProperty] = connVM.InputPortVM.ToBinding(),
+            [!ConnectionLine.OutputPortProperty] = connVM.OutputPortVM.ToBinding(),
+            [!IsVisibleProperty] = connVM.InputPortVM.CombineLatest(connVM.OutputPortVM, (input, output) =>
+                (input != null || connVM.FallbackInput != null) && (output != null || connVM.FallbackOutput != null)).ToBinding(),
+            ConnectionViewModel = connVM
+        };
+        if (connVM.HasFallback)
+        {
+            line.StrokeDashArray = [3, 2];
+            var disconnect = new FAMenuFlyoutItem { Text = Strings.Disconnect };
+            disconnect.Click += (_, _) => connVM.Disconnect();
+            var flyout = new FAMenuFlyout();
+            flyout.Items.Add(disconnect);
+            flyout.Opening += (_, _) => disconnect.IsEnabled = connVM.CanEdit;
+            line.ContextFlyout = flyout;
+        }
+        return line;
+    }
+
+    // A reset takes everything in again, as when the graph opens.
+    private void PopulateUntilIdle()
+    {
+        _populating = true;
+        Dispatcher.UIThread.Post(() => _populating = false, DispatcherPriority.Background);
+    }
+
+    private bool HasNodeComingIn(ConnectionViewModel connVM)
+    {
+        foreach (Control child in canvas.Children)
+        {
+            if (child is GraphNodeView { DataContext: GraphNodeViewModel nodeVM, Opacity: < 1 }
+                && (nodeVM == connVM.InputPortVM.Value?.GraphNodeViewModel || nodeVM.GraphNode == connVM.FallbackInput
+                    || nodeVM == connVM.OutputPortVM.Value?.GraphNodeViewModel || nodeVM.GraphNode == connVM.FallbackOutput))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void InitializeConnectionPositions(ConnectionViewModel connVM)
+    {
+        foreach (Control child in canvas.Children)
+        {
+            if (child is GraphNodeView { DataContext: GraphNodeViewModel nodeVM } nodeView)
+            {
+                bool hasInput = nodeVM == connVM.InputPortVM.Value?.GraphNodeViewModel || nodeVM.GraphNode == connVM.FallbackInput;
+                bool hasOutput = nodeVM == connVM.OutputPortVM.Value?.GraphNodeViewModel || nodeVM.GraphNode == connVM.FallbackOutput;
+
+                if (hasInput || hasOutput)
+                {
+                    nodeView.UpdateNodePortPosition();
+                    if (hasInput && hasOutput) break;
+                }
+            }
+        }
+    }
+
+    private void OnDataContextAttached(NodeGraphViewModel obj)
+    {
+        _populating = true;
+        obj.Nodes.ForEachItem(
+                node =>
+                {
+                    var control = new GraphNodeView() { DataContext = node };
+                    canvas.Children.Add(control);
+                    if (!_populating)
+                        UiMotion.FadeIn(control, UiMotion.Normal);
+                },
+                node =>
+                {
+                    Control? control = canvas.Children.FirstOrDefault(x => x.DataContext == node);
+                    if (control != null)
+                    {
+                        canvas.Children.Remove(control);
+                    }
+                },
+                () =>
+                {
+                    RemoveCanvasChildren<GraphNodeView>();
+                    PopulateUntilIdle();
+                })
+            .DisposeWith(_disposables);
+
+        obj.AllConnections.ForEachItem(
+                connVM =>
+                {
+                    ConnectionLine line = CreateLine(connVM);
+                    canvas.Children.Insert(0, line);
+                    InitializeConnectionPositions(connVM);
+                    // A connection comes in with a node it brings in, which also hides an end the node has not laid out
+                    // yet. A wire drawn between nodes that were already there shows as it was drawn.
+                    if (!_populating && HasNodeComingIn(connVM))
+                        UiMotion.FadeIn(line, UiMotion.Normal);
+                },
+                connVM =>
+                {
+                    for (int i = canvas.Children.Count - 1; i >= 0; i--)
+                    {
+                        if (canvas.Children[i] is ConnectionLine line && line.ConnectionViewModel == connVM)
+                        {
+                            canvas.Children.RemoveAt(i);
+                            break;
+                        }
+                    }
+                },
+                () =>
+                {
+                    RemoveCanvasChildren<ConnectionLine>();
+                    PopulateUntilIdle();
+                })
+            .DisposeWith(_disposables);
+        _populating = false;
+
+        obj.Matrix.Where(_ => !_matrixUpdating)
+            .Subscribe(m => zoomBorder.SetMatrix(m, true))
+            .DisposeWith(_disposables);
+        obj.PendingReveal.Where(target => target is not null)
+            .Subscribe(_ => Dispatcher.UIThread.Post(RevealPendingNode, DispatcherPriority.Loaded))
+            .DisposeWith(_disposables);
+    }
+
+    private void RevealPendingNode()
+    {
+        if (DataContext is not NodeGraphViewModel { PendingReveal.Value: { } target } graph
+            || !this.IsAttachedToVisualTree() || !IsEffectivelyVisible
+            || zoomBorder.Bounds.Width <= 0 || zoomBorder.Bounds.Height <= 0)
+            return;
+
+        if (!graph.Nodes.Contains(target))
+        {
+            graph.PendingReveal.Value = null;
+            return;
+        }
+
+        var view = canvas.Children.OfType<GraphNodeView>().FirstOrDefault(node => node.DataContext == target);
+        if (view is null || view.Bounds.Width <= 0 || view.Bounds.Height <= 0
+            || view.TranslatePoint(new Point(view.Bounds.Width / 2, view.Bounds.Height / 2), zoomBorder) is not { } center)
+            return;
+
+        graph.PendingReveal.Value = null;
+        var viewportCenter = new Point(zoomBorder.Bounds.Width / 2, zoomBorder.Bounds.Height / 2);
+        zoomBorder.SetMatrix(zoomBorder.Matrix * Matrix.CreateTranslation(viewportCenter - center), true);
+    }
+
+    private void RemoveCanvasChildren<T>()
+        where T : Control
+    {
+        for (int i = canvas.Children.Count - 1; i >= 0; i--)
+        {
+            if (canvas.Children[i] is T)
+            {
+                canvas.Children.RemoveAt(i);
+            }
+        }
+    }
+
+    private void OnDataContextDetached(NodeGraphViewModel obj)
+    {
+        ClearAddNodeMenu();
+        _portDropMenu?.Hide();
+        _portDropMenu = null;
+        _disposables.Clear();
+        canvas.Children.Clear();
+    }
+}

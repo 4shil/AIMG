@@ -321,3 +321,326 @@ internal sealed class PropertyPair<T, TValue> : PropertyPair
 
     private void OnPropertyEdited()
     {
+        if (_syncing || _editDepth > 0) return;
+
+        // Undo can take the keyframes off every property before the joined ones go.
+        if (Dispatcher.UIThread.CheckAccess() && _animation.Value != null && CanStand() && Animations() is { } animations)
+            ReadFromProperties(animations);
+
+        ScheduleUpdate();
+    }
+
+    // Undo restores the properties one after the other, so whether they stand as one waits until it has finished.
+    private void ScheduleUpdate()
+    {
+        if (_updatePending) return;
+        _updatePending = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            _updatePending = false;
+            Update();
+        });
+    }
+
+    private void Update()
+    {
+        if (_syncing || _editDepth > 0) return;
+
+        PropertyPair? followed = FindFollowedPair();
+        if (!ReferenceEquals(followed, _followedPair))
+        {
+            _followedPair = followed;
+            _followedSubscription.Disposable = followed?.IsSeparated.Skip(1).Subscribe(_ => ScheduleUpdate());
+        }
+
+        bool canStand = CanStand();
+        bool separated = KeepsSeparated.Value || !canStand;
+        _canStandAsOne.Value = canStand;
+        KeyFrameAnimation<T>[]? animations = separated ? null : Animations();
+        if (animations != null)
+            ReadFromProperties(animations);
+        else
+            WatchEasings();
+
+        // Whoever shows the joined keyframes hears of the rows of the properties first, and of the joined keyframes before
+        // the one row.
+        if (separated) _isSeparated.Value = true;
+        _animation.Value = animations != null ? _joined : null;
+        _isSeparated.Value = separated;
+    }
+
+    // Each property has what the first has: keyframes at the same times with the same easings and clock, or none.
+    private bool CanStand()
+    {
+        if (_properties.Any(property => property.HasExpression))
+        {
+            // The keyframes below a link do not show, so only the followed pair decides.
+            if (FindFollowedPair() is { } followed) return !followed.IsSeparated.Value;
+            if (!ShareOneExpression()) return false;
+        }
+
+        KeyFrameAnimation<T>? first = _properties[0].Animation;
+        for (int p = 1; p < _properties.Length; p++)
+        {
+            KeyFrameAnimation<T>? other = _properties[p].Animation;
+            if (first == null || other == null)
+            {
+                if (first != other) return false;
+                continue;
+            }
+
+            if (first.UseGlobalClock.Value != other.UseGlobalClock.Value || first.KeyFrames.Count != other.KeyFrames.Count)
+                return false;
+
+            for (int i = 0; i < first.KeyFrames.Count; i++)
+            {
+                IKeyFrame a = first.KeyFrames[i];
+                IKeyFrame b = other.KeyFrames[i];
+                // The menu of a property's own row is where the user removes an easing that could not be read.
+                if (a.KeyTime.Value != b.KeyTime.Value || !SameEasing(a.Easing.Value, b.Easing.Value)
+                    || SceneRecovery.IsRecoveryBlocker(a) || SceneRecovery.IsRecoveryBlocker(b))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private PropertyPair? FindFollowedPair()
+    {
+        if (PropertyLinks.FindEdited(Properties[0]) is not { } first
+            || Properties.Any(property => ReferenceEquals(property, first))
+            || PropertyPair.Find(first) is not { } pair
+            || ReferenceEquals(pair, this)
+            || pair.Properties.Count != Properties.Count)
+        {
+            return null;
+        }
+
+        for (int i = 0; i < Properties.Count; i++)
+        {
+            if (!ReferenceEquals(PropertyLinks.FindEdited(Properties[i]), pair.Properties[i]))
+                return null;
+        }
+
+        return pair;
+    }
+
+    // Each property has its own component of the one expression.
+    private bool ShareOneExpression()
+    {
+        if (_properties[0].Expression is not IComponentExpression first) return false;
+
+        for (int i = 0; i < _properties.Length; i++)
+        {
+            if (_properties[i].Expression is not IComponentExpression expression || expression.ComponentIndex != i
+                || expression.GetType() != first.GetType() || expression.Source != first.Source)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool SameEasing(Easing first, Easing second)
+        => first.ValuesEqual(second);
+
+    private static Easing CopyOf(Easing easing)
+        => easing.Copy();
+
+    public static T Component(TValue value, int index) => s_set.Components[index].Get(value);
+
+    // The joined value of the properties' values, in the order of the properties.
+    public static TValue Compose(T[] values)
+    {
+        TValue value = default;
+        for (int i = 0; i < values.Length; i++)
+            value = s_set.Components[i].Set(value, values[i]);
+        return value;
+    }
+
+    private static KeyFrameAnimation<T> Split(KeyFrameAnimation<TValue> source, Func<TValue, T> get)
+    {
+        var animation = new KeyFrameAnimation<T> { UseGlobalClock = { Value = source.UseGlobalClock.Value } };
+        foreach (IKeyFrame key in source.KeyFrames)
+        {
+            animation.KeyFrames.Add(new KeyFrame<T>
+            {
+                KeyTime = { Value = key.KeyTime.Value },
+                Easing = { Value = CopyOf(key.Easing.Value) },
+                Value = { Value = get(((KeyFrame<TValue>)key).Value.Value) }
+            }, out _);
+        }
+
+        return animation;
+    }
+
+    // An edit of the joined keyframes, which goes to every property.
+    private void WriteToProperties()
+    {
+        if (_syncing || Animations() is not { } animations) return;
+
+        _syncing = true;
+        try
+        {
+            foreach ((KeyFrame<TValue> key, KeyFrame<T>[] link) in _links.ToArray())
+            {
+                if (_joined.KeyFrames.Contains(key)) continue;
+
+                for (int i = 0; i < animations.Length; i++)
+                    animations[i].KeyFrames.Remove(link[i]);
+                _links.Remove(key);
+            }
+
+            foreach (KeyFrame<TValue> key in _joined.KeyFrames.Cast<KeyFrame<TValue>>())
+            {
+                bool added = !_links.TryGetValue(key, out KeyFrame<T>[]? link);
+                link ??= [.. animations.Select(_ => new KeyFrame<T>())];
+                if (added)
+                {
+                    _links[key] = link;
+                    _joinedKeys.AddOrUpdate(link[0], key);
+                }
+
+                WriteKey(key, link);
+                if (added)
+                {
+                    for (int i = 0; i < animations.Length; i++)
+                        animations[i].KeyFrames.Add(link[i], out _);
+                }
+            }
+
+            foreach (KeyFrameAnimation<T> animation in animations)
+                animation.UseGlobalClock.Value = _joined.UseGlobalClock.Value;
+        }
+        finally
+        {
+            _syncing = false;
+        }
+
+        // Reads back what each property's range made of the value.
+        Update();
+    }
+
+    // The first property's key takes the easing object of the joined key, and each other key a copy of it.
+    private void WriteKey(KeyFrame<TValue> key, KeyFrame<T>[] link)
+    {
+        foreach (KeyFrame<T> property in link)
+            property.KeyTime.Value = key.KeyTime.Value;
+        link[0].Easing.Value = key.Easing.Value;
+        for (int i = 1; i < link.Length; i++)
+        {
+            if (!SameEasing(link[i].Easing.Value, key.Easing.Value))
+                link[i].Easing.Value = CopyOf(key.Easing.Value);
+        }
+
+        for (int i = 0; i < link.Length; i++)
+            link[i].Value.Value = s_set.Components[i].Get(key.Value.Value);
+    }
+
+    // The joined keyframes as the properties have them. A joined key has the easing object of the first property's key.
+    private void ReadFromProperties(KeyFrameAnimation<T>[] animations)
+    {
+        _syncing = true;
+        try
+        {
+            KeyFrameAnimation<T> first = animations[0];
+            // What saves and restores an inline layer finds the first property's keyframes by this.
+            _joined.Id.Value = first.Id.Value;
+            _joined.UseGlobalClock.Value = first.UseGlobalClock.Value;
+
+            _links.Clear();
+            var keys = new KeyFrame<TValue>[first.KeyFrames.Count];
+            var values = new T[animations.Length];
+            for (int i = 0; i < keys.Length; i++)
+            {
+                var link = new KeyFrame<T>[animations.Length];
+                for (int p = 0; p < link.Length; p++)
+                {
+                    link[p] = (KeyFrame<T>)animations[p].KeyFrames[i];
+                    values[p] = link[p].Value.Value;
+                }
+
+                KeyFrame<TValue> key = _joinedKeys.GetValue(link[0], _ => new KeyFrame<TValue>());
+                key.KeyTime.Value = link[0].KeyTime.Value;
+                key.Easing.Value = link[0].Easing.Value;
+                key.Value.Value = Compose(values);
+                _links[key] = link;
+                keys[i] = key;
+            }
+
+            for (int i = _joined.KeyFrames.Count - 1; i >= 0; i--)
+            {
+                if (Array.IndexOf(keys, _joined.KeyFrames[i]) < 0)
+                    _joined.KeyFrames.RemoveAt(i);
+            }
+
+            for (int i = 0; i < keys.Length; i++)
+            {
+                int index = _joined.KeyFrames.IndexOf(keys[i]);
+                if (index < 0) _joined.KeyFrames.Insert(i, keys[i]);
+                else if (index != i) _joined.KeyFrames.Move(index, i);
+            }
+
+            WatchEasings();
+        }
+        finally
+        {
+            _syncing = false;
+        }
+    }
+
+    // Moving a control point of an easing edits neither its key nor the property.
+    private void WatchEasings()
+    {
+        HashSet<Easing> easings = [.. _properties.SelectMany(property => Easings(property.Animation))];
+        foreach (Easing easing in _watchedEasings.Except(easings).ToArray())
+        {
+            easing.Changed -= OnEasingChanged;
+            _watchedEasings.Remove(easing);
+        }
+
+        foreach (Easing easing in easings)
+        {
+            if (_watchedEasings.Add(easing))
+                easing.Changed += OnEasingChanged;
+        }
+    }
+
+    private static IEnumerable<Easing> Easings(KeyFrameAnimation<T>? animation)
+        => animation?.KeyFrames.Select(key => key.Easing.Value)
+            .Where(easing => easing.ParameterNames.Count > 0) ?? [];
+
+    private void OnEasingChanged(object? sender, EventArgs e)
+    {
+        if (_syncing || sender is not Easing source) return;
+
+        // The graph editor moves a control point of the easing a joined key has, which is the first property's.
+        if (_animation.Value != null)
+        {
+            foreach (KeyFrame<T>[] link in _links.Values)
+            {
+                if (!ReferenceEquals(link[0].Easing.Value, source)) continue;
+
+                for (int i = 1; i < link.Length; i++)
+                {
+                    if (link[i].Easing.Value is not { } target) continue;
+
+                    foreach (string name in source.ParameterNames)
+                    {
+                        if (source.TryGetParameter(name, out float value)
+                            && (!target.TryGetParameter(name, out float current) || current != value))
+                        {
+                            target.TrySetParameter(name, value);
+                        }
+                    }
+                }
+            }
+        }
+
+        ScheduleUpdate();
+    }
+}

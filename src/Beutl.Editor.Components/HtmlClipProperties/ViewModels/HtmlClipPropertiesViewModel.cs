@@ -525,3 +525,530 @@ public sealed class HtmlClipPropertiesViewModel : IPropertyEditorContext, IServi
             }
             else if (TryReadPageFromDisk(path, out PageVariables? page))
             {
+                StorePage(path, page, stamp);
+            }
+            else
+            {
+                // Do not cache failed reads so later refreshes and resets retry once the file is readable.
+                if (!string.Equals(_declarationsPath, path, StringComparison.Ordinal))
+                {
+                    _page = GetCachedPage(path)
+                        ?? (_activePagesByPath.TryGetValue(path, out PageVariables? active) ? active : null)
+                        ?? PageVariables.Empty;
+                    _declarationsPath = path;
+                }
+
+                _declarationsStamp = 0;
+            }
+        }
+
+        UpdateEmptyVariablesMessage();
+    }
+
+    private void UpdateEmptyVariablesMessage()
+    {
+        EmptyVariablesMessage.Value = LocalFilePath.Value is not null && _declarationsStamp != 0 && _page.Declarations.Count == 0
+            ? GraphicsStrings.HtmlClip_NoDeclaredVariables
+            : GraphicsStrings.HtmlClip_NoVariables;
+    }
+
+    private void StorePage(string path, PageVariables page, long stamp)
+    {
+        _page = page;
+        _declarationsPath = path;
+        _declarationsStamp = stamp;
+        _activePagesByPath[path] = page;
+
+        if (_declarationsStamp != 0)
+        {
+            CachePage(path, _declarationsStamp, page);
+        }
+    }
+
+    private static void CachePage(string path, long stamp, PageVariables page)
+    {
+        lock (s_declarationCacheLock)
+        {
+            if (s_declarationCache.Count >= MaxCachedDeclarationFiles && !s_declarationCache.ContainsKey(path))
+            {
+                string? oldestKey = null;
+                long oldestOrder = long.MaxValue;
+                foreach (var entry in s_declarationCache)
+                {
+                    if (entry.Value.AccessOrder < oldestOrder)
+                    {
+                        oldestOrder = entry.Value.AccessOrder;
+                        oldestKey = entry.Key;
+                    }
+                }
+
+                if (oldestKey is not null)
+                {
+                    s_declarationCache.Remove(oldestKey);
+                }
+            }
+
+            s_declarationCache[path] = (stamp, page, ++s_declarationCacheAccessOrder);
+        }
+    }
+
+    // What was last read of the file, whatever its stamp was then; with a stamp, only what was read of the file as it was at it.
+    private static PageVariables? GetCachedPage(string path, long? stamp = null)
+    {
+        lock (s_declarationCacheLock)
+        {
+            if (!s_declarationCache.TryGetValue(path, out var cached) || (stamp is { } asked && cached.Stamp != asked))
+            {
+                return null;
+            }
+
+            s_declarationCache[path] = (cached.Stamp, cached.Page, ++s_declarationCacheAccessOrder);
+            return cached.Page;
+        }
+    }
+
+    private static PageVariables? GetPageForPath(string path)
+    {
+        long stamp = TryGetFileStamp(path);
+        if (stamp != 0)
+        {
+            if (GetCachedPage(path, stamp) is { } cached)
+            {
+                return cached;
+            }
+
+            if (TryReadPageFromDisk(path, out PageVariables? page))
+            {
+                CachePage(path, stamp, page);
+                return page;
+            }
+        }
+
+        // File is missing or unreadable: fall back to what was last successfully read of this file.
+        return GetCachedPage(path);
+    }
+
+    private static bool TryReadPageFromDisk(string path, [NotNullWhen(true)] out PageVariables? page)
+    {
+        try
+        {
+            string html = ReadFileText(path);
+            IReadOnlyList<HtmlVariableDeclaration> list = HtmlVariableDeclaration.ReadMarkup(html);
+            var map = new Dictionary<string, HtmlVariableDeclaration>(StringComparer.Ordinal);
+            foreach (HtmlVariableDeclaration decl in list)
+            {
+                map.TryAdd(decl.Id, decl);
+            }
+
+            page = new PageVariables(list, map, HtmlVariableUsage.Read(html, map.Keys));
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            page = null;
+            return false;
+        }
+    }
+
+    private static long TryGetFileStamp(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? HashCode.Combine(info.LastWriteTimeUtc.Ticks, info.Length) : 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return 0;
+        }
+    }
+
+    private void RefreshClipIdState()
+    {
+        IsCompositionClip.Value = Clip.ClipId.Value is not null;
+        if (!_disposed && _editorsCreated)
+        {
+            SyncVariableList();
+        }
+    }
+
+    private void OnRenderDiagnosticsChanged(object? sender, EventArgs e)
+    {
+        if (_disposed) return;
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            RefreshDiagnostics();
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(RefreshDiagnostics);
+        }
+    }
+
+    private void RefreshDiagnostics()
+    {
+        if (_disposed) return;
+
+        RenderError.Value = Clip.RenderError;
+        IReadOnlyList<string> warnings = Clip.RenderWarnings;
+        if (!RenderWarnings.SequenceEqual(warnings))
+        {
+            RenderWarnings.Clear();
+            foreach (string warning in warnings)
+            {
+                RenderWarnings.Add(warning);
+            }
+        }
+
+        bool hasWarnings = warnings.Count > 0;
+        HasRenderWarnings.Value = hasWarnings;
+        RenderWarningsHeader.Value = hasWarnings
+            ? string.Format(CultureInfo.CurrentCulture, GraphicsStrings.HtmlClip_RenderWarningsFormat, warnings.Count)
+            : null;
+        RenderWarningsMessage.Value = hasWarnings
+            ? string.Join(Environment.NewLine, warnings)
+            : null;
+    }
+
+    private void OnVariablesCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (_disposed || !_editorsCreated) return;
+
+        RefreshSourceState(forceReadDeclarations: false);
+        RebuildVariables();
+    }
+
+    private void OnVariableItemNameChanged(HtmlVariableItemViewModel item)
+    {
+        if (_disposed || !_editorsCreated) return;
+
+        SyncVariableList();
+    }
+
+    private void RebuildVariables()
+    {
+        var current = new HashSet<HtmlVariable>(Clip.Variables, ReferenceEqualityComparer.Instance);
+
+        foreach (HtmlVariable stale in _itemsByVariable.Keys.Where(v => !current.Contains(v)).ToArray())
+        {
+            if (_itemsByVariable.Remove(stale, out HtmlVariableItemViewModel? item))
+            {
+                Variables.Remove(item);
+                OtherClipVariables.Remove(item);
+                item.Dispose();
+            }
+        }
+
+        foreach (HtmlVariable variable in Clip.Variables)
+        {
+            HtmlVariableDeclaration? decl = FindMatchingDeclaration(variable);
+            if (_itemsByVariable.TryGetValue(variable, out HtmlVariableItemViewModel? existing))
+            {
+                existing.UpdateDeclaration(decl);
+            }
+            else
+            {
+                _itemsByVariable[variable] = new HtmlVariableItemViewModel(this, variable, decl, OnVariableItemNameChanged);
+            }
+        }
+
+        SyncVariableList();
+    }
+
+    private void ReclassifyVariables()
+    {
+        foreach ((HtmlVariable variable, HtmlVariableItemViewModel item) in _itemsByVariable)
+        {
+            item.UpdateDeclaration(FindMatchingDeclaration(variable));
+        }
+
+        SyncVariableList();
+    }
+
+    private void SyncVariableList()
+    {
+        List<(string? ClipId, HtmlVariableUsage Usage)> clips = ShownClips();
+        var own = new List<HtmlVariableItemViewModel>(Clip.Variables.Count);
+        var others = new List<HtmlVariableItemViewModel>();
+        foreach (HtmlVariable variable in Clip.Variables)
+        {
+            if (_itemsByVariable.TryGetValue(variable, out HtmlVariableItemViewModel? item)
+                && item.Editor is not null)
+            {
+                (IsOnlyForOtherClips(item, clips) ? others : own).Add(item);
+            }
+        }
+
+        Update(Variables, own);
+        Update(OtherClipVariables, others);
+        HasAnyVariables.Value = own.Count + others.Count > 0;
+        HasOtherClipVariables.Value = others.Count > 0;
+        UsesNoVariables.Value = own.Count == 0 && others.Count > 0;
+        OtherClipVariablesHeader.Value = string.Format(
+            CultureInfo.CurrentCulture, GraphicsStrings.HtmlClip_OtherClipVariablesFormat, others.Count);
+    }
+
+    // Changes a list to the items in place, so that the rows that stay in it keep their controls.
+    private static void Update(ObservableCollection<HtmlVariableItemViewModel> list, List<HtmlVariableItemViewModel> items)
+    {
+        for (int i = list.Count - 1; i >= 0; i--)
+        {
+            if (!items.Contains(list[i]))
+            {
+                list.RemoveAt(i);
+            }
+        }
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            int at = list.IndexOf(items[i]);
+            if (at < 0)
+            {
+                list.Insert(i, items[i]);
+            }
+            else if (at != i)
+            {
+                list.Move(at, i);
+            }
+        }
+    }
+
+    // A variable is folded away when every clip that is shown uses the page's other clips' alone. One that the page does not
+    // declare, as one that a person added, stays with the others.
+    private static bool IsOnlyForOtherClips(HtmlVariableItemViewModel item, List<(string? ClipId, HtmlVariableUsage Usage)> clips)
+        => item.IsDeclared
+            && clips.Count > 0
+            && clips.TrueForAll(clip => clip.ClipId is { } clipId && clip.Usage.IsOnlyForOtherClips(item.Name, clipId));
+
+    // The clip that the panel shows, or the one of each selected element, each with what its page ties to it.
+    private List<(string? ClipId, HtmlVariableUsage Usage)> ShownClips()
+    {
+        if (_services?.GetService<MultiElementEditSession>() is not { } session)
+        {
+            return [(Clip.ClipId.Value, _page.Usage)];
+        }
+
+        var usages = new Dictionary<string, HtmlVariableUsage>(StringComparer.Ordinal);
+        var clips = new List<(string? ClipId, HtmlVariableUsage Usage)>();
+        foreach (HtmlClip target in session.FindTargets(Clip))
+        {
+            HtmlVariableUsage usage = HtmlVariableUsage.None;
+            if (target.Source.Value is { HasUri: true, Uri.IsFile: true } source)
+            {
+                string path = source.Uri.LocalPath;
+                if (!usages.TryGetValue(path, out HtmlVariableUsage? read))
+                {
+                    usages.Add(path, read = GetPageForPath(path)?.Usage ?? HtmlVariableUsage.None);
+                }
+
+                usage = read;
+            }
+
+            clips.Add((target.ClipId.Value, usage));
+        }
+
+        return clips;
+    }
+
+    internal HtmlVariableDeclaration? FindMatchingDeclaration(HtmlVariable variable)
+    {
+        string name = variable.Name.Value;
+        if (string.IsNullOrEmpty(name)) return null;
+
+        return _page.Declarations.TryGetValue(name, out HtmlVariableDeclaration? decl)
+            && HtmlClip.VariableTypeFor(decl) == variable.GetType()
+            ? decl
+            : null;
+    }
+
+    private void WarmSelectedClipDeclarations()
+    {
+        if (_services?.GetService<MultiElementEditSession>() is not { } session)
+        {
+            return;
+        }
+
+        foreach (HtmlClip targetClip in session.FindEditableTargets(Clip))
+        {
+            if (targetClip.Source.Value is { HasUri: true, Uri.IsFile: true } source
+                && GetPageForPath(source.Uri.LocalPath) is { } page)
+            {
+                _activePagesByPath[source.Uri.LocalPath] = page;
+            }
+        }
+    }
+
+    internal HtmlVariableDeclaration? FindDeclarationForClip(HtmlClip clip, HtmlVariable variable)
+    {
+        string name = variable.Name.Value;
+        if (string.IsNullOrEmpty(name)) return null;
+        if (clip.Source.Value is not { HasUri: true, Uri.IsFile: true } source) return null;
+
+        string path = source.Uri.LocalPath;
+        PageVariables? page = GetPageForPath(path);
+        if (page is not null)
+        {
+            _activePagesByPath[path] = page;
+        }
+        else
+        {
+            _activePagesByPath.TryGetValue(path, out page);
+        }
+
+        return page is not null
+            && page.Declarations.TryGetValue(name, out HtmlVariableDeclaration? decl)
+            && HtmlClip.VariableTypeFor(decl) == variable.GetType()
+            ? decl
+            : null;
+    }
+
+    internal static HtmlVariableDeclaration? FindDeclarationFor(HtmlClip clip, HtmlVariable variable)
+    {
+        string name = variable.Name.Value;
+        if (string.IsNullOrEmpty(name)) return null;
+        if (clip.Source.Value is not { HasUri: true, Uri.IsFile: true } source) return null;
+
+        PageVariables? page = GetPageForPath(source.Uri.LocalPath);
+        return page is not null
+            && page.Declarations.TryGetValue(name, out HtmlVariableDeclaration? decl)
+            && HtmlClip.VariableTypeFor(decl) == variable.GetType()
+            ? decl
+            : null;
+    }
+
+    private bool IsDeclaredInAnyEditableClip(HtmlVariable variable)
+    {
+        if (FindMatchingDeclaration(variable) is not null)
+        {
+            return true;
+        }
+
+        if (_services?.GetService<MultiElementEditSession>() is not { } session)
+        {
+            return false;
+        }
+
+        foreach (HtmlVariable targetVar in session.FindEditableTargets(variable))
+        {
+            if (targetVar.FindHierarchicalParent<HtmlClip>() is { } targetClip
+                && FindDeclarationForClip(targetClip, targetVar) is not null)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool HasNameCollision(HtmlVariable variable, string candidateName)
+    {
+        if (Clip.Variables.Any(v => !ReferenceEquals(v, variable)
+            && string.Equals(v.Name.Value, candidateName, StringComparison.Ordinal)))
+        {
+            return true;
+        }
+
+        if (_services?.GetService<MultiElementEditSession>() is not { } session)
+        {
+            return false;
+        }
+
+        foreach (HtmlVariable targetVar in session.FindEditableTargets(variable))
+        {
+            if (targetVar.FindHierarchicalParent<HtmlClip>() is { } targetClip
+                && targetClip.Variables.Any(v => !ReferenceEquals(v, targetVar)
+                    && string.Equals(v.Name.Value, candidateName, StringComparison.Ordinal)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private string SuggestVariableName()
+    {
+        var existing = new HashSet<string>(Clip.Variables.Select(v => v.Name.Value), StringComparer.Ordinal);
+        if (_services?.GetService<MultiElementEditSession>() is { } session)
+        {
+            foreach (HtmlClip targetClip in session.FindEditableTargets(Clip))
+            {
+                foreach (HtmlVariable v in targetClip.Variables)
+                {
+                    existing.Add(v.Name.Value);
+                }
+            }
+        }
+
+        for (int i = 1; ; i++)
+        {
+            string candidate = $"variable{i}";
+            if (!existing.Contains(candidate))
+            {
+                return candidate;
+            }
+        }
+    }
+
+    private void Commit() => _services?.GetService<HistoryManager>()?.Commit();
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        Clip.AttachedToHierarchy -= OnHierarchyChanged;
+        Clip.DetachedFromHierarchy -= OnHierarchyChanged;
+        Clip.RenderDiagnosticsChanged -= OnRenderDiagnosticsChanged;
+        if (Clip.Variables is INotifyCollectionChanged notify)
+        {
+            notify.CollectionChanged -= OnVariablesCollectionChanged;
+        }
+
+        _editabilitySubscription?.Dispose();
+        _editabilitySubscription = null;
+        _scopeSubscription?.Dispose();
+        _scopeSubscription = null;
+        _compositions?.Reconciled -= OnCompositionReconciled;
+        _compositions = null;
+        _subscriptions.Dispose();
+
+        foreach (HtmlVariableItemViewModel item in _itemsByVariable.Values)
+        {
+            item.Dispose();
+        }
+        _itemsByVariable.Clear();
+        _activePagesByPath.Clear();
+        Variables.Clear();
+        OtherClipVariables.Clear();
+
+        SourceEditor.Value?.Dispose();
+        SourceEditor.Dispose();
+        ClipIdEditor.Value?.Dispose();
+        ClipIdEditor.Dispose();
+        SizeEditor.Value?.Dispose();
+        SizeEditor.Dispose();
+        CanEdit.Dispose();
+        LocalFilePath.Dispose();
+        IsCompositionClip.Dispose();
+        RenderError.Dispose();
+        HasRenderWarnings.Dispose();
+        RenderWarningsHeader.Dispose();
+        RenderWarningsMessage.Dispose();
+        IsVariablesExpanded.Dispose();
+        IsOtherClipVariablesExpanded.Dispose();
+        HasOtherClipVariables.Dispose();
+        UsesNoVariables.Dispose();
+        OtherClipVariablesHeader.Dispose();
+        HasAnyVariables.Dispose();
+        EmptyVariablesMessage.Dispose();
+    }
+
+    // What the panel keeps of a page that it read: the variables that it declares, and which clips each is tied to.
+    private sealed record PageVariables(
+        IReadOnlyList<HtmlVariableDeclaration> List, Dictionary<string, HtmlVariableDeclaration> Declarations, HtmlVariableUsage Usage)
+    {
+        public static PageVariables Empty { get; } = new([], new(StringComparer.Ordinal), HtmlVariableUsage.None);
+    }
+}

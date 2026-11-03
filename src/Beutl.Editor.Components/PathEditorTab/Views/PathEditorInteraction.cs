@@ -236,3 +236,241 @@ internal sealed partial class PathEditorInteraction
         host.Children.Add(toolbar);
     }
 
+    public void RefreshOverlays()
+    {
+        _explicitStart.IsVisible = false;
+        if (Tool != PathEditorTool.Pen || _penEnd == null
+            || Context?.PathFigure.Value is not { Segments.Count: > 0 } figure
+            || !figure.Segments.Contains(_penEnd)) return;
+        var context = Composition;
+        BtlPoint start = figure.StartPoint.Evaluate(context);
+        if (start.IsInvalid || figure.IsClosed.Evaluate(context) || !CanCloseExplicitPath(figure)) return;
+        Point point = Screen(start);
+        Canvas.SetLeft(_explicitStart, point.X - 4);
+        Canvas.SetTop(_explicitStart, point.Y - 4);
+        _explicitStart.IsVisible = true;
+    }
+
+    private static T? Ancestor<T>(object? source) where T : Visual =>
+        source is T self ? self : (source as Visual)?.GetVisualAncestors().OfType<T>().FirstOrDefault();
+
+    private void Pressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (Ancestor<Button>(e.Source) != null) return;
+        var properties = e.GetCurrentPoint(_canvas).Properties;
+        if (!properties.IsLeftButtonPressed && !properties.IsMiddleButtonPressed) return;
+        _host.Focus();
+        Point point = e.GetPosition(_canvas);
+        bool pan = properties.IsMiddleButtonPressed || _space.IsPressed || Tool == PathEditorTool.Hand;
+        if (pan)
+        {
+            if (_pan == null) return;
+            _panning = true;
+            _last = e.GetPosition(TopLevel.GetTopLevel(_host));
+            Capture(e);
+            return;
+        }
+        if (Context?.PathFigure.Value is not { } figure) return;
+        Thumb? thumb = Ancestor<Thumb>(e.Source);
+        if (!CanEdit)
+        {
+            // A press on a read-only path only selects.
+            if (thumb == null) BeginMarquee(e, point);
+            return;
+        }
+        if ((Tool == PathEditorTool.Bend || e.ClickCount == 2) && thumb?.DataContext is PathSegment anchor && !thumb.Classes.Contains("control"))
+        {
+            Bend(figure, anchor);
+            e.Handled = true;
+            return;
+        }
+        if (Tool == PathEditorTool.Pen)
+        {
+            PressPen(e, figure, thumb, point);
+            return;
+        }
+        if (Tool == PathEditorTool.Bend && HitEdge(point) is { } bend && TryLocal(point, out _penPoint))
+        {
+            BeginBendDrag(e, figure, bend);
+            e.Handled = true;
+            return;
+        }
+        if (thumb != null) return;
+        if (e.ClickCount == 2 && HitEdge(point) is { } edge)
+        {
+            Insert(edge.index, edge.t);
+            e.Handled = true;
+            return;
+        }
+        BeginMarquee(e, point);
+    }
+
+    private void BeginMarquee(PointerPressedEventArgs e, Point point)
+    {
+        _start = point;
+        _selectionBefore = e.KeyModifiers.HasFlag(KeyModifiers.Shift) ? _view.GetSelectedAnchors().ToHashSet() : [];
+        foreach (Thumb item in Anchors) PathPointDragBehavior.SetIsSelected(item, _selectionBefore.Contains(item));
+        SyncSelection();
+        _marquee.Width = _marquee.Height = 0;
+        _marquee.IsVisible = true;
+        Capture(e);
+    }
+
+    private void Capture(PointerPressedEventArgs e)
+    {
+        _pointer = e.Pointer;
+        e.Pointer.Capture(_canvas);
+        e.PreventGestureRecognition();
+        e.Handled = true;
+    }
+
+    private void Moved(object? sender, PointerEventArgs e)
+    {
+        Point position = e.GetPosition(_canvas);
+        if (_penEnd != null && Context?.PathFigure.Value?.Segments.Contains(_penEnd) != true)
+        {
+            _penEnd = null;
+            _outgoing = _firstIncoming = null;
+            RefreshOverlays();
+        }
+        if (_pointer == null)
+        {
+            UpdateHoverOverlays(e, position);
+            return;
+        }
+        if (_panning)
+        {
+            Point current = e.GetPosition(TopLevel.GetTopLevel(_host));
+            _pan?.Invoke(current - _last);
+            _last = current;
+        }
+        else if (_bending != null && TryLocal(position, out BtlPoint curvePoint))
+        {
+            var offset = (curvePoint - _penPoint) / (3 * _bendParameter * (1 - _bendParameter));
+            _bending.ControlPoint1.Value = _bendControl1 + offset;
+            _bending.ControlPoint2.Value = _bendControl2 + offset;
+            _view.Refresh();
+        }
+        else if (_adding && TryLocal(position, out BtlPoint local))
+        {
+            if (((Vector)(position - _start)).Length > 3)
+            {
+                if (e.KeyModifiers.HasFlag(KeyModifiers.Shift)) local = PathEditingOperations.SnapAngle(_penPoint, local);
+                _outgoing = local;
+                if (_penSegment != null)
+                    _penSegment.ControlPoint2.Value = new(2 * _penPoint.X - local.X, 2 * _penPoint.Y - local.Y);
+                else if (Context?.PathFigure.Value?.Segments.Count == 1)
+                    _firstIncoming = new(2 * _penPoint.X - local.X, 2 * _penPoint.Y - local.Y);
+                _view.Refresh();
+            }
+        }
+        else if (_marquee.IsVisible)
+        {
+            UpdateMarquee(position);
+        }
+        e.Handled = true;
+    }
+
+    private void UpdateHoverOverlays(PointerEventArgs e, Point position)
+    {
+        var hit = Tool is PathEditorTool.Pen or PathEditorTool.Move && Ancestor<Thumb>(e.Source) == null
+            && Ancestor<Button>(e.Source) == null ? HitEdge(position) : null;
+        _insertion.IsVisible = hit is { } candidate && Context?.PathFigure.Value is { } hoveredFigure
+            && PathEditingOperations.CanSplit(hoveredFigure, candidate.index);
+        if (hit is { } h)
+        {
+            Canvas.SetLeft(_insertion, h.point.X - 4);
+            Canvas.SetTop(_insertion, h.point.Y - 4);
+        }
+        _preview.IsVisible = Tool == PathEditorTool.Pen && _penEnd != null;
+        if (_preview.IsVisible)
+        {
+            _preview.StartPoint = Screen(_penEnd!.GetEndPoint().Evaluate(Composition));
+            _preview.EndPoint = position;
+        }
+    }
+
+    private void UpdateMarquee(Point position)
+    {
+        Rect rect = new Rect(_start, position).Normalize();
+        Canvas.SetLeft(_marquee, rect.X);
+        Canvas.SetTop(_marquee, rect.Y);
+        _marquee.Width = rect.Width;
+        _marquee.Height = rect.Height;
+        foreach (Thumb thumb in Anchors)
+            PathPointDragBehavior.SetIsSelected(thumb,
+                _selectionBefore.Contains(thumb) || rect.Contains(PathEditorHelper.GetCanvasPosition(thumb)));
+        SyncSelection();
+    }
+
+    private void Released(object? sender, PointerReleasedEventArgs e)
+    {
+        if (_pointer == null) return;
+        FinishGesture();
+        e.Handled = true;
+    }
+
+    private void CaptureLost(object? sender, PointerCaptureLostEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, _canvas)) FinishGesture();
+    }
+
+    private void FinishGesture()
+    {
+        var pointer = _pointer;
+        _pointer = null;
+        if (_adding || _bending != null)
+        {
+            Context?.EditorContext.GetRequiredService<HistoryManager>().Commit(CommandNames.EditPathPoint);
+            _view.Refresh();
+        }
+        _bending = null;
+        _adding = _panning = false;
+        _marquee.IsVisible = false;
+        if (pointer?.Captured == _canvas) pointer.Capture(null);
+    }
+
+    private void SyncSelection()
+    {
+        if (Context is { } context)
+        {
+            context.SelectedOperation.Value = _view.GetSelectedAnchors().LastOrDefault()?.DataContext as PathSegment;
+            _view.Refresh();
+        }
+    }
+
+    private void SelectOnly(PathSegment segment)
+    {
+        foreach (Thumb thumb in Anchors) PathPointDragBehavior.SetIsSelected(thumb, ReferenceEquals(thumb.DataContext, segment));
+        if (Context is { } context) context.SelectedOperation.Value = segment;
+        _view.Refresh();
+    }
+
+    private void UpdateCursor() => _canvas.Cursor = new Cursor(_space.IsPressed || Tool == PathEditorTool.Hand
+        ? StandardCursorType.Hand : Tool is PathEditorTool.Pen or PathEditorTool.Bend ? StandardCursorType.Cross : StandardCursorType.Arrow);
+
+    private void Reset()
+    {
+        FinishGesture();
+        CommitNudge();
+        _nudgeKeys.Clear();
+        CommitSelectionPosition();
+        _space.Reset();
+        Tool = PathEditorTool.Move;
+    }
+
+    // Commits a pending nudge on its own and stops its timer, so Escape reverts only the gesture.
+    private void BeginGestureEntry()
+    {
+        HistoryManager history = Context!.EditorContext.GetRequiredService<HistoryManager>();
+        history.FlushPendingMutations();
+        history.Commit();
+    }
+
+    private void Mutate(Action action)
+    {
+        Context!.EditorContext.GetRequiredService<HistoryManager>().ExecuteInTransaction(action, CommandNames.EditPathPoint);
+        Context.FigureContext.Value?.InvalidateFrameCache();
+        _view.Refresh();
+    }
+}

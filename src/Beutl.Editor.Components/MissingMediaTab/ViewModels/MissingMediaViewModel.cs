@@ -274,3 +274,279 @@ public sealed class MissingMediaViewModel : IToolContext
             {
                 // Another kind of the same file, such as the audio of a video, follows the choice. The search below
                 // would read the whole file again to identify it.
+                foreach (var other in Rows.Where(other => other != row && other.Media.ExpectedUri is { } uri
+                             && uri == row.Media.ExpectedUri && !other.IsOffline.Value && other.ReplacementPath.Value == null).ToArray())
+                {
+                    await SetReplacementCoreAsync(other, path, followsChoice: true);
+                }
+
+                string directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
+                _editor.GetRequiredService<GlobalConfiguration>().EditorConfig.LastMediaDirectory.Value = directory;
+                _candidateCancellation?.Cancel();
+                _candidateCancellation?.Dispose();
+                _candidateCancellation = CancellationTokenSource.CreateLinkedTokenSource(_token);
+                _candidateScanTask = FindCandidatesInDirectoryAsync(directory, row, _candidateCancellation.Token);
+            }
+        }
+        catch (OperationCanceledException) when (_cancellation.IsCancellationRequested) { }
+        catch (Exception ex) { if (!_disposed) Error.Value = ex.Message; }
+        finally { if (!_disposed) SetBusy(false); }
+    }
+
+    public void UseCandidate(MissingMediaRowViewModel row)
+    {
+        if (_disposed || IsBusy.Value || row.IsOffline.Value || row.ReplacementPath.Value != null || row.CandidatePath.Value == null) return;
+        row.ReplacementPath.Value = row.CandidatePath.Value;
+        row.CandidatePath.Value = null;
+        row.Status.Value = MissingMediaStrings.Ready;
+        RefreshState();
+    }
+
+    public void UseAllCandidates()
+    {
+        if (_disposed || IsBusy.Value) return;
+        foreach (var row in Rows) UseCandidate(row);
+    }
+
+    private async Task SetReplacementCoreAsync(MissingMediaRowViewModel row, string path, IReadOnlyList<string>? matchedPaths = null,
+        bool asCandidate = false, CancellationToken? cancellationToken = null, bool followsChoice = false)
+    {
+        CancellationToken token = cancellationToken ?? _token;
+        try
+        {
+            await _service.ValidateAsync(row.Media, path, token);
+            IReadOnlyList<string> fontFiles = [];
+            if (row.Media.Kind == MissingMediaKind.Font)
+            {
+                fontFiles = await _service.SelectFontFamilyFilesAsync(row.Media.FontFamily!, path, matchedPaths ?? [path], token);
+            }
+            token.ThrowIfCancellationRequested();
+            if (asCandidate && (!Rows.Contains(row) || row.IsOffline.Value || row.ReplacementPath.Value != null)) return;
+            row.FontReplacementFiles = fontFiles;
+            if (asCandidate) row.CandidatePath.Value = Path.GetFullPath(path);
+            else
+            {
+                row.CandidatePath.Value = null;
+                row.ReplacementPath.Value = Path.GetFullPath(path);
+            }
+            row.IsOffline.Value = false;
+            row.Status.Value = asCandidate ? MissingMediaStrings.Candidate : MissingMediaStrings.Ready;
+        }
+        catch (OperationCanceledException) { throw; }
+        // The chosen file need not hold this kind of media; the row waits for a file of its own.
+        catch (Exception) when (followsChoice) { }
+        catch (Exception)
+        {
+            if (asCandidate && (!Rows.Contains(row) || row.IsOffline.Value
+                || row.ReplacementPath.Value != null || row.CandidatePath.Value != null)) return;
+            if (!_disposed)
+            {
+                // Leave the original reference intact. The row can be retried or kept offline.
+                row.FontReplacementFiles = [];
+                row.ReplacementPath.Value = null;
+                row.CandidatePath.Value = null;
+                row.Status.Value = MissingMediaStrings.Unrecognized;
+                Error.Value = $"{row.Name}: {MissingMediaStrings.Unrecognized}";
+            }
+        }
+    }
+
+    public async Task<bool> ApplyAsync()
+    {
+        if (_disposed || !CanApply.Value) return false;
+        _candidateCancellation?.Cancel();
+        SetBusy(true);
+        IDisposable? keepOpen = _editor.GetRequiredService<IToolDockHost>().KeepOpen(this);
+        IDisposable? suspension = null;
+        Error.Value = null;
+        try
+        {
+            HistoryManager history = _editor.GetRequiredService<HistoryManager>();
+            using var write = await _editor.GetRequiredService<IProjectFileWriteAdmission>().BeginProjectFileWriteAsync(_token);
+            suspension = _host.SuspendEditor();
+            await _editor.GetRequiredService<IPreviewPlayer>().Pause();
+            _token.ThrowIfCancellationRequested();
+            var selected = Rows.Where(row => !row.IsOffline.Value && row.ReplacementPath.Value != null)
+                .Select(row => new MediaRepairSelection(row.Media, row.ReplacementPath.Value!, row.FontReplacementFiles)).ToArray();
+            var validated = new List<MissingMediaRepair.Item>();
+            // Revalidate after any time spent waiting for file-write admission.
+            foreach (var selection in selected)
+                validated.Add(await MissingMediaRepair.ValidateAsync(_service, selection, _token));
+            _token.ThrowIfCancellationRequested();
+
+            var repair = MissingMediaRepair.Create(_scene, history, _editor.GetRequiredService<FontManager>(),
+                _host.ReloadBundledFonts, _host.GetMediaReferencesForRepair(), validated, includeRecoveryProtected: true);
+            if (repair is null || repair.Applied.Length == 0)
+            {
+                await RefreshRowsAsync();
+                Error.Value = MissingMediaStrings.SceneChanged;
+                return false;
+            }
+
+            bool hadRepairs = _host.HasMediaRepairs;
+            try
+            {
+                using (repair)
+                {
+                    await repair.ApplyAsync(_token);
+                    _host.HasMediaRepairs = true;
+                    if (!await _host.SaveRepairsAsync())
+                        throw new IOException(MessageStrings.UnableToSaveFile);
+                    repair.Commit();
+                }
+            }
+            catch
+            {
+                _host.HasMediaRepairs = hadRepairs;
+                _host.ClearRenderCaches();
+                throw;
+            }
+            _host.ClearRenderCaches();
+            await RefreshRowsAsync();
+            // The repair is on disk, and the snapshot of thousands of changed files can take a while. The write
+            // admission keeps other writers out meanwhile, so neither the editor nor this tab has to wait for Git.
+            suspension.Dispose();
+            suspension = null;
+            keepOpen.Dispose();
+            keepOpen = null;
+            SetBusy(false);
+            if (_editor.GetService(typeof(IProjectVersionControlCoordinator)) is IProjectVersionControlSession session)
+            {
+                try
+                {
+                    // The tab can close from here on, which must not cancel the snapshot.
+                    await session.NotifySavedAsync(write, _host.RepairCancellationToken);
+                    _host.ScheduleMediaFingerprints(finishSaveSnapshot: true);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // The repair has reached disk; a snapshot failure cannot undo that save.
+                    s_logger.LogWarning(ex, "Could not snapshot the saved media repair.");
+                    if (!_disposed) Error.Value = ex.Message;
+                }
+            }
+            return true;
+        }
+        catch (OperationCanceledException) when (_cancellation.IsCancellationRequested) { return false; }
+        catch (Exception ex)
+        {
+            if (!_disposed) Error.Value = ex.Message;
+            return false;
+        }
+        finally
+        {
+            suspension?.Dispose();
+            // Already let go of, along with the busy state, if the repair got as far as its snapshot.
+            if (keepOpen != null)
+            {
+                keepOpen.Dispose();
+                SetBusy(false);
+            }
+        }
+    }
+
+    public async Task SetSharedMediaFolderLocationAsync(string name, string path)
+    {
+        if (_disposed || IsBusy.Value) return;
+        if (_editor.GetService<ISharedMediaFolderHost>() is not { } host) return;
+        SetBusy(true);
+        Error.Value = null;
+        try
+        {
+            host.SetLocation(name, path);
+            await RefreshRowsAsync();
+        }
+        catch (OperationCanceledException) when (_cancellation.IsCancellationRequested) { }
+        catch (Exception ex) { if (!_disposed) Error.Value = ex.Message; }
+        finally { if (!_disposed) SetBusy(false); }
+    }
+
+    public IReadOnlyList<string> GetDownloadDestinations(string name)
+        => _editor.GetService<ISharedMediaFolderHost>()?.GetDownloadDestinations(name) ?? [];
+
+    public string DownloadDefaultRoot
+        => _editor.GetService<ISharedMediaFolderHost>()?.Current.DefaultRoot
+            ?? SharedMediaFolders.Default.DefaultRoot;
+
+    internal Task<string> ResolvePickedDestinationAsync(
+        string name, string remote, string pickedFolder, CancellationToken cancellationToken = default)
+        => _editor.GetService<ISharedMediaFolderHost>() is { } host
+            ? host.ResolvePickedDestinationAsync(name, remote, pickedFolder, cancellationToken)
+            : Task.FromResult(pickedFolder);
+
+    public async Task CloneSharedMediaFolderAsync(string name, string remote, string destination)
+    {
+        if (_disposed || IsBusy.Value) return;
+        if (_editor.GetService<ISharedMediaFolderHost>() is not { } host) return;
+        BeutlApiApplication? api = _editor.GetService<BeutlApiApplication>();
+        SetBusy(true);
+        Error.Value = null;
+        try
+        {
+            SharedMediaCloneResult result = await host.CloneAsync(name, remote, destination, api, _token);
+            if (_disposed) return;
+            switch (result)
+            {
+                case SharedMediaCloneResult.Cloned:
+                case SharedMediaCloneResult.FoundExisting:
+                    await RefreshRowsAsync();
+                    break;
+                case SharedMediaCloneResult.Canceled:
+                    break;
+                case SharedMediaCloneResult.SignInRequired:
+                    Error.Value = string.Format(MissingMediaStrings.CloneSignInRequired, name);
+                    break;
+                case SharedMediaCloneResult.Failed failed:
+                    Error.Value = string.Format(MissingMediaStrings.CloneFailed, name, failed.Reason);
+                    break;
+            }
+        }
+        catch (OperationCanceledException) when (_cancellation.IsCancellationRequested) { }
+        catch (Exception ex) { if (!_disposed) Error.Value = ex.Message; }
+        finally { if (!_disposed) SetBusy(false); }
+    }
+
+    internal void SetBusy(bool busy)
+    {
+        if (_disposed) return;
+        IsBusy.Value = busy;
+        CanEdit.Value = !busy;
+        RefreshState();
+    }
+
+    private void RefreshState()
+    {
+        if (_disposed) return;
+        int ready = Rows.Count(row => !row.IsOffline.Value && row.ReplacementPath.Value != null);
+        int offline = Rows.Count(row => row.IsOffline.Value);
+        int candidates = Rows.Count(row => !row.IsOffline.Value && row.CandidatePath.Value != null);
+        // The files of a folder that is not on this computer are missing too, though they share one row.
+        int missing = Rows.Count + FolderRows.Sum(folder => folder.FileCount);
+        Summary.Value = string.Format(MissingMediaStrings.CandidateSummary, missing, ready, candidates, offline);
+        CanApply.Value = !IsBusy.Value && ready > 0;
+        CanUseCandidates.Value = !IsBusy.Value && candidates > 0;
+        RowCount.Value = Rows.Count + FolderRows.Count;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _cancellation.Cancel();
+        _cancellation.Dispose();
+        _candidateCancellation?.Cancel();
+        _candidateCancellation?.Dispose();
+        foreach (var subscription in _subscriptions) subscription.Dispose();
+        foreach (var row in Rows) row.Dispose();
+        IsBusy.Dispose();
+        CanEdit.Dispose();
+        CanApply.Dispose();
+        CanUseCandidates.Dispose();
+        RowCount.Dispose();
+        IsSelected.Dispose();
+        Header.Dispose();
+        IsEmpty.Dispose();
+        Summary.Dispose();
+        Error.Dispose();
+    }
+}

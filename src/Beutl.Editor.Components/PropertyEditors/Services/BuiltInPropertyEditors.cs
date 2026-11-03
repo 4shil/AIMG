@@ -176,3 +176,182 @@ internal static class BuiltInPropertyEditors
     }
 
     // Waits until the panel reaches the first property, so that the row takes its place. The row is a view of the
+    // PropertyPair of its first property, so it takes the properties that pair joins.
+    private static IReadOnlyList<IPropertyAdapter> MatchCombined<T, TValue>(IReadOnlyList<IPropertyAdapter> properties)
+        where T : struct
+        where TValue : struct
+    {
+        if (properties.FirstOrDefault() is not IAnimatablePropertyAdapter<T> first
+            || !first.GetAttributes().OfType<CombinedEditorAttribute>().Any()
+            || first.GetEngineProperty() is not { } property
+            || PropertyPair.Find(property) is not PropertyPair<T, TValue> pair
+            || !ReferenceEquals(pair.Properties[0], property))
+        {
+            return [];
+        }
+
+        int count = pair.Properties.Count;
+        var matched = new List<IPropertyAdapter>(count) { first };
+        for (int i = 1; i < count; i++)
+        {
+            IProperty member = pair.Properties[i];
+            if (properties.FirstOrDefault(p => p is IAnimatablePropertyAdapter<T> && ReferenceEquals(p.GetEngineProperty(), member))
+                is not { } other)
+            {
+                return [];
+            }
+
+            matched.Add(other);
+        }
+
+        return matched;
+    }
+
+    // In the panel a number's box also takes a drag, and is a slider where the number has a range; elsewhere it is plain.
+    private static void Number<T>(PropertyEditorRegistry registry)
+        where T : struct, INumber<T>
+    {
+        registry.Add(new PropertyEditorRegistration
+        {
+            ValueType = typeof(T),
+            CreateContext = properties => properties[0] is IPropertyAdapter<T> property
+                ? new NumberEditorViewModel<T>(property)
+                : null,
+            CreateControl = (_, surface) => surface is PropertyEditorSurface.Panel or PropertyEditorSurface.Field
+                ? new NumberSliderEditor<T> { Theme = FindTheme("NumberSliderFieldEditorTheme") }
+                : new NumberEditor<T>(),
+            Connect = Connect,
+            IsStandard = true,
+            Owner = registry.Owner,
+        });
+    }
+
+    private static void Add<T>(PropertyEditorRegistry registry, Func<IPropertyAdapter<T>, IPropertyEditorContext> createContext, Func<Control> createControl)
+        => Add(registry, typeof(T), p => p is IPropertyAdapter<T> typed ? createContext(typed) : null, _ => createControl());
+
+    // For an editor that has a control of its own in the element panel, which shows a swatch.
+    private static void AddWithField<T>(
+        PropertyEditorRegistry registry, Func<IPropertyAdapter<T>, IPropertyEditorContext> createContext,
+        Func<Control> createControl, Func<Control> createField)
+    {
+        registry.Add(new PropertyEditorRegistration
+        {
+            ValueType = typeof(T),
+            CreateContext = properties => properties[0] is IPropertyAdapter<T> typed ? createContext(typed) : null,
+            CreateControl = (context, surface) =>
+            {
+                if (surface != PropertyEditorSurface.Field) return createControl();
+
+                Control field = createField();
+                PropertyFieldsPanel.SetSharedRow(
+                    field, new SharedRowField((context as PropertyEditorViewModel)?.HeaderWithoutUnit, ValueWidth: 60));
+                return field;
+            },
+            Connect = Connect,
+            IsStandard = true,
+            Owner = registry.Owner,
+        });
+    }
+
+    private static void AddListItem<T>(PropertyEditorRegistry registry, Func<IPropertyAdapter<T>, IPropertyEditorContext> createContext, Func<Control> createControl)
+        => Add(registry, typeof(T), p => p is IPropertyAdapter<T> typed ? createContext(typed) : null, _ => createControl(), listItemOnly: true);
+
+    private static void Add(
+        PropertyEditorRegistry registry,
+        Type valueType,
+        Func<IPropertyAdapter, IPropertyEditorContext?> createContext,
+        Func<IPropertyEditorContext, Control?> createControl,
+        bool listItemOnly = false)
+    {
+        registry.Add(new PropertyEditorRegistration
+        {
+            ValueType = valueType,
+            CreateContext = properties => createContext(properties[0]),
+            CreateControl = (context, _) => createControl(context),
+            Connect = Connect,
+            IsStandard = true,
+            HasListItemControl = listItemOnly,
+            IsListItemOnly = listItemOnly,
+            Owner = registry.Owner,
+        });
+    }
+
+    private static void Connect(IPropertyEditorContext context, Control control)
+        => (context as PropertyEditorViewModel)?.TryConnect(control);
+
+    private static readonly ConcurrentDictionary<(Type GenericDef, Type Arg1, Type? Arg2), Func<IPropertyAdapter, IPropertyEditorContext?>> s_contextFactories = [];
+
+    static BuiltInPropertyEditors()
+    {
+        TypeUnloadNotifier.TypesUnloading += OnTypesUnloading;
+    }
+
+    private static void OnTypesUnloading(Type[] types)
+    {
+        foreach (var key in s_contextFactories.Keys)
+        {
+            if (Array.Exists(types, t =>
+                    TypeUnloadNotifier.ContainsTypeRecursive(key.GenericDef, t)
+                    || TypeUnloadNotifier.ContainsTypeRecursive(key.Arg1, t)
+                    || (key.Arg2 is not null && TypeUnloadNotifier.ContainsTypeRecursive(key.Arg2, t))))
+            {
+                s_contextFactories.TryRemove(key, out _);
+            }
+        }
+    }
+
+    private static IPropertyEditorContext? Create(Type viewModelType, Type typeArgument, IPropertyAdapter property)
+        => CreateCached(viewModelType, typeArgument, null, property);
+
+    private static IPropertyEditorContext? Create(Type viewModelType, Type typeArgument1, Type typeArgument2, IPropertyAdapter property)
+        => CreateCached(viewModelType, typeArgument1, typeArgument2, property);
+
+    private static IPropertyEditorContext? CreateCached(Type viewModelType, Type arg1, Type? arg2, IPropertyAdapter property)
+    {
+        var factory = s_contextFactories.GetOrAdd((viewModelType, arg1, arg2), static key =>
+        {
+            Type concrete = key.Arg2 is null
+                ? key.GenericDef.MakeGenericType(key.Arg1)
+                : key.GenericDef.MakeGenericType(key.Arg1, key.Arg2);
+            ConstructorInfo? ctor = concrete.GetConstructors()
+                .FirstOrDefault(c => c.GetParameters().Length == 1);
+            if (ctor is null)
+                return p => Activator.CreateInstance(concrete, p) as IPropertyEditorContext;
+
+            ParameterExpression param = Expression.Parameter(typeof(IPropertyAdapter), "property");
+            NewExpression call = Expression.New(
+                ctor,
+                Expression.Convert(param, ctor.GetParameters()[0].ParameterType));
+            return Expression.Lambda<Func<IPropertyAdapter, IPropertyEditorContext?>>(
+                Expression.Convert(call, typeof(IPropertyEditorContext)), param).Compile();
+        });
+        return factory(property);
+    }
+
+    private static bool CanCreateFileSource(Type type)
+    {
+        return type.IsClass && !type.IsAbstract && !type.ContainsGenericParameters
+            && type.IsAssignableTo(typeof(IFileSource)) && type.GetConstructor(Type.EmptyTypes) != null;
+    }
+
+    private static IPropertyEditorContext? CreateFileSourceEditor(IPropertyAdapter property)
+        => CanCreateFileSource(property.PropertyType) ? Create(typeof(FileSourceEditorViewModel<>), property.PropertyType, property) : null;
+
+    private static IPropertyEditorContext? CreateListEditor(IPropertyAdapter property)
+    {
+        Type? interfaceType = Array.Find(
+            property.PropertyType.GetInterfaces(), x => x.IsGenericType && x.GetGenericTypeDefinition() == typeof(IList<>));
+        return interfaceType?.GenericTypeArguments.FirstOrDefault() is { } itemType
+            ? Create(typeof(ListEditorViewModel<>), itemType, property)
+            : null;
+    }
+
+    private static readonly ConditionalWeakTable<Avalonia.Application, ConcurrentDictionary<string, ControlTheme>> s_themeCache = new();
+
+    private static ControlTheme FindTheme(string key)
+    {
+        Avalonia.Application app = Avalonia.Application.Current!;
+        var cache = s_themeCache.GetOrCreateValue(app);
+        return cache.GetOrAdd(key, static (k, a) => (ControlTheme)a.FindResource(k)!, app);
+    }
+}
