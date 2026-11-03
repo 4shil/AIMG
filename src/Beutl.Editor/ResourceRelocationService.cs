@@ -218,3 +218,224 @@ public class ResourceRelocationService
         {
             token.ThrowIfCancellationRequested();
             string destination = Path.Combine(directory, Path.GetRelativePath(commonDirectory, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            await CopyFileAsync(file, destination, token);
+        }
+        return Path.Combine(directory, Path.GetRelativePath(commonDirectory, mainPath));
+    }
+
+    internal static (string Directory, string[] Files) GetModelFileLayout(string mainPath, string[] dependencies)
+    {
+        mainPath = Path.GetFullPath(mainPath);
+        string[] files = [.. dependencies.Select(Path.GetFullPath).Prepend(mainPath).Distinct(StringComparer.Ordinal)];
+        string commonDirectory = Path.GetDirectoryName(mainPath)!;
+        foreach (string file in files)
+        {
+            while (!FilePathComparison.IsSameOrDescendantCanonicalPath(commonDirectory, file))
+                commonDirectory = Path.GetDirectoryName(commonDirectory)
+                    ?? throw new IOException("Model dependencies must be on the same filesystem root.");
+        }
+
+        return (commonDirectory, files);
+    }
+
+    private static void UpdateUri(Project stagingProject, Guid id, string propertyName, Uri newUri)
+    {
+        if (GetFileSource(stagingProject, id, propertyName) is { } fileSource)
+        {
+            // This is a relocation of the same source, not a user choosing another model.
+            // Replacing the property would rebuild Model3D.Children and discard their edits.
+            RelinkFileSource(fileSource, newUri);
+            return;
+        }
+        var obj = FindObject(stagingProject, id);
+
+        if (obj != null && propertyName == "Uri")
+        {
+            obj.Uri = newUri;
+            return;
+        }
+
+        throw new InvalidOperationException("Failed to update URI: Object or property not found.");
+    }
+
+    /// <summary>Reopens a source in place, preserving the owning object's edits.</summary>
+    public static void RelinkFileSource(IFileSource source, Uri newUri, IFileSource? validatedSource = null,
+        bool synchronizeModelGeometry = false)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        Uri originalUri = source.Uri;
+        if (source is ModelSource model && validatedSource is ModelSource loaded && loaded.Uri == newUri)
+            model.RelinkFrom(loaded);
+        else
+            source.ReadFrom(newUri);
+        if (synchronizeModelGeometry && source is ModelSource relocatedModel
+            && relocatedModel.FindHierarchicalParent<Model3D>() is { } owner)
+            owner.SynchronizeSourceGeometry();
+        if (originalUri == newUri && source is MediaSource media)
+            media.InvalidateResourceCache();
+        if (source is EngineObject obj && obj.FindHierarchicalParent<Scene>() is { } scene)
+        {
+            // A replacement can have different content despite identical size/timestamps.
+            // Keep the original fingerprint until the whole scene graph is pruned;
+            // other media kinds can still refer to the old URI while remaining offline.
+            scene.RemoveMediaFingerprint(newUri.AbsoluteUri);
+            // What the scene remembers of the parts of the file goes with it.
+            scene.SourceParts.Move(originalUri, newUri);
+        }
+    }
+
+    /// <summary>
+    /// Copies font files to the project's resources/fonts directory.
+    /// </summary>
+    public virtual async Task<RelocationResult> RelocateFontsAsync(
+        FontManager fonts,
+        IEnumerable<FontFamily> fontFamilies,
+        string projectDirectory,
+        CancellationToken cancellationToken = default)
+    {
+        string fontsDir = Path.Combine(projectDirectory, "resources", "fonts");
+        Directory.CreateDirectory(fontsDir);
+
+        HashSet<string> copiedFiles = [];
+        int count = 0;
+        List<string> failedResources = [];
+
+        foreach (FontFamily fontFamily in fontFamilies)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            try
+            {
+                IEnumerable<string> fontFiles = _fontFileFinder != null
+                    ? _fontFileFinder(fontFamily.Name)
+                    : FindFontFiles(fonts, fontFamily.Name, fontsDir);
+                bool foundAnyFile = false;
+                foreach (string sourceFilePath in fontFiles)
+                {
+                    foundAnyFile = true;
+                    if (!copiedFiles.Add(sourceFilePath))
+                        continue;
+
+                    // The project copy already includes bundled fonts. Preserve them when
+                    // sharing an imported project again, without making another copy each time.
+                    if (File.Exists(sourceFilePath) && FilePathComparison.IsSameOrDescendant(fontsDir, sourceFilePath))
+                    {
+                        count++;
+                        continue;
+                    }
+
+                    string fileName = Path.GetFileName(sourceFilePath);
+                    string destFilePath = GetUniqueFilePath(fontsDir, fileName);
+
+                    await CopyFileAsync(sourceFilePath, destFilePath, cancellationToken);
+
+                    count++;
+                    _logger.LogDebug("Relocated font: {OriginalPath} -> {NewPath}", sourceFilePath, destFilePath);
+                }
+
+                if (!foundAnyFile)
+                {
+                    _logger.LogWarning("No font files found for family: {FontFamily}", fontFamily.Name);
+                    failedResources.Add(fontFamily.Name);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to relocate font: {FontFamily}", fontFamily.Name);
+                failedResources.Add(fontFamily.Name);
+            }
+        }
+
+        return new RelocationResult(count, failedResources);
+    }
+
+    // The folders FontManager registered fonts from, so export finds a font where the editor does.
+    internal static IReadOnlyList<string> FontSearchDirectories(FontManager fonts, string projectFontsDirectory)
+        => [projectFontsDirectory, .. fonts.FontDirectories];
+
+    /// <summary>
+    /// Searches for font files matching the specified font family name.
+    /// </summary>
+    /// <remarks>
+    /// This method reads font files, so most tests bypass it via
+    /// <see cref="_fontFileFinder"/>.
+    /// </remarks>
+    [ExcludeFromCodeCoverage]
+    private static IEnumerable<string> FindFontFiles(FontManager fonts, string fontFamilyName, string projectFontsDirectory)
+    {
+        // A font found in none of these folders is reported as not bundled.
+        IReadOnlyList<string> fontDirs = FontSearchDirectories(fonts, projectFontsDirectory);
+        List<string> foundFiles = [];
+
+        foreach (string fontDir in fontDirs)
+        {
+            if (!Directory.Exists(fontDir))
+                continue;
+
+            // An unreadable subtree under a scanned root would otherwise throw and discard
+            // the matches already collected from the other font directories.
+            foreach (string file in FontManager.EnumerateFontCandidates(fontDir))
+            {
+                AddIfFontOfFamily(file, fontFamilyName, foundFiles);
+            }
+            // Re-sharing a bundle must keep its font version, not add identically
+            // named host fonts that could win the next import's family registration.
+            if (fontDir == projectFontsDirectory && foundFiles.Count > 0)
+                return foundFiles;
+        }
+
+        return foundFiles;
+    }
+
+    [ExcludeFromCodeCoverage]
+    private static void AddIfFontOfFamily(string file, string fontFamilyName, List<string> foundFiles)
+    {
+        try
+        {
+            // A collection bundles as a whole, whichever of its faces names the family.
+            if (FontManager.ReadFamilyNames(file).Contains(fontFamilyName, StringComparer.OrdinalIgnoreCase))
+            {
+                foundFiles.Add(file);
+            }
+        }
+        catch
+        {
+            // Skip if the font file fails to load
+        }
+    }
+
+    private static string GetUniqueFilePath(string directory, string fileName)
+    {
+        string destFilePath = Path.Combine(directory, fileName);
+        if (!Path.Exists(destFilePath))
+            return destFilePath;
+
+        string fileNameWithoutExt = Path.GetFileNameWithoutExtension(fileName);
+        string ext = Path.GetExtension(fileName);
+        int counter = 1;
+
+        while (Path.Exists(destFilePath))
+        {
+            destFilePath = Path.Combine(directory, $"{fileNameWithoutExt}_{counter}{ext}");
+            counter++;
+        }
+
+        return destFilePath;
+    }
+
+    internal static FileStream OpenCopySource(string sourcePath) => new(sourcePath, FileMode.Open, FileAccess.Read,
+        FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+    internal static async Task CopyFileAsync(string sourcePath, string destPath, CancellationToken cancellationToken)
+    {
+        await using FileStream sourceStream = OpenCopySource(sourcePath);
+        await using FileStream destStream = new(destPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        await sourceStream.CopyToAsync(destStream, cancellationToken);
+    }
+}

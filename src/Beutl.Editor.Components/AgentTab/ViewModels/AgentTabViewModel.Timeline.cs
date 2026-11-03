@@ -352,3 +352,358 @@ internal sealed partial class AgentTabViewModel
 
     // The element that holds a target's object now, so that a card can look for what the object misses within it.
     internal string? FindElementId(IAgentUiObjectTarget target) => FindLiveObject(target)?.Element?.Id.Value.ToString();
+
+    // When to look again for a target that could not be used. One that names its element is found within it, so after each
+    // history change; any other is searched for through the whole scene, so only as elements come or go.
+    internal IObservable<System.Reactive.Unit>? RetryChangesFor(IAgentUiObjectTarget target)
+    {
+        if (target.ElementId is not null) return SceneHistoryChanged;
+        if (_editor.GetService<Scene>() is not { } scene) return null;
+
+        return System.Reactive.Linq.Observable.Select(
+            System.Reactive.Linq.Observable.FromEventPattern<NotifyCollectionChangedEventHandler, NotifyCollectionChangedEventArgs>(
+                handler => scene.Children.CollectionChanged += handler,
+                handler => scene.Children.CollectionChanged -= handler),
+            static _ => System.Reactive.Unit.Default);
+    }
+
+    // Whether a target of a propertyEditor card names an object in this tab's scene now, without building its editors.
+    internal bool CanResolveLiveTarget(AgentUiPropertyTarget target) => FindLiveObject(target) is not null;
+
+    // The frame rate a form's duration fields read timecodes at: the scene's, or 30 without one.
+    internal Rational SurfaceFrameRate => _editor.GetService<Scene>().GetFrameRate();
+
+    // Binds one target of a propertyEditor card to the live object in this tab's scene, or null when it cannot be edited
+    // here now. The caller disposes the result.
+    internal AgentLivePropertyEditor? CreateLivePropertyEditor(AgentUiPropertyTarget target, out bool objectFound)
+    {
+        AgentLiveObject? found = FindLiveObject(target);
+        objectFound = found is not null;
+        return found is { } live ? AgentLivePropertyEditor.TryCreate(_editor, live, target.PropertyName) : null;
+    }
+
+    // Binds the target of an easing card to that keyframe of the live property in this tab's scene, or to pinned, the
+    // keyframe the card already edits, or null when it cannot be edited here now. The caller disposes the result.
+    internal AgentLiveKeyFrameEasing? CreateLiveKeyFrameEasing(AgentUiEasingTarget target, KeyFrame? pinned)
+        => FindLiveObject(target) is { } live
+            ? AgentLiveKeyFrameEasing.TryCreate(_editor, live, target, pinned)
+            : null;
+
+    // Whether the keyframe an easing card targets can be edited in this tab's scene now.
+    internal bool CanResolveEasingTarget(AgentUiEasingTarget target)
+    {
+        using AgentLiveKeyFrameEasing? live = CreateLiveKeyFrameEasing(target, pinned: null);
+        return live is not null;
+    }
+
+    // Shows the keyframes of an easing card's property in a Graph Editor tab, as the property's Edit animation menu does.
+    internal bool OpenGraphEditor(AgentLiveKeyFrameEasing live)
+    {
+        if (_disposed) return false;
+
+        GraphEditorTabViewModel? reusable = GraphEditorTabViewModel.FindReusable(_editor, live.Element, live.Animation);
+        GraphEditorTabViewModel tab = reusable ?? new GraphEditorTabViewModel(_editor);
+        tab.Element.Value = live.Element;
+        tab.Select(live.Animation);
+        if (_editor.OpenToolTab(tab)) return true;
+
+        if (reusable is null) tab.Dispose();
+        return false;
+    }
+
+    private AgentLiveObject? FindLiveObject(IAgentUiObjectTarget target)
+    {
+        if (_disposed
+            || !Guid.TryParse(target.ObjectId, out Guid id)
+            || !TryParseOptionalId(target.ElementId, out Guid? element)
+            || !TryParseOptionalId(target.SceneId, out Guid? scene))
+        {
+            return null;
+        }
+
+        return _host.FindLiveObject(_editor, id, element, scene);
+
+        static bool TryParseOptionalId(string? value, out Guid? id)
+        {
+            id = null;
+            if (value is null) return true;
+            if (!Guid.TryParse(value, out Guid parsed)) return false;
+            id = parsed;
+            return true;
+        }
+    }
+
+    private void AttachController(AgentThreadController? controller)
+    {
+        var previous = _controller;
+        if (_controller is not null)
+        {
+            _controller.PropertyChanged -= OnControllerChanged;
+            _controller.Transcript.PropertyChanged -= OnTranscriptChanged;
+            _controller.Transcript.TurnLayoutChanged -= SyncDisplayTimeline;
+            ((INotifyCollectionChanged)_controller.Timeline).CollectionChanged -= OnTimelineChanged;
+        }
+        _controller = controller;
+        UpdateThreadViewer();
+        ClearTimeline();
+        if (controller is not null && !_disposed)
+            _sessions.ShowController(controller.ThreadId);
+        if (previous is not null)
+            _sessions.HideController(previous.ThreadId);
+        if (_disposed)
+            return;
+        if (controller is not null)
+        {
+            foreach (var item in controller.Timeline)
+            {
+                _timeline.Add(item is AgentQuestionItem { TurnId: { } turnId } question
+                    ? new AgentQuestionItem(turnId, question.WasAnswered) : BindTimelineItem(item));
+            }
+            ((INotifyCollectionChanged)controller.Timeline).CollectionChanged += OnTimelineChanged;
+            controller.Transcript.PropertyChanged += OnTranscriptChanged;
+            controller.Transcript.TurnLayoutChanged += SyncDisplayTimeline;
+            controller.PropertyChanged += OnControllerChanged;
+        }
+        SyncDisplayTimeline();
+        Notify(nameof(BackgroundCommands), nameof(Subagents));
+        OnTranscriptChanged(null, new PropertyChangedEventArgs(null));
+        OnControllerChanged(null, new PropertyChangedEventArgs(null));
+        UpdateExports();
+    }
+
+    private void OnTimelineChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (e.Action == NotifyCollectionChangedAction.Add)
+        {
+            int index = e.NewStartingIndex;
+            foreach (AgentTimelineItemViewModel item in e.NewItems!)
+                _timeline.Insert(index++, BindTimelineItem(item));
+        }
+        else if (e.Action == NotifyCollectionChangedAction.Remove)
+        {
+            for (int i = 0; i < e.OldItems!.Count; i++)
+            {
+                (_timeline[e.OldStartingIndex] as AgentHistoryItem)?.Dispose();
+                _timeline.RemoveAt(e.OldStartingIndex);
+            }
+        }
+        else if (e.Action == NotifyCollectionChangedAction.Replace)
+        {
+            int index = e.NewStartingIndex;
+            foreach (AgentTimelineItemViewModel item in e.NewItems!)
+                _timeline[index++] = BindTimelineItem(item);
+        }
+        else if (e.Action == NotifyCollectionChangedAction.Reset)
+        {
+            ClearTimeline();
+        }
+        SyncDisplayTimeline();
+        Notify(nameof(ShowEmptyState));
+        UpdateRevertButtons();
+    }
+
+    private AgentTimelineItemViewModel BindTimelineItem(AgentTimelineItemViewModel item) => item switch
+    {
+        AgentHistoryRecordItem history => new AgentHistoryItem(history.Entry, _sceneName, TurnHistoryActions),
+        AgentModelChangeItem change => BindModelChange(change.Entry),
+        AgentProviderChangeItem change => new AgentTimelineDividerItem(change.TurnId,
+            string.Format(CultureInfo.CurrentCulture, AgentStrings.ProviderChangeNotice,
+                ProviderDisplayName(change.Entry.PreviousProviderId), ProviderDisplayName(change.Entry.ProviderId)), Icon.ArrowSwap),
+        _ => item
+    };
+
+    private void SyncDisplayTimeline()
+    {
+        var display = new List<AgentTimelineItemViewModel>();
+        var latest = new Dictionary<Guid, List<AgentTimelineItemViewModel>>();
+        var work = new Dictionary<AgentTurnWorkItem, List<AgentTimelineItemViewModel>>();
+        foreach (var item in _timeline)
+        {
+            if (item is AgentTurnStatsItem header && header.TurnId is { } id && _controller is { } controller)
+            {
+                var key = (controller.ThreadId, id, header.Segment);
+                if (!_workSections.TryGetValue(header, out var section))
+                {
+                    section = new AgentTurnWorkItem(header, header.IsRunning || _expandedWork.Contains(key), expanded =>
+                    {
+                        if (expanded && !header.IsRunning)
+                            _expandedWork.Add(key);
+                        else if (!expanded)
+                            _expandedWork.Remove(key);
+                    });
+                    _workSections.Add(header, section);
+                }
+                else
+                {
+                    section.SyncRunningState(_expandedWork.Contains(key));
+                }
+                var entries = new List<AgentTimelineItemViewModel>();
+                latest[id] = entries;
+                work.Add(section, entries);
+                display.Add(section);
+            }
+            else if (item is AgentUserItem && item.TurnId is { } userTurn)
+            {
+                latest.Remove(userTurn);
+                display.Add(item);
+            }
+            // The reply and what the turn changed are for the user to look at, so they do not fold away with the work.
+            else if (item is not AgentAssistantItem { IsFinalTurnResponse: true }
+                and not AgentHistoryItem
+                and not AgentSurfaceItem
+                and not AgentTimelineDividerItem
+                && item.TurnId is { } turnId && latest.TryGetValue(turnId, out var entries))
+            {
+                entries.Add(item);
+            }
+            else
+            {
+                display.Add(item);
+            }
+        }
+
+        foreach (var (section, entries) in work)
+            section.Entries.SyncWith(entries);
+        display.RemoveAll(item => item is AgentTurnWorkItem { Header.IsRunning: false, Entries.Count: 0 });
+        // Whether the status shows and what it says follow whole entries: in the middle of one, it may say what the agent did a
+        // step ago, or give way to a row that the same entry folds away again.
+        if (!Transcript.IsApplying)
+            _activityShownByRow = IsActivityShownByRow(display);
+        if (ShowLiveStatus && !_activityShownByRow)
+        {
+            if (!IsLiveStatusShown)
+            {
+                _liveStatus.Clear();
+                _liveStatus.Update(Transcript);
+            }
+            else if (!Transcript.IsApplying)
+            {
+                _liveStatus.Update(Transcript);
+            }
+            display.Add(_liveStatus);
+        }
+        DisplayTimeline.SyncWith(display);
+    }
+
+    private bool IsLiveStatusShown => DisplayTimeline.LastOrDefault() == _liveStatus;
+
+    // Whether the row that says what the agent does is in sight, in a turn under way. The status then leaves the timeline.
+    private bool IsActivityShownByRow(IEnumerable<AgentTimelineItemViewModel> items)
+        => Transcript.ActivityRow is { } row
+            && items.Any(item => item is AgentTurnWorkItem { Header.IsRunning: true } section && section.Entries.Contains(row));
+
+    // The status keeps what it said last as it goes.
+    private void SyncLiveStatus()
+    {
+        // An entry that is still being applied has its say once it is.
+        if (Transcript.IsApplying)
+            return;
+        _activityShownByRow = IsActivityShownByRow(DisplayTimeline);
+        bool show = ShowLiveStatus && !_activityShownByRow;
+        if (show != IsLiveStatusShown)
+            SyncDisplayTimeline();
+        else if (show)
+            _liveStatus.Update(Transcript);
+    }
+
+    private void OnControllerChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(AgentThreadController.Diagnostic))
+        {
+            UpdateDiagnostic();
+            return;
+        }
+        if (e.PropertyName == nameof(AgentThreadController.QueuedMessages))
+        {
+            NotifyQueue();
+            UpdateUsage();
+            return;
+        }
+        if (e.PropertyName == nameof(AgentThreadController.PredictedMessage))
+        {
+            NotifyPlaceholder();
+            return;
+        }
+        UpdateDiagnostic();
+        SyncLiveStatus();
+        Notify(
+            nameof(ShowLiveStatus),
+            nameof(ActivePermission),
+            nameof(PendingPermissions),
+            nameof(HasActivePermission),
+            nameof(HasMultiplePermissions),
+            nameof(PermissionQueuePosition),
+            nameof(CanShowPreviousPermission),
+            nameof(CanShowNextPermission),
+            nameof(ActiveQuestion),
+            nameof(HasActiveQuestion),
+            nameof(ShowQuestionCard),
+            nameof(ShowComposer),
+            nameof(DeckSubject));
+        NotifyAvailability();
+    }
+
+    private void OnTranscriptChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(AgentThreadTimeline.ContextUsage))
+            NotifyContextMeter();
+        else if (e.PropertyName is nameof(AgentThreadTimeline.LiveStatus) or nameof(AgentThreadTimeline.LiveStatusIcon)
+                 or nameof(AgentThreadTimeline.ActivityRow))
+            SyncLiveStatus();
+        else if (e.PropertyName == nameof(AgentThreadTimeline.LimitedTurnId))
+            UpdateUsage();
+        else if (e.PropertyName is { } name)
+        {
+            Notify(name);
+            if (name == nameof(IsCompacting))
+            {
+                SyncLiveStatus();
+                Notify(nameof(ShowLiveStatus));
+            }
+        }
+        else
+        {
+            Notify(
+                nameof(HasSubagents),
+                nameof(HasBackgroundWork),
+                nameof(BackgroundWorkCount),
+                nameof(IsCompacting),
+                nameof(ShowLiveStatus));
+            NotifyContextMeter();
+        }
+    }
+
+    private void NotifyQueue() => Notify(
+        nameof(QueuedMessages),
+        nameof(HasQueuedMessages),
+        nameof(CanManageQueue),
+        nameof(CanReorderQueuedMessages),
+        nameof(CanPromoteQueuedMessage),
+        nameof(CanEditQueuedMessage),
+        nameof(PromoteQueuedMessageLabel));
+
+    private void OnTurnHistoryChanged(object? sender, EventArgs args) => Post(UpdateRevertButtons);
+
+    private void UpdateRevertButtons()
+    {
+        foreach (var item in _timeline.OfType<AgentHistoryItem>())
+            item.CanRevert = CanConfigure && item.TurnId is Guid id && _host.CanRevertTurn(_editor, id);
+    }
+
+    private Task RevertTurnAsync(AgentHistoryItem item) => ManageAsync(async ct =>
+    {
+        if (IsRunning || item.TurnId is not Guid id)
+            return;
+
+        item.Result = DescribeRevert(await _host.RevertTurnAsync(_editor, id, ct));
+    });
+
+    private static string DescribeRevert(AgentTurnRevert revert) => revert.Result switch
+    {
+        AgentTurnRevertResult.Reverted => AgentStrings.TurnReverted,
+        AgentTurnRevertResult.PartlyReverted => string.Format(CultureInfo.CurrentCulture, AgentStrings.TurnPartlyReverted,
+            string.Join(AgentStrings.SceneListSeparator, revert.UnrevertedScenes)),
+        AgentTurnRevertResult.HistoryChanged => AgentStrings.HistoryChanged,
+        _ => AgentStrings.RevertUnavailable
+    };
+}

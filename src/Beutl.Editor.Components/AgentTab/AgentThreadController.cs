@@ -387,3 +387,393 @@ internal sealed partial class AgentThreadController : AgentBindable
     {
         if (!CanManageQueue || IsStopping)
             return;
+        message.SendAt = null;
+        if (_active is not { } turn)
+        {
+            await SubmitAsync(message);
+            return;
+        }
+
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        turn.Steering = completion.Task;
+        if (!_queue.Contains(message))
+            _queue.Add(message);
+        UpdateQueue();
+        PublishState();
+        Diagnostic = null;
+        try
+        {
+            var request = message.CreateRequest(ThreadId, turn.Id);
+            message.Editor = _project.ResolveEditor(message);
+            if (await _host.SteerTurnAsync(message.Editor, _project.ProjectPath, request, _project.Lifetime))
+            {
+                _queue.Remove(message);
+                UpdateQueue();
+            }
+            else if (!turn.StopRequested && !_project.Lifetime.IsCancellationRequested)
+            {
+                // The provider either doesn't support steering or finished during the request.
+                // Keep the promoted message until it actually starts.
+                turn.Promoted = message;
+                await turn.Cancellation.CancelAsync();
+            }
+        }
+        catch (OperationCanceledException) when (_project.Lifetime.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            s_logger.LogWarning(ex, "Could not steer agent thread {ThreadId}.", ThreadId);
+            Diagnostic = AgentDiagnosticClassifier.FromFailure(AgentStrings.SteerFailed, turn.Message.Provider);
+        }
+        finally
+        {
+            turn.Steering = null;
+            completion.TrySetResult();
+            PublishState();
+        }
+    }
+
+    // Goes on with what the agent does by itself, such as answering the end of a command in the background. While a turn
+    // runs there is nothing to do: the run looks for it when it ends.
+    private void ContinueIfWaiting()
+    {
+        if (CanSubmit && !IsRunning && WaitingContinuation() is { } continuation)
+            _run = RunQueueAsync(continuation);
+    }
+
+    private AgentQueuedMessage? WaitingContinuation()
+        => !_closed && !_project.IsLeaving && !_project.Lifetime.IsCancellationRequested && _lastRun is { } last
+            && _host.Runtime.GetBackgroundWork(ThreadId) is { WaitsForTurn: true }
+            ? AgentQueuedMessage.Continuation(_project.EditorOf(last.Scene), last.Provider) : null;
+
+    public Task StopAsync() => StopAsync(reason: null);
+
+    // reason, when given, is left in the thread under the stopped turn, so that the user finds out why it stopped.
+    public Task StopAsync(string? reason)
+    {
+        if (_active is not { StopRequested: false } turn)
+            return Task.CompletedTask;
+        turn.StopRequested = true;
+        turn.StopReason = reason;
+        PublishState();
+        return turn.Cancellation.CancelAsync();
+    }
+
+    private async Task StopBackgroundTaskAsync(AgentToolItem item)
+    {
+        // The turn that made the call, or null once it has ended and left the command in the background.
+        ActiveTurn? turn = _active is { StopRequested: false } active && active.Id == item.TurnId ? active : null;
+        if (item.TurnId is not { } turnId || !item.IsInProgress || (turn is null && !_transcript.IsInBackground(item)))
+            return;
+        var token = turn?.Cancellation.Token ?? _project.Lifetime;
+        try
+        {
+            var result = await _host.Runtime.StopBackgroundTaskAsync(ThreadId, turnId, item.ToolCallId, token);
+            if (result == AgentBackgroundStopResult.Unsupported && turn is not null && _active == turn && item.IsInProgress)
+                await StopAsync();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            s_logger.LogWarning(ex, "Could not stop background work in agent thread {ThreadId}.", ThreadId);
+            if (_lastRun is { } last)
+                Diagnostic = AgentDiagnosticClassifier.FromFailure(AgentStrings.StopBackgroundTaskFailed, last.Provider);
+        }
+    }
+
+    private async Task RunQueueAsync(AgentQueuedMessage first)
+    {
+        for (AgentQueuedMessage? next = first; next is not null;)
+        {
+            var message = next;
+            // Once: one that cannot be sent now goes back into the queue, and waits there for the user.
+            message.SendAt = null;
+            message.Editor = _project.ResolveEditor(message);
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_project.Lifetime);
+            using var liveStatusTick = DispatcherTimer.Run(() =>
+            {
+                _transcript.RefreshLiveStatus();
+                return true;
+            }, TimeSpan.FromSeconds(1));
+            var turn = new ActiveTurn(cancellation, message);
+            AgentTurnRequest request = message.CreateRequest(ThreadId, turn.Id);
+            _active = turn;
+            _project.TrackSession(_host.Runtime, ThreadId);
+            Diagnostic = null;
+            MessageWithoutNode = null;
+            if (!message.IsContinuation)
+            {
+                _lastRun = (message.Provider, message.Scene);
+                _queue.Remove(message);
+                UpdateQueue();
+                _transcript.ShowSending(request);
+            }
+            PublishState();
+
+            AgentTurnSummary? outcome = null;
+            Exception? failure = null;
+            try
+            {
+                var callbacks = CreateCallbacks(entry => EnqueueTimeline(turn, entry));
+                outcome = await _host.RunTurnAsync(message.Editor, _project.ProjectPath, message.Provider,
+                    request, callbacks, cancellation.Token);
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+
+            // The runtime posts timeline events before returning. Drain those posts before
+            // allowing another turn to take over the controller.
+            await Dispatcher.UIThread.InvokeAsync(DrainPendingTimeline, DispatcherPriority.Normal);
+            if (turn.Steering is { } steering)
+                await steering;
+            FinishInteractions();
+
+            next = CompleteTurn(turn, outcome, failure);
+            // It had nothing left to go on with, so looking for more would find the same.
+            if (next is null && (turn.HasStarted || !message.IsContinuation))
+                next = WaitingContinuation();
+        }
+        _active = null;
+        _run = null;
+        PublishState();
+        _project.ReleaseIfIdle(ThreadId);
+    }
+
+    private AgentQueuedMessage? CompleteTurn(ActiveTurn turn, AgentTurnSummary? outcome, Exception? failure)
+    {
+        var notices = Timeline.OfType<AgentNoticeItem>().Where(item => item.TurnId == turn.Id);
+        if (failure is AgentNodeException)
+        {
+            // The tab says what is wrong, above the queue that the message goes back to.
+            MessageWithoutNode = turn.Message;
+        }
+        else if (failure is not null && !notices.Any(item => item.Message == failure.Message))
+        {
+            s_logger.LogWarning(failure, "Agent thread {ThreadId} could not complete a turn.", ThreadId);
+            Diagnostic = AgentDiagnosticClassifier.FromFailure(failure.Message, turn.Message.Provider);
+        }
+        else if (outcome is { Status: AgentTurnStatus.Failed } && !notices.Any(item => item.Severity == FAInfoBarSeverity.Error))
+        {
+            string error = outcome.Error ?? AgentStrings.TurnFailed;
+            Diagnostic = AgentDiagnosticClassifier.FromFailure(error, turn.Message.Provider);
+            _transcript.AddNotice(turn.Id, error, FAInfoBarSeverity.Error);
+        }
+
+        if (!turn.StopRequested && !_project.Lifetime.IsCancellationRequested && (turn.HasStarted || !turn.Message.IsContinuation))
+        {
+            if (failure is not null || outcome is { Status: AgentTurnStatus.Failed })
+                NotifyTurnFinished(turn, DateTimeOffset.UtcNow, AgentThreadNotificationKind.Failed);
+            else if (outcome is { Status: AgentTurnStatus.Completed })
+                NotifyTurnFinished(turn, DateTimeOffset.UtcNow, AgentThreadNotificationKind.Completed);
+        }
+
+        if (turn.StopReason is { } reason)
+            RecordStopReason(reason);
+
+        if (!turn.PromptPublished && !turn.Message.IsContinuation)
+        {
+            _transcript.TakeBackSending();
+            turn.Message.Editor = _project.ResolveEditor(turn.Message);
+            _queue.Insert(0, turn.Message);
+            UpdateQueue();
+        }
+
+        return turn.StopRequested || _project.Lifetime.IsCancellationRequested ? null :
+            turn.Promoted ?? (outcome is { Status: AgentTurnStatus.Completed } && failure is null
+                && (turn.PromptPublished || turn.Message.IsContinuation) ? _queue.FirstOrDefault(message => !message.IsKeptForLater) : null);
+    }
+
+    // Written after the runtime has written the stopped turn, so the thread shows the reason under it when it loads again,
+    // as it does when the turn's project closed with the tab that showed it. It belongs to no turn: a finished turn folds
+    // its own entries away, and the reason has to stay in sight.
+    private void RecordStopReason(string reason)
+    {
+        _transcript.AddNotice(null, reason, FAInfoBarSeverity.Warning);
+        var notice = new AgentErrorNotice(ThreadId, null, DateTimeOffset.UtcNow, reason);
+        _project.TrackMetadataWork(_host.Runtime.RecordNoticeAsync(_project.ProjectPath, notice, _project.Lifetime));
+    }
+
+    // On the runtime's timeline thread, in order with the callbacks of the thread's turns.
+    private void OnBackgroundEvent(string projectPath, AgentTimelineEvent entry)
+    {
+        if (entry.ThreadId == ThreadId)
+            EnqueueTimeline(null, entry);
+    }
+
+    private void EnqueueTimeline(ActiveTurn? turn, AgentTimelineEvent entry)
+    {
+        _pendingTimeline.Enqueue((turn, entry));
+        if (Interlocked.Exchange(ref _drainScheduled, 1) == 0)
+            Dispatcher.UIThread.Post(DrainPendingTimeline, DispatcherPriority.Normal);
+    }
+
+    private void DrainPendingTimeline()
+    {
+        Interlocked.Exchange(ref _drainScheduled, 0);
+        if (_pendingTimeline.IsEmpty)
+            return;
+
+        // Coalesce adjacent text/reasoning deltas within one UI pass to avoid re-parsing Markdown per token.
+        var batch = new List<(ActiveTurn? Turn, AgentTimelineEvent Entry)>();
+        while (_pendingTimeline.TryDequeue(out var item))
+            batch.Add(item);
+
+        for (int i = 0; i < batch.Count; i++)
+        {
+            var (turn, entry) = batch[i];
+            StringBuilder? merged = null;
+            while (i + 1 < batch.Count && batch[i + 1].Turn == turn
+                && AgentThreadTimeline.CanMerge(entry, batch[i + 1].Entry))
+            {
+                merged ??= new StringBuilder(AgentThreadTimeline.DeltaText(entry));
+                merged.Append(AgentThreadTimeline.DeltaText(batch[++i].Entry));
+            }
+            Receive(turn, merged is null ? entry : AgentThreadTimeline.WithText(entry, merged.ToString()));
+        }
+
+        if (!_pendingTimeline.IsEmpty && Interlocked.Exchange(ref _drainScheduled, 1) == 0)
+            Dispatcher.UIThread.Post(DrainPendingTimeline, DispatcherPriority.Normal);
+    }
+
+    private void ReceiveInBackground(AgentTimelineEvent entry)
+    {
+        if (_closed)
+            return;
+        if (entry is AgentNextMessagePredicted)
+        {
+            Notify(nameof(PredictedMessage));
+            return;
+        }
+        // The transcript takes the stored events first, which may hold this one too.
+        if (_loadingTimeline || _restoringTranscript)
+        {
+            _pendingBackgroundEvents.Add(entry);
+            return;
+        }
+        _transcript.ApplyEntry(entry);
+        if (entry is not AgentBackgroundWorkChanged)
+            return;
+        PublishState();
+        ContinueIfWaiting();
+        _project.ReleaseIfIdle(ThreadId);
+    }
+
+    private void FlushPendingBackgroundEvents()
+    {
+        AgentTimelineEvent[] pending = [.. _pendingBackgroundEvents];
+        _pendingBackgroundEvents.Clear();
+        foreach (AgentTimelineEvent entry in pending)
+            ReceiveInBackground(entry);
+    }
+
+    private void Receive(ActiveTurn? turn, AgentTimelineEvent entry)
+    {
+        if (turn is null)
+        {
+            ReceiveInBackground(entry);
+            return;
+        }
+        if (_active != turn || entry.ThreadId != ThreadId)
+            return;
+        if (entry is AgentUserMessage user)
+        {
+            turn.PromptPublished = true;
+            if (AgentReviewNoteItem.PromptOf(user.Text, user.Notes) is { } prompt && PromptHistory.LastOrDefault() != prompt)
+            {
+                PromptHistory = [.. PromptHistory.TakeLast(AgentDraftStore.HistoryLimit - 1), prompt];
+                _project.RecordPrompt(ThreadId, prompt);
+            }
+        }
+        turn.HasStarted |= entry is AgentTurnStarted;
+        turn.Ended |= entry is AgentTurnCompleted or AgentTurnFailed or AgentTurnCancelled;
+        RememberRequestOrder(entry);
+        _transcript.ApplyEntry(entry);
+        switch (entry)
+        {
+            case AgentErrorNotice { DiagnosticKind: { } kind } notice:
+                Diagnostic = AgentDiagnosticClassifier.FromFailure(notice.Message, turn.Message.Provider, kind);
+                break;
+            case AgentTurnFailed failed:
+                Diagnostic = AgentDiagnosticClassifier.FromFailure(failed.Error, turn.Message.Provider, failed.DiagnosticKind);
+                NotifyTurnFinished(turn, failed.Timestamp, AgentThreadNotificationKind.Failed);
+                break;
+            case AgentTurnCompleted completed:
+                NotifyTurnFinished(turn, completed.Timestamp, AgentThreadNotificationKind.Completed);
+                break;
+        }
+    }
+
+    private void NotifyTurnFinished(ActiveTurn turn, DateTimeOffset timestamp, AgentThreadNotificationKind kind)
+    {
+        if (turn.TerminalNotified)
+            return;
+        turn.TerminalNotified = true;
+        NotifyActivity(turn, timestamp, kind);
+    }
+
+    private void NotifyActivity(ActiveTurn turn, DateTimeOffset timestamp, AgentThreadNotificationKind kind)
+        => _project.NotifyActivity(_host, turn.Message.Editor, ThreadId, _title, timestamp, kind);
+
+    private void UpdateQueue()
+    {
+        _schedule.IsEnabled = !_closed && HasScheduledMessages;
+        Notify(nameof(QueuedMessages));
+    }
+
+    private void PublishState()
+    {
+        _transcript.SetStoppableTurn(_active is { StopRequested: false } turn ? turn.Id : null);
+        // Related capabilities are derived from the same run/configuration state.
+        Notify(null);
+        _project.PublishState(ThreadId);
+    }
+
+    public async Task ShutdownAsync()
+    {
+        _closed = true;
+        _host.Runtime.BackgroundEventReceived -= OnBackgroundEvent;
+        _host.Runtime.ThreadNamed -= OnThreadNamed;
+        if (_active is not null)
+            await StopAsync();
+        if (_run is not null)
+            await _run;
+        if (_loading is not null)
+        {
+            try
+            {
+                await _loading;
+            }
+            catch (Exception ex)
+            {
+                s_logger.LogDebug(ex, "Agent thread {ThreadId} closed before its transcript loaded.", ThreadId);
+            }
+        }
+        _queue.Clear();
+        UpdateQueue();
+        _transcript.Clear();
+    }
+
+    private sealed class ActiveTurn(CancellationTokenSource cancellation, AgentQueuedMessage message)
+    {
+        public Guid Id { get; } = Guid.NewGuid();
+        public CancellationTokenSource Cancellation { get; } = cancellation;
+        public AgentQueuedMessage Message { get; } = message;
+        public bool TerminalNotified { get; set; }
+        public HashSet<(AgentThreadNotificationKind Kind, string Id)> NotifiedRequests { get; } = [];
+        public bool PromptPublished { get; set; }
+        public bool HasStarted { get; set; }
+        public bool Ended { get; set; }
+        public bool StopRequested { get; set; }
+        public string? StopReason { get; set; }
+        public Task? Steering { get; set; }
+        public AgentQueuedMessage? Promoted { get; set; }
+    }
+}

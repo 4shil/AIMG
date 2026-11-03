@@ -288,3 +288,293 @@ internal sealed partial class AgentThreadTimeline : AgentBindable
                 streaming.Append(text.Text);
                 RecordReplyCandidate(text, streaming, streamParent);
                 streamParent?.UpdateScopedActivity(text.Text);
+                break;
+            case AgentAssistantMessageCompleted message:
+                RecordResponse(message, message.ParentToolCallId);
+                var reply = GetAssistantItem(message, message.ParentToolCallId, message.MessageId, out var messageParent);
+                reply.Complete(message.Text);
+                RecordReplyCandidate(message, reply, messageParent);
+                messageParent?.UpdateScopedActivity(message.Text);
+                break;
+            case AgentReasoningDelta reasoning:
+                var reasoningParent = GetScope(reasoning, reasoning.ParentToolCallId);
+                if (reasoningParent is null)
+                    ClearReplyCandidate(reasoning);
+                var thought = RecordReasoning(reasoning, reasoningParent);
+                if (reasoningParent is not null)
+                {
+                    reasoningParent.UpdateScopedActivity(thought.Heading ?? reasoning.Text);
+                    TrackBackgroundWork(reasoningParent);
+                }
+                break;
+            case AgentToolCallStarted started:
+                var startingTool = GetTool(started, started.ToolCallId, started.ParentToolCallId, started);
+                UpdateGrouping(startingTool);
+                RecordToolActivity(started, startingTool, started.ParentToolCallId);
+                break;
+            case AgentToolCallUpdated updated:
+                var updatingTool = GetTool(updated, updated.ToolCallId, updated.ParentToolCallId);
+                updatingTool.Update(updated.Status, updated.Message);
+                UpdateGrouping(updatingTool);
+                RecordToolActivity(updated, updatingTool, updated.ParentToolCallId);
+                break;
+            case AgentToolCallCompleted completed:
+                var completedTool = GetTool(completed, completed.ToolCallId, completed.ParentToolCallId);
+                var promotedSurface = completedTool.Complete(completed);
+                UpdateGrouping(completedTool);
+                RecordToolActivity(completed, completedTool, completed.ParentToolCallId);
+                if (promotedSurface is not null)
+                    RecordPromotedSurface(completed, promotedSurface);
+                break;
+            case AgentTurnPhaseChanged phase:
+                ChangePhase(phase, phase.Phase, phase.ToolName);
+                break;
+            case AgentPermissionRequested or AgentUserQuestionRequested:
+                ClearReplyCandidate(entry);
+                break;
+            case AgentContextUsageUpdated usage:
+                ContextUsage = usage.Usage;
+                break;
+            case AgentContextCompacted compacted:
+                ChangePhase(compacted, AgentTurnPhase.Thinking);
+                _timeline.Add(new AgentTimelineDividerItem(compacted.TurnId, AgentStrings.ContextCompacted, Icon.ArrowMinimize));
+                break;
+            case AgentThreadModelChanged changed:
+                _timeline.Add(new AgentModelChangeItem(changed));
+                break;
+            case AgentThreadProviderChanged changed:
+                ResetContextUsage(keepWindow: false);
+                _timeline.Add(new AgentProviderChangeItem(changed));
+                break;
+            case AgentContextCleared cleared:
+                ResetContextUsage();
+                _timeline.Add(new AgentTimelineDividerItem(cleared.TurnId, AgentStrings.ContextCleared, Icon.ArrowReset));
+                break;
+            case AgentCompactionStarted started:
+                StartActivity(started);
+                ChangePhase(started, AgentTurnPhase.Compacting);
+                break;
+            case AgentCompactionCompleted compacted:
+                FinishActivity(compacted);
+                if (compacted.Succeeded)
+                {
+                    if (compacted.UsedHandoff)
+                        ResetContextUsage();
+                    else
+                        ContextUsage = compacted.ContextUsage ?? new AgentContextUsage(ContextWindowTokens: ContextUsage?.ContextWindowTokens);
+                    _timeline.Add(new AgentTimelineDividerItem(compacted.TurnId, AgentStrings.ContextCompacted, Icon.ArrowMinimize));
+                }
+                break;
+            case AgentPlanUpdated plan:
+                if (plan.TurnId is Guid id && _plans.TryGetValue(id, out var existing))
+                {
+                    if (plan.Steps.Count > 0)
+                        existing.Entry = plan;
+                    else if (_plans.Remove(id))
+                        _timeline.Remove(existing);
+                }
+                else if (plan.Steps.Count > 0)
+                {
+                    var item = new AgentPlanItem(plan);
+                    if (plan.TurnId is Guid planTurnId)
+                        _plans.Add(planTurnId, item);
+                    _timeline.Add(item);
+                }
+                break;
+            case AgentUiSurfaceStateChanged state:
+                if (_surfaces.TryGetValue((state.SurfaceTurnId, state.ToolCallId), out var card)
+                    && card.Surface.SurfaceId == state.SurfaceId)
+                {
+                    if (state.SelectedOptionId is { } optionId)
+                        card.Choices.Choose(optionId);
+                    if (state.IsFormCompletion)
+                        card.Choices.CompleteForm(new AgentUiFormResult(state.FormSkipped, state.FormSkipped ? null : state.FormValues));
+                }
+                else if (state.SelectedOptionId is { } inlineOptionId
+                    && _tools.TryGetValue((state.SurfaceTurnId, state.ToolCallId), out var tool)
+                    && tool.RichSurface?.SurfaceId == state.SurfaceId)
+                {
+                    tool.SurfaceChoices.Choose(inlineOptionId);
+                }
+                break;
+            case AgentTurnHistoryRecorded { TransactionCount: > 0 } history:
+                _timeline.Add(new AgentHistoryRecordItem(history));
+                break;
+            case AgentErrorNotice notice:
+                AddNotice(notice.TurnId, notice.Message, FAInfoBarSeverity.Warning);
+                break;
+            case AgentTurnCompleted turnCompleted:
+                FinishActivity(turnCompleted);
+                if (turnCompleted.ContextUsage is { } contextUsage)
+                    ContextUsage = contextUsage;
+                if (turnCompleted.TurnId is { } completedId && _replyCandidates.Remove(completedId, out var assistant)
+                    && !string.IsNullOrWhiteSpace(assistant.Text))
+                {
+                    assistant.MarkFinal(canRetry: !_unaskedTurns.Contains(completedId));
+                    if (_turnHeaders.TryGetValue(completedId, out var section)
+                        && _timeline.IndexOf(assistant) < _timeline.IndexOf(section))
+                    {
+                        _timeline.Remove(assistant);
+                        _timeline.Add(assistant);
+                    }
+                }
+                TurnLayoutChanged?.Invoke();
+                break;
+            case AgentTurnFailed failed:
+                ClearReplyCandidate(failed);
+                FinishActivity(failed);
+                FinishTools(failed.TurnId, AgentToolStatus.Failed);
+                AddNotice(failed.TurnId, failed.Error, FAInfoBarSeverity.Error);
+                LimitedTurnId = failed.DiagnosticKind == AgentDiagnosticKind.RateLimited ? failed.TurnId : null;
+                break;
+            case AgentTurnCancelled cancelled:
+                ClearReplyCandidate(cancelled);
+                FinishActivity(cancelled);
+                FinishTools(cancelled.TurnId, AgentToolStatus.Cancelled);
+                AddNotice(cancelled.TurnId, AgentStrings.TurnStopped, FAInfoBarSeverity.Informational);
+                break;
+        }
+    }
+
+    private void AddTurnHeader(Guid turnId, DateTimeOffset startedAt, int segment)
+    {
+        var header = new AgentTurnStatsItem(turnId, startedAt, segment);
+        _turnHeaders[turnId] = header;
+        _timeline.Add(header);
+    }
+
+    private void RecordReplyCandidate(AgentTimelineEvent entry, AgentAssistantItem message, AgentToolItem? parent)
+    {
+        // Text copies the whole reply, so the item that already is the candidate is not read again.
+        if (parent is null && entry.TurnId is { } turnId
+            && !(_replyCandidates.TryGetValue(turnId, out var current) && ReferenceEquals(current, message))
+            && !string.IsNullOrWhiteSpace(message.Text))
+            _replyCandidates[turnId] = message;
+    }
+
+    private void ClearReplyCandidate(AgentTimelineEvent entry)
+    {
+        if (entry.TurnId is { } turnId)
+            _replyCandidates.Remove(turnId);
+    }
+
+    private AgentAssistantItem GetAssistantItem(AgentTimelineEvent entry, string? parentId, string? messageId, out AgentToolItem? parent)
+    {
+        parent = GetScope(entry, parentId);
+        var key = (entry.TurnId, parentId, messageId);
+        if (!_messages.TryGetValue(key, out var item) || (messageId is null && item.ReceivedCompletion))
+        {
+            item = new AgentAssistantItem(entry.TurnId, entry.Timestamp, _projectDirectory);
+            _messages[key] = item;
+            _assistantItems.Add(item);
+            (parent?.Children ?? _timeline).Add(item);
+            if (parent is not null)
+                TrackBackgroundWork(parent);
+        }
+        return item;
+    }
+
+    // A transcript can begin before the corresponding tool_use message. Keep it scoped immediately.
+    private AgentToolItem? GetScope(AgentTimelineEvent entry, string? parentId)
+        => string.IsNullOrEmpty(parentId) ? null : GetTool(entry, parentId, null);
+
+    private AgentToolItem GetTool(AgentTimelineEvent entry, string toolCallId, string? parentId, AgentToolCallStarted? description = null)
+    {
+        var key = (entry.TurnId, toolCallId);
+        bool exists = _tools.TryGetValue(key, out var tool);
+        if (tool is null)
+        {
+            tool = new AgentToolItem(description ?? new AgentToolCallStarted(
+                entry.ThreadId, entry.TurnId, entry.Timestamp, toolCallId, AgentStrings.Tool), _runningToolFormat)
+            {
+                ProjectDirectory = _projectDirectory
+            };
+            UpdateStopAction(tool);
+            _tools.Add(key, tool);
+        }
+        else if (description is not null)
+            tool.Describe(description);
+
+        if (tool.Parent is null && !string.IsNullOrEmpty(parentId) && parentId != toolCallId)
+        {
+            var parentKey = (entry.TurnId, parentId);
+            if (_tools.TryGetValue(parentKey, out var parent))
+                AttachTool(tool, parent);
+            else
+            {
+                if (!_waitingTools.TryGetValue(parentKey, out var waiting))
+                    _waitingTools.Add(parentKey, waiting = []);
+                if (!waiting.Contains(tool))
+                    waiting.Add(tool);
+            }
+        }
+
+        if (!exists && tool.Parent is null)
+            _timeline.Add(tool);
+        if (_waitingTools.Remove(key, out var children))
+        {
+            foreach (var child in children)
+                AttachTool(child, tool);
+        }
+
+        TrackBackgroundWork(tool);
+        return tool;
+    }
+
+    private void AttachTool(AgentToolItem child, AgentToolItem parent)
+    {
+        if (child.Parent is not null)
+            return;
+        for (var ancestor = parent; ancestor is not null; ancestor = ancestor.Parent)
+        {
+            if (ReferenceEquals(ancestor, child))
+                return;
+        }
+
+        child.Parent = parent;
+        UpdateGrouping(child);
+        int index = _timeline.IndexOf(child);
+        if (index >= 0)
+        {
+            _timeline.RemoveAt(index);
+            if (index > 0)
+                GroupWithNeighbors(_timeline[index - 1]);
+            else if (index < _timeline.Count)
+                GroupWithNeighbors(_timeline[index]);
+        }
+        parent.Children.Add(child);
+        UpdateGrouping(parent);
+        TrackBackgroundWork(parent);
+    }
+
+    public void AddNotice(Guid? turnId, string message, FAInfoBarSeverity severity)
+    {
+        if (_timeline.LastOrDefault() is AgentNoticeItem previous && previous.TurnId == turnId && previous.Message == message)
+            return;
+        _timeline.Add(new AgentNoticeItem(turnId, message, severity));
+    }
+
+    // Ends what the turn did not, but for the commands that go on in the background.
+    private void FinishTools(Guid? turnId, AgentToolStatus status)
+    {
+        foreach (var tool in _tools.Values.Where(tool => tool.TurnId == turnId && !IsInBackground(tool)))
+        {
+            tool.FinishIfRunning(status);
+            UpdateGrouping(tool);
+        }
+    }
+
+    private void RecordPromotedSurface(AgentToolCallCompleted completed, AgentUiSurface surface)
+    {
+        var key = (completed.TurnId, completed.ToolCallId);
+        if (_surfaces.TryGetValue(key, out var existing))
+        {
+            existing.UpdateSurface(surface);
+            return;
+        }
+
+        var item = new AgentSurfaceItem(completed.TurnId, completed.ToolCallId, surface, _projectDirectory);
+        _surfaces[key] = item;
+        _timeline.Add(item);
+    }
+}

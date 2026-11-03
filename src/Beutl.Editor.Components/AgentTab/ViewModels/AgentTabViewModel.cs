@@ -287,3 +287,293 @@ internal sealed partial class AgentTabViewModel : AgentBindable, IToolContext
             _ = RequestUsageLimitsAsync();
         await RestoreDraftAsync(draft.Draft, ct);
         if (thread is not null && (IsInSight || markRead))
+            await _sessions.MarkReadAsync(_host.Runtime, thread.Id, ct);
+    }
+
+    private void ApplyThread(AgentThreadMetadata? thread, bool preserveDraft = false)
+    {
+        bool selectionChanged = _selectedThread?.Id != thread?.Id;
+        bool providerChanged = _selectedThread?.ProviderId != thread?.ProviderId;
+        _selectedThread = thread;
+        if (thread is not null)
+        {
+            if (providerChanged)
+                _pickerProviderId = thread.ProviderId;
+            UpdateProviderSelection();
+            SetPermissionMode(PermissionModes.First(item => item.Mode == thread.PermissionMode));
+        }
+        else if (!preserveDraft)
+        {
+            _draftProviderId = null;
+            _draftModel = null;
+            _useDefaultPermission = true;
+            UpdateProviderSelection();
+            SetPermissionMode(PermissionModes.First(item => item.Mode == _host.DefaultPermissionMode));
+        }
+
+        if (selectionChanged)
+        {
+            ResetPromptHistory();
+            ResetComposerSuggestions();
+            UpdateThreadRows();
+        }
+        Notify(
+            nameof(SelectedThread),
+            nameof(SelectedThreadId),
+            nameof(IsRegeneratingTitle),
+            nameof(ThreadTitle),
+            nameof(ThreadPickerTooltip),
+            nameof(ThreadPinLabel),
+            nameof(ThreadArchiveLabel));
+        NotifyAvailability();
+    }
+
+    internal Task RenameThreadAsync(AgentThreadMetadata thread, string name, bool isAutomatic = false) => ManageAsync(async ct =>
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return;
+        var renamed = await _host.Runtime.RenameThreadAsync(_projectPath, thread.Id, name.Trim(), ct, isAutomatic);
+        ReplaceThread(renamed);
+    });
+
+    internal Task DeleteThreadAsync(AgentThreadMetadata thread) => ManageAsync(async ct =>
+    {
+        var controller = _sessions.GetOrCreate(_host, thread.Id);
+        if (!controller.TryBeginConfiguration())
+            return;
+        try
+        {
+            AgentDraft? draft = null;
+            try
+            {
+                draft = (await _sessions.LoadDraftAsync(thread.Id, ct)).Draft;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                s_logger.LogWarning(ex, "Could not read the draft of an agent thread being deleted; its files stay.");
+            }
+            await _host.Runtime.DeleteThreadAsync(_projectPath, thread.Id, ct);
+            await _sessions.RemoveAsync(thread.Id);
+            // The thread's unsent draft goes with it, and so do the files the composer saved for that draft.
+            foreach (string path in (draft?.Attachments ?? []).Select(file => file.Path)
+                .Concat((draft?.Notes ?? []).Select(note => note.ImagePath).OfType<string>()))
+                DeleteUnsentAttachment(path);
+            if (_selectedThread?.Id == thread.Id)
+                await LoadThreadAsync(RecentThreads.FirstOrDefault()?.Thread, ct);
+        }
+        finally
+        {
+            controller.EndConfiguration();
+        }
+    });
+
+    internal Task SetPermissionModeAsync(AgentPermissionChoiceItem choice)
+    {
+        if (!CanConfigure)
+            return Task.CompletedTask;
+        if (_selectedThread is null)
+        {
+            _useDefaultPermission = false;
+            SetPermissionMode(choice);
+            return Task.CompletedTask;
+        }
+        return ConfigureThreadAsync((controller, ct) => _host.Runtime.SetPermissionModeAsync(_projectPath, controller.ThreadId, choice.Mode, ct));
+    }
+
+    private void SetPermissionMode(AgentPermissionChoiceItem mode)
+    {
+        _permissionMode = mode;
+        Notify(nameof(SelectedPermissionMode), nameof(PermissionModeTooltip));
+    }
+
+    private Task ConfigureThreadAsync(Func<AgentThreadController, CancellationToken, Task<AgentThreadMetadata>> configure) => ManageAsync(async ct =>
+    {
+        if (_controller is not { } controller || !controller.TryBeginConfiguration())
+            return;
+        try
+        {
+            ReplaceThread(await configure(controller, ct));
+        }
+        finally
+        {
+            controller.EndConfiguration();
+        }
+    });
+
+    private void ReplaceThread(AgentThreadMetadata thread) => _sessions.PublishMetadata(thread);
+
+    public object? GetService(Type serviceType) => _editor.GetService(serviceType);
+
+    public void ReadFromJson(JsonObject json)
+    {
+        if (json["AgentThreadId"] is JsonValue value && value.TryGetValue(out string? id))
+        {
+            _restoreNewThread = AgentProjectThreadSessions.IsNewThreadDraftKey(id);
+            _restoredNewThreadDraftKey = _restoreNewThread ? id : null;
+            _restoredThreadId = Guid.TryParse(id, out Guid parsed) ? parsed : null;
+        }
+        if (_restoredNewThreadDraftKey is null
+            && json["AgentNewThreadDraftKey"] is JsonValue draftKeyValue
+            && draftKeyValue.TryGetValue(out string? savedDraftKey)
+            && AgentProjectThreadSessions.IsNewThreadDraftKey(savedDraftKey))
+        {
+            _restoredNewThreadDraftKey = savedDraftKey;
+        }
+        if (json["AgentExpandedWork"] is JsonArray sections)
+        {
+            foreach (var node in sections.OfType<JsonObject>())
+            {
+                if (node["ThreadId"] is JsonValue thread && thread.TryGetValue(out Guid threadId)
+                    && node["TurnId"] is JsonValue turn && turn.TryGetValue(out Guid turnId)
+                    && node["Segment"] is JsonValue segment && segment.TryGetValue(out int index) && index >= 0)
+                    _expandedWork.Add((threadId, turnId, index));
+            }
+        }
+    }
+
+    public void WriteToJson(JsonObject json)
+    {
+        var id = _draftLoaded ? _selectedThread?.Id : _restoredThreadId;
+        string? draftKey = _newThreadDraftKey ?? _restoredNewThreadDraftKey;
+        if (id.HasValue)
+            json["AgentThreadId"] = id.Value.ToString("D");
+        else if (_draftLoaded || _restoreNewThread)
+            json["AgentThreadId"] = draftKey ?? AgentDraftStore.DefaultDraftKey;
+        if (id.HasValue && draftKey is not null && draftKey != AgentDraftStore.DefaultDraftKey)
+            json["AgentNewThreadDraftKey"] = draftKey;
+        if (_expandedWork.Count > 0)
+        {
+            var sections = new JsonArray();
+            foreach (var (threadId, turnId, segment) in _expandedWork)
+                sections.Add(new JsonObject { ["ThreadId"] = threadId, ["TurnId"] = turnId, ["Segment"] = segment });
+            json["AgentExpandedWork"] = sections;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        ClearEscapeStopHint();
+        _draftTimer.Stop();
+        _draftTimer.Tick -= OnDraftTimerTick;
+        _usageTimer.Stop();
+        _ = SaveDraftAsync();
+        _sessions.ReleaseNewThreadDraftKey(_newThreadDraftKey, this);
+        _newThreadDraftKey = null;
+        _sessions.StateChanged -= OnThreadStateChanged;
+        _sessions.MetadataChanged -= OnThreadMetadataChanged;
+        _sessions.ActivityChanged -= OnThreadActivityChanged;
+        _sessions.ActivityNotified -= OnActivityNotified;
+        _sessions.DraftChanged -= OnDraftChanged;
+        _sessions.FlushingDrafts -= FlushDraft;
+        _sessions.DetachEditor(_editor);
+        CancelDraftSync();
+        CancelThreadBodySearch();
+        _lifetime.Cancel();
+        _lifetime.Dispose();
+        _subscriptions.Dispose();
+        AttachController(null);
+        _exports.Dispose();
+        ClearAttachments();
+        foreach (var note in _notes)
+            note.Dispose();
+        UpdateReviewSession(closing: this);
+        _header.Dispose();
+        IsSelected.Dispose();
+    }
+
+    private async Task ManageAsync(Func<CancellationToken, Task> operation)
+    {
+        if (!CanManage)
+            return;
+        var completion = _managementCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ct = _lifetime.Token;
+        try
+        {
+            SetError(null);
+            NotifyAvailability();
+            await operation(ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            ReportError(ex);
+        }
+        finally
+        {
+            _managementCompletion = null;
+            completion.SetResult();
+            if (!_disposed)
+            {
+                NotifyAvailability();
+                if (_selectedThread is { } selected && _deletedSelection == selected.Id)
+                {
+                    _deletedSelection = null;
+                    _ = ManageAsync(token => LoadThreadAsync(RecentThreads.FirstOrDefault()?.Thread, token));
+                }
+            }
+        }
+    }
+
+    private void ReportError(Exception ex)
+    {
+        s_logger.LogWarning(ex, "An agent tab operation failed.");
+        if (!_disposed)
+            SetError(ex.Message);
+    }
+
+    private void NotifyAvailability()
+    {
+        if (_escapeStopTurn.HasValue && (!CanStop || _escapeStopTurn != _controller?.ActiveTurnId))
+            ClearEscapeStopHint();
+        Notify(
+            nameof(CanManage),
+            nameof(CanManageSelected),
+            nameof(CanRegenerateTitle),
+            nameof(CanDeleteSelected),
+            nameof(CanConfigure),
+            nameof(CanActOnMessages),
+            nameof(CanChooseModel),
+            nameof(CanManageContext),
+            nameof(IsRunning),
+            nameof(ShowEmptyState),
+            nameof(CanStop));
+        NotifyPlaceholder();
+        NotifySendActions();
+        NotifyQueue();
+        UpdateRevertButtons();
+        UpdateUsage();
+    }
+
+    private void Post(Action callback) => Dispatcher.UIThread.Post(() =>
+    {
+        if (!_disposed)
+            callback();
+    }, DispatcherPriority.Normal);
+}
+
+internal sealed record AgentProviderChoice(AgentProviderDescriptor Descriptor, bool IsAvailable, string? CliVersion, AgentDiagnostic? Diagnostic)
+{
+    public string Name => Descriptor.DisplayName;
+    public string Availability => Diagnostic?.Kind == AgentDiagnosticKind.OutdatedCli
+        ? string.Format(AgentStrings.ProviderOutdatedVersion, CliVersion)
+        : CliVersion is { } version ? string.Format(AgentStrings.ProviderAvailableVersion, version)
+        : IsAvailable ? AgentStrings.ProviderAvailable : AgentStrings.ProviderUnavailable;
+}
+
+internal sealed record AgentPermissionChoiceItem(AgentPermissionMode Mode, string Label, string Description, Icon Icon)
+{
+    public static AgentPermissionChoiceItem[] CreateAll() =>
+    [
+        new(AgentPermissionMode.Supervised, AgentStrings.Supervised, AgentStrings.SupervisedDescription, Icon.ShieldLock),
+        new(AgentPermissionMode.AutoAcceptEdits, AgentStrings.AutoAcceptEdits, AgentStrings.AutoAcceptEditsDescription, Icon.ShieldTask),
+        new(AgentPermissionMode.Auto, AgentStrings.Auto, AgentStrings.AutoDescription, Icon.ShieldCheckmark),
+        new(AgentPermissionMode.FullAccess, AgentStrings.FullAccess, AgentStrings.FullAccessDescription, Icon.ShieldProhibited)
+    ];
+}
+
+internal sealed record AgentStarterPrompt(string Label, string Prompt, Icon Icon);

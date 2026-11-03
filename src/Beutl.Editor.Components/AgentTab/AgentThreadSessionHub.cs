@@ -264,3 +264,270 @@ internal sealed class AgentProjectThreadSessions(string path, AgentDraftStore dr
         if (!_naming.Add(threadId))
             return;
         StateChanged?.Invoke(threadId);
+        try
+        {
+            PublishMetadata(await runtime.RegenerateTitleAsync(path, threadId, provider, lifetime));
+        }
+        finally
+        {
+            _naming.Remove(threadId);
+            StateChanged?.Invoke(threadId);
+        }
+    }
+
+    public void AttachViewer(Guid threadId) => _viewers[threadId] = _viewers.GetValueOrDefault(threadId) + 1;
+
+    public void DetachViewer(Guid threadId)
+    {
+        if (_viewers.GetValueOrDefault(threadId) is > 1 and var count)
+            _viewers[threadId] = count - 1;
+        else
+            _viewers.Remove(threadId);
+    }
+
+    public void ShowController(Guid threadId) => _shown[threadId] = _shown.GetValueOrDefault(threadId) + 1;
+
+    public void HideController(Guid threadId)
+    {
+        if (_shown.GetValueOrDefault(threadId) is > 1 and var count)
+            _shown[threadId] = count - 1;
+        else
+            _shown.Remove(threadId);
+        ReleaseIfIdle(threadId);
+    }
+
+    public void ReleaseIfIdle(Guid threadId)
+    {
+        if (_shown.ContainsKey(threadId) || !_controllers.TryGetValue(threadId, out var controller) || !controller.IsIdle)
+            return;
+        _controllers.Remove(threadId);
+        TrackMetadataWork(controller.ShutdownAsync());
+    }
+
+    public void NotifyActivity(IAgentWorkspaceHost host, IEditorContext? editor, Guid threadId, string title,
+        DateTimeOffset timestamp, AgentThreadNotificationKind kind)
+    {
+        bool viewed = _viewers.ContainsKey(threadId);
+        ActivityChanged?.Invoke(threadId, timestamp, viewed ? timestamp : null);
+        ActivityNotified?.Invoke(threadId);
+        if (viewed)
+        {
+            _ = MarkReadAsync(host.Runtime, threadId, lifetime, timestamp);
+            return;
+        }
+
+        if (!host.EnableNotifications || lifetime.IsCancellationRequested)
+            return;
+
+        try
+        {
+            if (editor?.GetService<INotificationService>() is { } notifications)
+            {
+                switch (kind)
+                {
+                    case AgentThreadNotificationKind.Approval:
+                        notifications.ShowWarning(AgentStrings.NotificationApproval, title);
+                        break;
+                    case AgentThreadNotificationKind.Question:
+                        notifications.ShowWarning(AgentStrings.NotificationQuestion, title);
+                        break;
+                    case AgentThreadNotificationKind.Completed:
+                        notifications.ShowInformation(AgentStrings.NotificationCompleted, title);
+                        break;
+                    case AgentThreadNotificationKind.Failed:
+                        notifications.ShowError(AgentStrings.TurnFailed, title);
+                        break;
+                }
+            }
+        }
+        catch (Exception ex) when (!ExceptionHelpers.ContainsFatalFailure(ex))
+        {
+            s_logger.LogDebug(ex, "Could not show an agent notification.");
+        }
+
+        if (host.EnableNotificationSound && soundPlayer is not null)
+            _ = PlaySoundAsync(soundPlayer);
+    }
+
+    private async Task PlaySoundAsync(IAgentNotificationSoundPlayer player)
+    {
+        try
+        {
+            await player.PlayAsync(lifetime).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex) when (!ExceptionHelpers.ContainsFatalFailure(ex))
+        {
+            s_logger.LogDebug(ex, "Could not play an agent notification sound.");
+        }
+    }
+
+    public Task MarkReadAsync(
+        AgentRuntimeManager runtime, Guid threadId, CancellationToken cancellationToken, DateTimeOffset? observedThrough = null)
+    {
+        Task work = MarkReadCoreAsync(runtime, threadId, cancellationToken, observedThrough);
+        TrackMetadataWork(work);
+        return work;
+    }
+
+    public void TrackMetadataWork(Task work)
+    {
+        var observed = ObserveMetadataWorkAsync(work);
+        _metadataWork = _metadataWork.IsCompletedSuccessfully ? observed : Task.WhenAll(_metadataWork, observed);
+    }
+
+    private static async Task ObserveMetadataWorkAsync(Task pending)
+    {
+        try
+        {
+            await pending.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (!ExceptionHelpers.ContainsFatalFailure(ex))
+        {
+            s_logger.LogWarning(ex, "An agent thread metadata operation failed.");
+        }
+    }
+
+    private async Task MarkReadCoreAsync(
+        AgentRuntimeManager runtime, Guid threadId, CancellationToken cancellationToken, DateTimeOffset? observedThrough)
+    {
+        try
+        {
+            var thread = await runtime.MarkReadAsync(path, threadId, cancellationToken, observedThrough);
+            ActivityChanged?.Invoke(threadId, thread.LastActivityAt, thread.LastReadAt);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (KeyNotFoundException) when (!_controllers.ContainsKey(threadId))
+        {
+        }
+        catch (Exception ex)
+        {
+            s_logger.LogWarning(ex, "Could not mark agent thread {ThreadId} as read.", threadId);
+        }
+    }
+
+    public async Task RemoveAsync(Guid threadId)
+    {
+        if (_controllers.Remove(threadId, out var controller))
+        {
+            await controller.ShutdownAsync();
+            onRunningChanged?.Invoke();
+        }
+        _liveDrafts.Remove(AgentDraftStore.Key(threadId));
+        MetadataChanged?.Invoke(threadId, null);
+        await QueueDraftWrite(() => drafts.DeleteAsync(path, threadId));
+    }
+
+    public static bool IsNewThreadDraftKey(string? key) =>
+        key == AgentDraftStore.DefaultDraftKey
+        || (key is not null
+            && key.StartsWith(AgentDraftStore.DefaultDraftKey + ":", StringComparison.Ordinal)
+            && Guid.TryParse(key.AsSpan(AgentDraftStore.DefaultDraftKey.Length + 1), out _));
+
+    public string ClaimNewThreadDraftKey(object owner, string? preferredKey = null)
+    {
+        string candidate = IsNewThreadDraftKey(preferredKey) ? preferredKey! : AgentDraftStore.DefaultDraftKey;
+        if (!_draftSlotOwners.TryGetValue(candidate, out var existing) || ReferenceEquals(existing, owner))
+        {
+            _draftSlotOwners[candidate] = owner;
+            return candidate;
+        }
+
+        string unique = $"{AgentDraftStore.DefaultDraftKey}:{Guid.NewGuid():D}";
+        _draftSlotOwners[unique] = owner;
+        return unique;
+    }
+
+    public void ReleaseNewThreadDraftKey(string? draftKey, object owner)
+    {
+        if (draftKey is not null
+            && _draftSlotOwners.TryGetValue(draftKey, out var existing)
+            && ReferenceEquals(existing, owner))
+        {
+            _draftSlotOwners.Remove(draftKey);
+            if (draftKey != AgentDraftStore.DefaultDraftKey
+                && _liveDrafts.TryGetValue(draftKey, out var live)
+                && live is null)
+                _liveDrafts.Remove(draftKey);
+        }
+    }
+
+    // Whether a draft published in this session still lists the file, which deleting it would break (#4930).
+    public bool DraftsList(string path)
+        => _liveDrafts.Values.Any(draft =>
+            draft?.Attachments.Any(file => AgentThreadSessionHub.PathComparer.Equals(file.Path, path)) == true
+            || draft?.Notes?.Any(note => AgentThreadSessionHub.PathComparer.Equals(note.ImagePath, path)) == true);
+
+    public void PublishDraft(string draftKey, AgentDraft? draft, object? source = null)
+    {
+        _liveDrafts[draftKey] = draft;
+        DraftChanged?.Invoke(draftKey, draft, source);
+    }
+
+    public Task<AgentDraftEntry> LoadDraftAsync(Guid? threadId, CancellationToken cancellationToken)
+        => LoadDraftByKeyAsync(AgentDraftStore.Key(threadId), cancellationToken);
+
+    public async Task<AgentDraftEntry> LoadDraftByKeyAsync(string draftKey, CancellationToken cancellationToken)
+    {
+        await _draftWrites.WaitAsync(cancellationToken);
+        var entry = await drafts.LoadByKeyAsync(path, draftKey, cancellationToken);
+        return _liveDrafts.TryGetValue(draftKey, out var live) ? entry with { Draft = live } : entry;
+    }
+
+    public Task SaveDraftByKeyAsync(string draftKey, AgentDraft? draft, object? source = null)
+    {
+        PublishDraft(draftKey, draft, source);
+        return QueueDraftWrite(() => drafts.SaveByKeyAsync(path, draftKey, draft));
+    }
+
+    public void RecordPrompt(Guid threadId, string prompt) =>
+        _ = QueueDraftWrite(() => drafts.RecordPromptAsync(path, threadId, prompt));
+
+    public void SeedHistory(Guid threadId, IReadOnlyList<string> history) =>
+        _ = QueueDraftWrite(() => drafts.SeedHistoryAsync(path, threadId, history));
+
+    public async Task ShutdownAsync()
+    {
+        FlushingDrafts?.Invoke();
+        await Task.WhenAll(_controllers.Values.Select(controller => controller.ShutdownAsync()));
+        await ObserveMetadataWorkAsync(CloseSessionsAsync());
+        await _metadataWork;
+        await _draftWrites;
+        _controllers.Clear();
+    }
+
+    private Task QueueDraftWrite(Func<Task> write)
+    {
+        var pending = WriteAfterAsync(_draftWrites, write);
+        _draftWrites = ObserveWriteAsync(pending);
+        return pending;
+    }
+
+    private static async Task WriteAfterAsync(Task previous, Func<Task> write)
+    {
+        await previous.ConfigureAwait(false);
+        await write().ConfigureAwait(false);
+    }
+
+    public bool DraftWriteFailed { get; private set; }
+
+    private async Task ObserveWriteAsync(Task pending)
+    {
+        try
+        {
+            await pending.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            DraftWriteFailed = true;
+            s_logger.LogWarning(ex, "Could not save agent drafts or prompt history.");
+        }
+    }
+}
