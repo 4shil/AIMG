@@ -287,3 +287,293 @@ public sealed class SessionTools(
             };
         });
     }
+
+    [McpServerTool(Name = "add_scene")]
+    [Description("Adds a scene to the targeted project. Live MCP targets an existing scene with sceneId and returns the new sceneId; later calls must still specify their target. File-backed sessions persist it with save_project; in the in-app host the scene is saved immediately without selecting its editor tab.")]
+    public ValueTask<ToolResult<AddSceneResponse>> AddScene(
+        string session,
+        int width,
+        int height,
+        [Description("Where the scene starts on the timeline, which cannot be negative: " + AgentTime.Forms + ".")]
+        string start,
+        [Description("The scene's length, which must be positive: " + AgentTime.Forms + ".")]
+        string duration,
+        string? name = null,
+        [Description("Optional frame-rate numerator for the new scene (defaults to 30).")]
+        int? frameRate = null,
+        [Description("Frame-rate denominator: frameRate 30000 with 1001 makes 29.97 fps.")]
+        int frameRateDenominator = 1,
+        [Description("Optional audio sample rate in Hz for the new scene (defaults to 44100).")]
+        int? sampleRate = null,
+        CancellationToken cancellationToken = default)
+    {
+        return ExecuteAsync(async () =>
+        {
+            IEditingSession activeSession = RequireActiveSession(session);
+            ValidateProjectSettings(width, height, frameRate ?? 1, frameRate.HasValue ? frameRateDenominator : 1);
+            if (sampleRate is <= 0)
+            {
+                throw new ReconcileException(new ToolError(
+                    ErrorCode.ValidationRejected,
+                    "Sample rate must be positive.",
+                    nameof(sampleRate)));
+            }
+
+            ProjectSceneResult result = await projects.AddSceneAsync(
+                activeSession,
+                new SceneCreateOptions(
+                    width,
+                    height,
+                    ParseNonNegativeTimeSpan(start, nameof(start)),
+                    ParsePositiveTimeSpan(duration, nameof(duration)),
+                    name,
+                    frameRate is { } num ? ReduceFrameRate(num, frameRateDenominator) : null,
+                    sampleRate),
+                cancellationToken).ConfigureAwait(false);
+            return new AddSceneResponse(
+                result.Scene.Id.Value.ToString(),
+                result.Session.SessionId,
+                CreateSummary(result.Session, result.Project));
+        });
+    }
+
+    [McpServerTool(Name = "save_project")]
+    [Description("Saves the current file-backed .bep project. Call after each major successful apply_edit in file-backed sessions so partial progress is durable, and again after final revisions. Optional paths without an extension are saved as .bep; .beutl is reserved for project packages.")]
+    public ToolResult<SaveProjectResponse> SaveProject(
+        string? session = null,
+        [Description("Optional absolute path to save the project to instead of its current file.")]
+        string? path = null,
+        bool confirmOverwrite = false)
+    {
+        return Execute(() =>
+        {
+            IEditingSession activeSession = sessions.RequireSession();
+            string sessionId = string.IsNullOrWhiteSpace(session)
+                ? activeSession.SessionId
+                : session;
+
+            if (activeSession is { Source: EditingSessionSource.LiveEditor } liveSession)
+            {
+                if (!string.Equals(liveSession.SessionId, sessionId, StringComparison.Ordinal))
+                {
+                    throw new ReconcileException(new ToolError(
+                        ErrorCode.StaleHandle,
+                        $"Session '{sessionId}' is not active.",
+                        sessionId));
+                }
+
+                return new SaveProjectResponse(string.Empty)
+                {
+                    Saved = false,
+                    Session = liveSession.SessionId,
+                    Source = liveSession.Source.ToString(),
+                    Message = "Live editor sessions apply edits directly to the open editor; save_project is not required or supported by the Agent Editing Toolkit for LiveEditor. Save from the Beutl UI if you need to persist the open project."
+                };
+            }
+
+            FileEditingSession fileSession = RequireFileSession(sessionId);
+            bool savedAs = false;
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                string writePath = NormalizeProjectPath(path, nameof(path));
+                string currentPath = fileSession.Project.Uri?.LocalPath ?? string.Empty;
+                if (!FilePathComparison.AreSameCanonicalPath(currentPath, writePath))
+                {
+                    destructiveGuard.EnsureOverwriteAllowed(writePath, confirmOverwrite);
+                    fileSession.SaveAs(writePath, skipConflictCheck: confirmOverwrite);
+                    savedAs = true;
+                }
+            }
+
+            if (!savedAs)
+            {
+                fileSession.Save(skipConflictCheck: false);
+            }
+
+            return new SaveProjectResponse(fileSession.Project.Uri!.LocalPath)
+            {
+                Saved = true,
+                Session = fileSession.SessionId,
+                Source = fileSession.Source.ToString(),
+                Message = "File-backed project saved."
+            };
+        });
+    }
+
+    [McpServerTool(Name = "read_operation_status")]
+    [Description("Reports the targeted scene context and whether save_project is supported. Live MCP accepts optional sceneId; omitting it reports no scene context and never inherits an earlier call. Stdio reports its current file session. Use this when a workflow needs a quick status response before continuing or stopping.")]
+    public ToolResult<OperationStatusResponse> ReadOperationStatus()
+    {
+        return Execute(() =>
+        {
+            IEditingSession? session = sessions.CurrentSession;
+            if (session is null)
+            {
+                return new OperationStatusResponse(
+                    HasActiveSession: false,
+                    Session: null,
+                    Source: null,
+                    IsDirty: null,
+                    SaveProjectSupported: false,
+                    HasLongRunningOperation: renderJobs.HasRunningJobs,
+                    Message: "No scene was targeted for this call. In live MCP, pass sceneId from list_scenes; in stdio MCP, call create_project/open_project for a file-backed session.");
+            }
+
+            bool fileBacked = session.Source == EditingSessionSource.File;
+            return new OperationStatusResponse(
+                HasActiveSession: true,
+                Session: session.SessionId,
+                Source: session.Source.ToString(),
+                IsDirty: session.IsDirty,
+                SaveProjectSupported: fileBacked,
+                HasLongRunningOperation: renderJobs.HasRunningJobs,
+                Message: fileBacked
+                    ? "Active file-backed session. Call save_project after major successful apply_edit stages."
+                    : "Active LiveEditor session. Edits are already applied to the open editor and save_project is not required or supported.");
+        });
+    }
+
+    private FileEditingSession RequireFileSession(string sessionId)
+    {
+        if (RequireActiveSession(sessionId) is not FileEditingSession session)
+        {
+            throw new SessionUnavailableException();
+        }
+
+        return session;
+    }
+
+    private IEditingSession RequireActiveSession(string sessionId)
+    {
+        IEditingSession session = sessions.RequireSession();
+        if (!string.Equals(session.SessionId, sessionId, StringComparison.Ordinal))
+        {
+            throw new ReconcileException(new ToolError(
+                ErrorCode.StaleHandle,
+                $"Session '{sessionId}' is not active.",
+                sessionId));
+        }
+
+        return session;
+    }
+
+    private static SessionSummary CreateSummary(IEditingSession session, Project project)
+    {
+        return session.ReadOnSession(() => CreateSummary(project));
+    }
+
+    private static SessionSummary CreateSummary(Project project)
+    {
+        return new SessionSummary(project.Items
+            .OfType<Scene>()
+            .Select(scene => new SceneSummary(
+                scene.Id.Value.ToString(),
+                scene.Name.Value,
+                scene.FrameSize.Value.Width,
+                scene.FrameSize.Value.Height,
+                scene.Start.Value.ToTimeSpan().ToString("c", CultureInfo.InvariantCulture),
+                scene.Duration.Value.ToTimeSpan().ToString("c", CultureInfo.InvariantCulture),
+                scene.Children.Count)
+            {
+                SceneFile = scene.Uri is { IsFile: true } uri ? uri.LocalPath : null
+            })
+            .ToArray());
+    }
+
+    // A bare number is seconds, as in a document; TimeSpan alone would read it as days.
+    private static TimeSpan ParseTimeSpan(string value, string field)
+    {
+        if (AgentTime.TryParse(value, out TimeSpan result))
+        {
+            return result;
+        }
+
+        throw new ReconcileException(new ToolError(
+            ErrorCode.ValidationRejected,
+            $"'{field}' is not a time: write {AgentTime.Forms}.",
+            field));
+    }
+
+    // Scene.Start/Duration do not clamp, so a negative or zero value would persist a scene whose
+    // range sampling and export read before the timeline instead of rejecting the request.
+    private static TimeSpan ParseNonNegativeTimeSpan(string value, string field)
+    {
+        TimeSpan result = ParseTimeSpan(value, field);
+        if (result < TimeSpan.Zero)
+        {
+            throw new ReconcileException(new ToolError(
+                ErrorCode.ValidationRejected,
+                $"'{field}' must be a non-negative time span.",
+                field));
+        }
+
+        return result;
+    }
+
+    private static TimeSpan ParsePositiveTimeSpan(string value, string field)
+    {
+        TimeSpan result = ParseTimeSpan(value, field);
+        if (result <= TimeSpan.Zero)
+        {
+            throw new ReconcileException(new ToolError(
+                ErrorCode.ValidationRejected,
+                $"'{field}' must be a positive time span.",
+                field));
+        }
+
+        return result;
+    }
+
+    private static void ValidateProjectSettings(int width, int height, int frameRate, int frameRateDenominator = 1)
+    {
+        if (width <= 0 || height <= 0 || frameRate <= 0 || frameRateDenominator <= 0)
+        {
+            throw new ReconcileException(new ToolError(
+                ErrorCode.ValidationRejected,
+                "Width, height, and frame rate must be positive."));
+        }
+    }
+
+    // Reduced, since a whole rate such as 60/2 is written as its numerator.
+    private static Rational ReduceFrameRate(long numerator, long denominator)
+    {
+        long divisor = MathUtilities.GreatestCommonDivisor(numerator, denominator);
+        return new Rational(numerator / divisor, denominator / divisor);
+    }
+
+    internal static string NormalizeProjectPath(string requestedPath, string target)
+    {
+        string candidate = ToolPaths.RequireAbsolute(requestedPath, target);
+        string extension = Path.GetExtension(candidate);
+        if (string.IsNullOrEmpty(extension))
+        {
+            candidate = $"{candidate}.{EditorConstants.ProjectFileExtension}";
+        }
+        else
+        {
+            ValidateProjectFileExtension(candidate, target);
+        }
+
+        // Resolve the final file (extension already appended) so the extension is checked on the
+        // path actually written, after following any symlink.
+        string resolved = ToolPaths.ResolveForWrite(candidate, target);
+        ValidateProjectFileExtension(resolved, target);
+        return resolved;
+    }
+
+    private static void ValidateProjectFileExtension(string path, string target)
+    {
+        string expected = $".{EditorConstants.ProjectFileExtension}";
+        string actual = Path.GetExtension(path);
+        if (string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        throw new ReconcileException(new ToolError(
+            ErrorCode.ValidationRejected,
+            $"File-backed Beutl projects must use the '{expected}' extension. The '.{EditorConstants.ProjectPackageExtension}' extension is reserved for exported project packages.",
+            target,
+            $"Use a path ending in '{expected}', for example 'example{expected}'."));
+    }
+}

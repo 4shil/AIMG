@@ -232,3 +232,238 @@ public sealed partial class RenderTools
                 MediaTime fileDuration = reader.Duration;
                 if (windowStart >= fileDuration)
                 {
+                    throw ReconcileException.Rejected(
+                        "startSeconds is at or after the end of the file.",
+                        "startSeconds");
+                }
+
+                MediaTime windowEnd = fileDuration;
+                if (duration is { } length)
+                {
+                    Int128 candidate = (Int128)windowStart.Flicks + length.Flicks;
+                    if (candidate < fileDuration.Flicks)
+                    {
+                        windowEnd = new MediaTime((long)candidate);
+                    }
+                }
+
+                SelectSampleFrameIndices(reader, windowStart, windowEnd, count, selections);
+            }
+            else
+            {
+                CutDetectionResult analysis;
+                try
+                {
+                    analysis = await new CutAnalyzer(decoders)
+                        .AnalyzeFileAsync(filePath, start ?? MediaTime.Zero, duration, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (ArgumentOutOfRangeException ex) when (ex.ParamName == "start")
+                {
+                    throw ReconcileException.Rejected(
+                        "startSeconds is at or after the end of the file.",
+                        "startSeconds");
+                }
+
+                IReadOnlyList<TimeRange> shots = analysis.GetShots(threshold, minimumInterval);
+                if (shots.Count > MaxStoryboardFrameCount)
+                {
+                    throw CreateTooManyMediaStoryboardFramesError(shots.Count, "durationSeconds");
+                }
+
+                for (int i = 0; i < shots.Count; i++)
+                {
+                    TimeRange shot = shots[i];
+                    MediaTime midpoint = shot.Start + new MediaTime(shot.Duration.Flicks / 2);
+                    // Rounded down, because the nearest frame to the midpoint of a one-frame shot is the next shot's.
+                    long frame = midpoint.ToFrame(reader.FrameRate, MidpointRounding.ToNegativeInfinity);
+                    selections.Add(new MediaStoryboardFrameSelection(
+                        $"shot-{i}",
+                        Math.Clamp(frame, 0, reader.FrameCount - 1),
+                        shot.Start.ToSeconds(),
+                        shot.End.ToSeconds()));
+                }
+            }
+
+            string resolvedContactSheetPath = ToolPaths.ResolveForWrite(
+                Path.Combine(normalizedDirectory, $"{safeBasename}-contact-sheet.png"),
+                "outputDirectory");
+            destructiveGuard.EnsureOverwriteAllowed(resolvedContactSheetPath, confirmOverwrite);
+
+            var plannedFrames = new List<(MediaStoryboardFrameSelection Selection, string StillPath, double TimeSeconds)>(
+                selections.Count);
+            for (int i = 0; i < selections.Count; i++)
+            {
+                MediaStoryboardFrameSelection selection = selections[i];
+                MediaTime frameTime = MediaTime.FromFrames(selection.FrameIndex, reader.FrameRate);
+                long milliseconds = Math.Max(0, (long)Math.Round(frameTime.ToSeconds() * 1000));
+                string resolvedStillPath = ToolPaths.ResolveForWrite(
+                    Path.Combine(
+                        normalizedDirectory,
+                        $"{safeBasename}-frame-{i:D2}-{milliseconds:D8}ms.png"),
+                    "outputDirectory");
+                destructiveGuard.EnsureOverwriteAllowed(resolvedStillPath, confirmOverwrite);
+                plannedFrames.Add((selection, resolvedStillPath, frameTime.ToSeconds()));
+            }
+
+            Directory.CreateDirectory(normalizedDirectory);
+
+            // Each still is written on the thread pool while the next frame is read, and leaves a scaled-down copy for the
+            // contact sheet, which is then drawn from those copies.
+            await using var stills = new StoryboardStillWriter(plannedFrames.Count, cancellationToken);
+            var responseFrames = new List<MediaStoryboardFrame>(plannedFrames.Count);
+            foreach ((MediaStoryboardFrameSelection selection, string stillPath, double frameSeconds) in plannedFrames)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!reader.TryReadFrame(selection.FrameIndex, out Ref<Bitmap>? bitmap))
+                {
+                    throw new ReconcileException(new ToolError(
+                        ErrorCode.MediaUnsupported,
+                        "The video's frames could not be read.",
+                        filePath));
+                }
+
+                // The reader's frame can point into memory it reuses for the next read, so the writer gets a copy.
+                RenderedFrameAnalysis? still;
+                using (bitmap)
+                {
+                    still = new RenderedFrameAnalysis(
+                        MediaTime.FromFrames(selection.FrameIndex, reader.FrameRate),
+                        CreateStill(bitmap.Value, maxLongEdge),
+                        []);
+                }
+
+                try
+                {
+                    // A parallel call can have written the same name since the check above.
+                    destructiveGuard.EnsureOverwriteAllowed(stillPath, confirmOverwrite);
+                    var shot = new RenderStoryboardShot(
+                        selection.Name,
+                        frameSeconds,
+                        stillPath,
+                        VisibilityAnalysis: null);
+                    await stills.AddAsync(still, stillPath, StoryboardRenderer.CreateLabel(shot)).ConfigureAwait(false);
+                    still = null;
+                }
+                finally
+                {
+                    still?.Dispose();
+                }
+
+                responseFrames.Add(new MediaStoryboardFrame(
+                    selection.Name,
+                    frameSeconds,
+                    selection.FrameIndex,
+                    stillPath,
+                    selection.ShotStartSeconds,
+                    selection.ShotEndSeconds));
+            }
+
+            IReadOnlyList<ContactSheetCell> cells = await stills.CompleteAsync().ConfigureAwait(false);
+            destructiveGuard.EnsureOverwriteAllowed(resolvedContactSheetPath, confirmOverwrite);
+            storyboardRenderer.RenderContactSheet(cells, StoryboardRenderer.MaxColumns, resolvedContactSheetPath);
+            return new MediaStoryboardResponse(
+                resolvedContactSheetPath,
+                reader.FrameSize.Width,
+                reader.FrameSize.Height,
+                reader.FrameRate.ToDouble(),
+                reader.Duration.ToSeconds(),
+                responseFrames);
+        }
+        catch (InvalidDataException)
+        {
+            throw new ReconcileException(new ToolError(
+                ErrorCode.MediaUnsupported,
+                "The video's frames could not be read.",
+                filePath));
+        }
+    }
+
+    private static void SelectSampleFrameIndices(
+        VideoFileReader reader,
+        MediaTime windowStart,
+        MediaTime windowEnd,
+        int sampleCount,
+        List<MediaStoryboardFrameSelection> selections)
+    {
+        long firstFrame = windowStart.ToFrame(reader.FrameRate, MidpointRounding.ToPositiveInfinity);
+        long lastFrameExclusive = windowEnd.ToFrame(reader.FrameRate, MidpointRounding.ToPositiveInfinity);
+        firstFrame = Math.Clamp(firstFrame, 0, reader.FrameCount - 1);
+        lastFrameExclusive = Math.Clamp(lastFrameExclusive, firstFrame + 1, reader.FrameCount);
+        long framesInWindow = lastFrameExclusive - firstFrame;
+        if (framesInWindow <= sampleCount)
+        {
+            for (long frame = firstFrame; frame < lastFrameExclusive; frame++)
+            {
+                selections.Add(new MediaStoryboardFrameSelection(
+                    $"sample-{selections.Count + 1}",
+                    frame,
+                    null,
+                    null));
+            }
+
+            return;
+        }
+
+        long windowFlicks = windowEnd.Flicks - windowStart.Flicks;
+        var seenFrames = new HashSet<long>();
+        for (int i = 0; i < sampleCount; i++)
+        {
+            double fraction = (i + 0.5) / sampleCount;
+            long offset = (long)Math.Round(windowFlicks * fraction, MidpointRounding.AwayFromZero);
+            MediaTime time = new(windowStart.Flicks + offset);
+            long frame = reader.GetFrameIndex(time);
+            if (seenFrames.Add(frame))
+            {
+                selections.Add(new MediaStoryboardFrameSelection(
+                    $"sample-{selections.Count + 1}",
+                    frame,
+                    null,
+                    null));
+            }
+        }
+    }
+
+    private static ReconcileException CreateTooManyMediaStoryboardFramesError(int frameCount, string target)
+    {
+        return ReconcileException.Rejected(
+            $"The storyboard would extract {frameCount} frames, above the limit of {MaxStoryboardFrameCount}.",
+            target,
+            "Pass a smaller sampleCount or use a shorter window.");
+    }
+
+    // The still a frame becomes: the frame scaled down to maxLongEdge, or a copy of it. Either way the result is the writer's,
+    // and nothing in it points into the reader's memory.
+    private static Bitmap CreateStill(Bitmap frame, int maxLongEdge)
+    {
+        PixelSize targetSize = ScaleDownSize(frame.Width, frame.Height, maxLongEdge);
+        return targetSize.Width != frame.Width || targetSize.Height != frame.Height
+            ? MediaFrameComparer.ToMeasurable(frame, new PixelRect(0, 0, frame.Width, frame.Height), targetSize)
+            : frame.Clone();
+    }
+
+    private static PixelSize ScaleDownSize(int width, int height, int maxLongEdge)
+    {
+        if (maxLongEdge <= 0)
+        {
+            return new PixelSize(width, height);
+        }
+
+        int longEdge = Math.Max(width, height);
+        if (longEdge <= maxLongEdge)
+        {
+            return new PixelSize(width, height);
+        }
+
+        double scale = maxLongEdge / (double)longEdge;
+        return new PixelSize(
+            Math.Max(1, (int)Math.Round(width * scale, MidpointRounding.AwayFromZero)),
+            Math.Max(1, (int)Math.Round(height * scale, MidpointRounding.AwayFromZero)));
+    }
+
+    private sealed record MediaStoryboardFrameSelection(
+        string Name,
+        long FrameIndex,
+        double? ShotStartSeconds,
+        double? ShotEndSeconds);
+}

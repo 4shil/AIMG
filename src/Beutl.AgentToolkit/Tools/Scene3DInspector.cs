@@ -1008,3 +1008,1013 @@ internal static class Scene3DInspector
                 break;
         }
 
+        Material3DSummary? materialSummary = null;
+        Material3DSummary? sideMaterialSummary = null;
+        if (includeMaterials)
+        {
+            if (objResource.Material is not null)
+            {
+                materialSummary = CreateMaterialSummary(objResource.Material);
+            }
+
+            if (objResource is Extrusion3D.Resource { SideMaterial: { } sideMat })
+            {
+                sideMaterialSummary = CreateMaterialSummary(sideMat);
+            }
+        }
+
+        string objectId = original?.Id.Value.ToString() ?? string.Empty;
+        string objectName = original?.Name.Value ?? string.Empty;
+        string objectType = original?.GetType().FullName ?? objResource.GetType().DeclaringType?.FullName ?? objResource.GetType().Name;
+
+        Object3DBoundsMeasurement boundsMeasurement = accumulator.ToMeasurement(
+            scene3D,
+            sourceElement,
+            objectId,
+            objectName,
+            objectType,
+            effectiveEnabled,
+            hiddenByDisabledAncestor: objResource.IsEnabled && !parentEnabled,
+            sourceKind,
+            objResource.Position,
+            objResource.Rotation,
+            objResource.Scale,
+            worldPosition,
+            worldOrientation,
+            worldScale,
+            viewProjection.HasValue,
+            renderWidth,
+            renderHeight,
+            sceneTransform);
+        allBounds.Add(boundsMeasurement);
+
+        var nodeSummary = new Object3DNodeSummary(
+            objectId,
+            objectName,
+            objectType,
+            objResource.IsEnabled,
+            sourceKind,
+            sourceElement?.Id.Value.ToString(),
+            sourceElement?.ZIndex.Value,
+            ToVector3Value(objResource.Position),
+            ToVector3Value(objResource.Rotation),
+            ToVector3Value(objResource.Scale),
+            ToVector3Value(worldPosition),
+            ToQuaternionValue(worldOrientation),
+            worldScale,
+            objResource.CastShadows,
+            objResource.ReceiveShadows,
+            objResource.PartCount,
+            ownVertexCount,
+            ownTriangleCount,
+            modelSourcePath,
+            modelMeshIndex,
+            extrusionDepth,
+            childDrawableCount,
+            materialSummary,
+            sideMaterialSummary,
+            includeBounds ? boundsMeasurement : null,
+            GetAnimatedPropertyNames(original),
+            childNodes);
+
+        return (nodeSummary, accumulator);
+    }
+
+    private static Camera3DSummary CreateCameraSummary(Camera3D.Resource camera)
+    {
+        Camera3D? original = camera.GetOriginal();
+        Vector3 delta = camera.Target - camera.Position;
+        float distance = delta.Length();
+        Vector3 forward = distance > 1e-6f ? delta / distance : Vector3.UnitZ;
+
+        double? fov = camera is PerspectiveCamera.Resource perspective ? perspective.FieldOfView : null;
+        double? width = camera is OrthographicCamera.Resource ortho ? ortho.Width : null;
+
+        return new Camera3DSummary(
+            original?.Id.Value.ToString() ?? string.Empty,
+            original?.Name.Value ?? string.Empty,
+            original?.GetType().Name ?? camera.GetType().DeclaringType?.Name ?? camera.GetType().Name,
+            camera.IsEnabled,
+            ToVector3Value(camera.Position),
+            ToVector3Value(camera.Target),
+            ToVector3Value(camera.Up),
+            camera.NearPlane,
+            camera.FarPlane,
+            fov,
+            width,
+            ToVector3Value(forward),
+            distance,
+            GetAnimatedPropertyNames(original));
+    }
+
+    private static Skybox3DSummary CreateSkyboxSummary(Skybox3D.Resource skybox)
+    {
+        Skybox3D? original = skybox.GetOriginal();
+        return new Skybox3DSummary(
+            original?.Id.Value.ToString() ?? string.Empty,
+            original?.Name.Value ?? string.Empty,
+            original?.GetType().Name ?? skybox.GetType().DeclaringType?.Name ?? skybox.GetType().Name,
+            skybox.IsEnabled,
+            skybox.Opacity,
+            skybox.Intensity,
+            skybox.Tint.ToString(),
+            ToVector3Value(skybox.Rotation),
+            skybox.HasContent,
+            GetAnimatedPropertyNames(original));
+    }
+
+    private static Light3DSummary CreateLightSummary(
+        Light3D.Resource light,
+        Light3D? original,
+        string sourceKind,
+        Element? sourceElement)
+    {
+        Vector3Value? position = null;
+        Vector3Value? direction = null;
+        double? range = null;
+        double? innerCone = null;
+        double? outerCone = null;
+
+        switch (light)
+        {
+            case DirectionalLight3D.Resource directional:
+                direction = ToVector3Value(directional.Direction);
+                break;
+            case PointLight3D.Resource point:
+                position = ToVector3Value(point.Position);
+                range = point.Range;
+                break;
+            case SpotLight3D.Resource spot:
+                position = ToVector3Value(spot.Position);
+                direction = ToVector3Value(spot.Direction);
+                range = spot.Range;
+                innerCone = spot.InnerConeAngle;
+                outerCone = spot.OuterConeAngle;
+                break;
+        }
+
+        return new Light3DSummary(
+            original?.Id.Value.ToString() ?? string.Empty,
+            original?.Name.Value ?? string.Empty,
+            original?.GetType().Name ?? light.GetType().DeclaringType?.Name ?? light.GetType().Name,
+            light.IsEnabled,
+            sourceKind,
+            sourceElement?.Id.Value.ToString(),
+            sourceElement?.ZIndex.Value,
+            light.Color.ToString(),
+            light.Intensity,
+            light.CastsShadow,
+            position,
+            direction,
+            range,
+            innerCone,
+            outerCone,
+            GetAnimatedPropertyNames(original));
+    }
+
+    private static Material3DSummary CreateMaterialSummary(Material3D.Resource material)
+    {
+        Material3D? original = material.GetOriginal();
+        string? baseColor = null;
+        double? metallic = null;
+        double? roughness = null;
+        double? alphaCutoff = null;
+        bool? doubleSided = null;
+        double? opacity = null;
+        double? ior = null;
+        double? thickness = null;
+        var maps = new List<string>();
+
+        switch (material)
+        {
+            case PBRMaterial.Resource pbr:
+                baseColor = pbr.Albedo.ToString();
+                metallic = pbr.Metallic;
+                roughness = pbr.Roughness;
+                alphaCutoff = pbr.AlphaCutoff;
+                doubleSided = pbr.DoubleSided;
+                if (pbr.AlbedoMap is not null) maps.Add(nameof(PBRMaterial.AlbedoMap));
+                if (pbr.NormalMap is not null) maps.Add(nameof(PBRMaterial.NormalMap));
+                if (pbr.MetallicRoughnessMap is not null) maps.Add(nameof(PBRMaterial.MetallicRoughnessMap));
+                if (pbr.EmissiveMap is not null) maps.Add(nameof(PBRMaterial.EmissiveMap));
+                if (pbr.AOMap is not null) maps.Add(nameof(PBRMaterial.AOMap));
+                break;
+            case BasicMaterial.Resource basic:
+                baseColor = basic.DiffuseColor.ToString();
+                if (basic.DiffuseMap is not null) maps.Add(nameof(BasicMaterial.DiffuseMap));
+                break;
+            case UnlitMaterial.Resource unlit:
+                baseColor = unlit.Color.ToString();
+                opacity = unlit.Opacity;
+                if (unlit.ColorMap is not null) maps.Add(nameof(UnlitMaterial.ColorMap));
+                break;
+            case TransparentMaterial.Resource transparent:
+                baseColor = transparent.Color.ToString();
+                doubleSided = transparent.DoubleSided;
+                opacity = transparent.Opacity;
+                ior = transparent.IndexOfRefraction;
+                thickness = transparent.Thickness;
+                roughness = transparent.Roughness;
+                if (transparent.ColorMap is not null) maps.Add(nameof(TransparentMaterial.ColorMap));
+                break;
+        }
+
+        return new Material3DSummary(
+            original?.Id.Value.ToString() ?? string.Empty,
+            original?.Name.Value ?? string.Empty,
+            original?.GetType().Name ?? material.GetType().DeclaringType?.Name ?? material.GetType().Name,
+            material.IsEnabled,
+            material.IsTransparent,
+            baseColor,
+            metallic,
+            roughness,
+            alphaCutoff,
+            doubleSided,
+            opacity,
+            ior,
+            thickness,
+            maps,
+            GetAnimatedPropertyNames(original));
+    }
+
+    private static IReadOnlyList<Orphaned3DItemSummary> FindOrphaned3DItems(
+        Scene scene,
+        MediaTime absoluteTime,
+        HashSet<EngineObject> consumed3DOriginals)
+    {
+        var orphaned = new List<Orphaned3DItemSummary>();
+        foreach (Element element in scene.Children.OrderBy(item => item.ZIndex.Value))
+        {
+            if (!element.IsEnabled.Value || !element.Range.Contains(absoluteTime))
+            {
+                continue;
+            }
+
+            foreach (EngineObject obj in element.Objects)
+            {
+                if (!obj.IsEnabled.Value)
+                {
+                    continue;
+                }
+
+                if (obj is Object3D or Light3D && !consumed3DOriginals.Contains(obj))
+                {
+                    orphaned.Add(new Orphaned3DItemSummary(
+                        obj.Id.Value.ToString(),
+                        obj.Name.Value,
+                        obj.GetType().Name,
+                        obj is Object3D ? "Object3D" : "Light3D",
+                        element.Id.Value.ToString(),
+                        element.Name.Value,
+                        element.ZIndex.Value));
+                }
+            }
+        }
+
+        return orphaned;
+    }
+
+    private static IEnumerable<Object3D.Resource> EnumerateEnabledObjects(IEnumerable<Object3D.Resource> objects)
+    {
+        foreach (Object3D.Resource obj in objects)
+        {
+            if (!obj.IsEnabled)
+            {
+                continue;
+            }
+
+            yield return obj;
+            foreach (Object3D.Resource child in EnumerateEnabledObjects(obj.GetChildResources()))
+            {
+                yield return child;
+            }
+        }
+    }
+
+    private static PortalObject? FindPrecedingPortal(Element element, Scene3D scene3D)
+    {
+        int index = element.Objects.IndexOf(scene3D);
+        for (int i = index - 1; i >= 0; i--)
+        {
+            if (element.Objects[i] is PortalObject { IsEnabled.Value: true } portal)
+            {
+                return portal;
+            }
+
+            if (element.Objects[i] is IFlowOperator)
+            {
+                break;
+            }
+        }
+
+        return null;
+    }
+
+    private static Element? FindOwningElement(EngineObject? obj)
+        => obj?.FindHierarchicalParent<Element>();
+
+    private static string ResolveTopLevelSourceKind<T>(
+        T? original,
+        HashSet<T> nestedSet,
+        Element scene3DElement,
+        Element? sourceElement)
+        where T : EngineObject
+    {
+        if (original is not null && nestedSet.Contains(original))
+        {
+            return "nested";
+        }
+
+        if (ReferenceEquals(sourceElement, scene3DElement))
+        {
+            return "flow-same-element";
+        }
+
+        return "flow-portal";
+    }
+
+    private static bool HasLitMaterial(IEnumerable<Object3D.Resource> objects)
+    {
+        foreach (Object3D.Resource obj in objects)
+        {
+            if (!obj.IsEnabled)
+            {
+                continue;
+            }
+
+            for (int part = 0; part < obj.PartCount; part++)
+            {
+                if (obj.GetPartMaterial(part) is PBRMaterial.Resource or BasicMaterial.Resource)
+                {
+                    return true;
+                }
+            }
+
+            if (HasLitMaterial(obj.GetChildResources()))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string[] GetAnimatedPropertyNames(EngineObject? obj)
+    {
+        if (obj is null)
+        {
+            return [];
+        }
+
+        return obj.Properties
+            .Where(property => !obj.IsBaseField(property) && property.GetPropertyAnimation() is not null)
+            .Select(property => property.Name)
+            .ToArray();
+    }
+
+    private static string DescribeObject(EngineObject obj)
+        => string.IsNullOrWhiteSpace(obj.Name.Value) ? obj.Id.Value.ToString() : $"{obj.Name.Value} ({obj.Id.Value})";
+
+    private static Vector3Value ToVector3Value(Vector3 v) => new(v.X, v.Y, v.Z);
+
+    private static QuaternionValue ToQuaternionValue(Quaternion q) => new(q.X, q.Y, q.Z, q.W);
+
+    private static BoundingBox3DValue ToBoundingBoxValue(Vector3 min, Vector3 max)
+    {
+        Vector3 center = (min + max) * 0.5f;
+        Vector3 size = max - min;
+        return new BoundingBox3DValue(
+            ToVector3Value(min),
+            ToVector3Value(max),
+            ToVector3Value(center),
+            ToVector3Value(size));
+    }
+
+    private static Rect TransformRect(Rect rect, Matrix matrix)
+    {
+        Point p0 = matrix.Transform(new Point(rect.Left, rect.Top));
+        Point p1 = matrix.Transform(new Point(rect.Right, rect.Top));
+        Point p2 = matrix.Transform(new Point(rect.Right, rect.Bottom));
+        Point p3 = matrix.Transform(new Point(rect.Left, rect.Bottom));
+
+        float left = MathF.Min(MathF.Min(p0.X, p1.X), MathF.Min(p2.X, p3.X));
+        float top = MathF.Min(MathF.Min(p0.Y, p1.Y), MathF.Min(p2.Y, p3.Y));
+        float right = MathF.Max(MathF.Max(p0.X, p1.X), MathF.Max(p2.X, p3.X));
+        float bottom = MathF.Max(MathF.Max(p0.Y, p1.Y), MathF.Max(p2.Y, p3.Y));
+        return new Rect(left, top, MathF.Max(0f, right - left), MathF.Max(0f, bottom - top));
+    }
+
+    private sealed class BoundsAccumulator
+    {
+        private readonly List<(Mesh.Resource Mesh, Matrix4x4 WorldMatrix)> _exactMeshes = [];
+
+        private bool _hasLocal;
+        private Vector3 _localMin = new(float.PositiveInfinity);
+        private Vector3 _localMax = new(float.NegativeInfinity);
+
+        private bool _hasWorld;
+        private Vector3 _worldMin = new(float.PositiveInfinity);
+        private Vector3 _worldMax = new(float.NegativeInfinity);
+
+        private bool _hasProjected;
+        private float _projLeft = float.PositiveInfinity;
+        private float _projTop = float.PositiveInfinity;
+        private float _projRight = float.NegativeInfinity;
+        private float _projBottom = float.NegativeInfinity;
+
+        private bool _anyInFrontOfNear;
+        private bool _anyBehindNear;
+        private bool _anyOutsideClipXOrY;
+        private bool _anyPastFar;
+        private bool _anyIntersectsFrustum;
+        private bool _usedCornerFallback;
+
+        public void AddMesh(
+            Mesh.Resource mesh,
+            Matrix4x4 worldMatrix,
+            Matrix4x4? viewProjection,
+            float renderWidth,
+            float renderHeight)
+        {
+            BoundingBox localBox = mesh.GetBoundingBox();
+            ExpandLocal(localBox.Min);
+            ExpandLocal(localBox.Max);
+
+            ReadOnlySpan<Vertex3D> vertices = mesh.GetVertices();
+            if (vertices.Length == 0)
+            {
+                return;
+            }
+
+            if (vertices.Length <= MaxExactProjectionVertices)
+            {
+                _exactMeshes.Add((mesh, worldMatrix));
+                for (int i = 0; i < vertices.Length; i++)
+                {
+                    ExpandWorld(Vector3.Transform(vertices[i].Position, worldMatrix));
+                }
+
+                if (viewProjection is { } vp && renderWidth > 0 && renderHeight > 0)
+                {
+                    ProjectMeshGeometry(vertices, mesh.GetIndices(), worldMatrix, vp, renderWidth, renderHeight);
+                }
+            }
+            else
+            {
+                _usedCornerFallback = true;
+                Span<Vector3> worldCorners = stackalloc Vector3[8];
+                FillWorldCorners(localBox, worldMatrix, worldCorners);
+                for (int i = 0; i < 8; i++)
+                {
+                    ExpandWorld(worldCorners[i]);
+                }
+
+                if (viewProjection is { } vp && renderWidth > 0 && renderHeight > 0)
+                {
+                    ProjectBoxEdges(worldCorners, vp, renderWidth, renderHeight);
+                }
+            }
+        }
+
+        public void MergeChild(BoundsAccumulator child, Matrix4x4 parentWorldMatrix)
+        {
+            if (!child._hasWorld)
+            {
+                return;
+            }
+
+            ExpandWorld(child._worldMin);
+            ExpandWorld(child._worldMax);
+
+            if (Matrix4x4.Invert(parentWorldMatrix, out Matrix4x4 invParent))
+            {
+                if (!child._usedCornerFallback && child._exactMeshes.Count > 0)
+                {
+                    foreach ((Mesh.Resource childMesh, Matrix4x4 childWorldMatrix) in child._exactMeshes)
+                    {
+                        _exactMeshes.Add((childMesh, childWorldMatrix));
+                        Matrix4x4 childToParentLocal = childWorldMatrix * invParent;
+                        ReadOnlySpan<Vertex3D> vertices = childMesh.GetVertices();
+                        for (int i = 0; i < vertices.Length; i++)
+                        {
+                            ExpandLocal(Vector3.Transform(vertices[i].Position, childToParentLocal));
+                        }
+                    }
+                }
+                else
+                {
+                    _usedCornerFallback = true;
+                    Span<Vector3> localCorners = stackalloc Vector3[8];
+                    FillWorldCorners(new BoundingBox(child._worldMin, child._worldMax), invParent, localCorners);
+                    for (int i = 0; i < 8; i++)
+                    {
+                        ExpandLocal(localCorners[i]);
+                    }
+                }
+            }
+            else
+            {
+                _usedCornerFallback = true;
+            }
+
+            if (child._hasProjected)
+            {
+                ExpandProjected(child._projLeft, child._projTop);
+                ExpandProjected(child._projRight, child._projBottom);
+            }
+
+            _anyInFrontOfNear |= child._anyInFrontOfNear;
+            _anyBehindNear |= child._anyBehindNear;
+            _anyOutsideClipXOrY |= child._anyOutsideClipXOrY;
+            _anyPastFar |= child._anyPastFar;
+            _anyIntersectsFrustum |= child._anyIntersectsFrustum;
+            _usedCornerFallback |= child._usedCornerFallback;
+        }
+
+        public Object3DBoundsMeasurement ToMeasurement(
+            Scene3D scene3D,
+            Element? sourceElement,
+            string objectId,
+            string objectName,
+            string objectType,
+            bool isEnabled,
+            bool hiddenByDisabledAncestor,
+            string sourceKind,
+            Vector3 position,
+            Vector3 rotation,
+            Vector3 scale,
+            Vector3 worldPosition,
+            Quaternion worldOrientation,
+            Vector3Value? worldScale,
+            bool hasCamera,
+            float renderWidth,
+            float renderHeight,
+            Matrix sceneTransform)
+        {
+            BoundingBox3DValue? localBounds = _hasLocal ? ToBoundingBoxValue(_localMin, _localMax) : null;
+            BoundingBox3DValue? worldBounds = _hasWorld ? ToBoundingBoxValue(_worldMin, _worldMax) : null;
+
+            ObjectBoundsRect? projectedViewport = null;
+            ObjectBoundsRect? projectedScene = null;
+            string visibility;
+            if (!_hasWorld)
+            {
+                visibility = "no-geometry";
+            }
+            else if (!hasCamera || renderWidth <= 0 || renderHeight <= 0)
+            {
+                visibility = "no-camera";
+            }
+            else if (!_anyInFrontOfNear)
+            {
+                visibility = "behind-camera";
+            }
+            else
+            {
+                if (_hasProjected)
+                {
+                    var vpRect = new Rect(
+                        _projLeft,
+                        _projTop,
+                        MathF.Max(0f, _projRight - _projLeft),
+                        MathF.Max(0f, _projBottom - _projTop));
+                    projectedViewport = QueryTools.ToBoundsRect(vpRect);
+                    projectedScene = QueryTools.ToBoundsRect(TransformRect(vpRect, sceneTransform));
+                }
+
+                if (!_anyIntersectsFrustum)
+                {
+                    visibility = "outside-frustum";
+                }
+                else if (!_anyBehindNear && !_anyOutsideClipXOrY && !_anyPastFar)
+                {
+                    visibility = "visible";
+                }
+                else
+                {
+                    visibility = "partially-clipped";
+                }
+            }
+
+            string accuracy = !_hasWorld
+                ? "none"
+                : _usedCornerFallback ? "bounding-box-corners" : "mesh-vertices";
+
+            string? note = visibility switch
+            {
+                "behind-camera" => "All geometry lies behind the camera near plane.",
+                "outside-frustum" => "Geometry projects outside the camera frustum or beyond the far plane.",
+                "partially-clipped" => "Geometry partially intersects the camera frustum boundaries.",
+                "no-camera" => "Scene3D has no enabled camera, so 2D screen projection could not be computed.",
+                _ => null
+            };
+            if (hiddenByDisabledAncestor)
+            {
+                const string disabledNote = "Hidden because an ancestor Group3D/Model3D is disabled.";
+                note = note is null ? disabledNote : $"{disabledNote} {note}";
+            }
+
+            return new Object3DBoundsMeasurement(
+                scene3D.Id.Value.ToString(),
+                scene3D.Name.Value,
+                sourceElement?.Id.Value.ToString(),
+                sourceElement?.Name.Value,
+                sourceElement?.ZIndex.Value,
+                objectId,
+                objectName,
+                objectType,
+                isEnabled,
+                sourceKind,
+                ToVector3Value(position),
+                ToVector3Value(rotation),
+                ToVector3Value(scale),
+                ToVector3Value(worldPosition),
+                ToQuaternionValue(worldOrientation),
+                worldScale,
+                localBounds,
+                worldBounds,
+                projectedViewport,
+                projectedScene,
+                visibility,
+                accuracy,
+                note);
+        }
+
+        private void ProjectMeshGeometry(
+            ReadOnlySpan<Vertex3D> vertices,
+            ReadOnlySpan<uint> indices,
+            Matrix4x4 worldMatrix,
+            Matrix4x4 viewProjection,
+            float renderWidth,
+            float renderHeight)
+        {
+            Matrix4x4 mvp = worldMatrix * viewProjection;
+            var clipPositions = new Vector4[vertices.Length];
+            var meshProj = new MeshProjectionState();
+            bool allInFront = true;
+            for (int i = 0; i < vertices.Length; i++)
+            {
+                Vector4 clip = Vector4.Transform(new Vector4(vertices[i].Position, 1f), mvp);
+                clipPositions[i] = clip;
+                if (clip.Z >= 0f && clip.W > NearClipEpsilon)
+                {
+                    _anyInFrontOfNear = true;
+                    RecordClipVertex(clip, renderWidth, renderHeight, ref meshProj);
+                }
+                else
+                {
+                    _anyBehindNear = true;
+                    allInFront = false;
+                }
+            }
+
+            // When a mesh straddles the near plane, clip triangle edges against clip.Z == 0 so projected
+            // bounds stay finite and reach the viewport boundary accurately without inverted W division.
+            if (!allInFront && _anyInFrontOfNear)
+            {
+                for (int i = 0; i + 2 < indices.Length; i += 3)
+                {
+                    int i0 = (int)indices[i];
+                    int i1 = (int)indices[i + 1];
+                    int i2 = (int)indices[i + 2];
+                    if ((uint)i0 >= (uint)clipPositions.Length
+                        || (uint)i1 >= (uint)clipPositions.Length
+                        || (uint)i2 >= (uint)clipPositions.Length)
+                    {
+                        continue;
+                    }
+
+                    ProjectClippedEdge(clipPositions[i0], clipPositions[i1], renderWidth, renderHeight, ref meshProj);
+                    ProjectClippedEdge(clipPositions[i1], clipPositions[i2], renderWidth, renderHeight, ref meshProj);
+                    ProjectClippedEdge(clipPositions[i2], clipPositions[i0], renderWidth, renderHeight, ref meshProj);
+                }
+            }
+
+            if (RectOverlapsViewport(in meshProj, renderWidth, renderHeight))
+            {
+                if (indices.Length >= 3)
+                {
+                    if (AnyTriangleIntersectsFrustum(clipPositions, indices))
+                    {
+                        _anyIntersectsFrustum = true;
+                    }
+                }
+                else
+                {
+                    _anyIntersectsFrustum = true;
+                }
+            }
+        }
+
+        private void ProjectBoxEdges(
+            ReadOnlySpan<Vector3> worldCorners,
+            Matrix4x4 viewProjection,
+            float renderWidth,
+            float renderHeight)
+        {
+            Span<Vector4> clipCorners = stackalloc Vector4[8];
+            var meshProj = new MeshProjectionState();
+            for (int i = 0; i < 8; i++)
+            {
+                Vector4 clip = Vector4.Transform(new Vector4(worldCorners[i], 1f), viewProjection);
+                clipCorners[i] = clip;
+                if (clip.Z >= 0f && clip.W > NearClipEpsilon)
+                {
+                    _anyInFrontOfNear = true;
+                    RecordClipVertex(clip, renderWidth, renderHeight, ref meshProj);
+                }
+                else
+                {
+                    _anyBehindNear = true;
+                }
+            }
+
+            ReadOnlySpan<(int A, int B)> edges =
+            [
+                (0, 1), (1, 3), (3, 2), (2, 0),
+                (4, 5), (5, 7), (7, 6), (6, 4),
+                (0, 4), (1, 5), (2, 6), (3, 7)
+            ];
+            foreach ((int a, int b) in edges)
+            {
+                ProjectClippedEdge(clipCorners[a], clipCorners[b], renderWidth, renderHeight, ref meshProj);
+            }
+
+            CommitMeshProjection(in meshProj, renderWidth, renderHeight);
+        }
+
+        private void ProjectClippedEdge(
+            Vector4 a,
+            Vector4 b,
+            float renderWidth,
+            float renderHeight,
+            ref MeshProjectionState meshProj)
+        {
+            bool aIn = a.Z >= 0f && a.W > NearClipEpsilon;
+            bool bIn = b.Z >= 0f && b.W > NearClipEpsilon;
+            if (aIn == bIn)
+            {
+                return;
+            }
+
+            float denom = a.Z - b.Z;
+            if (MathF.Abs(denom) <= NearClipEpsilon)
+            {
+                return;
+            }
+
+            float t = Math.Clamp(a.Z / denom, 0f, 1f);
+            Vector4 clipped = Vector4.Lerp(a, b, t);
+            if (clipped.W > NearClipEpsilon)
+            {
+                RecordClipVertex(clipped, renderWidth, renderHeight, ref meshProj);
+            }
+        }
+
+        private void RecordClipVertex(
+            Vector4 clip,
+            float renderWidth,
+            float renderHeight,
+            ref MeshProjectionState meshProj)
+        {
+            float ndcX = clip.X / clip.W;
+            float ndcY = clip.Y / clip.W;
+            float ndcZ = clip.Z / clip.W;
+            if (!float.IsFinite(ndcX) || !float.IsFinite(ndcY) || !float.IsFinite(ndcZ))
+            {
+                return;
+            }
+
+            if (ndcX < -1f || ndcX > 1f || ndcY < -1f || ndcY > 1f)
+            {
+                _anyOutsideClipXOrY = true;
+            }
+
+            if (ndcZ > 1f)
+            {
+                _anyPastFar = true;
+            }
+            else
+            {
+                meshProj.AnyWithinFar = true;
+            }
+
+            float screenX = (ndcX + 1f) * 0.5f * renderWidth;
+            float screenY = (1f - ndcY) * 0.5f * renderHeight;
+            meshProj.Expand(screenX, screenY);
+            ExpandProjected(screenX, screenY);
+        }
+
+        private void CommitMeshProjection(in MeshProjectionState meshProj, float renderWidth, float renderHeight)
+        {
+            if (RectOverlapsViewport(in meshProj, renderWidth, renderHeight))
+            {
+                _anyIntersectsFrustum = true;
+            }
+        }
+
+        private static bool RectOverlapsViewport(in MeshProjectionState meshProj, float renderWidth, float renderHeight)
+        {
+            return meshProj.HasProjected
+                && meshProj.AnyWithinFar
+                && meshProj.Right >= 0f && meshProj.Left <= renderWidth
+                && meshProj.Bottom >= 0f && meshProj.Top <= renderHeight;
+        }
+
+        private static bool AnyTriangleIntersectsFrustum(ReadOnlySpan<Vector4> clipPositions, ReadOnlySpan<uint> indices)
+        {
+            for (int i = 0; i + 2 < indices.Length; i += 3)
+            {
+                int i0 = (int)indices[i];
+                int i1 = (int)indices[i + 1];
+                int i2 = (int)indices[i + 2];
+                if ((uint)i0 >= (uint)clipPositions.Length
+                    || (uint)i1 >= (uint)clipPositions.Length
+                    || (uint)i2 >= (uint)clipPositions.Length)
+                {
+                    continue;
+                }
+
+                if (TriangleIntersectsFrustum(clipPositions[i0], clipPositions[i1], clipPositions[i2]))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TriangleIntersectsFrustum(Vector4 v0, Vector4 v1, Vector4 v2)
+        {
+            int c0 = ComputeClipOutcode(v0);
+            int c1 = ComputeClipOutcode(v1);
+            int c2 = ComputeClipOutcode(v2);
+            if ((c0 & c1 & c2) != 0)
+            {
+                return false;
+            }
+
+            if (c0 == 0 || c1 == 0 || c2 == 0)
+            {
+                return true;
+            }
+
+            // Clip triangle against the 6 homogeneous clip-space frustum planes:
+            // x + w >= 0, w - x >= 0, y + w >= 0, w - y >= 0, z >= 0, w - z >= 0.
+            Span<Vector4> bufA = stackalloc Vector4[10];
+            Span<Vector4> bufB = stackalloc Vector4[10];
+            bufA[0] = v0;
+            bufA[1] = v1;
+            bufA[2] = v2;
+            int count = 3;
+
+            count = ClipPolygonAgainstPlane(bufA[..count], bufB, plane: 0);
+            if (count == 0) return false;
+            count = ClipPolygonAgainstPlane(bufB[..count], bufA, plane: 1);
+            if (count == 0) return false;
+            count = ClipPolygonAgainstPlane(bufA[..count], bufB, plane: 2);
+            if (count == 0) return false;
+            count = ClipPolygonAgainstPlane(bufB[..count], bufA, plane: 3);
+            if (count == 0) return false;
+            count = ClipPolygonAgainstPlane(bufA[..count], bufB, plane: 4);
+            if (count == 0) return false;
+            count = ClipPolygonAgainstPlane(bufB[..count], bufA, plane: 5);
+            if (count == 0) return false;
+
+            for (int i = 0; i < count; i++)
+            {
+                if (bufA[i].W > NearClipEpsilon)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static int ComputeClipOutcode(Vector4 v)
+        {
+            int code = 0;
+            if (v.X + v.W < 0f) code |= 1 << 0;
+            if (v.W - v.X < 0f) code |= 1 << 1;
+            if (v.Y + v.W < 0f) code |= 1 << 2;
+            if (v.W - v.Y < 0f) code |= 1 << 3;
+            if (v.Z < 0f) code |= 1 << 4;
+            if (v.W - v.Z < 0f) code |= 1 << 5;
+            if (v.W <= NearClipEpsilon) code |= 1 << 6;
+            return code;
+        }
+
+        private static int ClipPolygonAgainstPlane(ReadOnlySpan<Vector4> input, Span<Vector4> output, int plane)
+        {
+            int outCount = 0;
+            Vector4 prev = input[^1];
+            float dPrev = SignedPlaneDistance(prev, plane);
+            bool prevIn = dPrev >= 0f;
+
+            for (int i = 0; i < input.Length; i++)
+            {
+                Vector4 curr = input[i];
+                float dCurr = SignedPlaneDistance(curr, plane);
+                bool currIn = dCurr >= 0f;
+
+                if (prevIn != currIn)
+                {
+                    float denom = dPrev - dCurr;
+                    if (denom != 0f && float.IsFinite(denom) && outCount < output.Length)
+                    {
+                        float t = Math.Clamp(dPrev / denom, 0f, 1f);
+                        output[outCount++] = Vector4.Lerp(prev, curr, t);
+                    }
+                }
+
+                if (currIn && outCount < output.Length)
+                {
+                    output[outCount++] = curr;
+                }
+
+                prev = curr;
+                dPrev = dCurr;
+                prevIn = currIn;
+            }
+
+            return outCount;
+        }
+
+        private static float SignedPlaneDistance(Vector4 v, int plane)
+        {
+            return plane switch
+            {
+                0 => v.X + v.W,
+                1 => v.W - v.X,
+                2 => v.Y + v.W,
+                3 => v.W - v.Y,
+                4 => v.Z,
+                _ => v.W - v.Z
+            };
+        }
+
+        private struct MeshProjectionState
+        {
+            public bool HasProjected;
+            public bool AnyWithinFar;
+            public float Left;
+            public float Top;
+            public float Right;
+            public float Bottom;
+
+            public void Expand(float x, float y)
+            {
+                if (!HasProjected)
+                {
+                    HasProjected = true;
+                    Left = Right = x;
+                    Top = Bottom = y;
+                    return;
+                }
+
+                Left = MathF.Min(Left, x);
+                Top = MathF.Min(Top, y);
+                Right = MathF.Max(Right, x);
+                Bottom = MathF.Max(Bottom, y);
+            }
+        }
+
+        private static void FillWorldCorners(BoundingBox box, Matrix4x4 matrix, Span<Vector3> destination)
+        {
+            Vector3 min = box.Min;
+            Vector3 max = box.Max;
+            destination[0] = Vector3.Transform(new Vector3(min.X, min.Y, min.Z), matrix);
+            destination[1] = Vector3.Transform(new Vector3(max.X, min.Y, min.Z), matrix);
+            destination[2] = Vector3.Transform(new Vector3(min.X, max.Y, min.Z), matrix);
+            destination[3] = Vector3.Transform(new Vector3(max.X, max.Y, min.Z), matrix);
+            destination[4] = Vector3.Transform(new Vector3(min.X, min.Y, max.Z), matrix);
+            destination[5] = Vector3.Transform(new Vector3(max.X, min.Y, max.Z), matrix);
+            destination[6] = Vector3.Transform(new Vector3(min.X, max.Y, max.Z), matrix);
+            destination[7] = Vector3.Transform(new Vector3(max.X, max.Y, max.Z), matrix);
+        }
+
+        private void ExpandLocal(Vector3 p)
+        {
+            _hasLocal = true;
+            _localMin = Vector3.Min(_localMin, p);
+            _localMax = Vector3.Max(_localMax, p);
+        }
+
+        private void ExpandWorld(Vector3 p)
+        {
+            _hasWorld = true;
+            _worldMin = Vector3.Min(_worldMin, p);
+            _worldMax = Vector3.Max(_worldMax, p);
+        }
+
+        private void ExpandProjected(float x, float y)
+        {
+            _hasProjected = true;
+            _projLeft = MathF.Min(_projLeft, x);
+            _projTop = MathF.Min(_projTop, y);
+            _projRight = MathF.Max(_projRight, x);
+            _projBottom = MathF.Max(_projBottom, y);
+        }
+    }
+}

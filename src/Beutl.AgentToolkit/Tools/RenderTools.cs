@@ -375,3 +375,380 @@ public sealed partial class RenderTools(
             if (background)
             {
                 string jobId = outputOperation.Transfer(lease => renderJobs.Enqueue(
+                    "export",
+                    async (progress, token) =>
+                    {
+                        try
+                        {
+                            return JsonSerializer.SerializeToNode(
+                                await RunExportAsync(progress, token).ConfigureAwait(false),
+                                JsonSerializerOptions.Web)!;
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
+                        {
+                            // The agent may have ended its turn without waiting for the job.
+                            shown.Fail(ex);
+                            throw;
+                        }
+                    },
+                    lease));
+                // Once its file is in place the export is done, and only its audio is still measured.
+                shown.StopRequested.Register(() =>
+                {
+                    if (!Volatile.Read(ref published))
+                        renderJobs.Cancel(jobId, StoppedByUser(resolvedPath));
+                });
+                return new ExportVideoResult("running", jobId, null);
+            }
+
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, shown.StopRequested);
+            try
+            {
+                ExportVideoResponse response = await RunExportAsync(RenderJobProgressReporter.Ignored, cancellation.Token).ConfigureAwait(false);
+                return new ExportVideoResult("completed", null, response);
+            }
+            catch (OperationCanceledException) when (shown.StopRequested.IsCancellationRequested)
+            {
+                throw StoppedByUser(resolvedPath);
+            }
+        });
+    }
+
+    // Says who stopped it: an agent that took the cancellation for a failure would start the export again.
+    private static ReconcileException StoppedByUser(string outputPath)
+        => new(new ToolError(
+            ErrorCode.StoppedByUser,
+            "The user stopped this export in Beutl.",
+            outputPath,
+            "Do not start it again unless the user asks for it."));
+
+    private IReadOnlyList<InstalledExtensionPackage> InstalledPackages()
+        => extensionPackages?.Packages ?? [];
+
+    [McpServerTool(Name = "read_render_job")]
+    [Description("Reports the status of a background render/export job started with background:true on render_storyboard or export_video. Poll until state is 'completed' (result holds the render_storyboard/export_video payload), 'failed' (error explains why), or 'cancelled' (error is stopped_by_user when the user stopped it in Beutl). While it runs, progress carries {completed, total, ratio, stage} — shots rendered for a storyboard, frames encoded for an export, or milliseconds of audio when its format holds no video — so a slow job can be told apart from a hung one without watching the output file grow. stage is 'queued' while another job holds the single render slot, and 'finishing' once an export's file is in place and its audio is being measured.")]
+    public ToolResult<RenderJobSnapshot> ReadRenderJob(
+        [Description("Job id returned by a background render_storyboard/export_video call.")]
+        string jobId)
+    {
+        return Execute(() => RequireRenderJob(jobId));
+    }
+
+    [McpServerTool(Name = "cancel_render_job")]
+    [Description("Requests cancellation of a running background render/export job. Returns the job snapshot; a still-running job transitions to 'cancelled' once it observes the request.")]
+    public ToolResult<RenderJobSnapshot> CancelRenderJob(
+        [Description("Job id to cancel.")]
+        string jobId)
+    {
+        return Execute(() =>
+        {
+            renderJobs.Cancel(jobId);
+            return RequireRenderJob(jobId);
+        });
+    }
+
+    private RenderJobSnapshot RequireRenderJob(string jobId)
+    {
+        return renderJobs.Get(jobId)
+               ?? throw new ReconcileException(new ToolError(
+                   ErrorCode.StaleHandle,
+                   $"No render job with id '{jobId}' exists.",
+                   jobId));
+    }
+
+    private static ExportEncoderSettings? CreateExportEncoderSettings(
+        string? videoCodec,
+        string? pixelFormat,
+        string? colorPrimaries,
+        string? colorTransfer,
+        string? colorMatrix,
+        string? colorRange,
+        Dictionary<string, string>? encoderOptions,
+        string? audioCodec,
+        int? audioBitrate,
+        Dictionary<string, string>? containerOptions,
+        int? crf)
+    {
+        if (crf.HasValue
+            && encoderOptions is not null
+            && encoderOptions.Keys.Any(key => string.Equals(key, "crf", StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new ReconcileException(new ToolError(
+                ErrorCode.ValidationRejected,
+                "Give crf either as the crf parameter or in encoderOptions, not both.",
+                "crf"));
+        }
+
+        if (audioBitrate is int audioBitrateValue && audioBitrateValue <= 0)
+        {
+            throw new ReconcileException(new ToolError(
+                ErrorCode.ValidationRejected,
+                "audioBitrate must be positive.",
+                "audioBitrate"));
+        }
+
+        videoCodec = NormalizeName(videoCodec, "videoCodec");
+        pixelFormat = NormalizeName(pixelFormat, "pixelFormat");
+        audioCodec = NormalizeName(audioCodec, "audioCodec");
+        FFColorPrimaries? primaries = ParseColorName<FFColorPrimaries>(
+            colorPrimaries, "colorPrimaries", ExportColorNames.TryParsePrimaries, ExportColorNames.AcceptedPrimaries);
+        FFColorTransfer? transfer = ParseColorName<FFColorTransfer>(
+            colorTransfer, "colorTransfer", ExportColorNames.TryParseTransfer, ExportColorNames.AcceptedTransfers);
+        FFColorSpace? matrix = ParseColorName<FFColorSpace>(
+            colorMatrix, "colorMatrix", ExportColorNames.TryParseSpace, ExportColorNames.AcceptedSpaces);
+        FFColorRange? range = ParseColorName<FFColorRange>(
+            colorRange, "colorRange", ExportColorNames.TryParseRange, ExportColorNames.AcceptedRanges);
+
+        bool hasAny = videoCodec is not null
+            || pixelFormat is not null
+            || colorPrimaries is not null
+            || colorTransfer is not null
+            || colorMatrix is not null
+            || colorRange is not null
+            || encoderOptions is not null
+            || audioCodec is not null
+            || audioBitrate is not null
+            || containerOptions is not null;
+        if (!hasAny)
+        {
+            return null;
+        }
+
+        return new ExportEncoderSettings
+        {
+            VideoCodec = videoCodec,
+            PixelFormat = pixelFormat,
+            ColorPrimaries = primaries,
+            ColorTransfer = transfer,
+            ColorMatrix = matrix,
+            ColorRange = range,
+            EncoderOptions = encoderOptions,
+            AudioCodec = audioCodec,
+            AudioBitrate = audioBitrate,
+            ContainerOptions = containerOptions,
+        };
+    }
+
+    private static string? NormalizeName(string? value, string parameterName)
+    {
+        if (value is null) return null;
+        string trimmed = value.Trim();
+        if (trimmed.Length == 0)
+        {
+            throw new ReconcileException(new ToolError(
+                ErrorCode.ValidationRejected,
+                $"{parameterName} must not be blank.",
+                parameterName));
+        }
+
+        return trimmed;
+    }
+
+    private delegate bool ColorNameParser<T>(string? name, out T value) where T : struct, Enum;
+
+    private static T? ParseColorName<T>(
+        string? value, string parameterName, ColorNameParser<T> parser, string acceptedNames)
+        where T : struct, Enum
+    {
+        if (value is null) return null;
+        if (!parser(value, out T parsed))
+        {
+            throw new ReconcileException(new ToolError(
+                ErrorCode.ValidationRejected,
+                $"Unknown {parameterName} '{value}'. Accepted names: {acceptedNames}.",
+                parameterName));
+        }
+
+        return parsed;
+    }
+
+    private static void ValidateExportOptions(Rational frameRate, int? crf, int? bitrate)
+    {
+        if (frameRate.Numerator <= 0 || frameRate.Denominator <= 0)
+        {
+            throw new ReconcileException(new ToolError(
+                ErrorCode.ValidationRejected,
+                "Frame-rate numerator and denominator must be positive."));
+        }
+
+        if (crf is int crfValue && (crfValue < 0 || crfValue > 51))
+        {
+            throw new ReconcileException(new ToolError(
+                ErrorCode.ValidationRejected,
+                "crf must be between 0 and 51."));
+        }
+
+        if (bitrate is int bitrateValue && bitrateValue <= 0)
+        {
+            throw new ReconcileException(new ToolError(
+                ErrorCode.ValidationRejected,
+                "bitrate must be positive."));
+        }
+
+        if (crf.HasValue && bitrate.HasValue)
+        {
+            throw new ReconcileException(new ToolError(
+                ErrorCode.ValidationRejected,
+                "Provide either crf or bitrate, not both."));
+        }
+    }
+
+    private static IReadOnlyList<MediaTime>? NormalizeFrameSampleTimesOrNull(double[]? timeSeconds)
+    {
+        if (timeSeconds is not { Length: > 0 })
+        {
+            return null;
+        }
+
+        return timeSeconds
+            .Where(double.IsFinite)
+            .Select(seconds => MediaTime.FromSeconds(Math.Max(0, seconds)))
+            .Distinct()
+            .OrderBy(time => time)
+            .ToArray();
+    }
+
+    internal static IReadOnlyList<MediaTime> ResolveFrameSampleTimes(Scene scene, double[]? timeSeconds, int sampleCount)
+    {
+        IReadOnlyList<MediaTime>? explicitTimes = NormalizeFrameSampleTimesOrNull(timeSeconds);
+        if (explicitTimes is not null && explicitTimes.Count < 2)
+        {
+            // A caller-supplied list that collapses to fewer than two distinct finite times must be
+            // rejected, not silently replaced with auto-generated samples the caller never asked for.
+            throw new ReconcileException(new ToolError(
+                ErrorCode.ValidationRejected,
+                "timeSeconds must contain at least two distinct finite sample times.",
+                "timeSeconds",
+                "Provide two or more distinct sample times, or omit timeSeconds to use auto-generated samples."));
+        }
+
+        if (explicitTimes is { Count: >= 2 })
+        {
+            MediaTime duration = GetEffectiveSceneDuration(scene);
+            // TimeRange.Contains excludes the end, so clamp to the last renderable flick rather than the
+            // exclusive Duration, which would sample a blank frame with no active elements.
+            MediaTime lastRenderable = duration - new MediaTime(1);
+            MediaTime[] clamped = explicitTimes
+                .Select(time => time > lastRenderable ? lastRenderable : time)
+                .Distinct()
+                .OrderBy(time => time)
+                .ToArray();
+
+            // Multiple out-of-range times can all clamp to the last flick and collapse to one sample,
+            // which FrameDifferenceAnalyzer would reject with an unmapped ArgumentException; surface a
+            // typed validation error instead of leaking it.
+            if (clamped.Length < 2)
+            {
+                throw new ReconcileException(new ToolError(
+                    ErrorCode.ValidationRejected,
+                    "timeSeconds must contain at least two distinct times within the scene duration.",
+                    "timeSeconds",
+                    $"Provide two or more sample times inside [0, {duration.ToSeconds():0.###}] seconds."));
+            }
+
+            return clamped;
+        }
+
+        int count = Math.Clamp(sampleCount, 2, 8);
+        double durationSeconds = GetEffectiveSceneDuration(scene).ToSeconds();
+        return Enumerable
+            .Range(0, count)
+            .Select(index => MediaTime.FromSeconds(durationSeconds * (index + 0.5) / count))
+            .ToArray();
+    }
+
+    private static MediaTime GetEffectiveSceneDuration(Scene scene)
+        => scene.Duration.Value > MediaTime.Zero ? scene.Duration.Value : MediaTime.FromSeconds(1);
+
+    private OwnedOutputOperation BeginOutputOperation()
+    {
+        IDisposable lease = outputOperations.TryBeginOutputOperation()
+                            ?? throw new OutputOperationBusyException();
+        return new OwnedOutputOperation(lease);
+    }
+
+    private sealed class OwnedOutputOperation(IDisposable lease) : IDisposable
+    {
+        private IDisposable? _lease = lease;
+
+        // Whoever owns the lease at the end disposes attached right before it.
+        public void Attach(IDisposable attached)
+        {
+            IDisposable current = _lease
+                                  ?? throw new InvalidOperationException("The output operation lease was already transferred.");
+            _lease = Disposable.Create(() =>
+            {
+                try
+                {
+                    attached.Dispose();
+                }
+                finally
+                {
+                    current.Dispose();
+                }
+            });
+        }
+
+        public T Transfer<T>(Func<IDisposable, T> transfer)
+        {
+            ArgumentNullException.ThrowIfNull(transfer);
+            IDisposable current = _lease
+                                  ?? throw new InvalidOperationException("The output operation lease was already transferred.");
+            T result = transfer(current);
+            _lease = null;
+            return result;
+        }
+
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref _lease, null)?.Dispose();
+        }
+    }
+
+    internal static float ValidateRenderScale(Scene scene, float renderScale, string toolName)
+    {
+        ArgumentNullException.ThrowIfNull(scene);
+        ArgumentException.ThrowIfNullOrWhiteSpace(toolName);
+
+        float normalizedScale = float.IsFinite(renderScale) && renderScale > 0f ? renderScale : 1f;
+        PixelSize frameSize = scene.FrameSize.Value;
+
+        // Validate against the allocator reached by StillRenderer or VideoExporter, not the engine ceiling.
+        int maxDimension = BufferDimensionBudget.Resolve(BufferBudgetScope.Prediction).MaxDimension;
+        double requestedWidth = GetRootDeviceExtent(frameSize.Width, normalizedScale);
+        double requestedHeight = GetRootDeviceExtent(frameSize.Height, normalizedScale);
+        if (requestedWidth <= maxDimension && requestedHeight <= maxDimension)
+        {
+            return normalizedScale;
+        }
+
+        // The hint is in thousandths strictly below the exact limit, so it is up to 0.001 lower and a retry with it
+        // passes despite float rounding. A frame side over 1000 times the limit leaves no such scale.
+        long maximumScaleThousandths = (1000L * maxDimension - 1) / Math.Max(frameSize.Width, frameSize.Height);
+        string maximumScaleText = (maximumScaleThousandths / 1000.0).ToString("0.###", CultureInfo.InvariantCulture);
+        string requestedExtent = $"{FormatDeviceExtent(requestedWidth)}x{FormatDeviceExtent(requestedHeight)}";
+        throw new ReconcileException(new ToolError(
+            ErrorCode.ValidationRejected,
+            $"{toolName} renderScale {normalizedScale.ToString("G9", CultureInfo.InvariantCulture)} requests an output extent of {requestedExtent} pixels. "
+            + $"Each output axis is limited to {maxDimension} pixels; "
+            + (maximumScaleThousandths > 0
+                ? $"the maximum usable renderScale for frame {frameSize.Width}x{frameSize.Height} is {maximumScaleText}."
+                : $"frame {frameSize.Width}x{frameSize.Height} needs a renderScale below 0.001."),
+            "renderScale",
+            maximumScaleThousandths > 0
+                ? $"Use renderScale <= {maximumScaleText} for this frame size."
+                : "Use a renderScale below 0.001 for this frame size."));
+    }
+
+    private static float GetRootDeviceExtent(int logicalExtent, float renderScale)
+    {
+        return MathF.Ceiling(logicalExtent * renderScale);
+    }
+
+    private static string FormatDeviceExtent(double extent)
+    {
+        return extent >= long.MinValue && extent <= long.MaxValue
+            ? ((long)extent).ToString(CultureInfo.InvariantCulture)
+            : extent.ToString("G17", CultureInfo.InvariantCulture);
+    }
+}

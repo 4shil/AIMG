@@ -275,3 +275,281 @@ public sealed partial class RenderTools
                         byte[]? sceneCellPng = null;
                         byte[]? referenceCellPng = null;
                         if (sheetCells is not null)
+                        {
+                            sceneCellPng = EncodeComparisonFramePng(sceneBitmap, ComparisonCellMaxLongEdge);
+                            referenceCellPng = EncodeComparisonFramePng(referenceBitmap, ComparisonCellMaxLongEdge);
+                        }
+
+                        sceneMeasurable = MediaFrameComparer.ToMeasurable(sceneBitmap, region, region.Size);
+                        sceneBitmap.Dispose();
+                        sceneBitmap = null;
+                        referenceMeasurable = MediaFrameComparer.ToMeasurable(
+                            referenceBitmap,
+                            new PixelRect(0, 0, referenceBitmap.Width, referenceBitmap.Height),
+                            region.Size);
+                        referenceFrame.Dispose();
+                        referenceFrame = null;
+
+                        MediaFrameMeasurement measurement = MediaFrameComparer.Measure(
+                            sceneMeasurable,
+                            referenceMeasurable,
+                            normalizedDeltaThreshold);
+                        frames.Add(new ComparedFrame(
+                            pair.SceneTime.ToSeconds(),
+                            pair.ReferenceTime.ToSeconds(),
+                            pair.ReferenceFrameIndex,
+                            measurement.StructuralSimilarity,
+                            measurement.MeanAbsoluteDelta,
+                            measurement.ChangedPixelRatio,
+                            ToComparedForeground(measurement.SceneVisibility, region.Width, region.Height),
+                            ToComparedForeground(measurement.ReferenceVisibility, region.Width, region.Height)));
+                        if (sheetCells is not null)
+                        {
+                            sheetCells.Add((
+                                $"scene {FormatComparisonTimecode(pair.SceneTime.ToSeconds())}",
+                                sceneCellPng!));
+                            sheetCells.Add((
+                                $"reference {FormatComparisonTimecode(pair.ReferenceTime.ToSeconds())} #{pair.ReferenceFrameIndex}",
+                                referenceCellPng!));
+                        }
+                    }
+                    finally
+                    {
+                        sceneBitmap?.Dispose();
+                        referenceFrame?.Dispose();
+                        sceneMeasurable?.Dispose();
+                        referenceMeasurable?.Dispose();
+                    }
+                }
+
+                string? comparisonSheetPath = null;
+                ImageContentBlock? image = null;
+                if (sheetCells is not null)
+                {
+                    ContactSheetCell[] cells = CreateContactSheetCells(sheetCells);
+                    byte[]? imageBytes = null;
+                    if (resolvedOutputPath is not null)
+                    {
+                        storyboardRenderer.RenderContactSheet(cells, 2, resolvedOutputPath);
+                        comparisonSheetPath = resolvedOutputPath;
+                    }
+
+                    if (returnImageContent)
+                    {
+                        PixelSize cellSize = ScaleDownSize(
+                            renderedSceneSize.Width, renderedSceneSize.Height, ComparisonCellMaxLongEdge);
+                        imageBytes = storyboardRenderer.RenderContactSheetPng(
+                            cells,
+                            GetPreviewColumns(pairs.Count, cellSize),
+                            ImagePreviewEncoder.DefaultMaxLongEdge);
+                    }
+
+                    if (imageBytes is not null)
+                    {
+                        image = ImageContentBlock.FromBytes(imageBytes, "image/png");
+                    }
+                }
+
+                var response = new CompareSceneWithMediaResponse(
+                    sceneDuration.ToSeconds(),
+                    reference.Duration.ToSeconds(),
+                    renderedSceneSize.Width,
+                    renderedSceneSize.Height,
+                    reference.FrameSize.Width,
+                    reference.FrameSize.Height,
+                    reference.FrameRate.ToDouble(),
+                    new ComparedRegion(comparedRegion.X, comparedRegion.Y, comparedRegion.Width, comparedRegion.Height),
+                    normalizedDeltaThreshold,
+                    frames,
+                    comparisonSheetPath);
+                return (response, image);
+            }
+            finally
+            {
+                reference.Dispose();
+            }
+        });
+    }
+
+    private static List<ComparisonPair> ResolveComparisonPairs(
+        VideoFileReader reference,
+        MediaTime sceneDuration,
+        MediaTime[]? explicitSceneTimes,
+        double[]? explicitReferenceTimes,
+        double referenceOffsetSeconds,
+        int sampleCount)
+    {
+        var pairs = new List<ComparisonPair>();
+        if (explicitSceneTimes is not null)
+        {
+            MediaTime? offsetTime = null;
+            if (explicitReferenceTimes is null)
+            {
+                offsetTime = TimelineEditTools.ReadTime(referenceOffsetSeconds, nameof(referenceOffsetSeconds));
+            }
+
+            for (int i = 0; i < explicitSceneTimes.Length; i++)
+            {
+                MediaTime sceneTime = explicitSceneTimes[i];
+                MediaTime referenceTime;
+                if (explicitReferenceTimes is { } referenceTimes)
+                {
+                    referenceTime = MediaTime.FromSeconds(referenceTimes[i]);
+                    if (referenceTime >= reference.Duration)
+                    {
+                        throw ReconcileException.Rejected(
+                            $"referenceTimeSeconds[{i}] is at or past the end of the reference video.",
+                            "referenceTimeSeconds");
+                    }
+                }
+                else
+                {
+                    Int128 referenceFlicks = (Int128)sceneTime.Flicks + offsetTime!.Value.Flicks;
+                    if (referenceFlicks < 0 || referenceFlicks >= reference.Duration.Flicks)
+                    {
+                        throw ReconcileException.Rejected(
+                            $"The reference time for timeSeconds[{i}] is outside the reference range 0..{reference.Duration.ToSeconds().ToString(CultureInfo.InvariantCulture)} seconds.",
+                            nameof(referenceOffsetSeconds));
+                    }
+
+                    referenceTime = new MediaTime((long)referenceFlicks);
+                }
+
+                pairs.Add(new ComparisonPair(sceneTime, referenceTime, reference.GetFrameIndex(referenceTime)));
+            }
+
+            return pairs;
+        }
+
+        double sceneDurationSeconds = sceneDuration.ToSeconds();
+        double referenceDurationSeconds = reference.Duration.ToSeconds();
+        double lower = Math.Max(0, -referenceOffsetSeconds);
+        double upper = Math.Min(sceneDurationSeconds, referenceDurationSeconds - referenceOffsetSeconds);
+        if (!(upper > lower))
+        {
+            throw ReconcileException.Rejected(
+                "The scene and reference do not overlap at referenceOffsetSeconds; the sampled stretch is empty.",
+                nameof(referenceOffsetSeconds));
+        }
+
+        for (int i = 0; i < sampleCount; i++)
+        {
+            double fraction = (i + 0.5) / sampleCount;
+            double sceneSeconds = lower + ((upper - lower) * fraction);
+            MediaTime sceneTime;
+            try
+            {
+                sceneTime = ClampShotToRenderableRange(MediaTime.FromSeconds(sceneSeconds), sceneDuration);
+            }
+            catch (OverflowException)
+            {
+                throw ReconcileException.Rejected(
+                    "The sampled scene time is outside the supported range.",
+                    nameof(sampleCount));
+            }
+
+            MediaTime referenceTime = MediaTime.FromSeconds(sceneSeconds + referenceOffsetSeconds);
+            if (referenceTime < MediaTime.Zero || referenceTime >= reference.Duration)
+            {
+                throw ReconcileException.Rejected(
+                    "The sampled reference time is outside the reference video at referenceOffsetSeconds.",
+                    nameof(referenceOffsetSeconds));
+            }
+
+            pairs.Add(new ComparisonPair(sceneTime, referenceTime, reference.GetFrameIndex(referenceTime)));
+        }
+
+        return pairs;
+    }
+
+    private static ComparedForeground? ToComparedForeground(
+        StillFrameVisibilityAnalysis visibility,
+        int width,
+        int height)
+    {
+        if (visibility.ForegroundPixels <= 0)
+        {
+            return null;
+        }
+
+        return new ComparedForeground(
+            visibility.Left / (double)width,
+            visibility.Top / (double)height,
+            (visibility.Right + 1) / (double)width,
+            (visibility.Bottom + 1) / (double)height,
+            visibility.ForegroundPixelRatio);
+    }
+
+    private static byte[] EncodeComparisonFramePng(Bitmap bitmap, int maxLongEdge)
+    {
+        PixelSize targetSize = ScaleDownSize(bitmap.Width, bitmap.Height, maxLongEdge);
+        Bitmap? scaled = null;
+        try
+        {
+            Bitmap toEncode = bitmap;
+            if (targetSize.Width != bitmap.Width || targetSize.Height != bitmap.Height)
+            {
+                scaled = MediaFrameComparer.ToMeasurable(
+                    bitmap,
+                    new PixelRect(0, 0, bitmap.Width, bitmap.Height),
+                    targetSize);
+                toEncode = scaled;
+            }
+
+            using var stream = new MemoryStream();
+            if (!toEncode.Save(stream, EncodedImageFormat.Png))
+            {
+                throw new IOException("Failed to encode a comparison sheet cell.");
+            }
+
+            return stream.ToArray();
+        }
+        finally
+        {
+            scaled?.Dispose();
+        }
+    }
+
+    // One pair per row would shrink many pairs to a few pixels, so the preview puts pairs side by side when that keeps
+    // them larger.
+    private static int GetPreviewColumns(int pairCount, PixelSize cellSize)
+    {
+        return Enumerable.Range(1, pairCount)
+            .Select(pairsPerRow => pairsPerRow * 2)
+            .MaxBy(columns => StoryboardRenderer.CalculateLayout(
+                pairCount * 2,
+                cellSize.Width,
+                cellSize.Height,
+                ImagePreviewEncoder.DefaultMaxLongEdge,
+                columns).CellWidth);
+    }
+
+    private static ContactSheetCell[] CreateContactSheetCells(List<(string Label, byte[] Png)> sheetCells)
+    {
+        var cells = new ContactSheetCell[sheetCells.Count];
+        for (int i = 0; i < sheetCells.Count; i++)
+        {
+            (string label, byte[] png) = sheetCells[i];
+            cells[i] = new ContactSheetCell(label, () => DecodeContactSheetPng(png));
+        }
+
+        return cells;
+    }
+
+    private static SKBitmap DecodeContactSheetPng(byte[] png)
+    {
+        return SKBitmap.Decode(png)
+               ?? throw new IOException("Failed to read a comparison sheet cell image.");
+    }
+
+    private static string FormatComparisonTimecode(double timeSeconds)
+    {
+        double seconds = double.IsFinite(timeSeconds) ? Math.Max(0, timeSeconds) : 0;
+        return TimeSpan.FromSeconds(seconds).ToString(@"hh\:mm\:ss\.fff", CultureInfo.InvariantCulture);
+    }
+
+    private sealed record ComparisonPair(
+        MediaTime SceneTime,
+        MediaTime ReferenceTime,
+        long ReferenceFrameIndex);
+}

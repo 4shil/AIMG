@@ -282,3 +282,288 @@ public sealed partial class QueryTools(
         [Description("When false, returns family names only. A machine can have hundreds of families, so browse with false, then pass nameFilter for the weights of the ones you choose.")]
         bool includeTypefaces = true)
     {
+        return Execute(() =>
+        {
+            // The current project's bundled fonts are listed with the installed ones, as they are on disk by now.
+            FontManager sessionFonts = TryGetSessionFonts() ?? fonts;
+            sessionFonts.Refresh();
+            FontFamilySummary[] families = sessionFonts.FontFamilies
+                .Where(family => string.IsNullOrWhiteSpace(nameFilter)
+                                 || family.Name.Contains(nameFilter, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(family => family.Name, StringComparer.OrdinalIgnoreCase)
+                .Select(family =>
+                {
+                    if (!includeTypefaces)
+                    {
+                        return new FontFamilySummary(family.Name, []);
+                    }
+
+                    ImmutableArray<Typeface> typefaces = sessionFonts.GetTypefaces(family);
+                    return new FontFamilySummary(
+                        family.Name,
+                        typefaces
+                            .Distinct()
+                            .OrderBy(item => item.Weight)
+                            .ThenBy(item => item.Style)
+                            .Select(item => new FontTypefaceSummary((int)item.Weight, item.Style.ToString()))
+                            .ToArray());
+                })
+                .ToArray();
+
+            return new FontListResponse(
+                SchemaVersion.Current,
+                sessionFonts.ProjectFontsDirectory,
+                families.Length,
+                families,
+                "Use the family Name verbatim as FontFamily, then choose Weight and Style together from one Typefaces entry. Pass the Weight integer as FontWeight and the Style name as FontStyle. An unavailable pair resolves to the nearest face rather than failing, so mixing values from different entries can render quietly with the wrong thickness or slant.");
+        });
+    }
+
+    [McpServerTool(Name = "list_effects")]
+    [Description("Returns Beutl FilterEffect building blocks with intent tags, property names, notes, and GPU requirements. Optional discovery for a specific implementation need: filter by intent after deciding the intended result, or go directly to get_schema for a known type. The list does not enumerate every look that combinations or custom scripts can produce.")]
+    public ToolResult<ListEffectsResponse> ListEffects(string? intent = null, bool includePropertyNames = true)
+    {
+        return Execute(() => new ListEffectsResponse(
+            SchemaVersion.Current,
+            _schemaGenerator.ListEffects(intent, includePropertyNames),
+            "Filter by intent such as glow, color, grade, glitch, outline, keying, motion, composite, gpu, or advanced. Call get_schema with type=<Name> for full property descriptors. An empty intent match only means no matching catalog tags; combine supported building blocks or investigate a custom script effect for the intended result."));
+    }
+
+    [McpServerTool(Name = "list_effect_recipes")]
+    [Description("Returns optional effect recipe examples filtered by intent. Includes curated chains plus one single-effect recipe for every registered Beutl FilterEffect. Use when an implementation example would help; a missing recipe does not mean an expression is unsupported, and recipes are not a required step before editing.")]
+    public ToolResult<ListEffectRecipesResponse> ListEffectRecipes(string? intent = null)
+    {
+        return Execute(() => new ListEffectRecipesResponse(
+            SchemaVersion.Current,
+            _schemaGenerator.ListEffectRecipes(intent),
+            "If a recipe helps your concept, call get_effect_recipe with its name, adapt the patch, and replace placeholder element/drawable Ids before apply_edit. Otherwise compose your own supported geometry, masks, animation, effect chain, or script; an empty recipe match is not a capability limit."));
+    }
+
+    [McpServerTool(Name = "get_effect_recipe")]
+    [Description("Returns an optional declarative patch example for a visual effect chain or a single Beutl FilterEffect. Pass a known recipe name directly or an intent tag; list_effect_recipes can help find an unknown name. Adapt the example to the intended result or author your own chain from supported types.")]
+    public ToolResult<GetEffectRecipeResponse> GetEffectRecipe(string? name = null, string? intent = null)
+    {
+        return Execute(() => new GetEffectRecipeResponse(
+            SchemaVersion.Current,
+            _schemaGenerator.GetEffectRecipe(name, intent),
+            "Replace <element-id> and <drawable-id> with Ids from read_document/read_document_summary, then pass recipe.patch to apply_edit with schemaVersion=1."));
+    }
+
+    [McpServerTool(Name = "validate_shader")]
+    [Description("Checks compilation before apply_edit for script effects (SKSLScriptEffect, GLSLScriptEffect, CSharpScriptEffect) and CSharpScriptDrawable. Pass the type name as effectType and the script text as script. For node graph shader passes, use edit_node_graph with validateOnly:true. Status values are compiled, failed (with compiler diagnostics), unavailable (verify with render_still), unknown_type, or not_script_effect. GLSL also checks the sampler and push constant bindings. Call get_schema for the default script and its inputs.")]
+    public ToolResult<ValidateShaderResponse> ValidateShader(string effectType, string script)
+    {
+        return Execute(() =>
+        {
+            ShaderCompilationCheck check = _schemaGenerator.ValidateShader(effectType, script);
+            string hint = check.Status switch
+            {
+                "compiled" => "The script compiled. Set the target's script property via apply_edit.",
+                "failed" => "Fix the reported compiler error, then validate again before apply_edit.",
+                "unavailable" => "Compilation could not be attempted here (the shader compiler could not start). Apply the script and verify it with render_still.",
+                "unknown_type" => "Pass a registered type name such as SKSLScriptEffect or CSharpScriptDrawable.",
+                "not_script_effect" => "Use a script effect (SKSLScriptEffect, GLSLScriptEffect, CSharpScriptEffect) or CSharpScriptDrawable.",
+                _ => string.Empty,
+            };
+            return new ValidateShaderResponse(SchemaVersion.Current, check.EffectType, check.Status, check.Error, hint);
+        });
+    }
+
+    [McpServerTool(Name = "list_compositions")]
+    [Description("Lists reusable named composition presets. These are optional editing aids; any returned name can be used or repeated.")]
+    public ToolResult<ListCompositionsResponse> ListCompositions(string? tag = null, string? seed = null)
+    {
+        return Execute(() =>
+        {
+            CompositionTemplateList list = _compositionCatalog.List(tag, sessions.ResolveCompositionSeed(seed));
+            return new ListCompositionsResponse(SchemaVersion.Current, list.Seed, list.Compositions);
+        });
+    }
+
+    [McpServerTool(Name = "get_composition")]
+    [Description("Returns one reusable composition template contract: defaultProps, prop descriptors, calculated default metadata, Sequence-like timing, transitions, tags, and style axes.")]
+    public ToolResult<GetCompositionResponse> GetComposition(string name)
+    {
+        return Execute(() => new GetCompositionResponse(
+            SchemaVersion.Current,
+            _compositionCatalog.Get(name)));
+    }
+
+    [McpServerTool(Name = "render_composition_patch")]
+    [Description("Materializes an explicitly named reusable composition template into a declarative Beutl JSON Merge Patch. Use only when the user asked for a template/starter or a named composition style.")]
+    public ToolResult<RenderCompositionPatchResponse> RenderCompositionPatch(
+        string? name = null,
+        // Unused because a name is required; kept so calls that pass it stay valid.
+        string? tag = null,
+        JsonObject? inputProps = null,
+        string? seed = null)
+    {
+        return Execute(() =>
+        {
+            CompositionTemplateCatalog.RequireCompositionName(
+                name, "For original creative briefs, author a custom patch for apply_edit.");
+            CompositionRender composition = _compositionCatalog.Render(
+                name,
+                inputProps,
+                sessions.ResolveCompositionSeed(seed));
+            composition = composition with
+            {
+                Patch = CompositionTemplateCatalog.OffsetPatchElementStarts(composition.Patch, GetSceneStart())
+            };
+            return new RenderCompositionPatchResponse(
+                SchemaVersion.Current,
+                composition,
+                "Pass composition.patch to apply_edit with schemaVersion=1. Use the returned seed to reproduce or intentionally vary this named template.");
+        });
+    }
+
+    private TimeSpan GetSceneStart()
+    {
+        IEditingSession? session = sessions.CurrentSession;
+        return session?.ReadOnSession(() => session.Root is Scene scene ? scene.Start.Value.ToTimeSpan() : TimeSpan.Zero)
+               ?? TimeSpan.Zero;
+    }
+
+    private static IReadOnlyList<DeclarativeExampleSummary> FilterExamples(
+        IReadOnlyList<DeclarativeExampleSummary> examples,
+        bool includeStarters)
+    {
+        return includeStarters
+            ? examples
+            : examples.Where(example => !IsStarterExample(example.Name, example.Tags)).ToArray();
+    }
+
+    private static IReadOnlyList<DeclarativeExample> FilterExamples(
+        IReadOnlyList<DeclarativeExample> examples,
+        bool includeStarters)
+    {
+        return includeStarters
+            ? examples
+            : examples.Where(example => !IsStarterExample(example.Name, [])).ToArray();
+    }
+
+    private static bool IsStarterExample(string name, IReadOnlyList<string> tags)
+    {
+        return name.StartsWith("create-empty-scene-", StringComparison.OrdinalIgnoreCase)
+               || tags.Any(tag => string.Equals(tag, "starter", StringComparison.OrdinalIgnoreCase)
+                                  || string.Equals(tag, "empty-scene", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool IsElementSchemaRequest(string? type, string? category)
+    {
+        return IsElementText(type) || IsElementText(category);
+    }
+
+    private static bool IsElementText(string? value)
+    {
+        return string.Equals(value, nameof(Element), StringComparison.OrdinalIgnoreCase)
+               || string.Equals(value, typeof(Element).FullName, StringComparison.OrdinalIgnoreCase)
+               || string.Equals(value, "[Beutl.ProjectSystem]:Element", StringComparison.OrdinalIgnoreCase)
+               || string.Equals(value, "timeline element", StringComparison.OrdinalIgnoreCase)
+               || string.Equals(value, "project element", StringComparison.OrdinalIgnoreCase);
+    }
+}
+
+public sealed record DocumentSummaryResponse(
+    string Session,
+    string Source,
+    string RootId,
+    string Name,
+    int Width,
+    int Height,
+    string Duration,
+    int ElementCount,
+    IReadOnlyList<ElementSummary> Elements,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    int SceneMarkerCount = 0);
+
+public sealed record FontFamilySummary(
+    string Name,
+    IReadOnlyList<FontTypefaceSummary> Typefaces);
+
+public sealed record FontTypefaceSummary(
+    int Weight,
+    string Style);
+
+public sealed record FontListResponse(
+    string SchemaVersion,
+    // Null without a project. The folder need not exist.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? ProjectFontsDirectory,
+    int FamilyCount,
+    IReadOnlyList<FontFamilySummary> Families,
+    string UsageHint);
+
+public sealed record GetCompositionResponse(
+    string SchemaVersion,
+    CompositionTemplateDetail Composition);
+
+public sealed record GetEffectRecipeResponse(
+    string SchemaVersion,
+    EffectRecipe Recipe,
+    string UsageHint);
+
+public sealed record GetExamplesResponse(
+    string SchemaVersion,
+    IReadOnlyList<DeclarativeExample> Examples,
+    string SelectionHint);
+
+public sealed record GettingStartedResponse(
+    string SchemaVersion,
+    // Null when the call has no scene, which leaves it out.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    ProjectOverview? Project,
+    IReadOnlyList<string> Essentials,
+    IReadOnlyList<RecommendedSkill> RecommendedSkills,
+    IReadOnlyDictionary<string, string> CategoryAliases,
+    string RawHttpNote,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<ExtensionCapability>? Extensions = null);
+
+public sealed record ListCompositionsResponse(
+    string SchemaVersion,
+    string Seed,
+    IReadOnlyList<CompositionTemplateSummary> Compositions);
+
+public sealed record ListEffectRecipesResponse(
+    string SchemaVersion,
+    IReadOnlyList<EffectRecipeSummary> Recipes,
+    string SelectionHint);
+
+public sealed record ListEffectsResponse(
+    string SchemaVersion,
+    IReadOnlyList<EffectSummary> Effects,
+    string SelectionHint);
+
+public sealed record ListExamplesResponse(
+    string SchemaVersion,
+    IReadOnlyList<DeclarativeExampleSummary> Examples,
+    string SelectionHint);
+
+public sealed record ObjectBoundsMeasurementResponse(
+    string SchemaVersion,
+    string Session,
+    string Source,
+    string SceneId,
+    int FrameWidth,
+    int FrameHeight,
+    ObjectBoundsPoint FrameCenter,
+    string Time,
+    bool TimeFiltered,
+    string CoordinateSpace,
+    string MeasurementNote,
+    IReadOnlyList<ObjectBoundsMeasurement> Objects,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<Object3DBoundsMeasurement>? Objects3D = null);
+
+public sealed record RenderCompositionPatchResponse(
+    string SchemaVersion,
+    CompositionRender Composition,
+    string UsageHint);
+
+public sealed record ValidateShaderResponse(
+    string SchemaVersion,
+    string EffectType,
+    string Status,
+    string? Error,
+    string Hint);
