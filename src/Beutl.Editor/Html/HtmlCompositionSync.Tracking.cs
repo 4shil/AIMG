@@ -254,3 +254,259 @@ internal sealed partial class HtmlCompositionSync
     private sealed class Unsubscribe(Action action) : IDisposable
     {
         private Action? _action = action;
+
+        public void Dispose() => Interlocked.Exchange(ref _action, null)?.Invoke();
+    }
+
+    // ---------------------------------------------------------------- placements
+
+    [Flags]
+    private enum DirtyKinds
+    {
+        None = 0,
+
+        /// <summary>The start of the element was changed.</summary>
+        Start = 1,
+        Layer = 2,
+        Media = 4,
+
+        /// <summary>The length of the element was changed.</summary>
+        Length = 8,
+
+        /// <summary>Either of the two: what a person moved or trimmed and the file has not been told yet.</summary>
+        Timing = Start | Length,
+    }
+
+    private sealed record DeferredEdit(ClipRaw? Raw, Dictionary<string, JsonElement> Defaults);
+
+    private sealed class Placement(string path)
+    {
+        public string Path { get; } = path;
+
+        /// <summary>What the file held when it was last read or written.</summary>
+        public string? LastText { get; set; }
+
+        // A blocked addition has no element yet, so it can require a retry even when Deferred is empty.
+        public bool HasSkippedEdits { get; set; }
+
+        /// <summary>Whether the file is read whatever it holds, for elements that were put back to what the files of the scene hold.</summary>
+        public bool ReadAnyway { get; set; }
+
+        // The last values applied to each locked element. A video and its sound can be locked independently.
+        public Dictionary<Guid, DeferredEdit> Deferred { get; set; } = [];
+
+        public Encoding Encoding { get; set; } = new UTF8Encoding(false);
+
+        public FileSystemWatcher? Watcher { get; set; }
+
+        /// <summary>What was changed since the file was written, and how, by the clip and the element that was changed.</summary>
+        public Dictionary<DirtyKey, DirtyKinds> Dirty { get; } = new();
+
+        /// <summary>Whether elements have come or gone since the file was written, so that a clip can have another one now.</summary>
+        public bool HasChangedElements { get; set; }
+
+        /// <summary>The elements that undo has taken out of the scene since the file was written, and that have not come back, by id.</summary>
+        public HashSet<Guid> Undone { get; } = [];
+
+        /// <summary>The variables whose values were changed since the file was written, in the order they were changed.</summary>
+        public List<DirtyVariable> DirtyVariables { get; } = [];
+
+        /// <summary>The attributes of each clip that give its layer and its media, as the file had them when it was last read.</summary>
+        public Dictionary<string, ClipRaw> Raw { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>What each variable's default was when the file was last read, as JSON.</summary>
+        public Dictionary<string, JsonElement> Defaults { get; set; } = new(StringComparer.Ordinal);
+
+        /// <summary>How long the page element was made to last when the file was last read; null before it was.</summary>
+        public MediaTime? PageLength { get; set; }
+
+        /// <summary>The layer that the lanes were counted from when the file was last read; null before it was.</summary>
+        public int? PageLayer { get; set; }
+
+        /// <summary>What was read of the file first, for elements that are put back to a scene file that remembers no reading.</summary>
+        public JsonNode? FirstReading { get; set; }
+
+        /// <summary>The clips that the elements of the scene stand for as the file was last read, which are not new when it changes.</summary>
+        public HashSet<string> KnownClipIds { get; set; } = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// The file that the picture of each clip was laid out for, for the pictures that Beutl draws, by the id of the clip.
+        /// </summary>
+        public Dictionary<string, LaidOutPicture> LaidOut { get; set; } = new(StringComparer.Ordinal);
+
+        /// <summary>Whether a picture was given another file since, and the page is to be asked about it.</summary>
+        public bool AwaitsLayout { get; set; }
+
+        /// <summary>The copies of the element of a clip that were said not to follow the file, by the id of the element.</summary>
+        public HashSet<Guid> ReportedCopies { get; } = [];
+
+        /// <summary>The elements that followed the file when it was last read, by id.</summary>
+        public HashSet<Guid> Followed { get; set; } = [];
+
+        /// <summary>
+        /// The plan of the text of the file, with the images and videos that are new or have another file laid out, made before the scene is
+        /// changed.
+        /// </summary>
+        public (string Text, HtmlCompositionPlan Plan)? Prepared { get; set; }
+
+        /// <summary>Whether the watcher said it lost its folder or its events, which is a reason to start another.</summary>
+        public volatile bool WatcherFailed;
+
+        public bool ReportedUnreadable { get; set; }
+    }
+
+    /// <summary>A composition that has no element left, with what the scene remembered of it.</summary>
+    private sealed record RetiredComposition(Placement Placement, IReadOnlyCollection<string> Parts, JsonNode? Reading);
+
+    /// <summary>
+    /// The element that was changed and the clip it stands for. What was done to a copy of an element is the copy's own, and is not the
+    /// clip's, which is for the write and the read to tell when they look at the scene.
+    /// </summary>
+    private readonly record struct DirtyKey(string ClipId, Element Owner);
+
+    /// <summary>A variable that was changed, and the element that holds it, which tells whether it is one that follows the file.</summary>
+    private sealed class DirtyVariable(HtmlVariable variable, Element owner)
+    {
+        public HtmlVariable Variable { get; } = variable;
+
+        public Element Owner { get; } = owner;
+    }
+
+    /// <summary>
+    /// The file that a picture was laid out for, or null when it was given another one since, with whether that was a step of history.
+    /// </summary>
+    private readonly record struct LaidOutPicture(string? Source, bool IsStep = false);
+
+    private readonly record struct ClipRaw(
+        int? TrackIndex, int? ZIndex, string? Source, double? MediaStart, double? PlaybackRate, double? Volume);
+
+    // The composition that an element which comes back was of. The same file can have been added anew since that one went.
+    private RetiredComposition? FindRetired(string path, Element element)
+    {
+        RetiredComposition[] retired = [.. _retired.Where(r => PathComparer.Equals(r.Placement.Path, path))];
+        return retired.LastOrDefault(r => r.Placement.Followed.Contains(element.Id.Value)) ?? retired.LastOrDefault();
+    }
+
+    private Placement EnsurePlacement(string path, Element element)
+    {
+        lock (_gate)
+        {
+            if (_placements.TryGetValue(path, out Placement? existing))
+            {
+                return existing;
+            }
+
+            var placement = new Placement(path);
+            // A composition comes back as it was with the elements that undo or redo puts back, and with the edits of them that were still to be
+            // written: what the file has become since is a change of it like any other. One that is added otherwise is new to the scene.
+            if (HistoryReplay.IsReplaying && FindRetired(path, element) is { } retired)
+            {
+                _retired.Remove(retired);
+                placement = retired.Placement;
+                _scene.SourceParts.Set(path, retired.Parts);
+                _scene.SourceParts.Remember(path, retired.Reading);
+                _flushTimer.Change(WriteDelay, Timeout.InfiniteTimeSpan);
+            }
+            else if (_places.TryGetValue(path, out Dictionary<string, ClipPlace>? places))
+            {
+                // Its clips are on the layers that there was room on, which are not those that they were on before.
+                _places[path] = places.ToDictionary(place => place.Key, place => place.Value with { Lane = null }, StringComparer.Ordinal);
+            }
+
+            _placements[path] = placement;
+
+            // What the scene remembers of the last reading is what the first one compares with.
+            TakeReading(placement);
+
+            if (Watches)
+            {
+                placement.Watcher = TryWatch(path);
+            }
+
+            if (_following)
+            {
+                // A composition that is added to the scene is read once, so that its elements and the file know each other.
+                ScheduleReload(path);
+            }
+
+            return placement;
+        }
+    }
+
+    // A watcher that failed, or that could not be made while its folder was away, is made again.
+    private void Rewatch(Placement placement)
+    {
+        if (!Watches || _disposed)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (placement.Watcher is not null && !placement.WatcherFailed)
+            {
+                return;
+            }
+
+            placement.Watcher?.Dispose();
+            placement.WatcherFailed = false;
+            placement.Watcher = TryWatch(placement.Path);
+        }
+    }
+
+    private FileSystemWatcher? TryWatch(string path)
+    {
+        try
+        {
+            string? folder = Path.GetDirectoryName(path);
+            if (folder is null || !Directory.Exists(folder))
+            {
+                return null;
+            }
+
+            string name = Path.GetFileName(path);
+            var watcher = new FileSystemWatcher(folder)
+            {
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.CreationTime,
+                IncludeSubdirectories = false,
+            };
+            void Changed(string? changed)
+            {
+                if (changed is not null && string.Equals(changed, name, PathComparer == StringComparer.Ordinal ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase))
+                {
+                    ScheduleReload(path);
+                }
+            }
+
+            watcher.Changed += (_, e) => Changed(e.Name);
+            watcher.Created += (_, e) => Changed(e.Name);
+            watcher.Deleted += (_, e) => Changed(e.Name);
+            watcher.Renamed += (_, e) =>
+            {
+                Changed(e.Name);
+                Changed(e.OldName);
+            };
+            // Events that were lost, or a folder that went: the file is read again, which tells what is the case, and a new
+            // watcher is started for a folder that is back.
+            watcher.Error += (_, _) =>
+            {
+                lock (_gate)
+                {
+                    if (_placements.TryGetValue(path, out Placement? placement))
+                    {
+                        placement.WatcherFailed = true;
+                    }
+                }
+
+                ScheduleReload(path);
+            };
+            watcher.EnableRaisingEvents = true;
+            return watcher;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or PlatformNotSupportedException or UnauthorizedAccessException)
+        {
+            s_logger.LogWarning(ex, "The folder of the composition {Path} could not be watched.", path);
+            return null;
+        }
+    }
+}

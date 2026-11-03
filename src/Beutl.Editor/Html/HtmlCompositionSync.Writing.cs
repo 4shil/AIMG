@@ -393,3 +393,399 @@ internal sealed partial class HtmlCompositionSync
         }
 
         AddLayerEdits(plan, primaries, FindPageLayer(placement, tied), dirty, edits);
+        return [.. edits.Values];
+    }
+
+    // Whether the element is as long as its clip is without saying so, from where the element starts. A composition that says no length ends with its clips,
+    // which the same write can move.
+    private static bool HasOpenLength(HtmlComposition composition, HtmlPlannedElement? planned, Element element)
+        => planned is { LengthIsGuess: false, Clip.Duration: null }
+           && composition.RootDuration is > 0
+           && SameTime(
+               element.Length.Value,
+               MediaTime.FromSeconds(HtmlCompositionPlanner.GetOpenLength(composition, element.Start.Value.ToSeconds())));
+
+    // The offset and the speed of a video are the file's for the picture and for the sound alike, and the gain is the sound's. Whichever
+    // of the two has left what the file says is the one that was changed (the picture first, when both have); the other is to follow it.
+    private static HtmlClipEdit EditVideoMedia(HtmlClipEdit edit, HtmlClipInfo clip, Element picture, Element? soundElement, List<MediaFollow> follows)
+    {
+        SourceVideo? video = picture.Objects.OfType<SourceVideo>().FirstOrDefault();
+        Sound? sound = soundElement?.Objects.OfType<Sound>().FirstOrDefault();
+        double fileStart = clip.MediaStart ?? 0;
+        double fileRate = clip.PlaybackRate is > 0 ? clip.PlaybackRate.Value : 1;
+
+        double start = ChooseChanged(fileStart, video?.OffsetPosition.Value.ToSeconds(), sound?.OffsetPosition.Value.ToSeconds());
+        double rate = ChooseChanged(fileRate, video is null ? null : video.Speed.Value / 100d, sound is null ? null : sound.Speed.Value / 100d);
+        edit = edit with { MediaStart = start, PlaybackRate = rate };
+        if (sound is not null)
+        {
+            edit = edit with { Volume = sound.Gain.Value / 100d };
+        }
+
+        follows.Add(new MediaFollow(picture, start, rate));
+        if (soundElement is not null)
+        {
+            follows.Add(new MediaFollow(soundElement, start, rate));
+        }
+
+        return edit;
+
+        static double ChooseChanged(double file, double? fromPicture, double? fromSound)
+        {
+            if (fromPicture is { } p && Math.Abs(p - file) > Tolerance)
+            {
+                return p;
+            }
+
+            if (fromSound is { } s && Math.Abs(s - file) > Tolerance)
+            {
+                return s;
+            }
+
+            return file;
+        }
+    }
+
+    private void ApplyMediaFollows(List<MediaFollow> follows)
+    {
+        if (follows.Count == 0)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _suppressed);
+        using IDisposable unrecorded = HistoryReplay.Enter();
+        try
+        {
+            foreach (MediaFollow follow in follows)
+            {
+                foreach (EngineObject obj in follow.Element.Objects)
+                {
+                    switch (obj)
+                    {
+                        case SourceVideo video:
+                            SetIfDifferent(video.OffsetPosition, MediaTime.FromSeconds(follow.MediaStart));
+                            SetIfDifferent(video.Speed, (float)(follow.PlaybackRate * 100));
+                            break;
+                        case Sound sound:
+                            SetIfDifferent(sound.OffsetPosition, MediaTime.FromSeconds(follow.MediaStart));
+                            SetIfDifferent(sound.Speed, (float)(follow.PlaybackRate * 100));
+                            break;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _suppressed);
+        }
+    }
+
+    // The elements that stand for the clips: the one that draws the clip, or the sound of an audio clip.
+    private static Dictionary<string, HtmlCompositionElements.TiedElement> FindPrimaries(
+        HtmlComposition composition, List<HtmlCompositionElements.TiedElement> tied)
+    {
+        var primaries = new Dictionary<string, HtmlCompositionElements.TiedElement>(StringComparer.Ordinal);
+        foreach (HtmlClipInfo clip in composition.Clips)
+        {
+            HtmlCompositionElements.TiedElement? match = tied
+                .Where(t => t.ClipId == clip.Id && t.Content != HtmlElementContent.Page)
+                .OrderBy(t => t.Content == HtmlElementContent.Sound && clip.Kind != HtmlClipKind.Audio ? 1 : 0)
+                .FirstOrDefault();
+            if (match is not null && !(match.Content == HtmlElementContent.Sound && clip.Kind != HtmlClipKind.Audio))
+            {
+                primaries[clip.Id] = match;
+            }
+        }
+
+        return primaries;
+    }
+
+    // A change of layer is the lane (data-track-index), and the z-index where the paint order of the clips that play together
+    // is no longer the order of their layers. That can be so after a change of time too, when clips play together that did not.
+    private static void AddLayerEdits(
+        HtmlCompositionPlan plan,
+        Dictionary<string, HtmlCompositionElements.TiedElement> primaries,
+        int pageLayer,
+        Dictionary<string, DirtyKinds> dirty,
+        Dictionary<string, HtmlClipEdit> edits)
+    {
+        HtmlClipEdit Edit(string id) => edits.GetValueOrDefault(id) ?? new HtmlClipEdit(id);
+        static (double Start, double End) ToSeconds(TimeRange range) => (range.Start.ToSeconds(), range.End.ToSeconds());
+
+        Dictionary<string, double?> starts = HtmlCompositionWriter.ResolveStarts(plan.Composition, edits);
+        var pictures = new List<HtmlStackedClip>();
+        foreach (HtmlPlannedElement item in plan.Elements)
+        {
+            if (item is not { Role: HtmlElementRole.Clip, Clip: { } clip })
+            {
+                continue;
+            }
+
+            Element? element = primaries.GetValueOrDefault(clip.Id)?.Element;
+            DirtyKinds kinds = element is null ? DirtyKinds.None : dirty.GetValueOrDefault(clip.Id);
+            bool isMoved = kinds.HasFlag(DirtyKinds.Layer);
+            if (isMoved)
+            {
+                edits[clip.Id] = Edit(clip.Id) with { TrackIndex = Math.Max(0, element!.ZIndex.Value - pageLayer - 1) };
+            }
+
+            if (clip.Kind != HtmlClipKind.Audio)
+            {
+                (double Start, double End) file = ToSeconds(new TimeRange(item.Start, item.Length));
+                (double Start, double End) now = element is null ? file : ToSeconds(element.Range);
+                (double Start, double End) before = (kinds & DirtyKinds.Timing) != 0 ? file : now;
+                if (Edit(clip.Id).Start is null && starts[clip.Id] is { } start)
+                {
+                    // The write gives it no start of its own: it goes along with the clip that it follows, where that is trimmed or moved in time.
+                    now = (now.Start + start - clip.Start, now.End + start - clip.Start);
+                }
+
+                pictures.Add(new HtmlStackedClip(
+                    new HtmlClipLayerInput(clip.Id, now.Start, now.End, clip.ZIndex, clip.Order, clip.TrackIndex),
+                    element?.ZIndex.Value,
+                    isMoved,
+                    now == before ? null : before));
+            }
+        }
+
+        if (pictures.Any(picture => picture.IsMoved || picture.Before is not null))
+        {
+            foreach ((string id, int zIndex) in HtmlClipLayers.FindZIndexes(pictures))
+            {
+                edits[id] = Edit(id) with { ZIndex = zIndex };
+            }
+        }
+    }
+
+    // The length of the media file that a clip of the composition names.
+    private double? GetMediaLength(Placement placement, string src)
+        => HtmlCompositionPlanner.ResolveLocalPath(Path.GetDirectoryName(placement.Path)!, src) is { } local ? GetMediaLength(local) : null;
+
+    // The length of a media file is asked of the host once for as long as the file is as it was: a decoder is opened for it.
+    private double? GetMediaLength(string path)
+    {
+        FileInfo info;
+        try
+        {
+            info = new FileInfo(path);
+            if (!info.Exists)
+            {
+                return null;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return null;
+        }
+
+        long ticks = info.LastWriteTimeUtc.Ticks;
+        long length = info.Length;
+        lock (_gate)
+        {
+            if (_mediaLengths.TryGetValue(path, out (long Ticks, long Length, double? Seconds) known) && known.Ticks == ticks && known.Length == length)
+            {
+                return known.Seconds;
+            }
+        }
+
+        double? seconds = _host.GetMediaLength(path);
+        lock (_gate)
+        {
+            _mediaLengths[path] = (ticks, length, seconds);
+        }
+
+        return seconds;
+    }
+
+    private bool TryReadText(Placement placement, out string text)
+    {
+        try
+        {
+            // A composition is text of a few kilobytes; a file this large is not one, and is not read into memory.
+            if (new FileInfo(placement.Path) is { Exists: true, Length: > HtmlCompositionPlanner.MaxFileBytes })
+            {
+                throw new IOException($"The file is larger than {HtmlCompositionPlanner.MaxFileBytes / (1024 * 1024)} MiB.");
+            }
+
+            byte[] bytes = File.ReadAllBytes(placement.Path);
+            (text, Encoding encoding) = Decode(bytes);
+            placement.Encoding = encoding;
+            placement.ReportedUnreadable = false;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            text = string.Empty;
+            bool missing = ex is FileNotFoundException or DirectoryNotFoundException;
+            if (!placement.ReportedUnreadable)
+            {
+                placement.ReportedUnreadable = true;
+                _host.Report(new HtmlCompositionReport(
+                    placement.Path, missing ? HtmlCompositionReportKind.FileMissing : HtmlCompositionReportKind.FileUnreadable, [], ex.Message));
+            }
+
+            return false;
+        }
+    }
+
+    private static (string Text, Encoding Encoding) Decode(byte[] bytes)
+    {
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+        {
+            return (Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3), new UTF8Encoding(true));
+        }
+
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+        {
+            return (Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2), new UnicodeEncoding(false, true));
+        }
+
+        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+        {
+            return (Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2), new UnicodeEncoding(true, true));
+        }
+
+        return (new UTF8Encoding(false).GetString(bytes), new UTF8Encoding(false));
+    }
+
+    private bool TryWriteText(Placement placement, string text, bool isReported)
+    {
+        try
+        {
+            WriteText(placement, text);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            s_logger.LogWarning(ex, "The composition {Path} could not be written.", placement.Path);
+            if (isReported)
+            {
+                _host.Report(new HtmlCompositionReport(placement.Path, HtmlCompositionReportKind.WriteFailed, [], ex.Message));
+            }
+
+            return false;
+        }
+    }
+
+    // The new text goes in as a file that replaces the old one at once, so that a reader never sees half of it; a file that is a link is
+    // written in place, which keeps it a link.
+    private static void WriteText(Placement placement, string text)
+    {
+        byte[] body = placement.Encoding.GetBytes(text);
+        byte[] bytes = [.. placement.Encoding.GetPreamble(), .. body];
+        if (new FileInfo(placement.Path).LinkTarget is not null)
+        {
+            File.WriteAllBytes(placement.Path, bytes);
+            return;
+        }
+
+        string temp = Path.Combine(
+            Path.GetDirectoryName(placement.Path)!, "." + Path.GetFileName(placement.Path) + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp");
+        try
+        {
+            File.WriteAllBytes(temp, bytes);
+            File.Move(temp, placement.Path, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                File.Delete(temp);
+            }
+            catch (IOException)
+            {
+            }
+
+            throw;
+        }
+    }
+
+    // ---------------------------------------------------------------- variables
+
+    // Whether the variable has one value to give the file as its default.
+    private static bool IsWritable(HtmlVariable variable) => TryGetJson(variable, out _);
+
+    private static bool TryGetJson(HtmlVariable variable, out JsonElement value)
+    {
+        value = default;
+        switch (variable)
+        {
+            case HtmlNumberVariable { Value: var number } when IsPlain(number):
+                value = JsonSerializer.SerializeToElement(number.Value);
+                return true;
+            case HtmlBooleanVariable { Value: var boolean } when IsPlain(boolean):
+                value = JsonSerializer.SerializeToElement(boolean.Value);
+                return true;
+            case HtmlTextVariable { Value: var text } when IsPlain(text):
+                value = JsonSerializer.SerializeToElement(text.Value);
+                return true;
+            case HtmlColorVariable { Value: var color } when IsPlain(color):
+                value = JsonSerializer.SerializeToElement(ToCssHex(color.Value));
+                return true;
+            default:
+                // A value that is animated or taken from an expression has no one value to give the default.
+                return false;
+        }
+    }
+
+    // Whether the file declares the variable as another type by now, for which this one has no value.
+    private static bool IsOfAnotherType(HtmlVariable variable, IReadOnlyList<HtmlVariableDeclaration> declarations)
+        => declarations.FirstOrDefault(d => d.Id == variable.Name.Value) is { } declaration
+            && HtmlClip.VariableTypeFor(declaration) != variable.GetType();
+
+    private static bool IsPlain<T>(IExpressionProperty<T> property)
+        => !property.HasExpression && property.GetKeyFrameAnimation() is null;
+
+    private static string ToCssHex(Color color)
+        => color.A == 255
+            ? $"#{color.R:x2}{color.G:x2}{color.B:x2}"
+            : $"#{color.R:x2}{color.G:x2}{color.B:x2}{color.A:x2}";
+
+    // What is set on one clip of the placement is set on the others, which show the same page.
+    private void CopyVariables(List<HtmlCompositionElements.TiedElement> tied, IEnumerable<HtmlVariable> changed)
+    {
+        Interlocked.Increment(ref _suppressed);
+        using IDisposable unrecorded = HistoryReplay.Enter();
+        try
+        {
+            foreach (HtmlVariable source in changed)
+            {
+                foreach (HtmlCompositionElements.TiedElement element in tied)
+                {
+                    foreach (HtmlClip clip in element.Element.Objects.OfType<HtmlClip>().Where(c => c.IsEnabled.Value))
+                    {
+                        if (clip.Variables.FirstOrDefault(v => v.Name.Value == source.Name.Value && v.GetType() == source.GetType()) is { } target
+                            && !ReferenceEquals(target, source))
+                        {
+                            CopyValue(source, target);
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _suppressed);
+        }
+    }
+
+    private static void CopyValue(HtmlVariable source, HtmlVariable target)
+    {
+        switch (source, target)
+        {
+            case (HtmlNumberVariable a, HtmlNumberVariable b):
+                b.Value.Value = a.Value.Value;
+                break;
+            case (HtmlBooleanVariable a, HtmlBooleanVariable b):
+                b.Value.Value = a.Value.Value;
+                break;
+            case (HtmlTextVariable a, HtmlTextVariable b):
+                b.Value.Value = a.Value.Value;
+                break;
+            case (HtmlColorVariable a, HtmlColorVariable b):
+                b.Value.Value = a.Value.Value;
+                break;
+        }
+    }
+}

@@ -330,3 +330,335 @@ internal sealed class HtmlStyles
                 {
                     return i;
                 }
+            }
+        }
+
+        return text.Length - 1 < open ? open : text.Length - 1;
+    }
+
+    private static string RemoveNested(string body)
+    {
+        if (body.IndexOf('{') < 0)
+        {
+            return body;
+        }
+
+        var builder = new StringBuilder(body.Length);
+        int depth = 0;
+        foreach (char c in body)
+        {
+            if (c == '{')
+            {
+                depth++;
+            }
+            else if (c == '}')
+            {
+                if (depth > 0)
+                {
+                    depth--;
+                }
+            }
+            else if (depth == 0)
+            {
+                builder.Append(c);
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    internal static IEnumerable<string> SplitSelectorList(string prelude)
+    {
+        int depth = 0;
+        int start = 0;
+        for (int i = 0; i <= prelude.Length; i++)
+        {
+            char c = i < prelude.Length ? prelude[i] : ',';
+            if (c is '(' or '[')
+            {
+                depth++;
+            }
+            else if (c is ')' or ']')
+            {
+                if (depth > 0)
+                {
+                    depth--;
+                }
+            }
+            else if (c == ',' && depth == 0)
+            {
+                string part = prelude[start..i].Trim();
+                start = i + 1;
+                if (part.Length > 0)
+                {
+                    yield return part;
+                }
+            }
+        }
+    }
+
+    private sealed class Rule(Selector selector, int? value, bool important, int order)
+    {
+        public int? Value { get; } = value;
+
+        public bool Important { get; } = important;
+
+        public int Order { get; } = order;
+
+        public Specificity Specificity => selector.Specificity;
+
+        public bool Matches(HtmlElement element) => selector.Matches(element);
+    }
+
+    /// <summary>A selector of compounds (type, id, class, attribute) joined by descendant and child combinators.</summary>
+    private sealed class Selector
+    {
+        // A selector of more parts than this is not one a page is written with.
+        private const int MaxSelectorParts = 16;
+
+        private readonly List<(Compound Compound, char Combinator)> _parts;
+
+        private Selector(List<(Compound, char)> parts, Specificity specificity)
+        {
+            _parts = parts;
+            Specificity = specificity;
+        }
+
+        public Specificity Specificity { get; }
+
+        public static bool TryParse(string text, out Selector? selector)
+        {
+            selector = null;
+            var parts = new List<(Compound, char)>();
+            int ids = 0, classes = 0, types = 0;
+            int i = 0;
+            char combinator = ' ';
+            text = text.Trim();
+            while (i < text.Length)
+            {
+                while (i < text.Length && char.IsWhiteSpace(text[i]))
+                {
+                    i++;
+                }
+
+                if (i < text.Length && text[i] == '>')
+                {
+                    combinator = '>';
+                    i++;
+                    continue;
+                }
+
+                if (i >= text.Length)
+                {
+                    break;
+                }
+
+                if (parts.Count >= MaxSelectorParts
+                    || !Compound.TryParse(text, ref i, out Compound? compound, ref ids, ref classes, ref types) || compound is null)
+                {
+                    return false;
+                }
+
+                parts.Add((compound, combinator));
+                combinator = ' ';
+            }
+
+            if (parts.Count == 0)
+            {
+                return false;
+            }
+
+            selector = new Selector(parts, new Specificity(ids, classes, types));
+            return true;
+        }
+
+        public bool Matches(HtmlElement element) => MatchFrom(_parts.Count - 1, element, []);
+
+        // A part that failed at an element fails there again however it is reached, so each pair is looked at once: a selector of
+        // descendants over a deep tree is the number of parts times the depth, and not the depth to the power of the parts.
+        private bool MatchFrom(int index, HtmlElement element, HashSet<(int, HtmlElement)> failed)
+        {
+            if (failed.Contains((index, element)))
+            {
+                return false;
+            }
+
+            (Compound compound, char combinator) = _parts[index];
+            bool matched = compound.Matches(element) && (index == 0 || MatchAncestors(index, combinator, element, failed));
+            if (!matched)
+            {
+                failed.Add((index, element));
+            }
+
+            return matched;
+        }
+
+        // The combinator in front of a part joins it to the part before it.
+        private bool MatchAncestors(int index, char combinator, HtmlElement element, HashSet<(int, HtmlElement)> failed)
+        {
+            if (combinator == '>')
+            {
+                return element.Parent is { } parent && MatchFrom(index - 1, parent, failed);
+            }
+
+            for (HtmlElement? ancestor = element.Parent; ancestor != null; ancestor = ancestor.Parent)
+            {
+                if (MatchFrom(index - 1, ancestor, failed))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    private sealed class Compound
+    {
+        private string? _type;
+        private string? _id;
+        private readonly List<string> _classes = [];
+        private readonly List<(string Name, string? Value)> _attributes = [];
+
+        public static bool TryParse(
+            string text, ref int index, out Compound? compound, ref int ids, ref int classes, ref int types)
+        {
+            compound = null;
+            var result = new Compound();
+            int start = index;
+            while (index < text.Length && !char.IsWhiteSpace(text[index]) && text[index] != '>')
+            {
+                char c = text[index];
+                if (c == '*')
+                {
+                    index++;
+                }
+                else if (c == '#')
+                {
+                    string id = ReadIdentifier(text, ref index, index + 1);
+                    if (id.Length == 0)
+                    {
+                        return false;
+                    }
+
+                    result._id = id;
+                    ids++;
+                }
+                else if (c == '.')
+                {
+                    string name = ReadIdentifier(text, ref index, index + 1);
+                    if (name.Length == 0)
+                    {
+                        return false;
+                    }
+
+                    result._classes.Add(name);
+                    classes++;
+                }
+                else if (c == '[')
+                {
+                    int close = text.IndexOf(']', index);
+                    if (close < 0)
+                    {
+                        return false;
+                    }
+
+                    string inner = text[(index + 1)..close];
+                    int equals = inner.IndexOf('=');
+                    if (equals < 0)
+                    {
+                        result._attributes.Add((inner.Trim(), null));
+                    }
+                    else
+                    {
+                        // The operators other than = (~=, |=, ^=, $=, *=) are not read.
+                        if (equals > 0 && "~|^$*".Contains(inner[equals - 1]))
+                        {
+                            return false;
+                        }
+
+                        string value = inner[(equals + 1)..].Trim();
+                        if (value.Length >= 2 && value[0] is '"' or '\'' && value[^1] == value[0])
+                        {
+                            value = value[1..^1];
+                        }
+
+                        result._attributes.Add((inner[..equals].Trim(), value));
+                    }
+
+                    classes++;
+                    index = close + 1;
+                }
+                else if (char.IsAsciiLetter(c) || c is '_' or '-')
+                {
+                    string type = ReadIdentifier(text, ref index, index);
+                    result._type = type.ToLowerInvariant();
+                    types++;
+                }
+                else
+                {
+                    // A pseudo-class, a sibling combinator or anything else this does not read.
+                    return false;
+                }
+            }
+
+            if (index == start)
+            {
+                return false;
+            }
+
+            compound = result;
+            return true;
+        }
+
+        public bool Matches(HtmlElement element)
+        {
+            if (_type is not null && element.Name != _type)
+            {
+                return false;
+            }
+
+            if (_id is not null && element.GetValue("id") != _id)
+            {
+                return false;
+            }
+
+            if (_classes.Count > 0)
+            {
+                string[] present = (element.GetValue("class") ?? string.Empty).Split(
+                    [' ', '\t', '\r', '\n', '\f'], StringSplitOptions.RemoveEmptyEntries);
+                foreach (string required in _classes)
+                {
+                    if (Array.IndexOf(present, required) < 0)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            foreach ((string name, string? value) in _attributes)
+            {
+                string? actual = element.GetValue(name);
+                if (actual is null || (value is not null && !string.Equals(actual, value, StringComparison.Ordinal)))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static string ReadIdentifier(string text, ref int index, int from)
+        {
+            int i = from;
+            while (i < text.Length && (char.IsAsciiLetterOrDigit(text[i]) || text[i] is '_' or '-' || text[i] > 127))
+            {
+                i++;
+            }
+
+            string result = text[from..i];
+            index = i;
+            return result;
+        }
+    }
+}

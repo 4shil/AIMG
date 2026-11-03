@@ -315,3 +315,320 @@ internal sealed partial class HtmlVariableUsage
             if (HtmlStyles.ReadSelector(selector) is not { } matches)
             {
                 return null;
+            }
+
+            clips = [];
+            foreach (HtmlElement element in Candidates(subject))
+            {
+                string? clip = _clipOf[element];
+                if (clips.Contains(clip) || !matches(element))
+                {
+                    continue;
+                }
+
+                clips.Add(clip);
+                // Null is every clip, and there is nothing to add once each has matched.
+                if (clip is null || clips.Count == ClipIds.Count)
+                {
+                    break;
+                }
+            }
+
+            _matched.Add(selector, clips);
+            return clips;
+        }
+
+        // The elements that have what the last part of a selector asks of them: its id, or else its class, or else its name.
+        private IReadOnlyList<HtmlElement> Candidates(string subject)
+        {
+            string bare = AttributePartPattern().Replace(subject, string.Empty);
+            Match id = IdPartPattern().Match(bare);
+            Match @class = ClassPartPattern().Match(bare);
+            Match name = NamePartPattern().Match(bare);
+            string? part = id.Success ? id.Value : @class.Success ? @class.Value : name.Success ? name.Value.ToLowerInvariant() : null;
+            if (part is null)
+            {
+                return document.Elements;
+            }
+
+            _elementsByPart ??= IndexElements();
+            return _elementsByPart.TryGetValue(part, out List<HtmlElement>? elements) ? elements : [];
+        }
+
+        // By "#id", ".class" and name, as a selector writes them.
+        private Dictionary<string, List<HtmlElement>> IndexElements()
+        {
+            var index = new Dictionary<string, List<HtmlElement>>(StringComparer.Ordinal);
+            foreach (HtmlElement element in document.Elements)
+            {
+                Add(element.Name, element);
+                if (element.GetValue("id") is { Length: > 0 } id)
+                {
+                    Add($"#{id}", element);
+                }
+
+                if (element.GetValue("class") is { } classes)
+                {
+                    foreach (string name in classes.Split([' ', '\t', '\r', '\n', '\f'], StringSplitOptions.RemoveEmptyEntries).Distinct())
+                    {
+                        Add($".{name}", element);
+                    }
+                }
+            }
+
+            return index;
+
+            void Add(string part, HtmlElement element)
+            {
+                if (!index.TryGetValue(part, out List<HtmlElement>? elements))
+                {
+                    index.Add(part, elements = []);
+                }
+
+                elements.Add(element);
+            }
+        }
+
+        private IEnumerable<string> ReferencedIds(string text)
+        {
+            if (!text.Contains("var(", StringComparison.OrdinalIgnoreCase))
+            {
+                yield break;
+            }
+
+            foreach (Match match in ReferencePattern().Matches(text))
+            {
+                string id = match.Groups["id"].Value;
+                if (ids.Contains(id))
+                {
+                    yield return id;
+                }
+            }
+        }
+
+        // A null clip is every clip and the page.
+        private void Tie(string id, string? clip)
+        {
+            if (!Ties.TryGetValue(id, out HashSet<string>? clips))
+            {
+                Ties[id] = clips = new HashSet<string>(StringComparer.Ordinal);
+            }
+
+            if (clip is null)
+            {
+                clips.UnionWith(ClipIds);
+            }
+            else
+            {
+                clips.Add(clip);
+            }
+        }
+
+        // The selectors of a rule in rules of the parents, or null when they are more or longer than are read.
+        private List<string>? Nest(IReadOnlyList<string>? parents, List<string> selectors)
+        {
+            if (parents is null)
+            {
+                return selectors.Count <= MaxSelectors && selectors.TrueForAll(selector => selector.Length <= MaxSelectorLength)
+                    ? selectors
+                    : null;
+            }
+
+            var nested = new List<string>();
+            foreach (string parent in parents)
+            {
+                foreach (string selector in selectors)
+                {
+                    // The length is worked out before the text is made: each & takes the whole parent, so nesting multiplies it.
+                    int ampersands = selector.AsSpan().Count('&');
+                    long length = ampersands == 0
+                        ? parent.Length + 1L + selector.Length
+                        : selector.Length + (ampersands * (parent.Length - 1L));
+                    if (nested.Count == MaxSelectors || length > MaxSelectorLength)
+                    {
+                        return null;
+                    }
+
+                    nested.Add(ampersands == 0 ? $"{parent} {selector}" : selector.Replace("&", parent));
+                }
+            }
+
+            return nested;
+        }
+
+        // The ';' or '{' that ends what starts at from, outside quotes and parentheses; the length of the text when there is none.
+        private static int FindStatementEnd(string css, int from)
+        {
+            int parentheses = 0;
+            char quote = '\0';
+            for (int i = from; i < css.Length; i++)
+            {
+                char c = css[i];
+                if (c == '\\')
+                {
+                    i++;
+                }
+                else if (quote != '\0')
+                {
+                    quote = c == quote ? '\0' : quote;
+                }
+                else if (c is '"' or '\'')
+                {
+                    quote = c;
+                }
+                else if (c == '(')
+                {
+                    parentheses++;
+                }
+                else if (c == ')' && parentheses > 0)
+                {
+                    parentheses--;
+                }
+                else if (parentheses == 0 && c is ';' or '{')
+                {
+                    return i;
+                }
+            }
+
+            return css.Length;
+        }
+
+        // The selector without what the selector matcher does not read, which can only widen what it matches: pseudo-classes and
+        // pseudo-elements, the siblings in front of it, the operators of attribute selectors, and what it asks of html and body,
+        // which hold everything. Its last part comes with it. Null when it is for html or body itself, which every clip inherits
+        // from, or is not read at all.
+        private static (string Selector, string Subject)? Loosen(string selector)
+        {
+            if (selector.Contains('\\'))
+            {
+                return null;
+            }
+
+            string text = AttributeConditionPattern().Replace(selector, "[${name}]");
+            var compounds = new List<(char Combinator, string Compound, bool HoldsAll)>();
+            var compound = new StringBuilder();
+            char combinator = ' ';
+            char quote = '\0';
+            int depth = 0;
+            bool present = false;
+            bool root = false;
+            for (int i = 0; i <= text.Length; i++)
+            {
+                char c = i < text.Length ? text[i] : ' ';
+                if (quote != '\0' && i < text.Length)
+                {
+                    compound.Append(c);
+                    quote = c == quote ? '\0' : quote;
+                    continue;
+                }
+
+                if (depth == 0 && c == ':')
+                {
+                    // A pseudo-class or a pseudo-element, with its argument.
+                    int name = i;
+                    while (name < text.Length && text[name] == ':')
+                    {
+                        name++;
+                    }
+
+                    int end = name;
+                    while (end < text.Length && (char.IsAsciiLetterOrDigit(text[end]) || text[end] == '-'))
+                    {
+                        end++;
+                    }
+
+                    root |= text[name..end].Equals("root", StringComparison.OrdinalIgnoreCase);
+                    i = SkipArgument(text, end) - 1;
+                    present = true;
+                    continue;
+                }
+
+                if (depth == 0 && (char.IsWhiteSpace(c) || c is '>' or '+' or '~'))
+                {
+                    if (present)
+                    {
+                        string read = compound.Length == 0 ? "*" : compound.ToString();
+                        compounds.Add((combinator, read, root || IsHtmlOrBody(read)));
+                        compound.Clear();
+                        combinator = ' ';
+                        present = false;
+                        root = false;
+                    }
+
+                    if (c is '>' or '+' or '~')
+                    {
+                        combinator = c;
+                    }
+
+                    continue;
+                }
+
+                quote = c is '"' or '\'' ? c : quote;
+                depth += c is '[' or '(' ? 1 : c is ']' or ')' ? -1 : 0;
+                compound.Append(c);
+                present = true;
+            }
+
+            if (compounds.Count == 0 || compounds[^1].HoldsAll)
+            {
+                return null;
+            }
+
+            // What is in front of a sibling combinator is not asked for.
+            int from = Math.Max(0, compounds.FindLastIndex(c => c.Combinator is '+' or '~'));
+            var loose = new StringBuilder();
+            foreach ((char joinedBy, string read, bool holdsAll) in compounds.Skip(from))
+            {
+                if (holdsAll)
+                {
+                    continue;
+                }
+
+                if (loose.Length > 0)
+                {
+                    loose.Append(joinedBy == '>' ? " > " : " ");
+                }
+
+                loose.Append(read);
+            }
+
+            return (loose.ToString(), compounds[^1].Compound);
+        }
+
+        private static bool IsHtmlOrBody(string compound)
+        {
+            int end = 0;
+            while (end < compound.Length && (char.IsAsciiLetterOrDigit(compound[end]) || compound[end] is '-' or '_'))
+            {
+                end++;
+            }
+
+            ReadOnlySpan<char> type = compound.AsSpan(0, end);
+            return type.Equals("html", StringComparison.OrdinalIgnoreCase) || type.Equals("body", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // The end of the parenthesized argument that starts at from, or from itself when there is none.
+        private static int SkipArgument(string text, int from)
+        {
+            if (from >= text.Length || text[from] != '(')
+            {
+                return from;
+            }
+
+            int depth = 0;
+            for (int i = from; i < text.Length; i++)
+            {
+                if (text[i] == '(')
+                {
+                    depth++;
+                }
+                else if (text[i] == ')' && --depth == 0)
+                {
+                    return i + 1;
+                }
+            }
+
+            return text.Length;
+        }
+    }
+}

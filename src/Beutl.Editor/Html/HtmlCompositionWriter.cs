@@ -347,3 +347,353 @@ internal static class HtmlCompositionWriter
 
     private static Dictionary<string, HtmlElement> FindClipElements(HtmlDocument document, HtmlElement? root)
     {
+        var elements = new Dictionary<string, HtmlElement>(StringComparer.Ordinal);
+        foreach (HtmlElement element in document.Elements)
+        {
+            if (HtmlCompositionReader.IsClipCandidate(element, root))
+            {
+                elements.TryAdd(element.GetValue("id")!, element);
+            }
+        }
+
+        return elements;
+    }
+
+    /// <summary>The text of a number of seconds: at most six places, with no zeros at the end.</summary>
+    public static string FormatSeconds(double seconds)
+    {
+        double rounded = Math.Round(seconds, 6, MidpointRounding.AwayFromZero);
+        if (rounded == 0)
+        {
+            return "0";
+        }
+
+        return rounded.ToString("0.######", CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>The text of a start that follows another clip: the id alone, or the id and the seconds after or before its end.</summary>
+    public static string FormatReference(string referenceId, double offset)
+    {
+        double rounded = Math.Round(offset, 6, MidpointRounding.AwayFromZero);
+        return rounded == 0
+            ? referenceId
+            : $"{referenceId} {(rounded < 0 ? '-' : '+')} {FormatSeconds(Math.Abs(rounded))}";
+    }
+
+    private static bool SameSeconds(double a, double b) => Math.Abs(a - b) <= Tolerance;
+
+    /// <summary>The text of an attribute that holds <paramref name="text"/>, for the quote the attribute has.</summary>
+    internal static string EncodeForAttribute(string text, char quote)
+    {
+        string encoded = text.Replace("&", "&amp;", StringComparison.Ordinal);
+        return quote switch
+        {
+            '"' => encoded.Replace("\"", "&quot;", StringComparison.Ordinal),
+            '\'' => encoded.Replace("'", "&#39;", StringComparison.Ordinal),
+            // A value without quotes is quoted by whoever writes it, when what it holds needs them (see PatchSet.ReplaceInValue).
+            _ => encoded,
+        };
+    }
+
+    /// <summary>
+    /// Sets the <c>default</c> of variables declared in <c>data-composition-variables</c>, by their ids; a variable that is not declared
+    /// is reported and left alone.
+    /// </summary>
+    /// <param name="html">The text of the file.</param>
+    /// <param name="defaults">The new defaults, by id, as JSON values.</param>
+    public static HtmlWriteResult SetVariableDefaults(string html, IReadOnlyDictionary<string, JsonElement> defaults)
+    {
+        ArgumentNullException.ThrowIfNull(html);
+        ArgumentNullException.ThrowIfNull(defaults);
+        HtmlDocument document = HtmlDocument.Parse(html);
+        var patches = new PatchSet(html);
+        var problems = new List<string>();
+        var pending = new HashSet<string>(defaults.Keys, StringComparer.Ordinal);
+
+        foreach (HtmlElement element in document.Elements)
+        {
+            if (pending.Count == 0)
+            {
+                break;
+            }
+
+            HtmlAttribute? attribute = element.Find("data-composition-variables");
+            if (attribute is null || !attribute.HasValue || element.IsInert)
+            {
+                continue;
+            }
+
+            string raw = html.Substring(attribute.ValueStart, attribute.ValueEnd - attribute.ValueStart);
+            var decoded = DecodedText.Create(raw);
+            foreach (JsonDeclaration declaration in ReadDeclarations(decoded.Text))
+            {
+                if (!pending.Remove(declaration.Id))
+                {
+                    // Another attribute declared it first, or it is not asked for.
+                    continue;
+                }
+
+                string json = JsonSerializer.Serialize(defaults[declaration.Id], s_readable);
+                if (declaration.DefaultStart >= 0)
+                {
+                    patches.ReplaceInValue(
+                        attribute,
+                        attribute.ValueStart + decoded.RawIndex(declaration.DefaultStart),
+                        attribute.ValueStart + decoded.RawIndex(declaration.DefaultEnd),
+                        json);
+                }
+                else
+                {
+                    // Before the brace that closes the declaration: a comma if it has members, and the member.
+                    string member = (declaration.HasMembers ? ", " : string.Empty) + "\"default\": " + json;
+                    int insertAt = attribute.ValueStart + decoded.RawIndex(declaration.ClosingBrace);
+                    patches.ReplaceInValue(attribute, insertAt, insertAt, member);
+                }
+            }
+        }
+
+        foreach (string id in pending)
+        {
+            problems.Add($"The composition declares no variable '{id}'.");
+        }
+
+        return new HtmlWriteResult(patches.Apply(), problems);
+    }
+
+    // One object of the array of a data-composition-variables, with where its default is in the text of the attribute.
+    private sealed record JsonDeclaration(string Id, int DefaultStart, int DefaultEnd, int ClosingBrace, bool HasMembers);
+
+    private static List<JsonDeclaration> ReadDeclarations(string json)
+    {
+        var found = new List<JsonDeclaration>();
+        byte[] bytes = Encoding.UTF8.GetBytes(json);
+        // Byte offsets of the reader are turned into the character offsets of the text, through the characters before each.
+        int CharOffset(long byteOffset) => Encoding.UTF8.GetCharCount(bytes, 0, (int)byteOffset);
+        try
+        {
+            var reader = new Utf8JsonReader(bytes, new JsonReaderOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartArray)
+            {
+                return found;
+            }
+
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+            {
+                if (reader.TokenType != JsonTokenType.StartObject)
+                {
+                    reader.Skip();
+                    continue;
+                }
+
+                string? id = null;
+                int defaultStart = -1, defaultEnd = -1;
+                bool hasMembers = false;
+                while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+                {
+                    // A property name; its value follows.
+                    string name = reader.GetString() ?? string.Empty;
+                    hasMembers = true;
+                    reader.Read();
+                    long valueStart = reader.TokenStartIndex;
+                    if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                    {
+                        reader.Skip();
+                    }
+
+                    long valueEnd = reader.BytesConsumed;
+                    if (name == "id" && reader.TokenType == JsonTokenType.String)
+                    {
+                        id = reader.GetString();
+                    }
+                    else if (name == "default")
+                    {
+                        defaultStart = CharOffset(valueStart);
+                        defaultEnd = CharOffset(valueEnd);
+                    }
+                }
+
+                // The object ended: its closing brace is the byte just before what the reader has consumed.
+                if (id is { Length: > 0 })
+                {
+                    found.Add(new JsonDeclaration(id, defaultStart, defaultEnd, CharOffset(reader.BytesConsumed - 1), hasMembers));
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // An attribute that is not JSON declares nothing, as the reader of declarations takes it.
+        }
+
+        return found;
+    }
+
+    // The text of an attribute with its character references decoded, and where each character of it came from.
+    private sealed class DecodedText
+    {
+        private readonly List<int> _rawIndexes;
+
+        private DecodedText(string text, List<int> rawIndexes)
+        {
+            Text = text;
+            _rawIndexes = rawIndexes;
+        }
+
+        public string Text { get; }
+
+        /// <summary>The place in the raw text of the character at <paramref name="decodedIndex"/>, or the end of it past the last.</summary>
+        public int RawIndex(int decodedIndex) => _rawIndexes[Math.Min(decodedIndex, _rawIndexes.Count - 1)];
+
+        public static DecodedText Create(string raw)
+        {
+            var text = new StringBuilder(raw.Length);
+            var indexes = new List<int>(raw.Length + 1);
+            int i = 0;
+            while (i < raw.Length)
+            {
+                if (raw[i] == '&' && TryReadReference(raw, i, out char decoded, out int length))
+                {
+                    text.Append(decoded);
+                    indexes.Add(i);
+                    i += length;
+                    continue;
+                }
+
+                text.Append(raw[i]);
+                indexes.Add(i);
+                i++;
+            }
+
+            // One past the last character, for a position at the very end.
+            indexes.Add(raw.Length);
+            return new DecodedText(text.ToString(), indexes);
+        }
+
+        private static bool TryReadReference(string raw, int start, out char decoded, out int length)
+        {
+            decoded = default;
+            length = 0;
+            int end = raw.IndexOf(';', start);
+            if (end < 0 || end - start > 10)
+            {
+                return false;
+            }
+
+            string name = raw.Substring(start + 1, end - start - 1);
+            switch (name)
+            {
+                case "quot": decoded = '"'; break;
+                case "amp": decoded = '&'; break;
+                case "lt": decoded = '<'; break;
+                case "gt": decoded = '>'; break;
+                case "apos": decoded = '\''; break;
+                default:
+                    if (name.Length > 1 && name[0] == '#'
+                        && (name[1] is 'x' or 'X'
+                            ? int.TryParse(name.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int hex) && hex is > 0 and < 0xFFFF && (decoded = (char)hex) != 0
+                            : int.TryParse(name.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out int number) && number is > 0 and < 0xFFFF && (decoded = (char)number) != 0))
+                    {
+                        break;
+                    }
+
+                    return false;
+            }
+
+            length = end - start + 1;
+            return true;
+        }
+    }
+
+    // The replacements to make in a text, which are made together so that the places of all of them are those of the original.
+    private sealed class PatchSet(string text)
+    {
+        private readonly List<(int Start, int End, string Text)> _patches = [];
+
+        public void Replace(int start, int end, string replacement)
+        {
+            if (!(start == end && replacement.Length == 0))
+            {
+                _patches.Add((start, end, replacement));
+            }
+        }
+
+        /// <summary>Sets the value of an attribute: replaces the one it has, or adds it at the end of the tag.</summary>
+        public void SetAttribute(HtmlElement element, string name, string value)
+        {
+            if (element.Find(name) is { } attribute)
+            {
+                ReplaceAttribute(attribute, name, value);
+                return;
+            }
+
+            int at = element.Attributes.Count > 0 ? element.Attributes[^1].End : element.NameEnd;
+            Replace(at, at, $" {name}=\"{EncodeForAttribute(value, '"')}\"");
+        }
+
+        public void ReplaceAttribute(HtmlAttribute attribute, string name, string value)
+        {
+            if (attribute.HasValue)
+            {
+                ReplaceInValue(attribute, attribute.ValueStart, attribute.ValueEnd, value);
+            }
+            else
+            {
+                // An attribute that had no value: the name stays, and gets one.
+                Replace(attribute.End, attribute.End, $"=\"{EncodeForAttribute(value, '"')}\"");
+            }
+        }
+
+        /// <summary>
+        /// Replaces a part of the value of an attribute with <paramref name="replacement"/>, which is text, and is written for the quote that
+        /// the attribute has. A value that has no quotes and is not one any longer (it holds a space, a quote or another character that
+        /// ends it) gets quotes around the whole of it.
+        /// </summary>
+        /// <param name="attribute">The attribute, which has a value.</param>
+        /// <param name="start">Where the part starts, in the text of the file.</param>
+        /// <param name="end">Where the part ends, in the text of the file.</param>
+        /// <param name="replacement">The text that takes its place.</param>
+        public void ReplaceInValue(HtmlAttribute attribute, int start, int end, string replacement)
+        {
+            if (attribute.Quote is '"' or '\'')
+            {
+                Replace(start, end, EncodeForAttribute(replacement, attribute.Quote));
+                return;
+            }
+
+            string raw = text.Substring(attribute.ValueStart, attribute.ValueEnd - attribute.ValueStart);
+            string merged = string.Concat(
+                raw.AsSpan(0, start - attribute.ValueStart), EncodeForAttribute(replacement, '"'), raw.AsSpan(end - attribute.ValueStart));
+            Replace(attribute.ValueStart, attribute.ValueEnd, NeedsQuotes(merged) ? "\"" + merged + "\"" : merged);
+        }
+
+        // What an attribute value may not hold when it has no quotes, and that it may not be empty.
+        private static bool NeedsQuotes(string value)
+            => value.Length == 0 || value.AsSpan().IndexOfAny(" \t\r\n\f\"'=<>`") >= 0;
+
+        public string Apply()
+        {
+            if (_patches.Count == 0)
+            {
+                return text;
+            }
+
+            // Insertions at one place go in the order they were made; the rest from the end, so that places stay good.
+            var ordered = _patches.Select((p, index) => (p.Start, p.End, p.Text, Index: index))
+                .OrderByDescending(p => p.Start).ThenByDescending(p => p.Index).ToList();
+            var builder = new StringBuilder(text);
+            int floor = int.MaxValue;
+            foreach ((int start, int end, string replacement, _) in ordered)
+            {
+                if (end > floor)
+                {
+                    throw new InvalidOperationException("Two changes to the same part of the text.");
+                }
+
+                builder.Remove(start, end - start);
+                builder.Insert(start, replacement);
+                floor = start;
+            }
+
+            return builder.ToString();
+        }
+    }
+}
