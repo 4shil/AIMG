@@ -341,3 +341,346 @@ public class ContextCommandManager : IBeutlApiResource
 
 internal sealed class ContextCommandSettingsStore : IBeutlApiResource
 {
+    private const string KeymapFileName = "keymap.json";
+
+    // The platforms whose gestures settings sync carries: the ones Restore reads.
+    internal static readonly OSPlatform[] SyncedPlatforms = [OSPlatform.Windows, OSPlatform.Linux, OSPlatform.OSX];
+
+    private readonly ILogger _logger = Log.CreateLogger<ContextCommandSettingsStore>();
+    // Null when nothing is written to disk.
+    private readonly string? _filePath;
+    // Whether _json was read from the file. A save then changes the file as it is by then (#5235), and otherwise
+    // replaces it with _json.
+    private readonly bool _readFromFile;
+    private JsonObject _json = [];
+
+    public ContextCommandSettingsStore()
+        : this(Path.Combine(Helper.AppRoot, KeymapFileName))
+    {
+    }
+
+    // Reads and writes the keymap.json at filePath, such as one in a test's home.
+    internal ContextCommandSettingsStore(string filePath)
+    {
+        _filePath = filePath;
+        _readFromFile = true;
+        RestoreAll();
+        if (MigrateLegacyKeys(_json))
+            SaveAll(static content => content);
+    }
+
+    // Test seam: start from the given JSON and optionally skip writing keymap.json to disk.
+    internal ContextCommandSettingsStore(JsonObject json, bool persist)
+    {
+        _json = json;
+        _filePath = persist ? Path.Combine(Helper.AppRoot, KeymapFileName) : null;
+        if (MigrateLegacyKeys(_json))
+            SaveAll(static content => content);
+    }
+
+    /// <summary>
+    /// Raised after <see cref="Save"/> or <see cref="Clear"/> changed the saved gestures, on the thread that called it,
+    /// so that settings sync can record the edit.
+    /// </summary>
+    internal event EventHandler? OverridesChanged;
+
+    // Moves gestures saved before command ids to the ids, where saved ones win, and drops removed commands' gestures.
+    private static bool MigrateLegacyKeys(JsonObject json)
+    {
+        bool migrated = false;
+        foreach ((string platform, JsonNode? node) in json)
+        {
+            if (ToSyncedPlatform(platform) is null || node is not JsonObject commands)
+                continue;
+
+            foreach ((string legacyKey, string id) in ContextCommandLegacyKeys.Ids)
+            {
+                if (!commands.TryGetPropertyValue(legacyKey, out JsonNode? gestures))
+                    continue;
+
+                commands.Remove(legacyKey);
+                commands.TryAdd(id, gestures);
+                migrated = true;
+            }
+
+            foreach (string removed in ContextCommandLegacyKeys.Removed)
+                migrated |= commands.Remove(removed);
+        }
+
+        return migrated;
+    }
+
+    public void Save(string name, IReadOnlyList<KeyGesture?> gestures, OSPlatform os)
+    {
+        SetGestures(_json, name, gestures, os);
+
+        SaveAll(content =>
+        {
+            SetGestures(content, name, gestures, os);
+            return content;
+        });
+        OverridesChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private static void SetGestures(JsonObject json, string name, IReadOnlyList<KeyGesture?> gestures, OSPlatform os)
+    {
+        string platform = os.ToString();
+        if (!json.TryGetPropertyValue(platform, out var node)
+            || node is not JsonObject obj)
+        {
+            obj = new JsonObject();
+            json[platform] = obj;
+        }
+
+        var array = new JsonArray();
+        foreach (KeyGesture? gesture in gestures)
+        {
+            array.Add((JsonNode?)gesture?.ToString());
+        }
+
+        obj[name] = array;
+    }
+
+    /// <summary>Removes the saved gestures for a command on one platform so its defaults apply again.</summary>
+    public bool Clear(string name, OSPlatform os)
+    {
+        // Older files may spell a platform differently from OSPlatform.ToString().
+        var saved = PlatformSections(_json, os).Where(section => section.ContainsKey(name))
+            .Select(section => (Section: section, Gestures: section[name])).ToArray();
+        if (saved.Length == 0) return false;
+
+        foreach (var (section, _) in saved)
+            section.Remove(name);
+
+        try
+        {
+            SaveAll(content =>
+            {
+                foreach (JsonObject section in PlatformSections(content, os))
+                    section.Remove(name);
+
+                return content;
+            });
+        }
+        catch
+        {
+            foreach (var (section, gestures) in saved)
+                section[name] = gestures;
+            throw;
+        }
+
+        OverridesChanged?.Invoke(this, EventArgs.Empty);
+        return true;
+    }
+
+    /// <summary>
+    /// The saved gestures of the synced platforms, keyed by <c>"&lt;Platform&gt;/&lt;commandId&gt;"</c> with the platform
+    /// spelled as <see cref="OSPlatform.ToString"/>. Each value is the gesture array keymap.json stores, a cleared slot
+    /// being null; an entry older files wrote as one gesture becomes an array of it. Where an older file spells one
+    /// platform twice, the later section wins, as in <see cref="Restore"/>.
+    /// </summary>
+    internal Dictionary<string, JsonArray> GetSyncedOverrides()
+    {
+        var overrides = new Dictionary<string, JsonArray>(StringComparer.Ordinal);
+        foreach ((string key, JsonNode? node) in _json)
+        {
+            if (node is not JsonObject commands || ToSyncedPlatform(key) is not { } platform)
+                continue;
+
+            foreach ((string command, JsonNode? gestures) in commands)
+            {
+                JsonArray array;
+                if (gestures is JsonArray saved)
+                {
+                    array = (JsonArray)saved.DeepClone();
+                }
+                else
+                {
+                    array = [];
+                    array.Add(gestures?.DeepClone());
+                }
+
+                overrides[SyncKey(platform, command)] = array;
+            }
+        }
+
+        return overrides;
+    }
+
+    /// <summary>
+    /// Replaces the saved gestures of the synced platforms with <paramref name="overrides"/>, keyed as
+    /// <see cref="GetSyncedOverrides"/> returns them, and saves keymap.json. Other platforms' gestures stay. It raises no
+    /// <see cref="OverridesChanged"/>: settings sync calls it to apply another environment's gestures, which is no edit
+    /// made here.
+    /// </summary>
+    internal void ReplaceSyncedOverrides(IReadOnlyDictionary<string, JsonArray> overrides)
+    {
+        JsonObject previous = _json;
+        _json = WithSyncedOverrides(_json, overrides);
+        try
+        {
+            SaveAll(content => WithSyncedOverrides(content, overrides));
+        }
+        catch
+        {
+            _json = previous;
+            throw;
+        }
+    }
+
+    // A keymap that has the overrides for the synced platforms' sections, and every other entry of source.
+    private static JsonObject WithSyncedOverrides(JsonObject source, IReadOnlyDictionary<string, JsonArray> overrides)
+    {
+        var json = new JsonObject();
+        foreach ((string key, JsonNode? node) in source)
+        {
+            if (ToSyncedPlatform(key) is null)
+                json[key] = node?.DeepClone();
+        }
+
+        foreach ((string key, JsonArray gestures) in overrides.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+        {
+            if (!TryParseSyncKey(key, out OSPlatform platform, out string? command))
+                continue;
+
+            string section = platform.ToString();
+            if (json[section] is not JsonObject commands)
+                json[section] = commands = [];
+
+            commands[command] = gestures.DeepClone();
+        }
+
+        return json;
+    }
+
+    internal static string SyncKey(OSPlatform platform, string command) => $"{platform}/{command}";
+
+    // The platform part is read in any case, like the sections of older files; a command id may itself hold a slash.
+    internal static bool TryParseSyncKey(
+        string key, out OSPlatform platform, [NotNullWhen(true)] out string? command)
+    {
+        int slash = key.IndexOf('/');
+        if (slash > 0 && slash < key.Length - 1 && ToSyncedPlatform(key[..slash]) is { } parsed)
+        {
+            platform = parsed;
+            command = key[(slash + 1)..];
+            return true;
+        }
+
+        platform = default;
+        command = null;
+        return false;
+    }
+
+    private static OSPlatform? ToSyncedPlatform(string key)
+    {
+        foreach (OSPlatform platform in SyncedPlatforms)
+        {
+            if (string.Equals(platform.ToString(), key, StringComparison.OrdinalIgnoreCase))
+                return platform;
+        }
+
+        return null;
+    }
+
+    internal bool Contains(string name, OSPlatform os)
+        => PlatformSections(_json, os).Any(section => section.ContainsKey(name));
+
+    private static IEnumerable<JsonObject> PlatformSections(JsonObject json, OSPlatform os)
+        => json.Where(pair => string.Equals(pair.Key, os.ToString(), StringComparison.OrdinalIgnoreCase))
+            .Select(pair => pair.Value).OfType<JsonObject>();
+
+    /// <summary>
+    /// The persisted per-platform gesture lists for a command, slot order preserved. A null
+    /// element is an explicitly cleared binding (distinct from an absent command, which keeps
+    /// its defaults). Entries written before multi-gesture support — a plain string or null
+    /// instead of an array — are read as a single-element list.
+    /// </summary>
+    public IEnumerable<(OSPlatform Platform, IReadOnlyList<KeyGesture?> Gestures)> Restore(string name)
+    {
+        foreach (var (key, node) in _json)
+        {
+            if (ToSyncedPlatform(key) is null) continue;
+            if (node is not JsonObject obj || !obj.TryGetPropertyValue(name, out JsonNode? value)) continue;
+
+            List<KeyGesture?> gestures = value is JsonArray array
+                ? array.Select(ParseGesture).ToList()
+                : [ParseGesture(value)];
+
+            yield return (OSPlatform.Create(key), gestures);
+        }
+    }
+
+    // A gesture that no longer parses is treated as cleared rather than skipped, so the
+    // slots after it keep their positions.
+    private KeyGesture? ParseGesture(JsonNode? node)
+    {
+        if (node is not JsonValue value
+            || !value.TryGetValue(out string? text)
+            || string.IsNullOrEmpty(text))
+        {
+            return null;
+        }
+
+        try
+        {
+            return KeyGesture.Parse(text);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to parse key gesture: {KeyGesture}", text);
+            return null;
+        }
+    }
+
+    // Writes the keymap after an edit of _json. The edit is made again here, to the content the file has by then.
+    private void SaveAll(Func<JsonObject, JsonObject> edit)
+    {
+        if (_filePath is not { } fileName) return;
+
+        if (_readFromFile)
+        {
+            // Another Beutl instance on this home has a store on the same file (#5235). Held from the read of the
+            // file to its replacement, so that the other's save cannot fall between the two and be lost.
+            using FileStream? fileLock = ConfigurationFileLock.TryAcquire(fileName);
+
+            // The other instance may have saved other shortcuts since this one read the file, so only this edit
+            // changes the file. Its shortcuts are not taken into _json: what this instance shows stays as it is.
+            (EditCurrent(fileName, edit) ?? _json).JsonSave(fileName);
+        }
+        else
+        {
+            _json.JsonSave(fileName);
+        }
+
+        _logger.LogInformation("Saved keymap to {FileName}", fileName);
+    }
+
+    // The keymap the file holds now, with the edit made to it. Null when there is no file or it cannot be read as a
+    // keymap, and the save then writes _json.
+    private static JsonObject? EditCurrent(string fileName, Func<JsonObject, JsonObject> edit)
+    {
+        if (JsonObjectFile.TryRead(fileName) is not { } current)
+            return null;
+
+        try
+        {
+            // As the constructor reads a file, so that the edit finds each command under its id.
+            MigrateLegacyKeys(current);
+            return edit(current);
+        }
+        catch (ArgumentException)
+        {
+            // A section reads its commands on first use, which throws for a repeated key.
+            return null;
+        }
+    }
+
+    private void RestoreAll()
+    {
+        if (_filePath is { } fileName && JsonHelper.JsonRestore(fileName) is JsonObject obj)
+        {
+            _json = obj;
+        }
+    }
+}

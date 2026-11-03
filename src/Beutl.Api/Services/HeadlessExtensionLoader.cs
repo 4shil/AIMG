@@ -264,3 +264,270 @@ internal sealed class HeadlessExtensionLoader : IAsyncDisposable
         {
             bool isExtension;
             try
+            {
+                isExtension = type.IsVisible
+                              && !type.IsAbstract
+                              && (type.IsAssignableTo(typeof(McpToolExtension)) || type.IsAssignableTo(typeof(RuntimeComponentExtension)))
+                              && type.GetCustomAttribute<ExportAttribute>() is not null;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Skipping type {Type} of package {PackageId}: it could not be inspected.", type.FullName, package.Name);
+                continue;
+            }
+
+            if (isExtension)
+                yield return type;
+        }
+    }
+
+    // The concrete drawables, effects and other engine types of the package are its library items, as the editor's
+    // LibraryService lists them when its extensions load. The host does not run the extensions' Load, so it registers
+    // these types itself, and get_schema describes them as it does the built-in types.
+    private void RegisterLibraryItems(LocalPackage package, Assembly[] assemblies)
+    {
+        var items = new List<LibraryItem>();
+        foreach (Assembly assembly in assemblies)
+        {
+            foreach (Type type in FindLibraryTypes(assembly, package))
+            {
+                foreach (string format in FindLibraryFormats(type))
+                {
+                    items.Add(new SingleTypeLibraryItem(format, type, type.Name));
+                }
+            }
+        }
+
+        if (items.Count == 0)
+            return;
+
+        try
+        {
+            _library.RegisterItems(items);
+            _logger.LogInformation(
+                "Registered {Count} library item(s) of package {PackageId}.", items.Count, package.Name);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex, "Skipping the library items of package {PackageId}: they could not be registered here.", package.Name);
+        }
+    }
+
+    // A type whose assembly could not load, or that needs what this host lacks, is skipped while the rest of the
+    // assembly is still inspected.
+    private IEnumerable<Type> FindLibraryTypes(Assembly assembly, LocalPackage package)
+    {
+        Type[] types;
+        try
+        {
+            types = assembly.GetTypes();
+        }
+        catch (ReflectionTypeLoadException ex)
+        {
+            types = [.. ex.Types.OfType<Type>()];
+        }
+
+        foreach (Type type in types)
+        {
+            bool isLibraryType;
+            try
+            {
+                isLibraryType = type.IsVisible
+                                && type.IsClass
+                                && !type.IsAbstract
+                                && !type.ContainsGenericParameters
+                                && type.GetConstructor(Type.EmptyTypes) is not null
+                                && FindLibraryFormats(type).Length > 0;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                _logger.LogWarning(
+                    ex, "Skipping type {Type} of package {PackageId}: it could not be inspected as a library item.",
+                    type.FullName, package.Name);
+                continue;
+            }
+
+            if (isLibraryType)
+                yield return type;
+        }
+    }
+
+    // The library formats the editor's LibraryServiceExtensions bind a type of this base to.
+    private static string[] FindLibraryFormats(Type type)
+    {
+        if (typeof(Drawable).IsAssignableFrom(type))
+            return [KnownLibraryItemFormats.Drawable, KnownLibraryItemFormats.EngineObject];
+        if (typeof(Sound).IsAssignableFrom(type))
+            return [KnownLibraryItemFormats.Sound, KnownLibraryItemFormats.EngineObject];
+        if (typeof(FilterEffect).IsAssignableFrom(type))
+            return [KnownLibraryItemFormats.FilterEffect];
+        if (typeof(AudioEffect).IsAssignableFrom(type))
+            return [KnownLibraryItemFormats.AudioEffect];
+        if (typeof(Transform).IsAssignableFrom(type))
+            return [KnownLibraryItemFormats.Transform];
+        if (typeof(Brush).IsAssignableFrom(type))
+            return [KnownLibraryItemFormats.Brush];
+        if (typeof(Geometry).IsAssignableFrom(type))
+            return [KnownLibraryItemFormats.Geometry];
+        if (typeof(ClipTransition).IsAssignableFrom(type))
+            return [KnownLibraryItemFormats.ClipTransition];
+        if (typeof(Easing).IsAssignableFrom(type))
+            return [KnownLibraryItemFormats.Easing];
+        if (typeof(Pen).IsAssignableFrom(type))
+            return [KnownLibraryItemFormats.Pen];
+        if (typeof(EngineObject).IsAssignableFrom(type))
+            return [KnownLibraryItemFormats.EngineObject];
+        return [];
+    }
+
+    private Extension? TryCreate(Type type, LocalPackage package)
+    {
+        Extension? extension = null;
+        var loadStarted = false;
+        try
+        {
+            extension = (Extension)Activator.CreateInstance(type)!;
+            SetUpSettings(extension);
+            loadStarted = true;
+            extension.Load(_context);
+            return extension;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Skipping extension {Type} of package {PackageId}: it could not be loaded here.", type.FullName, package.Name);
+            if (extension is not null)
+                RollBack(extension, loadStarted);
+            return null;
+        }
+    }
+
+    // As PackageManager does for an extension of the editor, so that the settings of one are those the editor saved.
+    private void SetUpSettings(Extension extension)
+    {
+        if (extension.Settings is not { } settings)
+            return;
+
+        _settings.Restore(extension, settings);
+        EventHandler handler = (_, _) => _settings.Save(extension, settings);
+        extension.SettingsChangedHandler = handler;
+        settings.ConfigurationChanged += handler;
+    }
+
+    private void RollBack(Extension extension, bool unload)
+    {
+        TryCleanUpSettings(extension);
+        if (!unload)
+            return;
+
+        try
+        {
+            extension.Unload(_context);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Extension {Type} failed to unload.", extension.GetType().FullName);
+        }
+    }
+
+    private void TryCleanUpSettings(Extension extension)
+    {
+        try
+        {
+            if (extension.Settings is { } settings && extension.SettingsChangedHandler is { } handler)
+            {
+                settings.ConfigurationChanged -= handler;
+                extension.SettingsChangedHandler = null;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not detach the settings of {Type}.", extension.GetType().FullName);
+        }
+    }
+
+    private static bool ReferencesMcpToolExtension(string path)
+    {
+        if (string.IsNullOrEmpty(path))
+            return true;
+
+        try
+        {
+            using FileStream stream = File.OpenRead(path);
+            using var peReader = new PEReader(stream);
+            if (!peReader.HasMetadata)
+                return false;
+
+            MetadataReader reader = peReader.GetMetadataReader();
+            foreach (TypeReferenceHandle handle in reader.TypeReferences)
+            {
+                TypeReference reference = reader.GetTypeReference(handle);
+                if (reader.StringComparer.Equals(reference.Name, nameof(McpToolExtension))
+                    && reader.StringComparer.Equals(reference.Namespace, "Beutl.Extensibility"))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or BadImageFormatException or UnauthorizedAccessException)
+        {
+            // The load itself reports the problem.
+            return true;
+        }
+    }
+
+    // Unloads the extensions once the calls that run in them are done. The process is ending, so the assemblies stay.
+    public async ValueTask DisposeAsync()
+    {
+        LoadedPackage[] loaded;
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+
+            _disposed = true;
+            loaded = [.. _loaded];
+            _loaded.Clear();
+        }
+
+        for (int i = loaded.Length - 1; i >= 0; i--)
+        {
+            LoadedPackage package = loaded[i];
+            try
+            {
+                ExtensionRemoval removal;
+                try
+                {
+                    removal = _provider.RemoveExtensions(package.Package.LocalId);
+                }
+                catch (ExtensionRemovalNotificationException ex)
+                {
+                    removal = ex.Removal;
+                }
+
+                await removal.DrainAsync().AsTask().WaitAsync(s_drainTimeout).ConfigureAwait(false);
+                for (int j = package.Extensions.Count - 1; j >= 0; j--)
+                    RollBack(package.Extensions[j], unload: true);
+            }
+            catch (TimeoutException)
+            {
+                _logger.LogWarning(
+                    "A tool of package {PackageId} was still running at shutdown, so its extensions were not unloaded.",
+                    package.Package.Name);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not unload the extensions of package {PackageId}.", package.Package.Name);
+            }
+        }
+    }
+
+    private sealed record LoadedPackage(LocalPackage Package, PluginLoadContext LoadContext, IReadOnlyList<Extension> Extensions);
+}
+
+// An installed extension package as this host loaded it. Assemblies are the names of those it brings, which the types it adds
+// are written with, when they could be found; Failure is null for a package that loaded, and one line that says why for one
+// that did not.
+internal sealed record PackageStatus(string Name, string Version, IReadOnlyList<string> Assemblies, string? Failure);

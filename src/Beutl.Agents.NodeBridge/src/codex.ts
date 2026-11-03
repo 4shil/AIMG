@@ -189,3 +189,195 @@ export class CodexAdapter implements Adapter {
         return input;
     }
 
+    private buildServerArgs(): string[] {
+        const options = this.host.options;
+        const args = [...(options.arguments ?? []), "app-server", "--listen", "stdio://"];
+        const approvalMode = this.mode === "fullAccess" || this.mode === "auto" ? "approve" : "prompt";
+        for (const server of options.mcpServers) {
+            args.push("-c", buildMcpServerConfig(server, approvalMode));
+        }
+        return args;
+    }
+
+    private async startServer(): Promise<CodexRpc> {
+        const options = this.host.options;
+        const env: Record<string, string | undefined> = { ...process.env, ...options.environment };
+        const args = this.buildServerArgs();
+        const child = this.process = new ProviderProcess(this.host, options.executablePath, args, options.workingDirectory, env);
+        const rpc = this.rpc = new CodexRpc(child, event => this.events.notify(event, {
+            threadId: this.threadId,
+            defaultModel: this.host.options.model ?? this.model,
+            active: this.active,
+        }), request => this.request(request), message => {
+            this.active?.finished.reject(new Error(message));
+            this.host.disconnected(message);
+        });
+        const { userAgent } = await rpc.request("initialize", {
+            clientInfo: CLIENT_INFO,
+            capabilities: { experimentalApi: true, requestAttestation: false },
+        });
+        rpc.initialized();
+        // Such as "beutl/0.179.0 (Mac OS 27.2.1; arm64)".
+        const minor = /^[^/]*\/0\.(\d+)\./.exec(userAgent ?? "")?.[1];
+        this.forksAtTurn = minor === undefined || Number(minor) >= 143;
+        return rpc;
+    }
+
+    async run(turn: Turn): Promise<TurnResult> {
+        const { rpc, threadId } = this;
+        if (!rpc || !threadId) throw new Error("Codex thread is closed.");
+        const { approvalPolicy, sandboxPolicy } = this.policy();
+        const result = await this.runCore(turn, async () => {
+            const [input, summary] = await Promise.all([this.createInput(turn, rpc), this.summary]);
+            turn.signal.throwIfAborted();
+            return rpc.request("turn/start", {
+                threadId,
+                cwd: this.host.options.workingDirectory,
+                input,
+                model: this.host.options.model,
+                effort: this.host.options.reasoningEffort,
+                summary,
+                approvalPolicy,
+                sandboxPolicy,
+            });
+        });
+        // The thread keeps what it was last told, so leaving the summary out would not end it.
+        if (result.status === "failed" && /reasoning.summar/i.test(result.error ?? "")) this.summary = Promise.resolve("none");
+        const published = this.publishLimits();
+        // Beutl then knows when the limit resets as it tells of the failure.
+        if (result.status === "failed" && result.isUsageLimit) await published;
+        return result;
+    }
+
+    // Current models say nothing of what they think about unless they are asked to. A setting of the user's own comes first. An
+    // API key can be refused a summary, and the turn with it, until its organization is verified.
+    private async chooseSummary(rpc: CodexRpc): Promise<string | undefined> {
+        try {
+            const [{ config }, { account }] = await withTimeout(Promise.all([
+                rpc.request("config/read", { cwd: this.host.options.workingDirectory }), rpc.request("account/read", { refreshToken: false }),
+            ]), 3000, "Codex did not report its settings.");
+            return config.model_reasoning_summary ?? (account?.type === "chatgpt" ? "auto" : undefined);
+        } catch {
+            return undefined;
+        }
+    }
+
+    private async publishLimits(): Promise<void> {
+        const limits = await withTimeout(this.readLimits(), 5000, "").catch(() => []);
+        if (limits.length) this.host.publishLimits(limits);
+    }
+
+    async compact(turn: Turn): Promise<CompactionResult> {
+        const { rpc, threadId } = this;
+        if (!rpc || !threadId) throw new Error("Codex thread is closed.");
+        try {
+            return await this.runCore(turn, async () => {
+                turn.signal.throwIfAborted();
+                await rpc.request("thread/compact/start", { threadId });
+                // The RPC acknowledges the command; turn notifications identify its execution.
+                return undefined;
+            });
+        } catch (error) {
+            if (error instanceof CodexRpcError && (error.code === -32601
+                || /\b(?:(?:unknown|unsupported|unrecognized) (?:method|variant)|method not found)\b/i.test(error.message)))
+                return { status: "unsupported" };
+            throw error;
+        }
+    }
+
+    private async runCore(turn: Turn, start: () => Promise<{ turn: CodexTurn } | undefined>): Promise<TurnResult> {
+        const active: ActiveCodexTurn = this.active = { turn, started: Promise.resolve().then(start), finished: Promise.withResolvers<TurnResult>(),
+            childThreads: new Map(), collabParents: new Map(), startedCollab: new Set(), reasoned: new Set() };
+        try {
+            const identify = active.started.then(response => { active.externalId ??= response?.turn.id; });
+            const [, result] = await Promise.all([identify, active.finished.promise]);
+            return result;
+        } finally {
+            this.lastTurnId = active.externalId ?? this.lastTurnId;
+            this.active = undefined;
+        }
+    }
+
+    async steer(turn: Turn, request: TurnRequest): Promise<boolean> {
+        const { rpc, threadId, active } = this;
+        if (!rpc || !threadId || active?.turn !== turn) return false;
+        try {
+            const expectedTurnId = active.externalId ?? (await active.started)?.turn.id;
+            if (!expectedTurnId || this.active !== active || turn.signal.aborted) return false;
+            await withTimeout(rpc.request("turn/steer", {
+                threadId, expectedTurnId, input: [{ type: "text", text: formatPrompt(request), text_elements: [] }],
+            }), 4000, "Codex did not acknowledge the steer request.");
+            return true;
+        } catch (error) {
+            if (this.active !== active || turn.signal.aborted) return false;
+            throw error;
+        }
+    }
+
+    async cancel(): Promise<boolean> {
+        const active = this.active;
+        if (!this.rpc || !this.threadId || !active) return false;
+        const turnId = active.externalId ?? (await active.started)?.turn.id ?? active.externalId;
+        if (turnId) await this.rpc.request("turn/interrupt", { threadId: this.threadId, turnId });
+        return false;
+    }
+
+    async close(): Promise<void> {
+        await this.process?.stop();
+    }
+
+    async setMode(mode: PermissionMode): Promise<void> {
+        this.mode = mode;
+    }
+
+    private policy() {
+        if (this.mode === "fullAccess")
+            return { approvalPolicy: "never", sandbox: "danger-full-access", sandboxPolicy: { type: "dangerFullAccess" } } as const;
+        return {
+            approvalPolicy: "on-request",
+            sandbox: "workspace-write",
+            sandboxPolicy: {
+                type: "workspaceWrite",
+                writableRoots: [],
+                networkAccess: false,
+                excludeTmpdirEnvVar: true,
+                excludeSlashTmp: true,
+            },
+        } as const;
+    }
+
+    private async request({ method, params }: CodexRequest): Promise<unknown> {
+        const active = this.active;
+        const turn = active && params?.threadId === this.threadId
+            && (!active.externalId || params.turnId === active.externalId) ? active.turn : undefined;
+        switch (method) {
+            case "item/commandExecution/requestApproval": {
+                const decision = turn ? await turn.permission({
+                    toolName: "Codex command", description: params.command ?? params.reason ?? undefined,
+                    options: approvalOptions(params.availableDecisions),
+                }) : "rejectOnce";
+                return { decision: turn?.signal.aborted ? "cancel" : approval(decision, params.availableDecisions) };
+            }
+            case "item/fileChange/requestApproval": {
+                if (this.mode === "autoAcceptEdits")
+                    return { decision: "accept" };
+                const decision = turn ? await turn.permission({ toolName: "Codex file change", description: params.reason ?? undefined }) : "rejectOnce";
+                return { decision: turn?.signal.aborted ? "cancel" : approval(decision) };
+            }
+            case "item/permissions/requestApproval": {
+                const decision = turn ? await turn.permission({ toolName: "Codex permissions", description: params.reason ?? undefined }) : "rejectOnce";
+                const granted = !turn?.signal.aborted && isAllowed(decision);
+                return { permissions: granted ? params.permissions : {}, scope: granted && decision === "allowAlways" ? "session" : "turn" };
+            }
+            case "item/tool/requestUserInput": {
+                const answers = turn ? await turn.ask(params.questions.map(question => ({
+                    id: question.id, text: question.question, header: question.header, isSecret: question.isSecret,
+                    isOther: question.isOther, options: question.options ?? undefined,
+                }))) : {};
+                return { answers: Object.fromEntries(Object.entries(answers).map(([id, answers]) => [id, { answers }])) };
+            }
+            default:
+                throw new CodexRpcError(-32601, "Unsupported Codex app-server request: " + method);
+        }
+    }
+}

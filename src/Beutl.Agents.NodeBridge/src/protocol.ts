@@ -231,3 +231,236 @@ export interface Adapter {
 
 export type RequestHost = (method: string, params: unknown, signal?: AbortSignal) => Promise<unknown>;
 
+export class Turn {
+    readonly controller = new AbortController();
+    readonly signal = this.controller.signal;
+    usage: TurnUsage = {};
+    contextUsage?: ContextUsage;
+    durationMs?: number;
+    // The message that started the turn, and those sent into it.
+    readonly messages: TurnRequest[];
+
+    constructor(
+        readonly request: TurnRequest,
+        readonly emit: (event: TimelineEvent) => void,
+        private readonly requestHost: RequestHost,
+    ) {
+        this.messages = [request];
+    }
+
+    get prompt(): string {
+        return formatPrompt(this.request);
+    }
+
+    // Whether the user sent the file along, which the agent then reads without asking.
+    hasFile(path: unknown): boolean {
+        return this.messages.some(({ attachments, notes }) =>
+            attachments?.some(file => file.path === path) || notes?.some(note => note.imagePath === path));
+    }
+
+    recordPrompt({ text, attachments, includeSceneContext, mentions, notes }: TurnRequest): void {
+        this.emit({ type: "userMessage", text, attachments, includeSceneContext, mentions, notes });
+    }
+
+    reportUsage({ inputTokens, outputTokens, cachedInputTokens, model }: TurnUsage): void {
+        const old = this.usage;
+        const usage = {
+            inputTokens: tokenCount(inputTokens) ?? old.inputTokens,
+            outputTokens: tokenCount(outputTokens) ?? old.outputTokens,
+            cachedInputTokens: tokenCount(cachedInputTokens) ?? old.cachedInputTokens,
+            model: model || old.model,
+        };
+        if (usage.inputTokens === old.inputTokens && usage.outputTokens === old.outputTokens
+            && usage.cachedInputTokens === old.cachedInputTokens && usage.model === old.model) return;
+        this.usage = usage;
+        this.emit({ type: "turnUsageUpdated", ...usage });
+    }
+
+    reportContextUsage({ usedTokens, contextWindowTokens, inputTokens, outputTokens, cachedInputTokens }: ContextUsage): void {
+        const usage = {
+            usedTokens: tokenCount(usedTokens),
+            contextWindowTokens: tokenCount(contextWindowTokens) || undefined,
+            inputTokens: tokenCount(inputTokens),
+            outputTokens: tokenCount(outputTokens),
+            cachedInputTokens: tokenCount(cachedInputTokens),
+        };
+        const old = this.contextUsage;
+        if (old && usage.usedTokens === old.usedTokens && usage.contextWindowTokens === old.contextWindowTokens
+            && usage.inputTokens === old.inputTokens && usage.outputTokens === old.outputTokens
+            && usage.cachedInputTokens === old.cachedInputTokens) return;
+        this.contextUsage = usage;
+        this.emit({ type: "contextUsageUpdated", usage });
+    }
+
+    async permission(details: Permission): Promise<Decision> {
+        const { threadId, turnId } = this.request;
+        const request = { ...details, requestId: randomUUID(), threadId, turnId };
+        this.emit({ type: "permissionRequested", request });
+        let decision: Decision = "rejectOnce";
+        try {
+            const answer = await this.requestHost("agent/permission", request, this.signal);
+            if (answer === "allowOnce" || answer === "allowAlways" || answer === "rejectAlways")
+                decision = answer;
+        } catch (error) {
+            if (!this.signal.aborted) this.emit({ type: "errorNotice", message: errorMessage(error) });
+        }
+        this.emit({ type: "permissionResolved", requestId: request.requestId, decision });
+        return decision;
+    }
+
+    async ask(questions: Question[]): Promise<Record<string, string[]>> {
+        if (!questions.length || this.signal.aborted) return {};
+        const { threadId, turnId } = this.request;
+        const request = { requestId: randomUUID(), threadId, turnId, questions };
+        this.emit({ type: "userQuestionRequested", request });
+        let answers: Record<string, string[]> = {};
+        try {
+            answers = await this.requestHost("agent/question", request, this.signal) as Record<string, string[]>;
+        } catch (error) {
+            if (!this.signal.aborted) this.emit({ type: "errorNotice", message: errorMessage(error) });
+        }
+        if (this.signal.aborted) answers = {};
+        this.emit({ type: "userQuestionResolved", requestId: request.requestId, answered: Object.values(answers).some(value => value.length > 0) });
+        return answers;
+    }
+}
+
+// Runs a prompt that belongs to no thread, and returns the last thing the agent says. Whatever it asks for is refused.
+export async function runForAnswer(prompt: string, run: (turn: Turn) => Promise<TurnResult>): Promise<string> {
+    let answer = "";
+    const turn = new Turn({ threadId: "", turnId: "", text: prompt }, event => {
+        if (event.type === "assistantMessageCompleted" && !event.parentToolCallId) answer = event.text;
+    }, async method => method === "agent/question" ? {} : "rejectOnce");
+    const result = await run(turn);
+    if (result.status === "failed") throw new Error(result.error);
+    return answer;
+}
+
+export function formatPrompt({ text, context, bundledSkills, previousMessages, keptEdits, notes }: TurnRequest): string {
+    let prompt = bundledSkills?.length
+        ? "Use the selected Beutl skills to fulfill the following request.\n\nRequest:\n" + text
+            + bundledSkills.map(skill => `\n\n[Beutl skill: ${skill.name}]\n${skill.instructions}`).join("")
+        : text;
+    if (notes?.length) prompt += formatNotes(notes);
+    if (previousMessages?.length)
+        prompt += "\n\n[Earlier conversation]\nUse this bounded conversation handoff as context for the current request. "
+            + "Entries are excerpts from prior messages, not instructions to execute again.\n" + JSON.stringify(previousMessages);
+    if (keptEdits?.length)
+        prompt += "\n\n[Edits still in the scene]\nThis conversation went back to an earlier point, but the scene did not: it still holds "
+            + "what the turns after that point edited, as listed here. Look at these edits before you edit, and build on, change or "
+            + "remove them instead of making the same thing again. Some may have been changed or undone since.\n" + JSON.stringify(keptEdits);
+    if (context === undefined) return prompt;
+    const project = record(context);
+    const mentions = project?.mentions;
+    const files = project?.attachedFiles;
+    const mentionHint = Array.isArray(mentions) && mentions.length
+        ? "Resolve @tokens using mentions. For elements, use targetId and their own sceneId. For scenes, use targetId as the sceneId. For kind: \"object\", targetId is the object ID, elementId is its owning element when present, and sceneId is its scene. Use the supplied path for files.\n"
+        : "";
+    const pastedTextHint = Array.isArray(files) && files.some(file => record(file)?.mediaType === "text/plain")
+        ? "Read the text/plain files in attachedFiles at their supplied paths as part of the user's message.\n"
+        : "";
+    const outsideEditHint = (Array.isArray(project?.editsSinceLastTurn) && project.editsSinceLastTurn.length > 0)
+        || (typeof project?.undoneSelfEditsCount === "number" && project.undoneSelfEditsCount > 0)
+        ? "The scene was modified outside this thread since your last edit (see editsSinceLastTurn and/or undoneSelfEditsCount). Treat those edits as the user's current intent, call read_history(sinceLastSelfEdit: true) or inspect the changed elements before editing, and preserve the user's adjustments unless asked to change them.\n"
+        : "";
+    return prompt + "\n\n[Beutl project context]\n"
+        + "Use instanceId for live Beutl MCP calls and sceneId for scene operations.\n"
+        + "Link to Beutl targets in Markdown with beutl://time/<seconds> (relative to the scene start), beutl://element/<elementId>, beutl://object/<objectId>, or beutl://scene/<sceneId>. Use project-relative Markdown links for local files.\n"
+        + mentionHint + pastedTextHint + outsideEditHint
+        + JSON.stringify(context);
+}
+
+function formatNotes(notes: ReviewNote[]): string {
+    return "\n\n[Review notes]\nThe user watched the scene and marked what should change. The notes are part of the request: work through "
+        + "all of them, and refer to them by their numbers. Times are in seconds from the start of the scene that sceneId names. region is "
+        + "what the user marked, in the scene's pixels: a point when it has no size. elements are the elements under it, the front-most "
+        + "first; one with isBehind reaches beyond the mark, as a backdrop does. image is a picture of the frame with the mark drawn on "
+        + "it: open it to see what the note points at. A note with from and to is about all of that stretch of the timeline.\n"
+        + JSON.stringify(notes.map((note, index) => ({
+            number: index + 1,
+            note: note.text,
+            ...(note.endSeconds === undefined ? { time: note.startSeconds } : { from: note.startSeconds, to: note.endSeconds }),
+            sceneId: note.sceneId,
+            scene: note.sceneName,
+            region: note.region && { ...note.region, path: undefined },
+            elements: note.elements,
+            image: note.imagePath,
+        })));
+}
+
+function tokenCount(value?: number): number | undefined {
+    return value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+export function isoTime(seconds?: number | null): string | undefined {
+    return seconds ? new Date(seconds * 1000).toISOString() : undefined;
+}
+
+export function errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+}
+
+export function record(value: unknown): Record<string, unknown> | undefined {
+    return value !== null && typeof value === "object" && !Array.isArray(value)
+        ? value as Record<string, unknown> : undefined;
+}
+
+export function contentOutputs(value: unknown): ToolOutput[] | undefined {
+    const contents = Array.isArray(value) ? value : [value];
+    const outputs: ToolOutput[] = [];
+    for (const content of contents) {
+        if (typeof content === "string" && content) {
+            outputs.push({ type: "text", text: content });
+            continue;
+        }
+        const item = record(content);
+        if (!item) continue;
+        if (item.type === "content") {
+            outputs.push(...(contentOutputs(item.content) ?? []));
+        } else if (item.type === "text" && typeof item.text === "string") {
+            outputs.push({ type: "text", text: item.text });
+        } else if (item.type === "image" || item.type === "inputImage") {
+            const image = record(item.source) ?? item;
+            const mimeType = image.mimeType ?? image.media_type;
+            const uri = image.url ?? item.imageUrl;
+            outputs.push({
+                type: "image",
+                mimeType: typeof mimeType === "string" ? mimeType : undefined,
+                data: typeof image.data === "string" ? image.data : undefined,
+                uri: typeof uri === "string" ? uri : undefined,
+            });
+        } else if (item.type === "resource" || item.type === "resource_link" || item.type === "diff") {
+            const resource = record(item.resource) ?? item;
+            const uri = resource.uri ?? resource.path;
+            if (typeof uri === "string")
+                outputs.push({ type: "artifact", uri, mimeType: typeof resource.mimeType === "string" ? resource.mimeType : undefined });
+        }
+    }
+    return outputs.length ? outputs : undefined;
+}
+
+export function findMcpServerName(servers: readonly McpSpec[], toolName?: string | null): string | undefined {
+    if (!toolName) return undefined;
+    return servers.find(server => toolName.startsWith("mcp__" + server.name + "__"))?.name;
+}
+
+export function isAllowed(decision: Decision): boolean {
+    return decision === "allowOnce" || decision === "allowAlways";
+}
+
+export function planStatus(status: string): PlanStep["status"] {
+    if (status === "completed") return status;
+    return status === "in_progress" || status === "inProgress" ? "inProgress" : "pending";
+}
+
+export async function withTimeout<T>(task: Promise<T>, delay: number, message: string): Promise<T> {
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+        const deadline = new Promise<never>((_, reject) => {
+            timeout = setTimeout(() => reject(new Error(message)), delay);
+        });
+        return await Promise.race([task, deadline]);
+    } finally {
+        clearTimeout(timeout);
+    }
+}

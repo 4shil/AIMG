@@ -340,3 +340,346 @@ public partial class PackageInstaller : IBeutlApiResource, IAsyncDisposable
 
     private async Task ReResolveDependenciesCoreAsync(
         PackageIdentity package,
+        ILogger? logger,
+        CancellationToken cancellationToken)
+    {
+        // Call the core directly; the outer operation is already admitted.
+        var context = PrepareForInstallCore(
+            package.Id, package.Version.ToString(), force: true, cancellationToken);
+        await ResolveDependenciesCoreAsync(context, useSavedSelection: true, logger, cancellationToken);
+    }
+
+    public Task ResolveDependencies(
+        PackageInstallContext context,
+        ILogger? logger,
+        CancellationToken cancellationToken = default)
+        => TrackAsync(() => ResolveDependenciesCoreAsync(context, useSavedSelection: false, logger, cancellationToken));
+
+    private async Task<bool> ResolveDependenciesCoreAsync(
+        PackageInstallContext context,
+        bool useSavedSelection,
+        ILogger? logger,
+        CancellationToken cancellationToken,
+        SourceRepository? stagedSource = null,
+        ExtensionInstallArchive? selectedArchive = null)
+    {
+        PackageIdentity? package = null;
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if ((int)context.Phase <= (int)PackageInstallPhase.ResolvingDependencies)
+            {
+                context.Phase = PackageInstallPhase.ResolvingDependencies;
+
+                string packageId = context.PackageName;
+                string version = context.Version;
+                NuGetFramework nuGetFramework = Helper.GetFrameworkName();
+                package = new PackageIdentity(packageId, NuGetVersion.Parse(version));
+
+                logger ??= new LoggerAdapter(_logger);
+
+                Dictionary<string, PackageIdentity>? selectedPackages =
+                    useSavedSelection && ResolvedPackageDependencies.TryLoadSelection(package, nuGetFramework, out IReadOnlyList<PackageIdentity>? selection)
+                        ? selection.ToDictionary(item => item.Id, StringComparer.OrdinalIgnoreCase)
+                        : null;
+                SourceRepository? selectedSource = selectedArchive is null ? null : _sourceRepositoryProvider.CreateRepository(
+                    new PackageSource(Path.GetDirectoryName(selectedArchive.Path)!));
+                SourceRepository[] sources = selectedSource is not null ? [selectedSource, .. GetInstallSources()]
+                    : stagedSource is not null ? [stagedSource, CreateInstalledPackagesRepository()] : GetInstallSources();
+                SourcePackageDependencyInfo[] packagesToInstall = await ResolvePackageGraphAsync(
+                    package, nuGetFramework, sources, selectedPackages, logger, cancellationToken).ConfigureAwait(false);
+                if (selectedSource is not null && packagesToInstall.FirstOrDefault(package.Equals)?.Source?.PackageSource.Source
+                    != selectedSource.PackageSource.Source)
+                    throw new InvalidDataException($"The supplied archive for '{package}' could not be resolved.");
+
+                // Staged and installed sources both resolve to local archives. Check the selected graph
+                // before extraction so a manual install can still collect every required license.
+                if (stagedSource != null && !AreExtensionLicensesAccepted(packagesToInstall.Select(p => p.DownloadUri!.LocalPath), cancellationToken))
+                    return false;
+
+                var packageExtractionContext = new PackageExtractionContext(
+                    PackageSaveMode.Defaultv3,
+                    XmlDocFileSaveMode.None,
+                    ClientPolicyContext.GetClientPolicy(_settings, logger),
+                    logger);
+
+                foreach (SourcePackageDependencyInfo packageToInstall in packagesToInstall)
+                {
+                    if (CoreLibraries.IncludedInPackageDependencies(packageToInstall.Id, packageToInstall.Version))
+                    {
+                        continue;
+                    }
+
+                    if (selectedArchive is not null && package.Equals(packageToInstall))
+                    {
+                        await InstallSelectedArchiveAsync(selectedArchive, packageExtractionContext, cancellationToken)
+                            .ConfigureAwait(false);
+                        continue;
+                    }
+                    if (Helper.PackagePathResolver.GetInstalledPath(packageToInstall) is null)
+                    {
+                        await InstallResolvedPackageAsync(
+                                packageToInstall,
+                                context,
+                                packageExtractionContext,
+                                logger,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    if (selectedArchive is not null)
+                    {
+                        using var reader = new PackageFolderReader(Helper.ResolveInstalledDirectory(packageToInstall));
+                        RequireAcceptedLicense(packageToInstall, reader.NuspecReader);
+                    }
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                ResolvedPackageDependencies.Save(Helper.ResolveInstalledDirectory(package), nuGetFramework,
+                    packagesToInstall.Where(item => !CoreLibraries.IncludedInPackageDependencies(item.Id, item.Version)));
+                context.Phase = PackageInstallPhase.ResolvedDependencies;
+            }
+            return true;
+        }
+        finally
+        {
+            if (package is { } && selectedArchive is null)
+            {
+                _installingContexts.TryRemove(package, out _);
+            }
+        }
+    }
+
+    private SourceRepository[] GetInstallSources()
+        => [CreateInstalledPackagesRepository(), .. _sourceRepositoryProvider.GetRepositories().Select(GetRepositoryForCurrentHome)];
+
+    private async Task<SourcePackageDependencyInfo[]> ResolvePackageGraphAsync(PackageIdentity root, NuGetFramework framework,
+        SourceRepository[] sources, IReadOnlyDictionary<string, PackageIdentity>? selection, ILogger logger, CancellationToken token,
+        bool useCurrentHostLibraries = true)
+    {
+        var available = new HashSet<SourcePackageDependencyInfo>(PackageIdentityComparer.Default);
+        await Helper.GetPackageDependencies(root, framework, _cacheContext, logger, sources, available, selection, token,
+            useCurrentHostLibraries).ConfigureAwait(false);
+        var context = new PackageResolverContext(DependencyBehavior.Lowest, [root.Id], [], [], CoreLibraries.GetPreferredVersions(),
+            available, sources.Select(s => s.PackageSource), logger);
+        return [.. _resolver.Resolve(context, token).Select(p => available.Single(x => PackageIdentityComparer.Default.Equals(x, p)))];
+    }
+
+    // Each installed package folder keeps its own copy of the nupkg, so installed packages
+    // can be resolved without the local source or the network.
+    private SourceRepository CreateInstalledPackagesRepository()
+    {
+        return _sourceRepositoryProvider.CreateRepository(
+            new PackageSource(Helper.InstallPath, Helper.InstalledPackagesSourceName),
+            NuGet.Protocol.FeedType.FileSystemPackagesConfig);
+    }
+
+    // Downloads and extracts a resolved package that is not installed yet.
+    private async Task InstallResolvedPackageAsync(
+        SourcePackageDependencyInfo packageToInstall,
+        PackageInstallContext context,
+        PackageExtractionContext packageExtractionContext,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        // Helper.GetPackageDependencies only collects packages resolved from a repository.
+        SourceRepository source = packageToInstall.Source
+            ?? throw new InvalidOperationException(
+                $"'{packageToInstall.Id} {packageToInstall.Version}' has no package source.");
+        DownloadResource downloadResource
+            = await source.GetResourceAsync<DownloadResource>(cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException(
+                $"'{source.PackageSource.Source}' cannot download packages.");
+        using DownloadResourceResult downloadResult = await downloadResource.GetDownloadResourceResultAsync(
+            packageToInstall,
+            new PackageDownloadContext(_cacheContext),
+            SettingsUtility.GetGlobalPackagesFolder(_settings),
+            logger, cancellationToken)
+            .ConfigureAwait(false);
+
+        using (await LockPackageExtractionAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (Helper.PackagePathResolver.GetInstalledPath(packageToInstall) is null)
+            {
+                await ExtractDownloadedPackageAsync(
+                    downloadResult, packageToInstall, source.PackageSource.Source, packageExtractionContext, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
+        string? installedPath = Helper.PackagePathResolver.GetInstalledPath(packageToInstall);
+        if (installedPath != null)
+        {
+            using var reader = new PackageFolderReader(installedPath);
+            NuspecReader nuspec = reader.NuspecReader;
+
+            if (nuspec.GetRequireLicenseAcceptance()
+                && nuspec.GetLicenseMetadata() is { } license)
+            {
+                context.LicensesRequiringApproval.Add((packageToInstall, license));
+            }
+        }
+    }
+
+    private static Task<FileStream> LockPackageExtractionAsync(CancellationToken cancellationToken)
+        => PackageFileLock.AcquireAsync(Path.Combine(Helper.AppRoot, ".package-extraction.lock"), cancellationToken);
+
+    // NuGet reports a package it could not find, or a cancelled download, as a result with neither a
+    // stream nor a reader instead of throwing. A plugin-backed source hands over an available package
+    // as a reader without a stream.
+    internal static async Task ExtractDownloadedPackageAsync(
+        DownloadResourceResult downloadResult,
+        PackageIdentity package,
+        string sourceName,
+        PackageExtractionContext extractionContext,
+        CancellationToken cancellationToken)
+    {
+        // A package already in the global packages folder comes back without a source, which NuGet
+        // treats the same as an empty one.
+        string packageSource = downloadResult.PackageSource ?? string.Empty;
+        if (downloadResult.PackageStream is { } packageStream)
+        {
+            await PackageExtractor.ExtractPackageAsync(
+                packageSource,
+                packageStream,
+                Helper.PackagePathResolver,
+                extractionContext,
+                cancellationToken)
+                .ConfigureAwait(false);
+        }
+        else if (downloadResult.PackageReader is { } packageReader)
+        {
+            await PackageExtractor.ExtractPackageAsync(
+                packageSource,
+                packageReader,
+                Helper.PackagePathResolver,
+                extractionContext,
+                cancellationToken)
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new InvalidOperationException(
+                $"'{package.Id} {package.Version}' could not be downloaded from '{sourceName}' ({downloadResult.Status}).");
+        }
+    }
+
+    private const int MaxPackageDownloadRedirects = 10;
+
+    private async Task Download(
+        string url,
+        Stream destination,
+        IProgress<double>? progress,
+        CancellationToken cancellationToken,
+        bool authorizeApiOrigin = true)
+    {
+        var apiOrigin = new Uri(BeutlApiApplication.BaseUrl);
+        Uri downloadUri = new(apiOrigin, url);
+        for (int redirects = 0; ; redirects++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, downloadUri);
+            if (authorizeApiOrigin)
+                await AuthorizeIfApiOriginAsync(request, apiOrigin, downloadUri, cancellationToken).ConfigureAwait(false);
+
+            using HttpResponseMessage response = await _httpClient
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            if (IsRedirect(response.StatusCode))
+            {
+                // The package-installer client does not follow redirects, so every hop can be checked.
+                if (redirects >= MaxPackageDownloadRedirects)
+                    throw new HttpRequestException("The package download exceeded the redirect limit.");
+                if (response.Headers.Location is not { } location)
+                    throw new HttpRequestException("The package download returned a redirect without a location.");
+
+                Uri nextUri = location.IsAbsoluteUri ? location : new Uri(downloadUri, location);
+                if (downloadUri.Scheme == Uri.UriSchemeHttps && nextUri.Scheme != Uri.UriSchemeHttps)
+                {
+                    throw new HttpRequestException(
+                        $"The package download was redirected from HTTPS to '{nextUri.Scheme}'.");
+                }
+
+                downloadUri = nextUri;
+                continue;
+            }
+
+            response.EnsureSuccessStatusCode();
+            long? contentLength = response.Content.Headers.ContentLength;
+
+            using Stream download = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            await CopyWithProgressAsync(download, destination, contentLength, progress, cancellationToken)
+                .ConfigureAwait(false);
+            return;
+        }
+    }
+
+    private static bool IsRedirect(HttpStatusCode statusCode)
+        => statusCode is HttpStatusCode.MovedPermanently
+            or HttpStatusCode.Redirect
+            or HttpStatusCode.RedirectMethod
+            or HttpStatusCode.TemporaryRedirect
+            or HttpStatusCode.PermanentRedirect;
+
+    // Credentials only go to the API origin; a download hosted elsewhere is fetched anonymously.
+    private async Task AuthorizeIfApiOriginAsync(
+        HttpRequestMessage request,
+        Uri apiOrigin,
+        Uri downloadUri,
+        CancellationToken cancellationToken)
+    {
+        if (downloadUri.Scheme == apiOrigin.Scheme
+            && downloadUri.IdnHost == apiOrigin.IdnHost
+            && downloadUri.Port == apiOrigin.Port
+            && _apiApplication.AuthenticatedUser.Value is { } user)
+        {
+            try
+            {
+                await user.RefreshAsync(cancellationToken).ConfigureAwait(false);
+                var authentication = user.GetAuthenticationState().Response;
+                // This can fail, and the request then goes without the token, which the server refuses without a proof.
+                string? proof = authentication.DpopPrivateKey is { } privateKey
+                    ? await NativeProofKey.SignAsync(privateKey, request.Method, downloadUri, authentication.Token, cancellationToken).ConfigureAwait(false)
+                    : null;
+                request.Headers.Authorization = new AuthenticationHeaderValue(authentication.AuthorizationScheme, authentication.Token);
+                if (proof is not null)
+                    request.Headers.TryAddWithoutValidation("DPoP", proof);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to refresh authenticated user. Proceeding without authentication.");
+            }
+        }
+    }
+
+    private static async Task CopyWithProgressAsync(
+        Stream download,
+        Stream destination,
+        long? contentLength,
+        IProgress<double>? progress,
+        CancellationToken cancellationToken)
+    {
+        if (!contentLength.HasValue)
+        {
+            progress?.Report(double.PositiveInfinity);
+            await download.CopyToAsync(destination, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            int bufferSize = 81920;
+            byte[] buffer = new byte[bufferSize];
+            long totalBytesRead = 0;
+            int bytesRead;
+            while ((bytesRead = await download.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) != 0)
+            {
+                await destination.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken).ConfigureAwait(false);
+                totalBytesRead += bytesRead;
+                progress?.Report(totalBytesRead / (double)contentLength.Value);
+            }
+        }
+    }
+
+}

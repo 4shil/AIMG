@@ -238,3 +238,244 @@ public partial class BeutlApiApplication : IAsyncDisposable
         return Uri.TryCreate(configured?.Trim(), UriKind.Absolute, out Uri? uri)
                && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
                && uri.AbsolutePath == "/" && uri.Query.Length == 0 && uri.Fragment.Length == 0
+            ? uri.AbsoluteUri.TrimEnd('/')
+            : DefaultBaseUrl;
+    }
+
+    public T GetResource<T>()
+        where T : IBeutlApiResource
+    {
+        lock (_disposeGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_services.TryGetValue(typeof(T), out Lazy<object>? lazy))
+            {
+                return (T)lazy.Value;
+            }
+
+            foreach (KeyValuePair<Type, Lazy<object>> item in _services)
+            {
+                if (item.Key.IsAssignableTo(typeof(T)))
+                {
+                    return (T)item.Value.Value;
+                }
+            }
+
+            throw new Exception("Resource not found");
+        }
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        TaskCompletionSource? proxy = null;
+        Task disposeTask;
+        lock (_disposeGate)
+        {
+            if (_disposeTask is null)
+            {
+                proxy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _disposeTask = proxy.Task;
+                _disposed = true;
+            }
+            disposeTask = _disposeTask;
+        }
+
+        if (proxy is not null)
+        {
+            Task teardown = Task.Run(DisposeCoreAsync);
+            _ = CompleteDisposeAsync(proxy, teardown);
+        }
+
+        return new ValueTask(disposeTask);
+    }
+
+    private async Task CompleteDisposeAsync(TaskCompletionSource proxy, Task teardown)
+    {
+        try
+        {
+            await teardown.WaitAsync(DisposalDeadline).ConfigureAwait(false);
+            proxy.TrySetResult();
+        }
+        catch (TimeoutException)
+        {
+            s_logger.LogWarning(
+                "API application shutdown exceeded {Deadline}; cleanup will continue after callbacks and active leases drain.",
+                DisposalDeadline);
+            proxy.TrySetResult();
+            _ = ObserveDeferredTeardownAsync(teardown);
+        }
+        catch (Exception ex)
+        {
+            proxy.TrySetException(ex);
+        }
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        List<object> disposableResources;
+        lock (_disposeGate)
+        {
+            disposableResources = _services.Values
+                .Where(lazy => lazy.IsValueCreated)
+                .Select(lazy => lazy.Value)
+                .Where(resource => resource is IDisposable or IAsyncDisposable)
+                .Distinct(ReferenceEqualityComparer.Instance)
+                .Reverse()
+                .ToList();
+        }
+
+        Exception? cancellationFailure = null;
+        try
+        {
+            _lifetimeCts.Cancel();
+        }
+        catch (Exception ex)
+        {
+            cancellationFailure = ex;
+        }
+
+        CancellationTokenSource? authenticationSession;
+        lock (_authenticationGate)
+        {
+            authenticationSession = _authenticationSessionCts;
+            _authenticationSessionCts = null;
+            _authenticationGeneration++;
+            _authenticationAttemptVersion++;
+            ClearAuthorization();
+        }
+
+        try
+        {
+            authenticationSession?.Cancel();
+        }
+        catch (Exception ex)
+        {
+            cancellationFailure ??= ex;
+        }
+
+        await DisposeResourcesAndStateAsync(disposableResources, authenticationSession)
+            .ConfigureAwait(false);
+
+        if (cancellationFailure is not null)
+            throw cancellationFailure;
+    }
+
+    private async Task DisposeResourcesAndStateAsync(
+        IReadOnlyList<object> disposableResources,
+        CancellationTokenSource? authenticationSession)
+    {
+        foreach (object resource in disposableResources)
+        {
+            try
+            {
+                if (resource is IAsyncDisposable asyncDisposable)
+                    await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+                else
+                    ((IDisposable)resource).Dispose();
+            }
+            catch (Exception ex)
+            {
+                s_logger.LogWarning(
+                    ex,
+                    "Failed to dispose API resource {ResourceType}.",
+                    resource.GetType());
+            }
+        }
+
+        TryDispose(authenticationSession, "authentication session");
+        TryDispose(_httpClient, "authenticated HTTP client");
+        TryDispose(_authenticationSubscription, "authentication subscription");
+        TryDispose(_readOnlyAuthenticatedUser, "authenticated-user projection");
+        TryDispose(_authenticatedUser, "authenticated-user state");
+        TryDispose(_lifetimeCts, "application cancellation source");
+        TryDispose(ActivitySource, "activity source");
+    }
+
+    private static void TryDispose(IDisposable? disposable, string name)
+    {
+        try
+        {
+            disposable?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            s_logger.LogWarning(ex, "Failed to dispose API application {ResourceName}.", name);
+        }
+    }
+
+    private static async Task ObserveDeferredTeardownAsync(Task teardown)
+    {
+        try
+        {
+            await teardown.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            s_logger.LogWarning(ex, "Deferred API application cleanup failed.");
+        }
+    }
+
+    private void RegisterAll()
+    {
+        Register(() => new DiscoverService(this));
+        Register(() => _extensionProvider);
+        Register(() => new ContextCommandSettingsStore());
+        Register(() => new ContextCommandManager(GetResource<ContextCommandSettingsStore>(),
+            _extensionServices.GetService<Beutl.Services.INotificationService>() ?? new Beutl.Services.NotificationService()));
+        Register(() => new InstalledPackageRepository());
+        Register(() => new AcceptedLicenseManager());
+        Register(() => new PackageChangesQueue());
+        Register(() => new LibraryService(this));
+        Register(() => new HostedGitRepositoryService(this));
+        Register(CreatePackageInstaller);
+        Register(() => new PackageManager(
+            GetResource<InstalledPackageRepository>(), GetResource<ExtensionProvider>(),
+            GetResource<ContextCommandManager>(), this, _extensionServices, _updateConfig));
+    }
+
+    private void Register<T>(Func<T> factory)
+        where T : IBeutlApiResource
+    {
+        _services.Add(typeof(T), new Lazy<object>(() => factory()));
+    }
+
+    private PackageInstaller CreatePackageInstaller()
+    {
+        HttpClient httpClient = _packageInstallerHttpClientFactory()
+            ?? throw new InvalidOperationException("The package installer HTTP client factory returned null.");
+        try
+        {
+            return new PackageInstaller(
+                httpClient,
+                ownsHttpClient: true,
+                GetResource<InstalledPackageRepository>(),
+                this);
+        }
+        catch
+        {
+            httpClient.Dispose();
+            throw;
+        }
+    }
+
+    internal CancellationTokenSource CreateLifetimeLinkedTokenSource(CancellationToken cancellationToken)
+    {
+        lock (_disposeGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken,
+                _lifetimeCts.Token);
+        }
+    }
+
+    internal (T Resource, CancellationTokenSource Lifetime) GetResourceWithLifetime<T>(
+        CancellationToken cancellationToken) where T : IBeutlApiResource
+    {
+        lock (_disposeGate)
+        {
+            T resource = GetResource<T>();
+            return (resource, CreateLifetimeLinkedTokenSource(cancellationToken));
+        }
+    }
+}

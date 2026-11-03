@@ -283,3 +283,289 @@ internal abstract class SettingsSyncScopedDocument : SettingsSyncDocument, ISett
         }
 
         return removed;
+    }
+
+    // The Shared keys an environment has its own value for.
+    internal static IEnumerable<string> SplitKeysOf(SettingsSyncKeyRules rules, JsonObject content, string environmentId)
+        => content[ValuesProperty] is JsonObject values
+            ? values.Where(pair => pair.Value is JsonObject slots && HasOwnValue(slots, environmentId)
+                                   && rules.IsSynced(pair.Key, out SettingSyncScope scope)
+                                   && scope == SettingSyncScope.Shared)
+                .Select(pair => pair.Key)
+            : [];
+
+    // The keys in the content with the outbox entries over them. A key that is not synced has no result.
+    internal static Dictionary<string, SettingsSyncKeyValues> ReadKeys(
+        SettingsSyncKeyRules rules, JsonObject? content, IEnumerable<SettingsSyncOutboxEntry> pending,
+        IEnumerable<string> keys, string environmentId)
+    {
+        var scopes = new Dictionary<string, SettingSyncScope>(StringComparer.Ordinal);
+        foreach (string key in keys)
+        {
+            if (rules.IsSynced(key, out SettingSyncScope scope))
+                scopes[key] = scope;
+        }
+
+        // Only the keys asked for are copied out of the document. An entry writes under its own key alone, so one
+        // overlay over them gives each key what an overlay of that key's entries gives it.
+        JsonObject? known = content?[ValuesProperty] as JsonObject;
+        var values = new JsonObject();
+        foreach (string key in scopes.Keys)
+        {
+            if (known is not null && known.TryGetPropertyValue(key, out JsonNode? node))
+                values[key] = node?.DeepClone();
+        }
+
+        Overlay(rules, values, pending.Where(entry => scopes.ContainsKey(entry.Key)), environmentId);
+
+        var result = new Dictionary<string, SettingsSyncKeyValues>(scopes.Count, StringComparer.Ordinal);
+        foreach ((string key, SettingSyncScope scope) in scopes)
+        {
+            JsonObject? slots = values[key] as JsonObject;
+            var environments = new Dictionary<string, JsonNode?>(StringComparer.Ordinal);
+            if (slots?[EnvironmentsProperty] is JsonObject own)
+            {
+                foreach ((string id, JsonNode? value) in own)
+                    environments[id] = value?.DeepClone();
+            }
+
+            bool hasDefault = slots?.TryGetPropertyValue(DefaultProperty, out _) == true;
+            result[key] = new SettingsSyncKeyValues(
+                key, scope, environmentId, hasDefault, hasDefault ? slots![DefaultProperty]?.DeepClone() : null,
+                environments);
+        }
+
+        return result;
+    }
+
+    // The value an environment uses of every synced setting it has one for, from the content with the outbox entries
+    // over it: its own value, otherwise the default. A setting it has neither of is left out.
+    internal static Dictionary<string, JsonNode?> ReadEnvironment(
+        SettingsSyncKeyRules rules, JsonObject? content, IEnumerable<SettingsSyncOutboxEntry> pending,
+        string thisEnvironmentId, string environmentId)
+    {
+        JsonObject values = content?[ValuesProperty] is JsonObject known ? (JsonObject)known.DeepClone() : [];
+        Overlay(rules, values, pending, thisEnvironmentId);
+        var effective = new Dictionary<string, JsonNode?>(StringComparer.Ordinal);
+        foreach ((string key, JsonNode? node) in values)
+        {
+            if (node is JsonObject slots && rules.IsSynced(key, out _)
+                && TryGetEffectiveValue(slots, environmentId, out JsonNode? value))
+            {
+                effective[key] = value?.DeepClone();
+            }
+        }
+
+        return effective;
+    }
+
+    // Until the result is disposed, what changes a section is taken for how it now is and not for an edit (#5192): what
+    // a settings page writes while it is created, loaded or closed, without the user's doing.
+    internal IDisposable SuspendRecording()
+    {
+        Interlocked.Increment(ref _suspended);
+        return Disposable.Create(() => Interlocked.Decrement(ref _suspended));
+    }
+
+    // Sets values here without recording them, as an apply does.
+    internal SettingsSyncApplyResult ApplyValues(IReadOnlyDictionary<string, JsonNode?> values)
+    {
+        var applied = new List<string>();
+        foreach (Section section in Sections)
+        {
+            (string name, ConfigurationBase config) = section;
+            JsonObject current = Serialize(config);
+            var changes = new List<(string Member, string Key, JsonNode? Value)>();
+            foreach ((string key, JsonNode? value) in values)
+            {
+                if (!TryGetMember(name, key, out string? member))
+                    continue;
+
+                lock (_gate)
+                {
+                    if (current.TryGetPropertyValue(member, out JsonNode? now) && SettingsSyncJson.DeepEquals(now, value))
+                        _rejected.Remove(key);
+                    else if (!(_rejected.TryGetValue(key, out JsonNode? rejected) && SettingsSyncJson.DeepEquals(rejected, value)))
+                        changes.Add((member, key, value));
+                }
+            }
+
+            if (changes.Count == 0)
+                continue;
+
+            // A section is read whole: ViewConfig resets Theme and the window bounds when their keys are missing, so
+            // the changed keys go over the section as it is now.
+            var overlay = (JsonObject)current.DeepClone();
+            foreach ((string member, _, JsonNode? value) in changes)
+                overlay[member] = value?.DeepClone();
+
+            _applyingThread = Environment.CurrentManagedThreadId;
+            try
+            {
+                CoreSerializer.PopulateFromJsonObject(config, config.GetType(), overlay);
+            }
+            finally
+            {
+                _applyingThread = 0;
+            }
+
+            foreach ((string property, Exception exception) in config.TakeDeserializeFailures())
+                _logger.LogWarning(exception, "Could not apply the synced {Section}.{Setting}.", name, property);
+
+            JsonObject after = Serialize(config);
+            lock (_gate)
+            {
+                // Not for a section that left while it was being set.
+                if (_lastSeen.ContainsKey(name))
+                    _lastSeen[name] = after;
+
+                foreach ((string member, string key, JsonNode? value) in changes)
+                {
+                    if (after.TryGetPropertyValue(member, out JsonNode? now) && SettingsSyncJson.DeepEquals(now, value))
+                    {
+                        _rejected.Remove(key);
+                        applied.Add(key);
+                    }
+                    else
+                    {
+                        // The value stays as it is in the cloud, and this one is not pushed back over it.
+                        _rejected[key] = value?.DeepClone();
+                        _logger.LogWarning("The synced {Key} could not be set here, so it keeps its value.", key);
+                    }
+                }
+            }
+
+            OnApplied(section);
+        }
+
+        return new SettingsSyncApplyResult(applied);
+    }
+
+    // A section is the document's from here on: how it is now is how this process first saw it.
+    protected void Track(Section section)
+    {
+        JsonObject seen = Serialize(section.Config);
+        lock (_gate)
+            _lastSeen[section.Name] = seen;
+    }
+
+    // The section left the document, and nothing of it is kept.
+    protected void Forget(Section section)
+    {
+        lock (_gate)
+        {
+            _lastSeen.Remove(section.Name);
+            foreach (string key in _rejected.Keys.Where(key => TryGetMember(section.Name, key, out _)).ToArray())
+                _rejected.Remove(key);
+        }
+    }
+
+    // An apply set values of the section here. Called on the UI thread.
+    protected virtual void OnApplied(Section section)
+    {
+    }
+
+    // A section says that it changed: finds the keys an edit changed by comparing it with how this process last saw it.
+    // Nothing escapes: the section raises this from inside a setter, or before it is saved.
+    protected void OnSectionChanged(Section section)
+    {
+        try
+        {
+            if (_applyingThread == Environment.CurrentManagedThreadId)
+                return;
+
+            (string name, ConfigurationBase config) = section;
+            JsonObject current = Serialize(config);
+            JsonObject? previous;
+            lock (_gate)
+            {
+                // A section that left the document is no longer followed.
+                if (!_lastSeen.TryGetValue(name, out previous))
+                    return;
+
+                _lastSeen[name] = current;
+            }
+
+            if (Volatile.Read(ref _suspended) > 0)
+                return;
+
+            var changes = new List<SettingsSyncLocalChange>();
+            foreach ((string member, JsonNode? value) in current)
+            {
+                string key = $"{name}.{member}";
+                if (!Rules.IsSynced(key, out _)
+                    || (previous.TryGetPropertyValue(member, out JsonNode? old) && SettingsSyncJson.DeepEquals(old, value)))
+                {
+                    continue;
+                }
+
+                lock (_gate)
+                    _rejected.Remove(key);
+                changes.Add(new SettingsSyncLocalChange(key, value?.DeepClone()));
+            }
+
+            OnLocalChanged(changes);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Could not record a settings change for settings sync.");
+        }
+    }
+
+    // The member of a section that a key names. A section's name may hold dots, as a type's full name does; a member's
+    // never does, so "A.B.C" is no member of a section "A".
+    private static bool TryGetMember(string section, string key, [NotNullWhen(true)] out string? member)
+    {
+        if (key.Length > section.Length + 1 && key[section.Length] == '.'
+            && key.StartsWith(section, StringComparison.Ordinal) && key.IndexOf('.', section.Length + 1) < 0)
+        {
+            member = key[(section.Length + 1)..];
+            return true;
+        }
+
+        member = null;
+        return false;
+    }
+
+    // The key's slots, added when the key is missing. False when a newer build wrote the key in a form this one cannot
+    // read, which then stays as it is.
+    private static bool TryGetSlots(JsonObject values, string key, [NotNullWhen(true)] out JsonObject? slots)
+    {
+        if (!values.TryGetPropertyValue(key, out JsonNode? node))
+        {
+            slots = [];
+            values[key] = slots;
+            return true;
+        }
+
+        slots = node as JsonObject;
+        return slots is not null;
+    }
+
+    private static bool HasOwnValue(JsonObject slots, string environmentId)
+        => slots[EnvironmentsProperty] is JsonObject own && own.ContainsKey(environmentId);
+
+    private static bool RemoveOwnValue(JsonObject slots, string environmentId)
+    {
+        if (slots[EnvironmentsProperty] is not JsonObject own || !own.Remove(environmentId))
+            return false;
+
+        if (own.Count == 0)
+            slots.Remove(EnvironmentsProperty);
+        return true;
+    }
+
+    // This environment's own value, otherwise the default.
+    private static bool TryGetEffectiveValue(JsonObject slots, string environmentId, out JsonNode? value)
+    {
+        if (slots[EnvironmentsProperty] is JsonObject own && own.TryGetPropertyValue(environmentId, out value))
+            return true;
+
+        return slots.TryGetPropertyValue(DefaultProperty, out value);
+    }
+
+    private static JsonObject Serialize(ConfigurationBase config) => CoreSerializer.SerializeToJsonObject(config);
+
+    // A settings object, and the name its keys start with.
+    protected readonly record struct Section(string Name, ConfigurationBase Config);
+}
