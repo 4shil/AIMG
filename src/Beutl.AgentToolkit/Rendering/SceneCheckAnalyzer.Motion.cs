@@ -368,3 +368,373 @@ public sealed partial class SceneCheckAnalyzer
             {
                 if (!IsAllowedStillVisual(child, ref visualCount)) return false;
             }
+
+            return true;
+        }
+
+        if (obj is DrawableDecorator decorator)
+        {
+            foreach (Drawable child in decorator.Children)
+            {
+                if (!IsAllowedStillVisual(child, ref visualCount)) return false;
+            }
+
+            return true;
+        }
+
+        if (obj is TextBlock or Shape or SourceImage)
+        {
+            visualCount++;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsAllowedFilterEffect(FilterEffect effect)
+    {
+        if (!effect.IsEnabled.Value)
+        {
+            return true;
+        }
+
+        if (effect is IPresenter)
+        {
+            return false;
+        }
+
+        if (effect is FilterEffectGroup group)
+        {
+            foreach (FilterEffect child in group.Children)
+            {
+                if (!IsAllowedFilterEffect(child))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        return s_allowedFilterEffects.Contains(effect.GetType());
+    }
+
+    private static bool IsAllowedBrush(Brush brush)
+    {
+        if (!brush.IsEnabled.Value)
+        {
+            return true;
+        }
+
+        return brush is not IPresenter && s_allowedBrushes.Contains(brush.GetType());
+    }
+
+    private static bool PropertyHasActiveExpression(IProperty property)
+    {
+        if (property is IExpressionProperty expressionProperty)
+        {
+            if (expressionProperty.Expression is { } expression && expression is not IKeyFrameExpression)
+            {
+                return true;
+            }
+
+            if (expressionProperty.HasExpression)
+            {
+                return true;
+            }
+        }
+
+        if (property.GetPropertyAnimation() is IComponentAnimation components)
+        {
+            foreach (IProperty component in components.Components)
+            {
+                if (PropertyHasActiveExpression(component))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool NodeMemberHasActiveExpression(INodeMember member)
+        => member.Property is IExpressionPropertyAdapter expressionProperty
+           && (expressionProperty.HasExpression
+               || (expressionProperty.Expression is { } expression && expression is not IKeyFrameExpression));
+
+    private static bool HasOverlappingTransition(Element element, TimeRange windowRange)
+    {
+        if (ElementTransitions.GetBoundaryAtStart(element) is { } start
+            && start.Region.Intersects(windowRange))
+        {
+            return true;
+        }
+
+        return ElementTransitions.GetBoundaryAtEnd(element) is { } end
+               && end.Region.Intersects(windowRange);
+    }
+
+    // Collected once, so that a scene with many clips is not walked again for each of them.
+    private static List<(TimeRange Range, PortalObject Portal)> CollectPortals(Scene scene)
+    {
+        var portals = new List<(TimeRange Range, PortalObject Portal)>();
+        foreach (Element holder in scene.Children)
+        {
+            if (!holder.IsEnabled.Value || !holder.IsVisibleInOutput.Value) continue;
+
+            foreach (EngineObject obj in holder.Objects)
+            {
+                if (obj is not PortalObject { IsEnabled.Value: true } portal) continue;
+
+                portals.Add((holder.Range, portal));
+
+                // A transition draws its elements past their own ranges.
+                if (ElementTransitions.GetBoundaryAtStart(holder) is { } start) portals.Add((start.Region, portal));
+                if (ElementTransitions.GetBoundaryAtEnd(holder) is { } end) portals.Add((end.Region, portal));
+            }
+        }
+
+        return portals;
+    }
+
+    private static bool IsCoveredByPortal(
+        IReadOnlyList<(TimeRange Range, PortalObject Portal)> portals,
+        Element target,
+        TimeRange windowRange)
+    {
+        int targetLayer = target.ZIndex.Value;
+        TimeRange checkedRange = target.Range.Intersect(windowRange);
+        foreach ((TimeRange range, PortalObject portal) in portals)
+        {
+            if (!range.Intersects(checkedRange) || targetLayer <= portal.ZIndex.Value) continue;
+
+            // An expression can make the span any length.
+            if (portal.Count.HasExpression || targetLayer <= portal.ZIndex.Value + portal.Count.Value) return true;
+        }
+
+        return false;
+    }
+
+    private static bool SkipMotionChild(object child, IReadOnlySet<Guid>? ignoreIds)
+    {
+        if (child is ProjectItem)
+        {
+            return true;
+        }
+
+        if (child is Sound)
+        {
+            return true;
+        }
+
+        return child is EngineObject obj
+               && (!obj.IsEnabled.Value || ignoreIds?.Contains(obj.Id.Value) == true);
+    }
+
+    private static List<MotionAnimation> EnumerateMotionAnimations(
+        Element element,
+        IReadOnlyList<object> objects)
+    {
+        var result = new List<MotionAnimation>();
+        var visited = new HashSet<IKeyFrameAnimation>();
+
+        foreach (object item in objects)
+        {
+            if (item is EngineObject obj)
+            {
+                TimeRange ownerRange = ResolveOwnerRange(element, obj.TimeRange.Value);
+                foreach (IProperty property in obj.Properties)
+                {
+                    if (property is IExpressionProperty { Expression: { } expression } && expression is not IKeyFrameExpression)
+                    {
+                        continue;
+                    }
+
+                    if (property.GetPropertyAnimation() is not { } propertyAnimation)
+                    {
+                        continue;
+                    }
+
+                    if (propertyAnimation is IComponentAnimation components)
+                    {
+                        foreach (IProperty component in components.Components)
+                        {
+                            if (component is IExpressionProperty { Expression: { } componentExpression }
+                                && componentExpression is not IKeyFrameExpression)
+                            {
+                                continue;
+                            }
+
+                            if (component.GetKeyFrameAnimation() is { } animation && visited.Add(animation))
+                            {
+                                MediaTime offset = animation.UseGlobalClock.Value
+                                    ? MediaTime.Zero
+                                    : ownerRange.Start;
+                                result.Add(new MotionAnimation(
+                                    animation,
+                                    offset,
+                                    ownerRange,
+                                    $"{property.Name}.{component.Name}",
+                                    obj.GetType().Name,
+                                    obj.Id.Value.ToString()));
+                            }
+                        }
+                    }
+                    else if (property.GetKeyFrameAnimation() is { } animation && visited.Add(animation))
+                    {
+                        MediaTime offset = animation.UseGlobalClock.Value
+                            ? MediaTime.Zero
+                            : ownerRange.Start;
+                        result.Add(new MotionAnimation(
+                            animation,
+                            offset,
+                            ownerRange,
+                            property.Name,
+                            obj.GetType().Name,
+                            obj.Id.Value.ToString()));
+                    }
+                }
+            }
+
+            if (item is INodeMember member)
+            {
+                if (member is IEnginePropertyBackedInputPort
+                    || NodeMemberHasActiveExpression(member)
+                    || member.Property is not IAnimatablePropertyAdapter { Animation: { } animation }
+                    || !visited.Add(animation))
+                {
+                    continue;
+                }
+
+                GraphNode? parent = member.FindHierarchicalParent<GraphNode>();
+                if (parent is null)
+                {
+                    continue;
+                }
+
+                GraphNode owner = parent;
+                TimeRange ownerRange = ResolveOwnerRange(element, owner.TimeRange.Value);
+                MediaTime offset = animation.UseGlobalClock.Value ? MediaTime.Zero : ownerRange.Start;
+                result.Add(new MotionAnimation(
+                    animation,
+                    offset,
+                    ownerRange,
+                    member.Property!.DisplayName,
+                    owner.GetType().Name,
+                    owner.Id.Value.ToString()));
+            }
+        }
+
+        return result;
+    }
+
+    private static TimeRange ResolveOwnerRange(Element element, TimeRange ownerRange)
+        => ownerRange.Duration > MediaTime.Zero ? ownerRange : element.Range;
+
+    private static List<MotionSegment> CollectMotionSegments(
+        Scene scene,
+        Element element,
+        IReadOnlyList<MotionAnimation> animations,
+        TimeRange windowRange,
+        CancellationToken cancellationToken)
+    {
+        var segments = new List<MotionSegment>();
+        foreach (MotionAnimation animation in animations)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            IList<IKeyFrame> keyFrames = animation.Animation.KeyFrames;
+            for (int index = 1; index < keyFrames.Count; index++)
+            {
+                IKeyFrame previous = keyFrames[index - 1];
+                IKeyFrame current = keyFrames[index];
+                MediaTime previousTime = previous.KeyTime.Value;
+                MediaTime currentTime = current.KeyTime.Value;
+                if (currentTime <= previousTime || Equals(previous.Value, current.Value))
+                {
+                    continue;
+                }
+
+                TimeRange segmentRange = TimeRange.FromRange(
+                    animation.Offset + previousTime,
+                    animation.Offset + currentTime);
+                TimeRange visibleRange = element.Range
+                    .Intersect(animation.OwnerRange)
+                    .Intersect(windowRange);
+                TimeRange overlap = segmentRange.Intersect(visibleRange);
+                if (overlap.Duration <= MediaTime.Zero)
+                {
+                    continue;
+                }
+
+                Easing? easing = current.Easing.Value;
+                bool linear = easing is LinearEasing
+                              || (easing is SplineEasing spline
+                                  && spline.X1 == spline.Y1
+                                  && spline.X2 == spline.Y2);
+                EasingCategory category = easing is HoldEasing
+                    ? EasingCategory.Hold
+                    : linear
+                        ? EasingCategory.Linear
+                        : EasingCategory.Curved;
+                segments.Add(new MotionSegment(
+                    overlap,
+                    category,
+                    // A hold keeps the old value until its end, so nothing moves when it ends outside the range.
+                    category != EasingCategory.Hold || segmentRange.End < visibleRange.End,
+                    easing?.GetType().Name ?? "Unknown",
+                    animation.PropertyName,
+                    animation.OwnerTypeName,
+                    animation.OwnerId));
+            }
+        }
+
+        return segments;
+    }
+
+    private static void AddFindingsWithLimit(
+        List<SceneCheckFinding> findings,
+        List<string> warnings,
+        string code)
+    {
+        if (findings.Count > MaxFindingsPerCode)
+        {
+            int total = findings.Count;
+            SceneCheckFinding[] ordered = [.. findings
+                .OrderBy(finding => finding.TimeRange.StartSeconds)
+                .ThenBy(finding => finding.ElementId, StringComparer.Ordinal)
+                .ThenBy(finding => finding.Code, StringComparer.Ordinal)];
+            findings.Clear();
+            findings.AddRange(ordered.Take(MaxFindingsPerCode));
+            warnings.Add(
+                $"Reported the first {MaxFindingsPerCode} {code} findings by start time; {total} {code} findings were measured in total.");
+        }
+    }
+
+    private sealed record MotionAnimation(
+        IKeyFrameAnimation Animation,
+        MediaTime Offset,
+        TimeRange OwnerRange,
+        string PropertyName,
+        string OwnerTypeName,
+        string OwnerId);
+
+    private sealed record MotionSegment(
+        TimeRange Range,
+        EasingCategory Category,
+        bool MovesInRange,
+        string EasingTypeName,
+        string PropertyName,
+        string OwnerTypeName,
+        string OwnerId)
+    {
+        public string PropertyLabel => $"{OwnerTypeName}.{PropertyName}";
+    }
+
+    private enum EasingCategory
+    {
+        Linear,
+        Curved,
+        Hold
+    }
+}

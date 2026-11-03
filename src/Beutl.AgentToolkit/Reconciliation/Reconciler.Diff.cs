@@ -320,3 +320,325 @@ public sealed partial class Reconciler
         if (HasUnchangedDocumentProperty(currentMarkers, desiredMarkers, marker.Id.Value, nameof(SceneMarker.Position)))
         {
             return true;
+        }
+
+        if (liveScene is null)
+        {
+            return false;
+        }
+
+        SceneMarker? existing = liveScene.Markers.FirstOrDefault(item => item.Id.Value == marker.Id.Value);
+        return existing is not null && existing.Position.Value == marker.Position.Value;
+    }
+
+    private static bool HadSameTime(
+        Element? liveElement,
+        Dictionary<Guid, JsonObject> currentMarkers,
+        Dictionary<Guid, JsonObject> desiredMarkers,
+        ElementMarker marker)
+    {
+        // Compare document form first: a marker written from an earlier frame rate can lose sub-tick precision
+        // when the sandbox reads it back under a different frame grid, even though the edit left Time unchanged.
+        if (HasUnchangedDocumentProperty(currentMarkers, desiredMarkers, marker.Id.Value, nameof(Marker.Time)))
+        {
+            return true;
+        }
+
+        if (liveElement is null)
+        {
+            return false;
+        }
+
+        ElementMarker? existing = liveElement.Markers.FirstOrDefault(item => item.Id.Value == marker.Id.Value);
+        return existing is not null && existing.Time.Value == marker.Time.Value;
+    }
+
+    private static bool HadSameTarget(Element? liveElement, ElementMarker marker)
+    {
+        if (liveElement is null)
+        {
+            return false;
+        }
+
+        ElementMarker? existing = liveElement.Markers.FirstOrDefault(item => item.Id.Value == marker.Id.Value);
+        return existing is not null
+               && existing.ObjectId.Value == marker.ObjectId.Value
+               && string.Equals(existing.PropertyName.Value, marker.PropertyName.Value, StringComparison.Ordinal);
+    }
+
+    private void CompareObject(
+        ObjectLookup objects,
+        Lazy<Dictionary<Guid, JsonObject>> appliedObjects,
+        JsonObject current,
+        JsonObject desired,
+        string path,
+        List<ChangeSetEntry> changes,
+        List<ValidationOutcome> validation)
+    {
+        string? targetId = desired.TryGetPropertyValue(nameof(CoreObject.Id), out JsonNode? idNode)
+            ? idNode?.GetValue<string>()
+            : null;
+
+        foreach (KeyValuePair<string, JsonNode?> pair in desired)
+        {
+            if (ShouldSkip(pair.Key))
+            {
+                continue;
+            }
+
+            current.TryGetPropertyValue(pair.Key, out JsonNode? currentNode);
+            string childPath = $"{path}/{pair.Key}";
+
+            if (currentNode is JsonObject currentObject && pair.Value is JsonObject desiredObject)
+            {
+                CompareObject(objects, appliedObjects, currentObject, desiredObject, childPath, changes, validation);
+            }
+            else if (currentNode is JsonArray currentArray && pair.Value is JsonArray desiredArray)
+            {
+                CompareArray(objects, appliedObjects, currentArray, desiredArray, childPath, changes, validation);
+            }
+            else if (currentNode is null && pair.Value is JsonArray addedArray && CollectionReconciler.IsIdentityArray(addedArray))
+            {
+                CompareArray(objects, appliedObjects, [], addedArray, childPath, changes, validation);
+            }
+            else if (!JsonEquals(currentNode, pair.Value))
+            {
+                changes.Add(new ChangeSetEntry(
+                    ChangeOperations.SetProperty,
+                    childPath,
+                    targetId,
+                    currentNode?.DeepClone(),
+                    pair.Value?.DeepClone()));
+                AddValidation(objects, desired, pair.Key, pair.Value, validation);
+            }
+        }
+
+        foreach (KeyValuePair<string, JsonNode?> pair in current)
+        {
+            if (!ShouldSkip(pair.Key) && !desired.ContainsKey(pair.Key))
+            {
+                // Some missing members clear (lists and nullable targets), while others keep their value.
+                // Consult the result of applying the document only when it actually omits a member.
+                if (Guid.TryParse(targetId, out Guid id)
+                    && appliedObjects.Value.TryGetValue(id, out JsonObject? applied)
+                    && applied.TryGetPropertyValue(pair.Key, out JsonNode? kept)
+                    && JsonEquals(pair.Value, kept))
+                {
+                    continue;
+                }
+
+                if (pair.Value is JsonArray removedArray && CollectionReconciler.IsIdentityArray(removedArray))
+                {
+                    CompareArray(objects, appliedObjects, removedArray, [], $"{path}/{pair.Key}", changes, validation);
+                }
+                else
+                {
+                    changes.Add(new ChangeSetEntry(
+                        ChangeOperations.SetProperty,
+                        $"{path}/{pair.Key}",
+                        targetId,
+                        pair.Value?.DeepClone(),
+                        null));
+                }
+            }
+        }
+    }
+
+    private void CompareArray(
+        ObjectLookup objects,
+        Lazy<Dictionary<Guid, JsonObject>> appliedObjects,
+        JsonArray current,
+        JsonArray desired,
+        string path,
+        List<ChangeSetEntry> changes,
+        List<ValidationOutcome> validation)
+    {
+        if (!CollectionReconciler.IsIdentityArray(current) && !CollectionReconciler.IsIdentityArray(desired))
+        {
+            if (!JsonEquals(current, desired))
+            {
+                changes.Add(new ChangeSetEntry(
+                    ChangeOperations.SetProperty,
+                    path,
+                    null,
+                    current.DeepClone(),
+                    desired.DeepClone()));
+            }
+
+            return;
+        }
+
+        Dictionary<Guid, (int Index, JsonObject Node)> currentById = IndexById(current);
+        Dictionary<Guid, (int Index, JsonObject Node)> desiredById = IndexById(desired);
+
+        // Absolute indices shift on insertion or removal. Only compare the relative order of
+        // surviving siblings, recording the fewest moves as those outside the longest unchanged order.
+        Guid[] survivors = [.. desiredById.Keys.Where(currentById.ContainsKey)];
+        HashSet<Guid> inOrder = LongestOrderedSurvivors(
+            survivors, [.. survivors.Select(id => currentById[id].Index)]);
+        foreach (KeyValuePair<Guid, (int Index, JsonObject Node)> desiredItem in desiredById)
+        {
+            if (!currentById.TryGetValue(desiredItem.Key, out (int Index, JsonObject Node) currentItem))
+            {
+                changes.Add(new ChangeSetEntry(
+                    ChangeOperations.InsertChild,
+                    path,
+                    desiredItem.Key.ToString(),
+                    null,
+                    desiredItem.Value.Node.DeepClone(),
+                    desiredItem.Value.Index));
+                continue;
+            }
+
+            if (!inOrder.Contains(desiredItem.Key))
+            {
+                changes.Add(new ChangeSetEntry(
+                    ChangeOperations.MoveChild,
+                    path,
+                    desiredItem.Key.ToString(),
+                    null,
+                    null,
+                    desiredItem.Value.Index));
+            }
+
+            CompareObject(objects, appliedObjects, currentItem.Node, desiredItem.Value.Node, $"{path}[Id={desiredItem.Key}]", changes, validation);
+        }
+
+        foreach (KeyValuePair<Guid, (int Index, JsonObject Node)> currentItem in currentById)
+        {
+            if (!desiredById.ContainsKey(currentItem.Key))
+            {
+                changes.Add(new ChangeSetEntry(
+                    ChangeOperations.RemoveChild,
+                    path,
+                    currentItem.Key.ToString(),
+                    currentItem.Value.Node.DeepClone(),
+                    null,
+                    currentItem.Value.Index));
+            }
+        }
+    }
+
+    // The longest subsequence of ids whose current indices already increase, found by patience
+    // sorting. A survivor outside it has to move relative to the survivors inside it.
+    private static HashSet<Guid> LongestOrderedSurvivors(Guid[] ids, int[] positions)
+    {
+        int[] tails = new int[ids.Length];
+        int[] previous = new int[ids.Length];
+        int length = 0;
+        for (int index = 0; index < ids.Length; index++)
+        {
+            int low = 0;
+            int high = length;
+            while (low < high)
+            {
+                int mid = (low + high) / 2;
+                if (positions[tails[mid]] < positions[index])
+                    low = mid + 1;
+                else
+                    high = mid;
+            }
+
+            previous[index] = low > 0 ? tails[low - 1] : -1;
+            tails[low] = index;
+            if (low == length) length++;
+        }
+
+        var result = new HashSet<Guid>(length);
+        for (int index = length > 0 ? tails[length - 1] : -1; index >= 0; index = previous[index])
+        {
+            result.Add(ids[index]);
+        }
+
+        return result;
+    }
+
+    private static Dictionary<Guid, (int Index, JsonObject Node)> IndexById(JsonArray array)
+    {
+        var result = new Dictionary<Guid, (int Index, JsonObject Node)>();
+        for (int i = 0; i < array.Count; i++)
+        {
+            if (array[i] is JsonObject obj && CollectionReconciler.TryGetId(obj, out Guid id))
+            {
+                result[id] = (i, obj);
+            }
+        }
+
+        return result;
+    }
+
+    private void AddValidation(
+        ObjectLookup objects,
+        JsonObject desiredOwner,
+        string propertyName,
+        JsonNode? valueNode,
+        List<ValidationOutcome> validation)
+    {
+        if (!CollectionReconciler.TryGetId(desiredOwner, out Guid ownerId))
+        {
+            return;
+        }
+
+        if (objects.Find(ownerId) is not CoreObject target)
+        {
+            return;
+        }
+
+        try
+        {
+            if (target is KeyFrame && propertyName == nameof(KeyFrame.Easing))
+            {
+                string? easingError = DeclarativeDocumentApplier.ValidateEasingNode(valueNode);
+                validation.Add(easingError is null
+                    ? ValidationOutcome.Ok(valueNode, options: null)
+                    : ValidationOutcome.Rejected(null, $"{propertyName}: {easingError}", options: null));
+                return;
+            }
+
+            CoreSerializerOptions options = DeclarativeDocumentApplier.CreateOptions(
+                DeclarativeDocumentApplier.ResolveBaseUri(target) ?? objects.Root.Uri);
+
+            // A member the type writes itself, such as a node's Position, is not in the property's own form.
+            if (target.Properties.FirstOrDefault(p => p.Name == propertyName) is { } engineProperty
+                && CoreObject.IsAutoSerialized(engineProperty))
+            {
+                object? value = valueNode is null
+                    ? null
+                    : EnumJsonValueNormalizer.Deserialize(valueNode, engineProperty.ValueType, options);
+                validation.Add(ValidationEvaluator.Evaluate(fonts, engineProperty, value, options));
+            }
+        }
+        catch (Exception ex)
+        {
+            Type? targetType = ResolvePropertyType(target, propertyName);
+            validation.Add(ValidationOutcome.Rejected(
+                null,
+                $"{propertyName}: {ex.Message}",
+                options: null,
+                targetType is null ? null : ValidationEvaluator.CreateValueHint(targetType)));
+        }
+    }
+
+    private static Type? ResolvePropertyType(CoreObject target, string propertyName)
+        => target.Properties.FirstOrDefault(p => p.Name == propertyName)?.ValueType;
+
+    private static bool ShouldSkip(string propertyName)
+    {
+        return propertyName is SchemaVersion.PropertyName or "$type" or nameof(CoreObject.Id) or "Uri";
+    }
+
+    private static bool JsonEquals(JsonNode? left, JsonNode? right)
+    {
+        if (left is null && right is null)
+        {
+            return true;
+        }
+
+        if (left is null || right is null)
+        {
+            return false;
+        }
+
+        return left.ToJsonString() == right.ToJsonString();
+    }
+}

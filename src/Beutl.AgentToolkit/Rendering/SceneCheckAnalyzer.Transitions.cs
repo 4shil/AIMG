@@ -220,3 +220,225 @@ public sealed partial class SceneCheckAnalyzer
 
             times.AddRange(chosen);
             probedGaps++;
+        }
+
+        MediaTime[] ordered = [.. times.Distinct().OrderBy(time => time)];
+        return new TransitionProbePlan(ordered, probedGaps, gaps.Count);
+    }
+
+    // At most maximum frames strictly between start and end, evenly spread and including the first and the last,
+    // picked by frame number so that a long gap costs no more than a short one. Null when they would not fit in
+    // budget, the probes left for the call.
+    internal static List<MediaTime>? PickFramesBetween(
+        MediaTime start, MediaTime end, Rational rate, int maximum, int budget)
+    {
+        long first = start.ToFrame(rate, MidpointRounding.ToNegativeInfinity) + 1;
+        long last = end.ToFrame(rate, MidpointRounding.ToPositiveInfinity) - 1;
+        long available = last - first + 1;
+        if (available <= 0 || maximum <= 0) return [];
+
+        int count = (int)Math.Min(available, maximum);
+        if (count > budget) return null;
+
+        var chosen = new List<MediaTime>(count);
+        for (int index = 0; index < count; index++)
+        {
+            long frame = count == 1
+                ? first
+                : first + (long)Math.Round(index * (available - 1) / (double)(count - 1));
+            MediaTime time = MediaTime.FromFrames(frame, rate);
+            if (time > start && time < end && (chosen.Count == 0 || chosen[^1] != time)) chosen.Add(time);
+        }
+
+        return chosen;
+    }
+
+    private static List<DetailSample> MergeDetailSamples(
+        IReadOnlyList<DetailSample> first,
+        IReadOnlyList<DetailSample> second)
+        => [.. first.Concat(second).DistinctBy(sample => sample.Time).OrderBy(sample => sample.Time)];
+
+    private static bool IsFlat(DetailSample sample) => sample.DetailRatio <= FlatDetailRatio;
+
+    // Runs of samples that dip, each grown over the neighbours that are as low as its threshold, so that a run
+    // measures the whole low state: the middle of a minimal card held a little longer than the window also sees
+    // richer frames on both sides, and only the grown run shows that the card is held. A run that reaches the start
+    // or the end of the checked window is not between richer frames and is left out.
+    private static List<ContentDipRun> FindContentDipRuns(IReadOnlyList<DetailSample> samples, double windowSeconds)
+    {
+        bool[] dips = FindContentDips(samples, windowSeconds, out double[] references);
+        int count = samples.Count;
+        var runs = new List<ContentDipRun>();
+        for (int index = 0; index < count;)
+        {
+            if (!dips[index])
+            {
+                index++;
+                continue;
+            }
+
+            int start = index;
+            while (index + 1 < count && dips[index + 1]) index++;
+            int end = index;
+            index++;
+
+            int lowest = start;
+            for (int sample = start + 1; sample <= end; sample++)
+            {
+                if (samples[sample].DetailRatio < samples[lowest].DetailRatio) lowest = sample;
+            }
+
+            double threshold = ContentDipRatio * references[lowest];
+            while (start > 0 && samples[start - 1].DetailRatio <= threshold) start--;
+            while (end < count - 1 && samples[end + 1].DetailRatio <= threshold) end++;
+
+            if (runs.Count > 0 && start <= runs[^1].End + 1)
+            {
+                ContentDipRun previous = runs[^1];
+                bool lower = samples[lowest].DetailRatio < samples[previous.Lowest].DetailRatio;
+                runs[^1] = new ContentDipRun(
+                    previous.Start,
+                    Math.Max(previous.End, end),
+                    lower ? lowest : previous.Lowest,
+                    lower ? references[lowest] : previous.Reference);
+            }
+            else
+            {
+                runs.Add(new ContentDipRun(start, end, lowest, references[lowest]));
+            }
+
+            index = Math.Max(index, end + 1);
+        }
+
+        runs.RemoveAll(run => run.Start == 0 || run.End == count - 1);
+        return runs;
+    }
+
+    // A sample dips when it holds at most ContentDipRatio of the detail of both the richest sample within the window
+    // before it and the richest within the window after it. A sample without frames on both sides never dips, so
+    // the opening and the ending of the checked window are left to opening_motion and blank_frames.
+    private static bool[] FindContentDips(
+        IReadOnlyList<DetailSample> samples,
+        double windowSeconds,
+        out double[] references)
+    {
+        int count = samples.Count;
+        var dips = new bool[count];
+        references = new double[count];
+        for (int index = 0; index < count; index++)
+        {
+            double time = samples[index].Seconds;
+            double before = -1;
+            for (int other = index - 1; other >= 0 && time - samples[other].Seconds <= windowSeconds + Epsilon; other--)
+            {
+                before = Math.Max(before, samples[other].DetailRatio);
+            }
+
+            double after = -1;
+            for (int other = index + 1;
+                 other < count && samples[other].Seconds - time <= windowSeconds + Epsilon;
+                 other++)
+            {
+                after = Math.Max(after, samples[other].DetailRatio);
+            }
+
+            if (before < 0 || after < 0) continue;
+
+            double reference = Math.Min(before, after);
+            references[index] = reference;
+            dips[index] = reference >= ContentDipMinReferenceRatio
+                          && samples[index].DetailRatio <= ContentDipRatio * reference;
+        }
+
+        return dips;
+    }
+
+    private static void AddFlatFrameFindings(
+        List<SceneCheckFinding> findings,
+        IReadOnlyList<DetailSample> samples,
+        double frameSeconds,
+        double maxSeconds,
+        bool blankFramesReported)
+    {
+        int count = samples.Count;
+        for (int index = 0; index < count;)
+        {
+            if (!IsFlat(samples[index]))
+            {
+                index++;
+                continue;
+            }
+
+            int start = index;
+            while (index + 1 < count && IsFlat(samples[index + 1])) index++;
+            int end = index;
+            index++;
+
+            // Only a flat run between detailed frames is transitional: at the window's edge it may open or close the
+            // video. A run of blank samples is blank_span's when blank_frames runs and the run holds a sample of the
+            // regular grid, the only samples blank_frames sees; any other blank run is reported here.
+            if (start == 0 || end == count - 1) continue;
+            if (blankFramesReported
+                && Enumerable.Range(start, end - start + 1).All(sample => samples[sample].Blank)
+                && Enumerable.Range(start, end - start + 1).Any(sample => !samples[sample].Probe))
+            {
+                continue;
+            }
+
+            double duration = samples[end].Seconds - samples[start].Seconds + frameSeconds;
+            if (duration > maxSeconds + Epsilon) continue;
+
+            double peakDetail = Enumerable.Range(start, end - start + 1).Max(sample => samples[sample].DetailRatio);
+            findings.Add(new SceneCheckFinding(
+                SceneCheckCodes.FlatFrame,
+                null,
+                null,
+                null,
+                null,
+                new SceneCheckTimeRange(Round(samples[start].Seconds), Round(samples[end].Seconds)),
+                $"edges in at most {FormatPercent(peakDetail)} of the frame's tiles for about {N(duration)} s between detailed frames",
+                $"flat when edges show in at most {FormatPercent(FlatDetailRatio)} of the frame's tiles; reported for a run of at most {N(maxSeconds)} s between detailed frames",
+                null,
+                end - start + 1,
+                start == end,
+                FlatFrameHint));
+        }
+    }
+
+    private static void AddContentDipFindings(
+        List<SceneCheckFinding> findings,
+        IReadOnlyList<DetailSample> samples,
+        double frameSeconds,
+        double maxSeconds)
+    {
+        foreach (ContentDipRun run in FindContentDipRuns(samples, maxSeconds))
+        {
+            double duration = samples[run.End].Seconds - samples[run.Start].Seconds + frameSeconds;
+            if (duration < ContentDipMinSeconds - Epsilon || duration > maxSeconds + Epsilon) continue;
+
+            findings.Add(new SceneCheckFinding(
+                SceneCheckCodes.ContentDip,
+                null,
+                null,
+                null,
+                null,
+                new SceneCheckTimeRange(Round(samples[run.Start].Seconds), Round(samples[run.End].Seconds)),
+                $"edges in {FormatPercent(samples[run.Lowest].DetailRatio)} of the frame's tiles at the lowest against {FormatPercent(run.Reference)} within {N(maxSeconds)} s before and after, for about {N(duration)} s",
+                $"a dip holds at most {FormatPercent(ContentDipRatio)} of the detail within {N(maxSeconds)} s before and after it; reported for a run of {N(ContentDipMinSeconds)} to {N(maxSeconds)} s",
+                null,
+                run.End - run.Start + 1,
+                run.Start == run.End,
+                ContentDipHint));
+        }
+    }
+
+    // Probe marks a frame rendered between the regular samples, which blank_frames does not see.
+    private readonly record struct DetailSample(MediaTime Time, double DetailRatio, bool Blank, bool Probe)
+    {
+        public double Seconds => Time.ToSeconds();
+    }
+
+    private sealed record TransitionProbePlan(IReadOnlyList<MediaTime> Times, int ProbedGaps, int GapCount);
+
+    private readonly record struct ContentDipRun(int Start, int End, int Lowest, double Reference);
+}

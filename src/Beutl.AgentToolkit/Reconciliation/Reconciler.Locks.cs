@@ -266,3 +266,272 @@ public sealed partial class Reconciler
             if (!applied.TryGetValue(locked.Id.Value, out (int Index, Element Element) lockedAfter))
             {
                 continue;
+            }
+
+            QueryOverlapCandidates(index, locked, candidates);
+            foreach (Element other in candidates)
+            {
+                if (other == locked
+                    || !Overlaps(other, locked)
+                    || !applied.TryGetValue(other.Id.Value, out (int Index, Element Element) otherAfter)
+                    || !Overlaps(otherAfter.Element, locked)
+                    || (index.CompareSceneOrder(other, locked) > 0) == (otherAfter.Index > lockedAfter.Index))
+                {
+                    continue;
+                }
+
+                return new ToolError(
+                    ErrorCode.ValidationRejected,
+                    $"Element {DescribeElement(other)} overlaps locked element {DescribeElement(locked)} on layer {locked.ZIndex.Value}, so their order in Elements, which decides the one drawn on top, cannot change.",
+                    ElementTarget(other),
+                    $"Keep both elements in their order in Elements, or ask the user to unlock the locked element in the timeline. {LockHint}");
+            }
+        }
+
+        return null;
+    }
+
+    // The elements that may overlap this one on its layer, in Elements order, without walking the layer for each lock.
+    private static void QueryOverlapCandidates(SceneElementIndex index, Element element, PooledList<Element> candidates)
+    {
+        candidates.Clear();
+        index.Query(element.Start.Value, element.Range.End, candidates, element.ZIndex.Value);
+        candidates.Span.Sort(index.CompareSceneOrder);
+    }
+
+    private static bool Overlaps(Element element, Element other)
+        => element.ZIndex.Value == other.ZIndex.Value && element.Range.Intersects(other.Range);
+
+    // The elements by Id with their index in Elements; a repeated Id keeps its first element.
+    private static Dictionary<Guid, (int Index, Element Element)> IndexElementsById(IList<Element> elements)
+    {
+        var indexed = new Dictionary<Guid, (int Index, Element Element)>(elements.Count);
+        for (int i = 0; i < elements.Count; i++)
+        {
+            indexed.TryAdd(elements[i].Id.Value, (i, elements[i]));
+        }
+
+        return indexed;
+    }
+
+    private static Dictionary<Guid, int> CountIds(IEnumerable<Element> elements)
+    {
+        var counts = new Dictionary<Guid, int>();
+        foreach (Element element in elements)
+        {
+            counts[element.Id.Value] = counts.GetValueOrDefault(element.Id.Value) + 1;
+        }
+
+        return counts;
+    }
+
+    internal static ToolError CreateLockedElementError(Scene scene, Element element, string target)
+    {
+        string identity = DescribeElement(element);
+        if (element.IsLocked.Value)
+        {
+            return new ToolError(
+                ErrorCode.ValidationRejected,
+                $"Element {identity} is locked, so an agent cannot change, delete or unlock it.",
+                target,
+                $"Leave this element out of the edit, or ask the user to unlock it in the timeline. {LockHint}");
+        }
+
+        if (scene.IsLayerLocked(element.ZIndex.Value))
+        {
+            return new ToolError(
+                ErrorCode.ValidationRejected,
+                $"Element {identity} is on locked layer {element.ZIndex.Value}, so an agent cannot change, delete or move it.",
+                target,
+                $"Leave this element out of the edit, or ask the user to unlock layer {element.ZIndex.Value} in the timeline. {LockHint}");
+        }
+
+        if (scene.IsInLockedGroup(element))
+        {
+            return new ToolError(
+                ErrorCode.ValidationRejected,
+                $"Element {identity} is in a locked group, so an agent cannot change, delete or move it.",
+                target,
+                $"Leave this element out of the edit, or ask the user to unlock the group in the timeline. {LockHint}");
+        }
+
+        return new ToolError(
+            ErrorCode.ValidationRejected,
+            $"Element {identity} could not be fully loaded, so it is read-only in the editor until it is repaired.",
+            target,
+            "Leave this element out of the edit, delete it, or repair it first by removing or replacing what could not be loaded.");
+    }
+
+    // Recovery keeps the file of an element that could not be fully loaded until nothing unloadable is left in it,
+    // so saving would drop any other edit. The edit may delete the element or leave it repaired.
+    private static ToolError? FindUnrepairedProtectedElement(
+        IEditingSession session,
+        Scene scene,
+        Scene sandbox,
+        Element[] protectedElements,
+        JsonObject currentDocument)
+    {
+        if (protectedElements.Length == 0)
+        {
+            return null;
+        }
+
+        Dictionary<Guid, JsonObject> current = IndexSerializedItems(currentDocument, "Elements");
+        Dictionary<Guid, JsonObject> applied = IndexSerializedItems(session.Documents.Read(sandbox), "Elements");
+        foreach (Element element in protectedElements)
+        {
+            if (!applied.TryGetValue(element.Id.Value, out JsonObject? after)
+                || (current.TryGetValue(element.Id.Value, out JsonObject? before) && JsonNode.DeepEquals(before, after)))
+            {
+                continue;
+            }
+
+            // The sandbox is a copy, which keeps no object marked as a blocker by identity, so those are found by Id.
+            HashSet<Guid> blockers = SerializedGraphTraversal.Enumerate(element)
+                .Where(SceneRecovery.IsRecoveryBlocker)
+                .OfType<EngineObject>()
+                .Select(blocker => blocker.Id.Value)
+                .ToHashSet();
+            if (SceneRecovery.IsRecoveryBlocker(element)
+                || sandbox.Children.FirstOrDefault(child => child.Id.Value == element.Id.Value) is not { } repaired
+                || SceneRecovery.HoldsUnresolvedRecoveryBlocker(repaired)
+                || SerializedGraphTraversal.Enumerate(repaired).OfType<EngineObject>().Any(item => blockers.Contains(item.Id.Value)))
+            {
+                return CreateLockedElementError(scene, element, ElementTarget(element));
+            }
+        }
+
+        return null;
+    }
+
+    // An element locked before the edit is still there and serializes the same, apart from its own
+    // IsLocked, which may only turn true. An element that becomes locked in this edit is new protection.
+    private static ToolError? FindChangedLockedElement(
+        IEditingSession session,
+        Scene scene,
+        Scene sandbox,
+        Element[] lockedElements,
+        JsonObject currentDocument)
+    {
+        if (lockedElements.Length == 0)
+        {
+            return null;
+        }
+
+        Dictionary<Guid, JsonObject> current = IndexSerializedItems(currentDocument, "Elements");
+        Dictionary<Guid, JsonObject> applied = IndexSerializedItems(session.Documents.Read(sandbox), "Elements");
+        foreach (Element locked in lockedElements)
+        {
+            if (!current.TryGetValue(locked.Id.Value, out JsonObject? before)
+                || !applied.TryGetValue(locked.Id.Value, out JsonObject? after)
+                || (locked.IsLocked.Value && !IsTrue(after[nameof(Element.IsLocked)]))
+                || !JsonNode.DeepEquals(WithoutLock(before), WithoutLock(after)))
+            {
+                return CreateLockedElementError(scene, locked, ElementTarget(locked));
+            }
+        }
+
+        return null;
+    }
+
+    // A locked layer keeps its row and its lock. Its Name, Color and mute and solo flags stay editable,
+    // as in the timeline.
+    private static ToolError? FindUnlockedLayer(Scene scene, Scene sandbox, TimelineLayer[] lockedLayers)
+    {
+        foreach (TimelineLayer locked in lockedLayers)
+        {
+            // As with duplicate element Ids, only a corrupted project repeats a layer Id, and then one copy
+            // could vouch for another that the edit removed. Refuse until the project is repaired.
+            if (scene.Layers.Count(layer => layer.Id.Value == locked.Id.Value) > 1
+                || sandbox.Layers.Count(layer => layer.Id.Value == locked.Id.Value) > 1)
+            {
+                return new ToolError(
+                    ErrorCode.ValidationRejected,
+                    $"Layer {locked.ZIndex.Value} is locked and shares its Id with another layer, so its lock cannot be checked.",
+                    $"$/Layers[Id={locked.Id.Value}]",
+                    "The project has duplicate layer Ids that must be repaired before an agent can edit this scene.");
+            }
+
+            if (!sandbox.Layers.Any(layer => layer.Id.Value == locked.Id.Value && layer.IsLocked.Value && layer.ZIndex.Value == locked.ZIndex.Value))
+            {
+                return new ToolError(
+                    ErrorCode.ValidationRejected,
+                    $"Layer {locked.ZIndex.Value} is locked, so an agent cannot unlock, move or remove it.",
+                    $"$/Layers[Id={locked.Id.Value}]",
+                    $"Keep the layer's IsLocked, ZIndex and its entry in Layers unchanged; only the user can unlock it in the timeline. {LockHint}");
+            }
+        }
+
+        return null;
+    }
+
+    // Only an element that was already on a locked layer may sit there after the edit, and the check
+    // above keeps it unchanged. A new element, or one moved onto the layer, is refused.
+    private static ToolError? FindElementPlacedOnLockedLayer(Scene scene, Scene sandbox)
+    {
+        if (!scene.Layers.Any(layer => layer.IsLocked.Value))
+        {
+            return null;
+        }
+
+        var currentZIndices = new Dictionary<Guid, int>();
+        foreach (Element element in scene.Children)
+        {
+            currentZIndices.TryAdd(element.Id.Value, element.ZIndex.Value);
+        }
+
+        foreach (Element placed in sandbox.Children)
+        {
+            if (scene.IsLayerLocked(placed.ZIndex.Value)
+                && (!currentZIndices.TryGetValue(placed.Id.Value, out int zIndex) || zIndex != placed.ZIndex.Value))
+            {
+                return new ToolError(
+                    ErrorCode.ValidationRejected,
+                    $"Layer {placed.ZIndex.Value} is locked, so element {DescribeElement(placed)} cannot be placed on it.",
+                    ElementTarget(placed),
+                    $"Use an unlocked layer (ZIndex), or ask the user to unlock layer {placed.ZIndex.Value} in the timeline. {LockHint}");
+            }
+        }
+
+        return null;
+    }
+
+    // The members of owner's listName array by Id; a repeated Id keeps its first member.
+    private static Dictionary<Guid, JsonObject> IndexSerializedItems(JsonObject owner, string listName)
+    {
+        var items = new Dictionary<Guid, JsonObject>();
+        if (owner[listName] is JsonArray array)
+        {
+            foreach (JsonObject item in array.OfType<JsonObject>())
+            {
+                if (CollectionReconciler.TryGetId(item, out Guid id))
+                {
+                    items.TryAdd(id, item);
+                }
+            }
+        }
+
+        return items;
+    }
+
+    private static JsonObject WithoutLock(JsonObject element)
+    {
+        var copy = (JsonObject)element.DeepClone();
+        copy.Remove(nameof(Element.IsLocked));
+        return copy;
+    }
+
+    private static string ElementTarget(Element element) => $"$/Elements[Id={element.Id.Value}]";
+
+    private static bool IsTrue(JsonNode? node)
+    {
+        return node is JsonValue value && value.GetValueKind() == JsonValueKind.True;
+    }
+
+    private static string DescribeElement(Element element)
+    {
+        return string.IsNullOrWhiteSpace(element.Name.Value)
+            ? element.Id.Value.ToString()
+            : $"'{element.Name.Value}' ({element.Id.Value})";
+    }
+}

@@ -314,3 +314,320 @@ public sealed partial class Reconciler
     }
 
     // An instance of the object's type, to name the types of its properties; null for what has none to offer.
+    private static EngineObject? FindPrototype(
+        JsonObject obj,
+        Type? declaredType,
+        Dictionary<Type, EngineObject?> prototypes)
+    {
+        Type? type = declaredType is null ? obj.GetDiscriminator() : CoreSerializer.ResolveActualType(obj, declaredType);
+        if (type is null || type.IsAbstract || !typeof(EngineObject).IsAssignableFrom(type))
+        {
+            return null;
+        }
+
+        if (!prototypes.TryGetValue(type, out EngineObject? prototype))
+        {
+            prototype = type.GetConstructor(Type.EmptyTypes) is null ? null : (EngineObject?)Activator.CreateInstance(type);
+            prototypes[type] = prototype;
+        }
+
+        return prototype;
+    }
+
+    private void ValidateChangedAnimationValues(
+        ObjectLookup sandbox,
+        JsonObject currentDocument,
+        JsonObject desiredDocument,
+        List<ValidationOutcome> validation)
+    {
+        HashSet<Guid> ambiguousIds = CollectionReconciler.CollectDuplicatedIds(currentDocument);
+        ValidateChangedAnimationValuesInNode(
+            sandbox,
+            currentDocument,
+            desiredDocument,
+            ambiguousIds,
+            validation);
+    }
+
+    private void ValidateChangedAnimationValuesInNode(
+        ObjectLookup sandbox,
+        JsonNode? currentNode,
+        JsonNode? desiredNode,
+        IReadOnlySet<Guid> ambiguousIds,
+        List<ValidationOutcome> validation)
+    {
+        if (desiredNode is JsonObject desiredObject)
+        {
+            JsonObject? currentObject = currentNode as JsonObject;
+            if (CollectionReconciler.TryGetId(desiredObject, out Guid id))
+            {
+                ValidateOwnerAnimations(sandbox, currentObject, desiredObject, id, ambiguousIds, validation);
+            }
+
+            foreach ((string propertyName, JsonNode? desiredChild) in desiredObject)
+            {
+                JsonNode? currentChild = null;
+                currentObject?.TryGetPropertyValue(propertyName, out currentChild);
+                ValidateChangedAnimationValuesInNode(
+                    sandbox,
+                    currentChild,
+                    desiredChild,
+                    ambiguousIds,
+                    validation);
+            }
+        }
+        else if (desiredNode is JsonArray desiredArray)
+        {
+            ValidateChangedAnimationValuesInArray(
+                sandbox,
+                currentNode as JsonArray,
+                desiredArray,
+                ambiguousIds,
+                validation);
+        }
+    }
+
+    private void ValidateOwnerAnimations(
+        ObjectLookup sandbox,
+        JsonObject? currentObject,
+        JsonObject desiredObject,
+        Guid id,
+        IReadOnlySet<Guid> ambiguousIds,
+        List<ValidationOutcome> validation)
+    {
+        JsonObject? currentAnimations = currentObject?["Animations"] as JsonObject;
+        JsonObject? desiredAnimations = desiredObject["Animations"] as JsonObject;
+        if (ambiguousIds.Contains(id))
+        {
+            if (!JsonEquals(currentAnimations, desiredAnimations))
+            {
+                validation.Add(ValidationOutcome.Rejected(
+                    null,
+                    $"Animation changes cannot target owner Id '{id}' because it occurs more than once in the current document.",
+                    options: null,
+                    "Assign a unique Id to each duplicated object first, then retry the animation edit using the repaired object's unique Id."));
+            }
+
+            return;
+        }
+
+        if (desiredAnimations is null
+            || sandbox.Find(id) is not EngineObject engineObject)
+        {
+            return;
+        }
+
+        foreach ((string propertyName, JsonNode? animationNode) in desiredAnimations)
+        {
+            JsonNode? currentAnimationNode = null;
+            currentAnimations?.TryGetPropertyValue(propertyName, out currentAnimationNode);
+            if (JsonEquals(currentAnimationNode, animationNode)
+                || animationNode is not JsonObject animationJson
+                || FindAnimationTarget(engineObject, propertyName) is not { } property)
+            {
+                continue;
+            }
+
+            ValidateAnimationKeyFrameValues(
+                sandbox,
+                engineObject,
+                property,
+                currentAnimationNode,
+                animationJson,
+                validation);
+        }
+    }
+
+    private void ValidateAnimationKeyFrameValues(
+        ObjectLookup sandbox,
+        EngineObject engineObject,
+        IProperty property,
+        JsonNode? currentAnimationNode,
+        JsonObject animationJson,
+        List<ValidationOutcome> validation)
+    {
+        JsonObject normalizedAnimation = KeyFrameShorthand.IsShorthand(animationJson)
+            ? KeyFrameShorthand.Expand(animationJson, property.ValueType)
+            : animationJson;
+        if (normalizedAnimation[nameof(IKeyFrameAnimation.KeyFrames)] is not JsonArray keyFrames)
+        {
+            return;
+        }
+
+        HashSet<Guid>? changedValueIds = KeyFrameValueChangeDetector.CollectChangedValueIds(
+            currentAnimationNode as JsonObject,
+            normalizedAnimation);
+        CoreSerializerOptions options = DeclarativeDocumentApplier.CreateOptions(
+            DeclarativeDocumentApplier.ResolveBaseUri(engineObject) ?? sandbox.Root.Uri);
+        foreach (JsonObject keyFrame in keyFrames.OfType<JsonObject>())
+        {
+            if (changedValueIds is not null
+                && CollectionReconciler.TryGetId(keyFrame, out Guid keyFrameId)
+                && !changedValueIds.Contains(keyFrameId))
+            {
+                continue;
+            }
+
+            if (!keyFrame.TryGetPropertyValue(nameof(KeyFrame<float>.Value), out JsonNode? valueNode))
+            {
+                continue;
+            }
+
+            ValidateKeyFrameValue(property, keyFrame, valueNode, options, validation);
+        }
+    }
+
+    private void ValidateKeyFrameValue(
+        IProperty property,
+        JsonObject keyFrame,
+        JsonNode? valueNode,
+        CoreSerializerOptions options,
+        List<ValidationOutcome> validation)
+    {
+        try
+        {
+            object? value = valueNode is null
+                ? null
+                : EnumJsonValueNormalizer.Deserialize(valueNode, property.ValueType, options);
+            ValidationOutcome outcome = ValidationEvaluator.Evaluate(fonts,
+                property,
+                value,
+                options);
+            validation.Add(outcome);
+            if (outcome.Status == ValidationStatus.Coerced)
+            {
+                // CompareObject and the live applier must consume the same accepted
+                // value. Otherwise the response reports the caller's pre-coercion input
+                // while the owning property silently installs the coerced value.
+                keyFrame[nameof(KeyFrame<float>.Value)] = outcome.CoercedValue?.DeepClone();
+            }
+        }
+        catch (Exception ex)
+        {
+            validation.Add(ValidationOutcome.Rejected(
+                valueNode,
+                $"Animation value for property '{property.Name}' is invalid: {ex.Message}",
+                options,
+                ValidationEvaluator.CreateValueHint(property.ValueType)));
+        }
+    }
+
+    private void ValidateChangedAnimationValuesInArray(
+        ObjectLookup sandbox,
+        JsonArray? currentArray,
+        JsonArray desiredArray,
+        IReadOnlySet<Guid> ambiguousIds,
+        List<ValidationOutcome> validation)
+    {
+        if (currentArray is not null
+            && (CollectionReconciler.IsIdentityArray(currentArray)
+                || CollectionReconciler.IsIdentityArray(desiredArray)))
+        {
+            Dictionary<Guid, List<JsonObject>> currentById = GroupOccurrencesById(currentArray);
+            foreach (JsonNode? desiredChild in desiredArray)
+            {
+                JsonNode? currentChild = null;
+                if (desiredChild is JsonObject desiredItem
+                    && CollectionReconciler.TryGetId(desiredItem, out Guid desiredId)
+                    && currentById.TryGetValue(desiredId, out List<JsonObject>? occurrences))
+                {
+                    currentChild = TakeMatchingOccurrence(occurrences, desiredItem);
+                }
+
+                ValidateChangedAnimationValuesInNode(
+                    sandbox,
+                    currentChild,
+                    desiredChild,
+                    ambiguousIds,
+                    validation);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < desiredArray.Count; i++)
+            {
+                ValidateChangedAnimationValuesInNode(
+                    sandbox,
+                    currentArray is not null && i < currentArray.Count ? currentArray[i] : null,
+                    desiredArray[i],
+                    ambiguousIds,
+                    validation);
+            }
+        }
+    }
+
+    private static Dictionary<Guid, List<JsonObject>> GroupOccurrencesById(JsonArray currentArray)
+    {
+        var currentById = new Dictionary<Guid, List<JsonObject>>();
+        foreach (JsonObject currentObject in currentArray.OfType<JsonObject>())
+        {
+            if (CollectionReconciler.TryGetId(currentObject, out Guid id))
+            {
+                if (!currentById.TryGetValue(id, out List<JsonObject>? occurrences))
+                {
+                    occurrences = [];
+                    currentById.Add(id, occurrences);
+                }
+
+                occurrences.Add(currentObject);
+            }
+        }
+
+        return currentById;
+    }
+
+    private static JsonObject? TakeMatchingOccurrence(
+        List<JsonObject> currentOccurrences,
+        JsonObject desiredOccurrence)
+    {
+        if (currentOccurrences.Count == 0)
+        {
+            return null;
+        }
+
+        int index = currentOccurrences.FindIndex(candidate => JsonEquals(candidate, desiredOccurrence));
+        if (index < 0)
+        {
+            index = currentOccurrences.FindIndex(candidate =>
+                JsonEqualsExceptAnimations(candidate, desiredOccurrence));
+        }
+
+        if (index < 0)
+        {
+            JsonObject? desiredAnimations = desiredOccurrence["Animations"] as JsonObject;
+            index = currentOccurrences.FindIndex(candidate =>
+                JsonEquals(candidate["Animations"] as JsonObject, desiredAnimations));
+        }
+
+        if (index < 0)
+        {
+            index = 0;
+        }
+
+        JsonObject result = currentOccurrences[index];
+        currentOccurrences.RemoveAt(index);
+        return result;
+    }
+
+    private static bool JsonEqualsExceptAnimations(JsonObject left, JsonObject right)
+    {
+        int leftCount = 0;
+        foreach ((string propertyName, JsonNode? leftValue) in left)
+        {
+            if (propertyName == "Animations")
+            {
+                continue;
+            }
+
+            leftCount++;
+            if (!right.TryGetPropertyValue(propertyName, out JsonNode? rightValue)
+                || !JsonEquals(leftValue, rightValue))
+            {
+                return false;
+            }
+        }
+
+        int rightCount = right.Count(pair => pair.Key != "Animations");
+        return leftCount == rightCount;
+    }
+}

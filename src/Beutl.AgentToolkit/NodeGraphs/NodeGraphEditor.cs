@@ -307,3 +307,312 @@ internal sealed partial class NodeGraphEditor(GraphModel root, Rational? frameRa
                 NodeConnectionRejection.WrongSide => ReconcileException.Rejected(
                     $"'{Describe(node)}' adds {(grownOnOutputSide ? "inputs" : "outputs")} only.",
                     hint: grownOnOutputSide ? "Connect to it instead of from it." : "Connect from it instead of to it."),
+                NodeConnectionRejection.NoPortType => ReconcileException.Rejected(
+                    $"'{Describe(mate)}' has no type for a new port to take.", hint: "Name the port to connect to."),
+                NodeConnectionRejection.InputOccupied or NodeConnectionRejection.InputLocked => ReconcileException.Rejected(
+                    $"'{Describe(mate)}' is already connected or cannot be connected now.", hint: "Disconnect it first."),
+                NodeConnectionRejection.WouldCloseCycle => ReconcileException.Rejected(
+                    $"A port on '{Describe(node)}' for '{Describe(mate)}' would close a cycle.", hint: "Connect nodes in one direction only."),
+                _ => throw new InvalidOperationException($"Unexpected port addition rejection: {rejection}.")
+            };
+        }
+
+        if (!((IDynamicPortNode)node).AddNodePort(mate, out _))
+        {
+            throw ReconcileException.Rejected($"'{Describe(node)}' could not add a port for '{Describe(mate)}'.", hint: "Name an existing port instead.");
+        }
+
+        Touch(node);
+    }
+
+    private void Disconnect(NodeGraphOperation operation, GraphModel graph)
+    {
+        if (operation.Port is { } portText)
+        {
+            if (operation.From is not null || operation.To is not null)
+            {
+                throw ReconcileException.Rejected("Give either port, or from and to.", hint: "port removes every connection of one port.");
+            }
+
+            (GraphNode node, string? name) = ParseEnd(portText, graph);
+            if (name is null)
+            {
+                throw ReconcileException.Rejected($"'{portText}' names no port.", hint: "Write it as '<node>.<port>'.");
+            }
+
+            // A group shows an inner input and output under one name; which wires to cut is then the caller's to say.
+            int sameName = node.EnumerateMembers().Count(member => member is INodePort && NodeGraphMembers.NameOf(node, member) == name);
+            if (sameName > 1)
+            {
+                throw ReconcileException.Rejected(
+                    $"'{portText}' names {sameName} ports of '{Describe(node)}'.",
+                    hint: "Give from and to instead: from picks the output of that name, and to the input.");
+            }
+
+            INodePort port = FindPort(node, name, output: null);
+            Connection[] connections = ConnectionsOf(graph, port);
+            if (connections.Length == 0)
+            {
+                throw ReconcileException.Rejected($"'{portText}' has no connections.", hint: "read_node_graph lists the connections.");
+            }
+
+            foreach (Connection connection in connections)
+            {
+                graph.Disconnect(connection);
+            }
+
+            return;
+        }
+
+        (GraphNode fromNode, string? fromPort) = ParseEnd(RequireField(operation.From, "from"), graph);
+        (GraphNode toNode, string? toPort) = ParseEnd(RequireField(operation.To, "to"), graph);
+        if (fromPort is null || toPort is null)
+        {
+            throw ReconcileException.Rejected("Name the port on both ends.", hint: "Write each end as '<node>.<port>', or use port to remove every connection of one port.");
+        }
+
+        INodePort from = FindPort(fromNode, fromPort, output: true);
+        INodePort to = FindPort(toNode, toPort, output: false);
+        Connection? found = graph.AllConnections.FirstOrDefault(connection =>
+            (connection.Output.Value.Id == from.Id.Value && connection.Input.Value.Id == to.Id.Value)
+            || (connection.Output.Value.Id == to.Id.Value && connection.Input.Value.Id == from.Id.Value));
+        if (found is null)
+        {
+            throw ReconcileException.Rejected($"'{operation.From}' is not connected to '{operation.To}'.", hint: "read_node_graph lists the connections.");
+        }
+
+        graph.Disconnect(found);
+    }
+
+    private void ApplyValues(GraphNode node, JsonObject values)
+    {
+        // Setting one member can add, replace or rebind others: code declares ports, a mode chooses them, and a new
+        // brush rebinds the inputs of its properties. So the order of the values must not matter. A name not found
+        // yet, or a value its member does not take yet, waits for the rest, and a value whose member a later one
+        // replaced or rebound, such as a port that new code declares with another type, goes again to the member in
+        // its place, until a round changes nothing.
+        var written = new Dictionary<string, (INodeMember Member, IPropertyAdapter? Adapter, JsonNode? Value)>(StringComparer.Ordinal);
+        var refused = new Dictionary<string, ReconcileException>(StringComparer.Ordinal);
+        List<KeyValuePair<string, JsonNode?>> pending = [.. values];
+        for (int round = 0; pending.Count > 0; round++)
+        {
+            var waiting = new List<KeyValuePair<string, JsonNode?>>();
+            bool progressed = false;
+            foreach (KeyValuePair<string, JsonNode?> pair in pending)
+            {
+                if (NodeGraphMembers.Find(node, pair.Key, NodeGraphMembers.IsSettable) is not { } member)
+                {
+                    waiting.Add(pair);
+                    continue;
+                }
+
+                try
+                {
+                    NodeGraphMembers.WriteValue(member, pair.Key, pair.Value?.DeepClone(), frameRate);
+                    written[pair.Key] = (member, member.Property, pair.Value);
+                    refused.Remove(pair.Key);
+                    progressed = true;
+                }
+                catch (ReconcileException ex)
+                {
+                    refused[pair.Key] = ex;
+                    waiting.Add(pair);
+                }
+            }
+
+            HashSet<INodeMember> members = [.. node.EnumerateMembers()];
+            foreach ((string name, (INodeMember member, IPropertyAdapter? adapter, JsonNode? value)) in written.ToArray())
+            {
+                if (!members.Contains(member) || !ReferenceEquals(member.Property, adapter))
+                {
+                    written.Remove(name);
+                    waiting.Add(new(name, value));
+                }
+            }
+
+            if (waiting.Count > 0 && (!progressed || round > values.Count))
+            {
+                if (waiting.Select(pair => refused.GetValueOrDefault(pair.Key)).FirstOrDefault(error => error is not null) is { } failure)
+                {
+                    throw failure;
+                }
+
+                string[] settable = node.EnumerateMembers()
+                    .Where(NodeGraphMembers.IsSettable)
+                    .Select(member => NodeGraphMembers.NameOf(node, member))
+                    .ToArray();
+                string? error = NodeGraphMembers.ReadError(node);
+                throw ReconcileException.Rejected(
+                    $"'{Describe(node)}' has no member '{waiting[0].Key}'.",
+                    hint: (settable.Length > 0 ? $"Its settable members are {string.Join(", ", settable)}." : "It has no settable members.")
+                    + (error is null ? "" : $" It reports: {error}"));
+            }
+
+            pending = waiting;
+        }
+    }
+
+    private GraphModel ResolveInnerGraph(string token)
+    {
+        GraphNode node = ResolveNodeAnywhere(token);
+        if (node is not GroupNode group)
+        {
+            throw ReconcileException.Rejected($"'{token}' is a {NodeGraphMembers.FormatType(node.GetType())}, which has no inner graph.", hint: "Name a group or loop node.");
+        }
+
+        return group.Group.Value;
+    }
+
+    private GraphNode ResolveNode(string token, GraphModel graph)
+    {
+        // '@Type' names the one node of that type in the graph, such as a loop body's ShaderLoopInput, which a new
+        // loop makes itself, so no earlier operation could have given it a ref.
+        if (token.StartsWith('@'))
+        {
+            string typeName = token[1..].Trim();
+            GraphNode[] matches = graph.Nodes
+                .Where(candidate => string.Equals(NodeGraphMembers.FormatType(candidate.GetType()), typeName, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            return matches.Length == 1
+                ? matches[0]
+                : throw ReconcileException.Rejected(
+                    matches.Length == 0
+                        ? $"This graph has no {typeName}."
+                        : $"This graph has {matches.Length} nodes of type {typeName}.",
+                    hint: "'@Type' names the only node of a type in the graph; use a ref or an Id otherwise.");
+        }
+
+        GraphNode node = ResolveNodeAnywhere(token);
+        if (!ReferenceEquals(node.FindHierarchicalParent<GraphModel>(), graph))
+        {
+            throw ReconcileException.Rejected(
+                $"'{token}' is in another graph than this operation edits.",
+                hint: "Both ends of a connection are in one graph. Use the graph field for nodes inside a group or loop, and its GroupInput, GroupOutput or loop ports to cross into it.");
+        }
+
+        return node;
+    }
+
+    private GraphNode ResolveNodeAnywhere(string token)
+    {
+        string trimmed = token.Trim();
+        if (_refs.TryGetValue(trimmed, out GraphNode? named))
+        {
+            return named;
+        }
+
+        if (Guid.TryParse(trimmed, out Guid id))
+        {
+            foreach (GraphModel graph in root.EnumerateGraphs())
+            {
+                foreach (GraphNode node in graph.Nodes)
+                {
+                    if (node.Id.Value == id)
+                    {
+                        return node;
+                    }
+                }
+            }
+        }
+
+        throw ReconcileException.Rejected(
+            $"'{trimmed}' is no node of this graph.",
+            hint: _refs.Count > 0
+                ? $"Use a node Id from read_node_graph, or a ref given earlier in this call: {string.Join(", ", _refs.Keys)}."
+                : "Use a node Id from read_node_graph, or a ref given by an earlier add in this call.");
+    }
+
+    // '<node>.<port>', split at the first dot: refs and Ids have none, port names may.
+    private (GraphNode Node, string? Port) ParseEnd(string text, GraphModel graph)
+    {
+        int dot = text.IndexOf('.', StringComparison.Ordinal);
+        string node = dot < 0 ? text : text[..dot];
+        string? port = dot < 0 ? null : text[(dot + 1)..];
+        if (port is { Length: 0 })
+        {
+            throw ReconcileException.Rejected($"'{text}' ends in a dot.", hint: "Write it as '<node>.<port>', or '<node>' alone to add a port.");
+        }
+
+        return (ResolveNode(node, graph), port);
+    }
+
+    // output says which end it is: true for from, false for to, null for either.
+    private INodePort FindPort(GraphNode node, string name, bool? output)
+    {
+        INodeMember? member = NodeGraphMembers.Find(
+            node, name, output is { } isOutput ? candidate => candidate is IOutputPort == isOutput && candidate is INodePort : candidate => candidate is INodePort);
+        if (member is INodePort port)
+        {
+            return port;
+        }
+
+        string[] ports = node.EnumerateMembers()
+            .OfType<INodePort>()
+            .Select(candidate => $"{NodeGraphMembers.NameOf(node, candidate)} ({NodeGraphMembers.KindOf(candidate)})")
+            .ToArray();
+        string? error = NodeGraphMembers.ReadError(node);
+        throw ReconcileException.Rejected(
+            member is null
+                ? $"'{Describe(node)}' has no port '{name}'."
+                : $"'{name}' on '{Describe(node)}' is a {NodeGraphMembers.KindOf(member)}, not a port.",
+            hint: (ports.Length > 0 ? $"Its ports are {string.Join(", ", ports)}." : "It has no ports.")
+            + (error is null ? "" : $" It reports: {error}"));
+    }
+
+    private static Connection[] ConnectionsOf(GraphModel graph, INodePort port)
+    {
+        HashSet<Guid> ids = port switch
+        {
+            IOutputPort output => [.. output.Connections.Select(reference => reference.Id)],
+            IListPort list => [.. list.Connections.Select(reference => reference.Id)],
+            IInputPort { Connection.Value: { IsNull: false } connection } => [connection.Id],
+            _ => [],
+        };
+        return graph.AllConnections.Where(connection => ids.Contains(connection.Id.Value)).ToArray();
+    }
+
+    private static string RequireField(string? value, string name)
+        => string.IsNullOrWhiteSpace(value) ? throw ReconcileException.Rejected($"The operation needs {name}.", hint: "See the description of the operation's fields.") : value;
+
+    private static (double X, double Y)? ReadPosition(NodeGraphOperation operation)
+    {
+        if (operation.Position is not { } position)
+        {
+            return null;
+        }
+
+        if (position.Length != 2 || !double.IsFinite(position[0]) || !double.IsFinite(position[1]))
+        {
+            throw ReconcileException.Rejected("position takes [x, y].", hint: "Give two finite numbers.");
+        }
+
+        return (position[0], position[1]);
+    }
+
+    private static (double X, double Y) NextPosition(GraphModel graph)
+        => graph.Nodes.Count == 0 ? (0, 0) : (graph.Nodes.Max(node => node.Position.Value.X) + NodeSpacing, 0);
+
+    private void Touch(GraphNode node)
+    {
+        if (!_touched.Contains(node))
+        {
+            _touched.Add(node);
+        }
+    }
+
+    private string Describe(GraphNode node)
+        => RefOf(node) ?? (string.IsNullOrEmpty(node.Name.Value) ? $"{NodeGraphMembers.FormatType(node.GetType())} {node.Id.Value}" : node.Name.Value);
+
+    private string Describe(INodeMember? member)
+    {
+        if (member?.FindHierarchicalParent<GraphNode>() is not { } node)
+        {
+            return member?.Name.Value ?? "?";
+        }
+
+        return $"{Describe(node)}.{NodeGraphMembers.NameOf(node, member)}";
+    }
+
+    [GeneratedRegex("^[A-Za-z][A-Za-z0-9_-]*$")]
+    private static partial Regex RefPattern();
+}
