@@ -428,3 +428,434 @@ public sealed partial class ElementView
             if (AssociatedObject is not { _timeline: not null, ViewModel: { } viewModel } view) return;
 
             if (viewModel.Timeline.IsRazorMode.Value)
+            {
+                return;
+            }
+
+            if (!viewModel.IsEditable.Value)
+            {
+                return;
+            }
+
+            PointerPoint point = e.GetCurrentPoint(view.border);
+            bool leftButton = point.Properties.IsLeftButtonPressed
+                              && e.KeyModifiers is KeyModifiers.None or KeyModifiers.Alt;
+
+            // Slide is a body-drag gesture (SlideTool_Description: "Drag a clip"), so it must
+            // start on the clip body where the cursor is Arrow, not only on the resize edge.
+            if (leftButton && viewModel.Timeline.IsSlideMode.Value)
+            {
+                if (TryStartSlideDrag(viewModel, e.GetPosition(view)))
+                {
+                    _pressed = true;
+                    // PointerCaptureLost routes Direct, so move the capture to the border.
+                    e.Pointer.Capture(view.border);
+                }
+
+                e.Handled = true;
+                return;
+            }
+
+            if (leftButton && view.Cursor != Cursors.Arrow && view.Cursor is not null)
+            {
+                // In Slip mode an edge press is a slip, handled by _MoveBehavior; leave the
+                // event unconsumed so a plain edge resize does not run in its place.
+                if (viewModel.Timeline.IsSlipMode.Value)
+                {
+                    return;
+                }
+
+                Point timelinePosition = e.GetPosition(view);
+                if (viewModel.Timeline.IsRollMode.Value)
+                {
+                    if (TryStartRollDrag(viewModel, timelinePosition))
+                    {
+                        _pressed = true;
+                        e.Pointer.Capture(view.border);
+                    }
+
+                    e.Handled = true;
+                    return;
+                }
+
+                BeginEdgeResize(viewModel);
+
+                _pressed = true;
+                e.Handled = true;
+            }
+        }
+
+        private void BeginEdgeResize(ElementViewModel viewModel)
+        {
+            ElementViewModel[] participants = _resizeType is AlignmentX.Left or AlignmentX.Right
+                ? TrimGroupCollector.CollectResizeMembers(viewModel.GetLinkedOrSelectedModels(), viewModel.Model,
+                        _resizeType == AlignmentX.Left)
+                    .Select(viewModel.Timeline.GetViewModelFor)
+                    .OfType<ElementViewModel>()
+                    .Where(elem => elem.IsEditable.Value)
+                    .ToArray()
+                : [viewModel];
+
+            bool clampToOriginal = viewModel.Timeline.EditorContext.GetRequiredService<GlobalConfiguration>().EditorConfig.ClampResizeToOriginalLength.Value;
+            var timingPeers = participants.Select(elem => elem.Model).ToHashSet();
+
+            _resizeContexts = participants.Select(elem =>
+            {
+                var constraints = clampToOriginal ? SlippableMedia.CreateResizeConstraints(elem.Model, elem.Timeline.EditorContext.GetRequiredService<DecoderRegistry>(), timingPeers) : null;
+                MediaTime? originalDuration = _resizeType == AlignmentX.Right && constraints?.HasMonotonicDuration == true
+                    ? constraints.GetMaximumDuration()
+                    : null;
+
+                return new ElementResizeContext(
+                    ViewModel: elem,
+                    Before: elem.Model.GetBefore(elem.Model.ZIndex.Value, elem.Model.Start.Value),
+                    After: elem.Model.GetAfter(elem.Model.ZIndex.Value, elem.Model.Range.End),
+                    RecordedStartTime: elem.Model.Start.Value,
+                    RecordedEndTime: elem.Model.Range.End,
+                    LeftmostUpstreamStart: GetLeftmostUpstreamStart(viewModel.Scene, elem.Model),
+                    OriginalDuration: originalDuration,
+                    MediaConstraints: constraints,
+                    ResampleRange: elem.RequiresResampledRangePreview(startChanges: _resizeType == AlignmentX.Left));
+            }).ToArray();
+            _resizeMediaConstraints = clampToOriginal
+                ? _resizeContexts.ToDictionary(ctx => ctx.ViewModel.Model, ctx => ctx.MediaConstraints!)
+                : null;
+        }
+
+        private void AlignSharedResizeEdges(float scale)
+        {
+            var limits = _resizeContexts.Select(ctx => ctx.MediaConstraints)
+                .OfType<SlippableMedia.ResizeConstraints>().ToArray();
+            if (!limits.Any(limit => limit.HasSharedClock)) return;
+            bool leftEdge = _resizeType == AlignmentX.Left;
+            MediaTime delta = _resizeContexts.Select(ctx => leftEdge
+                    ? ctx.ViewModel.BorderMargin.Value.Left.PixelToTime(scale) - ctx.RecordedStartTime
+                    : ctx.ViewModel.Width.Value.PixelToTime(scale) - (ctx.RecordedEndTime - ctx.RecordedStartTime))
+                .MinBy(value => Math.Abs(value.Flicks));
+            delta = SlippableMedia.ClampSharedResizeDelta(limits, delta, leftEdge);
+            foreach (ElementResizeContext ctx in _resizeContexts)
+            {
+                MediaTime start = ctx.RecordedStartTime + (leftEdge ? delta : MediaTime.Zero);
+                MediaTime end = ctx.RecordedEndTime + (leftEdge ? MediaTime.Zero : delta);
+                ctx.ViewModel.BorderMargin.Value = new Thickness(start.TimeToPixel(scale), 0, 0, 0);
+                ctx.ViewModel.Width.Value = (end - start).TimeToPixel(scale);
+            }
+        }
+
+        private bool TryStartRollDrag(ElementViewModel viewModel, Point position)
+        {
+            if (_resizeType is not (AlignmentX.Left or AlignmentX.Right)) return false;
+
+            IReadOnlyList<ElementTrimPair>? pairs = TrimGroupCollector.CollectRollPairs(
+                viewModel.Scene, CollectTrimMembers(viewModel), viewModel.Model, _resizeType == AlignmentX.Left, out _);
+            if (pairs is null) return false;
+
+            var constraints = ElementResizeService.CreateTrimConstraints(viewModel.Scene, pairs, viewModel.Timeline.EditorContext.GetRequiredService<GlobalConfiguration>().EditorConfig, viewModel.Timeline.EditorContext.GetRequiredService<DecoderRegistry>());
+            var fronts = new TrimSegment[pairs.Count];
+            var backs = new TrimSegment[pairs.Count];
+            for (int i = 0; i < pairs.Count; i++)
+            {
+                ElementViewModel? frontVm = viewModel.Timeline.GetViewModelFor(pairs[i].Front);
+                ElementViewModel? backVm = viewModel.Timeline.GetViewModelFor(pairs[i].Back);
+                if (frontVm is null || backVm is null) return false;
+                fronts[i] = new TrimSegment(frontVm, frontVm.BorderMargin.Value.Left, frontVm.Width.Value, frontVm.Model.Range,
+                    ResampleRange: frontVm.RequiresResampledRangePreview(startChanges: false));
+                backs[i] = new TrimSegment(backVm, backVm.BorderMargin.Value.Left, backVm.Width.Value, backVm.Model.Range,
+                    backVm.FindResampledThumbnailTarget(constraints.BackTargets, trim: true));
+            }
+
+            _trimDrag = new TrimDragContext(
+                Kind: TrimDragKind.Roll,
+                Fronts: fronts,
+                Middles: [],
+                Backs: backs,
+                RollPairs: pairs.ToArray(),
+                SlideLanes: [],
+                InitialPointerX: position.X,
+                ClampDelta: constraints.Clamp);
+            return true;
+        }
+
+        private bool TryStartSlideDrag(ElementViewModel viewModel, Point position)
+        {
+            IReadOnlyList<ElementSlideLane>? lanes = TrimGroupCollector.CollectSlideLanes(
+                viewModel.Scene, CollectTrimMembers(viewModel));
+            if (lanes is null) return false;
+
+            var constraints = ElementResizeService.CreateTrimConstraints(viewModel.Scene,
+                lanes.Select(l => new ElementTrimPair(l.Front, l.Back)).ToArray(), viewModel.Timeline.EditorContext.GetRequiredService<GlobalConfiguration>().EditorConfig,
+                viewModel.Timeline.EditorContext.GetRequiredService<DecoderRegistry>(), lanes.SelectMany(l => l.Middles));
+            var fronts = new TrimSegment[lanes.Count];
+            var backs = new TrimSegment[lanes.Count];
+            var middles = new List<TrimSegment>();
+            for (int i = 0; i < lanes.Count; i++)
+            {
+                ElementViewModel? frontVm = viewModel.Timeline.GetViewModelFor(lanes[i].Front);
+                ElementViewModel? backVm = viewModel.Timeline.GetViewModelFor(lanes[i].Back);
+                if (frontVm is null || backVm is null) return false;
+                fronts[i] = new TrimSegment(frontVm, frontVm.BorderMargin.Value.Left, frontVm.Width.Value, frontVm.Model.Range,
+                    ResampleRange: frontVm.RequiresResampledRangePreview(startChanges: false));
+                backs[i] = new TrimSegment(backVm, backVm.BorderMargin.Value.Left, backVm.Width.Value, backVm.Model.Range,
+                    backVm.FindResampledThumbnailTarget(constraints.BackTargets, trim: true));
+
+                foreach (Element middle in lanes[i].Middles)
+                {
+                    ElementViewModel? middleVm = viewModel.Timeline.GetViewModelFor(middle);
+                    if (middleVm is null) return false;
+                    middles.Add(new TrimSegment(middleVm, middleVm.BorderMargin.Value.Left, middleVm.Width.Value, middleVm.Model.Range,
+                        ResampleRange: middleVm.RequiresResampledRangePreview(startChanges: true)));
+                }
+            }
+
+            _trimDrag = new TrimDragContext(
+                Kind: TrimDragKind.Slide,
+                Fronts: fronts,
+                Middles: middles.ToArray(),
+                Backs: backs,
+                RollPairs: [],
+                SlideLanes: lanes.ToArray(),
+                InitialPointerX: position.X,
+                ClampDelta: constraints.Clamp);
+            return true;
+        }
+
+        private void OnBorderPointerReleased(object? sender, PointerReleasedEventArgs e)
+        {
+            if (!_pressed) return;
+
+            e.Handled = true;
+            if (AssociatedObject is { } view)
+            {
+                _lastPosition = e.GetPosition(view);
+                _lastAlt = e.KeyModifiers.HasFlag(KeyModifiers.Alt);
+            }
+
+            if (_drag is { } drag)
+                drag.Confirm();
+            else
+                ConfirmResize();
+        }
+
+        // Release, capture loss, playback start and detach all keep the resize where it reached.
+        private async void ConfirmResize()
+        {
+            AssociatedObject?.ClearDragFeedback();
+            _drag = null;
+            _pressed = false;
+            ElementResizeContext[] contexts = _resizeContexts;
+            _resizeContexts = [];
+            _resizeMediaConstraints = null;
+
+            if (AssociatedObject is { ViewModel: { } viewModel } view)
+            {
+                if (_trimDrag.Kind is not TrimDragKind.None)
+                {
+                    CommitTrimDrag(view, viewModel);
+                    return;
+                }
+
+                bool ripple = viewModel.Timeline.IsRippleEnabled.Value
+                    && _resizeType is AlignmentX.Right or AlignmentX.Left;
+                bool leftEdge = _resizeType == AlignmentX.Left;
+
+                if (contexts.Length == 1)
+                {
+                    await viewModel.SubmitViewModelChanges(ripple, leftEdge);
+                }
+                else if (contexts.Length > 1)
+                {
+                    CommitGroupResize(viewModel, contexts, ripple, leftEdge);
+                }
+            }
+        }
+
+        private void CommitTrimDrag(ElementView view, ElementViewModel viewModel)
+        {
+            TrimDragContext ctx = _trimDrag;
+            _trimDrag = default;
+
+            float scale = viewModel.Timeline.Options.Value.Scale;
+            Rational rate = viewModel.Scene.GetFrameRate();
+            bool alt = _lastAlt;
+            MediaTime delta = view.GetSnappedDragDelta(
+                ctx.InitialPointerX, view.SnapTime(_lastPosition.X.PixelToTime(scale), scale, alt).Time, scale, alt, rate);
+
+            RestoreTrimDragVisuals(ctx);
+
+            bool applied = false;
+            if (delta != MediaTime.Zero)
+            {
+                IElementResizeService resizeService = viewModel.Timeline.EditorContext
+                    .GetRequiredService<IElementResizeService>();
+                applied = ctx.Kind == TrimDragKind.Roll
+                    ? resizeService.Roll(viewModel.Scene, ctx.RollPairs, delta)
+                    : resizeService.Slide(viewModel.Scene, ctx.SlideLanes, delta);
+            }
+
+            EndTrimMediaPreviews(ctx, applied, scale);
+        }
+
+        private static void EndTrimMediaPreviews(TrimDragContext ctx, bool committed, float scale)
+        {
+            foreach (TrimSegment front in ctx.Fronts)
+            {
+                front.ViewModel.EndResizeMediaPreview(front.InitialRange.Start, front.InitialRange.End);
+            }
+
+            foreach (TrimSegment middle in ctx.Middles)
+            {
+                if (!middle.ResampleRange) continue;
+                MediaTime startDelta = middle.ViewModel.Model.Start.Value - middle.InitialRange.Start;
+                middle.ViewModel.EndMediaPreview(committed,
+                    appliedMapping: new ElementViewModel.MediaPreviewMapping(MediaTime.Zero, startDelta));
+            }
+
+            foreach (TrimSegment back in ctx.Backs)
+            {
+                MediaTime startDelta = back.ViewModel.Model.Start.Value - back.InitialRange.Start;
+                double? finalOffsetX = committed ? -startDelta.TimeToPixel(scale) : null;
+                ElementViewModel.MediaPreviewMapping? mapping = back.ResampleTarget is { } target
+                    ? new(target.Offset.Value - target.InitialOffset, startDelta, -startDelta)
+                    : null;
+                back.ViewModel.EndMediaPreview(committed, finalOffsetX, mapping);
+            }
+        }
+
+        private static MediaTime RoundResizeEdge(ElementResizeContext ctx, bool leftEdge, float scale, Rational rate)
+        {
+            double edge = ctx.ViewModel.BorderMargin.Value.Left + (leftEdge ? 0 : ctx.ViewModel.Width.Value);
+            return edge.PixelToTime(scale).RoundToFrame(rate, MidpointRounding.AwayFromZero);
+        }
+
+        private static MediaTime? GetSharedResizeEdge(ElementResizeContext[] contexts, bool leftEdge, float scale, Rational rate)
+            => contexts.Any(ctx => ctx.MediaConstraints?.HasSharedClock == true)
+                ? RoundResizeEdge(contexts[0], leftEdge, scale, rate)
+                : null;
+
+        private static TimeRange GetGroupResizeRange(ElementResizeContext ctx, bool leftEdge, float scale, Rational rate, MediaTime? sharedEdge)
+        {
+            // Round the moving edge once so clips with sub-frame starts keep their shared edge.
+            MediaTime edge = sharedEdge ?? RoundResizeEdge(ctx, leftEdge, scale, rate);
+            return TrimGroupCollector.GetResizeRange(ctx.RecordedStartTime, ctx.RecordedEndTime, edge, leftEdge);
+        }
+
+        private static ElementResizeRequest[] GetResizeRequests(ElementResizeContext[] contexts, bool ripple, bool leftEdge,
+            float scale, Rational rate, bool addHeaders)
+        {
+            if (contexts.Length == 1)
+                return [contexts[0].ViewModel.GetResizeRequest(ripple, leftEdge, scale, rate, addHeaders)];
+
+            MediaTime? sharedEdge = GetSharedResizeEdge(contexts, leftEdge, scale, rate);
+            var requests = new ElementResizeRequest[contexts.Length];
+            for (int i = 0; i < contexts.Length; i++)
+            {
+                ElementResizeContext ctx = contexts[i];
+                TimeRange range = GetGroupResizeRange(ctx, leftEdge, scale, rate, sharedEdge);
+                int zindex = ctx.ViewModel.GetShownLayer(addHeaders);
+                requests[i] = new ElementResizeRequest(ctx.ViewModel.Model, range.Start, range.Duration, zindex);
+            }
+            return requests;
+        }
+
+        private static void CommitGroupResize(ElementViewModel viewModel, ElementResizeContext[] contexts, bool ripple, bool leftEdge)
+        {
+            var animations = contexts
+                .Select(x => (ViewModel: x.ViewModel, Context: x.ViewModel.PrepareAnimation()))
+                .ToArray();
+
+            float scale = viewModel.Timeline.Options.Value.Scale;
+            Rational rate = viewModel.Scene.GetFrameRate();
+
+            ElementResizeRequest[] requests = GetResizeRequests(contexts, ripple, leftEdge, scale, rate, addHeaders: true);
+
+            viewModel.Timeline.EditorContext
+                .GetRequiredService<IElementResizeService>()
+                .Resize(viewModel.Scene, requests, ripple);
+
+            foreach (ElementResizeContext ctx in contexts)
+            {
+                ctx.ViewModel.EndResizeMediaPreview(ctx.RecordedStartTime, ctx.RecordedEndTime);
+            }
+
+            _ = AnimateToModelAsync(
+                animations,
+                ex => s_logger.LogWarning(ex, "Animation failed after a group resize; snapping visuals to model."));
+        }
+
+        private static void RestoreTrimDragVisuals(TrimDragContext ctx)
+        {
+            foreach (TrimSegment front in ctx.Fronts)
+            {
+                front.ViewModel.Width.Value = front.InitialWidth;
+            }
+
+            foreach (TrimSegment middle in ctx.Middles)
+            {
+                middle.ViewModel.BorderMargin.Value = new Thickness(middle.InitialLeft, 0, 0, 0);
+                middle.ViewModel.Width.Value = middle.InitialWidth;
+            }
+
+            foreach (TrimSegment back in ctx.Backs)
+            {
+                back.ViewModel.BorderMargin.Value = new Thickness(back.InitialLeft, 0, 0, 0);
+                back.ViewModel.Width.Value = back.InitialWidth;
+            }
+        }
+
+        private void OnBorderPointerMoved(object? sender, PointerEventArgs e)
+        {
+            if (AssociatedObject is { border: { } border, ViewModel: { } viewModel } view)
+            {
+                if (viewModel.Timeline.IsRazorMode.Value)
+                {
+                    view.Cursor = Cursors.Cross;
+                    _resizeType = AlignmentX.Center;
+                    return;
+                }
+
+                if (!viewModel.IsEditable.Value)
+                {
+                    view.Cursor = null;
+                    _resizeType = AlignmentX.Center;
+                    return;
+                }
+
+                if (e.KeyModifiers is not (KeyModifiers.None or KeyModifiers.Alt))
+                {
+                    view.Cursor = null;
+                    _resizeType = AlignmentX.Center;
+                }
+                else if (!_pressed)
+                {
+                    float scale = viewModel.Timeline.Options.Value.Scale;
+                    double minWidth = SceneTimeRangeService.GetFrameDuration(viewModel.Scene).TimeToPixel(scale);
+
+                    Point point = e.GetPosition(border);
+                    double horizon = point.X;
+
+                    double handleWidth = 10;
+                    if (border.Width <= minWidth)
+                    {
+                        handleWidth = minWidth / 2;
+                    }
+
+                    if (horizon < handleWidth)
+                    {
+                        view.Cursor = Cursors.SizeWestEast;
+                        _resizeType = AlignmentX.Left;
+                    }
+                    else if (horizon > border.Bounds.Width - handleWidth)
+                    {
+                        view.Cursor = Cursors.SizeWestEast;
+                        _resizeType = AlignmentX.Right;
+                    }
+                    else
+                    {
+                        view.Cursor = null;
+                        _resizeType = AlignmentX.Center;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -312,3 +312,317 @@ public sealed partial class ElementView
                 // Slip shifts the media window, not clip geometry, so it starts anywhere on the clip
                 // — including the resize edge, where a plain resize would otherwise take over.
                 // Selection-modifier clicks (Ctrl/Shift) belong to _SelectBehavior and must not
+                // start a slip; Alt stays allowed as the snap-disable modifier, like other drags.
+                if (viewModel.Timeline.IsSlipMode.Value)
+                {
+                    if (e.KeyModifiers is not (KeyModifiers.None or KeyModifiers.Alt))
+                    {
+                        return;
+                    }
+
+                    _pressed = true;
+                    _dragPassedThreshold = false;
+                    _isSlipDrag = true;
+                    _slipTargets = CollectTrimMembers(viewModel);
+                    _start = _lastPosition = e.GetPosition(view);
+                    _pressViewPosition = _start;
+                    _lastAlt = e.KeyModifiers.HasFlag(KeyModifiers.Alt);
+                    // PointerCaptureLost routes Direct, so move the capture to the border.
+                    e.Pointer.Capture(view.border);
+                    e.Handled = true;
+                    return;
+                }
+
+                if (view.Cursor == Cursors.Arrow || view.Cursor == null)
+                {
+                    if (viewModel.Timeline.IsRollMode.Value || viewModel.Timeline.IsSlideMode.Value)
+                    {
+                        e.Handled = true;
+                        return;
+                    }
+
+                    _pressed = true;
+                    _dragPassedThreshold = false;
+                    _isSlipDrag = false;
+                    _slipTargets = [];
+                    _duplicateMode = e.KeyModifiers.HasFlag(KeyModifiers.Alt);
+                    _relatedElements = viewModel.GetGroupOrSelectedElements()
+                        .Where(el => el.IsEditable.Value)
+                        .ToArray();
+                    // Defensive: clear any ghosts orphaned by a prior Released early-return.
+                    RemoveGhosts(timeline);
+                    _start = point.Position;
+                    _pressViewPosition = e.GetPosition(view);
+                    e.Handled = true;
+                }
+            }
+        }
+
+        private void PrepareSlipPreview(ElementViewModel viewModel, Element[] targets)
+        {
+            Scene scene = viewModel.Scene;
+            DecoderRegistry decoders = viewModel.Timeline.EditorContext.GetRequiredService<DecoderRegistry>();
+            var seen = new HashSet<Element>();
+            var mediaTargets = new List<SlippableMedia.Target>();
+            var previewElements = new List<SlipPreviewEntry>();
+            foreach (Element element in targets)
+            {
+                if (!seen.Add(element)) continue;
+                if (!scene.Children.Contains(element)) continue;
+                if (scene.IsElementLocked(element)) continue;
+
+                List<SlippableMedia.Target> collected = SlippableMedia.Collect(element, decoders);
+                if (collected.Count == 0) continue;
+
+                mediaTargets.AddRange(collected);
+                if (element == viewModel.Model) _slipReadoutTarget = collected[0];
+                if (viewModel.Timeline.GetViewModelFor(element) is { } vm)
+                {
+                    previewElements.Add(new SlipPreviewEntry(vm, vm.FindResampledThumbnailTarget(collected, trim: false)));
+                }
+            }
+
+            _slipMediaTargets = mediaTargets;
+            _slipReadoutTarget ??= mediaTargets.FirstOrDefault();
+            _slipPreviewElements = [.. previewElements];
+        }
+
+        private void CommitSlipDrag(ElementView view, ElementViewModel viewModel)
+        {
+            Element[] targets = _slipTargets;
+            SlipPreviewEntry[] previewElements = _slipPreviewElements;
+            List<SlippableMedia.Target> mediaTargets = _slipMediaTargets;
+            _slipTargets = [];
+            _slipPreviewElements = [];
+            _slipMediaTargets = [];
+            _slipReadoutTarget = null;
+
+            float scale = viewModel.Timeline.Options.Value.Scale;
+            Rational rate = viewModel.Scene.GetFrameRate();
+            MediaTime snapTime = view.SnapTime(_lastPosition.X.PixelToTime(scale), scale, _lastAlt).Time;
+            MediaTime delta = view.GetSnappedDragDelta(_start.X, snapTime, scale, _lastAlt, rate);
+            MediaTime effectiveDelta = ElementSlipService.PlanSlip(mediaTargets, delta)?.Delta ?? MediaTime.Zero;
+            bool applied = false;
+            if (delta != MediaTime.Zero && targets.Length > 0)
+            {
+                applied = viewModel.Timeline.EditorContext
+                    .GetRequiredService<IElementSlipService>()
+                    .Slip(viewModel.Scene, targets, delta);
+            }
+
+            double? translatedOffsetX = applied ? -effectiveDelta.TimeToPixel(scale) : null;
+            foreach (SlipPreviewEntry entry in previewElements)
+            {
+                ElementViewModel.MediaPreviewMapping? mapping = entry.ResampleTarget is { } target
+                    ? new(target.Offset.Value - target.InitialOffset)
+                    : null;
+                entry.ViewModel.EndMediaPreview(applied, translatedOffsetX, mapping);
+            }
+        }
+
+        private void OnBorderPointerReleased(object? sender, PointerReleasedEventArgs e)
+        {
+            if (!_pressed) return;
+
+            e.Handled = true;
+            if (AssociatedObject is { } view)
+            {
+                _lastPosition = e.GetPosition(view);
+                _lastAlt = e.KeyModifiers.HasFlag(KeyModifiers.Alt);
+            }
+
+            // The selection behavior handles a click on this release; it is not an edit. CancelDrag also
+            // clears a slip press that never moved, so the next drag does not slip by mistake.
+            if (!_dragPassedThreshold)
+            {
+                CancelDrag();
+                return;
+            }
+
+            if (_drag is { } drag)
+                drag.Confirm();
+            else
+                ConfirmDrag();
+        }
+
+        // Release, capture loss, playback start and detach all keep the drag where it reached.
+        private async void ConfirmDrag()
+        {
+            AssociatedObject?.ClearDragFeedback();
+            EndGroupDrag();
+            _drag = null;
+            _pressed = false;
+            _dragPassedThreshold = false;
+            bool duplicate = _duplicateMode;
+            bool ghostShown = _ghosts.Count > 0;
+            _duplicateMode = false;
+            IReadOnlyList<ElementViewModel> relatedElements = _relatedElements;
+            _relatedElements = [];
+            SetDragged(relatedElements, false);
+
+            if (AssociatedObject is not { ViewModel: { } viewModel, _timeline: { } timeline } view) return;
+
+            RemoveGhosts(timeline);
+
+            if (_isSlipDrag)
+            {
+                _isSlipDrag = false;
+                CommitSlipDrag(view, viewModel);
+                return;
+            }
+
+            var elems = relatedElements.Select(x => x.Model).ToArray();
+
+            float scale = viewModel.Timeline.Options.Value.Scale;
+            Rational rate = viewModel.Scene.GetFrameRate();
+            MediaTime newStart = viewModel.BorderMargin.Value.Left.PixelToTime(scale).RoundToFrame(rate, MidpointRounding.AwayFromZero);
+            MediaTime deltaStart = newStart - viewModel.Model.Start.Value;
+            int newIndex = viewModel.GetShownLayer();
+            int deltaIndex = newIndex - viewModel.Model.ZIndex.Value;
+            // Selection modifiers can leave the pressed clip out of the participant list; it stays where it was.
+            bool pressedMoves = relatedElements.Contains(viewModel);
+            if (!pressedMoves)
+                ForceRestoreVisualToModel([viewModel]);
+
+            if (duplicate && !ghostShown)
+            {
+                // PointerMoved may have shifted the visual already; snap it back.
+                s_logger.LogDebug(
+                    "Alt+drag duplicate cancelled below threshold (deltaStart={DeltaStart}, deltaIndex={DeltaIndex}).",
+                    deltaStart, deltaIndex);
+                ForceRestoreVisualToModel(relatedElements);
+                return;
+            }
+
+            if (!duplicate && pressedMoves
+                && viewModel.Timeline.FindGroupWithRoom(elems, viewModel.Model, newStart, newIndex) is { } place)
+            {
+                await PutIntoGroupAsync(viewModel, relatedElements, elems, place.Group, place.Row, deltaStart);
+                return;
+            }
+
+            if (!duplicate && elems.Length == 1 && pressedMoves)
+            {
+                // IElementResizeService.Resize does not check the locks of the destination, so check them here.
+                if (IsPlaceLocked(viewModel, viewModel.GetResizeRequest(ripple: false, leftEdge: false, scale, rate, addHeaders: true), out _))
+                {
+                    ForceRestoreVisualToModel(relatedElements);
+                    return;
+                }
+
+                await viewModel.SubmitViewModelChanges();
+                return;
+            }
+
+            if (elems.Length == 0) return;
+
+            await CommitGroupMoveAsync(viewModel, relatedElements, elems, duplicate, deltaStart, deltaIndex);
+        }
+
+        // What is dropped on the bar of a folded group, or on a row of a group that is taken at that time.
+        private static async Task PutIntoGroupAsync(
+            ElementViewModel viewModel, IReadOnlyList<ElementViewModel> relatedElements, Element[] elements, Element group, int? row,
+            MediaTime deltaStart)
+        {
+            var animations = relatedElements
+                .Select(x => (ViewModel: x, Context: x.PrepareAnimation()))
+                .ToArray();
+            if (!viewModel.Timeline.EditorContext.GetRequiredService<IElementGroupService>()
+                    .PutInto(viewModel.Scene, group, elements, deltaStart, row))
+            {
+                ForceRestoreVisualToModel(relatedElements);
+                return;
+            }
+
+            await AnimateToModelAsync(
+                animations, ex => s_logger.LogWarning(ex, "Animation failed after an element went into a group; snapping visuals to model."));
+        }
+
+        private static async Task CommitGroupMoveAsync(
+            ElementViewModel viewModel,
+            IReadOnlyList<ElementViewModel> relatedElements,
+            Element[] elems,
+            bool duplicate,
+            MediaTime deltaStart,
+            int deltaIndex)
+        {
+            var animations = relatedElements
+                .Select(x => (ViewModel: x, Context: x.PrepareAnimation()))
+                .ToArray();
+
+            IElementMoveService moveService = viewModel.Timeline.EditorContext
+                .GetRequiredService<IElementMoveService>();
+            ElementMoveOutcome outcome;
+            try
+            {
+                outcome = duplicate
+                    ? moveService.DuplicateOrMove(viewModel.Scene, elems, deltaStart, deltaIndex)
+                    : moveService.Move(viewModel.Scene, elems, deltaStart, deltaIndex);
+            }
+            catch (Exception ex)
+            {
+                ForceRestoreVisualToModel(relatedElements);
+                s_logger.LogError(ex, "Element move/duplicate failed.");
+                viewModel.Timeline.EditorContext.GetRequiredService<INotificationService>().ShowError(Strings.Duplicate_Failed, Strings.Duplicate_FallbackFailed);
+                return;
+            }
+
+            switch (outcome)
+            {
+                case ElementMoveOutcome.DuplicateOverlapsSource:
+                    ForceRestoreVisualToModel(relatedElements);
+                    return;
+                case ElementMoveOutcome.FellBackToMove:
+                    viewModel.Timeline.EditorContext.GetRequiredService<INotificationService>().ShowWarning(Strings.Duplicate_Failed, Strings.Duplicate_FallbackToMove);
+                    break;
+                case ElementMoveOutcome.None:
+                    // Zero net delta (sub-frame drag), but OnPointerMoved already shifted
+                    // Margin/BorderMargin; snap visuals back so clips aren't left offset.
+                    ForceRestoreVisualToModel(relatedElements);
+                    return;
+            }
+
+            await AnimateToModelAsync(
+                animations,
+                ex => s_logger.LogWarning(ex, "Animation failed after duplicate/move; snapping visuals to model."));
+        }
+
+        private void SpawnGhostsForRelatedElements(
+            IReadOnlyList<ElementViewModel> related,
+            TimelineTabView timeline)
+        {
+            foreach (ElementViewModel vm in related.Where(vm => !vm.IsFoldedAway.Value))
+            {
+                float scale = vm.Timeline.Options.Value.Scale;
+                double left = vm.Model.Start.Value.TimeToPixel(scale);
+                double width = vm.Model.Length.Value.TimeToPixel(scale);
+                foreach ((double start, double end) in vm.Tail.Value?.Parts ?? [(0, 1)])
+                {
+                    var ghost = new Border
+                    {
+                        Background = new ImmutableSolidColorBrush(vm.Color.Value),
+                        Opacity = 0.4,
+                        Width = (end - start) * width,
+                        Height = vm.GetHeight(),
+                        HorizontalAlignment = HorizontalAlignment.Left,
+                        VerticalAlignment = VerticalAlignment.Top,
+                        Margin = new Thickness(left + (start * width), vm.GetTop(), 0, 0),
+                        IsHitTestVisible = false,
+                    };
+                    timeline.TimelinePanel.Children.Add(ghost);
+                    _ghosts.Add(ghost);
+                }
+            }
+        }
+
+        private void RemoveGhosts(TimelineTabView timeline)
+        {
+            if (_ghosts.Count == 0) return;
+            foreach (Control ghost in _ghosts)
+            {
+                timeline.TimelinePanel.Children.Remove(ghost);
+            }
+            _ghosts.Clear();
+        }
+    }
+}

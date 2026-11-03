@@ -329,3 +329,334 @@ public sealed partial class ElementView : UserControl
         if (duration > viewModel.Model.Length.Value) duration = viewModel.Model.Length.Value;
         return duration;
     }
+
+    // A double-click on a transition part edits it; one on an edge another element meets adds the default
+    // transition there, or edits the one already there. Returns whether the click was taken.
+    internal bool HandleTransitionDoubleClick(PointerPressedEventArgs e)
+    {
+        if (DataContext is not ElementViewModel viewModel) return false;
+
+        if (IsWithin(e, enterTransitionPart))
+        {
+            viewModel.EditTransition(ElementEdge.Start);
+            return true;
+        }
+
+        if (IsWithin(e, exitTransitionPart))
+        {
+            viewModel.EditTransition(ElementEdge.End);
+            return true;
+        }
+
+        double x = e.GetPosition(border).X;
+        ElementEdge? edge = x < BoundaryHitWidth ? ElementEdge.Start
+            : x > border.Bounds.Width - BoundaryHitWidth ? ElementEdge.End
+            : null;
+        if (edge is not { } boundaryEdge || !viewModel.HasTransitionPartner(boundaryEdge)) return false;
+
+        if (viewModel.GetTransitionType(boundaryEdge) != null)
+            viewModel.EditTransition(boundaryEdge);
+        else
+            viewModel.ApplyTransition(boundaryEdge, typeof(CrossDissolveTransition));
+        return true;
+    }
+
+    private static bool IsWithin(RoutedEventArgs e, Visual part)
+    {
+        return part.IsVisible
+               && e.Source is Visual source
+               && (source == part || part.IsVisualAncestorOf(source));
+    }
+
+    private void LockElement_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not ElementViewModel viewModel) return;
+        Element model = viewModel.Model;
+        viewModel.Timeline.EditorContext.GetRequiredService<IElementAttributeService>()
+            .SetLocked(model, !model.IsLocked.Value);
+    }
+
+    private void OnDataContextDetached(ElementViewModel obj)
+    {
+        _timeline?.ClearDragReadout(this);
+        obj.AnimationRequested = (_, _) => Task.CompletedTask;
+        obj.RenameRequested = () => { };
+        obj.GetClickedTime = null;
+
+        obj.GetMissingThumbnailIndices = null;
+        obj.GetMissingWaveformIndices = null;
+        obj.GetVisibleThumbnailRange = null;
+        obj.GetVisibleWaveformRange = null;
+        obj.GetVisibleThumbnailRangeForLayout = null;
+        obj.GetVisibleWaveformRangeForLayout = null;
+        obj.GetMediaViewportWidth = null;
+        thumbnailStrip.VisibleRangeChanged -= obj.OnVisibleRangeChanged;
+        waveformControl.VisibleRangeChanged -= obj.OnWaveformVisibleRangeChanged;
+
+        obj.ThumbnailBatchReady -= thumbnailStrip.SetThumbnails;
+        obj.ThumbnailsClear -= OnThumbnailsClear;
+        obj.MediaPreviewClear -= OnMediaPreviewClear;
+        obj.MediaPreviewCommitted -= OnMediaPreviewCommitted;
+        obj.WaveformBatchReady -= waveformControl.SetChunkBatch;
+        obj.WaveformClear -= OnWaveformClear;
+
+        obj.SetTimelineViewAttached(false);
+        thumbnailStrip.ClearThumbnails();
+        waveformControl.ClearChunks();
+        _interactionPointer = null;
+
+        _disposables.Clear();
+    }
+
+    private void OnDataContextAttached(ElementViewModel obj)
+    {
+        _pointerPosition = obj.Model.Start.Value;
+        obj.InitializeViewState();
+        obj.AnimationRequested = async (args, token) =>
+        {
+            using (KeepRealizedScope())
+            {
+                await Dispatcher.UIThread.InvokeAsync(async () =>
+                {
+                    var animation1 = TimelineSettleAnimation.Create(
+                        this,
+                        [new Setter(MarginProperty, border.Margin), new Setter(WidthProperty, border.Width)],
+                        [new Setter(MarginProperty, args.BorderMargin), new Setter(WidthProperty, args.Width)]);
+                    var animation2 = TimelineSettleAnimation.Create(
+                        this,
+                        [new Setter(MarginProperty, obj.Margin.Value)],
+                        [new Setter(MarginProperty, args.Margin)]);
+
+                    Task task1 = animation1.RunAsync(border, token);
+                    Task task2 = animation2.RunAsync(this, token);
+                    await Task.WhenAll(task1, task2);
+                });
+            }
+        };
+        obj.RenameRequested = () => Rename_Click(null, null!);
+        obj.GetClickedTime = () => _pointerPosition;
+
+        obj.GetMissingThumbnailIndices = thumbnailStrip.GetMissingIndices;
+        obj.GetMissingWaveformIndices = waveformControl.GetMissingIndices;
+        obj.GetVisibleThumbnailRange = thumbnailStrip.GetVisibleRange;
+        obj.GetVisibleWaveformRange = waveformControl.GetVisibleRange;
+        obj.GetVisibleThumbnailRangeForLayout = thumbnailStrip.GetVisibleRange;
+        obj.GetVisibleWaveformRangeForLayout = waveformControl.GetVisibleRange;
+        obj.GetMediaViewportWidth = () => mediaClip.Bounds.Width;
+        thumbnailStrip.VisibleRangeChanged += obj.OnVisibleRangeChanged;
+        waveformControl.VisibleRangeChanged += obj.OnWaveformVisibleRangeChanged;
+
+        obj.IsSelected
+            .ObserveOnUIDispatcher()
+            .Subscribe(v =>
+            {
+                ZIndex = v ? 5 : 0;
+                if (!v) _timeline?.InvalidateElementViewport();
+            })
+            .DisposeWith(_disposables);
+
+        obj.ThumbnailBatchReady += thumbnailStrip.SetThumbnails;
+        obj.ThumbnailsClear += OnThumbnailsClear;
+        obj.MediaPreviewClear += OnMediaPreviewClear;
+        obj.MediaPreviewCommitted += OnMediaPreviewCommitted;
+        obj.WaveformBatchReady += waveformControl.SetChunkBatch;
+        obj.WaveformClear += OnWaveformClear;
+        obj.SetTimelineViewAttached(true);
+    }
+
+    private void OnThumbnailsClear()
+    {
+        thumbnailStrip.ClearThumbnails();
+    }
+
+    private void OnMediaPreviewClear()
+    {
+        thumbnailStrip.ClearPreview();
+        waveformControl.ClearPreview();
+    }
+
+    private void OnMediaPreviewCommitted()
+    {
+        thumbnailStrip.CommitPreview();
+        waveformControl.CommitPreview();
+    }
+
+    private void OnWaveformClear()
+    {
+        waveformControl.ClearChunks();
+    }
+
+    protected override void OnAttachedToLogicalTree(LogicalTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToLogicalTree(e);
+        _timeline = this.FindLogicalAncestorOfType<TimelineTabView>();
+
+        BehaviorCollection behaviors = Interaction.GetBehaviors(this);
+        behaviors.Clear();
+        behaviors.Add(new _SelectBehavior());
+        behaviors.Add(_resizeBehavior = new _ResizeBehavior());
+        behaviors.Add(new _MoveBehavior());
+    }
+
+    protected override void OnDetachedFromLogicalTree(LogicalTreeAttachmentEventArgs e)
+    {
+        base.OnDetachedFromLogicalTree(e);
+        _timeline?.ClearDragReadout(this);
+        _timeline = null;
+        BehaviorCollection behaviors = Interaction.GetBehaviors(this);
+        behaviors.Clear();
+        _resizeBehavior = null;
+    }
+
+    protected override void OnPointerMoved(PointerEventArgs e)
+    {
+        base.OnPointerMoved(e);
+        Point point = e.GetPosition(this);
+        float scale = ViewModel.Timeline.Options.Value.Scale;
+        _pointerPosition = point.X.PixelToTime(scale);
+    }
+
+    private void EnableElementClick(object? sender, RoutedEventArgs e)
+    {
+        if (!ViewModel.IsEditable.Value) return;
+
+        Element model = ViewModel.Model;
+        ViewModel.Timeline.EditorContext.GetRequiredService<IElementAttributeService>()
+            .SetEnabled(model, !model.IsEnabled.Value);
+    }
+
+    private void OnTextBoxLostFocus(object? sender, RoutedEventArgs e)
+    {
+        namePlate.IsVisible = true;
+        textBox.IsVisible = false;
+    }
+
+    private void Duplicate_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not ElementViewModel viewModel) return;
+        viewModel.Timeline.FlushPendingNudgeCommit();
+        viewModel.Timeline.Duplicate.Execute();
+    }
+
+    private void Rename_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not ElementViewModel { IsEditable.Value: true }) return;
+
+        BeginRename();
+    }
+
+    private void BeginRename()
+    {
+        namePlate.IsVisible = false;
+        textBox.IsVisible = true;
+        textBox.SelectAll();
+        textBox.Focus();
+    }
+
+    private void GroupSelection_Click(object? sender, RoutedEventArgs e)
+        => (DataContext as ElementViewModel)?.Timeline.GroupSelection();
+
+    private void UngroupSelection_Click(object? sender, RoutedEventArgs e)
+        => (DataContext as ElementViewModel)?.Timeline.UngroupSelection();
+
+    private void SaveAsTemplate_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not ElementViewModel viewModel) return;
+
+        // The clips Copy takes: the selection, each clip with its group.
+        var templates = viewModel.Timeline.EditorContext.GetRequiredService<ObjectTemplateService>();
+        KeepRealizedWhileOpen(TemplateSaving.ShowSaveFlyout(viewModel.Timeline.EditorContext.GetRequiredService<INotificationService>(),
+            templates, viewModel.Timeline.EditorContext.GetService<Media.FontManager>(), this,
+            ElementTemplateResolver.CreateTemplateContent(viewModel.Scene, viewModel.GetGroupOrSelectedModelsOrSelf()),
+            TimelineTabExtension.GetDefaultTemplateName(viewModel.Model, templates),
+            showAtPointer: true));
+    }
+
+    private void ChangeColor_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not ElementViewModel { IsEditable.Value: true } viewModel) return;
+
+        s_colorPickerFlyout ??= new SimpleColorPickerFlyout();
+        // The picker stays open while another clip is chosen; closing it first lets its clip let go of it before
+        // this one takes it.
+        if (s_colorPickerFlyout.IsOpen)
+        {
+            s_colorPickerFlyout.Hide();
+        }
+
+        s_colorPickerFlyout.ColorPicker.IsAlphaEnabled = false;
+        s_colorPickerFlyout.ColorPicker.Color = viewModel.Color.Value;
+        s_colorPickerFlyout.Placement = PlacementMode.Top;
+
+        s_colorPickerFlyout.Confirmed += OnColorPickerFlyoutConfirmed;
+        s_colorPickerFlyout.Closed += OnColorPickerFlyoutClosed;
+
+        s_colorPickerFlyout.ShowAt(border);
+        KeepRealizedWhileOpen(s_colorPickerFlyout);
+    }
+
+    private void OnColorPickerFlyoutClosed(object? sender, EventArgs e)
+    {
+        s_colorPickerFlyout!.Confirmed -= OnColorPickerFlyoutConfirmed;
+        s_colorPickerFlyout.Closed -= OnColorPickerFlyoutClosed;
+    }
+
+    private void OnColorPickerFlyoutConfirmed(DraggablePickerFlyout<SimpleColorPicker> sender, EventArgs args)
+    {
+        // Re-check editability at confirm time: the clip or its layer may have been locked while the
+        // picker was open, and the open-time guard alone would let the confirm persist onto locked content.
+        if (DataContext is ElementViewModel { IsEditable.Value: true } viewModel)
+        {
+            viewModel.Color.Value = sender.ColorPicker.Color;
+        }
+    }
+
+    // The clips moving along with this one leave where they are, so their edges do not count.
+    private SnapResult SnapTime(
+        MediaTime time, float scale, bool disabled, IEnumerable<ElementViewModel>? moving = null)
+        => ViewModel.Timeline.SnapTime(time, scale, disabled, ViewModel.Model, moving);
+
+    // The delta of a slip, roll or slide drag, from the press point to the snapped current time, rounded to a frame. The
+    // press point snaps with the same function, so a click that does not move near a cut resolves to zero.
+    private MediaTime GetSnappedDragDelta(double pressX, MediaTime current, float scale, bool alt, Rational rate)
+        => (current - SnapTime(pressX.PixelToTime(scale), scale, alt).Time).RoundToFrame(rate, MidpointRounding.AwayFromZero);
+
+    // Publish only the final preview, after any trim constraints have been applied.
+    // Intermediate calculations and commit/undo must not produce feedback.
+    private void UpdateSnapFeedback(MediaTime? target, float scale, ulong timestamp)
+        => _snapFeedback.Update(ViewModel.Timeline, this, target, scale, timestamp);
+
+    private void ClearDragFeedback()
+    {
+        _timeline?.ClearDragReadout(this);
+        if (DataContext is ElementViewModel viewModel) _snapFeedback.Clear(viewModel.Timeline);
+    }
+
+    private string FormatDragTime(MediaTime time)
+    {
+        TimelineTabViewModel timeline = ViewModel.Timeline;
+        var format = timeline.TimeDisplayFormat.Value;
+        string text = TimeDisplayFormatter.Format(time, timeline.FrameRate.Value, format);
+        return format == Beutl.Configuration.TimeDisplayFormat.Frames ? text + "f" : text;
+    }
+
+    private void ShowDragReadout(PointerEventArgs e, MediaTime delta, string details)
+    {
+        string change = delta < MediaTime.Zero ? "-" + FormatDragTime(-delta) : FormatDragTime(delta);
+        if (delta > MediaTime.Zero) change = "+" + change;
+        _timeline?.ShowDragReadout(this, e, change, details);
+    }
+
+    // The pressed clip's group or selection and the clip itself. Locked members stay: the Roll/Slide check needs
+    // them, and the slip service drops them itself.
+    private static Element[] CollectTrimMembers(ElementViewModel viewModel)
+    {
+        var members = viewModel.GetLinkedOrSelectedModels().ToList();
+        if (!members.Contains(viewModel.Model))
+        {
+            members.Add(viewModel.Model);
+        }
+
+        return [.. members];
+    }
+}
