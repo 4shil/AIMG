@@ -193,3 +193,199 @@
                                 </ToggleButton>
                                 <ToggleButton Name="ShowReferencesButton"
                                               IsVisible="False"
+                                              IsChecked="{TemplateBinding ShowReferences, Mode=TwoWay}">
+                                    <icons:FluentIcon Icon="Link" />
+                                </ToggleButton>
+                                <ToggleButton Name="ShowTilesButton"
+                                              IsVisible="False"
+                                              IsChecked="{TemplateBinding ShowTiles, Mode=TwoWay}">
+                                    <icons:FluentIcon Icon="Grid" />
+                                </ToggleButton>
+                            </WrapPanel>
+
+                            <Button Name="CloseButton"
+                                    Grid.Column="1"
+                                    Width="32"
+                                    Height="32"
+                                    Margin="4"
+                                    Padding="0"
+                                    HorizontalAlignment="Right"
+                                    HorizontalContentAlignment="Center"
+                                    VerticalContentAlignment="Center"
+                                    Theme="{StaticResource TransparentButton}">
+                                <ui:FAFontIcon FontFamily="{DynamicResource SymbolThemeFontFamily}" Glyph="&#xE711;" />
+                            </Button>
+                        </Grid>
+
+                        <Border Grid.Row="2"
+                                BorderBrush="{DynamicResource PickerFlyoutPresenterDivider}"
+                                BorderThickness="0,1,0,0">
+
+                            <Panel Name="AcceptDismissContainer"
+                                   Height="{DynamicResource PickerAcceptDismissRegionHeight}"
+                                   IsVisible="False">
+                                <Grid ColumnDefinitions="*,*">
+                                    <Button Name="AcceptButton"
+                                            Margin="4,4,2,4"
+                                            HorizontalAlignment="Stretch"
+                                            VerticalAlignment="Stretch"
+                                            Theme="{StaticResource FlyoutAcceptDismiss}">
+                                        <icons:FluentIcon FontSize="18" Icon="Checkmark" />
+                                    </Button>
+                                    <Button Name="DismissButton"
+                                            Grid.Column="1"
+                                            Margin="2,4,4,4"
+                                            HorizontalAlignment="Stretch"
+                                            VerticalAlignment="Stretch"
+                                            Theme="{StaticResource FlyoutAcceptDismiss}">
+                                        <icons:FluentIcon FontSize="16" Icon="Dismiss" />
+                                    </Button>
+                                </Grid>
+
+                            </Panel>
+                        </Border>
+
+                        <!--  A native popup at the pointer keeps the size it opened with, so the search box takes its row from the list.  -->
+                        <!--  Its height comes from the styles below, which a value set here would override.  -->
+                        <Grid Name="PART_ListArea"
+                              Grid.Row="1"
+                              RowDefinitions="Auto,Auto,*">
+                            <!--  Enter confirms the picker, so it must not move the focus out of the search box first.  -->
+                            <TextBox x:Name="SearchTextBox"
+                                     Margin="4,0,4,4"
+                                     controls:TextBoxAttachment.EnterDownBehavior="None"
+                                     Classes="clearButton"
+                                     IsVisible="False"
+                                     Text="{TemplateBinding SearchText, Mode=TwoWay}"
+                                     PlaceholderText="{x:Static lang:Strings.Search}" />
+
+                            <ComboBox x:Name="CategoryPicker"
+                                      Grid.Row="1"
+                                      Margin="4,0,4,4"
+                                      HorizontalAlignment="Stretch"
+                                      AutomationProperties.Name="{x:Static lang:Strings.EffectCategory}"
+                                      IsVisible="False"
+                                      ItemsSource="{TemplateBinding Categories}"
+                                      SelectedIndex="{TemplateBinding SelectedCategoryIndex, Mode=TwoWay}" />
+
+                            <Panel Grid.Row="2">
+                                <ListBox x:Name="PART_ListBox"
+                                         Margin="4,4,4,0"
+                                         ItemContainerTheme="{StaticResource LibraryItemPicker_ListBoxItem}"
+                                         ItemTemplate="{TemplateBinding ItemTemplate}"
+                                         ItemsSource="{TemplateBinding Items}"
+                                         SelectedItem="{Binding $parent[local:LibraryItemPickerFlyoutPresenter].SelectedItem, Mode=TwoWay}" />
+
+                                <ListBox x:Name="PART_TileListBox"
+                                         Margin="4,4,4,0"
+                                         IsVisible="False"
+                                         ItemContainerTheme="{StaticResource LibraryItemPicker_TileListBoxItem}"
+                                         ItemTemplate="{StaticResource LibraryItemPicker_TileTemplate}"
+                                         ItemsSource="{TemplateBinding Items}"
+                                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                         SelectedItem="{Binding $parent[local:LibraryItemPickerFlyoutPresenter].SelectedItem, Mode=TwoWay}">
+                                    <ListBox.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <UniformGrid Columns="{x:Static local:LibraryItemPickerFlyoutPresenter.TileColumns}" />
+                                        </ItemsPanelTemplate>
+                                    </ListBox.ItemsPanel>
+                                </ListBox>
+
+                                <ListBox x:Name="PART_ReferenceListBox"
+                                         Margin="4,4,4,0"
+                                         IsVisible="False"
+                                         ItemTemplate="{StaticResource LibraryItemPicker_ItemTemplate}"
+                                         ItemsSource="{TemplateBinding ReferenceItems}"
+                                         SelectedItem="{Binding $parent[local:LibraryItemPickerFlyoutPresenter].SelectedItem, Mode=TwoWay}" />
+
+                                <TextBlock Name="PART_NoResultsTextBlock"
+                                           Margin="16"
+                                           HorizontalAlignment="Center"
+                                           VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           IsVisible="False"
+                                           Text="{TemplateBinding NoResultsText}"
+                                           TextAlignment="Center"
+                                           TextWrapping="Wrap" />
+                            </Panel>
+                        </Grid>
+
+                        <ProgressRing Name="PART_ProgressRing"
+                                      Grid.RowSpan="3"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center"
+                                      IsIndeterminate="False"
+                                      IsVisible="False" />
+                    </Grid>
+                </Border>
+            </ControlTemplate>
+        </Setter>
+
+        <Style Selector="^ /template/ Grid#PART_ListArea">
+            <Setter Property="Height" Value="254" />
+        </Style>
+
+        <!--  Items with thumbnails open the picker big enough for two columns of tiles, in either view.  -->
+        <Style Selector="^:can-show-tiles">
+            <Setter Property="Width" Value="352" />
+        </Style>
+        <Style Selector="^:can-show-tiles /template/ Grid#PART_ListArea">
+            <Setter Property="Height" Value="380" />
+        </Style>
+        <Style Selector="^:can-show-tiles /template/ ToggleButton#ShowTilesButton">
+            <Setter Property="IsVisible" Value="True" />
+        </Style>
+
+        <Style Selector="^:tiles /template/ ListBox#PART_ListBox">
+            <Setter Property="IsVisible" Value="False" />
+        </Style>
+        <Style Selector="^:tiles /template/ ListBox#PART_TileListBox">
+            <Setter Property="IsVisible" Value="True" />
+        </Style>
+
+        <Style Selector="^:search-box /template/ TextBox#SearchTextBox">
+            <Setter Property="IsVisible" Value="True" />
+        </Style>
+
+        <Style Selector="^:has-categories /template/ ComboBox#CategoryPicker">
+            <Setter Property="IsVisible" Value="True" />
+        </Style>
+
+        <Style Selector="^:no-results /template/ TextBlock#PART_NoResultsTextBlock">
+            <Setter Property="IsVisible" Value="True" />
+        </Style>
+
+        <Style Selector="^:busy /template/ ProgressRing#PART_ProgressRing">
+            <Setter Property="IsVisible" Value="True" />
+            <Setter Property="IsIndeterminate" Value="True" />
+        </Style>
+
+        <Style Selector="^:show-references-tab /template/ ToggleButton#ShowReferencesButton">
+            <Setter Property="IsVisible" Value="True" />
+        </Style>
+
+        <Style Selector="^:show-references /template/ ListBox#PART_ListBox">
+            <Setter Property="IsVisible" Value="False" />
+        </Style>
+        <Style Selector="^:show-references /template/ ListBox#PART_ReferenceListBox">
+            <Setter Property="IsVisible" Value="True" />
+        </Style>
+
+        <!-- Not needed for references -->
+        <Style Selector="^:show-references /template/ ToggleButton#ShowAllButton">
+            <Setter Property="IsVisible" Value="False" />
+        </Style>
+        <Style Selector="^:show-references /template/ ComboBox#CategoryPicker">
+            <Setter Property="IsVisible" Value="False" />
+        </Style>
+
+        <Style Selector="^ /template/ WrapPanel#TabLayout">
+            <Style Selector="^ > ToggleButton">
+                <Setter Property="Width" Value="32" />
+                <Setter Property="Height" Value="32" />
+                <Setter Property="Margin" Value="0,0,4,0" />
+                <Setter Property="Theme" Value="{StaticResource ColorPickerTypeTransparentToggleButtonStyle}" />
+            </Style>
+        </Style>
+    </ControlTheme>
+</ResourceDictionary>

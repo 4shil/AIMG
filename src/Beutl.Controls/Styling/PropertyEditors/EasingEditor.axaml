@@ -176,3 +176,182 @@
                                        Text="{TemplateBinding Header}"
                                        ToolTip.Tip="{TemplateBinding HeaderTooltip}" />
 
+                            <ComboBox x:Name="PART_InnerComboBox"
+                                      Grid.Row="1"
+                                      Margin="4"
+                                      HorizontalAlignment="Stretch"
+                                      IsEnabled="{TemplateBinding IsReadOnly, Converter={x:Static BoolConverters.Not}}"
+                                      ItemTemplate="{StaticResource EasingEditorItemTemplate}" />
+
+                            <StackPanel Name="LeftRightButtons"
+                                        Margin="0,0,4,0"
+                                        HorizontalAlignment="Right"
+                                        Orientation="Horizontal">
+                                <Button Name="PART_LeftButton"
+                                        Classes="left"
+                                        Theme="{StaticResource PropertyEditorLeftRightButton}" />
+
+                                <Button Name="PART_RightButton"
+                                        Classes="right"
+                                        Theme="{StaticResource PropertyEditorLeftRightButton}" />
+                            </StackPanel>
+
+                            <ContentPresenter Name="PART_MenuContentPresenter"
+                                              Grid.Row="1"
+                                              Grid.Column="1"
+                                              Content="{TemplateBinding MenuContent}"
+                                              ContentTemplate="{TemplateBinding MenuContentTemplate}" />
+
+                            <local:EasingCurveEditor Name="PART_CurveEditor"
+                                                     Grid.Row="2"
+                                                     Grid.ColumnSpan="2"
+                                                     Margin="4,0,4,4"
+                                                     HorizontalAlignment="Stretch"
+                                                     Easing="{TemplateBinding Value}"
+                                                     IsReadOnly="{TemplateBinding IsReadOnly}" />
+                            <StackPanel Name="PART_SpringPanel" Grid.Row="3" Grid.ColumnSpan="2" Margin="-4,0,-4,0" IsVisible="False">
+                                <local:NumberEditor Name="PART_SpringMassEditor"
+                                                    x:TypeArguments="x:Single"
+                                                    Header="{x:Static lang:GraphicsStrings.SpringEasing_Mass}"
+                                                    SmallChange="0.1" />
+                                <local:NumberEditor Name="PART_SpringStiffnessEditor"
+                                                    x:TypeArguments="x:Single"
+                                                    Header="{x:Static lang:GraphicsStrings.SpringEasing_Stiffness}"
+                                                    SmallChange="1" />
+                                <local:NumberEditor Name="PART_SpringDampingEditor"
+                                                    x:TypeArguments="x:Single"
+                                                    Header="{x:Static lang:GraphicsStrings.SpringEasing_Damping}"
+                                                    SmallChange="0.1" />
+                                <local:NumberEditor Name="PART_SpringInitialVelocityEditor"
+                                                    x:TypeArguments="x:Single"
+                                                    Header="{x:Static lang:GraphicsStrings.SpringEasing_InitialVelocity}"
+                                                    SmallChange="0.1" />
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+        </Style>
+
+        <Style Selector="^:list-item">
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border Padding="{TemplateBinding Padding}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="{TemplateBinding CornerRadius}">
+                        <Grid ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto,Auto">
+                            <Border Name="PART_ReorderHandle" Theme="{StaticResource PropertyEditorReorderHandle}" />
+
+                            <ComboBox x:Name="PART_InnerComboBox"
+                                      Grid.Column="1"
+                                      Margin="0,4"
+                                      HorizontalAlignment="Stretch"
+                                      IsEnabled="{TemplateBinding IsReadOnly, Converter={x:Static BoolConverters.Not}}"
+                                      ItemTemplate="{StaticResource EasingEditorItemTemplate}" />
+
+                            <Button Name="PART_DeleteButton"
+                                    Grid.Column="2"
+                                    Margin="4,0"
+                                    Padding="0"
+                                    Classes="size-24x24"
+                                    Theme="{StaticResource TransparentButton}">
+                                <icons:FluentIcon Icon="Delete" />
+                            </Button>
+
+                            <local:EasingCurveEditor Name="PART_CurveEditor"
+                                                     Grid.Row="1"
+                                                     Grid.Column="1"
+                                                     Margin="0,0,0,4"
+                                                     HorizontalAlignment="Stretch"
+                                                     Easing="{TemplateBinding Value}"
+                                                     IsReadOnly="{TemplateBinding IsReadOnly}" />
+                            <StackPanel Name="PART_SpringPanel" Grid.Row="2" Grid.Column="1" Margin="-4,0,-4,0" IsVisible="False">
+                                <local:NumberEditor Name="PART_SpringMassEditor"
+                                                    x:TypeArguments="x:Single"
+                                                    Header="{x:Static lang:GraphicsStrings.SpringEasing_Mass}"
+                                                    SmallChange="0.1" />
+                                <local:NumberEditor Name="PART_SpringStiffnessEditor"
+                                                    x:TypeArguments="x:Single"
+                                                    Header="{x:Static lang:GraphicsStrings.SpringEasing_Stiffness}"
+                                                    SmallChange="1" />
+                                <local:NumberEditor Name="PART_SpringDampingEditor"
+                                                    x:TypeArguments="x:Single"
+                                                    Header="{x:Static lang:GraphicsStrings.SpringEasing_Damping}"
+                                                    SmallChange="0.1" />
+                                <local:NumberEditor Name="PART_SpringInitialVelocityEditor"
+                                                    x:TypeArguments="x:Single"
+                                                    Header="{x:Static lang:GraphicsStrings.SpringEasing_InitialVelocity}"
+                                                    SmallChange="0.1" />
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+        </Style>
+
+        <Style Selector="^:settings">
+            <Setter Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}" />
+            <Setter Property="BorderThickness" Value="{DynamicResource ButtonBorderThemeThickness}" />
+            <Setter Property="Padding" Value="12" />
+            <Setter Property="CornerRadius" Value="{StaticResource ControlCornerRadius}" />
+            <Setter Property="Margin" Value="0" />
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <OptionsDisplayItem Padding="{TemplateBinding Padding}"
+                                        BorderBrush="{TemplateBinding BorderBrush}"
+                                        BorderThickness="{TemplateBinding BorderThickness}"
+                                        Clickable="False"
+                                        CornerRadius="{TemplateBinding CornerRadius}"
+                                        Description="{TemplateBinding Description}"
+                                        Header="{TemplateBinding Header}"
+                                        ToolTip.Tip="{TemplateBinding HeaderTooltip}">
+                        <OptionsDisplayItem.ActionButton>
+                            <StackPanel Width="188" Spacing="4">
+                                <ComboBox x:Name="PART_InnerComboBox"
+                                          HorizontalAlignment="Stretch"
+                                          IsEnabled="{Binding IsReadOnly, Converter={x:Static BoolConverters.Not}, RelativeSource={RelativeSource AncestorType={x:Type local:EasingEditor}}}"
+                                          ItemTemplate="{StaticResource EasingEditorItemTemplate}" />
+                                <local:EasingCurveEditor Name="PART_CurveEditor"
+                                                         HorizontalAlignment="Stretch"
+                                                         Easing="{Binding Value, RelativeSource={RelativeSource AncestorType={x:Type local:EasingEditor}}}"
+                                                         IsReadOnly="{Binding IsReadOnly, RelativeSource={RelativeSource AncestorType={x:Type local:EasingEditor}}}" />
+                                <StackPanel Name="PART_SpringPanel" Margin="-4,0,-4,0" IsVisible="False">
+                                    <local:NumberEditor Name="PART_SpringMassEditor"
+                                                        x:TypeArguments="x:Single"
+                                                        Header="{x:Static lang:GraphicsStrings.SpringEasing_Mass}"
+                                                        SmallChange="0.1" />
+                                    <local:NumberEditor Name="PART_SpringStiffnessEditor"
+                                                        x:TypeArguments="x:Single"
+                                                        Header="{x:Static lang:GraphicsStrings.SpringEasing_Stiffness}"
+                                                        SmallChange="1" />
+                                    <local:NumberEditor Name="PART_SpringDampingEditor"
+                                                        x:TypeArguments="x:Single"
+                                                        Header="{x:Static lang:GraphicsStrings.SpringEasing_Damping}"
+                                                        SmallChange="0.1" />
+                                    <local:NumberEditor Name="PART_SpringInitialVelocityEditor"
+                                                        x:TypeArguments="x:Single"
+                                                        Header="{x:Static lang:GraphicsStrings.SpringEasing_InitialVelocity}"
+                                                        SmallChange="0.1" />
+                                </StackPanel>
+                            </StackPanel>
+                        </OptionsDisplayItem.ActionButton>
+                    </OptionsDisplayItem>
+                </ControlTemplate>
+            </Setter>
+        </Style>
+
+        <Style Selector="^:not(:visible-left-button) /template/ Button#PART_LeftButton">
+            <Setter Property="IsEnabled" Value="False" />
+        </Style>
+        <Style Selector="^:not(:visible-right-button) /template/ Button#PART_RightButton">
+            <Setter Property="IsEnabled" Value="False" />
+        </Style>
+        <Style Selector="^[KeyFrameCount=0]">
+            <Style Selector="^ /template/ StackPanel#LeftRightButtons">
+                <Setter Property="IsVisible" Value="False" />
+            </Style>
+        </Style>
+    </ControlTheme>
+
+</ResourceDictionary>
