@@ -332,3 +332,338 @@ public partial class SimpleColorPicker : TemplatedControl
             }
             finally
             {
+                if (toplevel != null)
+                    toplevel.Topmost = false;
+            }
+        }
+    }
+
+    private void OnToggleDetailsButtonIsCheckedChanged(bool? value)
+    {
+        PseudoClasses.Set(":details", value == true);
+
+        if (_spectrum != null && _ringSpectrum != null && _previewer != null)
+        {
+            if (value != true)
+            {
+                OnToggleSpectrumShapeButtonIsCheckedChanged(_spectrumShapeButton?.IsChecked);
+            }
+            else
+            {
+                _spectrum.IsVisible = _ringSpectrum.IsVisible = false;
+            }
+
+            _previewer.IsVisible = value == true;
+        }
+    }
+
+    private void OnToggleSpectrumShapeButtonIsCheckedChanged(bool? value)
+    {
+        if (_spectrum != null && _ringSpectrum != null && _thirdComponentSlider != null)
+        {
+            _ringSpectrum.IsVisible = value == true;
+            _spectrum.IsVisible = value != true;
+
+            _thirdComponentSlider.ColorComponent = value == true
+                ? _ringSpectrum.ThirdComponent
+                : _spectrum.ThirdComponent;
+        }
+    }
+
+    private void OnColorTypeChanged()
+    {
+        if (_colorType != null)
+        {
+            InputType = _colorType.SelectedIndex switch
+            {
+                1 => SimpleColorPickerInputType.Rgb,
+                2 => SimpleColorPickerInputType.Hsv,
+                _ => SimpleColorPickerInputType.Hex,
+            };
+        }
+    }
+
+    private void OnInputTypeChanged()
+    {
+        int index = InputType switch
+        {
+            SimpleColorPickerInputType.Hex => 0,
+            SimpleColorPickerInputType.Rgb => 1,
+            SimpleColorPickerInputType.Hsv => 2,
+            _ => 0,
+        };
+
+        if (_colorType != null)
+        {
+            _colorType.SelectedIndex = index;
+        }
+
+        if (index is 1 or 2)
+        {
+            if (_componentsBox != null)
+            {
+                _componentsBox.IsVisible = true;
+                _componentsBox.Rgb = InputType == SimpleColorPickerInputType.Rgb;
+            }
+
+            if (_hexBox != null)
+            {
+                _hexBox.IsVisible = false;
+            }
+        }
+        else
+        {
+            if (_componentsBox != null)
+            {
+                _componentsBox.IsVisible = false;
+            }
+
+            if (_hexBox != null)
+            {
+                _hexBox.IsVisible = true;
+            }
+        }
+    }
+
+    private void OnOpacityBoxPointerWheelChanged(object? sender, PointerWheelEventArgs e)
+    {
+        if (_opacityBox != null
+            && !DataValidationErrors.GetHasErrors(_opacityBox)
+            && _opacityBox.IsKeyboardFocusWithin
+            && TryParseOpacity(_opacityBox.Text, out float value))
+        {
+            float delta = 10;
+            var wheelDelta = e.Delta.Y;
+            if (e.KeyModifiers.HasFlag(KeyModifiers.Shift))
+            {
+                delta = 1;
+                wheelDelta = -e.Delta.X;
+            }
+
+            value = wheelDelta switch
+            {
+                < 0 => value - delta,
+                > 0 => value + delta,
+                _ => value
+            };
+
+            BeginEdit();
+            UpdateColor(Color.WithAlphaf(value / 100f));
+
+            e.Handled = true;
+        }
+    }
+
+    private static bool TryParseOpacity(string? s, out float r)
+    {
+        if (!RelativeUnitParser.TryStripPercentUnits(s, out string expression, out _))
+        {
+            r = 0;
+            return false;
+        }
+
+        return NumberEditorHelper.TryParse(expression, out r);
+    }
+
+    private void OnOpacityBoxLostFocus(object? sender, RoutedEventArgs e)
+    {
+        if (_opacityBox != null && !_ignoreColorChange && !DataValidationErrors.GetHasErrors(_opacityBox))
+        {
+            try
+            {
+                _ignoreColorChange = true;
+                _opacityBox.Text = Color.Af.ToString("P0");
+            }
+            finally
+            {
+                _ignoreColorChange = false;
+            }
+        }
+
+        ConfirmEdit();
+    }
+
+    private void OnOpacityBoxTextChanged(AvaloniaPropertyChangedEventArgs args)
+    {
+        if (_opacityBox != null && !_ignoreColorChange)
+        {
+            if (TryParseOpacity(_opacityBox.Text, out float f))
+            {
+                DataValidationErrors.ClearErrors(_opacityBox);
+                BeginEdit();
+                UpdateColor(Color.WithAlphaf(f / 100f), ignoreOpacity: _opacityBox.IsKeyboardFocusWithin || (f >= 0 && f <= 100));
+            }
+            else
+            {
+                DataValidationErrors.SetErrors(_opacityBox, DataValidationMessages.InvalidString);
+            }
+        }
+    }
+
+    // Only typing confirms: reading back the six digits the box shows would round the color.
+    private void OnHexBoxLostFocus(object? sender, RoutedEventArgs e)
+    {
+        ConfirmEdit();
+    }
+
+    private void OnHexBoxTextChanged(AvaloniaPropertyChangedEventArgs args)
+    {
+        if (_hexBox != null)
+        {
+            if (TryParseHex(_hexBox.Text, out Color2 color))
+            {
+                if (!_ignoreColorChange)
+                    BeginEdit();
+                UpdateColor(color, ignoreHex: true);
+            }
+            else
+            {
+                DataValidationErrors.SetErrors(_hexBox, DataValidationMessages.InvalidString);
+            }
+        }
+    }
+
+    // The box shows no opacity, so its color keeps the picker's unless the text gives one: #AARRGGBB or rgb(r, g, b, a).
+    private bool TryParseHex(string? text, out Color2 color)
+    {
+        if (text is null || !Color2.TryParse(text, out color))
+        {
+            color = default;
+            return false;
+        }
+
+        bool givesAlpha = text.StartsWith('#') ? text.Length == 9 : text.Count(c => c == ',') == 3;
+        if (!givesAlpha)
+            color = color.WithAlphaf(Color.Af);
+
+        return true;
+    }
+
+    private void OnColorSliderColorChanged(object? sender, ColorChangedEventArgs args)
+    {
+        if (_ignoreColorChange) return;
+
+        Color2 newColor = args.NewColor;
+        if (sender is ColorSlider { ColorModel: ColorModel.Hsva } slider)
+        {
+            HsvColor hsv = slider.HsvColor;
+            Color2 oldColor = Color;
+            newColor = Color2.FromHSVf((float)hsv.H, (float)hsv.S, (float)hsv.V, Color.Af);
+
+            if (slider is { ColorComponent: Avalonia.Controls.ColorComponent.Component3 })
+            {
+                newColor = Color2.FromHSV(oldColor.Hue, oldColor.Saturation, newColor.Value, Color.A);
+            }
+            else if (slider is { ColorComponent: Avalonia.Controls.ColorComponent.Component2 })
+            {
+                newColor = Color2.FromHSV(oldColor.Hue, newColor.Saturation, oldColor.Value, Color.A);
+            }
+            else if (slider is { ColorComponent: Avalonia.Controls.ColorComponent.Component1 })
+            {
+                newColor = Color2.FromHSV(newColor.Hue, oldColor.Saturation, oldColor.Value, Color.A);
+            }
+        }
+
+        UpdateColor(newColor);
+    }
+
+    private void OnSpectrumColorChanged(object? sender, ColorChangedEventArgs args)
+    {
+        HsvColor color = ColorPickerParts.GetHsvColor(sender, args);
+
+        UpdateColor(Color2.FromHSVf((float)color.H, (float)color.S, (float)color.V, Color.Af));
+    }
+
+    private void UpdateColor(Color2 color, bool ignoreOpacity = false, bool ignoreComponents = false, bool ignoreHex = false)
+    {
+        if (_ignoreColorChange) return;
+
+        color = CoerceAlpha(color);
+
+        try
+        {
+            _ignoreColorChange = true;
+            Color2 oldColor = Color;
+            Color = color;
+            HsvColor hsv = HsvColor.FromHsv(color.Hue, color.Saturationf, color.Valuef);
+
+            if (_spectrum != null)
+                _spectrum.HsvColor = hsv;
+
+            if (_ringSpectrum != null)
+                _ringSpectrum.HsvColor = hsv;
+
+            if (_previewer != null)
+                _previewer.HsvColor = hsv;
+
+            foreach (ColorSlider? item in GetColorSliders())
+            {
+                if (item != null)
+                {
+                    if (item.ColorModel == ColorModel.Hsva)
+                    {
+                        item.HsvColor = hsv;
+                    }
+                    else
+                    {
+                        item.Color = color;
+                    }
+                }
+            }
+
+            if (_componentsBox != null && !ignoreComponents)
+                _componentsBox.Color = color;
+
+            if (_hexBox != null && !ignoreHex)
+                _hexBox.Text = color.ToHexString(false);
+
+            if (_opacityBox != null && !ignoreOpacity)
+                _opacityBox.Text = color.Af.ToString("P0");
+
+            ColorChanged?.Invoke(this, (oldColor, color));
+        }
+        finally
+        {
+            _ignoreColorChange = false;
+        }
+    }
+
+    private void UnregisterEvents()
+    {
+        _disposables.Clear();
+
+        if (_spectrum != null)
+        {
+            _spectrum.ColorChanged -= OnSpectrumColorChanged;
+            _press.Remove(_spectrum);
+        }
+        if (_ringSpectrum != null)
+        {
+            _ringSpectrum.ColorChanged -= OnSpectrumColorChanged;
+            _press.Remove(_ringSpectrum);
+        }
+        if (_previewer != null)
+        {
+            _previewer.ColorChanged -= OnSpectrumColorChanged;
+            _press.Remove(_previewer);
+        }
+        if (_componentsBox != null)
+        {
+            _componentsBox.ValueChanged -= OnComponentsBoxValueChanged;
+            _componentsBox.ValueConfirmed -= OnComponentsBoxValueConfirmed;
+        }
+        if (_hexBox != null)
+        {
+            _hexBox.LostFocus -= OnHexBoxLostFocus;
+        }
+
+        foreach (ColorSlider? item in GetColorSliders())
+        {
+            if (item != null)
+            {
+                item.ColorChanged -= OnColorSliderColorChanged;
+                _press.Remove(item);
+            }
+        }
+    }
+}

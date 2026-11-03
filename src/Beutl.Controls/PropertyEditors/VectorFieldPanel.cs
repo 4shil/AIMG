@@ -238,3 +238,244 @@ internal sealed partial class VectorFieldPanel : Panel
             double end = ends[i] - Border;
             double from = i > 0 ? places[i - 1].End : row.IsNarrow ? 0 : Math.Min(_name, end - cells[0]);
             places[i] = new NumberPlace(Math.Max(from, 0), end - cells[i], end);
+        }
+
+        _places = places;
+        _firstNumber = places[0].Start;
+        // In a wide table they are in the line above it.
+        if (_letters is not null) _letters.IsVisible = row.IsNarrow;
+        if (!row.IsNarrow) return;
+
+        _letters ??= Add(new VectorLetters
+        {
+            [!VectorLetters.ForegroundProperty] = new DynamicResourceExtension("TextFillColorTertiaryBrush"),
+        });
+        // A letter gives way to a number that needs its place.
+        _letters.Starts = [.. letters.Select((letter, i) =>
+            places[i].End - column + letter + LetterGap + LightPadding <= places[i].Start ? places[i].End - column : double.NaN)];
+    }
+
+    private void PlaceInLine(double width)
+    {
+        double end = width - (Inset - Border) - Menu.DesiredSize.Width;
+        double room = end - _name + NameMarginSlack;
+        double[] cells = Fit(width, cells => cells.Sum() + (Count - 1) * NumberGap <= room);
+        double first = cells[0];
+        double[] wide = [.. cells.Select(cell => Math.Max(cell, LeastCell))];
+        if (GetColumns(this) is { } columns)
+        {
+            columns.Set(this, wide);
+            double[] shared = [.. wide.Select((_, i) => columns[i])];
+            if (shared.Sum() + (Count - 1) * NumberGap <= room)
+                wide = shared;
+        }
+
+        if (wide.Sum() + (Count - 1) * NumberGap <= room)
+            cells = wide;
+
+        var places = new NumberPlace[Count];
+        double right = end;
+        for (int i = Count - 1; i >= 0; i--)
+        {
+            double from = i > 0 ? right - cells[i] - NumberGap : Math.Min(_name, right - cells[i]);
+            places[i] = new NumberPlace(Math.Max(from, 0), right - cells[i], right);
+            right -= cells[i] + NumberGap;
+        }
+
+        _places = places;
+        _firstNumber = places[0].End - first;
+    }
+
+    // How wide the numbers are in a field that is as wide as width. While they do not fit, those at rest give up their decimals.
+    // In a drag or a movement they take no less room and show no more decimals than a moment ago, so that nothing beside them
+    // moves to and fro.
+    private double[] Fit(double width, Func<double[], bool> fits)
+    {
+        if (Editor is not { } editor) return Cells();
+
+        int decimals = NumberEditorHelper.ShortDecimals;
+        double[] cells = Cells(decimals);
+        while (decimals > 0 && !fits(cells))
+            cells = Cells(--decimals);
+
+        // A width is rounded between the two passes of the layout.
+        if (Math.Abs(width - _fitted.Width) >= 1 || editor.EditedNumber != _fitted.EditedNumber)
+        {
+            _fitted = (width, editor.EditedNumber);
+            _held = _natural = (cells, decimals);
+        }
+        else if (decimals != _natural.Decimals || !cells.AsSpan().SequenceEqual(_natural.Cells))
+        {
+            long now = Environment.TickCount64;
+            double[] widest = [.. cells.Zip(_held.Cells, Math.Max)];
+            bool isLive = now - _changedAt < SettleMilliseconds && fits(widest);
+            _changedAt = now;
+            _natural = (cells, decimals);
+            _held = isLive ? (widest, Math.Min(decimals, _held.Decimals)) : _natural;
+            _settle ??= new DispatcherTimer(TimeSpan.FromMilliseconds(SettleMilliseconds), DispatcherPriority.Background, Settle);
+            _settle.Stop();
+            if (isLive) _settle.Start();
+        }
+
+        editor.DecimalsAtRest = _held.Decimals;
+        return _held.Cells;
+    }
+
+    private void Settle(object? sender, EventArgs e)
+    {
+        _settle!.Stop();
+        _held = _natural;
+        InvalidateMeasure();
+    }
+
+    private double[] Cells(int decimals = NumberEditorHelper.ShortDecimals)
+    {
+        var cells = new double[Count];
+        string? mixed = Editor is { } owner ? PropertyFieldPanel.GetMixedText(owner) : null;
+        for (int i = 0; i < Count; i++)
+        {
+            var box = (TextBox)Box(i);
+            bool isEdited = box.IsKeyboardFocusWithin;
+            string? text = isEdited || Editor is not { } editor ? box.Text
+                : IsMixed(i) ? mixed
+                : editor.TextAtRest(i, decimals);
+            cells[i] = Math.Max(Width(text, box), isEdited ? LeastEditedCell : 0);
+        }
+
+        return cells;
+    }
+
+    private static double Width(string? text, TextBox box)
+    {
+        if (string.IsNullOrEmpty(text)) return 0;
+
+        using var layout = new TextLayout(text, new Typeface(box.FontFamily, box.FontStyle, box.FontWeight), box.FontSize, null);
+        return Math.Ceiling(layout.Width);
+    }
+
+    // The room that the numbers leave for the name.
+    private double NameWidth()
+        => IsNarrow
+            ? _name
+            : Math.Max(Math.Min(_name, _places[0].Start), 0);
+
+    private double LabelStart() => _name - NameMargin + LabelGap;
+
+    private double LabelEnd() => LabelStart() + Width(_label?.Text, (TextBox)Box(0)) + LabelGap;
+
+    private bool IsMixed(int index)
+        => Editor is { } editor && (editor.MixedNumbers & (1 << index)) != 0
+           && PropertyFieldPanel.GetMixedText(editor) is { Length: > 0 } && !Box(index).IsKeyboardFocusWithin;
+
+    private void UpdateLights()
+    {
+        for (int i = 0; i < Count; i++)
+        {
+            bool isEdited = Editor?.EditedNumber == i;
+            bool isLit = isEdited || (Editor?.LitNumbers & (1 << i)) > 0;
+            if (_lights.Count <= i)
+            {
+                if (!isLit) continue;
+                while (_lights.Count <= i)
+                    _lights.Add(Add(new Border { CornerRadius = new CornerRadius(LightRadius), ZIndex = -1 }));
+            }
+
+            _lights[i].IsVisible = isLit;
+            _lights[i].Background = isEdited ? EditedBackground : Highlight;
+            _lights[i].BorderBrush = EditedBorder;
+            _lights[i].BorderThickness = new Thickness(isEdited ? 1 : 0);
+        }
+    }
+
+    // The separators, what stands for numbers that differ, and the names of the numbers that light up.
+    private void UpdateTexts()
+    {
+        for (int i = 0; !IsTable && i < Count - 1; i++)
+        {
+            if (_separators.Count == i) _separators.Add(AddText("TextFillColorTertiaryBrush"));
+            _separators[i].Text = Separator;
+            _separators[i].IsVisible = Editor is not { } editor || (editor.EditedNumber != i && (editor.LitNumbers & (1 << i)) == 0);
+        }
+
+        for (int i = 0; i < Count; i++)
+        {
+            bool isMixed = IsMixed(i);
+            if (isMixed && _mixedTexts.Count <= i)
+            {
+                while (_mixedTexts.Count <= i)
+                    _mixedTexts.Add(AddText("TextFillColorSecondaryBrush"));
+            }
+
+            Box(i).Opacity = isMixed ? 0 : 1;
+            if (i >= _mixedTexts.Count) continue;
+
+            _mixedTexts[i].IsVisible = isMixed;
+            _mixedTexts[i].Text = isMixed ? PropertyFieldPanel.GetMixedText(Editor!) : null;
+        }
+
+        string? names = IsTable ? null : Editor?.LitNames;
+        if (names is null && _label is null) return;
+
+        _label ??= AddText("TextFillColorPrimaryBrush");
+        _label.Text = names;
+        _label.IsVisible = names is not null && LabelEnd() <= _firstNumber - LightPadding;
+    }
+
+    private TextBlock AddText(string brush)
+        => Add(new TextBlock
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            [!TextBlock.ForegroundProperty] = new DynamicResourceExtension(brush),
+        });
+
+    // Lets the pointer through to the boxes.
+    private T Add<T>(T part)
+        where T : Control
+    {
+        part.IsHitTestVisible = false;
+        LogicalChildren.Add(part);
+        VisualChildren.Add(part);
+        return part;
+    }
+
+    private Control Box(int index) => Children[1 + index];
+
+    // From where the number's box starts, and from where to where the number lies.
+    private readonly record struct NumberPlace(double From, double Start, double End)
+    {
+        public double Width => Math.Max(End - From, 0);
+    }
+}
+
+// The numbers of the fields with two of them that stand under each other: each gets the room of the widest one in its column, so
+// that they line up.
+internal sealed class NumberColumns
+{
+    private readonly Dictionary<VectorFieldPanel, double[]> _widths = [];
+
+    public double this[int index] => _widths.Values.Max(widths => widths[index]);
+
+    public void Set(VectorFieldPanel panel, double[] widths)
+    {
+        if (_widths.TryGetValue(panel, out double[]? old) && old.AsSpan().SequenceEqual(widths)) return;
+
+        Change(() => _widths[panel] = widths, panel);
+    }
+
+    public void Remove(VectorFieldPanel panel) => Change(() => _widths.Remove(panel), panel);
+
+    private void Change(Action change, VectorFieldPanel by)
+    {
+        double[] before = Widest();
+        change();
+        if (before.AsSpan().SequenceEqual(Widest())) return;
+
+        foreach (VectorFieldPanel panel in _widths.Keys)
+        {
+            if (panel != by) panel.InvalidateMeasure();
+        }
+    }
+
+    private double[] Widest()
+        => _widths.Count == 0 ? [] : [.. Enumerable.Range(0, _widths.Values.First().Length).Select(i => this[i])];
+}

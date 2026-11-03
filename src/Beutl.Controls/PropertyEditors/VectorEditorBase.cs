@@ -299,3 +299,305 @@ public abstract class VectorEditorBase : PropertyEditor
 
         _headerDrag.SubscribeHeader(_header, _disposables, headerRoutes);
         UpdateHeaderCursor();
+        if (_fieldPanel is not null)
+            _header?.GetObservable(IsPointerOverProperty).Subscribe(_ => UpdateLitNumbers()).DisposeWith(_disposables);
+
+        if (EditorStyle is PropertyEditorStyle.Normal or PropertyEditorStyle.Field)
+            SubscribeBoxes();
+
+        UpdateErrors();
+    }
+
+    // A drag on a box scrubs its component as a drag of its header does, and a click edits its text. The press is taken
+    // on its way to the text box, so that the many layouts of these editors need only the cursor of their boxes' theme.
+    private void SubscribeBoxes()
+    {
+        foreach (TextBox? box in _textBoxes)
+        {
+            if (box == null) continue;
+
+            _boxDrag.Subscribe(box, _disposables, RoutingStrategies.Tunnel);
+            box.Classes.Add(ScrubBox);
+            TextBoxAttachment.SetEnterDownBehavior(box, TextBoxAttachment.EnterBehaviorMode.LostFocus);
+        }
+    }
+
+    // bind binds the boxes; show puts a preview's result in them and, after a confirmation, the value the context kept.
+    private protected void ConnectComponents<TEdit>(
+        IValueEditorContext<TEdit> context, Action<CompositeDisposable> bind, Action<TEdit> show)
+    {
+        CompositeDisposable connection = StartConnection();
+        TEdit shown = default!;
+        context.EditValue.Subscribe(value => shown = value).DisposeWith(connection);
+        bind(connection);
+        this.AddDisposableHandler(ValueChangedEvent, (s, e) =>
+            {
+                if (e.Expect<TEdit>(s) is { } args)
+                {
+                    if (_valueChange is { } change && ReferenceEquals(change.Args, e))
+                    {
+                        show(PreviewEdit(context, args.NewValue, change.IsUnderlyingEdit
+                            ? new ValueEditRequest { Focused = true }
+                            : new ValueEditRequest { Relative = IsRelativeEdit, EditedComponents = change.EditedComponents }));
+                    }
+                    else
+                    {
+                        show(PreviewEdit(context, args.NewValue, new ValueEditRequest { Relative = IsRelativeEdit }));
+                    }
+                }
+            })
+            .DisposeWith(connection);
+        ConfirmEdits(context, connection, () => show(shown));
+    }
+
+    // Shows one component of the context's value in property.
+    private protected void BindComponent<T>(AvaloniaProperty<T> property, IObservable<T> values, CompositeDisposable connection)
+    {
+        Bind(property, values.DistinctUntilChanged().ToBinding()).DisposeWith(connection);
+    }
+
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property == _isUniformProperty)
+        {
+            PseudoClasses.Set(Uniform, change.GetNewValue<bool>());
+        }
+        else if (change.Property == VectorFieldPanel.TableRowProperty)
+        {
+            UpdateJoins();
+        }
+        else if (change.Property == HeaderProperty || change.Property == Vector4Editor.FirstHeaderProperty
+            || change.Property == Vector4Editor.SecondHeaderProperty || change.Property == Vector4Editor.ThirdHeaderProperty
+            || change.Property == Vector4Editor.FourthHeaderProperty)
+        {
+            UpdateNumberNames();
+        }
+    }
+
+    // The rows of a table meet with corners that are hardly round.
+    private void UpdateJoins()
+    {
+        if (_fieldBorder is not { } border) return;
+
+        const double joined = 3;
+        border.ClearValue(Border.CornerRadiusProperty);
+        if (VectorFieldPanel.GetTableRow(this) is not { } row || (!row.JoinsAbove && !row.JoinsBelow)) return;
+
+        CornerRadius own = border.CornerRadius;
+        double top = row.JoinsAbove ? joined : own.TopLeft;
+        double bottom = row.JoinsBelow ? joined : own.BottomLeft;
+        border.CornerRadius = new CornerRadius(top, top, bottom, bottom);
+    }
+
+    // Says to a screen reader what the boxes of a field are, as nothing beside them does.
+    private void UpdateNumberNames()
+    {
+        if (_fieldPanel is null) return;
+
+        string?[] letters = Letters;
+        for (int i = 0; i < _textBoxes.Length; i++)
+        {
+            if (_textBoxes[i] is { } box)
+                AutomationProperties.SetName(box, $"{Header} {letters[i]}".Trim());
+        }
+
+        _fieldPanel.UpdateNumbers();
+    }
+
+    private void UpdateHeaderCursor()
+    {
+        if (_fieldPanel is not null && _header is not null)
+            _header.Cursor = IsPoint ? PointerLockHelper.SizeAll : PointerLockHelper.SizeWestEast;
+    }
+
+    private void UpdateLitNumbers()
+    {
+        if (_fieldPanel is null) return;
+
+        // While a box or the name is held, it keeps the light that it had under the pointer.
+        if (!_headerDrag.IsHeld && !_boxDrag.IsHeld)
+        {
+            int over = Array.FindIndex(_textBoxes, textBox => textBox?.IsPointerOver == true);
+            LitNumbers = over >= 0 ? 1 << over : _header?.IsPointerOver == true && !IsReadOnly ? NumbersOfHeader : 0;
+        }
+
+        _fieldPanel.UpdateNumbers();
+    }
+
+    private protected void UpdateFocusState()
+    {
+        for (int i = 0; i < _textBoxes.Length; i++)
+            PseudoClasses.Remove(s_focusPseudoClasses[i]);
+
+        int focused = Array.FindIndex(_textBoxes, textBox => textBox?.IsFocused == true);
+        if (focused >= 0)
+            PseudoClasses.Add(s_focusPseudoClasses[focused]);
+
+        PseudoClasses.Set(FocusAnyTextBox, focused >= 0);
+        UpdateLitNumbers();
+    }
+
+    private void IsPointerOverChanged(bool obj)
+    {
+        // A pressed box holds the pointer, which leaves it and all the rest not over anything until the release.
+        bool isPointerOver = _headerDrag.IsHeld
+            || _boxDrag.IsHeld
+            || _backgroundBorder?.IsPointerOver == true
+            || Array.Exists(_textBoxes, textBox => textBox?.IsPointerOver == true)
+            || Array.Exists(_componentHeaders, header => header?.IsPointerOver == true);
+        PseudoClasses.Set(BorderPointerOver, isPointerOver);
+        UpdateLitNumbers();
+    }
+
+    private void OnInnerTextBoxFocusChanged(object? sender, RoutedEventArgs e)
+    {
+        UpdateFocusState();
+    }
+
+    private void OnInnerTextBoxGotFocus(object? sender, FocusChangedEventArgs e)
+    {
+        _edited = false;
+        // The numbers can have followed the playhead while a box held a text that is none.
+        Values!.Snapshot();
+        if (!DataValidationErrors.GetHasErrors(this))
+        {
+            int index = Array.IndexOf(_textBoxes, sender as TextBox);
+            if (index >= 0)
+            {
+                using var edit = new PropertyEditorEditScope(ref _editSource, this);
+                Values.FormatText(index, focused: true);
+            }
+        }
+    }
+
+    private void OnInnerTextBoxLostFocus(object? sender, RoutedEventArgs e)
+    {
+        if (DataValidationErrors.GetHasErrors(this))
+        {
+            // The text stays to be corrected, but what was typed before it stopped parsing is an edit that ends here.
+            if (HasUnconfirmedEdit) Values!.RaiseConfirmedIfChanged();
+        }
+        else
+        {
+            int index = Array.IndexOf(_textBoxes, sender as TextBox);
+            using var edit = new PropertyEditorEditScope(ref _editSource, this);
+            // The values can have followed the playhead while the box had the focus, which is no edit.
+            if (_edited) Values!.RaiseConfirmedIfChanged();
+            if (index >= 0)
+            {
+                Values!.FormatText(index, focused: false);
+            }
+            else
+            {
+                Values!.FormatTexts();
+            }
+        }
+    }
+
+    private void OnInnerTextBoxTextChanged(TextBox sender, string? newValue, string? oldValue)
+    {
+        if (_editSource == null && sender.IsKeyboardFocusWithin)
+        {
+            using var edit = new PropertyEditorEditScope(ref _editSource, sender);
+            Values!.Edit(Array.IndexOf(_textBoxes, sender), newValue, oldValue);
+            _fieldPanel?.UpdateNumbers();
+        }
+
+        UpdateErrors();
+    }
+
+    // Replacing a selection with identical text raises no text change, but can still change the linked components.
+    private void OnInnerTextBoxTextInput(object? sender, TextInputEventArgs e)
+    {
+        if (IsUniformValue && !IsReadOnly && sender is TextBox { IsReadOnly: false } box
+            && e.Text is { Length: > 0 } input && input == box.SelectedText)
+        {
+            OnInnerTextBoxTextChanged(box, box.Text, box.Text);
+        }
+    }
+
+    private async void OnInnerTextBoxPasting(object? sender, RoutedEventArgs e)
+    {
+        if (!IsUniformValue || IsReadOnly || sender is not TextBox { IsReadOnly: false, IsKeyboardFocusWithin: true } box
+            || box.SelectionStart == box.SelectionEnd || TopLevel.GetTopLevel(box)?.Clipboard is not { } clipboard)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        string? input;
+        try
+        {
+            input = await clipboard.TryGetTextAsync();
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException or UnauthorizedAccessException or COMException)
+        {
+            Logger.TryGet(LogEventLevel.Warning, LogArea.Control)?.Log(this, "Failed to read text from clipboard: {Error}", ex);
+            return;
+        }
+
+        if (string.IsNullOrEmpty(input) || !box.IsKeyboardFocusWithin || !Array.Exists(_textBoxes, part => ReferenceEquals(part, box)))
+            return;
+
+        string? oldText = box.Text;
+        bool hadSelection = box.SelectionStart != box.SelectionEnd;
+        box.SelectedText = input;
+        if (IsUniformValue && hadSelection && box.SelectionStart == box.SelectionEnd && box.Text == oldText)
+            OnInnerTextBoxTextChanged(box, box.Text, oldText);
+    }
+
+    private void UpdateErrors()
+    {
+        VectorValues values = Values!;
+        bool valid = values.IsValid(_textBoxes[0]!.Text);
+        if (valid && !IsUniformValue)
+        {
+            for (int i = 1; i < _textBoxes.Length && valid; i++)
+                valid = values.IsValid(_textBoxes[i]?.Text);
+        }
+
+        DataValidationMessages.UpdateInvalidString(this, valid);
+    }
+
+    private void OnInnerTextBoxPointerWheelChanged(object? sender, PointerWheelEventArgs e)
+    {
+        if (!DataValidationErrors.GetHasErrors(this)
+            && sender is TextBox textBox
+            && textBox.IsKeyboardFocusWithin)
+        {
+            using var edit = new PropertyEditorEditScope(ref _editSource, this);
+            if (Values!.Step(Array.IndexOf(_textBoxes, textBox), textBox.Text, e))
+            {
+                Values.FormatTexts();
+                e.Handled = true;
+            }
+        }
+    }
+
+    // Scrubs the component of box, or every component while they are one value.
+    private void ScrubBoxComponent(ref HeaderScrubGesture gesture, Control box, PointerEventArgs e)
+        => ScrubComponent(IsUniformValue ? -1 : Array.IndexOf(_textBoxes, box as TextBox), ref gesture, e);
+
+    private void ScrubComponent(int index, ref HeaderScrubGesture gesture, PointerEventArgs e)
+    {
+        Values!.Scrub(index, ref gesture, e);
+        UpdateErrors();
+    }
+
+    // The editor's own header is not among the component headers, so it scrubs every component, or moves the point that they are.
+    private void ScrubFromHeader(ref HeaderScrubGesture gesture, Control header, PointerEventArgs e)
+    {
+        if (Array.Exists(_textBoxes, textBox => textBox?.IsKeyboardFocusWithin == true)) return;
+
+        int component = Array.IndexOf(_componentHeaders, header as TextBlock);
+        if (component < 0 && IsPoint && !IsUniformValue && _fieldPanel is not null)
+        {
+            Values!.ScrubPoint(ref gesture, e);
+            UpdateErrors();
+            return;
+        }
+
+        ScrubComponent(component, ref gesture, e);
+    }
+}
