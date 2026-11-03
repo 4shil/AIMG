@@ -285,3 +285,290 @@ internal sealed partial class VersionControlTabViewModel : IToolContext
         _isPrimaryActionEnabled = new ReactivePropertySlim<bool>()
             .DisposeWith(_disposables);
         IsPrimaryActionEnabled = _isPrimaryActionEnabled
+            .ToReadOnlyReactivePropertySlim()
+            .DisposeWith(_disposables);
+        InvokePrimaryActionCommand = new ReactiveCommandSlim()
+            .WithSubscribe(InvokePrimaryAction)
+            .DisposeWith(_disposables);
+        SetDefaultInteractionHandlers();
+        ObservePrimaryActionInputs();
+        ObserveRepositoryAdoption();
+        InitializeCommitChanges();
+        InitializeWorkingChanges();
+        BindServiceSource(serviceSource, service);
+    }
+
+    private IObservable<bool> ObserveCanMutate()
+    {
+        return IsTracked.CombineLatest(
+            HasBlockingGuidance,
+            IsRemoteOperationRunning,
+            _isConfiguringRemote,
+            static (tracked, blocked, isRunning, isConfiguring) =>
+                tracked && !blocked && !isRunning && !isConfiguring);
+    }
+
+    // Pushing and publishing leave the worktree and the index alone, so, as with plain Git, an
+    // unresolved conflict does not block them the way it blocks commits and pulls. A detached HEAD
+    // still does, because both need a checked-out branch.
+    private IObservable<bool> ObserveCanUpdateRemote()
+    {
+        return IsTracked.CombineLatest(
+            HasBlockingGuidance,
+            IsConflicted,
+            IsDetachedHead,
+            IsUnavailable,
+            IsRemoteOperationRunning,
+            _isConfiguringRemote,
+            static (tracked, blocked, conflicted, detached, unavailable, isRunning, isConfiguring) =>
+                tracked
+                && (!blocked || (conflicted && !detached && !unavailable))
+                && !isRunning
+                && !isConfiguring);
+    }
+
+    // Configuring the remote needs no branch, so neither a conflict nor a detached HEAD blocks it.
+    private IObservable<bool> ObserveCanConfigureRemote()
+    {
+        return IsTracked.CombineLatest(
+            IsUnavailable,
+            IsRemoteOperationRunning,
+            _isConfiguringRemote,
+            static (tracked, unavailable, isRunning, isConfiguring) =>
+                tracked && !unavailable && !isRunning && !isConfiguring);
+    }
+
+    [MemberNotNull(
+        nameof(RequestBranchNameAsync),
+        nameof(ShowRemoteResultAsync),
+        nameof(RequestEnableVersionControlAsync),
+        nameof(LaunchUriAsync))]
+    private void SetDefaultInteractionHandlers()
+    {
+        RequestBranchNameAsync = static _ => Task.FromResult<string?>(null);
+        ShowRemoteResultAsync = ShowRemoteResultNotificationAsync;
+        RequestEnableVersionControlAsync = static () => Task.CompletedTask;
+        LaunchUriAsync = static _ => Task.FromResult(false);
+    }
+
+    private void ObservePrimaryActionInputs()
+    {
+        IsRemoteOperationRunning
+            .Subscribe(_ => UpdatePrimaryAction())
+            .DisposeWith(_disposables);
+        HasRemote
+            .Subscribe(_ => UpdatePrimaryAction())
+            .DisposeWith(_disposables);
+    }
+
+    private void ObserveRepositoryAdoption()
+    {
+        if (_repositoryAdoptionSource is not null)
+        {
+            _repositoryAdoptionSource.RepositoryAdoptionChanged += OnRepositoryAdoptionChanged;
+            PendingRepositoryAdoption.Value = _repositoryAdoptionSource.PendingRepositoryAdoption;
+        }
+    }
+
+    [MemberNotNull(nameof(Initialization))]
+    private void BindServiceSource(
+        IReadOnlyReactiveProperty<IProjectVersionControlService?> serviceSource,
+        IProjectVersionControlService? service)
+    {
+        Initialization = RebindServiceAsync(service);
+        serviceSource
+            .Subscribe(publishedService =>
+            {
+                if (!ReferenceEquals(publishedService, _service))
+                {
+                    OnServicePublished(publishedService);
+                }
+            })
+            .DisposeWith(_disposables);
+    }
+
+    private static string GetRepositoryScopeText(IProjectVersionControlService? service)
+    {
+        return service?.Repository is { IsNestedInForeignRepo: true } repository
+            ? string.Format(
+                CultureInfo.CurrentCulture,
+                Strings.VersionControl_EnclosingRepositoryScopeFormat,
+                repository.RepoRoot)
+            : string.Empty;
+    }
+
+    public ToolTabExtension Extension { get; }
+
+    public IReactiveProperty<bool> IsSelected { get; } = new ReactivePropertySlim<bool>();
+
+    public IReadOnlyReactiveProperty<string> Header { get; }
+        = new ReactivePropertySlim<string>(Strings.VersionControl);
+
+    public ReactivePropertySlim<bool> IsTracked { get; }
+
+    public ReactivePropertySlim<bool> IsGitAvailable { get; }
+
+    public ReactivePropertySlim<bool> IsUnavailable { get; }
+
+    public ReactivePropertySlim<bool> IsConflicted { get; }
+
+    public ReactivePropertySlim<bool> IsDetachedHead { get; }
+
+    public ReactivePropertySlim<bool> HasBlockingGuidance { get; }
+
+    public ReactivePropertySlim<bool> HasRecoverableLock { get; }
+
+    public ReactivePropertySlim<string> StaleLockGuidance { get; }
+
+    public ReactivePropertySlim<string> DirtySummary { get; }
+
+    public ReactivePropertySlim<RepositoryAdoptionRequest?> PendingRepositoryAdoption { get; }
+
+    public ReadOnlyReactivePropertySlim<bool> HasPendingRepositoryAdoption { get; }
+
+    public ReactiveCommandSlim AcceptRepositoryAdoptionCommand { get; }
+
+    public ReactiveCommandSlim CancelRepositoryAdoptionCommand { get; }
+
+    public ReactivePropertySlim<string> StatusMessage { get; }
+
+    public ReactivePropertySlim<bool> IsLoading { get; }
+
+    public ReactivePropertySlim<bool> HasMoreHistory { get; }
+
+    public ReactivePropertySlim<bool> IsHistoryEmpty { get; }
+
+    public ReadOnlyReactivePropertySlim<bool> ShowingDetail { get; }
+
+    public ObservableCollection<VersionControlCommitViewModel> Commits { get; } = [];
+
+    public ReactivePropertySlim<VersionControlCommitViewModel?> SelectedCommit { get; }
+
+    public ReadOnlyReactivePropertySlim<bool> HasSelectedCommit { get; }
+
+    public ReactivePropertySlim<string> CommitMessage { get; }
+
+    public ReactivePropertySlim<string> RemoteUrl { get; }
+
+    public ReactivePropertySlim<bool> HasRemote { get; }
+
+    public ReactivePropertySlim<string?> HostedRepositoryId { get; }
+
+    public ReadOnlyReactivePropertySlim<bool> IsHostedGitRemote { get; }
+
+    public ReadOnlyReactivePropertySlim<bool> CanCombineHistory { get; }
+
+    // Load more is hidden while the combine bar takes its place.
+    public ReadOnlyReactivePropertySlim<bool> ShowLoadMore { get; }
+
+    public AsyncReactiveCommand PruneLocalLfsCommand { get; }
+
+    public AsyncReactiveCommand ConfirmCombineCommand { get; }
+
+    public ReactiveCommandSlim CancelCombineCommand { get; }
+
+    public AsyncReactiveCommand OpenOnWebCommand { get; }
+
+    public ReactivePropertySlim<VersionControlRemoteProgress> RemoteProgress { get; }
+
+    public ReactivePropertySlim<bool> IsRemoteOperationRunning { get; }
+
+    public ReactivePropertySlim<bool> IsNestedRepository { get; }
+
+    public ReactivePropertySlim<string> RepositoryScopeText { get; }
+
+    public ReadOnlyReactivePropertySlim<bool> CanEnableVersionControl { get; }
+
+    public ReactivePropertySlim<bool> IsEnablingVersionControl { get; }
+
+    public ReadOnlyReactivePropertySlim<string> EnableActionLabel { get; }
+
+    public AsyncReactiveCommand LoadMoreCommand { get; }
+
+    public ReactiveCommandSlim BackToHistoryCommand { get; }
+
+    public AsyncReactiveCommand EnableVersionControlCommand { get; }
+
+    public AsyncReactiveCommand DownloadGitCommand { get; }
+
+    public AsyncReactiveCommand CommitCommand { get; }
+
+    public AsyncReactiveCommand SetRemoteCommand { get; }
+
+    public AsyncReactiveCommand PublishBranchCommand { get; }
+
+    public AsyncReactiveCommand PushCommand { get; }
+
+    public AsyncReactiveCommand PullCommand { get; }
+
+    public ReactiveCommandSlim CancelRemoteOperationCommand { get; }
+
+    internal ReadOnlyReactivePropertySlim<VersionControlPrimaryAction> PrimaryAction { get; }
+
+    internal ReadOnlyReactivePropertySlim<bool> IsPrimaryActionEnabled { get; }
+
+    internal ReactiveCommandSlim InvokePrimaryActionCommand { get; }
+
+    // Test seam: the latest asynchronous refresh, which tests await.
+    public Task Initialization { get; private set; }
+
+    public Func<CommitInfo, Task<string?>> RequestBranchNameAsync { get; set; }
+
+    public Func<RemoteOpResult, Task> ShowRemoteResultAsync { get; set; }
+
+    public Func<Task> RequestEnableVersionControlAsync { get; set; }
+
+    public Func<Uri, Task<bool>> LaunchUriAsync { get; set; }
+
+    public object? GetService(Type serviceType)
+    {
+        return _editorContext.GetService(serviceType);
+    }
+
+    public void ReadFromJson(JsonObject json)
+    {
+    }
+
+    public void WriteToJson(JsonObject json)
+    {
+    }
+
+    internal event EventHandler? Disposed;
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        Disposed?.Invoke(this, EventArgs.Empty);
+        Interlocked.Increment(ref _statusRefreshRevision);
+        if (_repositoryAdoptionSource is not null)
+        {
+            _repositoryAdoptionSource.RepositoryAdoptionChanged -= OnRepositoryAdoptionChanged;
+        }
+
+        DetachServiceEvents();
+        _statusRefreshCancellation?.Cancel();
+        _serviceBindingCancellation?.Cancel();
+        _serviceBindingCancellation?.Dispose();
+
+        // Stops a preview still fetching, which would otherwise hold the coordinator's operation gate.
+        LeaveCombineMode();
+        CancelWorkingChanges();
+        CancelCommitChanges();
+        TryCancel(Volatile.Read(ref _remoteOperationCancellation));
+        if (_observedPrimaryActionCommand is not null)
+        {
+            _observedPrimaryActionCommand.CanExecuteChanged -=
+                OnPrimaryActionCanExecuteChanged;
+            _observedPrimaryActionCommand = null;
+        }
+
+        DisposeAndClearHistoryItems();
+        IsSelected.Dispose();
+        _disposables.Dispose();
+    }
+}

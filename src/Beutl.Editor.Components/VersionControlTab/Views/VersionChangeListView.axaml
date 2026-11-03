@@ -173,3 +173,179 @@
                                               FontSize="14"
                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                                               Icon="{Binding Icon}" />
+                            <Grid Grid.Column="1"
+                                  RowDefinitions="Auto,Auto"
+                                  RowSpacing="2">
+                                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                    <TextBlock x:Name="ChangeTitleText"
+                                               FontSize="12"
+                                               MaxLines="1"
+                                               Text="{Binding Title}"
+                                               TextTrimming="CharacterEllipsis"
+                                               ToolTip.Tip="{Binding Title}" />
+                                    <TextBlock x:Name="ChangeTimeText"
+                                               Grid.Column="1"
+                                               VerticalAlignment="Center"
+                                               Classes="secondary"
+                                               IsVisible="{Binding HasTime}"
+                                               Text="{Binding TimeText}" />
+                                </Grid>
+                                <views:VersionChangeDetailPanel x:Name="ChangeDetailPanel"
+                                                                Grid.Row="1"
+                                                                IsVisible="{Binding HasDetail}">
+                                    <TextBlock x:Name="ChangePathText"
+                                               Classes="secondary"
+                                               IsVisible="{Binding HasPath}"
+                                               Text="{Binding Path}"
+                                               ToolTip.Tip="{Binding Path}" />
+                                    <Border x:Name="OldSwatch"
+                                            Background="{Binding OldSwatch}"
+                                            Classes="swatch"
+                                            IsVisible="{Binding HasOldSwatch}" />
+                                    <TextBlock x:Name="OldValueText"
+                                               Classes="secondary"
+                                               IsVisible="{Binding HasOldValue}"
+                                               Text="{Binding OldText}"
+                                               ToolTip.Tip="{Binding OldText}" />
+                                    <icons:FluentIcon FontSize="10"
+                                                      Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                      Icon="ArrowRight"
+                                                      IsVisible="{Binding HasArrow}" />
+                                    <Border x:Name="NewSwatch"
+                                            Background="{Binding NewSwatch}"
+                                            Classes="swatch"
+                                            IsVisible="{Binding HasNewSwatch}" />
+                                    <TextBlock x:Name="NewValueText"
+                                               FontSize="11"
+                                               IsVisible="{Binding HasNewValue}"
+                                               MaxLines="1"
+                                               Text="{Binding NewText}"
+                                               TextTrimming="CharacterEllipsis"
+                                               ToolTip.Tip="{Binding NewText}" />
+                                </views:VersionChangeDetailPanel>
+                            </Grid>
+                            <!--  The Graph Editor's slot is kept on rows without it, so the other button and the values line up.  -->
+                            <StackPanel Grid.Column="2"
+                                        VerticalAlignment="Center"
+                                        IsVisible="{Binding HasActions}"
+                                        Orientation="Horizontal"
+                                        Spacing="2">
+                                <Panel Width="26">
+                                    <Button x:Name="OpenGraphEditorButton"
+                                            usage:UsageTracking.Feature="VersionControl.OpenChangeInGraphEditor"
+                                            AutomationProperties.Name="{x:Static lang:Strings.VersionChange_OpenInGraphEditor}"
+                                            Classes="rowAction"
+                                            Click="OnOpenGraphEditorClick"
+                                            IsVisible="{Binding CanOpenGraphEditor}"
+                                            Theme="{StaticResource TransparentButton}"
+                                            ToolTip.Tip="{x:Static lang:Strings.VersionChange_OpenInGraphEditor}">
+                                        <icons:FluentIcon FontSize="14" Icon="StarEmphasis" />
+                                    </Button>
+                                </Panel>
+                                <Button x:Name="RevealPropertiesButton"
+                                        usage:UsageTracking.Feature="VersionControl.OpenChangeInElementProperty"
+                                        AutomationProperties.Name="{x:Static lang:Strings.VersionChange_OpenInElementProperty}"
+                                        Classes="rowAction"
+                                        Click="OnRevealPropertiesClick"
+                                        IsVisible="{Binding CanRevealProperties}"
+                                        Theme="{StaticResource TransparentButton}"
+                                        ToolTip.Tip="{x:Static lang:Strings.VersionChange_OpenInElementProperty}">
+                                    <icons:FluentIcon FontSize="14" Icon="Wrench" />
+                                </Button>
+                            </StackPanel>
+                        </Grid>
+                    </DataTemplate>
+                    <DataTemplate x:DataType="vm:VersionChangeFileRowViewModel">
+                        <StackPanel Margin="10,6,6,6" Spacing="6">
+                            <Grid ColumnDefinitions="18,*,Auto" ColumnSpacing="6">
+                                <TextBlock VerticalAlignment="Top"
+                                           FontFamily="Consolas, Menlo, monospace"
+                                           FontSize="12"
+                                           Text="{Binding StatusText}" />
+                                <StackPanel Grid.Column="1" Spacing="2">
+                                    <TextBlock x:Name="FilePathText"
+                                               FontSize="12"
+                                               MaxLines="1"
+                                               Text="{Binding Path}"
+                                               TextTrimming="CharacterEllipsis"
+                                               ToolTip.Tip="{Binding Path}" />
+                                    <TextBlock Classes="secondary" Text="{Binding Detail}" />
+                                </StackPanel>
+                                <ToggleButton x:Name="DiffToggle"
+                                              Grid.Column="2"
+                                              Padding="6,3"
+                                              VerticalAlignment="Center"
+                                              usage:UsageTracking.Feature="VersionControl.ToggleChangeDiff"
+                                              FontSize="12"
+                                              IsChecked="{Binding IsDiffExpanded.Value, Mode=TwoWay}"
+                                              IsVisible="{Binding IsText}"
+                                              Theme="{StaticResource TransparentButton}">
+                                    <StackPanel Orientation="Horizontal" Spacing="4">
+                                        <icons:FluentIcon VerticalAlignment="Center"
+                                                          FontSize="12"
+                                                          Icon="ChevronRight"
+                                                          IsVisible="{Binding !IsDiffExpanded.Value}" />
+                                        <icons:FluentIcon VerticalAlignment="Center"
+                                                          FontSize="12"
+                                                          Icon="ChevronDown"
+                                                          IsVisible="{Binding IsDiffExpanded.Value}" />
+                                        <TextBlock Text="{Binding DiffToggleText.Value}" />
+                                    </StackPanel>
+                                </ToggleButton>
+                            </Grid>
+                            <Border x:Name="DiffPanel"
+                                    Padding="6,4"
+                                    Background="{DynamicResource SubtleFillColorSecondaryBrush}"
+                                    CornerRadius="4"
+                                    IsVisible="{Binding IsDiffExpanded.Value}">
+                                <Panel>
+                                    <ItemsControl x:Name="DiffLineList"
+                                                  MaxHeight="240"
+                                                  ItemsSource="{Binding DiffLines}">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <VirtualizingStackPanel />
+                                            </ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.Template>
+                                            <ControlTemplate>
+                                                <ScrollViewer x:Name="PART_ScrollViewer"
+                                                              HorizontalScrollBarVisibility="Auto"
+                                                              VerticalScrollBarVisibility="Auto">
+                                                    <ItemsPresenter x:Name="PART_ItemsPresenter" ItemsPanel="{TemplateBinding ItemsPanel}" />
+                                                </ScrollViewer>
+                                            </ControlTemplate>
+                                        </ItemsControl.Template>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:VersionControlDiffLineViewModel">
+                                                <TextBlock Classes="diffLine"
+                                                           Classes.added="{Binding IsAdded}"
+                                                           Classes.header="{Binding IsHeader}"
+                                                           Classes.removed="{Binding IsRemoved}"
+                                                           Text="{Binding Text}" />
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                    <ui:FAProgressRing Width="14"
+                                                       Height="14"
+                                                       HorizontalAlignment="Left"
+                                                       IsIndeterminate="True"
+                                                       IsVisible="{Binding IsDiffLoading.Value}" />
+                                </Panel>
+                            </Border>
+                        </StackPanel>
+                    </DataTemplate>
+                </ListBox.DataTemplates>
+            </ListBox>
+            <TextBlock x:Name="ChangeListEmptyHint"
+                       Margin="12"
+                       HorizontalAlignment="Center"
+                       VerticalAlignment="Center"
+                       Classes="secondary"
+                       IsVisible="{Binding IsEmpty.Value}"
+                       Text="{x:Static lang:Strings.VersionChange_NothingToShow}"
+                       TextAlignment="Center"
+                       TextWrapping="Wrap" />
+        </Grid>
+    </Grid>
+</UserControl>

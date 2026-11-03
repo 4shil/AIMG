@@ -233,3 +233,239 @@ internal sealed class BrowserMediaDownload(HttpClient client)
             }
             inspector.Inspect([], isFinal: true);
             ThrowIfHtml(inspector);
+            if (received == 0 || received != expectedLength) throw new IOException(Strings.WebDownloadIncomplete);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        Directory.CreateDirectory(directory);
+        return PublishCompletedFile(completedPath, directory, name, cancellationToken, source);
+    }
+
+    // The HTML check keeps a server's sign-in page from passing for its file. A generated file is what its page
+    // made, HTML or empty included, so it is published as it is.
+    internal static string PublishGeneratedFile(string completedPath, string directory, string name,
+        CancellationToken cancellationToken, Uri? source = null)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Directory.CreateDirectory(directory);
+        return PublishCompletedFile(completedPath, directory, name, cancellationToken, source);
+    }
+
+    // A browser engine saves its own transfer, once, into a fresh folder in the destination. save writes and publishes
+    // the file, cancel stops the engine, and release frees the file before the folder goes, however the save ended.
+    internal static Task<string> SaveStagedAsync(ref bool saving, string directory, Func<string, Task<string>> save,
+        Action cancel, Action release, CancellationToken cancellationToken)
+    {
+        if (saving) throw new InvalidOperationException("The native response can only be saved once.");
+        saving = true;
+        return RunAsync();
+
+        async Task<string> RunAsync()
+        {
+            using CancellationTokenRegistration registration = cancellationToken.Register(cancel);
+            string staging = Path.Combine(Path.GetFullPath(directory), $".beutl-download-{Guid.NewGuid():N}");
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Directory.CreateDirectory(staging);
+                return await save(Path.Combine(staging, "response"));
+            }
+            finally
+            {
+                release();
+                await DeleteStagingDirectoryAsync(staging);
+            }
+        }
+    }
+
+    // An engine can hold a canceled file a moment longer, and a failed cleanup must not hide how the save ended.
+    private static async Task DeleteStagingDirectoryAsync(string path)
+    {
+        for (int attempt = 1; Directory.Exists(path); attempt++)
+        {
+            try
+            {
+                Directory.Delete(path, recursive: true);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == 10)
+                {
+                    Log.CreateLogger<BrowserMediaDownload>().LogWarning(ex, "Failed to remove a browser download's staging folder.");
+                    return;
+                }
+
+                await Task.Delay(100);
+            }
+        }
+    }
+
+    internal static async Task<string> PublishNativeFileAsync(string staged, string directory, string name, bool generated,
+        string? charset, CancellationToken cancellationToken, Uri? source = null) =>
+        generated
+            ? PublishGeneratedFile(staged, directory, name, cancellationToken, source)
+            : await ValidateAndPublishAsync(staged, directory, name, charset, cancellationToken, source);
+
+    // Fills the prefix unless the stream ends first, in which case it is trimmed to the bytes that arrived.
+    private static async Task<byte[]> ReadPrefixAsync(Stream input, CancellationToken cancellationToken)
+    {
+        byte[] prefix = new byte[SniffLength];
+        int length = 0;
+        while (length < prefix.Length)
+        {
+            int count = await input.ReadAsync(prefix.AsMemory(length), cancellationToken);
+            if (count == 0) break;
+            length += count;
+        }
+        Array.Resize(ref prefix, length);
+        return prefix;
+    }
+
+    private static void ThrowIfHtml(BrowserMediaContentInspector inspector)
+    {
+        if (inspector.IsHtml) throw new InvalidOperationException(Strings.WebDownloadHtmlResponse);
+    }
+
+    private static string PublishCompletedFile(string path, string directory, string name, CancellationToken cancellationToken,
+        Uri? source, Uri? referrer = null)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        BrowserDownloadProvenance.Mark(path, source, referrer);
+        for (int suffix = 0; ; suffix++)
+        {
+            string candidate = suffix == 0 ? name
+                : $"{Path.GetFileNameWithoutExtension(name)} ({suffix}){Path.GetExtension(name)}";
+            string destination = Path.Combine(directory, candidate);
+            try
+            {
+                File.Move(path, destination, overwrite: false);
+                return destination;
+            }
+            catch (IOException) when (File.Exists(destination) || Directory.Exists(destination))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+    }
+
+    private async Task<HttpResponseMessage> SendAsync(Uri uri, Uri? referrer, IReadOnlyList<Cookie> cookies,
+        CancellationToken cancellationToken, BrowserReferrerPolicy referrerPolicy, string? userAgent)
+    {
+        // The native API omits SameSite/partition metadata. Do not import another site's
+        // existing login session merely because the download redirects to that site.
+        CookieContainer cookieContainer = BrowserSessionCookies.CreateContainer(cookies, referrer ?? uri);
+        for (int redirects = 0; ; redirects++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+            request.Headers.Referrer = NormalizeReferrer(referrer, uri, referrerPolicy);
+            if (!string.IsNullOrEmpty(userAgent)) request.Headers.TryAddWithoutValidation("User-Agent", userAgent);
+            if (uri.Scheme == Uri.UriSchemeHttps)
+            {
+                string header = cookieContainer.GetCookieHeader(uri);
+                if (header.Length > 0) request.Headers.Add("Cookie", header);
+            }
+            HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            try
+            {
+                if (response.Headers.TryGetValues("Set-Cookie", out var values))
+                {
+                    foreach (string value in values)
+                    {
+                        try { cookieContainer.SetCookies(uri, value); }
+                        catch (CookieException) { /* Ignore invalid response cookies, as browsers do. */ }
+                    }
+                }
+                if (!IsRedirectStatus(response.StatusCode)
+                    || response.Headers.Location is not { } location || redirects >= 10)
+                    return response;
+
+                Uri next = new(uri, location);
+                if (!IsHttpUri(next) || (uri.Scheme == Uri.UriSchemeHttps && next.Scheme == Uri.UriSchemeHttp))
+                    throw new InvalidOperationException(Strings.WebDownloadUnsupported);
+                uri = next;
+            }
+            catch
+            {
+                response.Dispose();
+                throw;
+            }
+            response.Dispose();
+        }
+    }
+
+    internal static string? GetResponseFileName(Uri uri, string? suggestedName, string? mediaType)
+    {
+        if (!IsHttpUri(uri)) return null;
+        try
+        {
+            return CreateFileName(suggestedName, uri, mediaType);
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    internal static string CreateFileName(string? suggestedName, Uri uri, string? mediaType)
+    {
+        // A page served in place of the file is a sign-in or landing page, not the download.
+        if (string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(mediaType, "application/xhtml+xml", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(Strings.WebDownloadHtmlResponse);
+
+        return NameFile(NormalizeFileName(suggestedName)
+            ?? NormalizeFileName(Uri.UnescapeDataString(Path.GetFileName(uri.AbsolutePath)))
+            ?? "download", mediaType);
+    }
+
+    // A generated file can be an HTML document, and the path of its blob: or data: URL is no file name.
+    internal static string CreateGeneratedFileName(string? suggestedName, string? mediaType) =>
+        NameFile(NormalizeFileName(suggestedName) ?? "download", mediaType);
+
+    private static string NameFile(string name, string? mediaType)
+    {
+        // Media takes the extension of its type so that it imports as what it is; other files keep their names.
+        if (mediaType != null && s_mediaTypes.TryGetValue(mediaType, out string? extension))
+        {
+            string currentExtension = Path.GetExtension(name);
+            if (!currentExtension.Equals(extension, StringComparison.OrdinalIgnoreCase)
+                && !(extension == ".jpg" && currentExtension.Equals(".jpeg", StringComparison.OrdinalIgnoreCase))
+                && !(extension == ".ogg" && currentExtension.Equals(".opus", StringComparison.OrdinalIgnoreCase)))
+            {
+                name = Path.ChangeExtension(name, extension);
+            }
+        }
+
+        return LimitFileName(name);
+    }
+
+    private static string LimitFileName(string name)
+    {
+        // Leave room within a 255-byte component for collision suffixes and a device-name prefix.
+        const int maximumBytes = 240;
+        if (Encoding.UTF8.GetByteCount(name) <= maximumBytes) return name;
+        string extension = Path.GetExtension(name);
+        string stem = Path.GetFileNameWithoutExtension(name);
+        int remaining = maximumBytes - Encoding.UTF8.GetByteCount(extension);
+        int characters = 0;
+        foreach (Rune rune in stem.EnumerateRunes())
+        {
+            if (rune.Utf8SequenceLength > remaining) break;
+            remaining -= rune.Utf8SequenceLength;
+            characters += rune.Utf16SequenceLength;
+        }
+        string shortened = stem[..characters].TrimEnd(' ', '.') + extension;
+        return NormalizeFileName(shortened) ?? "download" + extension;
+    }
+
+    private static string? NormalizeFileName(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        string name = Path.GetFileName(value.Trim().Trim('"').Replace('\\', '/'));
+        name = string.Concat(name.Select(c => PortableFileName.IsInvalidCharacter(c) ? '_' : c)).Trim(' ', '.');
+        if (string.IsNullOrWhiteSpace(name)) return null;
+
+        return PortableFileName.IsWindowsReservedName(name) ? "_" + name : name;
+    }
+}

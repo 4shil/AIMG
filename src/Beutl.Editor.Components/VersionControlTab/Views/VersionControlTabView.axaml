@@ -174,3 +174,180 @@
                             <controls:EmptyState.Icon>
                                 <icons:FluentIcon Icon="BranchFork" />
                             </controls:EmptyState.Icon>
+                            <StackPanel Spacing="12">
+                                <Button x:Name="EnableVersionControlButton"
+                                        HorizontalAlignment="Center"
+                                        usage:UsageTracking.Feature="VersionControl.EnableVersionControlCommand"
+                                        Command="{Binding EnableVersionControlCommand}"
+                                        IsVisible="{Binding CanEnableVersionControl.Value}">
+                                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8">
+                                        <icons:FluentIcon VerticalAlignment="Center"
+                                                          FontSize="16"
+                                                          Icon="Add"
+                                                          IsVisible="{Binding !IsEnablingVersionControl.Value}" />
+                                        <ui:FAProgressRing x:Name="EnableVersionControlProgress"
+                                                         Width="16"
+                                                         Height="16"
+                                                         IsIndeterminate="True"
+                                                         IsVisible="{Binding IsEnablingVersionControl.Value}" />
+                                        <TextBlock x:Name="EnableVersionControlLabel"
+                                                   Grid.Column="1"
+                                                   VerticalAlignment="Center"
+                                                   Text="{Binding EnableActionLabel.Value}"
+                                                   TextAlignment="Center"
+                                                   TextWrapping="Wrap" />
+                                    </Grid>
+                                </Button>
+                                <controls:SafeLiveRegionTextBlock AutomationProperties.LiveSetting="Polite"
+                                                                  FontSize="12"
+                                                                  Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                                  IsVisible="{Binding IsEnablingVersionControl.Value}"
+                                                                  Text="{x:Static lang:Strings.VersionControl_EnablingHint}"
+                                                                  TextAlignment="Center"
+                                                                  TextWrapping="Wrap" />
+                            </StackPanel>
+                        </controls:EmptyState>
+                    </ScrollViewer>
+
+                    <Grid x:Name="TrackedLayoutRoot"
+                          IsVisible="{Binding IsTracked.Value}"
+                          ColumnDefinitions="2*,5,3*"
+                          RowDefinitions="Auto,*">
+                        <Grid x:Name="CommitComposer"
+                              Classes.narrow="{Binding #Root.IsNarrowLayout}"
+                              Margin="8,8,8,0"
+                              RowDefinitions="Auto,Auto,Auto"
+                              RowSpacing="6">
+                            <TextBox x:Name="CommitMessageTextBox"
+                                     AcceptsReturn="True"
+                                     MaxHeight="96"
+                                     MaxLines="4"
+                                     MinLines="1"
+                                     ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                     Text="{Binding CommitMessage.Value}"
+                                     TextWrapping="Wrap"
+                                     PlaceholderText="{x:Static lang:Strings.VersionControl_CommitMessage}" />
+                            <SplitButton x:Name="PrimaryActionSplitButton"
+                                         Grid.Row="1"
+                                         HorizontalAlignment="Stretch"
+                                         HorizontalContentAlignment="Center"
+                                         Classes.primaryDisabled="{Binding !IsPrimaryActionEnabled.Value}"
+                                         Command="{Binding InvokePrimaryActionCommand}"
+                                         Content="{Binding PrimaryAction.Value.Label}">
+                                <SplitButton.Flyout>
+                                    <ui:FAMenuFlyout Placement="Pointer">
+                                        <ui:FAMenuFlyoutItem x:Name="CommitMenuItem"
+                                                             usage:UsageTracking.Feature="VersionControl.CommitCommand"
+                                                             Command="{Binding CommitCommand}"
+                                                             Text="{x:Static lang:Strings.VersionControl_CommitNow}" />
+                                        <ui:FAMenuFlyoutItem x:Name="PushMenuItem"
+                                                             usage:UsageTracking.Feature="VersionControl.PushCommand"
+                                                             Command="{Binding PushCommand}"
+                                                             Text="{x:Static lang:Strings.VersionControl_Push}" />
+                                        <ui:FAMenuFlyoutItem x:Name="PullMenuItem"
+                                                             usage:UsageTracking.Feature="VersionControl.PullCommand"
+                                                             Command="{Binding PullCommand}"
+                                                             Text="{x:Static lang:Strings.VersionControl_Pull}" />
+                                        <ui:FAMenuFlyoutItem x:Name="PruneLocalLfsMenuItem"
+                                                             Command="{Binding PruneLocalLfsCommand}"
+                                                             Text="{x:Static lang:Strings.VersionControl_PruneLocalLfs}" />
+                                        <ui:FAMenuFlyoutItem x:Name="SetRemoteMenuItem"
+                                                             usage:UsageTracking.Feature="VersionControl.SetRemoteCommand"
+                                                             Command="{Binding SetRemoteCommand}"
+                                                             Text="{x:Static lang:Strings.VersionControl_SetRemote}" />
+                                        <ui:FAMenuFlyoutItem Command="{Binding OpenOnWebCommand}"
+                                                             IsVisible="{Binding IsHostedGitRemote.Value}"
+                                                             Text="{x:Static lang:Strings.HostedGit_OpenOnWeb}" />
+                                        <ui:FAMenuFlyoutItem x:Name="CancelRemoteOperationMenuItem"
+                                                             usage:UsageTracking.Feature="VersionControl.CancelRemoteOperationCommand"
+                                                             Command="{Binding CancelRemoteOperationCommand}"
+                                                             IsVisible="{Binding IsRemoteOperationRunning.Value}"
+                                                             Text="{x:Static lang:Strings.Cancel}" />
+                                    </ui:FAMenuFlyout>
+                                </SplitButton.Flyout>
+                            </SplitButton>
+                            <StackPanel Grid.Row="2"
+                                        IsVisible="{Binding IsRemoteOperationRunning.Value}"
+                                        Spacing="4">
+                                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                    <TextBlock x:Name="RemoteProgressText"
+                                               Classes="secondary"
+                                               Text="{Binding RemoteProgress.Value.Text}" />
+                                    <TextBlock Grid.Column="1"
+                                               Classes="secondary"
+                                               IsVisible="{Binding !RemoteProgress.Value.IsIndeterminate}"
+                                               Text="{Binding RemoteProgress.Value.Percentage, StringFormat='{}{0}%'}" />
+                                </Grid>
+                                <ProgressBar x:Name="RemoteProgressBar"
+                                             Height="4"
+                                             AutomationProperties.Name="{Binding RemoteProgress.Value.Text}"
+                                             IsIndeterminate="{Binding RemoteProgress.Value.IsIndeterminate}"
+                                             Maximum="100"
+                                             Value="{Binding RemoteProgress.Value.ProgressBarValue}" />
+                            </StackPanel>
+                        </Grid>
+
+                        <GridSplitter Grid.Column="1"
+                                      Grid.RowSpan="2"
+                                      Background="{DynamicResource DividerStrokeColorDefaultBrush}"
+                                      IsVisible="{Binding !#Root.IsNarrowLayout}"
+                                      ResizeDirection="Columns" />
+                        <views:VersionControlChangesView x:Name="WideChangesView"
+                                                         Grid.Column="2"
+                                                         Grid.RowSpan="2">
+                            <views:VersionControlChangesView.IsVisible>
+                                <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                    <Binding Path="!#Root.IsNarrowLayout" />
+                                    <Binding Path="!IsWorkingChangesSelected.Value" />
+                                </MultiBinding>
+                            </views:VersionControlChangesView.IsVisible>
+                        </views:VersionControlChangesView>
+                        <Panel x:Name="WideWorkingChangesRoot"
+                               Grid.Column="2"
+                               Grid.RowSpan="2">
+                            <Panel.IsVisible>
+                                <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                    <Binding Path="!#Root.IsNarrowLayout" />
+                                    <Binding Path="IsWorkingChangesSelected.Value" />
+                                </MultiBinding>
+                            </Panel.IsVisible>
+                            <views:VersionChangeListView x:Name="WideWorkingChangesView"
+                                                         DataContext="{Binding WorkingChanges}"
+                                                         ShowTitle="True" />
+                        </Panel>
+
+                        <Grid x:Name="WideLayoutRoot"
+                              Grid.Row="1"
+                              IsVisible="{Binding !#Root.IsNarrowLayout}">
+                            <views:VersionControlHistoryView x:Name="WideHistoryView"
+                                                             Grid.Column="0" />
+                        </Grid>
+
+                        <!--  A version's details push the history out to the left, and it pushes them back out to the right.  -->
+                        <controls:DrillDownPanel x:Name="NarrowLayoutRoot"
+                                                 Grid.Row="1"
+                                                 Grid.ColumnSpan="3"
+                                                 IsPageOpen="{Binding ShowingDetail.Value}"
+                                                 IsVisible="{Binding #Root.IsNarrowLayout}">
+                            <views:VersionControlHistoryView x:Name="NarrowHistoryRoot"
+                                                             DrillDownOnSelection="True" />
+                            <Grid x:Name="NarrowDetailRoot"
+                                  RowDefinitions="Auto,*">
+                                <views:VersionControlDetailHeaderView x:Name="NarrowDetailHeader" />
+                                <views:VersionControlChangesView x:Name="NarrowChangesView"
+                                                                 Grid.Row="1"
+                                                                 IsVisible="{Binding !IsWorkingChangesSelected.Value}" />
+                                <Panel x:Name="NarrowWorkingChangesRoot"
+                                       Grid.Row="1"
+                                       IsVisible="{Binding IsWorkingChangesSelected.Value}">
+                                    <views:VersionChangeListView x:Name="NarrowWorkingChangesView"
+                                                                 DataContext="{Binding WorkingChanges}" />
+                                </Panel>
+                            </Grid>
+                        </controls:DrillDownPanel>
+                    </Grid>
+                </Grid>
+            </Grid>
+        </Panel>
+    </Grid>
+</UserControl>

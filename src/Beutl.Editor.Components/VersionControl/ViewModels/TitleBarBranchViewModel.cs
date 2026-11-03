@@ -362,3 +362,368 @@ internal sealed class TitleBarBranchViewModel : IDisposable
         _lastStatusSequence = 0;
         if (service is null)
         {
+            return;
+        }
+
+        service.StatusChanged += OnStatusChanged;
+        await RefreshCoreAsync(service, revision, cancellationToken);
+    }
+
+    private async Task RefreshCoreAsync(
+        IProjectVersionControlService service,
+        int revision,
+        CancellationToken cancellationToken,
+        bool refreshBranches = true)
+    {
+        GitAvailability availability;
+        try
+        {
+            availability = await service.GetAvailabilityAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        if (!IsCurrentServiceBinding(service, revision, cancellationToken))
+        {
+            return;
+        }
+
+        if (availability.State != GitAvailabilityState.Installed
+            || service.Repository is null
+            || !_coordinatorGitAvailable)
+        {
+            _postToUi(() =>
+            {
+                if (IsCurrentServiceBinding(service, revision, cancellationToken))
+                {
+                    _gitAvailable =
+                        availability.State == GitAvailabilityState.Installed;
+                    ResetRepositoryState();
+                }
+            });
+            return;
+        }
+
+        WorkspaceStatus status;
+        IReadOnlyList<BranchInfo>? branches = null;
+        string? origin = null;
+        int branchRead = 0;
+        int statusRevision = Volatile.Read(ref _statusRevision);
+        try
+        {
+            status = await service.GetStatusAsync(cancellationToken);
+            if (refreshBranches && IsCurrentStatusRead(status, statusRevision))
+            {
+                branchRead = Interlocked.Increment(ref _branchReadCount);
+                branches = await service.GetBranchesAsync(cancellationToken);
+                origin = (await service.GetRemotesAsync(cancellationToken))?.FirstOrDefault()?.Url;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        if (!IsCurrentService(service, revision, cancellationToken))
+        {
+            return;
+        }
+        if (!IsCurrentStatusRead(status, statusRevision))
+        {
+            if (refreshBranches) QueueStatusRefresh(refreshBranches: true);
+            return;
+        }
+
+        _postToUi(() =>
+        {
+            if (!IsCurrentService(service, revision, cancellationToken))
+            {
+                return;
+            }
+            if (IsCurrentStatusRead(status, statusRevision))
+            {
+                // The origin was read together with the branches, so it is as old as they are.
+                if (refreshBranches && !IsSupersededBranchRead(branchRead))
+                {
+                    _hostedLookup.Update(origin, _api, _serviceBindingCancellation?.Token ?? cancellationToken, _postToUi,
+                        remote => IsHostedGitRemote.Value = remote is not null);
+                }
+                ApplyState(status, branches, branchRead);
+            }
+            else if (refreshBranches)
+            {
+                QueueStatusRefresh(refreshBranches: true);
+            }
+        });
+    }
+
+    private bool IsCurrentStatusRead(WorkspaceStatus status, int revision)
+    {
+        return status.NotificationSequence > 0 && _lastStatusSequence > 0
+            ? status.NotificationSequence >= _lastStatusSequence
+            : revision == Volatile.Read(ref _statusRevision);
+    }
+
+    // Refreshes overlap, and the one that read the branches first can be applied last.
+    private bool IsSupersededBranchRead(int branchRead) => branchRead < _shownBranchRead;
+
+    private bool IsCurrentService(
+        IProjectVersionControlService service,
+        int revision,
+        CancellationToken cancellationToken)
+    {
+        return _coordinatorGitAvailable
+               && IsCurrentServiceBinding(service, revision, cancellationToken);
+    }
+
+    private bool IsCurrentServiceBinding(
+        IProjectVersionControlService service,
+        int revision,
+        CancellationToken cancellationToken)
+    {
+        return !_disposed
+               && !cancellationToken.IsCancellationRequested
+               && revision == _serviceRevision
+               && ReferenceEquals(service, _service);
+    }
+
+    private void ApplyState(
+        WorkspaceStatus status,
+        IReadOnlyList<BranchInfo>? branches,
+        int branchRead)
+    {
+        string branchName = status.Branch
+                            ?? branches?.FirstOrDefault(branch => branch.IsCurrent)?.Name
+                            ?? "—";
+        _currentWebRef = HostedGitRemoteLookup.WebRefOf(status);
+        _gitAvailable = true;
+        IsVisible.Value = true;
+        ApplyBranchSummary(branchName, status.Ahead, status.Behind);
+        _lastStatusSequence = Math.Max(_lastStatusSequence, status.NotificationSequence);
+
+        if (branches is null || IsSupersededBranchRead(branchRead))
+        {
+            return;
+        }
+
+        _shownBranchRead = branchRead;
+        ClearBranches();
+        foreach (BranchInfo branch in branches)
+        {
+            _branches.Add(new TitleBarBranchItemViewModel(
+                branch,
+                IsBusy));
+        }
+    }
+
+    private void OnStatusChanged(object? sender, WorkspaceStatus status)
+    {
+        if (sender is not IProjectVersionControlService eventService
+            || !ReferenceEquals(eventService, _service))
+        {
+            return;
+        }
+
+        _postToUi(() =>
+        {
+            if (_disposed || !ReferenceEquals(eventService, _service))
+            {
+                return;
+            }
+
+            if (status.NotificationSequence > 0 && status.NotificationSequence <= _lastStatusSequence)
+            {
+                return;
+            }
+
+            _lastStatusSequence = Math.Max(_lastStatusSequence, status.NotificationSequence);
+
+            Interlocked.Increment(ref _statusRevision);
+            _currentWebRef = HostedGitRemoteLookup.WebRefOf(status);
+            string branchName = status.Branch ?? "—";
+            IsVisible.Value =
+                _gitAvailable
+                && _coordinatorGitAvailable
+                && eventService.Repository is not null;
+            ApplyBranchSummary(branchName, status.Ahead, status.Behind);
+            if (status.NotificationSequence > 0 && _gitAvailable)
+            {
+                // Service reads and notifications share a sequence captured under its gate.
+                // Unlike legacy providers, they cannot leave a delayed event looking current.
+                if (_isFlyoutOpen && status.ChangeKind.HasFlag(RepositoryChangeKind.Metadata))
+                {
+                    QueueStatusRefresh(refreshBranches: true);
+                }
+                return;
+            }
+            // The event carries no ordering, so one from before a branch change can arrive late;
+            // re-reading after applying it settles on the current state.
+            QueueStatusRefresh(refreshBranches: _isFlyoutOpen
+                && status.ChangeKind.HasFlag(RepositoryChangeKind.Metadata));
+        });
+    }
+
+    private void QueueStatusRefresh(bool refreshBranches)
+    {
+        Interlocked.Or(ref _eventRefreshPending, refreshBranches ? 3 : 1);
+        if (Interlocked.CompareExchange(ref _eventRefreshScheduled, 1, 0) == 0)
+        {
+            Initialization = RefreshStatusNotificationsAsync();
+        }
+    }
+
+    private async Task RefreshStatusNotificationsAsync()
+    {
+        await Task.Yield();
+        while (true)
+        {
+            int pending = Interlocked.Exchange(ref _eventRefreshPending, 0);
+            try
+            {
+                // Retry the branch list too when a notification superseded a flyout read.
+                await RefreshAsync(refreshBranches: (pending & 2) != 0, CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to refresh the branch summary.");
+            }
+
+            Volatile.Write(ref _eventRefreshScheduled, 0);
+            if (_disposed || Volatile.Read(ref _eventRefreshPending) == 0
+                || Interlocked.CompareExchange(ref _eventRefreshScheduled, 1, 0) != 0)
+            {
+                return;
+            }
+        }
+    }
+
+    private void OnGitAvailabilityPublished(bool available)
+    {
+        _postToUi(() =>
+        {
+            if (_disposed || available == _coordinatorGitAvailable)
+            {
+                return;
+            }
+
+            _coordinatorGitAvailable = available;
+            if (available)
+            {
+                _ = RefreshAsync();
+            }
+            else
+            {
+                ResetRepositoryState();
+            }
+        });
+    }
+
+    private void ResetState()
+    {
+        _gitAvailable = false;
+        ResetRepositoryState();
+    }
+
+    private void ResetRepositoryState()
+    {
+        _hostedLookup.Reset();
+        _currentWebRef = null;
+        IsHostedGitRemote.Value = false;
+        IsVisible.Value = false;
+        DisplayText.Value = string.Empty;
+        CurrentBranchName.Value = string.Empty;
+        AheadBehindText.Value = string.Empty;
+        AheadCount.Value = 0;
+        BehindCount.Value = 0;
+        HasAhead.Value = false;
+        HasBehind.Value = false;
+        ClearBranches();
+    }
+
+    private void DetachService()
+    {
+        if (_service is not null)
+        {
+            _service.StatusChanged -= OnStatusChanged;
+            _service = null;
+        }
+    }
+
+    private void ClearBranches()
+    {
+        foreach (TitleBarBranchItemViewModel branch in _branches)
+        {
+            branch.Dispose();
+        }
+
+        _branches.Clear();
+    }
+
+    private void ApplyBranchSummary(
+        string branchName,
+        int ahead,
+        int behind)
+    {
+        DisplayText.Value = FormatDisplayText(branchName, ahead, behind);
+        CurrentBranchName.Value = branchName;
+        AheadBehindText.Value = string.Format(
+            CultureInfo.CurrentCulture,
+            Strings.VersionControl_AheadBehindFormat,
+            ahead,
+            behind);
+        AheadCount.Value = ahead;
+        BehindCount.Value = behind;
+        HasAhead.Value = ahead > 0;
+        HasBehind.Value = behind > 0;
+    }
+
+    private bool TryGetLifetimeToken(out CancellationToken cancellationToken)
+    {
+        if (_disposed)
+        {
+            cancellationToken = default;
+            return false;
+        }
+
+        cancellationToken = _lifetimeCancellation.Token;
+        return true;
+    }
+}
+
+internal sealed class TitleBarBranchItemViewModel : IDisposable
+{
+    internal TitleBarBranchItemViewModel(
+        BranchInfo branch,
+        IObservable<bool> isBusy)
+    {
+        Name = branch.Name;
+        IsCurrent = branch.IsCurrent;
+        IsRemote = branch.IsRemote;
+        CanSwitch = isBusy
+            .Select(busy => !IsCurrent && !busy)
+            .ToReadOnlyReactivePropertySlim(!IsCurrent);
+    }
+
+    internal string Name { get; }
+
+    internal bool IsCurrent { get; }
+
+    internal bool IsRemote { get; }
+
+    internal ReadOnlyReactivePropertySlim<bool> CanSwitch { get; }
+
+    public void Dispose()
+    {
+        CanSwitch.Dispose();
+    }
+}

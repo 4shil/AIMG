@@ -277,3 +277,283 @@ internal partial class VersionControlTabViewModel
             if (IsCurrentService(service, revision, token))
             {
                 await RefreshRemotesAsync(service, token, serviceRevision: revision);
+                if (IsCurrentService(service, revision, token))
+                    StatusMessage.Value = Strings.HostedGit_Reconnected;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (IsCurrentService(service, revision, token))
+                Notifications.ShowError(Strings.VersionControl_ErrorTitle, ex.Message);
+        }
+        finally
+        {
+            lease.Release();
+        }
+    }
+
+    private INotificationService Notifications => _editorContext.GetRequiredService<INotificationService>();
+
+    // Shows the remote as being configured, and completes ConfigureRemoteCompletion once disposed.
+    private IDisposable BeginRemoteConfiguration()
+    {
+        TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _configureRemoteCompletion = completion;
+        _isConfiguringRemote.Value = true;
+        return Disposable.Create(() =>
+        {
+            completion.TrySetResult();
+            if (!_disposed)
+                _isConfiguringRemote.Value = false;
+        });
+    }
+
+    private static string GetRemoteUrlForPresentation(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return string.Empty;
+        }
+
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
+        {
+            return url;
+        }
+
+        if (!string.IsNullOrEmpty(uri.Query)
+            || !string.IsNullOrEmpty(uri.Fragment))
+        {
+            return string.Empty;
+        }
+
+        if (string.IsNullOrEmpty(uri.UserInfo))
+        {
+            return url;
+        }
+
+        // An SSH user name only selects the account. Over HTTP the user name can itself be an access
+        // token, as GitHub and GitLab accept, so any user information there stays hidden.
+        bool allowsUserName = uri.Scheme is "ssh" or "git+ssh";
+        bool hasPassword = Uri.UnescapeDataString(uri.UserInfo).Contains(':');
+        return allowsUserName && !hasPassword ? url : string.Empty;
+    }
+
+    private async Task RunRemoteOperationAsync(
+        Func<IProgress<string>, CancellationToken, Task<RemoteOpResult>> operation,
+        string initialProgress,
+        RemoteMutationLease? lease = null,
+        TaskCompletionSource? completionOverride = null,
+        string? successMessage = null)
+    {
+        if (_versionControlCoordinator is null
+            || _service is null
+            || _disposed)
+        {
+            return;
+        }
+
+        bool ownsMutation = lease is null;
+        RemoteMutationLease? operationLease = lease ?? TryAcquireRemoteMutation();
+        if (operationLease is null)
+        {
+            return;
+        }
+
+        CancellationTokenSource operationCancellation = new();
+        IProjectVersionControlService operationService = _service;
+        int operationRevision = _serviceRevision;
+        TaskCompletionSource operationCompletion = completionOverride ?? new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        if (completionOverride is null)
+        {
+            _remoteOperationCompletion = operationCompletion;
+        }
+        bool operationFinished = false;
+        // The lease allows one remote operation at a time, and each clears the field when it ends.
+        Debug.Assert(_remoteOperationCancellation is null);
+        _remoteOperationCancellation = operationCancellation;
+        Volatile.Write(ref _remoteOperationUserCancellation, 0);
+        RemoteProgress.Value = new(initialProgress);
+        IsRemoteOperationRunning.Value = true;
+        CancellationToken serviceBindingToken = _serviceBindingCancellation!.Token;
+        bool IsCurrentOperation() =>
+            !operationFinished
+            && !operationCancellation.IsCancellationRequested
+            && IsCurrentService(operationService, operationRevision, serviceBindingToken);
+        void ReportUserCancellation()
+        {
+            if (Volatile.Read(ref _remoteOperationUserCancellation) != 0
+                && IsCurrentService(operationService, operationRevision, serviceBindingToken))
+            {
+                StatusMessage.Value = Strings.VersionControl_RemoteOperationCanceled;
+            }
+        }
+        var progress = new CallbackProgress<string>(value =>
+        {
+            if (IsCurrentOperation())
+            {
+                _postToUi(() =>
+                {
+                    if (IsCurrentOperation())
+                    {
+                        RemoteProgress.Value = VersionControlRemoteProgress.FromOutput(value);
+                    }
+                });
+            }
+        });
+        try
+        {
+            RemoteOpResult result = await operation(
+                progress,
+                operationCancellation.Token);
+            if (!IsCurrentOperation())
+            {
+                return;
+            }
+            if (result is RemoteOpResult.Success)
+            {
+                await RefreshRemotesAsync(
+                    operationService,
+                    operationCancellation.Token,
+                    serviceRevision: operationRevision,
+                    freshness: IsCurrentOperation);
+                if (!IsCurrentOperation())
+                {
+                    if (operationCancellation.IsCancellationRequested)
+                    {
+                        ReportUserCancellation();
+                    }
+                    return;
+                }
+                StatusMessage.Value = successMessage ?? Strings.VersionControl_RemoteOperationSucceeded;
+                if (successMessage is not null)
+                    Notifications.ShowSuccess(Strings.VersionControl, successMessage);
+            }
+            else if (result is not RemoteOpResult.Failed { Stderr.Length: 0 } && IsCurrentOperation())
+            {
+                await ShowRemoteResultAsync(result);
+            }
+        }
+        catch (VersionControlConflictedException ex)
+        {
+            if (!IsCurrentOperation())
+            {
+                return;
+            }
+            StatusMessage.Value = ex.Guidance;
+            Notifications.ShowError(Strings.VersionControl_ErrorTitle, ex.Guidance);
+        }
+        catch (OperationCanceledException) when (operationCancellation.IsCancellationRequested)
+        {
+            ReportUserCancellation();
+        }
+        catch (OperationCanceledException) when (serviceBindingToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!IsCurrentOperation())
+            {
+                return;
+            }
+            // A Git failure's message already carries its credential-redacted stderr, which says
+            // what went wrong.
+            _logger.LogError(ex, "The remote operation command failed.");
+            Notifications.ShowError(
+                Strings.VersionControl_ErrorTitle,
+                string.Format(Strings.VersionControl_RemoteOperationFailedFormat, ex.Message));
+        }
+        finally
+        {
+            operationFinished = true;
+            if (!_disposed)
+            {
+                IsRemoteOperationRunning.Value = false;
+            }
+            _remoteOperationCancellation = null;
+            operationCancellation.Dispose();
+            operationCompletion.TrySetResult();
+            if (ownsMutation)
+            {
+                operationLease.Release();
+            }
+        }
+    }
+
+    private void CancelRemoteOperation()
+    {
+        Volatile.Write(ref _remoteOperationUserCancellation, 1);
+        TryCancel(Volatile.Read(ref _remoteOperationCancellation));
+    }
+
+    private static void TryCancel(CancellationTokenSource? cancellation)
+    {
+        cancellation?.Cancel();
+    }
+
+    internal static string GetRemoteResultMessage(RemoteOpResult result)
+    {
+        return result switch
+        {
+            RemoteOpResult.AuthFailed authFailed => WithStderr(authFailed.Guidance, authFailed.Stderr),
+            RemoteOpResult.Diverged diverged => WithStderr(Strings.VersionControl_Diverged, diverged.Stderr),
+            RemoteOpResult.Offline offline => WithStderr(Strings.VersionControl_Offline, offline.Stderr),
+            RemoteOpResult.RepositoryDirty => Strings.VersionControl_RepositoryDirty,
+            RemoteOpResult.Failed failed => failed.Stderr,
+            _ => string.Empty,
+        };
+    }
+
+    // Git's own error says what failed, so the guidance never hides it.
+    private static string WithStderr(string guidance, string stderr)
+        => string.IsNullOrWhiteSpace(stderr) ? guidance : $"{guidance}\n{stderr.Trim()}";
+
+    private Task ShowRemoteResultNotificationAsync(RemoteOpResult result)
+    {
+        if (result is RemoteOpResult.AuthFailed authFailed && _service is { } service
+            && HostedRepositoryId.Value is { } id
+            && _editorContext.GetService<BeutlApiApplication>()?.AuthenticatedUser.Value is { } owner)
+        {
+            Notifications.ShowError(
+                Strings.VersionControl_ErrorTitle,
+                WithStderr($"{authFailed.Guidance} {Strings.HostedGit_ReconnectHint}", authFailed.Stderr),
+                actions: [new NotificationAction(Strings.HostedGit_Reconnect,
+                    () => _ = ReconnectHostedRemoteAsync(service, id, owner))]);
+            return Task.CompletedTask;
+        }
+
+        string message = GetRemoteResultMessage(result);
+        if (!string.IsNullOrWhiteSpace(message))
+        {
+            Notifications.ShowError(
+                Strings.VersionControl_ErrorTitle,
+                message);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private sealed class RemoteMutationLease(VersionControlTabViewModel owner)
+    {
+        private int _released;
+
+        public void Release()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+            {
+                Interlocked.CompareExchange(ref owner._remoteMutationOwner, null, this);
+            }
+        }
+    }
+
+    private sealed class CallbackProgress<T>(Action<T> callback) : IProgress<T>
+    {
+        public void Report(T value)
+        {
+            callback(value);
+        }
+    }
+}
