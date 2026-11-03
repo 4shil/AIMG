@@ -291,3 +291,297 @@ internal sealed partial class MacOSBrowserDownloadHandler : IDisposable
             return BrowserMediaDownload.GetGeneratedFileOrigin(GetAddress(request));
         }
         nint origin = Send(Send(navigationAction, Selector("sourceFrame")), Selector("securityOrigin"));
+        string? protocol = ToManagedString(Send(origin, Selector("protocol")));
+        string? host = ToManagedString(Send(origin, Selector("host")));
+        nint port = Send(origin, Selector("port"));
+        return protocol is "http" or "https" && !string.IsNullOrEmpty(host)
+            ? new UriBuilder(protocol, host, port == 0 ? -1 : (int)port).Uri : null;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void OnActionBecameDownload(nint self, nint selector, nint webView, nint navigationAction, nint download)
+    {
+        if (s_handlers.TryGetValue(self, out var handler))
+        {
+            NativeDownload? source = null;
+            try
+            {
+                // Only generated files are given the download policy. WebKit names the file when it asks
+                // for a destination, so the file is offered then.
+                nint request = Send(navigationAction, Selector("request"));
+                if (IsGeneratedFileRequest(request))
+                {
+                    Uri? creator = GetGeneratedFileCreator(navigationAction, request);
+                    source = new NativeDownload((name, offered) => handler._onGeneratedDownload(creator, name, offered, null), creator);
+                    source.Attach(download);
+                    return;
+                }
+            }
+            catch
+            {
+                source?.Dispose();
+            }
+        }
+        SendVoid(download, Selector("cancel:"), 0);
+    }
+
+    // A history traversal can restore an entry in the same document. Only a provisional navigation
+    // starts a new page load. For a same-document traversal WKWebView just becomes idle again.
+    internal bool NavigateHistory(Func<bool> navigate)
+    {
+        _awaitingHistoryLoad = true;
+        if (navigate()) return true;
+        _awaitingHistoryLoad = false;
+        return false;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void OnHistoryChanged(nint self, nint selector, nint keyPath, nint webView, nint change, nint context)
+    {
+        if (!s_handlers.TryGetValue(self, out var handler)) return;
+        try
+        {
+            Uri? restored = null;
+            if (ToManagedString(keyPath) == "loading")
+            {
+                if (!handler._awaitingHistoryLoad || SendBool(webView, Selector("isLoading"))) return;
+                handler._awaitingHistoryLoad = false;
+                Uri.TryCreate(GetAddress(webView), UriKind.Absolute, out restored);
+            }
+            handler._onHistoryChanged(restored);
+        }
+        catch
+        {
+            // Exceptions must not escape the native observer.
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void OnNavigationStarted(nint self, nint selector, nint webView, nint navigation)
+    {
+        if (!s_handlers.TryGetValue(self, out var handler)) return;
+        try
+        {
+            handler._pendingDocumentPolicy = null;
+            handler._cancellations.BeginNavigation(navigation);
+            handler._loadingNavigation = navigation;
+            bool history = handler._awaitingHistoryLoad;
+            handler._awaitingHistoryLoad = false;
+            handler._onNavigationStarted(history);
+        }
+        catch
+        {
+            // Leave native notifications with Avalonia if tracking cannot be initialized.
+        }
+        if (SendBool(handler._originalDelegate, s_respondsToSelector, selector))
+            SendVoid(handler._originalDelegate, selector, webView, navigation);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void OnNavigationFailed(nint self, nint selector, nint webView, nint navigation, nint error)
+    {
+        if (!s_handlers.TryGetValue(self, out var handler)) return;
+        bool forward = SendBool(handler._originalDelegate, s_respondsToSelector, selector);
+        try
+        {
+            if (handler._pendingDocumentPolicy?.Navigation == navigation) handler._pendingDocumentPolicy = null;
+            // Consume our cancellation before Avalonia drops the WKNavigation identity.
+            if (handler._cancellations.CompleteNavigation(navigation)) return;
+            if (!forward && handler._loadingNavigation == navigation)
+            {
+                handler._loadingNavigation = 0;
+                // Avalonia's WK delegate reports successful loads only. A superseded load and
+                // the Stop button both produce NSURLErrorCancelled, not a failed page.
+                if (Send(error, Selector("code")) != -999 || ToManagedString(Send(error, Selector("domain"))) != "NSURLErrorDomain")
+                    handler._onNavigationFailed();
+            }
+        }
+        catch
+        {
+            // Unrecognized failures still belong to Avalonia's delegate.
+        }
+        if (forward)
+            SendVoid(handler._originalDelegate, selector, webView, navigation, error);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void OnNavigationCommitted(nint self, nint selector, nint webView, nint navigation)
+    {
+        if (!s_handlers.TryGetValue(self, out var handler)) return;
+        try
+        {
+            // Back-forward cache restores have no response, and pushState has no callback.
+            // Keep the header policy on the document so both retain it.
+            if (handler._pendingDocumentPolicy is { } pending && pending.Navigation == navigation
+                && handler._cancellations.Current == navigation)
+            {
+                try
+                {
+                    string policy = pending.Policy switch
+                    {
+                        BrowserReferrerPolicy.NoReferrer => "no-referrer",
+                        BrowserReferrerPolicy.SameOrigin => "same-origin",
+                        _ => "origin"
+                    };
+                    string script = $$"""
+                        (() => {
+                            try {
+                                if (self.origin === {{JsonSerializer.Serialize(pending.Origin)}}) {
+                                    Object.defineProperty(window, '__beutlDocumentReferrerPolicy', {
+                                        value: {{JsonSerializer.Serialize(policy)}}, writable: false, configurable: false
+                                    });
+                                }
+                            } catch {}
+                        })()
+                        """;
+                    SendVoid(webView, Selector("evaluateJavaScript:completionHandler:"), AutoreleasedString(script), 0);
+                }
+                finally { handler._pendingDocumentPolicy = null; }
+            }
+            handler._cancellations.CommitNavigation(navigation);
+            string? address = GetAddress(webView);
+            if (Uri.TryCreate(address, UriKind.Absolute, out Uri? uri)) handler._onNavigationCommitted(uri);
+        }
+        catch
+        {
+            // Still forward the native notification if recording the committed document fails.
+        }
+        if (SendBool(handler._originalDelegate, s_respondsToSelector, selector))
+            SendVoid(handler._originalDelegate, selector, webView, navigation);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void OnNavigationResponse(nint self, nint selector, nint webView, nint navigationResponse, nint decisionHandler)
+    {
+        nint policy = 1; // WKNavigationResponsePolicy.Allow
+        nint canceledNavigation = 0;
+        NativeDownload? source = null;
+        s_handlers.TryGetValue(self, out var handler);
+        try
+        {
+            nint response = Send(navigationResponse, Selector("response"));
+            string? address = GetAddress(response);
+            try
+            {
+                if (handler != null && SendBool(navigationResponse, Selector("isForMainFrame"))
+                    && handler._cancellations.Current != 0
+                    && SendBool(response, s_respondsToSelector, Selector("valueForHTTPHeaderField:"))
+                    && Uri.TryCreate(address, UriKind.Absolute, out Uri? document) && document.Scheme is "http" or "https"
+                    && BrowserMediaDownload.ParseReferrerPolicyHeader(GetHeader(response, "Referrer-Policy")) is { } documentPolicy)
+                {
+                    string origin = BrowserMediaDownload.FormatReferrerHeader(document).TrimEnd('/');
+                    handler._pendingDocumentPolicy = (handler._cancellations.Current, origin, documentPolicy);
+                }
+            }
+            catch
+            {
+                // A header read must not change the navigation or download decision.
+            }
+            string? mediaType = ToManagedString(Send(response, Selector("MIMEType")));
+            if (handler != null && SendBool(navigationResponse, Selector("isForMainFrame"))
+                && handler._cancellations.Current != 0
+                && Uri.TryCreate(address, UriKind.Absolute, out Uri? uri)
+                && SendBool(response, s_respondsToSelector, Selector("statusCode"))
+                && handler._navigation.GetCompleteResponseMethod(uri, Send(response, Selector("statusCode"))) is { } method
+                && BrowserMediaDownload.IsDownloadResponse(mediaType,
+                    SendBool(navigationResponse, Selector("canShowMIMEType")), GetHeader(response, "Content-Disposition"))
+                && BrowserMediaDownload.GetResponseFileName(uri,
+                    ToManagedString(Send(response, Selector("suggestedFilename"))), mediaType) is { } name)
+            {
+                nint navigation = handler._cancellations.Current;
+                if (handler._cancellations.MarkCanceled(navigation)) canceledNavigation = navigation;
+                source = new NativeDownload(name, ToManagedString(Send(response, Selector("textEncodingName"))), uri, method);
+                // WebKit retains this same response for didBecomeDownload. Keep its wrapper alive
+                // so simultaneous conversions are matched by object identity, never by URL.
+                handler._pendingDownloads.Add(Send(navigationResponse, Selector("retain")), source);
+                handler._onDownload(uri, name, source);
+                policy = source.IsDisposed ? 0 : 2; // Cancel or transfer the existing response to WKDownload.
+                if (source.IsDisposed) handler.RemovePendingDownload(navigationResponse);
+            }
+        }
+        catch
+        {
+            // Exceptions must not escape a native delegate callback. Leave unrecognized responses to WebKit.
+            source?.Dispose();
+            handler?.RemovePendingDownload(navigationResponse);
+            if (canceledNavigation != 0) handler?._cancellations.ForgetCancellation(canceledNavigation);
+        }
+
+        if (policy == 1 && handler != null && SendBool(handler._originalDelegate, s_respondsToSelector, selector))
+        {
+            SendVoid(handler._originalDelegate, selector, webView, navigationResponse, decisionHandler);
+            return;
+        }
+
+        InvokeBlock(decisionHandler, policy);
+    }
+
+    private NativeDownload? RemovePendingDownload(nint response)
+    {
+        if (!_pendingDownloads.Remove(response, out var source)) return null;
+        SendVoid(response, Selector("release"));
+        return source;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void OnResponseBecameDownload(nint self, nint selector, nint webView, nint response, nint download)
+    {
+        if (s_handlers.TryGetValue(self, out var handler))
+        {
+            NativeDownload? source = handler.RemovePendingDownload(response);
+            if (source != null)
+            {
+                try { source.Attach(download); }
+                catch
+                {
+                    source.Dispose();
+                    SendVoid(download, Selector("cancel:"), 0);
+                }
+                return;
+            }
+            if (SendBool(handler._originalDelegate, s_respondsToSelector, selector))
+            {
+                SendVoid(handler._originalDelegate, selector, webView, response, download);
+                return;
+            }
+        }
+        SendVoid(download, Selector("cancel:"), 0);
+    }
+
+    private static unsafe void InvokeBlock(nint block, nint argument)
+    {
+        // Objective-C block ABI: isa, flags, reserved, invoke. A completion block is called exactly once.
+        var callback = (delegate* unmanaged[Cdecl]<nint, nint, void>)((BlockLiteral*)block)->Invoke;
+        callback(block, argument);
+    }
+
+    // NSURLRequest and NSHTTPURLResponse match header names case-insensitively.
+    private static string? GetHeader(nint message, string name) =>
+        ToManagedString(Send(message, Selector("valueForHTTPHeaderField:"), AutoreleasedString(name)));
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BlockLiteral
+    {
+        public nint Isa;
+        public int Flags;
+        public int Reserved;
+        public nint Invoke;
+    }
+
+    [LibraryImport(LibObjC, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial nint objc_allocateClassPair(nint superclass, string name, nuint extraBytes);
+
+    [LibraryImport(LibObjC, EntryPoint = "objc_msgSend")]
+    private static partial nint InitUserScript(nint receiver, nint selector, nint source, nint injectionTime, byte mainFrameOnly);
+
+    [LibraryImport(LibObjC)]
+    private static partial void objc_registerClassPair(nint type);
+
+    [LibraryImport(LibObjC, StringMarshalling = StringMarshalling.Utf8)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    private static partial bool class_addMethod(nint type, nint selector, nint implementation, string signature);
+
+    [LibraryImport(LibObjC)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    private static partial bool class_respondsToSelector(nint type, nint selector);
+}

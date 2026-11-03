@@ -338,3 +338,343 @@ internal partial class WebBrowserTabView : UserControl, IDisposable, IWebViewRep
                 return;
             }
             if (OperatingSystem.IsWindows()) OnWindowsNativeDownloadRequested(uri, name, source);
+            else OnNativeDownloadRequested(uri, name, source);
+        }
+        void OnWindowOpened(Uri request)
+        {
+            if (IsCurrent()) OnNativeWindowOpenRequested(request);
+        }
+        void OnGeneratedDownload(Uri? creator, string name, IBrowserDownloadSource source, Uri? document)
+        {
+            if (!IsCurrent())
+            {
+                source.Dispose();
+                return;
+            }
+            OnGeneratedDownloadRequested(creator, name, source, document);
+        }
+        if (OperatingSystem.IsMacOS())
+        {
+            _nativeBrowserHandler = MacOSBrowserDownloadHandler.TryAttach(handle, OnDownload,
+                OnGeneratedDownload, OnNativeNavigationCommitted, OnNativeNavigationStarted, OnNativeNavigationFailed,
+                OnNativeHistoryChanged, OnNativeNewWindowRequested, OnWindowOpened);
+            _frameScripts = _nativeBrowserHandler as IBrowserFrameScripts;
+        }
+        else if (OperatingSystem.IsWindows())
+        {
+            var windows = WindowsBrowserDownloadHandler.TryAttach(handle, OnDownload,
+                OnGeneratedDownload, (uri, source, policy) => IsCurrent() && OpenWindow(uri, source, policy),
+                (request, success) =>
+                {
+                    if (IsCurrent()) CompleteNavigation(request, success);
+                }, document =>
+                {
+                    if (IsCurrent()) OnNativeHistoryChanged(document);
+                });
+            _nativeBrowserHandler = windows;
+            _frameScripts = windows?.Frames;
+            if (windows != null) windows.TakesNextFile = () => IsAgentWaitingForDownload;
+            if (windows is { HandlesNewWindows: true })
+            {
+                await windows.InstallNewWindowScriptAsync();
+                if (!IsCurrent()) return;
+            }
+        }
+        else if (OperatingSystem.IsLinux())
+        {
+            var pageLoad = LinuxWebKit.ObservePageLoad(handle, loading =>
+            {
+                if (!IsCurrent() || _adBlockSession?.IsPreparing == true) return;
+                if (loading) OnNativeNavigationStarted();
+                // A canceled WebKit load can finish without a managed completion. An address the app
+                // requested still awaits its own completion (the adapter can start on about:blank).
+                else if (_viewModel is { IsLoadingRequestedAddress: false } vm) vm.EndLoading();
+            });
+            LinuxBrowserDownloadHandler? downloads = LinuxBrowserDownloadHandler.TryAttach(handle, (uri, name) =>
+            {
+                if (IsCurrent()) OnNavigationResponseNotShown(uri, name);
+            }, OnGeneratedDownload, OnNativeNewWindowRequested, OnWindowOpened);
+            IDisposable? focus = LinuxWebKitFocus.TryAttach(webView, handle, (key, modifiers) =>
+            {
+                if (IsCurrent()) TryHandleBrowserShortcut(key, modifiers);
+            });
+            LinuxBrowserFrames? frames = LinuxBrowserFrames.TryAttach(handle);
+            _frameScripts = frames;
+            _nativeBrowserHandler = new CompositeDisposable(
+                pageLoad ?? Disposable.Empty,
+                (IDisposable?)frames ?? Disposable.Empty,
+                (IDisposable?)downloads ?? Disposable.Empty,
+                focus ?? Disposable.Empty);
+            if (downloads != null)
+            {
+                await downloads.InstallAsync();
+                if (!IsCurrent()) return;
+            }
+            if (frames != null)
+            {
+                await frames.InstallAsync();
+                if (!IsCurrent()) return;
+            }
+        }
+        // The download handler is in place first, so a response of this navigation can become a download.
+        // With ad blocking on, the session starts it once its rules are in place.
+        Uri? pending = _pendingAdapterAddress;
+        _pendingAdapterAddress = null;
+        if (_openerNavigation == null && pending != null && BrowserMediaDownload.IsHttpUri(pending))
+        {
+            if (_adBlockSession?.IsPreparing == true) _adBlockSession.HoldNavigation(pending, replacePending: true);
+            else webView.Navigate(pending);
+        }
+        else if (_openerNavigation is { } opener && !_openerNavigationIssued && _adBlockSession?.IsPreparing == true)
+            _adBlockSession.HoldNavigation(opener.Uri);
+        else
+            NavigateFromOpener(webView);
+        ScheduleLinuxSizeRefresh(_webView);
+    }
+
+    internal void OnAdapterDestroyed(object? sender, WebViewAdapterEventArgs e)
+    {
+        if (sender is NativeWebView webView && !ReferenceEquals(webView, _webView)) return;
+        _hasAdapter = false;
+        _frameScripts = null;
+        InvalidateNativeDownloads();
+        if (_pendingPageDownloadRequest?.Source != null) ClearPageDownloadRequest();
+        _nativeBrowserHandler?.Dispose();
+        _nativeBrowserHandler = null;
+        if (!_disposed && sender is NativeWebView nativeView && e.TryGetPlatformHandle() is
+            IWindowsWebView2PlatformHandle or IAppleWKWebViewPlatformHandle or IGtkWebViewPlatformHandle or ILinuxWpePlatformHandle)
+            PrepareNativeAdapter(nativeView);
+        // NativeWebView never saw the first navigation's address, so a new adapter would stay blank without it.
+        _openerNavigationIssued = false;
+    }
+
+    // A native download callback checks the returned version, so callbacks of the previous adapter or
+    // web view are ignored; failures and deferred offers recorded for it are dropped with it.
+    private int InvalidateNativeDownloads()
+    {
+        _nativeDownloadHandlerVersion++;
+        _nativeNewWindow = null;
+        _nativeDownloadFailures.Clear();
+        _latestNavigationRequest = null;
+        ClearDeferredNativeDownloads();
+        return _nativeDownloadHandlerVersion;
+    }
+
+    private void ScheduleLinuxSizeRefresh(NativeWebView webView)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        // The GTK adapter is created after the first layout pass. Toggling visibility on the next
+        // background tick makes NativeWebView forward its already-arranged bounds to the native
+        // X11 child instead of waiting for a window resize or dock reparent.
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!_disposed && ReferenceEquals(_webView, webView))
+            {
+                RefreshWebViewBounds(webView);
+            }
+        }, DispatcherPriority.Background);
+    }
+
+    internal static void RefreshWebViewBounds(NativeWebView webView)
+    {
+        bool wasVisible = webView.IsVisible;
+        webView.IsVisible = !wasVisible;
+        webView.IsVisible = wasVisible;
+    }
+
+    private async void OnOpenInDefaultBrowserClick(object? sender, RoutedEventArgs e)
+    {
+        if (_viewModel is not { HasWebAddress.Value: true } viewModel)
+        {
+            return;
+        }
+
+        if (!await TryLaunchInDefaultBrowser(viewModel.CurrentUri))
+        {
+            viewModel.ReportActionFailure();
+        }
+    }
+
+    private async void OnOpenLinuxRuntimeHelpClick(object? sender, RoutedEventArgs e)
+    {
+        if (!await TryLaunchInDefaultBrowser(LinuxWebViewSetupGuide))
+        {
+            _viewModel?.ReportActionFailure();
+        }
+    }
+
+    private async Task<bool> TryLaunchInDefaultBrowser(Uri uri)
+    {
+        try
+        {
+            if (_launchInDefaultBrowser != null)
+            {
+                return await _launchInDefaultBrowser(uri);
+            }
+
+            return TopLevel.GetTopLevel(this)?.Launcher is { } launcher
+                && await launcher.LaunchUriAsync(uri);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void OnPrintClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (_webView == null)
+            {
+                _viewModel?.ReportActionFailure();
+                return;
+            }
+
+            _webView.ShowPrintUI();
+        }
+        catch
+        {
+            _viewModel?.ReportActionFailure();
+        }
+    }
+
+    IDisposable? IWebViewReparentingContent.BeginReparenting()
+    {
+        NativeWebView? webView = _webView;
+        // A hidden tab's scope already keeps its web view, and reparenting scopes do not nest.
+        if (_disposed
+            || _hiddenScope != null
+            || webView == null
+            || !ReferenceEquals(WebViewHost.Content, webView)
+            || !_canReparentWebView(webView))
+        {
+            return null;
+        }
+
+        IDisposable reparentingScope = webView.BeginReparenting();
+        try
+        {
+            // Dock can present the destination window before the source presenter completes its
+            // deferred cleanup. Detach synchronously so the scope captures the current adapter.
+            WebViewHost.Content = null;
+        }
+        catch
+        {
+            reparentingScope.Dispose();
+            throw;
+        }
+
+        return Disposable.Create(() =>
+        {
+            try
+            {
+                if (!_disposed
+                    && ReferenceEquals(_webView, webView)
+                    && WebViewHost.Content == null)
+                {
+                    WebViewHost.Content = webView;
+                }
+            }
+            finally
+            {
+                reparentingScope.Dispose();
+            }
+        });
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _generatedDownloadAdoptionOverride = null;
+        ResetPageStateForRebind();
+        Loaded -= OnLoaded;
+        UnsubscribeFromViewModel();
+        _viewModel = null;
+        BookmarkItems.ItemsSource = null;
+        DisposeWebView();
+    }
+
+    private void DisposeWebView()
+    {
+        InvalidateNativeDownloads();
+        _adBlockSession?.Dispose();
+        _adBlockSession = null;
+        if (_webView == null)
+        {
+            return;
+        }
+
+        _pendingAdapterAddress = null;
+        _webView.EnvironmentRequested -= OnEnvironmentRequested;
+        _webView.AdapterCreated -= LinuxWebKitCookies.PersistCookies;
+        _webView.AdapterCreated -= OnAdapterCreated;
+        _webView.AdapterDestroyed -= OnAdapterDestroyed;
+        _nativeBrowserHandler?.Dispose();
+        _nativeBrowserHandler = null;
+        _generatedDownloadAdoptionOverride = null;
+        _webView.NavigationStarted -= OnNavigationStarted;
+        _webView.NavigationCompleted -= OnNavigationCompleted;
+        _webView.NewWindowRequested -= OnNewWindowRequested;
+        _webView.WebMessageReceived -= OnWebMessageReceived;
+        BrowserWebViewRegistry.Unregister(_webView);
+        EndHiddenScope();
+        WebViewHost.Content = null;
+        _webView = null;
+        _hasAdapter = false;
+    }
+
+    internal static (bool IsAvailable, string? Detail, bool ShowLinuxRuntimeHelp) GetWebViewAvailability()
+    {
+        WebViewAdapterType[] candidates = OperatingSystem.IsWindows()
+            ? [WebViewAdapterType.WebView2, WebViewAdapterType.WebView1]
+            : OperatingSystem.IsMacOS()
+                ? [WebViewAdapterType.WkWebView]
+                : OperatingSystem.IsLinux()
+                    ? [WebViewAdapterType.WpeWebKit, WebViewAdapterType.WebKitGtk]
+                    : [];
+
+        foreach (WebViewAdapterType candidate in candidates)
+        {
+            try
+            {
+                DetailedWebViewAdapterInfo info = WebViewAdapterInfo.GetAdapterInfo(candidate);
+                if (IsAdapterAvailable(info))
+                {
+                    return (true, null, false);
+                }
+            }
+            catch
+            {
+                // Probe every platform-supported adapter before reporting the runtime unavailable.
+            }
+        }
+
+        // Inside a Flatpak the libraries come from the runtime, so installing WebKit on the host cannot help.
+        bool flatpak = OperatingSystem.IsLinux() && File.Exists("/.flatpak-info");
+        string? detail = OperatingSystem.IsWindows()
+            ? Strings.WebViewWindowsRuntimeHint
+            : flatpak
+                ? Strings.WebViewFlatpakRuntimeHint
+                : OperatingSystem.IsLinux()
+                    ? Strings.WebViewLinuxRuntimeHint
+                    : null;
+        return (false, detail, OperatingSystem.IsLinux() && !flatpak);
+    }
+
+    internal static bool IsAdapterAvailable(DetailedWebViewAdapterInfo info)
+    {
+        // The Linux adapter info can report NativeDialog even though NativeWebView embeds the view;
+        // installation and support are the reliable gate.
+        return info.IsSupported && info.IsInstalled;
+    }
+}

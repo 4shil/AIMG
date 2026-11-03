@@ -423,3 +423,429 @@ internal partial class WebBrowserTabView
             DownloadStatusText.MaxLines = 1;
             DownloadStatusText.TextTrimming = Avalonia.Media.TextTrimming.CharacterEllipsis;
             DownloadStatusText.Text = Strings.BrowserPageDownloadRequest;
+            DownloadProgressText.Text = detail;
+            DownloadProgressText.IsVisible = true;
+            ToolTip.SetTip(DownloadStatusText, uri.AbsoluteUri);
+            ToolTip.SetTip(DownloadProgressText, shown);
+            ToolTip.SetTip(DismissDownloadStatusButton, Strings.BrowserIgnorePageDownloads);
+            Avalonia.Automation.AutomationProperties.SetName(DismissDownloadStatusButton, Strings.BrowserIgnorePageDownloads);
+            ConfirmPageDownloadButton.IsVisible = true;
+            DownloadStatusPanel.IsVisible = true;
+        });
+    }
+
+    private void ClearPageDownloadRequest(bool disposeSource = true)
+    {
+        PageDownloadRequest? request = _pendingPageDownloadRequest;
+        _pendingPageDownloadRequest = null;
+        if (request != null && ConfirmPageDownloadButton.IsVisible)
+        {
+            DownloadStatusPanel.IsVisible = false;
+            DownloadProgressText.IsVisible = false;
+            DownloadProgressText.Text = string.Empty;
+            ToolTip.SetTip(DownloadProgressText, null);
+        }
+        ConfirmPageDownloadButton.IsVisible = false;
+        DownloadStatusText.MaxLines = 0;
+        DownloadStatusText.TextTrimming = Avalonia.Media.TextTrimming.None;
+        ToolTip.SetTip(DismissDownloadStatusButton, Strings.Close);
+        Avalonia.Automation.AutomationProperties.SetName(DismissDownloadStatusButton, Strings.Close);
+        if (disposeSource) request?.Source?.Dispose();
+    }
+
+    // While a page's requests are ignored, the notification says so until the page reloads or the user closes it.
+    private void ShowPageDownloadsIgnored()
+    {
+        SetDownloadRunning(false);
+        DownloadStatusText.Text = Strings.BrowserPageDownloadsIgnored;
+        ToolTip.SetTip(DownloadStatusText, null);
+        DownloadStatusPanel.IsVisible = true;
+    }
+
+    private void ResetPageDownloadRequests()
+    {
+        if (_pageDownloadRequestsSuppressed && DownloadStatusText.Text == Strings.BrowserPageDownloadsIgnored)
+        {
+            DownloadStatusPanel.IsVisible = false;
+        }
+        InvalidatePageDownloadRequests();
+        _pageDownloadRequestsSuppressed = false;
+        _pageDownloadDeclines = 0;
+        _pageDownloadPage++;
+        _pageDownloadNavigationPending = false;
+        _pageDownloadReferrerUncertain = false;
+        _mediaNavigationIntercepted = false;
+    }
+
+    private void SettleAbortedPageNavigation()
+    {
+        InvalidatePageDownloadRequests();
+        _pageDownloadNavigationPending = false;
+        _pageDownloadReferrerUncertain = true;
+    }
+
+    private void InvalidatePageDownloadRequests(bool navigationStarted = false)
+    {
+        _pageDownloadDocumentId++;
+        if (navigationStarted)
+        {
+            _pageDownloadNavigationPending = true;
+            _mediaNavigationIntercepted = false;
+        }
+        ClearPageDownloadRequest();
+    }
+
+    private async void OnConfirmPageDownloadClick(object? sender, RoutedEventArgs e)
+    {
+        if (_pageDownloadNavigationPending || !ConfirmPageDownloadButton.IsVisible || _pendingPageDownloadRequest is not { } request) return;
+        await StartPageDownloadAsync(request);
+    }
+
+    private async Task StartPageDownloadAsync(PageDownloadRequest request)
+    {
+        ClearPageDownloadRequest(disposeSource: false);
+        if (_disposed || request.DocumentId != _pageDownloadDocumentId)
+        {
+            request.Source?.Dispose();
+            return;
+        }
+        await DownloadMediaAsync(request.Uri, request.SuggestedName, request.Referrer, request.ReferrerPolicy, request.Source,
+            request.Handling, fromPage: true);
+    }
+
+    // Canceling the options a page opened several times in a row ignores the page's requests until it reloads, along
+    // with the files it already queued, so a page cannot keep opening the options.
+    private void CountPageDownloadDecline()
+    {
+        if (++_pageDownloadDeclines < PageDownloadDeclinesBeforeSuppression) return;
+        _pageDownloadRequestsSuppressed = true;
+        ShowPageDownloadsIgnored();
+        for (LinkedListNode<DeferredDownload>? node = _deferredNativeDownloads.First; node != null;)
+        {
+            LinkedListNode<DeferredDownload>? next = node.Next;
+            // A file from a frame of the next page, still loading, belongs to that page.
+            if (node.Value.LoadingPage == null)
+            {
+                node.Value.Source.Dispose();
+                _deferredNativeDownloads.Remove(node);
+            }
+            node = next;
+        }
+    }
+
+    private void OnDownloadMediaClick(object? sender, RoutedEventArgs e)
+    {
+        if (_viewModel is { } vm && BrowserMediaDownload.IsHttpUri(vm.CurrentUri))
+        {
+            _ = DownloadMediaAsync(vm.CurrentUri, null, vm.CurrentUri, fromMenu: true);
+        }
+    }
+
+    private async Task<Uri?> ReadMediaPageAsync(CancellationToken cancellationToken)
+    {
+        // A single-page player can change videos via pushState without a navigation event.
+        // A document showing a file, such as a PDF, keeps the browser's usual download flow.
+        const string script = "['text/html','application/xhtml+xml'].includes(document.contentType) ? location.href : ''";
+        string? address = null;
+        try
+        {
+            address = NormalizePageTitle(await RunPageScriptAsync(script)
+                .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // The native view can disappear while the menu is open.
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return Uri.TryCreate(address, UriKind.Absolute, out Uri? page) && BrowserMediaDownload.IsHttpUri(page) ? page : null;
+    }
+
+    private void OnDismissDownloadStatusClick(object? sender, RoutedEventArgs e)
+    {
+        bool offerNext = _pendingPageDownloadRequest?.Source != null && _deferredNativeDownloads.Count > 0;
+        bool suppress = _pendingPageDownloadRequest != null && !offerNext;
+        if (suppress) _pageDownloadRequestsSuppressed = true;
+        ClearPageDownloadRequest();
+        DownloadStatusPanel.IsVisible = false;
+        if (suppress) ShowPageDownloadsIgnored();
+        if (offerNext) OfferNextDeferredNativeDownload(afterDecline: true);
+    }
+
+    private void SetDownloadRunning(bool running)
+    {
+        DownloadCancelButton.IsVisible = running;
+        DismissDownloadStatusButton.IsVisible = !running;
+        DownloadProgressBar.IsVisible = running;
+        DownloadProgressText.IsVisible = running;
+        DownloadProgressBar.IsIndeterminate = running;
+        DownloadProgressBar.Value = 0;
+        DownloadProgressText.Text = string.Empty;
+    }
+
+    private void OnCancelDownloadClick(object? sender, RoutedEventArgs e) => _downloadCancellation?.Cancel();
+
+    internal async Task<BrowserDownloadOptions?> ChooseDownloadOptionsAsync(Uri uri, CancellationToken cancellation, string? suggestedName = null)
+    {
+        if (_disposed || _viewModel is not { } vm || cancellation.IsCancellationRequested) return null;
+        string fileName = string.IsNullOrWhiteSpace(suggestedName) ? Uri.UnescapeDataString(uri.AbsolutePath) : suggestedName;
+        var content = new BrowserDownloadOptionsView(uri, vm.ProjectDownloadDirectory,
+            BeutlEnvironment.GetMaterialsDirectoryPath(), vm.CanAddDownloadedFile(fileName), suggestedName);
+        var completion = new TaskCompletionSource<BrowserDownloadOptions?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        content.DragDataFactory = directory =>
+        {
+            var dragged = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!completion.TrySetResult(new BrowserDownloadOptions(directory, AddToTimeline: false) { DraggedFile = dragged }))
+                return null;
+            return new BrowserDownloadDragData(content.FileName, content.SourceUrl, dragged.Task);
+        };
+        // The options confirm only with a folder picked, so a custom destination is never null here; the check
+        // keeps that guarantee at this boundary instead of passing a null directory into the download.
+        content.Confirmed += () =>
+        {
+            if (content.SelectedDirectory is { } directory)
+                completion.TrySetResult(new BrowserDownloadOptions(directory, content.AddToTimeline));
+        };
+        content.Canceled += () => completion.TrySetResult(null);
+        // The folder picker belongs to the window the tab is in, not to the popup the options now live in.
+        content.FolderPicker = () => BrowserDownloadOptionsView.PickFolderAsync(this);
+        // The options float over the page in a popup below the address bar instead of replacing it, so the
+        // download button stays directly under the choices however tall the tab is. A panel the user has open
+        // (the download history) is closed first, as the options took its place before.
+        CloseBrowserPanel();
+        int generation = ++_downloadOptionsGeneration;
+        DownloadOptionsContent.Content = content;
+        _openDownloadOptions = (NameDownload(uri, suggestedName), options => completion.TrySetResult(options));
+        _cancelOpenDownloadOptions = () => completion.TrySetResult(null);
+        SyncPopupSizes();
+        DownloadOptionsPopup.IsOpen = !_disposed;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!_disposed && ReferenceEquals(DownloadOptionsContent.Content, content)) DownloadOptionsCard.Focus();
+        }, DispatcherPriority.Loaded);
+        try
+        {
+            using var registration = cancellation.Register(() => completion.TrySetResult(null));
+            return await completion.Task;
+        }
+        finally
+        {
+            // A request replaced by a newer one finishes here after the newer popup is already up: only the
+            // request that still owns the popup may clear the shared state.
+            if (generation == _downloadOptionsGeneration)
+            {
+                _openDownloadOptions = null;
+                _cancelOpenDownloadOptions = null;
+                if (ReferenceEquals(DownloadOptionsContent.Content, content)) CloseDownloadOptionsPopup(cancel: false);
+            }
+        }
+    }
+
+    // Like the command palette (OverlayMotion), the popup fades in while its card grows slightly into place.
+    private void OnDownloadOptionsPopupOpened(object? sender, EventArgs e) =>
+        UiMotion.Pop(DownloadOptionsCard, UiMotion.Normal, PopupStartScale);
+
+    // The tab left the window while the options are open: hide the popup without declining the choice, so
+    // it can be restored on return, as the panel that hosted the options before stayed with the tab.
+    internal void HideDownloadOptionsPopupForDetach()
+    {
+        if (DownloadOptionsContent.Content is null) return;
+        _downloadOptionsHiddenByDetach = true;
+        DownloadOptionsPopup.IsOpen = false;
+    }
+
+    internal void RestoreDownloadOptionsPopup()
+    {
+        if (_disposed || DownloadOptionsContent.Content is null) return;
+        _downloadOptionsHiddenByDetach = false;
+        SyncPopupSizes();
+        DownloadOptionsPopup.IsOpen = true;
+    }
+
+    // Closes the options popup and forgets its content. With cancel, a still-pending choice is declined, as
+    // closing the panel that used to host the options declined it.
+    private void CloseDownloadOptionsPopup(bool cancel)
+    {
+        Action? cancelAction = _cancelOpenDownloadOptions;
+        _cancelOpenDownloadOptions = null;
+        _downloadOptionsHiddenByDetach = false;
+        DownloadOptionsPopup.IsOpen = false;
+        DownloadOptionsContent.Content = null;
+        SettleDownloadOptionsCard();
+        if (cancel) cancelAction?.Invoke();
+    }
+
+    // The popup closed without an answer (a click outside it or explicit dismissal): decline it. A hide for
+    // a tab switch keeps the choice and its content for the restore on return. The decision is deferred by
+    // one dispatcher pass: detaching the tab closes the popup through its target going away, which is only
+    // distinguishable from a dismissal once the detachment has settled.
+    private void OnDownloadOptionsPopupClosed(object? sender, EventArgs e)
+    {
+        SettleDownloadOptionsCard();
+        if (_downloadOptionsHiddenByDetach)
+        {
+            _downloadOptionsHiddenByDetach = false;
+            return;
+        }
+        int generation = _downloadOptionsGeneration;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_disposed || generation != _downloadOptionsGeneration || DownloadOptionsPopup.IsOpen) return;
+            if (!this.IsAttachedToVisualTree() || !this.IsEffectivelyVisible) return;
+            CloseDownloadOptionsPopup(cancel: true);
+        }, DispatcherPriority.Loaded);
+    }
+
+    // Hiding is at once, as with the command palette: settle a show animation still running.
+    private void SettleDownloadOptionsCard()
+    {
+        UiMotion.Cancel(DownloadOptionsCard);
+        DownloadOptionsCard.Opacity = 1;
+    }
+
+    private void OnDownloadOptionsKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Escape) return;
+        e.Handled = true;
+        CloseDownloadOptionsPopup(cancel: true);
+    }
+
+    private void ShowDownloadRunning(Uri uri)
+    {
+        DownloadStatusPanel.IsVisible = true;
+        SetDownloadRunning(true);
+        ToolTip.SetTip(DownloadStatusText, uri.AbsoluteUri);
+        DownloadStatusText.Text = Strings.WebDownloadMedia;
+    }
+
+    // Reports only while this download is still the current one.
+    private Progress<(long Received, long? Total)> CreateDownloadProgress(CancellationTokenSource cancellation)
+    {
+        return new Progress<(long Received, long? Total)>(value =>
+        {
+            if (!_disposed && ReferenceEquals(_downloadCancellation, cancellation) && !cancellation.IsCancellationRequested)
+            {
+                DownloadProgressBar.IsIndeterminate = value.Total is not > 0;
+                DownloadProgressBar.Value = value.Total is > 0 ? Math.Clamp(value.Received * 100.0 / value.Total.Value, 0, 100) : 0;
+                DownloadProgressText.Text = value.Total is > 0
+                    ? $"{DownloadProgressBar.Value:0}%"
+                    : $"{value.Received / 1024:N0} KB";
+            }
+        });
+    }
+
+    internal async Task DownloadMediaAsync(Uri uri, string? suggestedName, Uri? referrer = null,
+        BrowserReferrerPolicy referrerPolicy = BrowserReferrerPolicy.Origin, IBrowserDownloadSource? source = null,
+        BrowserDownloadHandling? handling = null, bool fromPage = false, bool fromMenu = false)
+    {
+        if (_disposed || _downloadCancellation != null || _viewModel is not { } vm)
+        {
+            source?.Dispose();
+            return;
+        }
+        ClearPageDownloadRequest();
+        NativeWebView? initiatingWebView = _webView;
+        // Options canceled after the page that opened them was left say nothing about the page now shown.
+        int page = _pageDownloadPage;
+        bool saved = false;
+        BrowserDownloadOptions? options = null;
+        TaskCompletionSource<string?>? draggedFile = null;
+        using var cancellation = new CancellationTokenSource();
+        using IDisposable? activity = vm.BeginDownloadActivity();
+        _downloadCancellation = cancellation;
+        BrowserAgentDownload? agent = TakeAgentDownload(uri, suggestedName, cancellation);
+        try
+        {
+            if (fromMenu && await ReadMediaPageAsync(cancellation.Token) is { } mediaPage)
+            {
+                ShowDownloadRunning(mediaPage);
+                bool handled = await vm.TryDownloadPageAsync(mediaPage, cancellation.Token);
+                cancellation.Token.ThrowIfCancellationRequested();
+                DownloadStatusPanel.IsVisible = false;
+                if (handled) return;
+                uri = mediaPage;
+                referrer = mediaPage;
+            }
+
+            // A claimed file goes into the project without asking where, as long as the editor can still take it.
+            string? claimedDirectory = handling != null && agent == null ? vm.ClaimedDownloadDirectory : null;
+            if (claimedDirectory == null) handling = null;
+            options = agent != null ? new BrowserDownloadOptions(agent.Directory, AddToTimeline: false)
+                : claimedDirectory != null ? new BrowserDownloadOptions(claimedDirectory, AddToTimeline: true)
+                : DownloadOptionsSelector is { } selector
+                    ? await selector(uri, cancellation.Token)
+                    : await ChooseDownloadOptionsAsync(uri, cancellation.Token, suggestedName);
+            draggedFile = options?.DraggedFile;
+            // An agent can take a file while its options are open.
+            if (options != null) agent ??= TakeAgentDownload(uri, suggestedName, cancellation);
+            bool samePage = fromPage && !_disposed && ReferenceEquals(_viewModel, vm) && page == _pageDownloadPage;
+            if (options == null && samePage) CountPageDownloadDecline();
+            if (options == null || cancellation.IsCancellationRequested) return;
+            if (samePage) _pageDownloadDeclines = 0;
+            ShowDownloadRunning(uri);
+            Progress<(long Received, long? Total)> progress = CreateDownloadProgress(cancellation);
+            if (agent != null) progress.ProgressChanged += (_, value) => agent.Progress = value;
+            string file;
+            if (source != null)
+            {
+                file = await source.SaveAsync(options.Directory, progress, cancellation.Token);
+            }
+            else
+            {
+                IReadOnlyList<Cookie> cookies = referrer != null && !BrowserMediaDownload.IsHttpUri(referrer)
+                    ? [] : await DownloadCookiesProvider(initiatingWebView, cancellation.Token);
+                cancellation.Token.ThrowIfCancellationRequested();
+                file = await MediaDownloader.DownloadAsync(uri, options.Directory, suggestedName, progress, cancellation.Token, referrer, cookies, referrerPolicy,
+                    await DownloadUserAgentProvider(initiatingWebView).WaitAsync(cancellation.Token));
+            }
+            saved = true;
+            agent?.Complete(file);
+            // A drop on the timeline adds the saved file where it landed; the browser does not import it as well.
+            // Complete it before the view checks below, which can return after the file is already saved.
+            draggedFile?.TrySetResult(file);
+            if (_disposed || !ReferenceEquals(_viewModel, vm)) return;
+            DownloadStatusText.Text = string.Format(Strings.WebDownloadComplete, Path.GetFileName(file));
+            ToolTip.SetTip(DownloadStatusText, file);
+            CheckProfileSave(vm.Profile.AddDownload(uri, file, referrer, referrerPolicy, source?.IsGenerated == true,
+                source?.RequestMethod));
+            if (options.AddToTimeline && (handling != null || vm.CanAddDownloadedFile(file)))
+            {
+                try
+                {
+                    bool imported = handling != null && await vm.ImportClaimedDownloadAsync(handling, file, cancellation.Token);
+                    if (!imported && vm.CanAddDownloadedFile(file)) await vm.AddDownloadedMediaAsync(file, cancellation.Token);
+                }
+                // The user canceling in the prompt, possibly while the extension asks something, is not a failure;
+                // the saved file stays either way.
+                catch (Exception ex) when (ex is not OperationCanceledException || !cancellation.IsCancellationRequested)
+                {
+                    if (!_disposed && ReferenceEquals(_viewModel, vm))
+                        DownloadStatusText.Text = string.Format(Strings.WebDownloadImportFailed, Path.GetFileName(file), ex.Message);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (!_disposed) DownloadStatusText.Text = Strings.WebDownloadCanceled;
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed)
+            {
+                DownloadStatusPanel.IsVisible = true;
+                DownloadStatusText.Text = string.Format(Strings.WebDownloadFailed, ex.Message);
+            }
+
+            agent?.Fail(ex.Message);
+        }
+        finally
+        {
+            draggedFile?.TrySetResult(null);
+            agent?.Fail(Strings.WebDownloadCanceled);
+            source?.Dispose();
+            _downloadCancellation = null;
+            if (!_disposed) SetDownloadRunning(false);
+            OfferNextDeferredNativeDownload(afterDecline: !saved);
+        }
+    }
+}

@@ -401,3 +401,407 @@
                                             ToolTip.Tip="{x:Static lang:Strings.BrowserAgentAllowOnceTip}" />
                                     <Button x:Name="AgentAllowAlwaysButton"
                                             usage:UsageTracking.Feature="WebBrowser.AllowAgentAlways"
+                                            Classes="accent"
+                                            Click="OnAgentAllowAlwaysClick"
+                                            Content="{x:Static lang:Strings.BrowserAgentAllowAlways}" />
+                                    <Button x:Name="AgentSendFilesButton"
+                                            usage:UsageTracking.Feature="WebBrowser.SendAgentFiles"
+                                            Classes="accent"
+                                            Click="OnAgentSendFilesClick"
+                                            Content="{x:Static lang:Strings.BrowserAgentUploadSend}"
+                                            IsVisible="False" />
+                                </WrapPanel>
+                            </Grid>
+                        </Border>
+                    </Grid>
+                    <Grid x:Name="DownloadStatusPanel"
+                          IsVisible="False">
+                        <Border Padding="12"
+                                Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                                BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                CornerRadius="10">
+                            <Grid ColumnDefinitions="Auto,*,Auto"
+                                  ColumnSpacing="10"
+                                  RowDefinitions="Auto,Auto"
+                                  RowSpacing="8">
+                                <icons:FluentIcon VerticalAlignment="Center"
+                                                  FontSize="18"
+                                                  Icon="ArrowDownload" />
+                                <StackPanel Grid.Column="1"
+                                            VerticalAlignment="Center"
+                                            Spacing="4">
+                                    <TextBlock x:Name="DownloadStatusText"
+                                               FontSize="13"
+                                               TextWrapping="Wrap" />
+                                    <TextBlock x:Name="DownloadProgressText"
+                                               Classes="browserSecondary"
+                                               TextTrimming="CharacterEllipsis"
+                                               IsVisible="False" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="2" VerticalAlignment="Center" Orientation="Horizontal" Spacing="4">
+                                    <Button x:Name="ConfirmPageDownloadButton"
+                                            usage:UsageTracking.Feature="WebBrowser.ConfirmPageDownload"
+                                            AutomationProperties.Name="{x:Static lang:Strings.WebDownloadMedia}"
+                                            Classes="browserIcon"
+                                            Click="OnConfirmPageDownloadClick"
+                                            IsVisible="False"
+                                            ToolTip.Tip="{x:Static lang:Strings.WebDownloadMedia}">
+                                        <icons:FluentIcon FontSize="16" Icon="ArrowDownload" />
+                                    </Button>
+                                    <Panel>
+                                        <Button x:Name="DownloadCancelButton"
+                                                usage:UsageTracking.Feature="WebBrowser.CancelDownload"
+                                                AutomationProperties.Name="{x:Static lang:Strings.Cancel}"
+                                                Classes="browserIcon"
+                                                Click="OnCancelDownloadClick"
+                                                IsVisible="False"
+                                                ToolTip.Tip="{x:Static lang:Strings.Cancel}">
+                                            <icons:FluentIcon FontSize="16" Icon="Dismiss" />
+                                        </Button>
+                                        <Button x:Name="DismissDownloadStatusButton"
+                                                usage:UsageTracking.Feature="WebBrowser.DismissDownloadStatus"
+                                                AutomationProperties.Name="{x:Static lang:Strings.Close}"
+                                                Classes="browserIcon"
+                                                Click="OnDismissDownloadStatusClick"
+                                                ToolTip.Tip="{x:Static lang:Strings.Close}">
+                                            <icons:FluentIcon FontSize="16" Icon="Dismiss" />
+                                        </Button>
+                                    </Panel>
+                                </StackPanel>
+                                <ProgressBar x:Name="DownloadProgressBar"
+                                             Grid.Row="1"
+                                             Grid.ColumnSpan="3"
+                                             Height="3"
+                                             IsVisible="False"
+                                             Maximum="100"
+                                             Minimum="0" />
+                            </Grid>
+                        </Border>
+                    </Grid>
+                    <Border x:Name="FindPanel"
+                            Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                            BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10"
+                            IsVisible="False">
+                        <Grid RowDefinitions="Auto,Auto">
+                            <Grid Margin="8"
+                                  ColumnDefinitions="*,Auto,Auto,Auto"
+                                  ColumnSpacing="4">
+                                <TextBox x:Name="FindTextBox"
+                                         MinWidth="60"
+                                         VerticalContentAlignment="Center"
+                                         controls:TextBoxAttachment.EnterDownBehavior="None"
+                                         CornerRadius="8"
+                                         KeyDown="OnFindKeyDown"
+                                         PlaceholderText="{x:Static lang:Strings.BrowserFind}"
+                                         TextChanged="OnFindTextChanged">
+                                    <TextBox.InnerLeftContent>
+                                        <icons:FluentIcon Margin="8,0,4,0"
+                                                          VerticalAlignment="Center"
+                                                          FontSize="16"
+                                                          Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                          Icon="Search" />
+                                    </TextBox.InnerLeftContent>
+                                    <TextBox.InnerRightContent>
+                                        <Border Margin="4,0,6,0"
+                                                Padding="5,2"
+                                                VerticalAlignment="Center"
+                                                Background="{DynamicResource SubtleFillColorSecondaryBrush}"
+                                                CornerRadius="5"
+                                                IsVisible="{Binding #FindCountText.Text, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                                            <TextBlock x:Name="FindCountText"
+                                                       MaxWidth="64"
+                                                       FontSize="11"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       ToolTip.Tip="{Binding #FindCountText.Text}" />
+                                        </Border>
+                                    </TextBox.InnerRightContent>
+                                </TextBox>
+                                <Button x:Name="FindPreviousButton"
+                                        Grid.Column="1"
+                                        usage:UsageTracking.Feature="WebBrowser.FindPrevious"
+                                        AutomationProperties.Name="{x:Static lang:Strings.BrowserFindPrevious}"
+                                        Classes="browserIcon"
+                                        Click="OnFindPreviousClick"
+                                        IsEnabled="False"
+                                        ToolTip.Tip="{x:Static lang:Strings.BrowserFindPrevious}">
+                                    <icons:FluentIcon FontSize="16" Icon="ChevronUp" />
+                                </Button>
+                                <Button x:Name="FindNextButton"
+                                        Grid.Column="2"
+                                        usage:UsageTracking.Feature="WebBrowser.FindNext"
+                                        AutomationProperties.Name="{x:Static lang:Strings.BrowserFindNext}"
+                                        Classes="browserIcon"
+                                        Click="OnFindNextClick"
+                                        IsEnabled="False"
+                                        ToolTip.Tip="{x:Static lang:Strings.BrowserFindNext}">
+                                    <icons:FluentIcon FontSize="16" Icon="ChevronDown" />
+                                </Button>
+                                <Button x:Name="CloseFindButton"
+                                        Grid.Column="3"
+                                        usage:UsageTracking.Feature="WebBrowser.CloseFind"
+                                        AutomationProperties.Name="{x:Static lang:Strings.Close}"
+                                        Classes="browserIcon"
+                                        Click="OnCloseFindClick"
+                                        ToolTip.Tip="{x:Static lang:Strings.Close}">
+                                    <icons:FluentIcon FontSize="16" Icon="Dismiss" />
+                                </Button>
+                            </Grid>
+                            <TextBlock x:Name="FindStatusText"
+                                       Grid.Row="1"
+                                       Margin="12,0,12,8"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource SystemFillColorCautionBrush}"
+                                       IsVisible="False"
+                                       TextWrapping="Wrap" />
+                        </Grid>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+        </Popup>
+        <Popup x:Name="DownloadOptionsPopup"
+               Opened="OnDownloadOptionsPopupOpened"
+               Closed="OnDownloadOptionsPopupClosed"
+               IsLightDismissEnabled="True"
+               Placement="Bottom"
+               PlacementTarget="{Binding #AddressBar}"
+               ShouldUseOverlayLayer="False"
+               VerticalOffset="4"
+               WindowManagerAddShadowHint="True">
+            <Border x:Name="DownloadOptionsCard"
+                    Margin="8,4,8,8"
+                    RenderTransformOrigin="50%,50%"
+                    Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="12"
+                    Focusable="True"
+                    KeyDown="OnDownloadOptionsKeyDown">
+                <ContentControl x:Name="DownloadOptionsContent"
+                                HorizontalContentAlignment="Stretch"
+                                VerticalContentAlignment="Stretch" />
+            </Border>
+        </Popup>
+
+        <Grid Grid.Row="1">
+            <Grid x:Name="BrowserSurface">
+                <ContentControl x:Name="WebViewHost"
+                                ext:ContextCommandInput.IsTextInput="True"
+                                IsVisible="{Binding HasWebAddress.Value}"
+                                HorizontalContentAlignment="Stretch"
+                                VerticalContentAlignment="Stretch" />
+                <ScrollViewer x:Name="BlankPagePanel"
+                              HorizontalContentAlignment="Stretch"
+                              HorizontalScrollBarVisibility="Disabled"
+                              IsVisible="{Binding !HasWebAddress.Value}">
+                    <StackPanel x:Name="BlankPageContent"
+                                MaxWidth="520"
+                                Margin="24"
+                                VerticalAlignment="Center"
+                                Spacing="16">
+                        <controls:EmptyState x:Name="BrowserEmptyState"
+                                             Title="{x:Static lang:Strings.WebBrowser}"
+                                             Margin="8,24"
+                                             Description="{x:Static lang:Strings.BrowserStartDescription}">
+                            <controls:EmptyState.Icon>
+                                <icons:FluentIcon Icon="Globe" />
+                            </controls:EmptyState.Icon>
+                            <StackPanel HorizontalAlignment="Center"
+                                        Orientation="Horizontal"
+                                        Spacing="8">
+                                <Button x:Name="StartBrowsingButton"
+                                        usage:UsageTracking.Feature="WebBrowser.StartSearch"
+                                        AutomationProperties.Name="{x:Static lang:Strings.BrowserStartSearch}"
+                                        Click="OnStartSearchClick">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <icons:FluentIcon VerticalAlignment="Center"
+                                                          FontSize="16"
+                                                          Icon="Search" />
+                                        <TextBlock Text="{x:Static lang:Strings.BrowserStartSearch}" />
+                                    </StackPanel>
+                                </Button>
+                                <Button x:Name="AddBookmarkButton"
+                                        Padding="6"
+                                        VerticalAlignment="Center"
+                                        usage:UsageTracking.Feature="WebBrowser.ShowBookmarkEditor"
+                                        AutomationProperties.Name="{x:Static lang:Strings.BrowserAddBookmark}"
+                                        Click="OnShowBookmarkEditorClick"
+                                        Theme="{StaticResource TransparentButton}"
+                                        ToolTip.Tip="{x:Static lang:Strings.BrowserAddBookmark}">
+                                    <icons:FluentIcon FontSize="16" Icon="Add" />
+                                </Button>
+                            </StackPanel>
+                        </controls:EmptyState>
+                        <StackPanel x:Name="BookmarkListPanel"
+                                    IsVisible="False"
+                                    Spacing="8">
+                            <ItemsControl x:Name="BookmarkItems"
+                                          AutomationProperties.Name="{x:Static lang:Strings.BrowserBookmarks}"
+                                          ItemsSource="{Binding Bookmarks}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="browser:BrowserBookmark">
+                                        <Border Margin="0,0,0,8"
+                                                BorderThickness="1"
+                                                Classes="bookmarkCard"
+                                                CornerRadius="12">
+                                            <Grid ColumnDefinitions="*,Auto">
+                                                <Button Padding="12"
+                                                        HorizontalAlignment="Stretch"
+                                                        HorizontalContentAlignment="Stretch"
+                                                        usage:UsageTracking.Feature="WebBrowser.OpenBookmark"
+                                                        AutomationProperties.Name="{Binding Title}"
+                                                        Classes="openBookmark"
+                                                        Click="OnOpenBookmarkClick"
+                                                        CornerRadius="11"
+                                                        Tag="{Binding}"
+                                                        Theme="{StaticResource TransparentButton}"
+                                                        ToolTip.Tip="{Binding Url}">
+                                                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12">
+                                                        <Border Width="40"
+                                                                Height="40"
+                                                                Background="{DynamicResource SubtleFillColorSecondaryBrush}"
+                                                                CornerRadius="12">
+                                                            <Panel>
+                                                                <TextBlock HorizontalAlignment="Center"
+                                                                           VerticalAlignment="Center"
+                                                                           FontSize="18"
+                                                                           FontWeight="SemiBold"
+                                                                           Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}"
+                                                                           IsVisible="{Binding #BookmarkIcon.Source, Converter={x:Static ObjectConverters.IsNull}}"
+                                                                           Text="{Binding Initial}" />
+                                                                <views:BrowserBookmarkIcon x:Name="BookmarkIcon"
+                                                                                           Width="24"
+                                                                                           Height="24"
+                                                                                           HorizontalAlignment="Center"
+                                                                                           VerticalAlignment="Center"
+                                                                                           Loader="{Binding $parent[views:WebBrowserTabView].FaviconLoader}"
+                                                                                           PageUrl="{Binding Url}" />
+                                                            </Panel>
+                                                        </Border>
+                                                        <StackPanel Grid.Column="1"
+                                                                    VerticalAlignment="Center"
+                                                                    Spacing="4">
+                                                            <TextBlock FontSize="14"
+                                                                       FontWeight="SemiBold"
+                                                                       Text="{Binding Title}"
+                                                                       TextTrimming="CharacterEllipsis" />
+                                                            <TextBlock FontSize="12"
+                                                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                                       Text="{Binding Host}"
+                                                                       TextTrimming="CharacterEllipsis" />
+                                                        </StackPanel>
+                                                    </Grid>
+                                                </Button>
+                                                <Button Grid.Column="1"
+                                                        Width="32"
+                                                        Height="32"
+                                                        Margin="0,0,8,0"
+                                                        Padding="8"
+                                                        VerticalAlignment="Center"
+                                                        usage:UsageTracking.Feature="WebBrowser.RemoveBookmark"
+                                                        AutomationProperties.Name="{x:Static lang:Strings.Delete}"
+                                                        Classes="removeBookmark"
+                                                        Click="OnRemoveBookmarkClick"
+                                                        CornerRadius="8"
+                                                        Tag="{Binding}"
+                                                        Theme="{StaticResource TransparentButton}"
+                                                        ToolTip.Tip="{x:Static lang:Strings.Delete}">
+                                                    <icons:FluentIcon FontSize="14" Icon="Dismiss" />
+                                                </Button>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <Button x:Name="AddAnotherBookmarkButton"
+                                    Width="36"
+                                    Height="36"
+                                    Padding="9"
+                                    HorizontalAlignment="Center"
+                                    usage:UsageTracking.Feature="WebBrowser.ShowBookmarkEditor"
+                                    AutomationProperties.Name="{x:Static lang:Strings.BrowserAddBookmark}"
+                                    Click="OnShowBookmarkEditorClick"
+                                    CornerRadius="10"
+                                    Theme="{StaticResource TransparentButton}"
+                                    ToolTip.Tip="{x:Static lang:Strings.BrowserAddBookmark}">
+                                <icons:FluentIcon FontSize="18" Icon="Add" />
+                            </Button>
+                        </StackPanel>
+                        <Border x:Name="BookmarkEditor"
+                                Padding="20"
+                                Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                CornerRadius="12"
+                                IsVisible="False">
+                            <StackPanel Spacing="16">
+                                <TextBlock FontSize="16"
+                                           FontWeight="SemiBold"
+                                           Text="{x:Static lang:Strings.BrowserAddBookmark}" />
+                                <StackPanel Spacing="6">
+                                    <TextBlock FontSize="12"
+                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                               Text="URL" />
+                                    <TextBox x:Name="BookmarkUrlInput"
+                                             AutomationProperties.Name="URL"
+                                             PlaceholderText="https://example.com" />
+                                </StackPanel>
+                                <StackPanel Spacing="6">
+                                    <TextBlock FontSize="12"
+                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                               Text="{x:Static lang:Strings.Name}" />
+                                    <TextBox x:Name="BookmarkNameInput"
+                                             AutomationProperties.Name="{x:Static lang:Strings.Name}"
+                                             PlaceholderText="{x:Static lang:Strings.Name}" />
+                                </StackPanel>
+                                <TextBlock x:Name="BookmarkEditorError"
+                                           Foreground="{DynamicResource SystemFillColorCriticalBrush}"
+                                           IsVisible="False"
+                                           TextWrapping="Wrap" />
+                                <StackPanel HorizontalAlignment="Right"
+                                            Orientation="Horizontal"
+                                            Spacing="8">
+                                    <Button x:Name="CancelBookmarkButton"
+                                            usage:UsageTracking.Feature="WebBrowser.CancelBookmarkEditor"
+                                            Click="OnCancelBookmarkEditorClick"
+                                            Content="{x:Static lang:Strings.Cancel}" />
+                                    <Button x:Name="SaveBookmarkButton"
+                                            usage:UsageTracking.Feature="WebBrowser.SaveBookmark"
+                                            Classes="accent"
+                                            Click="OnSaveBookmarkClick"
+                                            Content="{x:Static lang:Strings.Add}" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </Grid>
+            <Grid x:Name="ToolPanel"
+                  Background="Transparent"
+                  IsVisible="False"
+                  RowDefinitions="Auto,*">
+                <controls:ToolTabBar x:Name="ToolPanelHeader">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock x:Name="ToolPanelTitle"
+                                   Theme="{StaticResource ToolTabBarTitleTextBlockTheme}" />
+                        <Button x:Name="CloseBrowserPanelButton"
+                                Grid.Column="1"
+                                usage:UsageTracking.Feature="WebBrowser.CloseBrowserPanel"
+                                AutomationProperties.Name="{x:Static lang:Strings.Close}"
+                                Click="OnCloseBrowserPanelClick"
+                                Theme="{StaticResource ToolTabBarIconButtonTheme}"
+                                ToolTip.Tip="{x:Static lang:Strings.Close}">
+                            <icons:FluentIcon FontSize="16" Icon="Dismiss" />
+                        </Button>
+                    </Grid>
+                </controls:ToolTabBar>
+                <ContentControl x:Name="ToolPanelContent"
+                                Grid.Row="1"
+                                HorizontalContentAlignment="Stretch"
+                                VerticalContentAlignment="Stretch" />
+            </Grid>
+        </Grid>
+    </Grid>
+</UserControl>

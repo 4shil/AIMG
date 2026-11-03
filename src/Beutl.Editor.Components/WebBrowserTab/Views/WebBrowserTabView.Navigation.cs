@@ -264,3 +264,270 @@ internal partial class WebBrowserTabView
         try
         {
             result = NormalizePageTitle(await query(webView));
+        }
+        catch
+        {
+            return;
+        }
+
+        try
+        {
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (!_disposed && revision == _pageRevision && ReferenceEquals(_webView, webView) && isCurrent())
+                {
+                    apply(result);
+                }
+            });
+        }
+        catch
+        {
+            // The dispatcher can be shutting down while a tab is being closed.
+        }
+    }
+
+    internal static string? NormalizePageTitle(string? result)
+    {
+        if (string.IsNullOrWhiteSpace(result))
+        {
+            return null;
+        }
+
+        string title = result.Trim();
+        if (title.StartsWith('"') && title.EndsWith('"'))
+        {
+            try
+            {
+                return JsonSerializer.Deserialize<string>(title)?.Trim();
+            }
+            catch (JsonException)
+            {
+                // Non-JSON WebKit titles can legitimately start and end with quotation marks.
+            }
+        }
+
+        return title;
+    }
+
+    // The WebKit hook reports the request immediately before the adapter opens the window.
+    internal void OnNativeNewWindowRequested(Uri request, string? referrer)
+    {
+        if (!_disposed) _nativeNewWindow = (request, Uri.TryCreate(referrer, UriKind.Absolute, out Uri? uri) ? uri : null);
+    }
+
+    // A page's window.open() opens a tab as a link with target="_blank" does. WebView2 raises NewWindowRequested for
+    // both, while WKWebView and WebKitGTK ask only their own delegates for it, so the handlers report it here.
+    internal void OnNativeWindowOpenRequested(Uri request)
+    {
+        if (!_disposed && _webView is { } webView)
+            OnNewWindowRequested(webView, new WebViewNewWindowRequestedEventArgs { Request = request });
+    }
+
+    internal void OnNewWindowRequested(object? sender, WebViewNewWindowRequestedEventArgs e)
+    {
+        // WebView2 delivers the window name only to its native handler, after Avalonia's callback.
+        if (_nativeBrowserHandler is WindowsBrowserDownloadHandler { HandlesNewWindows: true }) return;
+        (Uri Request, Uri? Referrer)? native = _nativeNewWindow;
+        _nativeNewWindow = null;
+        if (e.Request is { } request)
+            e.Handled = OpenWindow(request, native is { } report && report.Request == request ? report.Referrer : null);
+    }
+
+    private bool OpenWindow(Uri request, Uri? page, BrowserReferrerPolicy? reportedPolicy = null)
+    {
+        if (request != WebBrowserTabViewModel.BlankPage && !BrowserMediaDownload.IsHttpUri(request)) return true;
+        // WebKit only reports the header for the first hop. A same-origin hop grants no permission for a cross-origin redirect.
+        BrowserReferrerPolicy policy = reportedPolicy ?? (page != null && BrowserMediaDownload.IsSameOrigin(page, request)
+            ? BrowserReferrerPolicy.SameOrigin : BrowserReferrerPolicy.Origin);
+        Uri? referrer = BrowserMediaDownload.NormalizeReferrer(page, request, policy);
+        if (BrowserMediaDownload.IsMediaLink(request))
+        {
+            QueuePageDownloadRequest(request, null, referrer == null ? BrowserReferrerPolicy.NoReferrer : policy, referrer: referrer);
+            return true;
+        }
+        return _viewModel?.TryOpenNewTab(request, referrer) == true;
+    }
+
+    // Ad blocking holds a new tab's first navigation until its rules are in place.
+    private void ResumeNavigation(NativeWebView webView, Uri uri)
+    {
+        // The adapter will resume the latest address entered while it was starting.
+        if (_pendingAdapterAddress != null) return;
+        if (_openerNavigation?.Uri == uri)
+        {
+            _openerNavigationIssued = false;
+            NavigateFromOpener(webView);
+        }
+        else
+        {
+            webView.Source = uri;
+        }
+    }
+
+    // Ad blocking on Windows matches each request against its page, and NativeWebView names a page only once it has
+    // loaded. Until the page this tab was opened for has loaded, its requests belong to that page.
+    internal Uri AdBlockPage(NativeWebView webView) => _openerNavigation?.Uri ?? webView.Source;
+
+    private void NavigateFromOpener(NativeWebView webView)
+    {
+        if (_disposed || _openerNavigation is not { } navigation || _openerNavigationIssued) return;
+        _openerNavigationIssued = true;
+        // The tab starts over from its blank document, which belongs to the opener until the page commits again.
+        _openerPageCommitted = false;
+        if (!_navigateWithReferrer(webView, navigation.Uri, navigation.Referrer)) webView.Navigate(navigation.Uri);
+    }
+
+    // NativeWebView navigates without request headers, so the referrer goes through the web view's own API.
+    private bool NavigateWithReferrer(NativeWebView webView, Uri uri, Uri referrer)
+    {
+        string value = BrowserMediaDownload.FormatReferrerHeader(referrer);
+        IPlatformHandle? handle = webView.TryGetPlatformHandle();
+        return handle switch
+        {
+            // WebView2 answers later; a refusal then navigates without the referrer, unless the tab has moved on.
+            IWindowsWebView2PlatformHandle windows when OperatingSystem.IsWindows() => WindowsReferrerNavigation.TryNavigate(windows, uri, value,
+                () =>
+                {
+                    if (!_disposed && ReferenceEquals(_webView, webView) && _openerNavigation?.Uri == uri && !_openerPageCommitted)
+                        webView.Navigate(uri);
+                }),
+            IAppleWKWebViewPlatformHandle apple when OperatingSystem.IsMacOS() => MacOSReferrerNavigation.TryNavigate(apple, uri, value),
+            _ when OperatingSystem.IsLinux() && LinuxWebKit.TryGetWebView(handle, out nint linux, out bool wpe)
+                => LinuxReferrerNavigation.TryNavigate(linux, wpe, uri, value),
+            _ => false
+        };
+    }
+
+    private void OnBackClick(object? sender, RoutedEventArgs e)
+    {
+        if (_webView != null) NavigateHistory(_webView.GoBack);
+    }
+
+    private void OnForwardClick(object? sender, RoutedEventArgs e)
+    {
+        if (_webView != null) NavigateHistory(_webView.GoForward);
+    }
+
+    private void NavigateHistory(Func<bool> navigate)
+    {
+        CloseBrowserPanel();
+        if (OperatingSystem.IsMacOS() && _nativeBrowserHandler is MacOSBrowserDownloadHandler mac)
+        {
+            if (mac.NavigateHistory(navigate)) _openerNavigation = null;
+        }
+        else if (OperatingSystem.IsWindows() && _nativeBrowserHandler is WindowsBrowserDownloadHandler { HandlesNavigation: true } windows)
+        {
+            if (windows.NavigateHistory(navigate)) _openerNavigation = null;
+        }
+        else if (StartNativePageNavigation(navigate))
+        {
+            _viewModel?.BeginNavigation(_viewModel.CurrentUri);
+        }
+        UpdateHistoryState();
+    }
+
+    private void OnRefreshClick(object? sender, RoutedEventArgs e)
+    {
+        CloseBrowserPanel();
+        if (_webView != null && StartNativePageNavigation(_webView.Refresh)) _viewModel?.BeginNavigation(_viewModel.CurrentUri);
+    }
+
+    private bool StartNativePageNavigation(Func<bool> navigate)
+    {
+        bool wasPending = _pageDownloadNavigationPending;
+        bool wasIntercepted = _mediaNavigationIntercepted;
+        InvalidatePageDownloadRequests(navigationStarted: true);
+        bool started = navigate();
+        if (!started)
+        {
+            _pageDownloadNavigationPending = wasPending;
+            _mediaNavigationIntercepted = wasIntercepted;
+        }
+        else
+        {
+            _openerNavigation = null;
+        }
+        return started;
+    }
+
+    private void OnStopClick(object? sender, RoutedEventArgs e)
+    {
+        if (_webView is not { } webView || _viewModel is not { } viewModel) return;
+
+        // WebView2 can complete the canceled navigation inside Stop. Mark the stop before the call
+        // so that completion does not show the cancellation as a page failure.
+        viewModel.PrepareNavigationStop();
+        if (webView.Stop() != true)
+        {
+            viewModel.CancelNavigationStop();
+            return;
+        }
+
+        OnNavigationStopped();
+    }
+
+    internal void OnNavigationStopped()
+    {
+        _viewModel?.EndLoading();
+        SettleAbortedPageNavigation();
+    }
+
+    private void OnNewTabClick(object? sender, RoutedEventArgs e)
+    {
+        _viewModel?.TryOpenNewTab(WebBrowserTabViewModel.BlankPage);
+    }
+
+    internal void NavigateFromAddress()
+    {
+        EnsureWebView();
+        if (_webView == null) return;
+        if (_viewModel?.TryCreateNavigationUri(out Uri uri) == true)
+        {
+            Beutl.Editor.Services.UsageTelemetry.Current?.Record("tool.command", "WebBrowser", "Navigate");
+            CloseBrowserPanel();
+            // A typed address has no referrer, and the tab leaves the page that opened it.
+            _openerNavigation = null;
+            if (BrowserMediaDownload.IsMediaLink(uri))
+            {
+                // Downloading does not replace the page hosted by the WebView.
+                _viewModel.Address.Value = WebBrowserTabViewModel.FormatAddress(_viewModel.CurrentUri);
+                _ = DownloadMediaAsync(uri, null);
+                return;
+            }
+            InvalidatePageDownloadRequests(navigationStarted: true);
+            _viewModel.BeginNavigation(uri);
+            if (!HoldAdapterAddress(uri)) _webView.Navigate(uri);
+        }
+    }
+
+    private void UpdateHistoryState()
+    {
+        if (_viewModel == null || _webView == null)
+        {
+            return;
+        }
+
+        var (canGoBack, canGoForward) = ReadHistoryState(_webView, _viewModel);
+        _viewModel.UpdateHistoryState(canGoBack, canGoForward);
+    }
+
+    private (bool CanGoBack, bool CanGoForward) ReadHistoryState(NativeWebView webView, WebBrowserTabViewModel viewModel)
+    {
+        if (webView.TryGetPlatformHandle() is not IGtkWebViewPlatformHandle)
+            return (webView.CanGoBack, webView.CanGoForward);
+
+        // The next navigation can already be in a GTK policy decision waiting on the UI thread.
+        // Keep the current button state until a history read on GLib can complete.
+        _ = UpdateGtkHistoryStateAsync(webView, viewModel);
+        return (viewModel.CanGoBack.Value, viewModel.CanGoForward.Value);
+    }
+
+    private async Task UpdateGtkHistoryStateAsync(NativeWebView webView, WebBrowserTabViewModel viewModel)
+    {
+        int version = _nativeDownloadHandlerVersion, revision = _pageRevision;
+        bool canGoBack = false, canGoForward = false;
+        await LinuxWebKit.OnGlibAsync(() => (canGoBack, canGoForward) = (webView.CanGoBack, webView.CanGoForward));
+        if (version == _nativeDownloadHandlerVersion && revision == _pageRevision && ReferenceEquals(viewModel, _viewModel))
+            viewModel.UpdateHistoryState(canGoBack, canGoForward);
+    }
+}
