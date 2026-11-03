@@ -502,3 +502,508 @@ public sealed partial class ElementViewModel
 
     private IThumbnailsProvider? FindThumbnailsProvider()
     {
+        foreach (var child in Model.Objects)
+        {
+            if (child is IThumbnailsProvider provider)
+                return provider;
+        }
+
+        return null;
+    }
+
+    internal bool RequiresResampledRangePreview(bool startChanges)
+        => FindThumbnailsProvider() switch
+        {
+            Beutl.Graphics.SourceVideo video => video.RequiresResampledRangePreview(startChanges),
+            Beutl.Audio.SourceSound sound => sound.RequiresResampledRangePreview(startChanges),
+            _ => false
+        };
+
+    internal SlippableMedia.Target? FindResampledThumbnailTarget(IReadOnlyList<SlippableMedia.Target> targets, bool trim)
+    {
+        var provider = FindThumbnailsProvider();
+        bool resample = provider switch
+        {
+            Beutl.Graphics.SourceVideo video => trim ? video.RequiresResampledTrimPreview : video.RequiresResampledSlipPreview,
+            Beutl.Audio.SourceSound sound => trim ? sound.RequiresResampledTrimPreview : sound.RequiresResampledSlipPreview,
+            _ => false
+        };
+        return resample && provider is ITimeMappedSource source
+            ? targets.FirstOrDefault(t => ReferenceEquals(t.Offset, source.OffsetPosition))
+            : null;
+    }
+
+    // Slot geometry uses the row height, while the decoder uses a bucketed render height.
+    private int ThumbnailHeight => Math.Max(1, (int)Math.Round(Timeline.LayerRowHeight.Value));
+
+    private bool PreferProxyForThumbnails => Timeline.EditorContext.GetRequiredService<GlobalConfiguration>().EditorConfig.PreviewSourceMode.Value == PreviewSourceMode.PreferProxy;
+
+    private ProxyPreset PreferredProxyPresetForThumbnails => ProxyPresetDefinitions.FromConfigValue(
+        Timeline.EditorContext.GetRequiredService<GlobalConfiguration>().ProxyStoreConfig.DefaultPreset.Value);
+
+    private void OnProxyStoreChangedForThumbnails(ProxyStoreChangedEventArgs e)
+    {
+        // The reader's resolved proxy identity and version select the new cache entries.
+        if (_isDisposed || !PreferProxyForThumbnails || !AffectsProxyBadge(e.Kind))
+        {
+            return;
+        }
+
+        OnUIThreadIfRelevant(GetChangedSourceKey(e), UpdateThumbnailsAsync);
+    }
+
+    public void OnVisibleRangeChanged(int start, int end)
+    {
+        if (_isEditPreviewActive)
+        {
+            if (_currentThumbnailsProvider is Beutl.Graphics.SourceVideo)
+                QueueMediaPreview(start, end);
+            return;
+        }
+
+        _lastVisibleStart = start;
+        _lastVisibleEnd = end;
+        _visibleRangeSubject.OnNext((start, end));
+    }
+
+    public void OnWaveformVisibleRangeChanged(int start, int end)
+    {
+        if (_currentThumbnailsProvider is not Beutl.Audio.SourceSound)
+            return;
+
+        if (_isEditPreviewActive)
+            QueueMediaPreview(start, end);
+        else
+            _visibleRangeSubject.OnNext((start, end));
+    }
+
+    private async Task UpdatePreviewMediaAsync(int start, int end)
+    {
+        if (_isDisposed || !_timelineViewAttached || IsThumbnailsDisabled.Value || !IsThumbnailPreviewActive.Value)
+            return;
+
+        var provider = _currentThumbnailsProvider;
+        var (count, getMissing) = provider switch
+        {
+            Beutl.Graphics.SourceVideo => (VideoThumbnailCount.Value, GetMissingThumbnailIndices),
+            Beutl.Audio.SourceSound => (WaveformChunkCount.Value, GetMissingWaveformIndices),
+            _ => (0, null)
+        };
+        if (count <= 0)
+            return;
+
+        MediaPreviewMapping? mapping = _previewMapping;
+        MediaPreviewMapping parameters = mapping.GetValueOrDefault();
+        // A new drag can interrupt a refresh. Keep the old slot spacing and sample the current model inside it.
+        TimeRange layout = new(_previewInitialOffsetX.PixelToTime(Timeline.Options.Value.Scale), _previewLayoutDuration);
+        IReadOnlyList<int>? indices = _holdPreviewUntilThumbnailsRefresh || mapping.HasValue
+            ? CreateRangeIndices(_holdPreviewUntilThumbnailsRefresh ? start : Math.Max(0, start), end)
+            : getMissing?.Invoke(start, end);
+        if (indices is not { Count: > 0 })
+            return;
+
+        _decodingPreviewMapping = mapping;
+        _scrollThumbnailsCts = new CancellationTokenSource();
+        var ct = _scrollThumbnailsCts.Token;
+
+        try
+        {
+            var decoders = ExtensionGuard.FindService<DecoderRegistry>(Timeline.EditorContext);
+            if (provider is Beutl.Graphics.SourceVideo video)
+            {
+                int height = ThumbnailHeight;
+                var stream = video.GetPreviewThumbnailLeasesAsync(
+                    Timeline.EditorContext.GetRequiredService<FontManager>(),
+                    count, height, indices, _thumbnailCacheService, ct, PreferProxyForThumbnails,
+                    PreferredProxyPresetForThumbnails, decoders, parameters.SourceOffsetDelta, layout,
+                    parameters.StartDelta, parameters.DurationDelta);
+                await PublishBatchesAsync(stream, 4, ct, batch =>
+                {
+                    if (PrepareToPublish())
+                        PublishVideoBatch(batch);
+                }, static item => item.Thumbnail?.Dispose());
+            }
+            else if (provider is Beutl.Audio.SourceSound sound)
+            {
+                var stream = sound.GetPreviewWaveformChunksAsync(count, MaxWaveformSamplesPerChunk, indices,
+                    ct, decoders, parameters.SourceOffsetDelta, layout, parameters.StartDelta, parameters.DurationDelta);
+                await PublishBatchesAsync(stream, 32, ct, batch =>
+                {
+                    if (PrepareToPublish())
+                        WaveformBatchReady?.Invoke(batch);
+                });
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to update media preview.");
+        }
+        finally
+        {
+            ReleaseIfCurrent(ref _scrollThumbnailsCts, ct);
+        }
+
+        bool PrepareToPublish()
+        {
+            if (ct.IsCancellationRequested) return false;
+
+            if (_displayedPreviewMapping != mapping)
+            {
+                ClearDisplayedPreview();
+                _displayedPreviewMapping = mapping;
+            }
+
+            return true;
+        }
+    }
+
+    private static List<int> CreateRangeIndices(int start, int end)
+    {
+        if (end < start)
+            return [];
+
+        var list = new List<int>(end - start + 1);
+        for (int i = start; i <= end; i++)
+            list.Add(i);
+        return list;
+    }
+
+    private async Task UpdateVisibleThumbnailsAsync(int start, int end)
+    {
+        if (!CanGenerateThumbnails || _isEditPreviewActive || _holdPreviewUntilThumbnailsRefresh || end < start)
+            return;
+        var provider = _currentThumbnailsProvider;
+        if (provider == null)
+            return;
+
+        int layoutVersion = Volatile.Read(ref _thumbnailLayoutVersion);
+        if (Volatile.Read(ref _thumbnailCountVersion) != layoutVersion)
+        {
+            if (_thumbnailsCts == null && Volatile.Read(ref _failedThumbnailLayoutVersion) == layoutVersion)
+                UpdateThumbnailsAsync();
+            return;
+        }
+
+        var (count, getMissing) = provider.ThumbnailsKind switch
+        {
+            Engine.ThumbnailsKind.Video => (VideoThumbnailCount.Value, GetMissingThumbnailIndices),
+            Engine.ThumbnailsKind.Audio when provider is Beutl.Audio.SourceSound => (WaveformChunkCount.Value, GetMissingWaveformIndices),
+            _ => (0, null)
+        };
+        start = Math.Max(start, 0);
+        end = Math.Min(end, count - 1);
+        if (end < start)
+            return;
+
+        var missing = getMissing?.Invoke(start, end);
+        if (missing is not { Count: > 0 })
+            return;
+
+        if (_loadingMediaSlots is { } pending
+            && (pending.Token == _thumbnailsCts?.Token || pending.Token == _scrollThumbnailsCts?.Token)
+            && missing.All(pending.Indices.Contains))
+            return;
+
+        CancelThumbnailsLoading();
+        CancelScrollThumbnailsLoading();
+        _scrollThumbnailsCts = new CancellationTokenSource();
+        var ct = _scrollThumbnailsCts.Token;
+        _loadingMediaSlots = (ct, missing.ToHashSet());
+
+        try
+        {
+            if (provider.ThumbnailsKind == Engine.ThumbnailsKind.Video)
+                await StreamVideoThumbnailsAsync(provider, (int)GetEffectiveThumbnailWidth(), layoutVersion, ct, missing);
+            else
+                await StreamWaveformAsync(provider, count, layoutVersion, ct, missing);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to update visible thumbnails.");
+        }
+        finally
+        {
+            ForgetLoadingSlots(ct);
+            ReleaseIfCurrent(ref _scrollThumbnailsCts, ct);
+        }
+    }
+
+    private async Task UpdateVideoThumbnailsAsync(IThumbnailsProvider provider, CancellationToken ct)
+    {
+        int layoutVersion = Volatile.Read(ref _thumbnailLayoutVersion);
+        Volatile.Write(ref _failedThumbnailLayoutVersion, -1);
+        CancelScrollThumbnailsLoading();
+        try
+        {
+            await StreamVideoThumbnailsAsync(provider, (int)GetEffectiveThumbnailWidth(), layoutVersion, ct);
+        }
+        finally
+        {
+            ForgetLoadingSlots(ct);
+            if (!ct.IsCancellationRequested
+                && Volatile.Read(ref _thumbnailCountVersion) != layoutVersion
+                && Volatile.Read(ref _thumbnailLayoutVersion) == layoutVersion)
+            {
+                Volatile.Write(ref _failedThumbnailLayoutVersion, layoutVersion);
+            }
+        }
+    }
+
+    private async Task StreamVideoThumbnailsAsync(IThumbnailsProvider provider, int width, int layoutVersion,
+        CancellationToken ct, IReadOnlyList<int>? missing = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        var fonts = Timeline.EditorContext.GetRequiredService<FontManager>();
+        var decoders = ExtensionGuard.FindService<DecoderRegistry>(Timeline.EditorContext);
+        int height = ThumbnailHeight;
+        bool replace = missing == null;
+        int newCount = 0;
+        (int Start, int End)? legacyRange = null;
+        if (provider is not Beutl.Graphics.SourceVideo && missing == null)
+        {
+            bool currentLayout = _thumbnailCountVersion == _thumbnailLayoutVersion;
+            legacyRange = currentLayout && _lastVisibleStart >= 0 && _lastVisibleEnd >= _lastVisibleStart
+                ? (_lastVisibleStart, _lastVisibleEnd)
+                : (0, -1);
+        }
+
+        var stream = provider is Beutl.Graphics.SourceVideo video
+            ? video.GetVisibleThumbnailLeasesAsync(fonts, width, height, _thumbnailCacheService, ct,
+                PreferProxyForThumbnails, PreferredProxyPresetForThumbnails, decoders, SelectIndicesAsync)
+            : GetLegacyVideoThumbnailsAsync(provider, fonts, decoders, width, height, missing, legacyRange, ct);
+
+        await PublishBatchesAsync(stream, 4, ct, batch =>
+        {
+            if (!CanPublish(layoutVersion, ct))
+                return;
+
+            ApplyLayout(batch[0].Count);
+            PublishVideoBatch(batch);
+            MarkLoadedSlots(ct, batch, static item => item.Index);
+        }, static item => item.Thumbnail?.Dispose());
+
+        if (CanPublish(layoutVersion, ct))
+            ApplyLayout(newCount);
+
+        void ApplyLayout(int count)
+        {
+            if (!replace)
+                return;
+            replace = false;
+            if (legacyRange is { } range && count > 0)
+            {
+                int start = Math.Clamp(range.Start, 0, count - 1);
+                int end = range.End < 0 ? count - 1 : Math.Clamp(range.End, start, count - 1);
+                _loadingMediaSlots = (ct, CreateRangeIndices(start, end).ToHashSet());
+            }
+
+            ResetMediaPreviewVisuals();
+            ThumbnailsClear?.Invoke();
+            Volatile.Write(ref _thumbnailCountVersion, layoutVersion);
+            VideoThumbnailCount.Value = count;
+        }
+
+        async ValueTask<IReadOnlyList<int>> SelectIndicesAsync(int count)
+        {
+            if (missing != null)
+                return missing;
+
+            return await Dispatcher.UIThread.InvokeAsync<IReadOnlyList<int>>(() =>
+            {
+                if (!CanPublish(layoutVersion, ct))
+                    return [];
+
+                newCount = count;
+                var (start, end) = GetVisibleThumbnailRangeForLayout?.Invoke(count, width) ?? (0, -1);
+                var indices = CreateRangeIndices(start, end);
+                _loadingMediaSlots = (ct, indices.ToHashSet());
+                return indices;
+            });
+        }
+    }
+
+    private async IAsyncEnumerable<(int Index, int Count, Ref<Bitmap>? Thumbnail)> GetLegacyVideoThumbnailsAsync(
+        IThumbnailsProvider provider, FontManager fonts, DecoderRegistry? decoders, int width, int height,
+        IReadOnlyList<int>? indices, (int Start, int End)? initialRange, [EnumeratorCancellation] CancellationToken ct)
+    {
+        foreach (var (start, end) in GetRanges())
+        {
+            await foreach (var (index, count, thumbnail) in provider.GetThumbnailStripAsync(
+                               fonts, decoders!, width, height, _thumbnailCacheService, ct, start, end))
+                yield return (index, count, Ref<Bitmap>.Create(thumbnail));
+        }
+
+        IEnumerable<(int Start, int End)> GetRanges()
+        {
+            if (indices == null)
+            {
+                yield return initialRange ?? (0, -1);
+                yield break;
+            }
+
+            int start = indices[0];
+            int end = start;
+            for (int i = 1; i < indices.Count; i++)
+            {
+                if (indices[i] != end + 1)
+                {
+                    yield return (start, end);
+                    start = indices[i];
+                }
+                end = indices[i];
+            }
+            yield return (start, end);
+        }
+    }
+
+    private async Task UpdateAudioThumbnailsAsync(IThumbnailsProvider provider, CancellationToken ct)
+    {
+        double width = GetEffectiveThumbnailWidth();
+        int count = Math.Max(1, (int)width);
+        int layoutVersion = Volatile.Read(ref _thumbnailLayoutVersion);
+        CancelScrollThumbnailsLoading();
+
+        IReadOnlyList<int>? indices = null;
+        if (provider is Beutl.Audio.SourceSound)
+        {
+            var (start, end) = GetVisibleWaveformRangeForLayout?.Invoke(count, width) ?? (0, -1);
+            indices = CreateRangeIndices(start, end);
+            _loadingMediaSlots = (ct, indices.ToHashSet());
+        }
+
+        try
+        {
+            await StreamWaveformAsync(provider, count, layoutVersion, ct, indices, replace: true);
+        }
+        finally
+        {
+            ForgetLoadingSlots(ct);
+        }
+    }
+
+    private async Task StreamWaveformAsync(IThumbnailsProvider provider, int count,
+        int layoutVersion, CancellationToken ct, IReadOnlyList<int>? missing, bool replace = false)
+    {
+        var decoders = ExtensionGuard.FindService<DecoderRegistry>(Timeline.EditorContext);
+        var stream = provider is Beutl.Audio.SourceSound sound
+            ? sound.GetWaveformChunksAsync(count, MaxWaveformSamplesPerChunk, _thumbnailCacheService, missing, ct, decoders)
+            : provider.GetWaveformChunksAsync(decoders!, count, MaxWaveformSamplesPerChunk, _thumbnailCacheService, ct);
+        try
+        {
+            await PublishBatchesAsync(stream, 32, ct, batch =>
+            {
+                if (!CanPublish(layoutVersion, ct))
+                    return;
+                ApplyLayout();
+                WaveformBatchReady?.Invoke(batch);
+                MarkLoadedSlots(ct, batch, static chunk => chunk.Index);
+            });
+        }
+        finally
+        {
+            if (CanPublish(layoutVersion, ct))
+                ApplyLayout();
+        }
+
+        void ApplyLayout()
+        {
+            if (!replace)
+                return;
+            replace = false;
+            ResetMediaPreviewVisuals();
+            WaveformClear?.Invoke();
+            Volatile.Write(ref _thumbnailCountVersion, layoutVersion);
+            WaveformChunkCount.Value = count;
+        }
+    }
+
+    private bool CanPublish(int layoutVersion, CancellationToken ct)
+        => !ct.IsCancellationRequested && !_isEditPreviewActive && layoutVersion == Volatile.Read(ref _thumbnailLayoutVersion);
+
+    private void ForgetLoadingSlots(CancellationToken ct)
+    {
+        if (_loadingMediaSlots?.Token == ct)
+            _loadingMediaSlots = null;
+    }
+
+    private void MarkLoadedSlots<T>(CancellationToken ct, IReadOnlyList<T> batch, Func<T, int> index)
+    {
+        if (_loadingMediaSlots is { } loading && loading.Token == ct)
+        {
+            foreach (var item in batch)
+                loading.Indices.Remove(index(item));
+        }
+    }
+
+    private void PublishVideoBatch(IReadOnlyList<(int Index, int Count, Ref<Bitmap>? Thumbnail)> batch)
+    {
+        if (ThumbnailBatchReady == null)
+            return;
+
+        var images = new (int Index, WriteableBitmap? Thumbnail)[batch.Count];
+        try
+        {
+            for (int i = 0; i < batch.Count; i++)
+                images[i] = (batch[i].Index, batch[i].Thumbnail?.Value.ToAvaWriteableBitmap());
+        }
+        catch
+        {
+            foreach (var (_, thumbnail) in images)
+                thumbnail?.Dispose();
+            throw;
+        }
+
+        ThumbnailBatchReady?.Invoke(images);
+    }
+
+    private static async Task PublishBatchesAsync<T>(IAsyncEnumerable<T> source, int size, CancellationToken ct,
+        Action<IReadOnlyList<T>> publish, Action<T>? release = null)
+    {
+        var batch = new List<T>(size);
+        long lastPublished = Stopwatch.GetTimestamp();
+        try
+        {
+            await foreach (var item in source.ConfigureAwait(false))
+            {
+                batch.Add(item);
+                ct.ThrowIfCancellationRequested();
+                if (batch.Count == size || Stopwatch.GetElapsedTime(lastPublished).TotalMilliseconds >= 40)
+                    await PublishAsync().ConfigureAwait(false);
+            }
+
+            if (batch.Count > 0)
+                await PublishAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseBatch();
+        }
+
+        async Task PublishAsync()
+        {
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (!ct.IsCancellationRequested)
+                    publish(batch);
+            });
+            ReleaseBatch();
+            lastPublished = Stopwatch.GetTimestamp();
+        }
+
+        void ReleaseBatch()
+        {
+            if (release != null)
+            {
+                foreach (var item in batch)
+                    release(item);
+            }
+            batch.Clear();
+        }
+    }
+}

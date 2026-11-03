@@ -386,3 +386,391 @@ public sealed partial class ElementViewModel : IDisposable
 
     public ReactiveCommand FinishEditingAnimation { get; } = new();
 
+    public ReactiveCommand BringAnimationToTop { get; } = new();
+
+    public ReactiveCommand ChangeToOriginalDuration { get; } = new();
+
+    internal ReactiveCommand<string> FollowMarker { get; } = new();
+
+    internal ReactiveCommand FollowNearestBeat { get; } = new();
+
+    internal ReactiveCommand StopFollowing { get; } = new();
+
+    public ReactivePropertySlim<ThumbnailsKind> ThumbnailsKind { get; } = new(Engine.ThumbnailsKind.None);
+
+    public ReadOnlyReactivePropertySlim<bool> IsThumbnailsKindVideo { get; }
+
+    public ReadOnlyReactivePropertySlim<bool> IsThumbnailsKindAudio { get; }
+
+    public ReactivePropertySlim<bool> IsThumbnailsDisabled { get; } = new();
+
+    public ReactivePropertySlim<int> VideoThumbnailCount { get; } = new();
+
+    public ReactivePropertySlim<int> WaveformChunkCount { get; } = new();
+
+    public ReactivePropertySlim<double> ThumbnailContentWidth { get; } = new(double.NaN);
+
+    public ReactivePropertySlim<double> ThumbnailContentOffsetX { get; } = new(0d);
+
+    public ReactivePropertySlim<bool> IsThumbnailPreviewActive { get; } = new(false);
+
+    public ReactivePropertySlim<bool> ShowProxyIndicator { get; } = new();
+
+    public ReactivePropertySlim<ProxyState> ProxyIndicatorState { get; } = new(ProxyState.None);
+
+    public ReadOnlyReactivePropertySlim<IBrush> ProxyIndicatorBrush { get; }
+
+    public ReadOnlyReactivePropertySlim<string> ProxyIndicatorTooltip { get; }
+
+    internal event Action<IReadOnlyList<(int Index, WriteableBitmap? Thumbnail)>>? ThumbnailBatchReady;
+
+    public event Action? ThumbnailsClear;
+
+    internal event Action? MediaPreviewClear;
+
+    internal event Action? MediaPreviewCommitted;
+
+    internal event Action<IReadOnlyList<WaveformChunk>>? WaveformBatchReady;
+
+    public event Action? WaveformClear;
+
+    public IReadOnlyList<ElementViewModel> GetGroupOrSelectedElements()
+    {
+        return GetGroupOrSelectedModels()
+            .Select(Timeline.GetViewModelFor)
+            .OfType<ElementViewModel>()
+            .ToArray();
+    }
+
+    // The same clips, for what only reads them: a clip that is not on screen has no view model until it needs one.
+    internal Element[] GetGroupOrSelectedModels()
+        => DuplicateHelper.FindTargets(
+            Scene, Timeline.SelectedElements.Select(item => item.Model.Id.Value), Model.Id.Value);
+
+    // The elements a trim acts on. The bar of a group changes its own time alone, not that of what is in it.
+    internal Element[] GetLinkedOrSelectedModels()
+        => DuplicateHelper.FindWithGroupSiblings(
+            Scene, Timeline.SelectedElements.Select(item => item.Model.Id.Value), Model.Id.Value);
+
+    internal Element[] GetGroupOrSelectedModelsOrSelf()
+    {
+        Element[] models = GetGroupOrSelectedModels();
+        return models.Length == 0 ? [Model] : models;
+    }
+
+    internal Element[] GetEditableFollowTargets()
+    {
+        var selection = Timeline.EditorContext.GetRequiredService<IEditorSelection>().SelectedElements;
+        IEnumerable<Element> targets = selection.Contains(Model) ? selection : [Model];
+        return [.. targets.Where(element => ReferenceEquals(element.HierarchicalParent, Scene) && !Scene.IsElementLocked(element))];
+    }
+
+    internal sealed record FollowIndicatorContent(string Label, string Tooltip, bool IsMarker);
+
+    private static FollowIndicatorContent? CreateFollowIndicator(string? marker, double? beat, MediaTime offset)
+    {
+        if (marker is null && beat is null) return null;
+
+        CultureInfo culture = CultureInfo.CurrentCulture;
+        string signedOffset = offset.ToSeconds().ToString("+0.00;-0.00;+0.00", culture);
+        if (marker is not null)
+        {
+            string name = marker.Length == 0 ? Strings.MarkerSearch_Unnamed : marker;
+            return new(name, string.Format(culture, Strings.FollowsMarkerTooltip, name, signedOffset), IsMarker: true);
+        }
+
+        string beatLabel = beat!.Value.ToString("0.########", culture);
+        return new($"♩ {beatLabel}", string.Format(culture, Strings.FollowsBeatTooltip, beatLabel, signedOffset), IsMarker: false);
+    }
+
+    public bool CanGroupSelectedElements()
+    {
+        HashSet<Guid> ids = GetEditableSelectedIdsOrSelf();
+        // SetEquals copies ids into a new set for every group; compare the sizes first instead.
+        return ids.Count >= 2 && !Scene.Groups.Any(x => x.Count == ids.Count && x.All(ids.Contains));
+    }
+
+    public bool CanUngroupSelectedElements()
+    {
+        HashSet<Guid> ids = GetEditableSelectedIdsOrSelf();
+        return ids.Any(id => Scene.FindGroup(id) is not null);
+    }
+
+    public void Dispose()
+    {
+        _isDisposed = true;
+
+        if (_currentThumbnailsProvider != null && _thumbnailsInvalidatedHandler != null)
+        {
+            _currentThumbnailsProvider.ThumbnailsInvalidated -= _thumbnailsInvalidatedHandler;
+        }
+        _thumbnailsInvalidatedSubject.Dispose();
+        _elementEditedSubject.Dispose();
+        _visibleRangeSubject.Dispose();
+        _previewTimer?.Stop();
+        CancelThumbnailsLoading();
+        CancelScrollThumbnailsLoading();
+
+        _disposables.Dispose();
+        LayerHeader.Dispose();
+        Scope.Dispose();
+
+        ThumbnailsKind.Dispose();
+        VideoThumbnailCount.Dispose();
+        WaveformChunkCount.Dispose();
+        ThumbnailContentWidth.Dispose();
+        ThumbnailContentOffsetX.Dispose();
+        IsThumbnailPreviewActive.Dispose();
+        ShowProxyIndicator.Dispose();
+        ProxyIndicatorState.Dispose();
+        KeyFrameMarkTimes.Dispose();
+
+        LayerHeader.Value = null!;
+        AnimationRequested = (_, _) => Task.CompletedTask;
+        GetClickedTime = null;
+        GetMissingThumbnailIndices = null;
+        GetMissingWaveformIndices = null;
+        GetVisibleThumbnailRange = null;
+        GetVisibleWaveformRange = null;
+        GetVisibleThumbnailRangeForLayout = null;
+        GetVisibleWaveformRangeForLayout = null;
+        GetMediaViewportWidth = null;
+    }
+
+    public async void AnimationRequest(int layerNum)
+    {
+        var inlines = Timeline.Inlines
+            .Where(x => x.Element == this)
+            .Select(x => (ViewModel: x, Context: x.PrepareAnimation()))
+            .ToArray();
+        var scope = Scope.PrepareAnimation();
+
+        Timeline.FlushGroups();
+        Thickness newMargin = new(0, Tail.Value is null ? Timeline.CalculateLayerTop(layerNum) : GetTop(), 0, 0);
+
+        foreach (var (item, context) in inlines)
+            item.AnimationRequest(context, newMargin, BorderMargin.Value);
+
+        Task task1 = Scope.AnimationRequest(scope);
+        Task task2 = AnimationRequested((newMargin, BorderMargin.Value, Width.Value), CancellationToken.None);
+
+        await Task.WhenAll(task1, task2);
+        Margin.Value = newMargin;
+    }
+
+    public async Task AnimationRequest(PrepareAnimationContext context, CancellationToken cancellationToken = default)
+    {
+        Timeline.FlushGroups();
+        var margin = new Thickness(0, GetTop(), 0, 0);
+        var borderMargin = new Thickness(Model.Start.Value.TimeToPixel(Timeline.Options.Value.Scale), 0, 0, 0);
+        double width = Model.Length.Value.TimeToPixel(Timeline.Options.Value.Scale);
+
+        BorderMargin.Value = context.BorderMargin;
+        Margin.Value = context.Margin;
+        Width.Value = context.Width;
+
+        foreach (var (item, inlineContext) in context.Inlines)
+        {
+            item.AnimationRequest(inlineContext, margin, borderMargin, cancellationToken);
+        }
+
+        Task task1 = Scope.AnimationRequest(context.Scope, cancellationToken);
+        Task task2 = AnimationRequested((margin, borderMargin, width), cancellationToken);
+
+        await Task.WhenAll(task1, task2);
+        BorderMargin.Value = borderMargin;
+        Margin.Value = margin;
+        Width.Value = width;
+    }
+
+    // Ripple shifts the dragged edge's delta onto neighbours, so the untouched edge must carry its
+    // exact model coordinate — re-deriving it through a lossy pixel->frame round-trip would leak a
+    // sub-frame delta onto the wrong side for an off-frame clip and ripple the wrong neighbours.
+    internal static (MediaTime Start, MediaTime Length) ResolveRippleResizeBounds(
+        bool leftEdge, MediaTime roundedStart, MediaTime roundedLength, MediaTime modelStart, MediaTime modelEnd)
+    {
+        return leftEdge
+            ? (roundedStart, modelEnd - roundedStart)
+            : (modelStart, roundedLength);
+    }
+
+    internal TimeRange GetResizeRange(bool ripple, bool leftEdge, float scale, Rational rate)
+    {
+        MediaTime roundedStart = BorderMargin.Value.Left.PixelToTime(scale).RoundToFrame(rate, MidpointRounding.AwayFromZero);
+        MediaTime roundedLength = Width.Value.PixelToTime(scale).RoundToFrame(rate, MidpointRounding.AwayFromZero);
+        (MediaTime start, MediaTime length) = ripple || leftEdge
+            ? ResolveRippleResizeBounds(leftEdge, roundedStart, roundedLength, Model.Start.Value, Model.Range.End)
+            : (roundedStart, roundedLength);
+        return new TimeRange(start, length);
+    }
+
+    internal ElementResizeRequest GetResizeRequest(bool ripple, bool leftEdge, float scale, Rational rate, bool addHeaders)
+    {
+        TimeRange range = GetResizeRange(ripple, leftEdge, scale, rate);
+        return new ElementResizeRequest(Model, range.Start, range.Duration, GetShownLayer(addHeaders));
+    }
+
+    public async Task SubmitViewModelChanges(bool ripple = false, bool leftEdge = false)
+    {
+        PrepareAnimationContext context = PrepareAnimation();
+        MediaTime beforeStart = Model.Start.Value;
+        MediaTime beforeEnd = Model.Range.End;
+
+        ElementResizeRequest request = GetResizeRequest(ripple, leftEdge,
+            Timeline.Options.Value.Scale, Timeline.FrameRate.Value, addHeaders: true);
+        Timeline.EditorContext.GetRequiredService<IElementResizeService>()
+            .Resize(Scene, [request], ripple);
+
+        EndResizeMediaPreview(beforeStart, beforeEnd);
+        await AnimationRequest(context);
+    }
+
+    public PrepareAnimationContext PrepareAnimation()
+    {
+        return new PrepareAnimationContext(
+            Margin: Margin.Value,
+            BorderMargin: BorderMargin.Value,
+            Width: Width.Value,
+            Inlines: Timeline.Inlines
+                .Where(x => x.Element == this)
+                .Select(x => (ViewModel: x, Context: x.PrepareAnimation()))
+                .ToArray(),
+            Scope: Scope.PrepareAnimation());
+    }
+
+    private void OnDelete()
+    {
+        Element[] targets = RemovableTargets();
+        if (targets.Length == 0) return;
+        Timeline.EditorContext.GetRequiredService<IElementStructureService>()
+            .Delete(Scene, targets, Timeline.IsRippleEnabled.Value);
+    }
+
+    internal Element[] EditableTargets()
+        => GetGroupOrSelectedModels().Where(e => !Scene.IsElementLocked(e)).ToArray();
+
+    // IElementStructureService skips the user-locked ones.
+    private Element[] RemovableTargets()
+        => Timeline.EditorContext.GetRequiredService<IEditorSelection>().GetTargetElements(Scene);
+
+    private void OnBringAnimationToTop()
+    {
+        if (LayerHeader.Value is { } layerHeader)
+        {
+            InlineAnimationLayerViewModel[] inlines = Timeline.Inlines.Where(x => x.Element == this).ToArray();
+            Array.Sort(inlines, (x, y) => x.Index.Value - y.Index.Value);
+
+            for (int i = 0; i < inlines.Length; i++)
+            {
+                InlineAnimationLayerViewModel? item = inlines[i];
+                int oldIndex = layerHeader.Inlines.IndexOf(item);
+                if (oldIndex >= 0)
+                {
+                    layerHeader.Inlines.Move(oldIndex, i);
+                }
+            }
+        }
+    }
+
+    private void OnFinishEditingAnimation()
+    {
+        if (!IsEditable.Value) return;
+        foreach (InlineAnimationLayerViewModel item in Timeline.Inlines.Where(x => x.Element == this).ToArray())
+        {
+            Timeline.DetachInline(item);
+        }
+    }
+
+    private HashSet<Guid> GetEditableSelectedIdsOrSelf()
+    {
+        var ids = new HashSet<Guid>(Timeline.SelectedElements
+            .Where(x => x.IsEditable.Value)
+            .Select(x => x.Model.Id.Value));
+
+        if (ids.Count == 0 && IsEditable.Value)
+        {
+            ids.Add(Model.Id.Value);
+        }
+
+        return ids;
+    }
+
+    private void OnGroupSelectedElements()
+    {
+        // No self-editability guard: a mixed selection dispatched through a
+        // locked first clip must still group its editable members.
+        IReadOnlyCollection<Guid> ids = GetEditableSelectedIdsOrSelf();
+        if (ids.Count == 0) return;
+        Timeline.EditorContext.GetRequiredService<IElementStructureService>().Group(Scene, ids);
+    }
+
+    private void OnUngroupSelectedElements()
+    {
+        IReadOnlyCollection<Guid> ids = GetEditableSelectedIdsOrSelf();
+        if (ids.Count == 0) return;
+        Timeline.EditorContext.GetRequiredService<IElementStructureService>().Ungroup(Scene, ids);
+    }
+
+    private async Task OnCopy()
+    {
+        Element[] models = GetGroupOrSelectedModels();
+        await Timeline.EditorContext.GetRequiredService<IElementClipboardService>().CopyAsync(models);
+    }
+
+    private async Task OnCut()
+    {
+        Element[] models = EditableTargets();
+        if (models.Length == 0) return;
+        await Timeline.EditorContext.GetRequiredService<IElementClipboardService>()
+            .CutAsync(Scene, models, Timeline.IsRippleEnabled.Value);
+    }
+
+    public void SplitAt(MediaTime timeSpan)
+    {
+        SplitCore([.. Scene.IncludeGroupContents([Model])], timeSpan);
+    }
+
+    private void OnSplit(MediaTime timeSpan)
+    {
+        SplitCore(GetGroupOrSelectedModelsOrSelf(), timeSpan);
+    }
+
+    private void SplitCore(Element[] targets, MediaTime timeSpan)
+    {
+        Rational rate = Scene.GetFrameRate();
+        MediaTime at = timeSpan.RoundToFrame(rate, MidpointRounding.AwayFromZero);
+
+        Timeline.EditorContext.GetRequiredService<IElementStructureService>().Split(Scene, targets, at);
+    }
+
+    private async void OnChangeToOriginalDuration()
+    {
+        if (!IsEditable.Value) return;
+
+        PrepareAnimationContext context = PrepareAnimation();
+        if (Timeline.EditorContext.GetRequiredService<IElementResizeService>()
+            .ResizeToOriginalDuration(Scene, Model, Timeline.IsRippleEnabled.Value))
+        {
+            await AnimationRequest(context);
+        }
+    }
+
+    public bool HasOriginalDuration()
+    {
+        return SlippableMedia.HasOriginalDuration(Model, Timeline.EditorContext.GetRequiredService<DecoderRegistry>());
+    }
+
+    public record struct PrepareAnimationContext(
+        Thickness Margin,
+        Thickness BorderMargin,
+        double Width,
+        (InlineAnimationLayerViewModel ViewModel, InlineAnimationLayerViewModel.PrepareAnimationContext Context)[]
+            Inlines,
+        ElementScopeViewModel.PrepareAnimationContext Scope);
+
+    private static readonly IBrush s_proxyReadyBrush = new ImmutableSolidColorBrush(Avalonia.Media.Color.FromRgb(0x4C, 0xAF, 0x50));
+    private static readonly IBrush s_proxyGeneratingBrush = new ImmutableSolidColorBrush(Avalonia.Media.Color.FromRgb(0x21, 0x96, 0xF3));
+    private static readonly IBrush s_proxyStaleBrush = new ImmutableSolidColorBrush(Avalonia.Media.Color.FromRgb(0xFF, 0xB3, 0x00));
+    private static readonly IBrush s_proxyFailedBrush = new ImmutableSolidColorBrush(Avalonia.Media.Color.FromRgb(0xF4, 0x43, 0x36));
+    private static readonly IBrush s_proxyNoneBrush = new ImmutableSolidColorBrush(Avalonia.Media.Color.FromRgb(0x9E, 0x9E, 0x9E));
+}

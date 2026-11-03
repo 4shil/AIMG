@@ -250,3 +250,256 @@ internal sealed partial class SettingsSyncTemplatesDocument
                 {
                     SettingsSyncRemoteDocument? remote = await _session.ReadPartAsync(name, _cancellationToken)
                         .ConfigureAwait(false);
+                    if (remote is not null)
+                    {
+                        // A newer build's part is left alone, as a document of a newer format is.
+                        if (!IsSupported(remote.Content))
+                        {
+                            _logger.LogWarning("The part {Part} is in a newer format and is not replaced.", name);
+                            return PartOutcome.Unsupported;
+                        }
+
+                        if (TryReadPartText(remote.Content, out string? current) && current == text)
+                            return PartOutcome.Written;
+
+                        revision = remote.Revision;
+                    }
+                }
+
+                try
+                {
+                    await _session.WritePartAsync(name, revision, content, _cancellationToken).ConfigureAwait(false);
+                    return PartOutcome.Written;
+                }
+                catch (SettingsSyncException ex) when (ex.Kind == SettingsSyncErrorKind.Conflict)
+                {
+                    // The part is there after all, such as one that a server which cannot delete a document kept, or it
+                    // changed since it was read. Read it and write over it.
+                    if (attempt >= SettingsSyncService.MaxConflictRetries)
+                        throw new SettingsSyncException(SettingsSyncErrorKind.Conflict, DocumentName, ex);
+
+                    exists = true;
+                }
+                // Neither stops the document: this one template stays here, and the others still sync.
+                catch (SettingsSyncException ex) when (ex.Kind == SettingsSyncErrorKind.TooLarge)
+                {
+                    return PartOutcome.TooLarge;
+                }
+                catch (SettingsSyncException ex) when (ex.Kind == SettingsSyncErrorKind.DocumentLimitReached)
+                {
+                    return PartOutcome.OverLimit;
+                }
+            }
+        }
+
+        // Returns the index's revision. From here on this home keeps what went up.
+        public async Task<long> WriteIndexAsync()
+        {
+            long revision = _revision!.Value;
+            if (_indexChanged)
+            {
+                revision = await _session.WriteAsync(revision, (JsonObject)_content.DeepClone(), _cancellationToken)
+                    .ConfigureAwait(false);
+                _revision = revision;
+            }
+
+            foreach ((string key, TemplateEntry entry) in _uploaded)
+                _home[key] = entry;
+
+            return revision;
+        }
+
+        // After the index dropped them. A removal stays in the home's copy until its part is gone, so that one that was
+        // interrupted is finished by the next sync.
+        public async Task DeletePartsAsync()
+        {
+            foreach (Removal removal in _removals)
+            {
+                foreach (string part in removal.Parts)
+                    await _session.DeletePartAsync(part, _cancellationToken).ConfigureAwait(false);
+
+                _home.Remove(removal.Key);
+            }
+        }
+
+        public async Task FollowCloudAsync()
+        {
+            foreach (Follow follow in _follows)
+            {
+                _cancellationToken.ThrowIfCancellationRequested();
+                // Nothing is written here for an account that has signed out since.
+                _session.EnsureCurrent();
+                try
+                {
+                    if (follow.Cloud is null)
+                        DeleteFile(follow.Key, follow.Local!);
+                    else
+                        await DownloadAsync(follow.Key, follow.Cloud, follow.Local).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Such as a file that another program holds open. The next cycle tries again.
+                    _logger.LogWarning(ex, "Could not write a synced template here; the next cycle tries again.");
+                    Applied = false;
+                }
+            }
+        }
+
+        // The cloud no longer has the template.
+        private void DeleteFile(string key, LocalTemplate local)
+        {
+            // Edited since it was read: the next sync sees that edit, and sends the template again.
+            if (!IsAsRead(local))
+                return;
+
+            File.Delete(local.Path);
+            _scan.Stamps.Remove(local.Path);
+            _scan.Of(local.Folder).Names.Remove(local.Name);
+            _home.Remove(key);
+        }
+
+        // The part first, then the file.
+        private async Task DownloadAsync(string key, TemplateEntry cloud, LocalTemplate? local)
+        {
+            TemplateFolder folder = _scan.FolderOf(key);
+            FolderScan files = _scan.Of(folder);
+            // The index is another environment's word: a name from it only ever becomes a bare file name here.
+            string desired = ToFileName(cloud.Name);
+            if (!folder.IsObject && !string.Equals(desired, cloud.Name, StringComparison.Ordinal))
+            {
+                // A node template's name is its file's name, so one that is no file name here cannot be kept here.
+                _logger.LogWarning("The node template of the part {Part} has a name that is no file name here.", cloud.Document);
+                return;
+            }
+
+            string? text = null;
+            if (local is null || !cloud.HasTextOf(local))
+            {
+                SettingsSyncRemoteDocument? part = await _session.ReadPartAsync(cloud.Document, _cancellationToken)
+                    .ConfigureAwait(false);
+                // The answer may come after another account signed in, and the folders are the home's.
+                _session.EnsureCurrent();
+                if (part is null || !TryReadPartText(part.Content, out text)
+                                 || !string.Equals(HashOf(text), cloud.Hash, StringComparison.Ordinal))
+                {
+                    // Not the text the index names: the part is missing, from a newer build, or being replaced right
+                    // now. The index changes when that is done, and the cycle after that reads the part again. Until
+                    // then another try would read the same, so the pass still counts as applied.
+                    _logger.LogWarning("The part {Part} does not hold the text the index names; it is not written here.", cloud.Document);
+                    return;
+                }
+            }
+
+            if (local is null)
+            {
+                if (WriteNew(folder, files, desired, text!) is { } written)
+                    _home[key] = cloud.WithFile(written);
+
+                return;
+            }
+
+            // Edited since it was read: the next sync sees that edit.
+            if (!IsAsRead(local))
+                return;
+
+            if (text is not null)
+            {
+                WriteFile(local.Path, text, overwrite: true);
+                _scan.Stamps[local.Path] = FileStamp.Of(local.Path);
+            }
+
+            // Kept before the rename, which may fail: the file holds the cloud's text either way.
+            _home[key] = cloud.WithFile(local.Name);
+            if (string.Equals(local.Name, desired, StringComparison.Ordinal)
+                || (files.Names.Contains(desired) && !string.Equals(local.Name, desired, StringComparison.OrdinalIgnoreCase)))
+            {
+                // Named as the cloud names it, or that name belongs to another file: this one keeps its own.
+                return;
+            }
+
+            string target = folder.FilePath(desired);
+            try
+            {
+                File.Move(local.Path, target);
+            }
+            catch (IOException)
+            {
+                // The name was taken after all.
+                return;
+            }
+
+            _scan.Stamps.Remove(local.Path);
+            _scan.Stamps[target] = FileStamp.Of(target);
+            files.Names.Remove(local.Name);
+            files.Names.Add(desired);
+            _home[key] = cloud.WithFile(desired);
+        }
+
+        // Returns the name the file got, or null when it was not written.
+        private string? WriteNew(TemplateFolder folder, FolderScan files, string desired, string text)
+        {
+            for (int number = 1; ; number++)
+            {
+                // As the template service names a template whose name is taken.
+                string name = number == 1 ? desired : $"{desired} ({number})";
+                string path = folder.FilePath(name);
+                bool taken = files.Names.Contains(name);
+                if (!taken)
+                {
+                    try
+                    {
+                        WriteFile(path, text, overwrite: false);
+                    }
+                    catch (IOException) when (File.Exists(path))
+                    {
+                        // Taken since the folder was read.
+                        files.Names.Add(name);
+                        taken = true;
+                    }
+                }
+
+                if (!taken)
+                {
+                    files.Names.Add(name);
+                    _scan.Stamps[path] = FileStamp.Of(path);
+                    return name;
+                }
+
+                // A node template's name is its key: under another name it would be another template.
+                if (!folder.IsObject)
+                {
+                    _logger.LogWarning("A file already has the name of the node template of the part {Part}.", PartName(folder.KeyPrefix + desired));
+                    return null;
+                }
+            }
+        }
+
+        private static bool IsAsRead(LocalTemplate local)
+        {
+            var file = new FileInfo(local.Path);
+            return file.Exists && FileStamp.Of(file) == local.Stamp;
+        }
+
+        // What was done stays done, though the pass failed after it.
+        public void TryKeep(long revision)
+        {
+            try
+            {
+                _session.WriteSynced(revision, BuildHomeCopy(), TooLarge, OverLimit);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not keep what the interrupted sync of the templates had done.");
+            }
+        }
+
+        public JsonObject BuildHomeCopy()
+        {
+            var entries = new JsonObject();
+            foreach ((string key, TemplateEntry entry) in _home.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+                entries[key] = entry.ToHomeJson();
+
+            return new JsonObject { ["schema"] = Schema, [EntriesProperty] = entries };
+        }
+    }
+}

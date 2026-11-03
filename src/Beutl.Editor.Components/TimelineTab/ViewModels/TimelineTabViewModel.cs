@@ -508,3 +508,513 @@ public sealed partial class TimelineTabViewModel : IToolContext, IContextCommand
         Inlines.Clear();
         LayerHeaders.Clear();
         _elementsByModel.Clear();
+        foreach (ElementViewModel item in elements)
+        {
+            ElementReleased?.Invoke(item);
+        }
+
+        _logger.LogInformation("TimelineViewModel disposed successfully.");
+    }
+
+    internal bool CanDuplicateSelectedElements()
+        => SelectedElements.Count > 0
+            && _selection.GetTargetElements(Scene).Any(element => ElementDuplicateService.IsEligibleSource(Scene, element));
+
+    private void DuplicateSelectedElements()
+    {
+        if (SelectedElements.Count == 0) return;
+
+        if (Scene.Uri is null)
+        {
+            EditorContext.GetRequiredService<INotificationService>().ShowWarning(Strings.Duplicate_Failed, Strings.Duplicate_ProjectNotSaved);
+            return;
+        }
+
+        Element[] sources = _selection.GetTargetElements(Scene);
+
+        try
+        {
+            DuplicateOutcome outcome = EditorContext.GetRequiredService<IElementDuplicateService>()
+                .DuplicateAtClickedPosition(Scene, sources, ClickedFrame, CalculateClickedLayer(), null);
+            if (outcome.Success)
+            {
+                ScrollTo.Execute((outcome.ScrollToRange, outcome.ScrollToZIndex));
+            }
+            else
+            {
+                EditorContext.GetRequiredService<INotificationService>().ShowError(Strings.Duplicate_Failed, string.Empty);
+            }
+        }
+        catch (Exception ex)
+        {
+            HandleDuplicateException(ex);
+        }
+    }
+
+    private void HandleDuplicateException(Exception ex)
+    {
+        switch (ex)
+        {
+            case IOException:
+            case UnauthorizedAccessException:
+                _logger.LogError(ex, "Duplicate failed: I/O error.");
+                EditorContext.GetRequiredService<INotificationService>().ShowError(Strings.Duplicate_Failed, Strings.Duplicate_IOFailed);
+                break;
+            default:
+                _logger.LogError(ex, "An exception has occurred while duplicating.");
+                EditorContext.GetRequiredService<INotificationService>().ShowError(MessageStrings.UnexpectedError, ex.Message);
+                break;
+        }
+    }
+
+    internal static void ShowPasteFailure(INotificationService notifications, ElementAddFailure failure)
+    {
+        switch (failure)
+        {
+            case LockedElementLayerFailure:
+                notifications.ShowWarning(Strings.Lock, Strings.LayerIsLocked);
+                break;
+            case ElementSceneNotSavedFailure:
+                notifications.ShowWarning(Strings.Paste, Strings.Paste_ProjectNotSaved);
+                break;
+            case ElementEditorSuspendedFailure:
+                notifications.ShowWarning(Strings.Paste, Strings.Output_WorkspaceBusy);
+                break;
+            default:
+                notifications.ShowError(Strings.AddElement, MessageStrings.UnexpectedError);
+                break;
+        }
+    }
+
+    private async Task PasteCore()
+    {
+        try
+        {
+            (MediaTime start, int layer) = _clickedFrame is { } frame
+                ? (frame, CalculateClickedLayer())
+                : PlayheadPlacement.Find(EditorContext, Scene);
+            ElementPasteOutcome outcome = await EditorContext.GetRequiredService<IElementClipboardService>()
+                .PasteAsync(Scene, start, layer);
+
+            if (outcome.Pasted && outcome.ScrollTo.Duration > MediaTime.Zero)
+            {
+                ScrollTo.Execute((outcome.ScrollTo, outcome.ScrollToZIndex));
+            }
+            else if (outcome.AddFailure is { } failure)
+            {
+                ShowPasteFailure(EditorContext.GetRequiredService<INotificationService>(), failure);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "An exception has occurred.");
+            EditorContext.GetRequiredService<INotificationService>().ShowError(MessageStrings.UnexpectedError, ex.Message);
+        }
+    }
+
+    public void AttachInline(IAnimatablePropertyAdapter property, Element element)
+    {
+        _logger.LogInformation("Attaching inline animation for element {ElementId} and property {Property}.",
+            element.Id.Value, property);
+        if (PropertyPair.Find(property) is { } pair)
+        {
+            // One layer while the two stand as one, and a layer for each otherwise.
+            if (pair.IsSeparated.Value && ReferenceEquals(property, pair))
+            {
+                foreach (IAnimatablePropertyAdapter adapter in pair.Adapters.Where(adapter => adapter.Animation != null))
+                    AttachInline(adapter, element);
+                return;
+            }
+
+            if (!pair.IsSeparated.Value)
+                property = pair;
+            if (!_inlinePairs.ContainsKey(pair))
+            {
+                _inlinePairs[pair] = pair.IsSeparated.Skip(1).Subscribe(_ => ReplaceInlines(pair, element));
+            }
+        }
+
+        if (FindInline(element, property) != null)
+        {
+            _logger.LogWarning("Inline animation already attached for element {ElementId}.", element.Id.Value);
+            return;
+        }
+
+        if (GetViewModelFor(element) is not { } viewModel)
+        {
+            _logger.LogError("Failed to attach inline animation for element {ElementId}.", element.Id.Value);
+            return;
+        }
+
+        Inlines.Add(new InlineAnimationLayerViewModel(property, this, viewModel));
+        _logger.LogInformation("Inline animation attached successfully for element {ElementId}.", element.Id.Value);
+    }
+
+    // The layer that shows property on element's track. Each caller makes its own adapter of a property, so a layer
+    // of the same engine property counts as well, and a property of two that stand as one is in their one layer, as
+    // AttachInline shows it.
+    internal InlineAnimationLayerViewModel? FindInline(Element element, IAnimatablePropertyAdapter property)
+    {
+        if (PropertyPair.Find(property) is { IsSeparated.Value: false } pair)
+            property = pair;
+
+        IProperty? engineProperty = property.GetEngineProperty();
+        return Inlines.FirstOrDefault(x => x.Element.Model == element
+            && (ReferenceEquals(x.Property, property)
+                || (engineProperty != null && ReferenceEquals(x.Property.GetEngineProperty(), engineProperty))));
+    }
+
+    // Snaps a drag to element edges but exclude's and moving's, the scene's targets and extra, else to the BPM grid.
+    internal SnapResult SnapTime(MediaTime time, float scale, bool disabled, Element? exclude,
+        IEnumerable<ElementViewModel>? moving = null, IEnumerable<MediaTime>? extra = null)
+    {
+        if (disabled || !IsSnapEnabled.Value)
+        {
+            return new SnapResult(time, false);
+        }
+
+        // Only an element that touches the reach has an edge in it. Scene order decides between equally near edges.
+        MediaTime reach = SnapHelper.GetReach(scale);
+        using var near = new PooledList<Element>();
+        SceneElementIndex index = Scene.ElementIndex;
+        index.Query(time - reach, time + reach, near);
+        near.Span.Sort(index.CompareSceneOrder);
+
+        HashSet<Element>? leaving = moving?.Select(item => item.Model).ToHashSet();
+        IEnumerable<Element> others = leaving is null
+            ? near
+            : near.Where(element => !leaving.Contains(element));
+        IEnumerable<MediaTime> candidates = SnapHelper
+            .CollectElementCandidates(others, exclude)
+            .Concat(SnapHelper.CollectSceneCandidates(Scene, CurrentTime.Value));
+        if (extra != null)
+        {
+            candidates = candidates.Concat(extra);
+        }
+
+        return SnapHelper.Snap(
+            time, candidates, Options.Value.BpmGrid, Scene.GetFrameRate(), scale);
+    }
+
+    private void ReplaceInlines(PropertyPair pair, Element element)
+    {
+        InlineAnimationLayerViewModel[] layers = [.. Inlines.Where(x => x.Element.Model == element && pair.Contains(x.Property))];
+        if (layers.Length == 0)
+        {
+            if (_inlinePairs.Remove(pair, out IDisposable? subscription))
+                subscription.Dispose();
+            return;
+        }
+
+        foreach (InlineAnimationLayerViewModel layer in layers)
+            RemoveInline(layer);
+        AttachInline(pair, element);
+    }
+
+    public void DetachInline(InlineAnimationLayerViewModel item)
+    {
+        RemoveInline(item);
+        // This holds on to the two and to the object they belong to, which nothing shows any more.
+        if (PropertyPair.Find(item.Property) is { } pair && !Inlines.Any(x => pair.Contains(x.Property))
+            && _inlinePairs.Remove(pair, out IDisposable? subscription))
+        {
+            subscription.Dispose();
+        }
+    }
+
+    private void RemoveInline(InlineAnimationLayerViewModel item)
+    {
+        _logger.LogInformation("Detaching inline animation for element {ElementId}.", item.Element.Model.Id.Value);
+        if (item.LayerHeader.Value is { } layerHeader)
+        {
+            layerHeader.Inlines.Remove(item);
+        }
+
+        Inlines.Remove(item);
+        item.Dispose();
+        _logger.LogInformation("Inline animation detached successfully for element {ElementId}.",
+            item.Element.Model.Id.Value);
+    }
+
+    public void ClearSelected()
+    {
+        ClearSelectedElements();
+        FrameSelection.Value = null;
+    }
+
+    internal void ClearSelectedElements()
+    {
+        _selection.SelectedElements.Clear();
+        _rangeAnchor = null;
+        // The selected object outlived the list before; a cleared selection left commands and the
+        // inspector pointing at a clip that is no longer selected.
+        if (_selection.SelectedObject.Value is not null)
+            _selection.Select(null);
+    }
+
+    internal void SelectAll()
+    {
+        _selection.SelectAll(Scene);
+        SettleSelection();
+    }
+
+    internal const float ZoomStep = 1.2f;
+
+    // The playhead stays where it is in the view, as the pointer does when zooming with the wheel.
+    internal void ZoomAroundPlayhead(float factor) => SetScaleAroundPlayhead(Options.Value.Scale * factor);
+
+    internal void ResetZoom() => SetScaleAroundPlayhead(1);
+
+    private void FitScene() => RequestFit(new TimeRange(Scene.Start.Value, Scene.Duration.Value), null);
+
+    // From the first selected element's start to the last one's end, and the topmost one's layer.
+    private void FitSelectedElements()
+    {
+        if (SelectedElements.Count == 0) return;
+
+        MediaTime start = MediaTime.MaxValue;
+        MediaTime end = MediaTime.MinValue;
+        int top = int.MaxValue;
+        foreach (ElementViewModel item in SelectedElements)
+        {
+            TimeRange range = item.Model.Range;
+            if (range.Start < start) start = range.Start;
+            if (range.End > end) end = range.End;
+            top = Math.Min(top, item.Model.ZIndex.Value);
+        }
+
+        RequestFit(TimeRange.FromRange(start, end), top);
+    }
+
+    // A shown view takes the fit at once. A fit still pending means another tab hides the timeline, as when the
+    // palette runs one, so the timeline comes to the front, where its new view takes the fit.
+    private void RequestFit(TimeRange range, int? zindex)
+    {
+        PendingFit.Value = (range, zindex);
+        if (PendingFit.Value is not null) EditorContext.OpenToolTab(this);
+    }
+
+    private void SetScaleAroundPlayhead(float scale)
+        => SetScaleAround(_editorClock.CurrentTime.Value.TimeToPixel(Options.Value.Scale), Options.Value.Offset, scale);
+
+    // Changes the scale keeping the content at anchor, in pixels at the current scale, where it is in a view scrolled to
+    // offset. TimelineOptions keeps the scale in range and the offset at or past zero.
+    internal void SetScaleAround(double anchor, System.Numerics.Vector2 offset, float scale)
+    {
+        TimelineOptions options = Options.Value;
+        scale = Math.Clamp(scale, TimelineOptions.MinScale, TimelineOptions.MaxScale);
+        offset.X = TimelineHelper.ZoomOffsetX(anchor, offset.X, options.Scale, scale);
+        Options.Value = options with { Scale = scale, Offset = offset };
+    }
+
+    public void SelectElement(ElementViewModel item)
+    {
+        if (!_selection.SelectedElements.Contains(item.Model))
+            _selection.SelectedElements.Add(item.Model);
+    }
+
+    // Selects the elements in range on the layers and no others. A pointer move changes few of them, so only those
+    // that enter or leave the selection notify. An additive range keeps the elements it started with, so Shift
+    // extends the selection as it does in the graph editor. The bounds of a rectangle, in timeline pixels, leave out what
+    // it misses on the row of a folded group, where the elements beside the bar are on lines of their own.
+    internal void SelectRange(
+        TimeRange range, int firstLayer, int lastLayer, IReadOnlyCollection<Element>? keep = null, (double Top, double Bottom)? bounds = null)
+    {
+        using var candidates = new PooledList<Element>();
+        SceneElementIndex index = Scene.ElementIndex;
+        for (int layer = firstLayer; layer <= lastLayer; layer++)
+        {
+            index.Query(range.Start, range.End, candidates, layer);
+        }
+
+        var entering = new HashSet<Element>(candidates.Count);
+        foreach (Element element in candidates)
+        {
+            if (range.Intersects(element.Range) && !_folding.Hides(element) && IsInBounds(element)) entering.Add(element);
+        }
+
+        entering.UnionWith(_folding.FindTails(range, firstLayer, lastLayer).Where(IsInBounds));
+        if (keep is not null)
+        {
+            foreach (Element element in keep)
+            {
+                if (Scene.Children.Contains(element)) entering.Add(element);
+            }
+        }
+
+        ApplySelection(entering);
+
+        bool IsInBounds(Element element)
+        {
+            if (bounds is not { } shown || _folding.GetLines(_folding.GetShownRow(element)) == 0
+                || FindViewModelFor(element) is not { } clip) return true;
+
+            double top = clip.GetTop();
+            return top < shown.Bottom && top + clip.GetHeight() > shown.Top;
+        }
+    }
+
+    // The selection an additive range starts with, while its rectangle holds no clip.
+    internal void SelectOnly(IEnumerable<Element> elements)
+        => ApplySelection(elements.Where(Scene.Children.Contains).ToHashSet());
+
+    private void ApplySelection(HashSet<Element> entering)
+    {
+        // A run leaves at once, so the clips after it shift once however long the run is.
+        ICoreList<Element> selected = _selection.SelectedElements;
+        int leaving = 0;
+        for (int i = selected.Count - 1; i >= 0; i--)
+        {
+            if (!entering.Remove(selected[i]))
+            {
+                leaving++;
+            }
+            else if (leaving > 0)
+            {
+                selected.RemoveRange(i + 1, leaving);
+                leaving = 0;
+            }
+        }
+
+        selected.RemoveRange(0, leaving);
+        selected.AddRange(entering);
+    }
+
+    public void SwitchSelectedElement(ElementViewModel item)
+    {
+        ICoreList<Element> selected = _selection.SelectedElements;
+        if (!selected.Remove(item.Model))
+        {
+            selected.Add(item.Model);
+            // The clip just added becomes the one commands and the inspector follow, as a plain click would.
+            _selection.Select(item.Model);
+            _rangeAnchor = item.Model;
+        }
+        else
+        {
+            if (ReferenceEquals(_rangeAnchor, item.Model))
+                _rangeAnchor = selected.Count > 0 ? selected[^1] : null;
+
+            if (ReferenceEquals(_selection.SelectedObject.Value, item.Model))
+            {
+                // The object the selection pointed at left it; move it to a clip that is still selected.
+                _selection.Select(selected.Count > 0 ? selected[^1] : null);
+            }
+        }
+    }
+
+    // A plain click on one of several selected clips, released without a drag, leaves only that clip selected.
+    internal void SelectSingleElement(Element element)
+    {
+        ICoreList<Element> selected = _selection.SelectedElements;
+        if (selected.Count == 1 && ReferenceEquals(selected[0], element))
+        {
+            // The list can already hold one clip while the primary is null, as after SelectElement.
+            _selection.Select(element);
+            _rangeAnchor = element;
+            return;
+        }
+
+        // Drop the others one by one so the clicked clip stays attached and does not flash unselected.
+        for (int i = selected.Count - 1; i >= 0; i--)
+        {
+            if (!ReferenceEquals(selected[i], element))
+                selected.RemoveAt(i);
+        }
+
+        if (!selected.Contains(element))
+            selected.Add(element);
+        _selection.Select(element);
+        _rangeAnchor = element;
+    }
+
+    // A plain click starts the range a later Shift+click measures from.
+    internal void SetSelectionAnchor(Element element)
+    {
+        if (Scene.Children.Contains(element))
+            _rangeAnchor = element;
+    }
+
+    // Selects what a marquee spanning the anchor and the clicked clip would, with the clicked clip as the primary.
+    // With additive (Ctrl/Cmd+Shift) the clips already selected stay in the range.
+    internal void ExtendSelectionTo(Element target, bool additive)
+    {
+        Element? anchor = _rangeAnchor is { } candidate
+            && Scene.Children.Contains(candidate)
+            && _selection.SelectedElements.Contains(candidate)
+                ? candidate
+                : GetPrimarySelectedElement();
+        if (anchor is not null)
+            _rangeAnchor = anchor;
+
+        if (anchor is null || ReferenceEquals(anchor, target))
+        {
+            if (!additive)
+            {
+                // A Shift+click on the anchor collapses the previous range to that one clip.
+                SelectSingleElement(target);
+            }
+            else
+            {
+                if (!_selection.SelectedElements.Contains(target))
+                    _selection.SelectedElements.Add(target);
+                // Keep the existing selection, but the clip just clicked leads it.
+                _selection.Select(target);
+                _rangeAnchor = target;
+            }
+
+            return;
+        }
+
+        MediaTime start = anchor.Start.Value < target.Start.Value ? anchor.Start.Value : target.Start.Value;
+        MediaTime end = anchor.Range.End > target.Range.End ? anchor.Range.End : target.Range.End;
+        int anchorLayer = _folding.GetShownRow(anchor);
+        int targetLayer = _folding.GetShownRow(target);
+        SelectRange(TimeRange.FromRange(start, end), Math.Min(anchorLayer, targetLayer), Math.Max(anchorLayer, targetLayer),
+            additive ? _selection.SelectedElements.ToArray() : null);
+        if (_selection.SelectedElements.Contains(target))
+            _selection.Select(target);
+    }
+
+    // Keeps the primary object on a clip the selection still holds. Marquee and menu selections change the list
+    // without a click that would move it, so they settle it once the gesture ends.
+    internal void SettleSelection()
+    {
+        Element? primary = GetPrimarySelectedElement();
+        _selection.Select(primary);
+        _rangeAnchor = primary;
+    }
+
+    // The selected clip the inspector and commands follow: the primary one while it is selected, else the first
+    // clip in timeline order.
+    private Element? GetPrimarySelectedElement()
+    {
+        if (_selection.SelectedObject.Value is Element primary && _selection.SelectedElements.Contains(primary))
+            return primary;
+
+        return _selection.SelectedElements
+            .OrderBy(element => element.Start.Value)
+            .ThenBy(element => element.ZIndex.Value)
+            .FirstOrDefault();
+    }
+
+    private void SetSelected(Element element, bool selected)
+    {
+        // Selecting an element gives it a view model; one that has none was not selected.
+        if ((selected ? GetViewModelFor(element) : FindViewModelFor(element)) is not { } item)
+            return;
+
+        item.IsSelected.Value = selected;
+        if (selected)
+            SelectedElements.Add(item);
+        else
+            SelectedElements.Remove(item);
+
+        RaiseCanExecuteChanged();
+    }
+
+    public object? GetService(Type serviceType)
+    {
+        return EditorContext.GetService(serviceType);
+    }
+}

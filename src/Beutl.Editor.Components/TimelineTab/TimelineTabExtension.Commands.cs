@@ -209,3 +209,215 @@ public sealed partial class TimelineTabExtension : IContextCommandEditorStateNot
         int direction, TimelineTabViewModel.NudgeUnit unit)
         => Shortcut(id, displayName, "", keyGestures,
             timeline => timeline.NudgeSelectedElements(direction, unit), HasSelection, flushNudge: false);
+
+    private static ContextCommandDefinition<TimelineTabViewModel> ToolMode(
+        string id, string displayName, string description, ContextCommandKeyGesture[] keyGestures,
+        Func<TimelineTabViewModel, ReactivePropertySlim<bool>> mode)
+        => Shortcut(id, displayName, description, keyGestures,
+            timeline => mode(timeline).Value = !mode(timeline).Value, null, opensToolTab: true);
+
+    // An exit key is taken only while its mode is on.
+    private static ContextCommandDefinition<TimelineTabViewModel> ExitToolMode(
+        string id, string displayName, string description,
+        Func<TimelineTabViewModel, ReactivePropertySlim<bool>> mode)
+        => Shortcut(id, displayName, description, [new("V"), new("Escape")],
+            timeline => mode(timeline).Value = false, timeline => mode(timeline).Value,
+            exclusiveKeyboardGroup: "timeline.editModeExit");
+
+    internal static (ReactiveCommand Command, bool IsUngroup)? GetGroupToggleAction(TimelineTabViewModel timeline)
+    {
+        ElementViewModel? first = timeline.SelectedElements.FirstOrDefault();
+        if (first?.CanUngroupSelectedElements() == true)
+        {
+            return (first.UngroupSelectedElements, true);
+        }
+
+        return first?.CanGroupSelectedElements() == true ? (first.GroupSelectedElements, false) : null;
+    }
+
+    internal static void FollowMarker(ElementViewModel viewModel, string name)
+    {
+        if (viewModel.Scene.TryGetMarkerTime(name, out MediaTime time))
+        {
+            EditFollowing(viewModel, CommandNames.FollowMarker,
+                element => SetFollowTarget(element, name, null, element.Start.Value - time));
+        }
+    }
+
+    internal static void FollowNearestBeat(ElementViewModel viewModel)
+    {
+        Scene scene = viewModel.Scene;
+        EditFollowing(viewModel, CommandNames.FollowBeat, element =>
+        {
+            double beat = scene.GetNearestBeat(element.Start.Value);
+            if (scene.TryGetBeatTime(beat, out MediaTime time))
+                SetFollowTarget(element, null, beat, element.Start.Value - time);
+        });
+    }
+
+    internal static void StopFollowing(ElementViewModel viewModel)
+        => EditFollowing(viewModel, CommandNames.StopFollowing,
+            element => SetFollowTarget(element, null, null, MediaTime.Zero));
+
+    private static void EditFollowing(ElementViewModel viewModel, string name, Action<Element> edit)
+    {
+        Element[] targets = viewModel.GetEditableFollowTargets();
+        if (targets.Length == 0) return;
+
+        HistoryManager history = viewModel.Timeline.EditorContext.GetRequiredService<HistoryManager>();
+        history.ExecuteInTransaction(() =>
+        {
+            foreach (Element element in targets)
+                edit(element);
+        }, name);
+    }
+
+    private static void SetFollowTarget(Element element, string? marker, double? beat, MediaTime offset)
+    {
+        // Clear the previous anchor before it can use the new anchor's offset.
+        if (element.FollowMarker.Value != marker || element.FollowBeat.Value != beat)
+        {
+            element.FollowMarker.Value = null;
+            element.FollowBeat.Value = null;
+        }
+
+        element.FollowOffset.Value = offset;
+        element.FollowMarker.Value = marker;
+        element.FollowBeat.Value = beat;
+    }
+
+    private static Task OnSelectedElement(
+        ContextCommandExecution execution, Func<IEditorContext, Scene, Element, Task> execute)
+        => TryGetSelectedElement(execution.EditorContext, out Scene? scene, out Element? element)
+            ? execute(execution.EditorContext!, scene, element)
+            : Task.CompletedTask;
+
+    // The commands act on the selected element, and Split also on the playhead, which moves every frame
+    // during playback.
+    public IObservable<Unit> GetCanExecuteChanged(IEditorContext editorContext)
+    {
+        IObservable<Unit> selection = editorContext.GetService<IEditorSelection>()?.SelectedObject
+            .Select(_ => Unit.Default) ?? Observable.Empty<Unit>();
+        IObservable<Unit> time = editorContext.GetService<IEditorClock>()?.CurrentTime
+            .Select(_ => Unit.Default) ?? Observable.Empty<Unit>();
+        return selection.Merge(time);
+    }
+
+    private static async Task RenameAsync(
+        IEditorContext editorContext, Scene scene, Element element, IContextCommandInteraction interaction)
+    {
+        string? name = await interaction.ShowInputAsync(new ContextCommandInputOptions { Value = element.Name.Value });
+        if (name is null || !scene.Children.Contains(element) || scene.IsElementLocked(element)) return;
+
+        // An empty name is kept: it leaves the element unnamed.
+        editorContext.GetRequiredService<IElementAttributeService>().SetName(element, name.Trim());
+    }
+
+    private static Task SplitAsync(IEditorContext editorContext, Scene scene, Element element)
+    {
+        // An open timeline splits the way Ctrl+K on the clip does: every selected clip and its group.
+        if (editorContext.FindToolTab<TimelineTabViewModel>()?.GetViewModelFor(element) is { } viewModel)
+        {
+            viewModel.SplitByCurrentFrame.Execute();
+        }
+        else if (GetSplitTargets(editorContext, scene, element) is { Length: > 0 } targets)
+        {
+            editorContext.GetRequiredService<IElementStructureService>()
+                .Split(scene, targets, GetSplitTime(editorContext, scene));
+        }
+
+        return Task.CompletedTask;
+    }
+
+    // Split is available when any clip it would act on can be split at the playhead, not only the selected
+    // one. Like IElementStructureService.Split, both halves have to be at least one frame long.
+    private static bool CanSplit(IEditorContext editorContext, Scene scene, Element element)
+    {
+        MediaTime time = GetSplitTime(editorContext, scene);
+        return GetSplitTargets(editorContext, scene, element)
+            .Any(e => ElementStructureService.LeavesAFrameOnEachSide(scene, e, time));
+    }
+
+    // The editable elements a split acts on. An open timeline uses the element's own rule (its selection, links and
+    // groups, the way Ctrl+K does); otherwise the selected element with its links and what it holds.
+    private static Element[] GetSplitTargets(IEditorContext editorContext, Scene scene, Element element)
+    {
+        if (editorContext.FindToolTab<TimelineTabViewModel>()?.GetViewModelFor(element) is { } viewModel)
+        {
+            return viewModel.GetGroupOrSelectedModelsOrSelf()
+                .Where(e => !scene.IsElementLocked(e))
+                .ToArray();
+        }
+
+        return [.. DuplicateHelper.FindTargets(scene, [element.Id.Value]).Where(e => !scene.IsElementLocked(e))];
+    }
+
+    // The clips a template saves, locked ones too, since saving only reads them. An open timeline uses the clip's
+    // own rule (its selection and group, the clips Ctrl+C copies); otherwise the editor's selection, which outlives
+    // the timeline, with the selected element and each clip's group.
+    private static Element[] GetTemplateTargets(IEditorContext editorContext, Scene scene, Element element)
+    {
+        if (editorContext.FindToolTab<TimelineTabViewModel>()?.GetViewModelFor(element) is { } viewModel)
+        {
+            return viewModel.GetGroupOrSelectedModelsOrSelf();
+        }
+
+        IEnumerable<Guid> selection = editorContext.GetService<IEditorSelection>()?.SelectedElements
+            .Select(e => e.Id.Value) ?? [];
+        return DuplicateHelper.FindTargets(scene, selection.Append(element.Id.Value));
+    }
+
+    private static async Task SaveAsTemplateAsync(
+        IEditorContext editorContext, Scene scene, Element element, IContextCommandInteraction interaction)
+    {
+        // Taken before the name is asked for, so the template holds the clips the command was run on.
+        Element[] targets = GetTemplateTargets(editorContext, scene, element);
+        string? name = await interaction.ShowInputAsync(new ContextCommandInputOptions
+        {
+            Value = GetDefaultTemplateName(element, editorContext.GetRequiredService<ObjectTemplateService>()),
+            Validate = ValidateTemplateName
+        });
+        if (name is null) return;
+
+        // Switching editors cancels the command, which stops rendering the preview and saving.
+        await TemplateSaving.SaveAsync(editorContext.GetRequiredService<INotificationService>(),
+            editorContext.GetRequiredService<ObjectTemplateService>(),
+            editorContext.GetService<Media.FontManager>(),
+            ElementTemplateResolver.CreateTemplateContent(scene, targets),
+            name.Trim(),
+            cancellationToken: interaction.CancellationToken);
+    }
+
+    // The element's name, or its type's when it has none, made unique among the templates.
+    internal static string GetDefaultTemplateName(Element element, ObjectTemplateService templates)
+    {
+        string defaultName = !string.IsNullOrWhiteSpace(element.Name.Value)
+            ? element.Name.Value
+            : TypeDisplayHelpers.GetLocalizedName(element.GetType());
+        return templates.GetUniqueName(defaultName);
+    }
+
+    // The template is stored under its name, so the name has to be a valid file name.
+    private static string? ValidateTemplateName(string value)
+    {
+        if (CommandPaletteInput.Required(value) is { } error) return error;
+
+        return ObjectTemplateService.IsValidTemplateName(value.Trim()) ? null : MessageStrings.InvalidString;
+    }
+
+    private static bool TryGetSelectedElement(
+        IEditorContext? editorContext,
+        [NotNullWhen(true)] out Scene? scene,
+        [NotNullWhen(true)] out Element? element)
+    {
+        scene = editorContext?.GetService<Scene>();
+        element = editorContext?.GetService<IEditorSelection>()?.SelectedObject.Value as Element;
+        return scene is not null && element is not null && scene.Children.Contains(element);
+    }
+
+    private static MediaTime GetSplitTime(IEditorContext editorContext, Scene scene)
+    {
+        MediaTime time = editorContext.GetService<IEditorClock>()?.CurrentTime.Value ?? MediaTime.Zero;
+        return time.RoundToFrame(scene.GetFrameRate(), MidpointRounding.AwayFromZero);
+    }
+}

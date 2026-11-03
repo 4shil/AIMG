@@ -691,3 +691,697 @@ public sealed partial class PropertyEditorMenu : UserControl
     }
 
     private void SyncMenuForDataContext()
+    {
+        toggleLivePreview!.IsVisible = DataContext is IConfigureLivePreview;
+        bool hasTransfer = DataContext is VideoSourceEditorViewModel { HasTransferInterpretation: true };
+        bool hasDeinterlace = DataContext is VideoSourceEditorViewModel { HasDeinterlace: true };
+        if (hasTransfer || hasDeinterlace)
+        {
+            EnsureVideoMenusInitialized();
+        }
+        if (transferInterpretationMenu is not null)
+            transferInterpretationMenu.IsVisible = hasTransfer;
+        if (deinterlaceMenu is not null)
+            deinterlaceMenu.IsVisible = hasDeinterlace;
+
+        bool isLutEditor = DataContext is CubeSourceEditorViewModel;
+        lutFoldersMenu!.IsVisible = isLutEditor;
+        lutFoldersSeparator!.IsVisible = isLutEditor;
+        PropertyEditorViewModel? own = DataContext is PropertyEditorViewModel dataModel
+            ? RowEditor(dataModel)
+            : null;
+        FillCopySubItem(copyPropertyPathSubItem!, own, CopyPropertyPath_Click);
+        FillCopySubItem(copyGetPropertyCodeSubItem!, own, CopyGetPropertyCode_Click);
+
+        _componentSubscription?.Dispose();
+        _componentSubscription = null;
+        if (DataContext is PropertyEditorViewModel model)
+        {
+            _componentSubscription = model.SeparatedProperties.CombineLatest(model.HasExpression)
+                .Subscribe(state => UpdateActionVisibility(model, state.First != null));
+            model.Own(_componentSubscription);
+        }
+        else
+        {
+            UpdateActionVisibility(null, false);
+        }
+    }
+
+    private void Menu_Opening(object? sender, EventArgs e)
+    {
+        EnsureMenuInitialized();
+        if (IsField)
+        {
+            UpdateActionVisibility(
+                DataContext as PropertyEditorViewModel,
+                (DataContext as PropertyEditorViewModel)?.SeparatedComponents.Value is not null);
+            RefreshFieldMenu();
+        }
+
+        if (sender is FAMenuFlyout menu)
+            RefreshMarkerItems(menu);
+        RefreshLutFoldersMenu();
+        RefreshSceneInputMenu();
+        RefreshHtmlVariableMenu();
+        _deinterlaceProbeVersion++;
+        if (deinterlaceStatusItem is not null)
+            deinterlaceStatusItem.IsVisible = false;
+        if (DataContext is not VideoSourceEditorViewModel model)
+            return;
+
+        EnsureVideoMenusInitialized();
+        bool hasTransfer = model.HasTransferInterpretation;
+        bool hasDeinterlace = model.HasDeinterlace;
+        transferInterpretationMenu!.IsVisible = hasTransfer;
+        deinterlaceMenu!.IsVisible = hasDeinterlace;
+        if (hasTransfer)
+            SetCheckedItem(transferInterpretationMenu, model.SelectedTransferInterpretation);
+        if (!hasDeinterlace)
+            return;
+
+        SetCheckedItem(deinterlaceMenu, model.SelectedDeinterlaceMode);
+        SetCheckedItem(deinterlaceFieldOrderMenu!, model.SelectedDeinterlaceFieldOrder);
+        SetCheckedItem(deinterlaceMethodMenu!, model.SelectedDeinterlaceMethod);
+        SetCheckedItem(deinterlaceFrameRateMenu!, model.SelectedDeinterlaceFrameRate);
+        bool canSetOptions = model.SelectedDeinterlaceMode != DeinterlaceMode.Off;
+        deinterlaceFieldOrderMenu!.IsEnabled = canSetOptions;
+        deinterlaceMethodMenu!.IsEnabled = canSetOptions;
+        deinterlaceFrameRateMenu!.IsEnabled = canSetOptions;
+    }
+
+    private async void Menu_Opened(object? sender, EventArgs e)
+    {
+        // A quick decoder probe can complete inline. Start it after IsOpen is set, not during Opening.
+        if (sender is not FAMenuFlyout { IsOpen: true } flyout
+            || DataContext is not VideoSourceEditorViewModel { HasDeinterlace: true } model)
+            return;
+
+        int probeVersion = _deinterlaceProbeVersion;
+        var decoders = ExtensionGuard.FindService<DecoderRegistry>(model) ?? ControlDecoders.GetDecoders(this);
+        if (decoders == null) return;
+
+        var config = ExtensionGuard.FindService<GlobalConfiguration>(model);
+        bool preferProxy = config?.EditorConfig.PreviewSourceMode.Value == PreviewSourceMode.PreferProxy;
+        var preset = ProxyPresetDefinitions.FromConfigValue(config?.ProxyStoreConfig.DefaultPreset.Value ?? (int)ProxyPreset.Quarter);
+
+        var info = await model.ProbeDeinterlaceStatusAsync(decoders, preferProxy, preset);
+        if (probeVersion != _deinterlaceProbeVersion || !flyout.IsOpen || info == null)
+            return;
+
+        string? status = FormatDeinterlaceStatus(info, model.SelectedDeinterlaceMode == DeinterlaceMode.Auto);
+        deinterlaceStatusItem!.Text = status;
+        deinterlaceStatusItem.IsVisible = status != null;
+    }
+
+    private static void SetCheckedItem<T>(FAMenuFlyoutSubItem menu, T? selected) where T : struct, Enum
+    {
+        foreach (var item in menu.Items.OfType<FARadioMenuFlyoutItem>())
+            item.IsChecked = item.Tag is T value && selected is { } choice && EqualityComparer<T>.Default.Equals(choice, value);
+    }
+
+    private static string? FormatDeinterlaceStatus(VideoStreamInfo info, bool auto)
+    {
+        string? order = info.DetectedFieldOrder switch
+        {
+            VideoFieldOrder.Progressive => GraphicsStrings.VideoDeinterlace_Progressive,
+            VideoFieldOrder.TopFieldFirst => GraphicsStrings.VideoDeinterlace_TopFieldFirst,
+            VideoFieldOrder.BottomFieldFirst => GraphicsStrings.VideoDeinterlace_BottomFieldFirst,
+            VideoFieldOrder.Mixed => GraphicsStrings.VideoDeinterlace_Mixed,
+            _ => null,
+        };
+        return info.DeinterlaceStatus switch
+        {
+            DeinterlaceApplicationStatus.Applied when auto => GraphicsStrings.VideoDeinterlace_Automatic,
+            DeinterlaceApplicationStatus.Applied when order != null => $"{order} · {GraphicsStrings.VideoDeinterlace_Applied}",
+            DeinterlaceApplicationStatus.Applied => GraphicsStrings.VideoDeinterlace_Applied,
+            DeinterlaceApplicationStatus.NotNeededProgressive => GraphicsStrings.VideoDeinterlace_ProgressiveNoProcessing,
+            DeinterlaceApplicationStatus.UnsupportedByBackend => GraphicsStrings.VideoDeinterlace_Unsupported,
+            _ => order,
+        };
+    }
+
+    private void RefreshLutFoldersMenu()
+    {
+        if (lutFoldersMenu is null) return;
+        lutFoldersMenu.Items.Clear();
+        if (DataContext is not CubeSourceEditorViewModel { IsDisposed: false } viewModel)
+            return;
+
+        LutLibraryStore store = viewModel.GetLibraryStore();
+        foreach (string folder in store.ExtraFolders)
+        {
+            var removeItem = new FAMenuFlyoutItem
+            {
+                Text = Strings.LutLibraryRemoveFolder,
+                IconSource = new FluentIconSource { Icon = Icon.Delete }
+            };
+            removeItem.Click += (_, _) =>
+            {
+                store.RemoveFolder(folder);
+                RefreshLutFoldersMenu();
+            };
+
+            var folderItem = new FAMenuFlyoutSubItem
+            {
+                Text = folder,
+                IconSource = new FluentIconSource { Icon = Icon.Folder }
+            };
+            folderItem.Items.Add(removeItem);
+            lutFoldersMenu.Items.Add(folderItem);
+        }
+
+        var addItem = new FAMenuFlyoutItem
+        {
+            Text = Strings.LutLibraryAddFolder,
+            IconSource = new FluentIconSource { Icon = Icon.FolderAdd }
+        };
+        addItem.Click += async (_, _) => await AddLutFolderAsync(store);
+        lutFoldersMenu.Items.Add(addItem);
+    }
+
+    private void RefreshSceneInputMenu()
+    {
+        if (linkToSceneInputMenu is null) return;
+        linkToSceneInputMenu.Items.Clear();
+        if (DataContext is not PropertyEditorViewModel model) return;
+        PropertyEditorViewModel own = RowEditor(model);
+        if (!own.CanLinkToSceneInput() || own.GetService<Scene>() is not { } scene) return;
+
+        IReadOnlyList<IProperty> properties = own.EngineProperties;
+
+        SceneInput? followed = SceneInputOperations.FindFollowed(properties);
+        int count = 0;
+        foreach (SceneInput input in SceneInputOperations.FindCompatible(scene, properties))
+        {
+            var item = new FARadioMenuFlyoutItem
+            {
+                GroupName = _sceneInputGroupName,
+                IsChecked = ReferenceEquals(input, followed),
+                Tag = input,
+                Text = input.Name.Value
+            };
+            item.Click += LinkToSceneInput_Click;
+            linkToSceneInputMenu.Items.Add(item);
+            count++;
+        }
+
+        if (count > 0)
+            linkToSceneInputMenu.Items.Add(new FAMenuFlyoutSeparator());
+
+        var newItem = new FAMenuFlyoutItem
+        {
+            Name = "newSceneInputItem",
+            Text = Strings.NewSceneInput,
+            IconSource = new FluentIconSource { Icon = Icon.Add },
+            IsEnabled = own.CanEditProperty.Value && SceneInputOperations.CanCreate(properties)
+        };
+        newItem.Click += NewSceneInput_Click;
+        linkToSceneInputMenu.Items.Add(newItem);
+    }
+
+    private async Task AddLutFolderAsync(LutLibraryStore store)
+    {
+        if (await LutLibraryFolderPicker.PickAsync(this) is { } path)
+        {
+            store.AddFolder(path);
+            RefreshLutFoldersMenu();
+        }
+    }
+
+    private void DeinterlaceOption_Click(object? sender, RoutedEventArgs e)
+    {
+        if (sender is FARadioMenuFlyoutItem item && DataContext is VideoSourceEditorViewModel model)
+            model.SetDeinterlaceOption(item.Tag);
+    }
+
+    private void TransferInterpretation_Click(object? sender, RoutedEventArgs e)
+    {
+        if (sender is FARadioMenuFlyoutItem { Tag: VideoTransferInterpretation value }
+            && DataContext is VideoSourceEditorViewModel model)
+        {
+            model.SetTransferInterpretation(value);
+        }
+    }
+
+    // A path names one property, so a row that properties share asks which one. Each has a row of its own once separated.
+    private void FillCopySubItem(
+        FAMenuFlyoutSubItem subItem, PropertyEditorViewModel? model, EventHandler<RoutedEventArgs> click)
+    {
+        subItem.Items.Clear();
+        if (model is { EditedProperties: { Count: > 1 } properties })
+        {
+            foreach (IPropertyAdapter property in properties)
+            {
+                var item = new FAMenuFlyoutItem { Text = property.DisplayName, Tag = property };
+                item.Click += click;
+                subItem.Items.Add(item);
+            }
+        }
+    }
+
+    private void UpdateActionVisibility(PropertyEditorViewModel? model, bool separated)
+    {
+        if (!_menuInitialized) return;
+
+        bool supportsAnimation = model?.PropertyAdapter is IAnimatablePropertyAdapter && !separated;
+        editAnimationItem!.IsVisible = supportsAnimation;
+        // The inline view lies on the timeline track of an element; a copy that stands for several or an input has none.
+        editInlineAnimationItem!.IsVisible = supportsAnimation
+            && model?.EditsSeveralElements != true
+            && model?.GetService<Element>() != null;
+        removeAnimationItem!.IsVisible = supportsAnimation;
+        separateComponentsItem!.IsVisible = model?.CanSeparateComponents == true && !separated;
+        // The item's state and command are those of the editor it unseparates, which can be the one this one came from.
+        PropertyEditorViewModel? unseparated = separated ? model : model?.SeparatedFrom;
+        unseparateComponentsItem!.IsVisible = unseparated != null;
+        unseparateComponentsItem.DataContext = unseparated;
+        uniformEditorToggle!.IsVisible = model is IConfigureUniformEditor && !separated;
+
+        PropertyEditorViewModel? own = model is not null ? RowEditor(model) : null;
+        IReadOnlyList<IProperty> ownProperties = own?.EngineProperties ?? [];
+        bool isSceneInput = SceneInputCommandsOf(own) is not null;
+        bool holdsInputValue = ownProperties.Any(property => SceneInput.Find(property) is not null);
+        bool followsInput = own is not null && ownProperties.Count > 0
+            && (SceneInputOperations.FindFollowed(ownProperties) is not null
+                || ownProperties.All(property => property is IExpressionProperty
+                {
+                    Expression: IReferenceExpression { HasPropertyPath: true }
+                }));
+        // The components of a followed property do not separate the row's own property, which keeps its expression items.
+        bool supportsExpression = own != null && (!separated || own != model) && SupportsTextExpression(own);
+        editExpressionItem!.IsVisible = supportsExpression && !followsInput;
+        // Separation keeps an existing aggregate expression; let users remove it without discarding the tracks.
+        removeExpressionItem!.IsVisible = (supportsExpression || separated && own?.HasExpression.Value == true) && !followsInput;
+        editExpressionItem.DataContext = own;
+        removeExpressionItem.DataContext = own;
+
+        bool isEngineProperty = own?.PropertyAdapter.GetEngineProperty() != null;
+        linkToAnotherPropertyItem!.IsVisible = supportsExpression && isEngineProperty
+            && own is { EditsSeveralElements: false }
+            && own.GetService<IPropertyLinkSelection>() != null
+            && !holdsInputValue;
+        linkToAnotherPropertyItem.DataContext = own;
+
+        bool canLinkToSceneInput = own is not null && own.CanLinkToSceneInput();
+        linkToSceneInputMenu!.IsVisible = canLinkToSceneInput;
+        linkToSceneInputMenu.DataContext = own;
+        unlinkSceneInputItem!.IsVisible = supportsExpression && followsInput && own is { EditsSeveralElements: false };
+        unlinkSceneInputItem.DataContext = own;
+        expressionSeparator!.IsVisible = editExpressionItem.IsVisible || removeExpressionItem.IsVisible
+            || linkToAnotherPropertyItem.IsVisible || linkToSceneInputMenu.IsVisible || unlinkSceneInputItem.IsVisible;
+        sceneInputSeparator!.IsVisible = isSceneInput;
+        showConnectedPropertiesItem!.IsVisible = isSceneInput;
+        renameSceneInputItem!.IsVisible = isSceneInput;
+        deleteSceneInputItem!.IsVisible = isSceneInput;
+
+        RefreshHtmlVariableMenu(own);
+
+        bool asksWhichProperty = own?.EditedProperties.Count > 1 && !separated;
+        copyPropertyPathItem!.IsVisible = isEngineProperty;
+        copyGetPropertyCodeItem!.IsVisible = isEngineProperty;
+        copyPropertyPathSubItem!.IsVisible = asksWhichProperty;
+        copyGetPropertyCodeSubItem!.IsVisible = asksWhichProperty;
+        copyPropertyPathSeparator!.IsVisible = isEngineProperty || asksWhichProperty;
+    }
+
+    private void SeparateComponents_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not PropertyEditorViewModel model) return;
+
+        model.SeparateComponents();
+        if (EditComponentsInFlyout)
+            Dispatcher.UIThread.Post(() => ShowComponentEditors(model));
+    }
+
+    private void UnseparateComponents_Click(object? sender, RoutedEventArgs e)
+    {
+        if (unseparateComponentsItem?.DataContext is PropertyEditorViewModel model) model.UnseparateComponents();
+    }
+
+    private void Button_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is PropertyEditorViewModel { IsDisposed: false } viewModel)
+        {
+            if (!viewModel.CanEditProperty.Value)
+            {
+                // Keep the copy actions available on a locked clip.
+                if (sender is Button readOnlyButton)
+                    readOnlyButton.ContextFlyout?.ShowAt(readOnlyButton);
+                return;
+            }
+
+            if (EditComponentsInFlyout && viewModel.SeparatedComponents.Value is not null)
+            {
+                ShowComponentEditors(viewModel);
+            }
+            else if (IsField && !viewModel.HasAnimation.Value && !viewModel.HasExpression.Value && !viewModel.IsLinked.Value
+                && viewModel.PropertyAdapter is IAnimatablePropertyAdapter
+                && viewModel.GetService<IEditorClock>() is { } clock)
+            {
+                viewModel.StartAnimation(clock.CurrentTime.Value);
+            }
+            else if (viewModel.HasAnimation.Value && viewModel.GetService<IEditorClock>() is { } editorClock)
+            {
+                MediaTime keyTime = editorClock.CurrentTime.Value;
+                if (symbolIcon.IconVariant == FluentIcons.Common.IconVariant.Filled)
+                {
+                    viewModel.RemoveKeyFrame(keyTime);
+                }
+                else
+                {
+                    viewModel.InsertKeyFrame(keyTime);
+                }
+            }
+            else if (!viewModel.HasAnimation.Value && !viewModel.IsLinked.Value
+                && viewModel.HasExpression.Value && SupportsTextExpression(viewModel))
+            {
+                // The editor does not light-dismiss, so a second click on the button closes it and drops
+                // the unconfirmed edit, as × does.
+                if (_expressionFlyout is { IsOpen: true })
+                {
+                    _expressionFlyout.Hide();
+                }
+                else
+                {
+                    EditExpression_Click(sender, e);
+                }
+            }
+            else if (sender is Button button)
+            {
+                button.ContextFlyout?.ShowAt(button);
+            }
+        }
+    }
+
+    private void ShowComponentEditors(PropertyEditorViewModel model)
+    {
+        if (model.IsDisposed || !ReferenceEquals(DataContext, model) || !this.IsAttachedToVisualTree()
+            || model.SeparatedComponents.Value is null) return;
+
+        var editors = new ComponentEditors(model, combined: null) { MinWidth = 240 };
+        var flyout = new Flyout { Content = editors, Placement = PlacementMode.BottomEdgeAlignedRight };
+        IDisposable closeWhenCombined = model.SeparatedComponents.Where(components => components is null)
+            .Subscribe(_ => flyout.Hide());
+        flyout.Closed += (_, _) =>
+        {
+            closeWhenCombined.Dispose();
+            editors.Dispose();
+        };
+        flyout.ShowAt(this);
+    }
+
+    private void EditAnimation_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is PropertyEditorViewModel { IsDisposed: false, CanEditProperty.Value: true } viewModel
+            && viewModel.PropertyAdapter is IAnimatablePropertyAdapter animatableProperty
+            && viewModel.GetService<IEditorContext>() is { } editorContext)
+        {
+            viewModel.PrepareToEditAnimation();
+
+            // Shows the animation in a graph editor tab.
+            var animation = animatableProperty.Animation as IKeyFrameAnimation;
+            // The value of an input, or a property of an object that is its value.
+            SceneInput? input = viewModel.EngineProperties is [var property, ..]
+                ? (property.GetOwnerObject() as IHierarchical)?.FindHierarchicalParent<SceneInput>()
+                : null;
+            Element? element = input is null ? viewModel.GetService<Element>() : null;
+            GraphEditorTabViewModel graphEditorTab =
+                GraphEditorTabViewModel.FindReusable(editorContext, (Hierarchical?)input ?? element, animation)
+                ?? new GraphEditorTabViewModel(editorContext);
+            graphEditorTab.Element.Value = element;
+            graphEditorTab.Input.Value = input;
+            graphEditorTab.Select(animation);
+            editorContext.OpenToolTab(graphEditorTab);
+        }
+    }
+
+    private void RemoveAnimation_Click(object? sender, RoutedEventArgs e)
+    {
+        // Also a repair on a recovery-protected element, so it follows CanRemoveAnimation.
+        if (DataContext is PropertyEditorViewModel { IsDisposed: false, CanRemoveAnimation.Value: true } viewModel)
+        {
+            viewModel.RemoveAnimation();
+        }
+    }
+
+    private void EditInlineAnimation_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is PropertyEditorViewModel { IsDisposed: false, CanEditProperty.Value: true } viewModel
+            && viewModel.PropertyAdapter is IAnimatablePropertyAdapter animatableProperty
+            && viewModel.GetService<IEditorContext>() is { } editorContext
+            && viewModel.GetService<Element>() is { } element)
+        {
+            viewModel.PrepareToEditAnimation();
+
+            if (animatableProperty.Animation is IKeyFrameAnimation
+                && viewModel.InlineProperty is { } inlineProperty
+                && FindOrOpenTimeline(editorContext) is { } timeline)
+            {
+                timeline.AttachInline(inlineProperty, element);
+            }
+        }
+    }
+
+    // The inline view lives in the timeline, so a closed timeline is opened first, the way
+    // "Edit animation" opens its graph editor tab.
+    private static TimelineTabViewModel? FindOrOpenTimeline(IEditorContext editorContext)
+    {
+        if (editorContext.FindToolTab<TimelineTabViewModel>() is { } timeline)
+            return timeline;
+
+        var created = new TimelineTabViewModel(editorContext);
+        if (editorContext.OpenToolTab(created))
+            return created;
+
+        created.Dispose();
+        return null;
+    }
+
+    private void EditExpression_Click(object? sender, RoutedEventArgs e)
+    {
+        // Opening the editor again would stack a second one over it; the open one keeps its edit.
+        if (_expressionFlyout is { IsOpen: true }) return;
+
+        if (DataContext is PropertyEditorViewModel model)
+        {
+            PropertyEditorViewModel viewModel = RowEditor(model);
+            if (!viewModel.IsDisposed && viewModel.CanEditProperty.Value && SupportsTextExpression(viewModel))
+            {
+                ShowExpressionEditor(viewModel, viewModel.ExpressionError);
+            }
+        }
+    }
+
+    private void ShowExpressionEditor(PropertyEditorViewModel viewModel, string? initialError)
+    {
+        string? currentExpression = viewModel.GetExpressionString();
+
+        var flyout = new ExpressionEditorFlyout();
+        flyout.Placement = PlacementMode.BottomEdgeAlignedRight;
+        flyout.ExpressionText = currentExpression ?? "";
+        flyout.ErrorMessage = initialError;
+        if (viewModel.ExpressionExample is { } example)
+        {
+            flyout.ExpressionHint = string.Format(Strings.Expression_ReturnsBothValues, example);
+            flyout.ExpressionPlaceholder = example;
+        }
+        flyout.Confirmed += (_, args) =>
+        {
+            if (string.IsNullOrWhiteSpace(args.ExpressionText))
+            {
+                if (viewModel.HasExpression.Value)
+                {
+                    viewModel.RemoveExpression();
+                }
+
+                return;
+            }
+
+            args.IsValid = viewModel.SetExpression(args.ExpressionText, out var error);
+            args.Error = error;
+        };
+
+        _expressionFlyout = flyout;
+        flyout.ShowAt(this);
+    }
+
+    // A link failed, so show its error the way the expression editor does, over the old expression.
+    private void ShowLinkFailure(PropertyEditorViewModel viewModel, string error)
+    {
+        if (_expressionFlyout is { IsOpen: true }) return;
+
+        if (!viewModel.IsDisposed && viewModel.CanEditProperty.Value && SupportsTextExpression(viewModel))
+        {
+            ShowExpressionEditor(viewModel, error);
+        }
+    }
+
+    private void LinkToAnotherProperty_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not PropertyEditorViewModel model) return;
+        PropertyEditorViewModel viewModel = RowEditor(model);
+        if (viewModel is not { IsDisposed: false, CanEditProperty.Value: true }
+            || viewModel.GetService<IPropertyLinkSelection>() is not { } linkSelection)
+        {
+            return;
+        }
+
+        // Choosing the item of the property that is picking again ends the picking.
+        if (linkSelection.IsSelectingLinkTarget.Value && linkSelection.IsSource(viewModel))
+            linkSelection.CancelLinkSelection();
+        else
+            linkSelection.BeginLinkSelection(viewModel);
+    }
+
+    private static bool SupportsTextExpression(PropertyEditorViewModel viewModel)
+        => viewModel.SeparatedComponents.Value == null
+           && viewModel.PropertyAdapter is IExpressionPropertyAdapter
+           && viewModel.PropertyAdapter.GetEngineProperty() is not IExpressionProperty { IsReference: true };
+
+    private void LinkToSceneInput_Click(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not FARadioMenuFlyoutItem { Tag: SceneInput input }
+            || DataContext is not PropertyEditorViewModel model)
+        {
+            return;
+        }
+
+        PropertyEditorViewModel viewModel = RowEditor(model);
+        if (viewModel is not { IsDisposed: false, CanEditProperty.Value: true }) return;
+        if (ReferenceEquals(SceneInputOperations.FindFollowed(viewModel.EngineProperties), input)) return;
+        viewModel.LinkToSceneInput(input);
+    }
+
+    private void NewSceneInput_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not PropertyEditorViewModel model) return;
+        PropertyEditorViewModel viewModel = RowEditor(model);
+        if (viewModel is { IsDisposed: false, CanEditProperty.Value: true })
+            viewModel.LinkToNewSceneInput();
+    }
+
+    private void UnlinkSceneInput_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not PropertyEditorViewModel model) return;
+        PropertyEditorViewModel viewModel = RowEditor(model);
+        if (viewModel is { IsDisposed: false, CanEditProperty.Value: true })
+            viewModel.UnlinkFromSceneInput();
+    }
+
+    // The commands of the input whose whole value the row edits. A row of a part of it, such as one of two separated
+    // properties, has none, as the input's own row lies above it.
+    private static ISceneInputCommands? SceneInputCommandsOf(PropertyEditorViewModel? own)
+        => own is { IsDisposed: false, EngineProperties: [var first, ..] properties }
+           && SceneInput.Find(first)?.GetValueProperties().SequenceEqual(properties) == true
+            ? own.GetService<ISceneInputCommands>()
+            : null;
+
+    private ISceneInputCommands? SceneInputCommands
+        => DataContext is PropertyEditorViewModel model ? SceneInputCommandsOf(RowEditor(model)) : null;
+
+    private void ShowConnectedProperties_Click(object? sender, RoutedEventArgs e)
+    {
+        // The menu closes on the click, and the popup opens over the row once it has.
+        if (SceneInputCommands is { } commands)
+            Dispatcher.UIThread.Post(() => ShowConnectedProperties(commands), DispatcherPriority.Loaded);
+    }
+
+    private void ShowConnectedProperties(ISceneInputCommands commands)
+    {
+        if (!this.IsAttachedToVisualTree()) return;
+
+        SceneInputConnectionsViewModel connections = commands.CreateConnections();
+        var view = new SceneInputConnectionsView { DataContext = connections };
+        var flyout = new Flyout { Content = view, Placement = PlacementMode.BottomEdgeAlignedRight };
+        view.Leaving += (_, _) => flyout.Hide();
+        flyout.Closed += (_, _) => connections.Dispose();
+        flyout.ShowAt(menuButton);
+    }
+
+    private void RenameSceneInput_Click(object? sender, RoutedEventArgs e)
+    {
+        if (SceneInputCommands is not { } commands) return;
+
+        var flyout = new RenameFlyout { Text = commands.Name };
+        flyout.Confirmed += (_, text) => commands.Rename(text);
+        flyout.ShowAt(menuButton);
+    }
+
+    private void DeleteSceneInput_Click(object? sender, RoutedEventArgs e) => SceneInputCommands?.Delete();
+
+    private static IHtmlVariableCommands? HtmlVariableCommandsOf(PropertyEditorViewModel? own)
+        => own is { IsDisposed: false, EngineProperties: [var first] }
+           && first.GetOwnerObject() is HtmlVariable
+            ? own.GetService<IHtmlVariableCommands>()
+            : null;
+
+    private void RefreshHtmlVariableMenu()
+        => RefreshHtmlVariableMenu(DataContext is PropertyEditorViewModel model ? RowEditor(model) : null);
+
+    private void RefreshHtmlVariableMenu(PropertyEditorViewModel? own)
+    {
+        if (!_menuInitialized) return;
+
+        IHtmlVariableCommands? htmlVarCommands = HtmlVariableCommandsOf(own);
+        bool canRenameHtmlVar = htmlVarCommands?.CanRename == true;
+        bool canDeleteHtmlVar = htmlVarCommands?.CanDelete == true;
+        htmlVariableSeparator!.IsVisible = canRenameHtmlVar || canDeleteHtmlVar;
+        renameHtmlVariableItem!.IsVisible = canRenameHtmlVar;
+        deleteHtmlVariableItem!.IsVisible = canDeleteHtmlVar;
+    }
+
+    private IHtmlVariableCommands? HtmlVariableCommands
+        => DataContext is PropertyEditorViewModel model ? HtmlVariableCommandsOf(RowEditor(model)) : null;
+
+    private void RenameHtmlVariable_Click(object? sender, RoutedEventArgs e)
+    {
+        if (HtmlVariableCommands is not { CanRename: true } commands) return;
+
+        var flyout = new RenameFlyout { Text = commands.Name };
+        flyout.Confirmed += (_, text) => commands.Rename(text);
+        flyout.ShowAt(menuButton);
+    }
+
+    private void DeleteHtmlVariable_Click(object? sender, RoutedEventArgs e)
+    {
+        if (HtmlVariableCommands is { CanDelete: true } commands)
+            commands.Delete();
+    }
+
+    private void RemoveExpression_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is PropertyEditorViewModel model)
+        {
+            PropertyEditorViewModel viewModel = RowEditor(model);
+            if (viewModel is { IsDisposed: false, CanEditProperty.Value: true })
+                viewModel.RemoveExpression();
+        }
+    }
+
+    private async void CopyPropertyPath_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is PropertyEditorViewModel model
+            && RowEditor(model) is { IsDisposed: false } viewModel
+            && PropertyToCopy(sender, viewModel).GetEngineProperty() is { } engineProperty
+            && engineProperty.GetOwnerObject() is { } engineObject
+            && TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
+        {
+            await clipboard.SetTextAsync(PropertyPaths.Path(engineObject, engineProperty));
+        }
+    }
+
+    private async void CopyGetPropertyCode_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is PropertyEditorViewModel model
+            && RowEditor(model) is { IsDisposed: false } viewModel
+            && PropertyToCopy(sender, viewModel).GetEngineProperty() is { } engineProperty
+            && engineProperty.GetOwnerObject() is { } engineObject
+            && TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
+        {
+            await clipboard.SetTextAsync(PropertyPaths.GetPropertyCode(engineObject, engineProperty));
+        }
+    }
+
+    private static IPropertyAdapter PropertyToCopy(object? sender, PropertyEditorViewModel viewModel)
+        => (sender as Control)?.Tag as IPropertyAdapter ?? viewModel.PropertyAdapter;
+}

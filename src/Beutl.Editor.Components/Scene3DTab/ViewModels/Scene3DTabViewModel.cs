@@ -367,3 +367,372 @@ internal sealed class Scene3DTabViewModel : IToolContext
                 count++;
         }
 
+        return count == 1;
+    }
+
+    private static void Synchronize<T>(ObservableCollection<T> target, IReadOnlyList<T> source)
+    {
+        for (int i = target.Count - 1; i >= 0; i--)
+        {
+            if (!ContainsReference(source, target[i]))
+                target.RemoveAt(i);
+        }
+
+        for (int i = 0; i < source.Count; i++)
+        {
+            T item = source[i];
+            int current = IndexOfReference(target, item);
+            if (current < 0)
+                target.Insert(i, item);
+            else if (current != i)
+                target.Move(current, i);
+        }
+    }
+
+    private static bool ContainsReference<T>(IReadOnlyList<T> list, T item)
+    {
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (ReferenceEquals(list[i], item)) return true;
+        }
+
+        return false;
+    }
+
+    private static int IndexOfReference<T>(ObservableCollection<T> list, T item)
+    {
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (ReferenceEquals(list[i], item)) return i;
+        }
+
+        return -1;
+    }
+
+    private void SetSelectedRow(Scene3DItemViewModel? row)
+    {
+        if (ReferenceEquals(SelectedRow.Value, row)) return;
+        _syncingSelection = true;
+        try
+        {
+            SelectedRow.Value = row;
+        }
+        finally
+        {
+            _syncingSelection = false;
+        }
+    }
+
+    internal void UserSelectRow(Scene3DItemViewModel row)
+    {
+        if (_disposed || _updatingTree || _syncingSelection) return;
+        if (ReferenceEquals(SelectedRow.Value, row)) return;
+        ExpandAncestors(row);
+        SetSelectedRow(row);
+        _host.Select(row.RootScene, row.Object, row.SelectionElement);
+    }
+
+    private void OnHostSelectionChanged(object? sender, EventArgs e)
+    {
+        if (_disposed) return;
+        if (!IsSelected.Value) return;
+        SyncSelectionFromHost();
+    }
+
+    private void SyncSelectionFromHost()
+    {
+        if (_disposed) return;
+        Scene3DItemSelection? selection = _host.SelectedItem;
+        Scene3DItemViewModel? target = null;
+        if (selection is { } selected
+            && _rows.TryGetValue(selected.Item, out Scene3DItemViewModel? row)
+            && ReferenceEquals(row.RootScene, selected.Scene)
+            && _usedRows.Contains(row))
+        {
+            target = row;
+        }
+
+        if (target is null)
+        {
+            if (SelectedRow.Value is not null) SetSelectedRow(null);
+            return;
+        }
+
+        if (ReferenceEquals(SelectedRow.Value, target)) return;
+        ExpandAncestors(target);
+        SetSelectedRow(target);
+    }
+
+    private static void ExpandAncestors(Scene3DItemViewModel row)
+    {
+        Scene3DItemViewModel? parent = row.Parent;
+        while (parent is not null)
+        {
+            parent.IsExpanded.Value = true;
+            parent = parent.Parent;
+        }
+    }
+
+    private void UpdateVisibility()
+    {
+        bool searching = IsSearching.Value;
+        ShowTree.Value = !IsEmpty.Value && !searching;
+        ShowSearchResults.Value = !IsEmpty.Value && searching;
+    }
+
+    private void UpdateSearch()
+    {
+        bool searching = !string.IsNullOrEmpty(SearchText.Value);
+        IsSearching.Value = searching;
+        var matches = new List<Scene3DItemViewModel>();
+        if (searching)
+        {
+            AddMatches(Roots, SearchWords.Parse(SearchText.Value), matches);
+        }
+
+        bool oldUpdating = _updatingTree;
+        _updatingTree = true;
+        try
+        {
+            Synchronize(SearchResults, matches);
+        }
+        finally
+        {
+            _updatingTree = oldUpdating;
+        }
+
+        UpdateVisibility();
+    }
+
+    private static void AddMatches(
+        IEnumerable<Scene3DItemViewModel> rows,
+        SearchWords words,
+        List<Scene3DItemViewModel> matches)
+    {
+        foreach (Scene3DItemViewModel row in rows)
+        {
+            if (words.Match(row.Name.Value))
+                matches.Add(row);
+            AddMatches(row.Children, words, matches);
+        }
+    }
+
+    internal void ToggleSearch()
+    {
+        if (IsSearchOpen.Value)
+        {
+            CloseSearch();
+        }
+        else
+        {
+            IsSearchOpen.Value = true;
+        }
+    }
+
+    internal void CloseSearch()
+    {
+        IsSearchOpen.Value = false;
+        if (SearchText.Value.Length > 0) SearchText.Value = string.Empty;
+    }
+
+    internal void ToggleVisibility(Scene3DItemViewModel row)
+    {
+        if (_disposed || !row.CanEdit.Value || !ElementEditability.IsEditable(row.EditElement, _scene)) return;
+        if (_objectService?.SetEnabled(row.Object, !row.Object.IsEnabled.Value) == true)
+            row.IsHidden.Value = !row.Object.IsEnabled.Value;
+    }
+
+    internal bool CanFrameRow(Scene3DItemViewModel row)
+        => row.Object is Object3D or Light3D && _host.CanFrame;
+
+    internal void FrameRow(Scene3DItemViewModel row)
+    {
+        if (!CanFrameRow(row)) return;
+        _host.FrameSelection();
+    }
+
+    internal bool CanShowOnTimelineRow(Scene3DItemViewModel row)
+    {
+        Element? element = row.SelectionElement;
+        return element is not null && _scene.Children.Contains(element);
+    }
+
+    internal void ShowOnTimelineRow(Scene3DItemViewModel row)
+    {
+        if (!CanShowOnTimelineRow(row) || _sceneLocator is null) return;
+        _sceneLocator.Locate(new SceneLocation
+        {
+            Scene = _scene,
+            Element = row.SelectionElement,
+            Time = CurrentTime,
+        }, SceneLocateOptions.None);
+    }
+
+    internal IReadOnlyList<ModelCamera> ModelCamerasOf(Scene3DItemViewModel row)
+        => ModelSourceOf(row)?.Cameras ?? [];
+
+    internal IReadOnlyList<ModelLight> ModelLightsOf(Scene3DItemViewModel row)
+        => ModelSourceOf(row)?.Lights ?? [];
+
+    internal bool CanUseModelCamera(Scene3DItemViewModel row)
+    {
+        if (_disposed || ModelCamerasOf(row).Count == 0) return false;
+        if (!ElementEditability.IsEditable(SceneElementOf(row), _scene)) return false;
+        return !row.RootScene.Camera.HasExpression;
+    }
+
+    internal void UseModelCamera(Scene3DItemViewModel row, int index)
+    {
+        if (!CanUseModelCamera(row) || ModelSourceOf(row) is not { } source) return;
+        if ((uint)index >= (uint)source.Cameras.Count) return;
+        Camera3D camera = ModelSceneItems.CreateCamera(source, index, ModelWorldMatrixOf(row));
+        row.RootScene.Camera.Value = camera;
+        _history?.Commit(CommandNames.EditProperty);
+    }
+
+    internal bool CanAddModelLights(Scene3DItemViewModel row)
+    {
+        if (_disposed || ModelLightsOf(row).Count == 0) return false;
+        return ElementEditability.IsEditable(SceneElementOf(row), _scene);
+    }
+
+    internal void AddModelLights(Scene3DItemViewModel row)
+    {
+        if (!CanAddModelLights(row) || ModelSourceOf(row) is not { } source) return;
+        IReadOnlyList<Light3D> lights = ModelSceneItems.CreateLights(source, ModelWorldMatrixOf(row));
+        if (lights.Count == 0) return;
+        foreach (Light3D light in lights)
+            row.RootScene.Lights.Add(light);
+        _history?.Commit(CommandNames.AddObject);
+    }
+
+    internal IReadOnlyList<int> ModelAnimationsOf(Scene3DItemViewModel row)
+        => row.Object is Model3D model ? model.AnimatableAnimationIndices() : [];
+
+    internal bool CanApplyModelAnimation(Scene3DItemViewModel row)
+    {
+        if (_disposed || row.Object is not Model3D model || ModelAnimationsOf(row).Count == 0) return false;
+        if (!row.CanEdit.Value || !ElementEditability.IsEditable(row.EditElement, _scene)) return false;
+        return model.CanApplyAnimation();
+    }
+
+    internal void ApplyModelAnimation(Scene3DItemViewModel row, int index)
+    {
+        if (!CanApplyModelAnimation(row) || row.Object is not Model3D model) return;
+        if (!ModelAnimationsOf(row).Contains(index)) return;
+        model.ApplyAnimation(index);
+        _history?.Commit(CommandNames.EditProperty);
+    }
+
+    internal static Matrix4x4 EvaluateModelWorldMatrix(Scene3DItemViewModel row, CompositionContext context)
+    {
+        Matrix4x4 world = Matrix4x4.Identity;
+        for (Scene3DItemViewModel? current = row; current?.Object is Object3D obj; current = current.Parent)
+        {
+            world *= Object3D.ComposeMatrix(
+                obj.Position.Evaluate(context), obj.Rotation.Evaluate(context), obj.Scale.Evaluate(context));
+        }
+
+        return world;
+    }
+
+    private Matrix4x4 ModelWorldMatrixOf(Scene3DItemViewModel row)
+        => EvaluateModelWorldMatrix(row, new CompositionContext(CurrentTime));
+
+    private static ModelSource? ModelSourceOf(Scene3DItemViewModel row)
+        => (row.Object as Model3D)?.Source.Value;
+
+    private static Element? SceneElementOf(Scene3DItemViewModel row)
+    {
+        Scene3DItemViewModel current = row;
+        while (current.Parent is { } parent)
+            current = parent;
+        return current.EditElement;
+    }
+
+    internal bool CanRenameRow(Scene3DItemViewModel row) => row.CanEdit.Value && !_disposed;
+
+    internal string? RenameTextOf(Scene3DItemViewModel row)
+        => TakesNameFromElement(row.Object, row.Element) ? row.Element.Name.Value : row.Object.Name.Value;
+
+    internal void RenameRow(Scene3DItemViewModel row, string? text)
+    {
+        if (!CanRenameRow(row)) return;
+        string name = text?.Trim() ?? string.Empty;
+        if (TakesNameFromElement(row.Object, row.Element))
+        {
+            if (row.Element.Name.Value != name) _attributeService?.SetName(row.Element, name);
+            return;
+        }
+
+        if (row.Object.Name.Value == name) return;
+        row.Object.Name.Value = name;
+        _history?.Commit(CommandNames.EditProperty);
+    }
+
+    internal bool CanDeleteRow(Scene3DItemViewModel row)
+    {
+        if (_disposed || !row.CanEdit.Value) return false;
+        if (row.Kind is Scene3DItemKind.Camera or Scene3DItemKind.Skybox) return false;
+        if (row.IsModelPart) return false;
+        if (row.Kind == Scene3DItemKind.Scene) return row.Element is not null;
+        return row.Element is not null || row.ParentList is not null;
+    }
+
+    internal void DeleteRow(Scene3DItemViewModel row)
+    {
+        if (!CanDeleteRow(row)) return;
+        if (row.Element is { } element)
+        {
+            int nonPortalCount = 0;
+            foreach (EngineObject obj in element.Objects)
+            {
+                if (obj is not PortalObject) nonPortalCount++;
+            }
+
+            if (nonPortalCount == 1 && element.Objects.Contains(row.Object))
+                _structureService?.Delete(_scene, [element]);
+            else
+                _objectService?.Remove(element, row.Object);
+            return;
+        }
+
+        if (row.ParentList is { } list && list.IndexOf(row.Object) is var index and >= 0)
+        {
+            list.RemoveAt(index);
+            _history?.Commit(CommandNames.RemoveObject);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        Detach();
+        _host.SelectedItemChanged -= OnHostSelectionChanged;
+        _disposables.Dispose();
+        foreach (Scene3DItemViewModel row in _rows.Values)
+        {
+            row.Children.Clear();
+            row.Dispose();
+        }
+
+        _rows.Clear();
+        _usedRows.Clear();
+        Roots.Clear();
+        SearchResults.Clear();
+        SelectedRow.Dispose();
+        IsSearchOpen.Dispose();
+        SearchText.Dispose();
+        IsEmpty.Dispose();
+        IsSearching.Dispose();
+        ShowTree.Dispose();
+        ShowSearchResults.Dispose();
+        IsSelected.Dispose();
+        Header.Dispose();
+    }
+
+    public object? GetService(Type serviceType) => null;
+    public void WriteToJson(JsonObject json) { }
+    public void ReadFromJson(JsonObject json) { }
+}
