@@ -249,3 +249,254 @@ export class ClaudeAdapter implements Adapter, ClaudeConnectionOwner {
     async steer(turn: Turn, request: TurnRequest): Promise<boolean> {
         return this.connection?.steer(turn, this.formatPrompt(request)) === true;
     }
+
+    async stopBackgroundTask(toolCallId: string): Promise<BackgroundStopResult> {
+        return await this.connection?.stopTask(toolCallId) ?? "unavailable";
+    }
+
+    private formatPrompt(request: TurnRequest): string {
+        // Claude uses slash syntax for native skills. Keep ordinary text such as "$100" intact.
+        return formatPrompt(request).replace(/^\$([\p{L}\p{N}_.:-]+)(?=\s|$)/u, (token, name: string) => {
+            const skillName = request.providerSkills?.find(skill => skill.toLowerCase() === name.toLowerCase())
+                ?? this.skillNames.get(name.toLowerCase());
+            return skillName ? `/${skillName}` : token;
+        });
+    }
+
+    private publishSuggestions(entries: ComposerSuggestion[]): void {
+        this.skillNames = new Map(entries.filter(entry => entry.kind === "skill").map(entry => [entry.name.toLowerCase(), entry.name]));
+        this.host.publishSuggestions(entries);
+    }
+
+    async cancel(): Promise<boolean> {
+        return await this.connection?.cancel() === true;
+    }
+
+    async close(): Promise<void> {
+        this.closed.abort();
+        this.disconnect(500);
+        await Promise.all([this.stopDiscovery?.(), this.closing]);
+    }
+
+    async setMode(mode: PermissionMode): Promise<void> {
+        if (mode === this.mode) return;
+        this.mode = mode;
+        // What was allowed for the session ends with the mode it was allowed in, and only a new CLI forgets it. While this one
+        // has a command in the background, it asks for each call instead.
+        if (this.connection?.hasGrants) {
+            if (!this.connection.hasRunningWork) {
+                this.disconnect();
+                return;
+            }
+            this.connection.ignoresGrants = true;
+        }
+        await this.change(({ messages, canBypassPermissions }) => messages.setPermissionMode(permissionMode(mode, canBypassPermissions)));
+    }
+
+    async setModel(model?: string, effort?: string): Promise<void> {
+        const [previousModel, previousEffort] = [this.model, this.effort];
+        this.model = model;
+        this.effort = effort;
+        if (model !== previousModel) await this.change(({ messages }) => messages.setModel(model));
+        if (effort !== previousEffort) await this.change(({ messages }) => messages.applyFlagSettings({ effortLevel: effortLevel(effort) ?? null }));
+    }
+
+    // Changes a setting of the open CLI. One that cannot take it gives way to a new one, which starts with it.
+    private async change(apply: (connection: ClaudeConnection) => Promise<unknown>): Promise<void> {
+        if (!this.connection) return;
+        try {
+            await withTimeout(apply(this.connection), 3000, "Claude Code did not take a changed setting.");
+        } catch (error) {
+            console.error(errorMessage(error));
+            this.disconnect();
+        }
+    }
+
+    saveSession(id: string): void {
+        if (id && id !== this.sessionId) {
+            this.sessionId = id;
+            this.host.saveSessionId(id);
+        }
+    }
+
+    saveEntry(id: string): void {
+        this.lastEntryId = id;
+    }
+
+    private options(connection: ClaudeConnection): Options {
+        const { forkFrom } = this.host.options;
+        const servers = Object.fromEntries(this.host.options.mcpServers.map((server): [string, McpServerConfig] => [
+            server.name, { type: "stdio", command: server.command, args: server.args, env: server.env },
+        ]));
+        connection.canBypassPermissions = this.mode === "fullAccess";
+        return {
+            ...this.baseOptions(child => { connection.process = child; }),
+            model: this.model,
+            effort: effortLevel(this.effort),
+            // A session that branches off gets an ID of its own when it starts, which every later run resumes.
+            ...(this.sessionId ? { resume: this.sessionId }
+                : forkFrom && { resume: forkFrom.sessionId, resumeSessionAt: forkFrom.entryId, forkSession: true }),
+            includePartialMessages: true,
+            forwardSubagentText: true,
+            promptSuggestions: this.host.options.predictsNextMessage,
+            permissionMode: permissionMode(this.mode, connection.canBypassPermissions),
+            allowDangerouslySkipPermissions: connection.canBypassPermissions,
+            mcpServers: servers,
+            mcpServersDelivery: "initialize",
+            canUseTool: this.permission(connection),
+            hooks: {
+                PreToolUse: [{ onFailure: "block", timeout: hookTimeout, hooks: [async input => {
+                    if (input.hook_event_name !== "PreToolUse") return {};
+                    // The CLI goes on by itself after a command in the background. Its tools wait for the turn that records
+                    // what they edit. Subagents have one, but for the ones of the CLI's own housekeeping.
+                    const hasTurn = input.agent_id !== undefined
+                        || await withTimeout(connection.whenTurn(), turnDeadline * 1000, "").then(() => true, () => false);
+                    const asks = (this.mode === "supervised" || connection.ignoresGrants)
+                        && !readTools.has(input.tool_name) && !todoTools.has(input.tool_name);
+                    if (hasTurn && input.tool_name !== "AskUserQuestion" && !asks)
+                        return {};
+                    return {
+                        hookSpecificOutput: {
+                            hookEventName: "PreToolUse",
+                            permissionDecision: hasTurn ? "ask" : "deny",
+                            permissionDecisionReason: hasTurn ? undefined : "Beutl is not ready for this yet.",
+                        },
+                    };
+                }] }],
+            },
+        };
+    }
+
+    private baseOptions(started: (child: ProviderProcess) => void): Options {
+        const { executablePath, workingDirectory, environment } = this.host.options;
+        return {
+            pathToClaudeCodeExecutable: executablePath,
+            cwd: workingDirectory,
+            // Without this, newer models have no list of what is to do. They make one when the user asks for it, and until then it
+            // costs next to nothing. A setting of the user's own comes first.
+            env: { CLAUDE_CODE_ENABLE_TODO_TOOLS: "1", ...process.env, ...environment },
+            settingSources: ["user", "project"],
+            strictMcpConfig: true,
+            spawnClaudeCodeProcess: ({ command, args, cwd, env, signal }) => {
+                // The SDK wraps a CLI path that is a script, such as a .js file, in the current JS executable.
+                // The embedded process is a .NET apphost, so always launch the explicitly resolved CLI.
+                const cliArgs = sameExecutable(command, executablePath) ? args
+                    : args[0] && sameExecutable(args[0], executablePath) ? args.slice(1) : undefined;
+                if (!cliArgs) throw new Error("Claude SDK attempted to launch an unexpected executable.");
+                const child = new ProviderProcess(
+                    this.host, executablePath, [...(this.host.options.arguments ?? []), ...cliArgs], cwd, env);
+                started(child);
+                const stop = () => { void child.stop(); };
+                signal.addEventListener("abort", stop, { once: true });
+                void child.closed.then(() => signal.removeEventListener("abort", stop));
+                if (signal.aborted) stop();
+                return child.child;
+            },
+        };
+    }
+
+    private permission(connection: ClaudeConnection): CanUseTool {
+        return async (name, input, options) => {
+            const turn = options.agentID ? connection.turn : await connection.whenTurn();
+            if (!turn || options.signal.aborted || turn.signal.aborted)
+                return { behavior: "deny", message: "The turn was cancelled." };
+
+            if (name === "AskUserQuestion")
+                return await this.handleAskUserQuestion(turn, input, options.toolUseID);
+
+            if (name === "Read" && turn.hasFile(input.file_path))
+                return { behavior: "allow", updatedInput: input, toolUseID: options.toolUseID };
+
+            const mcpServer = options.mcpServer;
+            const mcpServerName = mcpServer
+                ? (mcpServer.source === "dynamic" && this.host.options.mcpServers.some(server => server.name === mcpServer.name)
+                    ? mcpServer.name : undefined)
+                : findMcpServerName(this.host.options.mcpServers, name);
+            const decision = await turn.permission({
+                toolName: name,
+                mcpServerName,
+                isReadOnly: readTools.has(name),
+                description: options.title ?? options.description ?? options.decisionReason,
+                options: [
+                    { decision: "allowOnce", label: "Allow once" },
+                    ...(!options.suppressAlwaysAllowRule ? [{ decision: "allowAlways" as const, label: "Allow for session" }] : []),
+                    { decision: "rejectOnce", label: "Reject once" },
+                    { decision: "rejectAlways", label: "Reject for session" },
+                ],
+            });
+            if (!isAllowed(decision))
+                return { behavior: "deny", message: "Permission denied by Beutl.", toolUseID: options.toolUseID };
+            const updatedPermissions = decision === "allowAlways" && !options.suppressAlwaysAllowRule ? options.suggestions : undefined;
+            if (updatedPermissions?.length) connection.hasGrants = true;
+            return { behavior: "allow", updatedInput: input, toolUseID: options.toolUseID, updatedPermissions };
+        };
+    }
+
+    private async handleAskUserQuestion(
+        turn: Turn,
+        input: Record<string, unknown>,
+        toolUseID: string,
+    ): Promise<Awaited<ReturnType<CanUseTool>>> {
+        const questions = Array.isArray(input.questions) ? input.questions.flatMap((value, index): Question[] => {
+            const item = record(value);
+            if (typeof item?.question !== "string") return [];
+            const options = Array.isArray(item.options) ? item.options.flatMap(value => {
+                const option = record(value);
+                return typeof option?.label === "string"
+                    ? [{ label: option.label, description: typeof option.description === "string" ? option.description : undefined }] : [];
+            }) : undefined;
+            return [{ id: String(index), text: item.question, options,
+                header: typeof item.header === "string" ? item.header : undefined, multiSelect: item.multiSelect === true }];
+        }) : [];
+        const answers = await turn.ask(questions);
+        const updated = Object.fromEntries(questions.flatMap(question =>
+            answers[question.id]?.length ? [[question.text, question.multiSelect
+                ? answers[question.id].join(", ") : answers[question.id][0]]] : []));
+        return Object.keys(updated).length
+            ? { behavior: "allow", updatedInput: { ...input, answers: updated }, toolUseID }
+            : { behavior: "deny", message: "No answer was provided.", toolUseID };
+    }
+}
+
+async function planLimits(messages: Query): Promise<UsageLimit[]> {
+    const { rate_limits: plan } = await messages.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
+    if (!plan) return [];
+    // Paid usage goes on where the plan ends.
+    const ends = plan.extra_usage?.is_enabled !== true;
+    const limit = (windowMinutes: number, window?: { utilization: number | null; resets_at: string | null } | null, model?: string): UsageLimit[] =>
+        typeof window?.utilization !== "number" ? [] : [{ windowMinutes, model, usedPercent: window.utilization,
+            resetsAt: window.resets_at ?? undefined, isReached: ends && window.utilization >= 100 }];
+    return [
+        ...limit(5 * 60, plan.five_hour), ...limit(week, plan.seven_day),
+        ...limit(week, plan.seven_day_opus, "Opus"), ...limit(week, plan.seven_day_sonnet, "Sonnet"),
+        ...(plan.model_scoped ?? []).flatMap(window => limit(week, window, window.display_name)),
+    ];
+}
+
+// Only a CLI that was started for full access can switch to it. Any other asks for each call, and Beutl allows them all.
+function permissionMode(mode: PermissionMode, canBypass: boolean): NonNullable<Options["permissionMode"]> {
+    switch (mode) {
+        case "fullAccess": return canBypass ? "bypassPermissions" : "default";
+        case "auto": return "auto";
+        case "autoAcceptEdits": return "acceptEdits";
+        default: return "default";
+    }
+}
+
+function effortLevel(effort?: string): Options["effort"] {
+    return effort === "low" || effort === "medium" || effort === "high" || effort === "xhigh" || effort === "max" ? effort : undefined;
+}
+
+function suggestions(commands: Awaited<ReturnType<Query["supportedCommands"]>>, names: string[] = [], skills: string[] = []): ComposerSuggestion[] {
+    const entries = new Map<string, ComposerSuggestion>();
+    for (const name of names) entries.set(name, { name, kind: "command", source: "claude" });
+    for (const name of skills) entries.set(name, { name, kind: "skill", source: "claude" });
+    for (const { name, description, argumentHint, builtin, aliases } of commands ?? []) {
+        for (const key of [name, ...(aliases ?? [])]) {
+            const existing = entries.get(key);
+            if (!key || (key !== name && existing?.description) || (!builtin && existing?.kind === "command" && existing.description)) continue;
+            entries.set(key, { name: key, description, argumentHint, kind: builtin ? "command" : "skill", source: "claude" });
+        }
+    }
+    return [...entries.values()];
+}

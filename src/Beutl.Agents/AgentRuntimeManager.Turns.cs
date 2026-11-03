@@ -294,3 +294,299 @@ public sealed partial class AgentRuntimeManager
             {
                 if (session is not { ProviderOpen: true, Active: null } || (!withWork && session.BackgroundWork is { HasWork: true }))
                     return;
+                if (session.Gate.Wait(0))
+                {
+                    closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    session.ClosingIdle = closing;
+                    break;
+                }
+            }
+            if (!withWork)
+                return;
+            // Without a turn, something short holds the gate, such as a change of the model.
+            await session.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            session.Gate.Release();
+        }
+        try
+        {
+            await CloseIdleSessionAsync(session, threadId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Could not close the idle agent session of thread {ThreadId}.", threadId);
+        }
+        finally
+        {
+            lock (session.Sync)
+            {
+                session.ClosingIdle = null;
+                session.Gate.Release();
+                closing.TrySetResult();
+            }
+        }
+    }
+
+    private async Task<AgentThreadMetadata> RecoverMissingSessionAsync(
+        Session session, string projectPath, Guid threadId, ActiveTurn turn, CancellationToken cancellationToken)
+    {
+        await FlushTimelineAsync().ConfigureAwait(false);
+        await CloseIdleSessionAsync(session, threadId, cancellationToken).ConfigureAwait(false);
+        var notice = new AgentErrorNotice(threadId, turn.Id, DateTimeOffset.UtcNow, AgentStrings.SessionResetNotice);
+        var updated = await StoreAndPublishAsync(
+            () => _store.ResetContextAsync(projectPath, notice, restorePreviousMessages: true, cancellationToken), notice, turn)
+            .ConfigureAwait(false);
+        turn.SkipNextUserMessage = turn.UserMessageRecorded;
+        return updated;
+    }
+
+    // The conversation for a session that has none of it: the first message, and the last ones as far as the budget goes. It
+    // is about 6,000 tokens of English, and up to 24,000 of a language such as Japanese.
+    private async Task<IReadOnlyList<AgentConversationMessage>?> ReadPreviousMessagesAsync(
+        string projectPath, Guid threadId, CancellationToken cancellationToken, Guid? excludeTurnId = null,
+        int messageCharacterLimit = 2_000, int budget = 24_000)
+    {
+        var timeline = await _store.ReadTimelineAsync(projectPath, threadId, cancellationToken).ConfigureAwait(false);
+        var messages = new List<AgentConversationMessage>();
+        AgentUserMessage? firstUser = null;
+        for (int i = timeline.Count - 1; i >= 0 && timeline[i] is not AgentContextCleared; i--)
+        {
+            if (excludeTurnId is { } excluded && timeline[i].TurnId == excluded)
+                continue;
+            if (timeline[i] is AgentUserMessage userMessage && !string.IsNullOrWhiteSpace(userMessage.Text))
+                firstUser = userMessage;
+            if (budget <= 0)
+                continue;
+            var (role, text) = timeline[i] switch
+            {
+                AgentUserMessage user => ("user", TextOf(user)),
+                AgentAssistantMessageCompleted { ParentToolCallId: null } assistant => ("assistant", assistant.Text),
+                _ => ("", "")
+            };
+            if (string.IsNullOrWhiteSpace(text))
+                continue;
+
+            text = AgentThreadStore.Truncate(text, messageCharacterLimit);
+            budget -= text.Length;
+            if (budget >= 0)
+                messages.Add(new AgentConversationMessage(role, text));
+        }
+        messages.Reverse();
+        if (firstUser is not null)
+        {
+            var firstMessage = new AgentConversationMessage("user", AgentThreadStore.Truncate(TextOf(firstUser), messageCharacterLimit));
+            if (!messages.Contains(firstMessage))
+                messages.Insert(0, firstMessage);
+        }
+        return messages.Count == 0 ? null : messages;
+
+        static string TextOf(AgentUserMessage user) => user.Notes is { Count: > 0 } notes
+            ? string.Join('\n', notes.Select(note => $"- {note.Describe()}").Prepend(user.Text)) : user.Text;
+    }
+
+    public async Task CancelTurnAsync(Guid threadId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_sessions.TryGetValue(threadId, out var session) || session.Active is not { } turn)
+            return;
+        try
+        {
+            await turn.Cancellation.CancelAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            // The turn completed before it could be cancelled.
+        }
+        await turn.Completed.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<bool> SteerTurnAsync(AgentTurnRequest request, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_sessions.TryGetValue(request.ThreadId, out var session)
+            || session.Active is not { } turn || turn.Id != request.TurnId || turn.Token.IsCancellationRequested)
+            return false;
+
+        var ready = await Task.WhenAny(turn.Started.Task, turn.Completed.Task).WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (ready != turn.Started.Task || session.Active != turn || turn.Token.IsCancellationRequested)
+            return false;
+
+        bool steered = await _bridge.SteerTurnAsync(request, cancellationToken).ConfigureAwait(false);
+        if (steered)
+        {
+            turn.AcceptedSteers.Enqueue(request);
+            await FlushTimelineAsync().ConfigureAwait(false);
+        }
+        return steered;
+    }
+
+    private static AgentTurnRequest MergeAcceptedSteers(AgentTurnRequest request, ActiveTurn turn)
+    {
+        AgentTurnRequest[] steers = [.. turn.AcceptedSteers];
+        if (steers.Length == 0)
+            return request;
+
+        var texts = new List<string>(steers.Length + 1);
+        if (!string.IsNullOrWhiteSpace(request.Text))
+            texts.Add(request.Text);
+        foreach (AgentTurnRequest steer in steers)
+        {
+            if (!string.IsNullOrWhiteSpace(steer.Text))
+                texts.Add(steer.Text);
+        }
+
+        AgentContextSnapshot? context = request.Context;
+        bool? includeSceneContext = request.IncludeSceneContext;
+        List<AgentAttachedFile>? contextAttachedFiles = context?.AttachedFiles is { Count: > 0 } ? [.. context.AttachedFiles] : null;
+        List<AgentContextMention>? contextMentions = context?.Mentions is { Count: > 0 } ? [.. context.Mentions] : null;
+        // A steer with a scene snapshot is a fresher view of the scene's outside edits and replaces
+        // them, including clearing an obsolete warning. A steer without one captured no scene state,
+        // so it leaves the earlier values alone.
+        IReadOnlyList<AgentManualEditSummary>? editsSinceLastTurn = context?.EditsSinceLastTurn;
+        int? undoneSelfEditsCount = context?.UndoneSelfEditsCount;
+
+        foreach (AgentTurnRequest steer in steers)
+        {
+            if (steer.Context is { } steerContext)
+            {
+                context = steerContext;
+                AddMissing(ref contextAttachedFiles, steerContext.AttachedFiles);
+                AddMissing(ref contextMentions, steerContext.Mentions);
+                if (steerContext.SceneId is not null)
+                {
+                    editsSinceLastTurn = steerContext.EditsSinceLastTurn;
+                    undoneSelfEditsCount = steerContext.UndoneSelfEditsCount;
+                }
+                else
+                {
+                    editsSinceLastTurn = steerContext.EditsSinceLastTurn ?? editsSinceLastTurn;
+                    undoneSelfEditsCount = steerContext.UndoneSelfEditsCount ?? undoneSelfEditsCount;
+                }
+            }
+            if (steer.IncludeSceneContext is true)
+                includeSceneContext = true;
+            else
+                includeSceneContext ??= steer.IncludeSceneContext;
+        }
+
+        if (context is not null)
+        {
+            // The merged values are the newest view; writing them even when null keeps an obsolete
+            // warning from surviving a fresher scene snapshot.
+            context = context with
+            {
+                AttachedFiles = contextAttachedFiles ?? context.AttachedFiles,
+                Mentions = contextMentions ?? context.Mentions,
+                EditsSinceLastTurn = editsSinceLastTurn,
+                UndoneSelfEditsCount = undoneSelfEditsCount
+            };
+        }
+
+        return request with
+        {
+            Text = string.Join("\n\n", texts),
+            Context = context,
+            Attachments = Concat(request.Attachments, steers, static steer => steer.Attachments),
+            Mentions = Concat(request.Mentions, steers, static steer => steer.Mentions),
+            Notes = Concat(request.Notes, steers, static steer => steer.Notes),
+            BundledSkills = Concat(request.BundledSkills, steers, static steer => steer.BundledSkills),
+            ProviderSkills = Concat(request.ProviderSkills, steers, static steer => steer.ProviderSkills),
+            IncludeSceneContext = includeSceneContext
+        };
+
+        static List<T>? Concat<T>(
+            IReadOnlyList<T>? first, AgentTurnRequest[] steers, Func<AgentTurnRequest, IReadOnlyList<T>?> select)
+        {
+            List<T>? all = first is { Count: > 0 } ? [.. first] : null;
+            foreach (AgentTurnRequest steer in steers)
+            {
+                if (select(steer) is { Count: > 0 } items)
+                    (all ??= []).AddRange(items);
+            }
+            return all;
+        }
+
+        static void AddMissing<T>(ref List<T>? list, IReadOnlyList<T>? items)
+        {
+            if (items is not { Count: > 0 })
+                return;
+            list ??= [];
+            foreach (T item in items)
+            {
+                if (!list.Contains(item))
+                    list.Add(item);
+            }
+        }
+    }
+
+    public Task<AgentBackgroundStopResult> StopBackgroundTaskAsync(
+        Guid threadId, Guid turnId, string toolCallId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_sessions.TryGetValue(threadId, out var session))
+            return Task.FromResult(AgentBackgroundStopResult.Unavailable);
+        bool runs = session.Active is { } turn && turn.Id == turnId && !turn.Token.IsCancellationRequested;
+        // It goes on after its turn, which has ended or is about to.
+        bool goesOn = session.BackgroundWork is { } work
+            && work.Running.Any(call => call.TurnId == turnId && call.ToolCallId == toolCallId);
+        return runs || goesOn
+            ? _bridge.StopBackgroundTaskAsync(threadId, turnId, toolCallId, cancellationToken)
+            : Task.FromResult(AgentBackgroundStopResult.Unavailable);
+    }
+
+    private async Task<AgentPermissionDecision> DecidePermissionAsync(AgentPermissionRequest request, CancellationToken cancellationToken)
+    {
+        if (!_sessions.TryGetValue(request.ThreadId, out var session) || session.Active is not { } turn || turn.Id != request.TurnId)
+            return AgentPermissionDecision.RejectOnce;
+
+        if (turn.Mode == AgentPermissionMode.FullAccess)
+            return AgentPermissionDecision.AllowOnce;
+
+        var key = (request.McpServerName, request.ToolName, request.Description);
+        if (session.RememberedDecisions.TryGetValue(key, out var remembered))
+            return remembered;
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, turn.Token);
+        // Registered before anything is awaited, so a phone that has seen the request can answer it.
+        var pending = new PendingAnswer(request,
+            answer => turn.Callbacks.PermissionAnsweredElsewhere?.Invoke(request, (AgentPermissionDecision)answer));
+        turn.PendingAnswers[request.RequestId] = pending;
+        try
+        {
+            await FlushTimelineAsync().ConfigureAwait(false);
+            turn.PresentedPermissions.TryAdd(request.RequestId, 0);
+            var decision = await WaitForUserAsync(session, request.ThreadId, turn,
+                () => WaitForFirstAnswerAsync(pending, token => turn.Callbacks.Permission(request, token), linked.Token))
+                .ConfigureAwait(false);
+            if (decision is AgentPermissionDecision.AllowAlways or AgentPermissionDecision.RejectAlways)
+                session.RememberedDecisions[key] = decision;
+            return decision;
+        }
+        finally
+        {
+            turn.PendingAnswers.TryRemove(new KeyValuePair<string, PendingAnswer>(request.RequestId, pending));
+        }
+    }
+
+    private async Task<IReadOnlyDictionary<string, string[]>> AnswerQuestionAsync(
+        AgentUserQuestionRequest request, CancellationToken cancellationToken)
+    {
+        if (!_sessions.TryGetValue(request.ThreadId, out var session) || session.Active is not { } turn || turn.Id != request.TurnId)
+            return new Dictionary<string, string[]>();
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, turn.Token);
+        var pending = new PendingAnswer(request,
+            answer => turn.Callbacks.QuestionAnsweredElsewhere?.Invoke(request, (IReadOnlyDictionary<string, string[]>)answer));
+        turn.PendingAnswers[request.RequestId] = pending;
+        try
+        {
+            await FlushTimelineAsync().ConfigureAwait(false);
+            return await WaitForUserAsync(session, request.ThreadId, turn,
+                () => WaitForFirstAnswerAsync(pending, token => turn.Callbacks.Question(request, token), linked.Token))
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            turn.PendingAnswers.TryRemove(new KeyValuePair<string, PendingAnswer>(request.RequestId, pending));
+        }
+    }
+}
