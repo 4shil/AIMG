@@ -269,3 +269,275 @@ public sealed class ProjectPackageService
             return null;
         }
         finally
+        {
+            // Only remove directories owned by this import, never another import's destination.
+            CleanupTempDirectory(publishedDirectory);
+            CleanupTempDirectory(stagingDirectory);
+        }
+    }
+
+    /// <summary>
+    /// Makes a new project from the project in a package, as a template: a copy named <paramref name="name"/> in a
+    /// folder of that name in <paramref name="location"/>, with its project file renamed to match.
+    /// </summary>
+    /// <returns>The new project's file.</returns>
+    /// <exception cref="ArgumentException"><paramref name="name"/> is not a single folder name.</exception>
+    /// <exception cref="IOException">The folder exists already, or the package holds no project.</exception>
+    /// <exception cref="UnsupportedFileVersionException">The packaged project needs a newer version of Beutl.</exception>
+    public async Task<string> CreateFromTemplateAsync(
+        string packagePath,
+        string location,
+        string name,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(packagePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(location);
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        // A name that is a path would put the project, or its file, somewhere other than location.
+        if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name is "." or "..")
+            throw new ArgumentException("The name must be a single folder name.", nameof(name));
+
+        location = Path.GetFullPath(location);
+        string destination = Path.Combine(location, name);
+        if (Directory.Exists(destination) || File.Exists(destination))
+            throw new IOException(MessageStrings.AlreadyExists);
+
+        Directory.CreateDirectory(location);
+        string stagingDirectory = Path.Combine(location, $".beutl-template-{Guid.NewGuid():N}");
+        try
+        {
+            CreatePrivateDirectory(stagingDirectory);
+
+            string projectDir = Path.Combine(stagingDirectory, "project");
+            await ExtractWithoutGitAsync(packagePath, projectDir, cancellationToken);
+
+            string projectFile = FindProjectFile(projectDir) ?? throw new IOException("The package holds no project file.");
+            string renamed = Path.Combine(projectDir, $"{name}.{EditorConstants.ProjectFileExtension}");
+            if (!string.Equals(projectFile, renamed, StringComparison.Ordinal))
+            {
+                File.Move(projectFile, renamed);
+                // The files kept for the project under .beutl are named after its file, so they follow it.
+                MoveSidecar(projectFile, renamed, EditorConstants.ThumbnailFolder, ".png");
+                MoveSidecar(projectFile, renamed, EditorConstants.ViewStateFolder, ".config");
+            }
+
+            // Each project made from a template gets an Id of its own, which keys what Beutl keeps for it, such as agent threads.
+            if (JsonHelper.JsonRestore(renamed) is JsonObject projectJson)
+            {
+                projectJson["Id"] = Guid.NewGuid();
+                projectJson.JsonSave(renamed);
+            }
+
+            // Reading it checks the project, and that this version of Beutl can open it, before it is published.
+            _ = CoreSerializer.RestoreFromUri<Project>(UriHelper.CreateFromPath(renamed));
+            cancellationToken.ThrowIfCancellationRequested();
+            Directory.Move(projectDir, destination);
+            _logger.LogInformation("Created a project from the template {PackagePath} in {Destination}", packagePath, destination);
+            return Path.Combine(destination, Path.GetFileName(renamed));
+        }
+        finally
+        {
+            CleanupTempDirectory(stagingDirectory);
+        }
+    }
+
+    // What a tool keeps in a dock layout to be restored as that tool. The rest of its object is the tool's own state,
+    // such as a browser's address or the folder a file browser shows, which belongs to this machine.
+    private static readonly string[] s_toolLayoutKeys = ["$type", "id", "extension"];
+
+    /// <summary>
+    /// The dock layout of a scene's view state, as a template or a package keeps it: the arrangement and the tools in
+    /// it, without each tool's own state. Null when the view state holds no layout.
+    /// </summary>
+    internal static JsonObject? TemplateLayoutOf(JsonObject viewState)
+    {
+        var layout = new JsonObject();
+        foreach (string key in EditorConstants.DockLayoutViewStateKeys)
+        {
+            if (viewState[key] is { } value)
+                layout[key] = value.DeepClone();
+        }
+
+        RemoveToolState(layout["DockLayout"]);
+        return layout.Count > 0 ? layout : null;
+    }
+
+    private static void RemoveToolState(JsonNode? node)
+    {
+        switch (node)
+        {
+            case JsonObject obj when obj["$type"] is JsonValue type && type.TryGetValue(out string? name) && name == "tool":
+                foreach (string key in obj.Select(property => property.Key).Except(s_toolLayoutKeys).ToArray())
+                    obj.Remove(key);
+                break;
+            case JsonObject obj:
+                foreach (JsonNode? child in obj.Select(property => property.Value).ToArray())
+                    RemoveToolState(child);
+                break;
+            case JsonArray array:
+                foreach (JsonNode? item in array)
+                    RemoveToolState(item);
+                break;
+        }
+    }
+
+    private static void MoveSidecar(string projectFile, string renamed, string folder, string extension)
+    {
+        string source = EditorConstants.GetProjectSidecarPath(projectFile, folder, extension);
+        if (File.Exists(source))
+            File.Move(source, EditorConstants.GetProjectSidecarPath(renamed, folder, extension));
+    }
+
+    // A package keeps what makes the project a template: its picture, and each scene's dock layout. The rest of the
+    // .beutl folders stays out, as this machine's view of the project. Neither is needed to open the project, so a
+    // file that cannot be read leaves only itself out.
+    private async Task CopyTemplateSidecarsAsync(
+        Project project, string projectDir, string tempProjectDir, CancellationToken cancellationToken)
+    {
+        string thumbnail = EditorConstants.GetProjectSidecarPath(project.Uri!.LocalPath, EditorConstants.ThumbnailFolder, ".png");
+        try
+        {
+            if (File.Exists(thumbnail))
+            {
+                string target = Path.Combine(tempProjectDir, Path.GetRelativePath(projectDir, thumbnail));
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                await ResourceRelocationService.CopyFileAsync(thumbnail, target, cancellationToken);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning(ex, "Failed to keep the project's picture in the package");
+        }
+
+        foreach (ProjectItem item in project.Items)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (item.Uri is not { IsFile: true } uri || !FilePathComparison.IsSameOrDescendant(projectDir, uri.LocalPath))
+                continue;
+
+            string viewState = Path.Combine(
+                Path.GetDirectoryName(uri.LocalPath)!,
+                EditorConstants.BeutlFolder,
+                EditorConstants.ViewStateFolder,
+                Path.GetFileNameWithoutExtension(uri.LocalPath) + ".config");
+            try
+            {
+                if (!File.Exists(viewState)
+                    || JsonNode.Parse(await File.ReadAllTextAsync(viewState, cancellationToken)) is not JsonObject state)
+                {
+                    continue;
+                }
+
+                if (TemplateLayoutOf(state) is not { } layout)
+                    continue;
+
+                string target = Path.Combine(tempProjectDir, Path.GetRelativePath(projectDir, viewState));
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                layout.JsonSave(target);
+            }
+            catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(ex, "Failed to keep the dock layout of {Scene} in the package", uri.LocalPath);
+            }
+        }
+    }
+
+    private static string PublishImportedDirectory(
+        string sourceDirectory, string parentDirectory, string directoryName, CancellationToken cancellationToken)
+    {
+        for (int counter = 0; ; counter++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string path = Path.Combine(parentDirectory, counter == 0 ? directoryName : $"{directoryName}_{counter}");
+            try
+            {
+                // The validated directory is nonempty. A competing publication cannot replace it.
+                Directory.Move(sourceDirectory, path);
+                return path;
+            }
+            catch (IOException) when (Directory.Exists(path) || File.Exists(path))
+            {
+                // Another process may have claimed the name after we started extracting.
+            }
+        }
+    }
+
+    // Keep untrusted contents private until extraction, sanitization and validation finish.
+    private static void CreatePrivateDirectory(string path)
+    {
+        if (OperatingSystem.IsWindows())
+            Directory.CreateDirectory(path);
+        else
+            Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    private static async Task ExtractWithoutGitAsync(string packagePath, string projectDir, CancellationToken cancellationToken)
+    {
+        await ZipFile.ExtractToDirectoryAsync(packagePath, projectDir, cancellationToken);
+        await Task.Run(() => RemoveGitMetadata(projectDir, cancellationToken), cancellationToken);
+    }
+
+    private static string? FindProjectFile(string projectDir)
+        => Directory.GetFiles(projectDir, $"*.{EditorConstants.ProjectFileExtension}", SearchOption.TopDirectoryOnly)
+            .FirstOrDefault();
+
+    private static void RemoveGitMetadata(string directory, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        // Resolve through the filesystem too, including aliases accepted by its name comparison.
+        string gitPath = Path.Combine(directory, ".git");
+        if (Directory.Exists(gitPath))
+            Directory.Delete(gitPath, recursive: true);
+        else if (File.Exists(gitPath))
+            File.Delete(gitPath);
+
+        foreach (string path in Directory.GetFileSystemEntries(directory))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (string.Equals(Path.GetFileName(path), ".git", StringComparison.OrdinalIgnoreCase))
+            {
+                if (Directory.Exists(path))
+                    Directory.Delete(path, recursive: true);
+                else
+                    File.Delete(path);
+            }
+            else if (Directory.Exists(path))
+            {
+                RemoveGitMetadata(path, cancellationToken);
+            }
+        }
+    }
+
+    private static async Task CopyDirectoryAsync(
+        string sourceDir, string destDir, string excludedOutputPath, CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(destDir);
+
+        foreach (string file in Directory.GetFiles(sourceDir))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // Linked worktrees and submodules use a .git file rather than a directory.
+            if (string.Equals(Path.GetFileName(file), ".git", StringComparison.OrdinalIgnoreCase))
+                continue;
+            // Replacing a package inside the project must not embed its previous contents,
+            // including assets the user has since removed. Resolve aliases of the output too.
+            if (string.Equals(FilePathComparison.ResolveCanonicalPath(file), excludedOutputPath, StringComparison.Ordinal))
+                continue;
+            string destFile = Path.Combine(destDir, Path.GetFileName(file));
+            await ResourceRelocationService.CopyFileAsync(file, destFile, cancellationToken);
+        }
+
+        foreach (string subDir in Directory.GetDirectories(sourceDir))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string dirName = Path.GetFileName(subDir);
+
+            // Share the current project, not local view state or recoverable repository history.
+            if (dirName == EditorConstants.BeutlFolder || string.Equals(dirName, ".git", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            string destSubDir = Path.Combine(destDir, dirName);
+            await CopyDirectoryAsync(subDir, destSubDir, excludedOutputPath, cancellationToken);
+        }
+    }
+}

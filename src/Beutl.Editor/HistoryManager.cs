@@ -534,3 +534,540 @@ public sealed partial class HistoryManager : IDisposable
         {
             (HistoryOrigin actor, long lastCommitSequence) = _lastActorCommitSequences[i];
             if (!actor.IsSameActor(transaction.Origin))
+                continue;
+
+            if (transaction.CommitSequence > lastCommitSequence)
+                _lastActorCommitSequences[i] = (actor, transaction.CommitSequence);
+            return;
+        }
+
+        // A scene has very few distinct actors, so a list stays small and reads without hashing.
+        _lastActorCommitSequences.Add((transaction.Origin, transaction.CommitSequence));
+    }
+
+    private void RollbackCurrentTransaction_NoLock()
+    {
+        if (_currentTransaction.HasOperations)
+        {
+            _logger.LogDebug(
+                "Rolling back current transaction (ID: {TransactionId}, Operations: {OperationCount})",
+                _currentTransaction.Id,
+                _currentTransaction.OperationCount);
+            ReplayTransaction_NoLock(_currentTransaction, redo: false);
+        }
+
+        _currentTransaction = CreateTransaction();
+    }
+
+    private void RollbackIsolatedTransaction_NoLock(ref bool stateChanged)
+    {
+        HistoryTransaction transaction = _currentTransaction;
+        _currentTransaction = CreateTransaction();
+        RevertDetachedTransaction_NoLock(transaction, ref stateChanged);
+    }
+
+    private void RevertDetachedTransaction_NoLock(HistoryTransaction transaction, ref bool stateChanged)
+    {
+        if (transaction.HasOperations)
+        {
+            _logger.LogDebug(
+                "Rolling back isolated transaction (ID: {TransactionId}, Operations: {OperationCount})",
+                transaction.Id,
+                transaction.OperationCount);
+            List<Exception>? failures = null;
+            bool incompleteRollback = false;
+            using (HistoryReplay.EnterReplay())
+            using (HistoryReplay.EnterUndo())
+            {
+                for (int i = transaction.Operations.Count - 1; i >= 0; i--)
+                {
+                    try
+                    {
+                        transaction.Operations[i].Revert();
+                    }
+                    catch (Exception ex)
+                    {
+                        // Even an unchanged Revert leaves its original edit applied.
+                        // This detached transaction cannot be retried, so only a
+                        // completed Revert preserves the previous replay baseline.
+                        incompleteRollback |= transaction.Operations[i].FailureState != ChangeOperationFailureState.Completed;
+                        (failures ??= []).Add(ex);
+                    }
+                }
+            }
+
+            if (incompleteRollback)
+            {
+                RestrictReplayToCurrentIndex_NoLock();
+                stateChanged = true;
+                _logger.LogError("Isolated history rollback did not complete; preserving history and blocking replay across the failure boundary.");
+            }
+
+            if (failures is [var failure])
+                throw failure;
+            if (failures is { Count: > 1 })
+                throw new AggregateException("One or more history rollback operations failed.", failures);
+        }
+    }
+
+    private static IEnumerable<Exception> GetRollbackFailures(Exception failure)
+    {
+        return failure is AggregateException aggregate
+            ? aggregate.Flatten().InnerExceptions
+            : [failure];
+    }
+
+    internal long GetNextSequenceNumber() => _sequenceGenerator.GetNext();
+
+    public void Record(ChangeOperation operation)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(operation);
+
+        // A pending transaction belongs to the actor that started it; a different one commits it first.
+        HistoryOrigin currentOrigin = HistoryOriginScope.CurrentOrUser;
+        bool committedPrevious = false;
+        bool sessionCompleted = false;
+        lock (_lock)
+        {
+            if (HistoryReplay.IsActive)
+            {
+                _logger.LogDebug("Recording suppressed, ignoring operation: {OperationType}", operation.GetType().Name);
+                return;
+            }
+
+            if (IsInSessionScope_NoLock())
+            {
+                // An open gesture owns its undo entry; another actor's write would silently merge into it.
+                if (_activeSession!.Transaction.Origin != currentOrigin)
+                {
+                    throw new InvalidOperationException(
+                        "Cannot record operations from a different history origin inside an active edit session.");
+                }
+
+                _activeSession.Transaction.AddOperation(operation);
+                Interlocked.Increment(ref _changeVersion);
+            }
+            else
+            {
+                HistoryTransaction? previousToPublish = null;
+                if (!_currentTransaction.HasOperations)
+                {
+                    if (!ReferenceEquals(_currentTransaction, _activeIsolatedTransaction))
+                        _currentTransaction.Origin = currentOrigin;
+                }
+                else if (!_isolatedTransactionActive && _entryPublicationDepth == 0
+                         && _currentTransaction.Origin != currentOrigin)
+                {
+                    // Detach the earlier actor's pending transaction and stage the already-applied
+                    // incoming operation first, so a synchronous entry observer cannot record a
+                    // later mutation ahead of it. Complete any yielding session before publishing
+                    // the earlier entry so undo order stays chronological.
+                    previousToPublish = _currentTransaction;
+                    _currentTransaction = CreateTransaction();
+                    _currentTransaction.Origin = currentOrigin;
+                }
+
+                _currentTransaction.AddOperation(operation);
+                Interlocked.Increment(ref _changeVersion);
+
+                if (previousToPublish is not null)
+                {
+                    sessionCompleted = CompleteYieldingSessionBeforeCommit_NoLock();
+                    PushTransaction_NoLock(previousToPublish, name: null, expression: null);
+                    committedPrevious = true;
+                }
+            }
+        }
+
+        if (committedPrevious || sessionCompleted)
+            NotifyStateChanged();
+        if (sessionCompleted)
+            DrainQueuedEdits();
+    }
+
+    public bool Undo() => MoveHistory(redo: false);
+
+    public bool Redo() => MoveHistory(redo: true);
+
+    private bool MoveHistory(bool redo)
+    {
+        ThrowIfDisposed();
+        FireBeforeMutation();
+        bool attemptedMutation = false;
+        try
+        {
+            lock (_lock)
+            {
+                ThrowIfHistoryControlIsBlocked_NoLock();
+                if (IsEditSessionOpen_NoLock("Undo/Redo"))
+                    return false;
+
+                attemptedMutation = _currentTransaction.HasOperations;
+                RollbackCurrentTransaction_NoLock();
+                // Uncommitted edits, such as a drag outside an edit session, are all that this move takes back.
+                if (attemptedMutation)
+                    return true;
+
+                Stack<HistoryTransaction> source = redo ? _redoStack : _undoStack;
+                if (!(redo ? CanRedo : CanUndo))
+                    return false;
+
+                HistoryTransaction transaction = source.Peek();
+                _logger.LogDebug("{Action} transaction: {TransactionName} (ID: {TransactionId})",
+                    redo ? "Redoing" : "Undoing", transaction.Name, transaction.Id);
+                attemptedMutation = true;
+                ReplayTopTransaction_NoLock(transaction, redo);
+                return true;
+            }
+        }
+        finally
+        {
+            // A failing operation can already have changed the model. Publish the
+            // surviving state even when replay was stopped at a failure boundary.
+            if (attemptedMutation)
+                NotifyStateChanged();
+            DrainQueuedEdits();
+        }
+    }
+
+    public void Clear()
+    {
+        ThrowIfDisposed();
+
+        lock (_lock)
+        {
+            ThrowIfHistoryControlIsBlocked_NoLock();
+            if (_activeSession is not null)
+                throw new InvalidOperationException("History cannot be cleared while an edit session is open.");
+
+            ClearHistory_NoLock();
+        }
+
+        NotifyStateChanged();
+    }
+
+    private void ClearHistory_NoLock()
+    {
+        int undoCount = _undoStack.Count;
+        int redoCount = _redoStack.Count;
+        _undoStack.Clear();
+        _redoStack.Clear();
+        _minimumReplayIndex = 0;
+        _maximumReplayIndex = int.MaxValue;
+
+        // Avoid Clear() + Add(): a VM mirror on a different thread would
+        // queue both events; the Reset path would resync to the already
+        // re-added initial entry, and the queued Add would then duplicate
+        // it. Emitting Replace + RemoveAt lets each event apply
+        // independently without a Reset.
+        HistoryEntry newInitial = HistoryEntry.CreateInitial();
+        ReplaceEntry(0, newInitial);
+        for (int i = _entries.Count - 1; i > 0; i--)
+        {
+            RemoveEntryAt(i);
+        }
+
+        _logger.LogDebug("Cleared history stacks (Undo: {UndoCount}, Redo: {RedoCount})", undoCount, redoCount);
+    }
+
+    public bool JumpTo(int index) => JumpTo(index, expectedUndoSuffix: null);
+
+    internal bool CanUndoTransactions(IReadOnlyList<long> transactionIds)
+    {
+        ThrowIfDisposed();
+        lock (_lock)
+        {
+            return MatchesUndoSuffix_NoLock(transactionIds);
+        }
+    }
+
+    internal bool UndoTransactions(IReadOnlyList<long> transactionIds)
+        => JumpTo(0, transactionIds);
+
+    private bool MatchesUndoSuffix_NoLock(IReadOnlyList<long> transactionIds)
+    {
+        int target = _undoStack.Count - transactionIds.Count;
+        if (transactionIds.Count == 0 || _activeSession is not null || _currentTransaction.HasOperations
+            || !IsReplayIndexReachable_NoLock(target))
+            return false;
+
+        for (int i = 0; i < transactionIds.Count; i++)
+        {
+            if (_entries[target + i + 1].TransactionId != transactionIds[i])
+                return false;
+        }
+        return true;
+    }
+
+    private bool JumpTo(int index, IReadOnlyList<long>? expectedUndoSuffix)
+    {
+        ThrowIfDisposed();
+
+        FireBeforeMutation();
+
+        bool moved = false;
+        bool stateMutated = false;
+        Exception? failure = null;
+
+        try
+        {
+            lock (_lock)
+            {
+                ThrowIfHistoryControlIsBlocked_NoLock();
+                if (IsEditSessionOpen_NoLock("JumpTo"))
+                    return false;
+
+                // BeforeMutation can commit a user's debounced edit. Verify after it runs,
+                // under the same lock that protects the entire replay.
+                if (expectedUndoSuffix is not null)
+                {
+                    if (!MatchesUndoSuffix_NoLock(expectedUndoSuffix))
+                        return false;
+                    index = _undoStack.Count - expectedUndoSuffix.Count;
+                }
+
+                if (!IsReplayIndexReachable_NoLock(index))
+                {
+                    _logger.LogDebug("JumpTo requested with unreachable index: {Index} (Entries: {EntryCount})",
+                        index, _entries.Count);
+                    return false;
+                }
+
+                if (_currentTransaction.HasOperations)
+                {
+                    _logger.LogDebug("Rolling back current transaction before JumpTo");
+                    // The outer finally publishes the state even when the revert throws.
+                    stateMutated = true;
+                    DiscardPendingTransaction_NoLock();
+                }
+
+                try
+                {
+                    while (_undoStack.Count > index)
+                    {
+                        HistoryTransaction transaction = _undoStack.Peek();
+                        _logger.LogDebug("JumpTo undoing transaction: {TransactionName} (ID: {TransactionId})", transaction.Name, transaction.Id);
+                        stateMutated = true;
+                        ReplayTopTransaction_NoLock(transaction, redo: false);
+                        moved = true;
+                    }
+
+                    while (_undoStack.Count < index && _redoStack.Count > 0)
+                    {
+                        HistoryTransaction transaction = _redoStack.Peek();
+                        _logger.LogDebug("JumpTo redoing transaction: {TransactionName} (ID: {TransactionId})", transaction.Name, transaction.Id);
+                        stateMutated = true;
+                        ReplayTopTransaction_NoLock(transaction, redo: true);
+                        moved = true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "JumpTo failed at undo={UndoCount}, redo={RedoCount}, target={Target}",
+                        _undoStack.Count, _redoStack.Count, index);
+                    failure = ex;
+                }
+            }
+        }
+        finally
+        {
+            if (stateMutated)
+            {
+                NotifyStateChanged();
+            }
+
+            DrainQueuedEdits();
+        }
+
+        if (failure is not null)
+        {
+            throw failure;
+        }
+        return moved;
+    }
+
+    // Always replace the current transaction even if Revert throws,
+    // otherwise the same operations would re-apply on the next commit.
+    private void DiscardPendingTransaction_NoLock()
+    {
+        try
+        {
+            ReplayTransaction_NoLock(_currentTransaction, redo: false);
+        }
+        finally
+        {
+            _currentTransaction = CreateTransaction();
+        }
+    }
+
+    private bool IsReplayIndexReachable_NoLock(int index)
+        => index >= 0 && index < _entries.Count
+           && index >= _minimumReplayIndex && index <= _maximumReplayIndex;
+
+    // Both retryable and uncertain failures retain the transaction on its
+    // originating stack; only retryable failures may be replayed again.
+    private void ReplayTopTransaction_NoLock(HistoryTransaction transaction, bool redo)
+    {
+        _beforeReplay.OnNext(System.Reactive.Unit.Default);
+        ReplayTransaction_NoLock(transaction, redo);
+
+        Stack<HistoryTransaction> source = redo ? _redoStack : _undoStack;
+        Stack<HistoryTransaction> destination = redo ? _undoStack : _redoStack;
+        source.Pop();
+        destination.Push(transaction);
+    }
+
+    private void ReplayTransaction_NoLock(HistoryTransaction transaction, bool redo)
+    {
+        try
+        {
+            using (HistoryReplay.EnterReplay())
+            using (redo ? null : HistoryReplay.EnterUndo())
+            {
+                if (redo)
+                    transaction.Apply();
+                else
+                    transaction.Revert();
+            }
+        }
+        catch (Exception ex) when (transaction.HasUncertainFailure)
+        {
+            // Preserve all committed history, but neither direction can safely
+            // replay from this uncertain model state. New edits start above this
+            // boundary and remain undoable without revisiting the failed operation.
+            _logger.LogError(ex, "History replay partially failed; preserving history and blocking replay across the failure boundary.");
+            RestrictReplayToCurrentIndex_NoLock();
+            if (ReferenceEquals(transaction, _currentTransaction))
+                _currentTransaction = CreateTransaction();
+            throw new HistoryReplayException(ex);
+        }
+    }
+
+    private void RestrictReplayToCurrentIndex_NoLock()
+    {
+        _minimumReplayIndex = _undoStack.Count;
+        _maximumReplayIndex = _undoStack.Count;
+    }
+
+    public IDisposable Subscribe(IOperationObserver observer)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(observer);
+
+        var subscription = observer.Operations.Subscribe(Record);
+        lock (_subscriptions)
+        {
+            _subscriptions.Add(subscription);
+        }
+        return subscription;
+    }
+
+    public HistoryTransaction? PeekUndo()
+    {
+        ThrowIfDisposed();
+        lock (_lock)
+        {
+            return _undoStack.Count > 0 ? _undoStack.Peek() : null;
+        }
+    }
+
+    public HistoryTransaction? PeekRedo()
+    {
+        ThrowIfDisposed();
+        lock (_lock)
+        {
+            return _redoStack.Count > 0 ? _redoStack.Peek() : null;
+        }
+    }
+
+    public void Record(Action doAction, Action undoAction)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(doAction);
+        ArgumentNullException.ThrowIfNull(undoAction);
+
+        var operation = CustomOperation.Create(doAction, undoAction, _sequenceGenerator);
+        Record(operation);
+    }
+
+    private void NotifyStateChanged()
+    {
+        Interlocked.Increment(ref _changeVersion);
+        _stateChanged.OnNext(new HistoryState(CanUndo, CanRedo, UndoCount, RedoCount));
+    }
+
+    // FaultIsolatedSubject isolates subscriber exceptions from the operation that fires this.
+    private void FireBeforeMutation()
+    {
+        if (_beforeMutationDispatch.Value is { IsActive: true })
+            return;
+        BeforeMutationDispatch? previous = _beforeMutationDispatch.Value;
+        var dispatch = new BeforeMutationDispatch();
+        _beforeMutationDispatch.Value = dispatch;
+        try
+        {
+            // A flushed debounced edit belongs to the user, not to an agent whose mutation is
+            // flushing it: a listener may record and commit its own pending work from here.
+            using (HistoryOriginScope.Enter(null))
+            {
+                _beforeMutation.OnNext(System.Reactive.Unit.Default);
+            }
+        }
+        finally
+        {
+            dispatch.Complete();
+            _beforeMutationDispatch.Value = previous;
+        }
+    }
+
+    private sealed class BeforeMutationDispatch
+    {
+        private int _active = 1;
+        public bool IsActive => Volatile.Read(ref _active) != 0;
+        public void Complete() => Volatile.Write(ref _active, 0);
+    }
+
+    // For writes history must not record, such as a relink; handlers keep recorded children as during a replay.
+    internal IDisposable SuppressRecording()
+    {
+        ThrowIfDisposed();
+        return HistoryReplay.Enter();
+    }
+
+    private void ThrowIfDisposed()
+    {
+        ObjectDisposedException.ThrowIf(_isDisposed, this);
+    }
+
+    public void Dispose()
+    {
+        if (_isDisposed)
+            return;
+
+        _isDisposed = true;
+        DropEditSessions();
+        lock (_subscriptions)
+        {
+            foreach (var subscription in _subscriptions)
+            {
+                subscription.Dispose();
+            }
+            _subscriptions.Clear();
+        }
+        lock (_lock)
+        {
+            _entrySubscribers.Clear();
+        }
+        _stateChanged.OnCompleted();
+        _stateChanged.Dispose();
+        _beforeMutation.OnCompleted();
+        _beforeMutation.Dispose();
+        _beforeReplay.OnCompleted();
+        _beforeReplay.Dispose();
+        _undoStack.Clear();
+        _redoStack.Clear();
+    }
+}
+
+public readonly record struct HistoryState(bool CanUndo, bool CanRedo, int UndoCount, int RedoCount);

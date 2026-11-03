@@ -294,3 +294,300 @@ public sealed class MissingMediaService
                             matchingHashes.Add(path);
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { }
+                }
+                // Identical copies are interchangeable; prefer the original name.
+                string? match = matchingHashes.FirstOrDefault(path => named?.Contains(path) == true)
+                                ?? matchingHashes.FirstOrDefault();
+                if (match != null) matches[item] = [match];
+            }
+            return (IReadOnlyDictionary<MissingMedia, IReadOnlyList<string>>)matches;
+        }, token);
+    }
+
+    public Task<IReadOnlyList<string>> FindFontFamilyFilesAsync(FontFamily family, string directory, CancellationToken token = default,
+        string? selectedPath = null)
+        => Task.Run<IReadOnlyList<string>>(() => SelectFontFamilyFiles(family,
+            EnumerateMediaFiles(directory, token).Where(IsFontFile), selectedPath, token), token);
+
+    public Task<IReadOnlyList<string>> SelectFontFamilyFilesAsync(FontFamily family, string selectedPath,
+        IEnumerable<string> candidates, CancellationToken token = default)
+        => Task.Run<IReadOnlyList<string>>(() => SelectFontFamilyFiles(family, candidates, selectedPath, token), token);
+
+    private static IReadOnlyList<string> SelectFontFamilyFiles(FontFamily family, IEnumerable<string> candidates,
+        string? selectedPath, CancellationToken token)
+    {
+        var result = new List<string>();
+        var accepted = new HashSet<(int Style, int Weight)>();
+        var paths = candidates.Order(StringComparer.Ordinal);
+        foreach (string path in (selectedPath == null ? paths : new[] { selectedPath }.Concat(paths)).Distinct(StringComparer.Ordinal))
+        {
+            token.ThrowIfCancellationRequested();
+            var faces = new HashSet<(int Style, int Weight)>();
+            try
+            {
+                foreach (var face in FontManager.OpenFontFaces(path))
+                    using (face)
+                        if (string.Equals(face.FamilyName, family.Name, StringComparison.Ordinal))
+                            faces.Add(((int)face.FontSlant, face.FontWeight));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
+            // Collections cannot be copied one face at a time. Do not bundle a
+            // conflicting file that could override the user's selected face.
+            if (faces.Count == 0 || faces.Overlaps(accepted)) continue;
+            accepted.UnionWith(faces);
+            result.Add(path);
+        }
+        return result;
+    }
+
+    internal static async Task<bool> MatchesFingerprintAsync(MissingMedia item, string path, ModelSource? model = null,
+        CancellationToken token = default, Dictionary<string, string>? hashes = null)
+    {
+        if (item.Fingerprint is not { } expected) return false;
+        async Task<bool> MatchesFileAsync(string file, MediaFileFingerprint fingerprint)
+        {
+            if (ResolveLinkedFile(file).Length != fingerprint.Length) return false;
+            string hash;
+            if (hashes is null || !hashes.TryGetValue(file, out hash!))
+            {
+                hash = await HashFileAsync(file, token);
+                if (hashes is not null) hashes[file] = hash;
+            }
+            return string.Equals(hash, fingerprint.Sha256, StringComparison.OrdinalIgnoreCase);
+        }
+        if (!await MatchesFileAsync(path, expected)) return false;
+        if (item.Kind != MissingMediaKind.Model) return true;
+        if (model is null) { model = new ModelSource(); model.ReadFrom(UriHelper.CreateFromPath(Path.GetFullPath(path))); }
+        string[] dependencies = model.Dependencies.Where(file => !FilePathComparison.AreSameCanonicalPath(file, path)).ToArray();
+        // Old metadata cannot prove the identity of an external dependency bundle.
+        if (expected.Dependencies is null) return dependencies.Length == 0;
+        if (dependencies.Length != expected.Dependencies.Count) return false;
+        foreach (string dependency in dependencies)
+        {
+            string relative = Path.GetRelativePath(Path.GetDirectoryName(path)!, dependency).Replace('\\', '/');
+            if (!expected.Dependencies.TryGetValue(relative, out var fingerprint)
+                || !await MatchesFileAsync(dependency, fingerprint)) return false;
+        }
+        return true;
+    }
+
+    private IEnumerable<string> EnumerateMediaFiles(string root, CancellationToken token)
+    {
+        var pending = new Stack<string>();
+        pending.Push(root);
+        while (pending.TryPop(out string? directory))
+        {
+            foreach (string entry in EnumerateReadableEntries(directory, token))
+            {
+                FileAttributes attributes;
+                try { attributes = File.GetAttributes(entry); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
+                if ((attributes & FileAttributes.Directory) == 0) yield return entry;
+                // A linked folder could lead back up the tree. A linked file is only a file.
+                else if ((attributes & FileAttributes.ReparsePoint) == 0) pending.Push(entry);
+            }
+        }
+    }
+
+    // The file a link leads to, which has the length and the time. Those of the link itself say nothing about it.
+    private static FileInfo ResolveLinkedFile(string path)
+    {
+        var file = new FileInfo(path);
+        return file.ResolveLinkTarget(returnFinalTarget: true) as FileInfo ?? file;
+    }
+
+    private IEnumerable<string> EnumerateReadableEntries(string directory, CancellationToken token)
+    {
+        IEnumerator<string> entries;
+        try { entries = _enumerateEntries(directory).GetEnumerator(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { yield break; }
+        using (entries)
+        {
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                bool hasNext;
+                try { hasNext = entries.MoveNext(); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { yield break; }
+                if (!hasNext) yield break;
+                yield return entries.Current;
+            }
+        }
+    }
+
+    private static void Add<TKey>(Dictionary<TKey, List<string>> index, TKey key, string path) where TKey : notnull
+    {
+        if (!index.TryGetValue(key, out var paths)) index[key] = paths = [];
+        paths.Add(path);
+    }
+
+    private static bool IsFontFile(string path) => Path.GetExtension(path).ToLowerInvariant() is ".ttf" or ".ttc" or ".otf";
+
+    /// <summary>
+    /// Decodes a candidate before any live source is changed, unless it decoded as this kind and has not changed since.
+    /// </summary>
+    public Task<IFileSource?> ValidateAsync(MissingMedia item, string path, CancellationToken token = default)
+        => Task.Run<IFileSource?>(() =>
+        {
+            token.ThrowIfCancellationRequested();
+            if (!File.Exists(path)) throw new FileNotFoundException("Media file not found.", path);
+            // A model also depends on the files beside it, and a font on the family the row names, so those are always read.
+            var stamp = item.Kind is MissingMediaKind.Model or MissingMediaKind.Font ? null : ReadFileStamp(path);
+            if (stamp is { } unchanged && _decoded.TryGetValue((item.Kind, path), out var decoded) && decoded == unchanged)
+                return null;
+            switch (item.Kind)
+            {
+                case MissingMediaKind.Image:
+                    using (var bitmap = Bitmap.FromFile(path))
+                        if (bitmap.Width <= 0 || bitmap.Height <= 0) throw new InvalidDataException("Invalid image.");
+                    break;
+                case MissingMediaKind.Video:
+                case MissingMediaKind.Sound:
+                    using (var reader = MediaReader.Open(path, new MediaOptions(item.Kind == MissingMediaKind.Video ? MediaMode.Video : MediaMode.Audio), _decoders))
+                        if (item.Kind == MissingMediaKind.Video ? !reader.HasVideo : !reader.HasAudio)
+                            throw new InvalidDataException("The file does not contain the required media stream.");
+                    break;
+                case MissingMediaKind.Model:
+                    var model = new ModelSource();
+                    model.ReadFrom(UriHelper.CreateFromPath(Path.GetFullPath(path)));
+                    if (model.MeshCount == 0) throw new InvalidDataException("The file does not contain model geometry.");
+                    var dependencies = model.Dependencies.AsEnumerable();
+                    // Assimp can omit optional material libraries. A saved bundle
+                    // still requires them when validating its original location.
+                    if (item.Fingerprint?.Dependencies is { } saved && item.ExpectedUri is { IsFile: true } expected
+                        && FilePathComparison.AreSameCanonicalPath(path, expected.LocalPath))
+                        dependencies = dependencies.Concat(saved.Keys.Select(relative => Path.GetFullPath(relative, Path.GetDirectoryName(path)!)));
+                    foreach (string dependency in dependencies.Distinct(StringComparer.Ordinal))
+                    {
+                        token.ThrowIfCancellationRequested();
+                        using var stream = File.OpenRead(dependency);
+                    }
+                    return model;
+                case MissingMediaKind.Cube:
+                    using (var stream = File.OpenRead(path)) CubeFile.FromStream(stream);
+                    break;
+                case MissingMediaKind.Font:
+                    bool found = false;
+                    foreach (var face in FontManager.OpenFontFaces(path))
+                        using (face)
+                            if (string.Equals(face.FamilyName, item.FontFamily!.Name, StringComparison.Ordinal)) found = true;
+                    if (!found) throw new InvalidDataException("Choose a font file belonging to the missing font family.");
+                    break;
+            }
+            if (stamp is { } read) _decoded[(item.Kind, path)] = read;
+            return null;
+        }, token);
+
+    // Null for a file that cannot be opened, so that a decoder reports why. Opening it still notices a file that became
+    // unreadable, which its size and time do not show.
+    private static (long Length, long LastWriteTicks)? ReadFileStamp(string path)
+    {
+        try
+        {
+            using var handle = File.OpenHandle(path, share: FileShare.ReadWrite | FileShare.Delete);
+            return (RandomAccess.GetLength(handle), File.GetLastWriteTimeUtc(handle).Ticks);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    // Caches hashes in the scene folder's .beutl/ only when asked, so a staged package copy gets none.
+    public Task UpdateFingerprintsAsync(Scene scene, CancellationToken token = default, bool force = true,
+        bool cacheHashes = false)
+        => UpdateFingerprintsAsync(scene, null, token, force, cacheHashes);
+
+    // Takes the references from an editor's index, if it has one, instead of walking the whole scene twice.
+    internal async Task UpdateFingerprintsAsync(Scene scene, MediaReferenceIndex? index, CancellationToken token = default,
+        bool force = true, bool cacheHashes = false)
+    {
+        IReadOnlyList<MediaReference> references = index?.GetReferences() ?? EnumerateReferences(scene);
+        Uri[] uris = GetFileUris(references);
+        Uri? cacheScene = cacheHashes && scene.Uri is { IsFile: true } sceneUri ? sceneUri : null;
+        var previous = new Dictionary<string, MediaFileFingerprint>(scene.MediaFingerprints);
+        var modelDependencies = references.Select(reference => reference.Value)
+            .OfType<ModelSource>().Where(model => model is { HasUri: true, MeshCount: > 0 }).GroupBy(model => model.Uri.AbsoluteUri)
+            .ToDictionary(group => group.Key, group => group.First().Dependencies
+                .Where(path => !FilePathComparison.AreSameCanonicalPath(path, group.First().Uri.LocalPath)).ToArray());
+        var updated = await Task.Run(async () =>
+        {
+            MediaHashCache? cache = cacheScene is null ? null : MediaHashCache.Load(cacheScene);
+            var result = new Dictionary<string, MediaFileFingerprint>(StringComparer.Ordinal);
+            foreach (Uri uri in uris)
+            {
+                token.ThrowIfCancellationRequested();
+                previous.TryGetValue(uri.AbsoluteUri, out var fingerprint);
+                try
+                {
+                    // Ordinary reference scans reuse completed hashes. Explicit saves and audits check every file.
+                    if ((force || fingerprint == null) && File.Exists(uri.LocalPath))
+                    {
+                        MediaFileFingerprint next = await CaptureFileFingerprintAsync(uri.LocalPath, fingerprint, cache, token);
+                        if (modelDependencies.TryGetValue(uri.AbsoluteUri, out var paths))
+                        {
+                            // The same manifest may load with optional sidecars
+                            // absent. Do not erase those saved bundle members.
+                            if (next.Sha256 == fingerprint?.Sha256 && fingerprint.Dependencies is { } saved)
+                                paths = paths.Concat(saved.Keys.Select(relative => Path.GetFullPath(relative, Path.GetDirectoryName(uri.LocalPath)!)))
+                                    .Distinct(StringComparer.Ordinal).ToArray();
+                            var dependencies = new Dictionary<string, MediaFileFingerprint>(StringComparer.Ordinal);
+                            foreach (string path in paths)
+                            {
+                                string relative = Path.GetRelativePath(Path.GetDirectoryName(uri.LocalPath)!, path).Replace('\\', '/');
+                                MediaFileFingerprint? old = null;
+                                fingerprint?.Dependencies?.TryGetValue(relative, out old);
+                                dependencies[relative] = await CaptureFileFingerprintAsync(path, old, cache, token);
+                            }
+                            var retained = fingerprint?.Dependencies;
+                            if (retained is null || retained.Count != dependencies.Count
+                                || dependencies.Any(pair => !retained.TryGetValue(pair.Key, out var old) || old != pair.Value))
+                                retained = dependencies;
+                            next = next with { Dependencies = retained };
+                        }
+                        fingerprint = next;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                if (fingerprint != null) result[uri.AbsoluteUri] = fingerprint;
+            }
+            // A cache that cannot be written only costs another read.
+            try { cache?.Save(readEveryFile: force); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            return result;
+        }, token);
+        token.ThrowIfCancellationRequested();
+        // Edits can occur while hashing. Merge only references still in the live graph
+        // and preserve newer entries, including fingerprints for offline sources.
+        var current = GetFileUris(index?.GetReferences() ?? EnumerateReferences(scene)).Select(uri => uri.AbsoluteUri)
+            .ToHashSet(StringComparer.Ordinal);
+        var fingerprints = scene.MediaFingerprints.Where(pair => current.Contains(pair.Key))
+            .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+        foreach (var pair in updated)
+        {
+            if (current.Contains(pair.Key) && (!fingerprints.TryGetValue(pair.Key, out var existing)
+                || previous.TryGetValue(pair.Key, out var old) && existing == old))
+                fingerprints[pair.Key] = pair.Value;
+        }
+        scene.SetMediaFingerprints(fingerprints);
+    }
+
+    private static async Task<MediaFileFingerprint> CaptureFileFingerprintAsync(string path, MediaFileFingerprint? previous,
+        MediaHashCache? cache, CancellationToken token)
+    {
+        FileInfo file = ResolveLinkedFile(path);
+        // A file without a fingerprint, for example one the repair tool relinked, is always read.
+        string hash = (previous is null ? null : cache?.Find(file)) ?? await HashFileAsync(file.FullName, token);
+        cache?.Add(file, hash);
+        return new(file.Length, hash)
+        {
+            // Retain the bundle manifest while its source is offline and cannot
+            // repopulate dependencies, provided the main file still matches.
+            Dependencies = previous?.Sha256 == hash ? previous.Dependencies : null
+        };
+    }
+
+    internal static async Task<string> HashFileAsync(string path, CancellationToken token)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        return Convert.ToHexString(await SHA256.HashDataAsync(stream, token));
+    }
+}
