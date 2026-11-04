@@ -838,3 +838,844 @@ public partial class PlayerView
                     item.PositionProperty,
                     item.PositionKeyFrame,
                     incremental,
+                    item.StartLocalPosition + desiredLocalDelta))
+                {
+                    item.AppliedPosDelta = desiredLocalDelta;
+                }
+            }
+
+            if (_dragTargets.Count == 1)
+            {
+                ViewModel.RefreshGizmoHud(_dragTargets[0].StartLocalPosition + _dragTargets[0].AppliedPosDelta);
+            }
+            else
+            {
+                ViewModel.RefreshGizmoHud(_dragStartPivot + worldDelta);
+            }
+        }
+
+        private void RotateDragTargets(AvaPoint totalDelta, bool snapActive)
+        {
+            (Quaternion worldDeltaRotation, Vector3 hudRotationDelta) = ComputeWorldDeltaRotation(totalDelta, snapActive);
+
+            foreach (DragTargetState item in _dragTargets)
+            {
+                (Vector3 newLocalPos, Vector3 newLocalRot) = Viewport3DTransformMath.ApplyWorldRotationAroundPivot(
+                    item.StartLocalPosition,
+                    item.StartLocalRotation + item.AppliedRotDelta,
+                    item.StartWorldPosition,
+                    item.StartWorldOrientation,
+                    item.InvParentWorldMatrix,
+                    item.InvParentWorldRotation,
+                    _dragStartPivot,
+                    worldDeltaRotation);
+
+                Vector3 desiredPosDelta = newLocalPos - item.StartLocalPosition;
+                Vector3 posIncremental = desiredPosDelta - item.AppliedPosDelta;
+                if (posIncremental.LengthSquared() >= 1e-10f)
+                {
+                    if (WriteVector3(item.PositionProperty, item.PositionKeyFrame, posIncremental, newLocalPos))
+                    {
+                        item.AppliedPosDelta = desiredPosDelta;
+                    }
+                }
+
+                Vector3 desiredRotDelta = newLocalRot - item.StartLocalRotation;
+                Vector3 rotIncremental = desiredRotDelta - item.AppliedRotDelta;
+                if (rotIncremental.LengthSquared() >= 1e-10f)
+                {
+                    if (WriteVector3(item.RotationProperty, item.RotationKeyFrame, rotIncremental, newLocalRot))
+                    {
+                        item.AppliedRotDelta = desiredRotDelta;
+                    }
+                }
+            }
+
+            if (_dragTargets.Count == 1)
+            {
+                ViewModel.RefreshGizmoHud(_dragTargets[0].StartLocalRotation + _dragTargets[0].AppliedRotDelta);
+            }
+            else
+            {
+                ViewModel.RefreshGizmoHud(hudRotationDelta);
+            }
+        }
+
+        private (Quaternion WorldDeltaRotation, Vector3 HudRotationDelta) ComputeWorldDeltaRotation(
+            AvaPoint totalDelta,
+            bool snapActive)
+        {
+            float snapStep = ViewModel.Viewport3DRotateSnapStep.Value;
+            Quaternion worldDeltaRotation;
+            Vector3 hudRotationDelta;
+
+            if (_selectedGizmoAxis is GizmoAxis.X or GizmoAxis.Y or GizmoAxis.Z)
+            {
+                float angleDeg = ((float)totalDelta.X + (float)totalDelta.Y) * ObjectRotateSpeed;
+                if (snapActive && snapStep > 0f)
+                    angleDeg = Viewport3DTransformMath.SnapValue(angleDeg, snapStep);
+
+                Vector3 axisWorld = Viewport3DTransformMath.GetAxisDirection(
+                    _selectedGizmoAxis,
+                    _currentGizmoSpace,
+                    _dragGizmoOrientation);
+                worldDeltaRotation = Quaternion.CreateFromAxisAngle(axisWorld, MathUtilities.Deg2Rad(angleDeg));
+                hudRotationDelta = _selectedGizmoAxis switch
+                {
+                    GizmoAxis.X => new Vector3(angleDeg, 0, 0),
+                    GizmoAxis.Y => new Vector3(0, angleDeg, 0),
+                    GizmoAxis.Z => new Vector3(0, 0, angleDeg),
+                    _ => Vector3.Zero,
+                };
+            }
+            else
+            {
+                float pitchDeg = (float)totalDelta.Y * ObjectRotateSpeed;
+                float yawDeg = (float)totalDelta.X * ObjectRotateSpeed;
+                if (snapActive && snapStep > 0f)
+                {
+                    pitchDeg = Viewport3DTransformMath.SnapValue(pitchDeg, snapStep);
+                    yawDeg = Viewport3DTransformMath.SnapValue(yawDeg, snapStep);
+                }
+
+                hudRotationDelta = new Vector3(pitchDeg, yawDeg, 0f);
+                Quaternion localQ = Viewport3DTransformMath.EulerDegreesToQuaternion(hudRotationDelta);
+                worldDeltaRotation = _currentGizmoSpace == GizmoSpace.Local
+                    ? Quaternion.Normalize(
+                        Quaternion.Concatenate(
+                            Quaternion.Concatenate(Quaternion.Inverse(_dragGizmoOrientation), localQ),
+                            _dragGizmoOrientation))
+                    : localQ;
+            }
+
+            return (worldDeltaRotation, hudRotationDelta);
+        }
+
+        private void CaptureLightDragState(Light3D light)
+        {
+            var context = CompositionContext;
+            IExpressionProperty<Vector3>? positionProperty = null;
+            IExpressionProperty<Vector3>? directionProperty = null;
+            Vector3 startPosition = Vector3.Zero;
+            Vector3 rawDirection = Vector3.Zero;
+
+            switch (light)
+            {
+                case PointLight3D point:
+                    positionProperty = point.Position;
+                    startPosition = point.Position.Evaluate(context);
+                    break;
+                case SpotLight3D spot:
+                    positionProperty = spot.Position;
+                    startPosition = spot.Position.Evaluate(context);
+                    directionProperty = spot.Direction;
+                    rawDirection = spot.Direction.Evaluate(context);
+                    break;
+                case DirectionalLight3D directional:
+                    directionProperty = directional.Direction;
+                    rawDirection = directional.Direction.Evaluate(context);
+                    break;
+                default:
+                    return;
+            }
+
+            var claimed = new HashSet<IProperty>(ReferenceEqualityComparer.Instance);
+            IProperty<Vector3>? editedPosition = null;
+            IProperty<Vector3>? editedDirection = null;
+            if (_currentGizmoMode == GizmoMode.Rotate)
+            {
+                editedDirection = directionProperty is null ? null : ResolveEdited(directionProperty, claimed);
+                editedPosition = positionProperty is null ? null : ResolveEdited(positionProperty, claimed);
+            }
+            else
+            {
+                editedPosition = positionProperty is null ? null : ResolveEdited(positionProperty, claimed);
+                editedDirection = directionProperty is null ? null : ResolveEdited(directionProperty, claimed);
+            }
+
+            KeyFrameState<Vector3>? positionKeyFrame = editedPosition is null ? null : FindKeyFramePairOrNull(editedPosition);
+            KeyFrameState<Vector3>? directionKeyFrame = editedDirection is null ? null : FindKeyFramePairOrNull(editedDirection);
+
+            _dragStartPivot = startPosition;
+            _dragGizmoOrientation = light is PointLight3D
+                ? Quaternion.Identity
+                : LightGizmo.GetOrientation(rawDirection);
+            _dragWorldUnitsPerRenderPixel = GetWorldUnitsPerRenderPixelAt(_dragStartPivot);
+            _lightDrag = new LightDragState
+            {
+                Light = light,
+                PositionProperty = editedPosition,
+                DirectionProperty = editedDirection,
+                StartPosition = startPosition,
+                StartDirection = rawDirection == Vector3.Zero ? Vector3.UnitY : rawDirection,
+                StoredDirection = rawDirection,
+                PositionKeyFrame = positionKeyFrame,
+                DirectionKeyFrame = directionKeyFrame,
+            };
+        }
+
+        private void TranslateLightDrag(
+            LightDragState state,
+            AvaPoint totalRenderDelta,
+            Vector3 right,
+            Vector3 cameraUp,
+            bool snapActive)
+        {
+            if (state.PositionProperty is null)
+                return;
+
+            Vector3 rawScreenMovement = (right * (float)totalRenderDelta.X + cameraUp * -(float)totalRenderDelta.Y)
+                * _dragWorldUnitsPerRenderPixel;
+            float snapStep = ViewModel.Viewport3DTranslateSnapStep.Value;
+            Vector3 worldDelta = Viewport3DTransformMath.ComputeTranslationDelta(
+                _dragStartPivot,
+                rawScreenMovement,
+                _selectedGizmoAxis,
+                _currentGizmoSpace,
+                _dragGizmoOrientation,
+                snapActive,
+                snapStep);
+
+            Vector3 desiredPosition = state.StartPosition + worldDelta;
+            Vector3 incremental = worldDelta - state.AppliedPositionDelta;
+            if (incremental.LengthSquared() >= 1e-10f)
+            {
+                if (WriteVector3(state.PositionProperty, state.PositionKeyFrame, incremental, desiredPosition))
+                {
+                    state.AppliedPositionDelta = worldDelta;
+                }
+            }
+
+            ViewModel.RefreshGizmoHud(desiredPosition);
+        }
+
+        private void RotateLightDrag(LightDragState state, AvaPoint totalDelta, bool snapActive)
+        {
+            if (state.DirectionProperty is null)
+                return;
+
+            (Quaternion worldDeltaRotation, _) = ComputeWorldDeltaRotation(totalDelta, snapActive);
+            Vector3 newDirection = Vector3.Transform(state.StartDirection, worldDeltaRotation);
+            Vector3 desiredDelta = newDirection - state.StoredDirection;
+            Vector3 incremental = desiredDelta - state.AppliedDirectionDelta;
+            if (incremental.LengthSquared() >= 1e-10f)
+            {
+                if (WriteVector3(state.DirectionProperty, state.DirectionKeyFrame, incremental, newDirection))
+                {
+                    state.AppliedDirectionDelta = desiredDelta;
+                }
+            }
+
+            ViewModel.RefreshGizmoHud(newDirection);
+        }
+
+        private void ScaleDragTargets(AvaPoint totalDelta, bool snapActive)
+        {
+            float rawFactor = MathF.Max(Viewport3DTransformMath.MinScaleComponent, 1.0f + (float)totalDelta.Y * ObjectScaleSpeed);
+            float snapStep = ViewModel.Viewport3DScaleSnapStep.Value;
+
+            if (_dragTargets.Count == 1)
+            {
+                DragTargetState item = _dragTargets[0];
+                Vector3 targetScale = item.StartLocalScale;
+                if (_selectedGizmoAxis is GizmoAxis.X or GizmoAxis.Y or GizmoAxis.Z)
+                {
+                    float s = _selectedGizmoAxis switch
+                    {
+                        GizmoAxis.X => item.StartLocalScale.X * rawFactor,
+                        GizmoAxis.Y => item.StartLocalScale.Y * rawFactor,
+                        GizmoAxis.Z => item.StartLocalScale.Z * rawFactor,
+                        _ => 1f,
+                    };
+                    if (snapActive && snapStep > 0f)
+                        s = Viewport3DTransformMath.SnapValue(s, snapStep);
+                    s = MathF.Max(Viewport3DTransformMath.MinScaleComponent, s);
+
+                    targetScale = _selectedGizmoAxis switch
+                    {
+                        GizmoAxis.X => new Vector3(s, item.StartLocalScale.Y, item.StartLocalScale.Z),
+                        GizmoAxis.Y => new Vector3(item.StartLocalScale.X, s, item.StartLocalScale.Z),
+                        GizmoAxis.Z => new Vector3(item.StartLocalScale.X, item.StartLocalScale.Y, s),
+                        _ => targetScale,
+                    };
+                }
+                else
+                {
+                    float snappedFactor = snapActive && snapStep > 0f
+                        ? MathF.Max(Viewport3DTransformMath.MinScaleComponent, Viewport3DTransformMath.SnapValue(rawFactor, snapStep))
+                        : rawFactor;
+                    targetScale = new Vector3(
+                        MathF.Max(Viewport3DTransformMath.MinScaleComponent, item.StartLocalScale.X * snappedFactor),
+                        MathF.Max(Viewport3DTransformMath.MinScaleComponent, item.StartLocalScale.Y * snappedFactor),
+                        MathF.Max(Viewport3DTransformMath.MinScaleComponent, item.StartLocalScale.Z * snappedFactor));
+                }
+
+                Vector3 desiredScaleDelta = targetScale - item.StartLocalScale;
+                Vector3 incremental = desiredScaleDelta - item.AppliedScaleDelta;
+                if (incremental.LengthSquared() >= 1e-10f)
+                {
+                    if (WriteVector3(item.ScaleProperty, item.ScaleKeyFrame, incremental, targetScale))
+                    {
+                        item.AppliedScaleDelta = desiredScaleDelta;
+                    }
+                }
+
+                ViewModel.RefreshGizmoHud(targetScale);
+                return;
+            }
+
+            float factor = snapActive && snapStep > 0f
+                ? MathF.Max(Viewport3DTransformMath.MinScaleComponent, Viewport3DTransformMath.SnapValue(rawFactor, snapStep))
+                : rawFactor;
+
+            Vector3 multiplier = _selectedGizmoAxis switch
+            {
+                GizmoAxis.X => new Vector3(factor, 1f, 1f),
+                GizmoAxis.Y => new Vector3(1f, factor, 1f),
+                GizmoAxis.Z => new Vector3(1f, 1f, factor),
+                _ => new Vector3(factor, factor, factor),
+            };
+
+            foreach (DragTargetState item in _dragTargets)
+            {
+                (Vector3 newLocalPos, Vector3 newLocalScale) = Viewport3DTransformMath.ApplyScaleAroundPivot(
+                    item.StartLocalPosition,
+                    item.StartLocalScale,
+                    item.StartWorldPosition,
+                    item.InvParentWorldMatrix,
+                    _dragStartPivot,
+                    _dragGizmoOrientation,
+                    multiplier,
+                    scalePivotOffset: true);
+
+                Vector3 desiredPosDelta = newLocalPos - item.StartLocalPosition;
+                Vector3 posIncremental = desiredPosDelta - item.AppliedPosDelta;
+                if (posIncremental.LengthSquared() >= 1e-10f)
+                {
+                    if (WriteVector3(item.PositionProperty, item.PositionKeyFrame, posIncremental, newLocalPos))
+                    {
+                        item.AppliedPosDelta = desiredPosDelta;
+                    }
+                }
+
+                Vector3 desiredScaleDelta = newLocalScale - item.StartLocalScale;
+                Vector3 scaleIncremental = desiredScaleDelta - item.AppliedScaleDelta;
+                if (scaleIncremental.LengthSquared() >= 1e-10f)
+                {
+                    if (WriteVector3(item.ScaleProperty, item.ScaleKeyFrame, scaleIncremental, newLocalScale))
+                    {
+                        item.AppliedScaleDelta = desiredScaleDelta;
+                    }
+                }
+            }
+
+            ViewModel.RefreshGizmoHud(multiplier);
+        }
+
+        private bool OrbitCamera(Camera3D camera, AvaPoint delta)
+        {
+            // マウスの動きに応じてYawとPitchを更新（ドラッグした方向へシーンを掴んで回す）
+            _yaw -= (float)delta.X * RotationSpeed;
+            _pitch += (float)delta.Y * RotationSpeed;
+
+            _pitch = Math.Clamp(_pitch, (-MathF.PI / 2) + 0.1f, (MathF.PI / 2) - 0.1f);
+
+            var forward = new Vector3(
+                MathF.Sin(_yaw) * MathF.Cos(_pitch),
+                MathF.Sin(_pitch),
+                MathF.Cos(_yaw) * MathF.Cos(_pitch)
+            );
+
+            // カメラのターゲットを、注視点までの距離を保ったまま更新する
+            var cameraPosition = camera.Position.Evaluate(CompositionContext);
+            var currentTarget = camera.Target.Evaluate(CompositionContext);
+            float targetDistance = MathF.Max(Vector3.Distance(cameraPosition, currentTarget), 1f);
+            var newTarget = cameraPosition + forward * targetDistance;
+            var targetDelta = newTarget - currentTarget;
+
+            if (_isCameraOverride)
+            {
+                camera.Target.Value = newTarget;
+                InvalidateUncommittedFrames(_scene3D!.PreviewCameraOverride);
+                return true;
+            }
+
+            return WriteVector3(_editedCameraTarget, _targetKeyFrame, targetDelta, newTarget);
+        }
+
+        public void OnReleased(PointerReleasedEventArgs e)
+        {
+            if ((_leftPressed && e.InitialPressMouseButton == MouseButton.Left)
+                || (_rightPressed && e.InitialPressMouseButton == MouseButton.Right))
+            {
+                EndInteraction();
+            }
+        }
+
+        public void OnPointerCaptureLost(PointerCaptureLostEventArgs e) => EndInteraction();
+
+        public void EndInteraction()
+        {
+            if (_drag is { } drag)
+                drag.Confirm();
+            else
+                Reset();
+        }
+
+        // False while another gesture holds the history; the drag then writes nothing.
+        private bool BeginDrag()
+        {
+            if (_drag is not null)
+                return true;
+
+            _drag = DragSession.Begin(EditViewModel, View.framePanel, CommandNames.TransformElement,
+                ConfirmDrag, CancelDrag);
+            if (_drag is null)
+                return false;
+
+            if (_isCameraOverride && _camera is { } camera)
+                _overrideStart = (camera.Position.Value, camera.Target.Value);
+            return true;
+        }
+
+        // The session records the drag when this returns.
+        private void ConfirmDrag()
+        {
+            InvalidateFollowers();
+            Reset();
+        }
+
+        // The session takes the document's writes back when this returns.
+        private void CancelDrag()
+        {
+            if (_overrideStart is { } start && _camera is { } camera && _scene3D is { } scene)
+            {
+                camera.Position.Value = start.Position;
+                camera.Target.Value = start.Target;
+                InvalidateUncommittedFrames(scene.PreviewCameraOverride);
+            }
+
+            Reset();
+        }
+
+        private void Reset()
+        {
+            _drag = null;
+            _overrideStart = null;
+            _followers.Clear();
+            ViewModel.IsDragging3DGizmo = false;
+            _leftPressed = false;
+            _rightPressed = false;
+            _pendingDragSelection.Clear();
+            _pendingDragPrimaryId = null;
+            _dragTargets.Clear();
+            _pendingDragLight = null;
+            _lightDrag = null;
+            _selectedGizmoAxis = GizmoAxis.None;
+            _frameToScene = null;
+            _positionKeyFrame = null;
+            _targetKeyFrame = null;
+            _editedCameraPosition = null;
+            _editedCameraTarget = null;
+            StopMovementTimer();
+            _pressedKeys.Clear();
+
+            // A refused write leaves the requested value in the HUD.
+            ViewModel.RefreshGizmoHud();
+        }
+
+        private void CommitEdit()
+        {
+            InvalidateFollowers();
+            EditViewModel.HistoryManager.Commit(CommandNames.TransformElement);
+        }
+
+        private void InvalidateFollowers()
+        {
+            foreach (IProperty follower in _followers)
+                ViewModel.InvalidateElementFrames(follower);
+            _followers.Clear();
+        }
+
+        // Input and timer callbacks can run before the UI-side IsPlaying subscription is delivered.
+        private bool StopForPlayback()
+        {
+            if (!ViewModel.IsPlaybackActive) return false;
+            EndInteraction();
+            return true;
+        }
+
+        public void OnWheelChanged(PointerWheelEventArgs e)
+        {
+            if (StopForPlayback()) return;
+
+            // Each wheel step gets a new handler, so find the camera under the pointer first.
+            if (_camera == null)
+            {
+                _lastPosition = e.GetPosition(Image);
+                FindScene3DAndCamera();
+                if (_camera == null) return;
+            }
+
+            if (!_isCameraOverride && View.RefusesEdit(_scene3D))
+            {
+                e.Handled = true;
+                return;
+            }
+
+            // An overriding camera is not the document's, so it has nothing to record.
+            using IDisposable? step = _isCameraOverride ? null : View._cameraWheelEdit.Enter(EditViewModel.HistoryManager);
+
+            // Orthographic cameras zoom by scaling their view width rather than dollying along forward.
+            if (_camera is OrthographicCamera ortho)
+            {
+                float currentWidth = ortho.Width.Evaluate(CompositionContext);
+                float factor = MathF.Pow(0.9f, (float)e.Delta.Y);
+                float newWidth = Math.Clamp(currentWidth * factor, 1f, 1000000f);
+                float widthDelta = newWidth - currentWidth;
+                if (MathF.Abs(widthDelta) > 1e-6f)
+                {
+                    if (_isCameraOverride)
+                    {
+                        ortho.Width.Value = newWidth;
+                        InvalidateUncommittedFrames(_scene3D!.PreviewCameraOverride);
+                    }
+                    else
+                    {
+                        IProperty<float>? editedWidth = ResolveEdited(ortho.Width);
+                        KeyFrameState<float>? widthKf = editedWidth is null
+                            ? null
+                            : FindKeyFramePair(editedWidth, Clock, EditViewModel.Scene);
+                        if (WriteScalar(editedWidth, widthKf, widthDelta, newWidth) && step is null)
+                            CommitEdit();
+                    }
+                }
+
+                e.Handled = true;
+                return;
+            }
+
+            IProperty<Vector3>? editedPosition = _isCameraOverride ? null : ResolveEdited(_camera.Position);
+            IProperty<Vector3>? editedTarget = _isCameraOverride ? null : ResolveEdited(_camera.Target);
+            var posKeyFrame = editedPosition is null ? null : FindKeyFramePairOrNull(editedPosition);
+            var targetKeyFrame = editedTarget is null ? null : FindKeyFramePairOrNull(editedTarget);
+
+            var position = _camera.Position.Evaluate(CompositionContext);
+            var target = _camera.Target.Evaluate(CompositionContext);
+            // A camera on its target has no direction to move along.
+            if (target == position) return;
+            var forward = Vector3.Normalize(target - position);
+
+            float speed = (float)e.Delta.Y * MoveSpeed * 3;
+            var movement = forward * speed;
+
+            if (_isCameraOverride)
+            {
+                _camera.Position.Value = position + movement;
+                _camera.Target.Value = target + movement;
+                InvalidateUncommittedFrames(_scene3D!.PreviewCameraOverride);
+            }
+            else
+            {
+                bool wrote = WriteVector3(editedPosition, posKeyFrame, movement, position + movement);
+                wrote |= WriteVector3(editedTarget, targetKeyFrame, movement, target + movement);
+                if (wrote && step is null)
+                    CommitEdit();
+            }
+
+            e.Handled = true;
+        }
+
+        // The history drops no frames until the commit. They go after the write, so a render under way cannot keep
+        // the old value's frame, and before the queued one looks for it.
+        private void InvalidateUncommittedFrames(IProperty edited)
+        {
+            ViewModel.InvalidateElementFrames(edited);
+            foreach (IProperty follower in _followers)
+                ViewModel.InvalidateElementFrames(follower);
+        }
+
+        public void OnKeyDown(KeyEventArgs e)
+        {
+            if (StopForPlayback()) return;
+
+            if (!_rightPressed || _camera == null)
+                return;
+
+            // Only the keys ProcessMovement moves the camera with are edits.
+            if (e.Key is Key.W or Key.S or Key.A or Key.D or Key.E or Key.Q && !_isCameraOverride && View.RefusesEdit(_scene3D))
+            {
+                e.Handled = true;
+                return;
+            }
+
+            _pressedKeys.Add(e.Key);
+            StartMovementTimer();
+            e.Handled = true;
+        }
+
+        public void OnKeyUp(KeyEventArgs e)
+        {
+            _pressedKeys.Remove(e.Key);
+
+            if (_pressedKeys.Count == 0)
+            {
+                StopMovementTimer();
+            }
+        }
+
+        private void ProcessMovement()
+        {
+            if (_camera == null)
+                return;
+
+            var position = _camera.Position.Evaluate(CompositionContext);
+            var target = _camera.Target.Evaluate(CompositionContext);
+            var forward = Vector3.Normalize(target - position);
+            var up = _camera.Up.Evaluate(CompositionContext);
+            var right = Vector3.Normalize(Vector3.Cross(forward, up));
+
+            var movement = Vector3.Zero;
+
+            foreach (Key key in _pressedKeys)
+            {
+                switch (key)
+                {
+                    case Key.W:
+                        movement += forward * MoveSpeed;
+                        break;
+                    case Key.S:
+                        movement -= forward * MoveSpeed;
+                        break;
+                    case Key.A:
+                        movement -= right * MoveSpeed;
+                        break;
+                    case Key.D:
+                        movement += right * MoveSpeed;
+                        break;
+                    case Key.E:
+                        movement += up * MoveSpeed;
+                        break;
+                    case Key.Q:
+                        movement -= up * MoveSpeed;
+                        break;
+                }
+            }
+
+            if (movement != Vector3.Zero && BeginDrag())
+            {
+                using IDisposable write = _drag!.Enter();
+                if (_isCameraOverride)
+                {
+                    _camera.Position.Value = position + movement;
+                    _camera.Target.Value = target + movement;
+                    InvalidateUncommittedFrames(_scene3D!.PreviewCameraOverride);
+                }
+                else
+                {
+                    WriteVector3(_editedCameraPosition, _positionKeyFrame, movement, position + movement);
+                    WriteVector3(_editedCameraTarget, _targetKeyFrame, movement, target + movement);
+                }
+            }
+        }
+
+        private void StartMovementTimer()
+        {
+            if (_movementTimer != null)
+                return;
+
+            _movementTimer = new DispatcherTimer(DispatcherPriority.Background, View.Dispatcher)
+            {
+                Interval = TimeSpan.FromMilliseconds(16) // ~60fps
+            };
+            _movementTimer.Tick += OnMovementTimerTick;
+            _movementTimer.Start();
+        }
+
+        private void StopMovementTimer()
+        {
+            if (_movementTimer == null)
+                return;
+
+            _movementTimer.Stop();
+            _movementTimer.Tick -= OnMovementTimerTick;
+            _movementTimer = null;
+        }
+
+        private void OnMovementTimerTick(object? sender, EventArgs e)
+        {
+            if (StopForPlayback()) return;
+
+            if (_camera == null || _pressedKeys.Count == 0 || !_rightPressed)
+            {
+                StopMovementTimer();
+                return;
+            }
+
+            ProcessMovement();
+        }
+
+        // The pointer's move in the scene's render pixels, through the preview's fit and the scene's 2D transform.
+        private AvaPoint ToRenderDelta(AvaPoint from, AvaPoint to)
+        {
+            if (View.ViewportTransform is not { } viewport || _scene3D is not { } scene3D)
+                return default;
+
+            Matrix frameToScene = _frameToScene ??= RenderThread.Dispatcher.Invoke(() => GetFrameToScene(scene3D), RenderThreadWait);
+            Point start = frameToScene.Transform(viewport.ToFrame(from).ToBtlPoint());
+            Point end = frameToScene.Transform(viewport.ToFrame(to).ToBtlPoint());
+            return new AvaPoint(end.X - start.X, end.Y - start.Y);
+        }
+
+        // The inverse of the matrix the scene is drawn with; identity when the renderer has none for it.
+        private Matrix GetFrameToScene(Scene3D scene3D)
+        {
+            SceneRenderer renderer = EditViewModel.Renderer.Value;
+            renderer.UpdateFrame(renderer.Compositor.EvaluateGraphics(Clock.CurrentTime.Value));
+            return renderer.GetLocalBoundary(scene3D) is { } drawn && drawn.Transform.TryInvert(out Matrix inverse)
+                ? inverse
+                : Matrix.Identity;
+        }
+
+        // The world distance one render pixel covers at the given world pivot depth.
+        private float GetWorldUnitsPerRenderPixelAt(Vector3 worldPosition)
+        {
+            if (_camera == null || _scene3D == null)
+                return 1f;
+
+            float renderHeight = _scene3D.RenderHeight.Evaluate(CompositionContext);
+            float renderWidth = _scene3D.RenderWidth.Evaluate(CompositionContext);
+            return _camera switch
+            {
+                PerspectiveCamera perspective => 2
+                    * GizmoHitTester.GetViewDepth(
+                        _camera.Position.Evaluate(CompositionContext),
+                        _camera.Target.Evaluate(CompositionContext),
+                        _camera.NearPlane.Evaluate(CompositionContext),
+                        worldPosition)
+                    * MathF.Tan(perspective.FieldOfView.Evaluate(CompositionContext) * MathF.PI / 360f)
+                    / renderHeight,
+                OrthographicCamera orthographic => orthographic.Width.Evaluate(CompositionContext) / renderWidth,
+                _ => 1f,
+            };
+        }
+
+        // Searches nested objects too: a hit test can select an object inside a group. Disabled objects are
+        // not drawn, so they are not found.
+        private static Object3D.Resource? FindObjectResource(IReadOnlyList<Object3D.Resource> objects, Guid id)
+        {
+            return PlayerViewModel.FindObjectResourceById(objects, id);
+        }
+
+        private void FindScene3DAndCamera()
+        {
+            _scene3D = null;
+            _camera = null;
+            _isCameraOverride = false;
+
+            if (EditorSelection.SelectedObject.Value is Element element)
+            {
+                var scene3DObj = element.Objects.OfType<Scene3D>().FirstOrDefault();
+                if (scene3DObj != null)
+                {
+                    SetFoundScene3D(scene3DObj);
+                    return;
+                }
+            }
+
+            if (View.ViewportTransform is not { } viewport) return;
+            Point point = viewport.ToFrame(_lastPosition).ToBtlPoint();
+
+            var drawable = QueryRenderThread<Drawable?>(() =>
+            {
+                var renderer = EditViewModel.Renderer.Value;
+                var compositionFrame = renderer.Compositor.EvaluateGraphics(Clock.CurrentTime.Value);
+                Drawable? hit = renderer.HitTest(compositionFrame, point);
+                if (hit is Scene3D)
+                    return hit;
+
+                // A scene with a transparent background lets clicks on its empty areas through, but the camera
+                // is still controlled from there: fall back to the topmost scene whose area holds the point,
+                // among those drawn over whatever the hit test found.
+                for (int i = compositionFrame.Objects.Length - 1; i >= 0; i--)
+                {
+                    EngineObject? original = compositionFrame.Objects[i].GetOriginal();
+                    if (hit != null && ReferenceEquals(original, hit))
+                        break;
+
+                    if (original is Scene3D candidate
+                        && renderer.GetBoundary(candidate) is { } bounds
+                        && bounds.Contains(point))
+                    {
+                        return candidate;
+                    }
+                }
+
+                return hit;
+            }, null);
+
+            if (drawable is Scene3D scene3D)
+            {
+                SetFoundScene3D(scene3D);
+            }
+        }
+
+        private void SetFoundScene3D(Scene3D scene3D)
+        {
+            _scene3D = scene3D;
+            _isCameraOverride = PlayerViewModel.IsPreviewCameraOverrideActive(scene3D);
+            _camera = PlayerViewModel.GetActiveCamera3D(scene3D);
+            if (ViewModel.IsCameraMode.Value)
+                ViewModel.SetPreviewState(scene3D.ShowLightMarkers, true);
+        }
+
+        private Scene3D.Resource? PrepareScene3DForPick()
+        {
+            if (ViewModel.ComparisonTarget is not null)
+            {
+                // The comparison draws a detached scene. Draw the live frame on demand to populate
+                // the camera and object layout used to pick the objects this tool edits.
+                try
+                {
+                    var renderer = EditViewModel.Renderer.Value;
+                    var frame = renderer.Compositor.EvaluateGraphics(Clock.CurrentTime.Value);
+                    if (!frame.ContainsScene3D)
+                        return null;
+                    renderer.Render(frame);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+                {
+                    s_logger.LogWarning(ex, "Could not prepare live 3D picking during effect comparison.");
+                    return null;
+                }
+            }
+
+            return FindScene3DResource();
+        }
+
+        private Scene3D.Resource? FindScene3DResource()
+        {
+            var renderer = EditViewModel.Renderer.Value;
+
+            var node = renderer.FindRenderNode(_scene3D!);
+            return node == null ? null : FindScene3DRenderNode(node)?.Scene?.Resource;
+
+            Scene3DRenderNode? FindScene3DRenderNode(RenderNode rn)
+            {
+                if (rn is Scene3DRenderNode sceneNode)
+                {
+                    return sceneNode;
+                }
+                else if (rn is ContainerRenderNode container)
+                {
+                    return container.Children
+                        .Select(FindScene3DRenderNode)
+                        .OfType<Scene3DRenderNode>()
+                        .FirstOrDefault();
+                }
+
+                return null;
+            }
+        }
+    }
+}

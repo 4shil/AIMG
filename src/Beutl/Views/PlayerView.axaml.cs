@@ -425,3 +425,430 @@ public partial class PlayerView : UserControl
     {
         vm.FrameMatrix
             .ObserveOnUIDispatcher()
+            .Subscribe(matrix =>
+            {
+                framePanel.RenderTransformOrigin = Avalonia.RelativePoint.TopLeft;
+                framePanel.RenderTransform = new ImmutableTransform(matrix.ToAvaMatrix());
+                transformHandlesOverlay.SetEditingHandleZoom(matrix.M11);
+                guideOverlay.Zoom = matrix.M11;
+                markerOverlay.Zoom = matrix.M11;
+                noteOverlay.Zoom = matrix.M11;
+                UpdateFrameOutline(matrix.M11);
+                UpdateZoomDisplay();
+                UpdateFrameRects();
+            })
+            .DisposeWith(_disposables);
+    }
+
+    private void SubscribeCursor(PlayerViewModel vm)
+    {
+        var picking = vm.PointPick.CombineLatest(vm.PuppetPlacementEffect, vm.ShownEditingStage, vm.IsFrameOnlyView,
+            static (point, effect, stage, frameOnly) => (point, effect, stage, frameOnly));
+        var marks = vm.IsCropMode.CombineLatest(vm.IsNoteMode, static (crop, note) => crop || note);
+        vm.IsHandMode.CombineLatest(marks, vm.IsCameraMode, picking)
+            .ObserveOnUIDispatcher()
+            .Subscribe(t =>
+            {
+                var (point, puppet, stage, frameOnly) = t.Fourth;
+                // The frame-only view takes no edits, and its pointer is the plain arrow except while it pans.
+                if (frameOnly)
+                {
+                    RevealMotion.SetIsShown(puppetPlacementHint, false);
+                    framePanel.Cursor = null;
+                    return;
+                }
+
+                RevealMotion.SetIsShown(puppetPlacementHint, puppet is not null || stage is not null);
+                if (puppet is not null)
+                    puppetPlacementMessage.Text = ReferenceEquals(point?.LocalOwner, puppet)
+                        ? GraphicsStrings.Puppet_PlacementHint
+                        : GraphicsStrings.Puppet_PreparingPlacement;
+                else if (stage is not null)
+                    puppetPlacementMessage.Text = stage.EditingStageHint;
+                if (point is not null || puppet is not null)
+                    framePanel.Cursor = Cursors.Cross;
+                else if (t.First)
+                    framePanel.Cursor = Cursors.Hand;
+                else if (t.Second || t.Third)
+                    framePanel.Cursor = Cursors.Cross;
+                else
+                    framePanel.Cursor = null;
+            })
+            .DisposeWith(_disposables);
+    }
+
+    private void SubscribeTransformOverlay(PlayerViewModel vm)
+    {
+        // RenderThread.Invoke during playback would stall frame generation, so the overlay updates only while the
+        // handles show.
+        vm.AreEditingHandlesShown
+            .ObserveOnUIDispatcher()
+            .Subscribe(visible =>
+            {
+                transformHandlesOverlay.IsVisible = visible;
+                if (visible) UpdateTransformHandles();
+                else ClearTransformHandleOverlay();
+            })
+            .DisposeWith(_disposables);
+    }
+
+    private void UpdateTransformHandles(bool waitForGeometry = false)
+    {
+        if (DataContext is not PlayerViewModel vm) return;
+        // The overlay is hidden during playback; skip the blocking RenderThread query.
+        if (vm.IsPlaybackActive) return;
+        if (!vm.AreEditingHandlesShown.Value)
+        {
+            ClearTransformHandleOverlay();
+            return;
+        }
+
+        if (vm.ResolveOverlayTarget(ResolveOverlayDrawable) is not { } overlayTarget
+            || ViewportTransform is not { } viewport)
+        {
+            ClearTransformHandleOverlay();
+            return;
+        }
+
+        (Element element, BtlDrawable drawable, Beutl.Engine.IEditingHandleProvider? provider, MediaTime time) = overlayTarget;
+        var renderer = vm.EditViewModel.Renderer.Value;
+        var scene = vm.EditViewModel.Scene;
+
+        bool allowLayoutFallback = provider is not null;
+
+        if (vm.TryGetPrecomputedOverlayGeometry(drawable, time, allowLayoutFallback, out var precomputed))
+        {
+            Interlocked.Increment(ref _transformHandleGeneration);
+            ApplyTransformHandleGeometry(vm, drawable, element, provider, time, viewport, precomputed);
+            return;
+        }
+
+        // Clear stale handles immediately if the selection moved to a different drawable so the wrong
+        // selection overlay never lingers while waiting for RenderThread.
+        if (!ReferenceEquals(transformHandlesOverlay.Drawable, drawable))
+        {
+            ClearTransformHandleOverlay();
+        }
+
+        int generation = Interlocked.Increment(ref _transformHandleGeneration);
+        BtlDrawable target = drawable;
+        BtlSize availableSize = scene.FrameSize.Value.ToSize(1.0f);
+        MediaTime ctxTime = time;
+
+        // On paused cache misses (e.g. clicking a newly selected drawable), try a short UI-sized RenderThread
+        // query (capped at 50 ms) so handles update on the first click without risking a multi-second UI freeze
+        // if RenderThread is busy. On timeout (or during playback), fall back to coalesced async delivery.
+        // A point-pick click passes the full wait because it needs the geometry before it can complete.
+        if (!vm.IsPlaybackActive)
+        {
+            TimeSpan immediateWait = waitForGeometry
+                ? RenderThreadWait
+                : RenderThreadWait < TimeSpan.FromMilliseconds(50)
+                    ? RenderThreadWait
+                    : TimeSpan.FromMilliseconds(50);
+            try
+            {
+                (BtlRect localBounds, BtlMatrix userMatrix, BtlPoint pivotLocal)? immediate =
+                    RenderThread.Dispatcher.Invoke(
+                        () => ComputeOverlayGeometry(renderer, target, availableSize, ctxTime, allowLayoutFallback),
+                        immediateWait);
+                ApplyTransformHandleGeometry(vm, target, element, provider, ctxTime, viewport, immediate);
+                return;
+            }
+            catch (TimeoutException ex)
+            {
+                s_logger.LogWarning(ex, "The render thread did not answer an overlay geometry query in time; continuing asynchronously.");
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+            {
+                _logger.LogError(
+                    ex,
+                    "Unexpected exception while querying transform overlay geometry (drawable={DrawableType}, element='{Element}').",
+                    target.GetType().Name, element.Name.Value);
+                ClearTransformHandleOverlay();
+                return;
+            }
+        }
+
+        _ = UpdateTransformHandlesAsync(
+            generation, vm, renderer, target, element, provider, availableSize, ctxTime, allowLayoutFallback);
+    }
+
+    private int _transformHandleGeneration;
+
+    private async Task UpdateTransformHandlesAsync(
+        int generation,
+        PlayerViewModel vm,
+        SceneRenderer renderer,
+        BtlDrawable target,
+        Element element,
+        Beutl.Engine.IEditingHandleProvider? provider,
+        BtlSize availableSize,
+        MediaTime ctxTime,
+        bool allowLayoutFallback)
+    {
+        (BtlRect localBounds, BtlMatrix userMatrix, BtlPoint pivotLocal)? snap;
+        try
+        {
+            // A newer request supersedes this one while it waits in the queue; skip the work then.
+            // The generation only grows, so the delivery-time check below discards the null.
+            snap = await RenderThread.Dispatcher.InvokeAsync(
+                () => generation == Volatile.Read(ref _transformHandleGeneration)
+                    ? ComputeOverlayGeometry(renderer, target, availableSize, ctxTime, allowLayoutFallback)
+                    : null);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+        {
+            _logger.LogError(
+                ex,
+                "Unexpected exception while querying transform overlay geometry (drawable={DrawableType}, element='{Element}').",
+                target.GetType().Name, element.Name.Value);
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (generation == Volatile.Read(ref _transformHandleGeneration))
+                    ClearTransformHandleOverlay();
+            });
+            return;
+        }
+
+        await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            if (generation != Volatile.Read(ref _transformHandleGeneration))
+                return;
+            if (!ReferenceEquals(DataContext, vm) || vm.IsPlaybackActive || !vm.AreEditingHandlesShown.Value)
+                return;
+            if (ViewportTransform is not { } viewport)
+            {
+                ClearTransformHandleOverlay();
+                return;
+            }
+
+            ApplyTransformHandleGeometry(vm, target, element, provider, ctxTime, viewport, snap);
+        });
+    }
+
+    private void ApplyTransformHandleGeometry(
+        PlayerViewModel vm,
+        BtlDrawable drawable,
+        Element element,
+        Beutl.Engine.IEditingHandleProvider? provider,
+        MediaTime time,
+        PlayerViewportTransform viewport,
+        (BtlRect localBounds, BtlMatrix userMatrix, BtlPoint pivotLocal)? snap)
+    {
+        if (snap is not { } s)
+        {
+            ClearTransformHandleOverlay();
+            return;
+        }
+
+        transformHandlesOverlay.Update(drawable, element, s.localBounds, s.userMatrix, s.pivotLocal, viewport);
+        BtlMatrix? downstream = provider is FilterEffect effect and IEditingStageProvider
+            ? vm.GetEditingGraphTransform(effect, time)
+            : BtlMatrix.Identity;
+        transformHandlesOverlay.UpdateEditingHandles(provider ?? drawable as IEditingHandleProvider, time, downstream);
+    }
+
+    // The render thread's answer, or fallback when it does not come within RenderThreadWait.
+    private static T QueryRenderThread<T>(Func<T> query, T fallback)
+    {
+        try
+        {
+            return RenderThread.Dispatcher.Invoke(query, RenderThreadWait);
+        }
+        catch (TimeoutException ex)
+        {
+            s_logger.LogWarning(ex, "The render thread did not answer a preview query in time.");
+            return fallback;
+        }
+    }
+
+    // Prefer the last hit-tested drawable so the overlay tracks the visual object the user actually
+    // clicked on, not just the element's first drawable.
+    private BtlDrawable? ResolveOverlayDrawable(Element element)
+    {
+        BtlDrawable? hitTested = _lastSelected.TryGetTarget(out BtlDrawable? cached) ? cached : null;
+        BtlDrawable? drawable = null;
+        foreach (BtlDrawable d in element.Objects.OfType<BtlDrawable>())
+        {
+            drawable ??= d;
+            if (ReferenceEquals(d, hitTested))
+            {
+                drawable = d;
+                break;
+            }
+        }
+
+        return drawable;
+    }
+
+    // The box comes from the frame the renderer last drew. Reuses the renderer's already-reconciled Resource
+    // when available at ctxTime to avoid redundant Reconcile/Measure passes.
+    private (BtlRect localBounds, BtlMatrix userMatrix, BtlPoint pivotLocal)? ComputeOverlayGeometry(
+        SceneRenderer renderer, BtlDrawable target, BtlSize availableSize, MediaTime ctxTime, bool allowLayoutFallback)
+    {
+        if (renderer.IsDisposed) return null;
+        if (!PlayerViewModel.TryGetOverlayBounds(renderer, target, allowLayoutFallback, out BtlRect? bounds))
+            return null;
+
+        BtlDrawable.Resource? resource = renderer.Time == ctxTime
+            ? renderer.TryGetRenderedDrawableResource(target)
+            : null;
+        if (resource is null)
+        {
+            var ctx = new CompositionContext(ctxTime) { Fonts = renderer.Compositor.Fonts, Decoders = renderer.Compositor.Decoders };
+            if (_transformHandleResource == null || _transformHandleResourceTarget != target)
+            {
+                _transformHandleResource?.Dispose();
+                _transformHandleResource = target.ToResource(ctx);
+                _transformHandleResourceTarget = target;
+            }
+            else
+            {
+                // versionBumped=true: this is a read-only view for the overlay, so don't bump Version
+                // and invalidate downstream consumers.
+                bool versionBumped = true;
+                _transformHandleResource.Reconcile(target, ctx, ref versionBumped);
+            }
+
+            resource = _transformHandleResource;
+        }
+
+        return PlayerViewModel.MeasureOverlayGeometry(renderer, target, resource, bounds, availableSize, allowLayoutFallback);
+    }
+
+    private void ClearTransformHandleOverlay()
+    {
+        Interlocked.Increment(ref _transformHandleGeneration);
+        transformHandlesOverlay.Clear();
+        InvalidateTransformHandleResource();
+    }
+
+    private void InvalidateTransformHandleResource()
+    {
+        // Fire-and-forget: a blocking Invoke would stall the UI thread during playback.
+        RenderThread.Dispatcher.Dispatch(() =>
+        {
+            BtlDrawable.Resource? resource = _transformHandleResource;
+            _transformHandleResource = null;
+            _transformHandleResourceTarget = null;
+            try
+            {
+                resource?.Dispose();
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+            {
+                _logger.LogError(ex, "Failed to dispose the transform-handle resource on the render thread.");
+            }
+        });
+    }
+
+    private IDisposable WirePlayerMarkers(PlayerViewModel viewModel, Scene scene)
+    {
+        var disposables = new CompositeDisposable();
+        var markerSubscriptions = new Dictionary<SceneMarker, IDisposable>();
+
+        void Refresh()
+        {
+            var snapshot = new PlayerMarkerEntry[scene.Markers.Count];
+            for (int i = 0; i < scene.Markers.Count; i++)
+            {
+                SceneMarker m = scene.Markers[i];
+                snapshot[i] = new PlayerMarkerEntry(
+                    m.Name.Value ?? string.Empty,
+                    viewModel.FormatTime(m.Time.Value),
+                    m.Time.Value,
+                    m.Color.Value.ToAvaColor());
+            }
+            Player.Markers = snapshot;
+        }
+
+        void Subscribe(SceneMarker marker)
+        {
+            if (markerSubscriptions.ContainsKey(marker)) return;
+            void OnNameChanged(object? s, PropertyValueChangedEventArgs<string> e) => Refresh();
+            void OnTimeChanged(object? s, PropertyValueChangedEventArgs<MediaTime> e) => Refresh();
+            void OnColorChanged(object? s, PropertyValueChangedEventArgs<Beutl.Media.Color> e) => Refresh();
+            marker.Name.ValueChanged += OnNameChanged;
+            marker.Time.ValueChanged += OnTimeChanged;
+            marker.Color.ValueChanged += OnColorChanged;
+            markerSubscriptions[marker] = Disposable.Create(() =>
+            {
+                marker.Name.ValueChanged -= OnNameChanged;
+                marker.Time.ValueChanged -= OnTimeChanged;
+                marker.Color.ValueChanged -= OnColorChanged;
+            });
+        }
+
+        void Unsubscribe(SceneMarker marker)
+        {
+            if (markerSubscriptions.Remove(marker, out IDisposable? sub))
+            {
+                sub.Dispose();
+            }
+        }
+
+        foreach (SceneMarker marker in scene.Markers)
+        {
+            Subscribe(marker);
+        }
+
+        void OnCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+        {
+            if (e.OldItems != null)
+            {
+                foreach (object? item in e.OldItems)
+                {
+                    if (item is SceneMarker marker) Unsubscribe(marker);
+                }
+            }
+            if (e.NewItems != null)
+            {
+                foreach (object? item in e.NewItems)
+                {
+                    if (item is SceneMarker marker) Subscribe(marker);
+                }
+            }
+            Refresh();
+        }
+
+        scene.Markers.CollectionChanged += OnCollectionChanged;
+        disposables.Add(Disposable.Create(
+            () => scene.Markers.CollectionChanged -= OnCollectionChanged));
+        disposables.Add(Disposable.Create(() =>
+        {
+            foreach (IDisposable sub in markerSubscriptions.Values)
+            {
+                sub.Dispose();
+            }
+            markerSubscriptions.Clear();
+        }));
+
+        // The list writes the markers' times as the player writes the current time.
+        viewModel.FrameRate
+            .CombineLatest(viewModel.TimeDisplayFormat)
+            .Skip(1)
+            .Subscribe(_ => Refresh())
+            .DisposeWith(disposables);
+
+        Refresh();
+        return disposables;
+    }
+
+    private void Player_PreviewInvalidated(object? sender, EventArgs e)
+    {
+        Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            image.InvalidateVisual();
+            UpdateTransformHandles();
+        });
+    }
+
+    private void ToggleDragModeClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is RadioButton button && DataContext is PlayerViewModel { PathEditor: PathEditorViewModel viewModel })
+        {
+            PathEditorHelper.ApplyDragMode(viewModel, button.Tag);
+        }
+    }
+}

@@ -444,3 +444,450 @@ public partial class PlayerView
             if (View.RefusesEdit(_press.Element))
             {
                 e.Handled = true;
+                return;
+            }
+
+            // If undo/redo replaced the Transform between OnPressed and the first OnMoved, run Ensure
+            // against the wrong instance — abort the drag instead. After Ensure, PressTransform may
+            // legitimately differ, so the post-Ensure guard below watches _ensured.Group instead.
+            if (_ensured == null
+                && !ReferenceEquals(_press.Drawable.Transform.Value, _press.PressTransform))
+            {
+                AbortDrag(
+                    "OnMoved: drawable Transform replaced before first move (Drawable={DrawableType}, Kind={Kind}, oldGroup={OldGroupType}, newGroup={NewGroupType}); aborting drag.",
+                    _press.Drawable.GetType().Name,
+                    Kind,
+                    _press.PressTransform?.GetType().Name ?? "null",
+                    _press.Drawable.Transform.Value?.GetType().Name ?? "null");
+                return;
+            }
+
+            EnsureOnFirstMove();
+            if (_ensured == null) return;
+
+            // If undo/redo replaces the TransformGroup mid-drag, _ensured.Group is now detached and
+            // writes would be silently dropped. Undoing a child keyframe value keeps the group ref,
+            // so this only catches whole-Transform replacements.
+            if (!ReferenceEquals(_press.Drawable.Transform.Value, _ensured.Group))
+            {
+                AbortDrag(
+                    "OnMoved: drawable Transform replaced mid-drag (Drawable={DrawableType}, Kind={Kind}, ensuredGroup={EnsuredGroupType}, current={CurrentType}); aborting drag.",
+                    _press.Drawable.GetType().Name,
+                    Kind,
+                    _ensured.Group.GetType().Name,
+                    _press.Drawable.Transform.Value?.GetType().Name ?? "null");
+                return;
+            }
+
+            PointerPoint pp = e.GetCurrentPoint(Image);
+            AvaPoint currentImg = pp.Position;
+
+            // KeyDown/KeyUp only fire while framePanel has focus, so losing focus causes OnKeyUp to be
+            // missed and _shift to get stuck. During a drag, treat the pointer-event KeyModifiers as
+            // authoritative.
+            _shift = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
+
+            switch (Kind)
+            {
+                case TransformHandlesOverlay.HandleKind.None:
+                case TransformHandlesOverlay.HandleKind.Center:
+                    HandleTranslate(_press, _ensured, currentImg);
+                    break;
+                case TransformHandlesOverlay.HandleKind.TopLeft:
+                case TransformHandlesOverlay.HandleKind.TopRight:
+                case TransformHandlesOverlay.HandleKind.BottomRight:
+                case TransformHandlesOverlay.HandleKind.BottomLeft:
+                    HandleCorner(_press, _ensured, currentImg);
+                    break;
+                case TransformHandlesOverlay.HandleKind.Top:
+                case TransformHandlesOverlay.HandleKind.Bottom:
+                case TransformHandlesOverlay.HandleKind.Left:
+                case TransformHandlesOverlay.HandleKind.Right:
+                    HandleEdge(_press, _ensured, currentImg);
+                    break;
+                case TransformHandlesOverlay.HandleKind.Rotate:
+                    HandleRotate(_press, _ensured, currentImg, e.Timestamp);
+                    break;
+                default:
+                    throw new System.ArgumentOutOfRangeException(nameof(Kind), Kind, "Unhandled HandleKind in OnMoved switch.");
+            }
+
+            // AbortDrag in any branch nulls _press; in that case the pointer event should bubble up
+            // to the parent routing rather than be marked as handled.
+            if (_press == null) return;
+
+            _changed = true;
+            InvalidateFrameCache();
+            e.Handled = true;
+        }
+
+        private void HandleTranslate(PressState press, EnsuredState ensured, AvaPoint currentImg)
+        {
+            AvaPoint scaledCurrent = press.Viewport.ToFrame(currentImg);
+            AvaPoint scaledStart = press.Viewport.ToFrame(press.StartImagePos);
+
+            if (ensured.InvPostMatrixOfT is not BtlMatrix inv)
+            {
+                AbortDrag(
+                    "HandleTranslate: PostMatrixOfT non-invertible (Drawable={DrawableType}); aborting drag.",
+                    press.Drawable.GetType().Name);
+                return;
+            }
+
+            BtlPoint pCurrent = inv.Transform(new BtlPoint((float)scaledCurrent.X, (float)scaledCurrent.Y));
+            BtlPoint pStart = inv.Transform(new BtlPoint((float)scaledStart.X, (float)scaledStart.Y));
+            float dx = pCurrent.X - pStart.X;
+            float dy = pCurrent.Y - pStart.Y;
+
+            float newX = ensured.StartTransX + dx;
+            float newY = ensured.StartTransY + dy;
+            if (!float.IsFinite(newX) || !float.IsFinite(newY))
+            {
+                AbortDrag(
+                    "HandleTranslate: non-finite translate (newX={NewX}, newY={NewY}); aborting drag.",
+                    newX, newY);
+                return;
+            }
+            WriteTranslate(ensured, dx, newX, dy, newY);
+        }
+
+        private void HandleCorner(PressState press, EnsuredState ensured, AvaPoint currentImg)
+        {
+            BtlPoint currentLocal = ImagePointToStartLocal(press, currentImg);
+            (double anchorX, double anchorY) = CornerAnchorLocal(press, Kind);
+
+            // Crossing the diagonal flips ratio sign and so flips the object — accepted by design.
+            bool grabLeft = Kind is TransformHandlesOverlay.HandleKind.TopLeft or TransformHandlesOverlay.HandleKind.BottomLeft;
+            bool grabTop = Kind is TransformHandlesOverlay.HandleKind.TopLeft or TransformHandlesOverlay.HandleKind.TopRight;
+
+            double newWidth = grabLeft ? (anchorX - currentLocal.X) : (currentLocal.X - anchorX);
+            double newHeight = grabTop ? (anchorY - currentLocal.Y) : (currentLocal.Y - anchorY);
+
+            double ratioX = newWidth / press.LocalBounds.Width;
+            double ratioY = newHeight / press.LocalBounds.Height;
+
+            if (_shift)
+            {
+                (ratioX, ratioY) = TransformHandleMath.LockAspect(ratioX, ratioY);
+            }
+
+            float newScaleX = (float)(ensured.StartScaleX * ratioX);
+            float newScaleY = (float)(ensured.StartScaleY * ratioY);
+            ApplyScaleWithPivotCorrection(press, ensured, newScaleX, newScaleY, anchorX, anchorY);
+        }
+
+        private void HandleEdge(PressState press, EnsuredState ensured, AvaPoint currentImg)
+        {
+            BtlPoint currentLocal = ImagePointToStartLocal(press, currentImg);
+            (double anchorX, double anchorY) = EdgeAnchorLocal(press, Kind);
+
+            bool horizontal = Kind is TransformHandlesOverlay.HandleKind.Left or TransformHandlesOverlay.HandleKind.Right;
+            bool grabLeft = Kind is TransformHandlesOverlay.HandleKind.Left;
+            bool grabTop = Kind is TransformHandlesOverlay.HandleKind.Top;
+
+            float newScaleX = ensured.StartScaleX;
+            float newScaleY = ensured.StartScaleY;
+
+            if (horizontal)
+            {
+                double newWidth = grabLeft ? (anchorX - currentLocal.X) : (currentLocal.X - anchorX);
+                double ratioX = newWidth / press.LocalBounds.Width;
+                newScaleX = (float)(ensured.StartScaleX * ratioX);
+                if (_shift)
+                {
+                    newScaleY = (float)(ensured.StartScaleY * ratioX);
+                }
+            }
+            else
+            {
+                double newHeight = grabTop ? (anchorY - currentLocal.Y) : (currentLocal.Y - anchorY);
+                double ratioY = newHeight / press.LocalBounds.Height;
+                newScaleY = (float)(ensured.StartScaleY * ratioY);
+                if (_shift)
+                {
+                    newScaleX = (float)(ensured.StartScaleX * ratioY);
+                }
+            }
+
+            ApplyScaleWithPivotCorrection(press, ensured, newScaleX, newScaleY, anchorX, anchorY);
+        }
+
+        private void AbortDrag(string reasonTemplate, params object?[] args)
+        {
+            _logger.LogWarning(reasonTemplate, args);
+            ResetSession();
+            View.framePanel.Cursor = null;
+        }
+
+        private void HandleRotate(PressState press, EnsuredState ensured, AvaPoint currentImg, ulong timestamp)
+        {
+            double sx = press.StartImagePos.X - press.PivotImage.X;
+            double sy = press.StartImagePos.Y - press.PivotImage.Y;
+            double cx = currentImg.X - press.PivotImage.X;
+            double cy = currentImg.Y - press.PivotImage.Y;
+
+            double angleStart = Math.Atan2(sy, sx);
+            double angleCurrent = Math.Atan2(cy, cx);
+            double deltaRad = TransformHandleMath.NormalizeAngleDelta(angleCurrent - angleStart);
+            if (!double.IsFinite(deltaRad))
+            {
+                AbortDrag(
+                    "HandleRotate: non-finite delta (pivot={Pivot}, start={Start}, current={Current}); aborting drag.",
+                    press.PivotImage, press.StartImagePos, currentImg);
+                return;
+            }
+            float deltaDeg = MathUtilities.Rad2Deg((float)deltaRad);
+
+            float newRot = ensured.StartRotation + deltaDeg;
+            if (_shift)
+            {
+                newRot = (float)(Math.Round(newRot / 15.0) * 15.0);
+            }
+
+            // Derive delta from the post-Shift-snap value (deltaDeg is the pre-snap value).
+            float effectiveDelta = newRot - ensured.StartRotation;
+            WriteScalar(ensured.EditedRotation, ensured.KfRotation, ensured.KfStartRotation, effectiveDelta, newRot);
+
+            float? snap = _shift ? newRot : null;
+            if (snap.HasValue && snap != _lastRotationSnap)
+                NativeHapticFeedback.PerformAlignment(View, timestamp);
+            _lastRotationSnap = snap;
+        }
+
+        private void ApplyScale(EnsuredState ensured, float newScaleX, float newScaleY)
+        {
+            if (!float.IsFinite(newScaleX) || !float.IsFinite(newScaleY))
+            {
+                AbortDrag(
+                    "ApplyScale: non-finite scale (sx={ScaleX}, sy={ScaleY}); aborting drag.",
+                    newScaleX, newScaleY);
+                return;
+            }
+            WriteAxes(
+                (ensured.EditedScaleX, ensured.KfScaleX, ensured.KfStartScaleX), newScaleX - ensured.StartScaleX, newScaleX,
+                (ensured.EditedScaleY, ensured.KfScaleY, ensured.KfStartScaleY), newScaleY - ensured.StartScaleY, newScaleY);
+        }
+
+        // Keeps the anchor in place by solving the Translate from the whole group at the new scale. A group
+        // that cannot be solved falls back to the [T, R, S] formula in
+        // <see cref="TransformHandleMath.ComputePivotTranslationDelta"/>.
+        private void ApplyScaleWithPivotCorrection(
+            PressState press, EnsuredState ensured,
+            float newScaleX, float newScaleY, double anchorX, double anchorY)
+        {
+            ApplyScale(ensured, newScaleX, newScaleY);
+            if (_press == null) return;
+
+            (float deltaTx, float deltaTy) = SolveAnchorTranslation(press, ensured, anchorX, anchorY)
+                ?? TransformHandleMath.ComputePivotTranslationDelta(
+                    ensured.StartScaleX, ensured.StartScaleY,
+                    newScaleX, newScaleY,
+                    anchorX, anchorY,
+                    press.PivotLocal.X, press.PivotLocal.Y,
+                    ensured.RotationMatrix);
+            float newTx = ensured.StartTransX + deltaTx;
+            float newTy = ensured.StartTransY + deltaTy;
+
+            if (!float.IsFinite(newTx) || !float.IsFinite(newTy))
+            {
+                AbortDrag(
+                    "ApplyScaleWithPivotCorrection: non-finite ΔT (deltaTx={Dx}, deltaTy={Dy}); aborting drag.",
+                    deltaTx, deltaTy);
+                return;
+            }
+
+            WriteTranslate(ensured, deltaTx, newTx, deltaTy, newTy);
+        }
+
+        // The operative Translate's change from its start value that draws the anchor where the press-time box did,
+        // or null when the matrices do not allow solving it. A drawn point moves by delta · L when the translate
+        // moves by delta, L being the linear part of everything applied after the translate.
+        private (float dx, float dy)? SolveAnchorTranslation(
+            PressState press, EnsuredState ensured, double anchorX, double anchorY)
+        {
+            if (ensured.AfterGroup is not { } afterGroup) return null;
+
+            var ctx = new CompositionContext(Clock.CurrentTime.Value);
+            BtlMatrix toFrame = BtlMatrix.CreateTranslation(-press.PivotLocal.X, -press.PivotLocal.Y)
+                * ensured.Group.CreateMatrix(ctx) * afterGroup;
+            BtlMatrix afterTranslate = MatrixAfter(ensured.Group, ensured.Translate, ctx) * afterGroup;
+            float det = (afterTranslate.M11 * afterTranslate.M22) - (afterTranslate.M12 * afterTranslate.M21);
+            if (toFrame.ContainsPerspective() || afterTranslate.ContainsPerspective()
+                || !float.IsFinite(det) || MathF.Abs(det) < 1e-6f)
+            {
+                return null;
+            }
+
+            var anchor = new BtlPoint((float)anchorX, (float)anchorY);
+            BtlPoint target = press.StartUserMatrix.Transform(anchor);
+            BtlPoint drawn = toFrame.Transform(anchor);
+            float ex = target.X - drawn.X;
+            float ey = target.Y - drawn.Y;
+            float dx = ((ex * afterTranslate.M22) - (ey * afterTranslate.M21)) / det;
+            float dy = ((ey * afterTranslate.M11) - (ex * afterTranslate.M12)) / det;
+
+            return (ensured.Translate.X.Evaluate(ctx) + dx - ensured.StartTransX,
+                ensured.Translate.Y.Evaluate(ctx) + dy - ensured.StartTransY);
+        }
+
+        // The enabled transforms the group applies after the given one, which are the ones before it in the list.
+        private static BtlMatrix MatrixAfter(TransformGroup group, Transform transform, CompositionContext ctx)
+        {
+            BtlMatrix after = BtlMatrix.Identity;
+            foreach (Transform child in group.Children)
+            {
+                if (ReferenceEquals(child, transform)) break;
+                if (child.IsEnabled.Value) after = child.CreateMatrix(ctx) * after;
+            }
+
+            return after;
+        }
+
+        private static BtlPoint ImagePointToStartLocal(PressState press, AvaPoint img)
+        {
+            return press.InvStartUserMatrix.Transform(press.Viewport.ToFrame(img).ToBtlPoint());
+        }
+
+        // The anchor is the corner or edge opposite the grabbed handle, in the drawable's own space, on a box
+        // that does not have to start at the origin.
+        private static (double X, double Y) CornerAnchorLocal(PressState press, TransformHandlesOverlay.HandleKind kind)
+        {
+            BtlRect bounds = press.LocalBounds;
+            return kind switch
+            {
+                TransformHandlesOverlay.HandleKind.TopLeft => (bounds.Right, bounds.Bottom),
+                TransformHandlesOverlay.HandleKind.TopRight => (bounds.Left, bounds.Bottom),
+                TransformHandlesOverlay.HandleKind.BottomRight => (bounds.Left, bounds.Top),
+                TransformHandlesOverlay.HandleKind.BottomLeft => (bounds.Right, bounds.Top),
+                _ => throw new System.ArgumentOutOfRangeException(nameof(kind), kind, "Corner anchor requested for non-corner HandleKind."),
+            };
+        }
+
+        // Edge anchors are at the OPPOSITE edge's center, not a corner — using a corner would make
+        // Shift-dragging an edge introduce sideways drift on the orthogonal axis.
+        private static (double X, double Y) EdgeAnchorLocal(PressState press, TransformHandlesOverlay.HandleKind kind)
+        {
+            BtlRect bounds = press.LocalBounds;
+            BtlPoint center = bounds.Center;
+            return kind switch
+            {
+                TransformHandlesOverlay.HandleKind.Top => (center.X, bounds.Bottom),
+                TransformHandlesOverlay.HandleKind.Bottom => (center.X, bounds.Top),
+                TransformHandlesOverlay.HandleKind.Left => (bounds.Right, center.Y),
+                TransformHandlesOverlay.HandleKind.Right => (bounds.Left, center.Y),
+                _ => throw new System.ArgumentOutOfRangeException(nameof(kind), kind, "Edge anchor requested for non-edge HandleKind."),
+            };
+        }
+
+        public void OnReleased(PointerReleasedEventArgs e)
+        {
+            if (_press == null) return;
+            EndInteraction();
+            e.Handled = true;
+        }
+
+        public void EndInteraction()
+        {
+            if (_press == null) return;
+
+            // If undo/redo replaced the Transform mid-drag (after the post-Ensure guard already ran),
+            // _ensured.Group is detached — discard the pending commit. Click-only sessions skip this
+            // since Ensure never ran.
+            if (_ensured != null
+                && !ReferenceEquals(_press.Drawable.Transform.Value, _ensured.Group))
+            {
+                _logger.LogWarning(
+                    "OnReleased: drawable Transform replaced before release (Drawable={DrawableType}, Kind={Kind}); discarding pending commit.",
+                    _press.Drawable.GetType().Name, Kind);
+                View.framePanel.Cursor = null;
+                ResetSession();
+                _shift = false;
+                return;
+            }
+
+            if (_changed)
+            {
+                EditViewModel.HistoryManager.Commit(CommandNames.TransformElement);
+            }
+
+            View.framePanel.Cursor = null;
+            ResetSession();
+            _shift = false;
+        }
+
+        private bool StopForPlayback()
+        {
+            if (!ViewModel.IsPlaybackActive) return false;
+            EndInteraction();
+            return true;
+        }
+
+        // Rollback is a no-op after Commit (Commit clears the current transaction), but on abort/discard
+        // paths it must run so pending Ensure-driven structural changes and handle deltas don't leak into
+        // an unrelated next Commit.
+        private void ResetSession()
+        {
+            if (_changed || _ensured != null)
+            {
+                EditViewModel.HistoryManager.Rollback();
+            }
+            if (_capturedPointer != null)
+            {
+                // PointerCaptureLost may have already released for us; guard against double-clearing.
+                if (ReferenceEquals(_capturedPointer.Captured, View.framePanel))
+                {
+                    _capturedPointer.Capture(null);
+                }
+                _capturedPointer = null;
+            }
+            _press = null;
+            _ensured = null;
+            _changed = false;
+            _lastRotationSnap = null;
+        }
+
+        public void OnKeyDown(KeyEventArgs e) => SyncShift(e.KeyModifiers);
+
+        public void OnKeyUp(KeyEventArgs e) => SyncShift(e.KeyModifiers);
+
+        public void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
+        {
+            // OnReleased clears _press on the normal path, so this only fires when capture was taken
+            // away externally (focus stolen, system event, etc.).
+            if (_press == null) return;
+            _logger.LogDebug(
+                "OnPointerCaptureLost: capture lost mid-drag (Drawable={DrawableType}, Kind={Kind}); discarding pending changes.",
+                _press.Drawable.GetType().Name, Kind);
+            View.framePanel.Cursor = null;
+            ResetSession();
+            _shift = false;
+        }
+
+        private void SyncShift(KeyModifiers modifiers) => _shift = modifiers.HasFlag(KeyModifiers.Shift);
+
+        private void InvalidateFrameCache()
+        {
+            Element? pressedElement = _press?.Element;
+            if (pressedElement is null) return;
+            var elements = new HashSet<Element>(ReferenceEqualityComparer.Instance) { pressedElement };
+            if (_ensured is { } ensured)
+            {
+                AddElement(ensured.EditedTransX);
+                AddElement(ensured.EditedTransY);
+                AddElement(ensured.EditedScaleX);
+                AddElement(ensured.EditedScaleY);
+                AddElement(ensured.EditedRotation);
+            }
+
+            foreach (Element element in elements)
+                ((IFrameCacheInvalidator)EditViewModel).Invalidate(element.Range);
+
+            void AddElement(IProperty<float>? property)
+            {
+                if (property?.GetOwnerObject() is not { } owner) return;
+                if ((owner as IHierarchical)?.FindHierarchicalParent<Element>(includeSelf: true) is { } element)
+                    elements.Add(element);
+            }
+        }
+    }
+}

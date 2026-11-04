@@ -160,3 +160,165 @@
                                               ColumnSpacing="8"
                                               RowDefinitions="Auto,Auto,Auto"
                                               RowSpacing="4">
+                                            <TextBlock VerticalAlignment="Center"
+                                                       Text="{Binding Title}"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       ToolTip.Tip="{Binding Title}" />
+                                            <Button Grid.Column="1"
+                                                    Width="24"
+                                                    Height="24"
+                                                    Padding="0"
+                                                    AutomationProperties.Name="{x:Static lang:Strings.Output_StopExporting}"
+                                                    Command="{Binding Stop}"
+                                                    IsEnabled="{Binding CanStop.Value}"
+                                                    Theme="{StaticResource ToolTabBarIconButtonTheme}"
+                                                    ToolTip.Tip="{x:Static lang:Strings.Output_StopExporting}">
+                                                <icons:FluentIcon FontSize="10"
+                                                                  Icon="Stop"
+                                                                  IconVariant="Filled" />
+                                            </Button>
+                                            <ProgressBar Grid.Row="1"
+                                                         Grid.ColumnSpan="2"
+                                                         Height="4"
+                                                         AutomationProperties.Name="{Binding Title}"
+                                                         IsIndeterminate="{Binding IsIndeterminate.Value}"
+                                                         Maximum="1"
+                                                         Value="{Binding Ratio.Value}" />
+                                            <TextBlock Grid.Row="2"
+                                                       Grid.ColumnSpan="2"
+                                                       FontSize="12"
+                                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                       Text="{Binding Status.Value}"
+                                                       TextWrapping="Wrap" />
+                                        </Grid>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <Grid Classes="rows"
+                                  ColumnSpacing="12"
+                                  RowDefinitions="Auto,Auto,Auto"
+                                  RowSpacing="4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" SharedSizeGroup="Label" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Classes="label" Text="{x:Static lang:AgentStrings.Title}" />
+                                <TextBlock Grid.Column="1" Text="{Binding AgentsText.Value}" />
+                                <TextBlock Grid.Row="1"
+                                           Classes="label"
+                                           IsVisible="{Binding AppUpdate.Value.IsActive}"
+                                           Text="{x:Static lang:Strings.Update}" />
+                                <StackPanel Grid.Row="1"
+                                            Grid.Column="1"
+                                            IsVisible="{Binding AppUpdate.Value.IsActive}"
+                                            Spacing="2">
+                                    <TextBlock Text="{Binding AppUpdate.Value.Text}" TextWrapping="Wrap" />
+                                    <HyperlinkButton Padding="0"
+                                                     Click="OnOpenAppUpdateClick"
+                                                     Content="{x:Static lang:MessageStrings.UpdateAction_ShowProgress}" />
+                                </StackPanel>
+                                <TextBlock Grid.Row="2"
+                                           Classes="label"
+                                           IsVisible="{Binding HasInstallations.Value}"
+                                           Text="{x:Static lang:ComponentStrings.Status_Label}" />
+                                <TextBlock Grid.Row="2"
+                                           Grid.Column="1"
+                                           IsVisible="{Binding HasInstallations.Value}"
+                                           Text="{Binding InstallationsText.Value}" />
+                            </Grid>
+                            <StackPanel Margin="0,4,0,0"
+                                        IsVisible="{Binding HasInstallations.Value}"
+                                        Spacing="12">
+                                <ItemsControl x:Name="InstallationRows" ItemsSource="{Binding Installations}">
+                                    <ItemsControl.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <StackPanel Spacing="12" />
+                                        </ItemsPanelTemplate>
+                                    </ItemsControl.ItemsPanel>
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:RuntimeInstallationViewModel">
+                                            <Grid ColumnDefinitions="*,Auto"
+                                                  ColumnSpacing="8"
+                                                  RowDefinitions="Auto,Auto,Auto"
+                                                  RowSpacing="4">
+                                                <TextBlock VerticalAlignment="Center"
+                                                           Text="{Binding Name}"
+                                                           TextTrimming="CharacterEllipsis" />
+                                                <Button Grid.Column="1"
+                                                        Width="24"
+                                                        Height="24"
+                                                        Padding="0"
+                                                        AutomationProperties.Name="{x:Static lang:Strings.Cancel}"
+                                                        Command="{Binding Cancel}"
+                                                        IsEnabled="{Binding CanCancel.Value}"
+                                                        IsVisible="{Binding IsBusy.Value}"
+                                                        Theme="{StaticResource ToolTabBarIconButtonTheme}"
+                                                        ToolTip.Tip="{x:Static lang:Strings.Cancel}">
+                                                    <icons:FluentIcon FontSize="12" Icon="Dismiss" />
+                                                </Button>
+                                                <HyperlinkButton Grid.Column="1"
+                                                                 Padding="0"
+                                                                 VerticalAlignment="Center"
+                                                                 Command="{Binding Retry}"
+                                                                 Content="{x:Static lang:ComponentStrings.Retry}"
+                                                                 IsVisible="{Binding IsFailed.Value}" />
+                                                <ProgressBar Grid.Row="1"
+                                                             Grid.ColumnSpan="2"
+                                                             Height="4"
+                                                             MinWidth="0"
+                                                             AutomationProperties.Name="{Binding Name}"
+                                                             IsIndeterminate="{Binding IsIndeterminate.Value}"
+                                                             IsVisible="{Binding IsBusy.Value}"
+                                                             Maximum="1"
+                                                             Value="{Binding Ratio.Value}" />
+                                                <TextBlock Grid.Row="2"
+                                                           Grid.ColumnSpan="2"
+                                                           Classes="status"
+                                                           Classes.warning="{Binding IsFailed.Value}"
+                                                           Text="{Binding Text.Value}"
+                                                           TextWrapping="Wrap" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                                <HyperlinkButton Padding="0"
+                                                 Click="OnOpenComponentsClick"
+                                                 Content="{x:Static lang:ComponentStrings.Status_Open}" />
+                            </StackPanel>
+                        </StackPanel>
+
+                        <!--  連携サービス  -->
+                        <StackPanel Classes="section" Spacing="4">
+                            <TextBlock Classes="header" Text="{x:Static lang:StatusStrings.ConnectedServices}" />
+                            <Grid Classes="rows"
+                                  ColumnSpacing="12"
+                                  RowDefinitions="Auto"
+                                  RowSpacing="4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" SharedSizeGroup="Label" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Classes="label" Text="{x:Static lang:StatusStrings.LiveMcp}" />
+                                <StackPanel Grid.Column="1" Spacing="2">
+                                    <TextBlock Text="{Binding LiveMcpText.Value}" />
+                                    <SelectableTextBlock FontSize="12"
+                                                         Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                         IsVisible="{Binding LiveMcpEndpoint.Value, Converter={x:Static ObjectConverters.IsNotNull}}"
+                                                         Text="{Binding LiveMcpEndpoint.Value}"
+                                                         TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </Flyout>
+        </Button.Flyout>
+        <views:TitleBarActivityIndicator Accent="{DynamicResource AccentFillColorDefaultBrush}"
+                                         AccentLine="{DynamicResource AccentTextFillColorPrimaryBrush}"
+                                         Activities="{Binding Activities.Value}"
+                                         IsUpdateInstalling="{Binding IsUpdateInstalling.Value}"
+                                         InstallProgress="{Binding InstallProgress.Value}"
+                                         OutputProgress="{Binding OutputProgress.Value}"
+                                         UpdateProgress="{Binding UpdateProgress.Value}" />
+    </Button>
+</UserControl>

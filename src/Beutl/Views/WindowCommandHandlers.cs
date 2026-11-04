@@ -249,3 +249,254 @@ internal sealed partial class WindowCommandHandlers : IDisposable
             FileTypeFilter = [.. _main.ExtensionProvider.GetExtensions<EditorExtension>()
                 .Select(e => e.GetFilePickerFileType())]
         };
+
+        IReadOnlyList<IStorageFile> files = await window.StorageProvider.OpenFilePickerAsync(options);
+        foreach (IStorageFile file in files)
+        {
+            if (file.TryGetLocalPath() is { } path)
+            {
+                _commands.MenuBar.OpenFileCore(path);
+            }
+        }
+    }
+
+    private async Task OnImportMedia()
+    {
+        if (TopLevel.GetTopLevel(_view) is not Window window
+            || _commands.EnabledSceneEditor is not { } editor) // Suspended editors take no edits, as with drag and drop.
+        {
+            return;
+        }
+
+        try
+        {
+            IReadOnlyList<IStorageFile> files = await window.StorageProvider.OpenFilePickerAsync(
+                new FilePickerOpenOptions { AllowMultiple = true });
+            using IDisposable fileOwnership = SharedFilePickerOptions.OwnStorageFiles(files);
+            // A scene can be closed or switched, or its editor suspended by a pull, while the picker is open.
+            if (_disposables.IsDisposed || TopLevel.GetTopLevel(_view) != window
+                || _commands.EnabledSceneEditor != editor
+                || SceneFileDrop.GetLocalPaths(files) is not { Length: > 0 } paths)
+            {
+                return;
+            }
+
+            Scene scene = editor.Scene;
+            (MediaTime start, int layer) = PlayheadPlacement.Find(editor, scene);
+            await SceneFileDrop.AddAsync(editor, scene, paths, start, layer, _view, _captionTemplateChooser,
+                editor.FindToolTab<TimelineTabViewModel>());
+        }
+        catch (Exception ex)
+        {
+            await ex.Handle(Notifications);
+        }
+    }
+
+    private async Task OnOpenProject()
+    {
+        if (TopLevel.GetTopLevel(_view) is Window window)
+        {
+            var options = new FilePickerOpenOptions
+            {
+                FileTypeFilter =
+                [
+                    new FilePickerFileType(Strings.ProjectFile)
+                    {
+                        Patterns = [$"*.{EditorConstants.ProjectFileExtension}"]
+                    }
+                ]
+            };
+
+            IReadOnlyList<IStorageFile> result = await window.StorageProvider.OpenFilePickerAsync(options);
+            if (result.Count > 0
+                && result[0].TryGetLocalPath() is string localPath)
+            {
+                if (!_disposables.IsDisposed) await _main.ProjectService.OpenProject(localPath);
+            }
+        }
+    }
+
+    private async Task OnExportProject()
+    {
+        if (TopLevel.GetTopLevel(_view) is not Window window)
+        {
+            return;
+        }
+
+        Project? project = _main.ProjectService.CurrentProject.Value;
+        if (project?.Uri == null)
+        {
+            return;
+        }
+
+        string defaultFileName = Path.GetFileNameWithoutExtension(project.Uri.LocalPath);
+        var options = new FilePickerSaveOptions
+        {
+            SuggestedFileName = defaultFileName,
+            DefaultExtension = EditorConstants.ProjectPackageExtension,
+            FileTypeChoices =
+            [
+                ProjectPackageFileType()
+            ]
+        };
+
+        IStorageFile? file = await window.StorageProvider.SaveFilePickerAsync(options);
+        if (file?.TryGetLocalPath() is string outputPath)
+        {
+            try
+            {
+                ExportResult result = await _main.ExportProjectAsync(project, outputPath, shownTab: _commands.ShownTab);
+
+                ReportExportResult(result);
+            }
+            catch (OperationCanceledException)
+            {
+                // User-initiated cancellation is not a failure.
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Unhandled exception while exporting project to {OutputPath}", outputPath);
+                _ = ex.Handle(Notifications);
+                Notifications.ShowError(Strings.ExportProject, MessageStrings.OperationFailed);
+            }
+        }
+    }
+
+    // Exports the project into the project templates under its own name, or a numbered one when a template has it.
+    private async Task OnSaveAsProjectTemplate()
+    {
+        if (_main.ProjectService.CurrentProject.Value is not { Uri: { IsFile: true } projectUri } project)
+        {
+            return;
+        }
+
+        ProjectTemplateLibrary library = ProjectTemplateLibrary.CreateDefault();
+        string name = library.UniqueName(Path.GetFileNameWithoutExtension(projectUri.LocalPath));
+        string outputPath = library.GetPackagePath(name);
+        try
+        {
+            Directory.CreateDirectory(library.DirectoryPath);
+            ExportResult result = await _main.ExportProjectAsync(project, outputPath, shownTab: _commands.ShownTab);
+            if (!result.Success)
+            {
+                Notifications.ShowError(Strings.SaveAsTemplate, MessageStrings.OperationFailed);
+            }
+            else if (result.FailedResources.Count > 0)
+            {
+                Notifications.ShowWarning(
+                    Strings.SaveAsTemplate,
+                    string.Format(MessageStrings.ExportProjectPartialFailure, result.FailedResources.Count));
+            }
+            else
+            {
+                Notifications.ShowSuccess(Strings.SaveAsTemplate, string.Format(MessageStrings.ProjectTemplateSaved, name));
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // User-initiated cancellation is not a failure.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Unhandled exception while saving the project as a template to {OutputPath}", outputPath);
+            _ = ex.Handle(Notifications);
+            Notifications.ShowError(Strings.SaveAsTemplate, MessageStrings.OperationFailed);
+        }
+    }
+
+    private void ReportExportResult(ExportResult result)
+    {
+        if (!result.Success)
+        {
+            _logger.LogWarning(
+                "Project export failed; partial failures collected before abort: [{Resources}]",
+                string.Join(", ", result.FailedResources));
+            Notifications.ShowError(Strings.ExportProject, MessageStrings.OperationFailed);
+        }
+        else if (result.FailedResources.Count > 0)
+        {
+            _logger.LogWarning(
+                "Project exported with partial failures: [{Resources}]",
+                string.Join(", ", result.FailedResources));
+            Notifications.ShowWarning(
+                Strings.ExportProject,
+                string.Format(MessageStrings.ExportProjectPartialFailure, result.FailedResources.Count));
+        }
+        else
+        {
+            Notifications.ShowSuccess(Strings.ExportProject, MessageStrings.OperationCompletedSuccessfully);
+        }
+    }
+
+    private static FilePickerFileType ProjectPackageFileType()
+    {
+        return new FilePickerFileType(Strings.ProjectPackage)
+        {
+            Patterns = [$"*.{EditorConstants.ProjectPackageExtension}"]
+        };
+    }
+
+    private async Task OnImportProject()
+    {
+        if (TopLevel.GetTopLevel(_view) is not Window window)
+        {
+            return;
+        }
+
+        var openOptions = new FilePickerOpenOptions
+        {
+            FileTypeFilter =
+            [
+                ProjectPackageFileType()
+            ]
+        };
+
+        IReadOnlyList<IStorageFile> files = await window.StorageProvider.OpenFilePickerAsync(openOptions);
+        if (files.Count == 0 || files[0].TryGetLocalPath() is not string packagePath)
+        {
+            return;
+        }
+
+        var folderOptions = new FolderPickerOpenOptions
+        {
+            Title = Strings.SelectDestinationFolder
+        };
+
+        IReadOnlyList<IStorageFolder> folders = await window.StorageProvider.OpenFolderPickerAsync(folderOptions);
+        if (folders.Count == 0 || folders[0].TryGetLocalPath() is not string destinationDir)
+        {
+            return;
+        }
+
+        try
+        {
+            Project? project = await ProjectPackageService.Current.ImportAsync(packagePath, destinationDir);
+
+            if (project?.Uri != null)
+            {
+                if (!_disposables.IsDisposed) await _main.ProjectService.OpenProject(project.Uri.LocalPath);
+                Notifications.ShowSuccess(Strings.ImportProject, MessageStrings.OperationCompletedSuccessfully);
+            }
+            else
+            {
+                Notifications.ShowError(Strings.ImportProject, MessageStrings.OperationFailed);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // User-initiated cancellation is not a failure.
+        }
+        catch (UnsupportedFileVersionException ex)
+        {
+            Notifications.ShowError(
+                Strings.ImportProject,
+                string.Format(MessageStrings.ProjectVersionMismatch_Content, ex.RequiredVersion));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Unhandled exception while importing project from {PackagePath}", packagePath);
+            _ = ex.Handle(Notifications);
+            Notifications.ShowError(Strings.ImportProject, MessageStrings.OperationFailed);
+        }
+    }
+}
