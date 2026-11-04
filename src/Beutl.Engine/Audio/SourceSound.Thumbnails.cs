@@ -283,3 +283,289 @@ public sealed partial class SourceSound : IThumbnailsProvider
                     ct.ThrowIfCancellationRequested();
                     int index = batch[i];
                     long first = ChunkSamplePosition(index, totalSamples, chunkCount);
+                    long length = ChunkSamplePosition(index + 1, totalSamples, chunkCount) - first;
+                    MediaTime time = MediaTime.FromSamples(origin + first, sampleRate) + offset;
+                    long start = time.ToSamples(sampleRate, MidpointRounding.ToZero);
+                    var peak = length > 0 ? peaks.Measure(start, length, sampleRate, sourceSamples, ct) : (0f, 0f);
+                    result[i] = (index, peak is { } value ? new WaveformChunk(index, value.Item1, value.Item2) : null);
+                }
+                return result;
+            }, ct).ConfigureAwait(false);
+            foreach (var chunk in chunks)
+                yield return chunk;
+        }
+    }
+
+    // Where chunk index starts among totalSamples; past either end the chunks keep their spacing.
+    private static long ChunkSamplePosition(int index, long totalSamples, int chunkCount)
+        => index >= 0 && index <= chunkCount
+            ? GetWaveformChunkSamplePosition(index, totalSamples, chunkCount)
+            : (long)Math.Floor((double)index * totalSamples / chunkCount);
+
+    internal async IAsyncEnumerable<WaveformChunk> GetPreviewWaveformChunksAsync(
+        int baseChunkCount,
+        int samplesPerChunk,
+        IReadOnlyList<int> indices,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default,
+        DecoderRegistry? decoders = null,
+        MediaTime offsetDelta = default,
+        TimeRange? previewLayout = null,
+        MediaTime startDelta = default,
+        MediaTime durationDelta = default)
+    {
+        if (indices.Count == 0 || baseChunkCount <= 0 || samplesPerChunk <= 0
+            || !await WaveformGate.TryEnterAsync(cancellationToken))
+            yield break;
+
+        try
+        {
+            TimeRange clipRange = TimeRange.Value;
+            TimeRange layout = previewLayout ?? new TimeRange(MediaTime.Zero, clipRange.Duration);
+            if (layout.Duration <= MediaTime.Zero)
+                yield break;
+
+            if (decoders != null && CanUseAudioPeaks()
+                && await GetSourceFingerprintAsync(cancellationToken).ConfigureAwait(false) is { } file)
+            {
+                var remaining = new List<int>();
+                await foreach (var result in ReadPeaksAsync(decoders, file, layout, offsetDelta, baseChunkCount, indices, cancellationToken)
+                                   .ConfigureAwait(false))
+                {
+                    if (result.Peak is { } chunk)
+                        yield return chunk;
+                    else
+                        remaining.Add(result.Index);
+                }
+                if (remaining.Count == 0)
+                    yield break;
+                indices = remaining;
+            }
+
+            using var resource = await ComposeThread.Dispatcher.InvokeAsync(
+                () => ToResource(new CompositionContext(clipRange.Start + startDelta) { Decoders = decoders, IsThumbnail = true }),
+                DispatchPriority.Low, cancellationToken).ConfigureAwait(false);
+            if (resource.Source is not { SampleRate: > 0 } source || source.Duration <= MediaTime.Zero)
+                yield break;
+
+            int sampleRate = source.SampleRate;
+            long totalSamples = layout.Duration.ToSamples(sampleRate, MidpointRounding.ToZero);
+            long origin = layout.Start.ToSamples(sampleRate, MidpointRounding.ToZero);
+            using var audioContext = new AudioContext(sampleRate, AudioChannelLayout.Stereo);
+            var (output, finiteEndSample, historySamples) = await ComposeThread.Dispatcher.InvokeAsync(() =>
+            {
+                var output = ComposeForWaveformPreview(audioContext, resource, offsetDelta);
+                if (startDelta != MediaTime.Zero)
+                {
+                    foreach (IAudioTimeMappingNode node in audioContext.Nodes.OfType<IAudioTimeMappingNode>())
+                        node.SetPreviewStartDelta(startDelta);
+                }
+                long? requiredHistory = GetPreviewEffectHistory(Effect.Value, sampleRate);
+                // Speed expressions and keyframed speeds depend on processing window boundaries.
+                // The resampler carries state between windows, so replay the original slots from the last seek.
+                if (Speed.Value != 100 || AnimationSampler.IsAnimated(Speed))
+                    requiredHistory = null;
+
+                return (output, output?.GetFiniteSourceEndSample(sampleRate), requiredHistory);
+            }, DispatchPriority.Low, cancellationToken);
+            var sampler = new AnimationSampler { PreviewStartDelta = startDelta, PreviewDurationDelta = durationDelta };
+
+            foreach (var batch in BatchWindows())
+            {
+                var chunks = await ComposeThread.Dispatcher.InvokeAsync(() =>
+                {
+                    var values = new List<WaveformChunk>(batch.Count);
+                    foreach (var (start, count, index) in batch)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (count <= 0 || output == null)
+                        {
+                            if (index.HasValue)
+                                values.Add(new WaveformChunk(index.Value, 0, 0));
+                            continue;
+                        }
+
+                        using var buffer = Process(output, start, count);
+                        if (index.HasValue)
+                        {
+                            Composer.ApplyMasterStage(buffer, 1f, clampToFullScale: true);
+                            var (min, max) = MeasureMonoRange(buffer, count);
+                            values.Add(new WaveformChunk(index.Value, min, max));
+                        }
+                    }
+                    return values;
+                }, DispatchPriority.Low, cancellationToken).ConfigureAwait(false);
+
+                foreach (var chunk in chunks)
+                    yield return chunk;
+            }
+
+            AudioBuffer Process(AudioNode node, long start, int count)
+            {
+                var range = new TimeRange(MediaTime.FromSamples(start, sampleRate),
+                    AudioProcessContext.GetDurationForSampleCount(count, sampleRate));
+                return node.Process(new AudioProcessContext(
+                    range, sampleRate, sampler, range.AddStart(clipRange.Start + startDelta)));
+            }
+
+            IEnumerable<List<(long Start, int Count, int? Index)>> BatchWindows()
+            {
+                var batch = new List<(long, int, int?)>(64);
+                long samples = 0;
+                foreach (var window in ProcessingWindows())
+                {
+                    batch.Add(window);
+                    samples += window.Count;
+                    if (samples >= sampleRate || batch.Count == 64)
+                    {
+                        yield return batch;
+                        batch.Clear();
+                        samples = 0;
+                    }
+                }
+                if (batch.Count > 0)
+                    yield return batch;
+            }
+
+            IEnumerable<(long Start, int Count, int? Index)> ProcessingWindows()
+            {
+                long? processedUntil = null;
+                foreach (int index in indices)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    long firstSample = ChunkSamplePosition(index, totalSamples, baseChunkCount);
+                    int count = (int)Math.Min(ChunkSamplePosition(index + 1, totalSamples, baseChunkCount) - firstSample, samplesPerChunk);
+                    long start = firstSample + origin;
+                    if (count <= 0 || output == null || finiteEndSample is { } end && start >= end)
+                    {
+                        yield return (start, 0, index);
+                        continue;
+                    }
+
+                    if (historySamples != 0 && start > 0 && processedUntil != start)
+                    {
+                        foreach (var (from, length) in HistoryWindows(index, start, processedUntil))
+                            yield return (from, length, null);
+                    }
+
+                    yield return (start, count, index);
+                    processedUntil = start + count;
+                }
+            }
+
+            IEnumerable<(long Start, int Count)> HistoryWindows(int index, long start, long? processedUntil)
+            {
+                long earliest = historySamples is { } span ? Math.Max(0, start - span) : 0;
+                if (processedUntil is { } previousEnd && previousEnd > earliest && previousEnd < start)
+                    earliest = previousEnd;
+
+                // Start at the latest seek caused by the sample cap, or at the required history boundary.
+                int first = index;
+                long firstStart = start;
+                while (firstStart > earliest)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    long precedingStart = origin + ChunkSamplePosition(first - 1, totalSamples, baseChunkCount);
+                    if (firstStart - precedingStart > samplesPerChunk)
+                        break;
+
+                    first--;
+                    firstStart = precedingStart;
+                }
+
+                if (historySamples.HasValue)
+                {
+                    // A chain of feedback-free delays is sample-wise, so warm it in larger blocks.
+                    long from = Math.Max(firstStart, earliest);
+                    while (from < start)
+                    {
+                        int count = (int)Math.Min(start - from, samplesPerChunk);
+                        yield return (from, count);
+                        from += count;
+                    }
+                    yield break;
+                }
+
+                for (int slot = first; slot < index; slot++)
+                {
+                    long next = origin + ChunkSamplePosition(slot + 1, totalSamples, baseChunkCount);
+                    long from = Math.Max(firstStart, earliest);
+                    if (next > from)
+                        yield return (from, (int)(next - from));
+                    firstStart = next;
+                }
+            }
+        }
+        finally
+        {
+            WaveformGate.Release();
+        }
+    }
+
+    // A feedback-free delay has a finite history. Other effects may depend on every sample since a seek.
+    private static long? GetPreviewEffectHistory(AudioEffect? effect, int sampleRate)
+    {
+        if (effect is not { IsEnabled.Value: true })
+            return 0;
+
+        if (effect is AudioEffectGroup group)
+        {
+            long result = 0;
+            foreach (var child in group.Children)
+            {
+                if (GetPreviewEffectHistory(child, sampleRate) is not { } childHistory)
+                    return null;
+                result += childHistory;
+            }
+
+            return result;
+        }
+
+        if (effect is DelayEffect delay && !AnimationSampler.IsAnimated(delay.Feedback) && delay.Feedback.Value == 0)
+        {
+            float milliseconds = AnimationSampler.IsAnimated(delay.DelayTime)
+                ? DelayParameters.DelayTimeMax
+                : Math.Clamp(delay.DelayTime.Value, DelayParameters.DelayTimeMin, DelayParameters.DelayTimeMax);
+            // The delay line reads before writing, so even a zero setting looks back one sample.
+            return (long)Math.Ceiling(milliseconds / 1000d * sampleRate) + 1;
+        }
+
+        return null;
+    }
+
+    // The extremes of the left/right average over at most sampleCount samples.
+    private static (float Min, float Max) MeasureMonoRange(AudioBuffer buffer, int sampleCount)
+    {
+        int count = Math.Min(sampleCount, buffer.SampleCount);
+        if (count <= 0)
+            return (0f, 0f);
+
+        var firstChannel = buffer.GetChannelData(0);
+        var secondChannel = buffer.GetChannelData(buffer.ChannelCount > 1 ? 1 : 0);
+        float minValue = float.MaxValue;
+        float maxValue = float.MinValue;
+        for (int i = 0; i < count; i++)
+        {
+            float monoValue = (firstChannel[i] + secondChannel[i]) * 0.5f;
+            minValue = Math.Min(minValue, monoValue);
+            maxValue = Math.Max(maxValue, monoValue);
+        }
+
+        return (minValue, maxValue);
+    }
+
+    internal static long GetWaveformChunkSamplePosition(int chunkIndex, long totalSamples, int chunkCount)
+    {
+        if (chunkIndex < 0)
+            throw new ArgumentOutOfRangeException(nameof(chunkIndex));
+        if (totalSamples < 0)
+            throw new ArgumentOutOfRangeException(nameof(totalSamples));
+        if (chunkCount <= 0)
+            throw new ArgumentOutOfRangeException(nameof(chunkCount));
+        if (chunkIndex > chunkCount)
+            throw new ArgumentOutOfRangeException(nameof(chunkIndex));
+
+        long quotient = totalSamples / chunkCount;
+        long remainder = totalSamples % chunkCount;
+        return chunkIndex * quotient + chunkIndex * remainder / chunkCount;
+    }
+}

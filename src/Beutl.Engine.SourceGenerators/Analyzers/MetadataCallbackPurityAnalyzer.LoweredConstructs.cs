@@ -291,3 +291,297 @@ public sealed partial class MetadataCallbackPurityAnalyzer
     }
 
     /// <summary>Follows the query-pattern operators a query expression is rewritten into.</summary>
+    /// <remarks>
+    /// Each operator is the one the binder chose. Only the operator on the from expression and the
+    /// <c>Cast</c> of an explicitly typed clause are re-resolved against the making of their receiver.
+    /// </remarks>
+    private static void FollowQuery(
+        SyntaxNodeAnalysisContext context,
+        SemanticModel model,
+        SyntaxNode body,
+        QueryExpressionSyntax query,
+        int depth,
+        Dictionary<ISymbol, int> walked,
+        Action<SyntaxNode, string, ISymbol, string> report)
+    {
+        // The receiver the chain has yet to run its first operator on. A Cast on the query's own from
+        // expression is that operator, and everything after it runs on what the Cast handed back.
+        ExpressionSyntax? chain = query.FromClause.Expression;
+
+        // What the operator before this one handed back, which is the receiver of every operator the
+        // source does not spell a receiver for.
+        ITypeSymbol? previousResult = null;
+
+        foreach ((SyntaxNode node, ISymbol? chosen, ExpressionSyntax? cast) in
+                 GetQueryOperators(context, model, query))
+        {
+            if (chosen is not IMethodSymbol rewritten)
+                continue;
+
+            ExpressionSyntax? on;
+
+            if (cast is not null)
+            {
+                on = cast;
+
+                if (cast == query.FromClause.Expression)
+                    chain = null;
+            }
+            else
+            {
+                on = chain;
+                chain = null;
+            }
+
+            INamedTypeSymbol? made = on is null
+                ? null
+                : FollowValueCreation(
+                    context,
+                    model,
+                    body,
+                    on,
+                    node,
+                    depth,
+                    walked,
+                    report);
+
+            // An operator the chain runs on what the one before it handed back runs on exactly that type when
+            // it is sealed, and may be an override that type declares.
+            INamedTypeSymbol? exact = made
+                ?? (on is null && previousResult is INamedTypeSymbol { IsSealed: true } narrowed ? narrowed : null);
+
+            // An unsealed narrowed result still guarantees at least its own overrides; the report below says
+            // that a type derived from it may replace them again.
+            INamedTypeSymbol? dispatch = exact ?? (on is null ? previousResult as INamedTypeSymbol : null);
+            IMethodSymbol runs = RunsAsMade(dispatch, rewritten);
+            string kind = DescribeCallKind(rewritten);
+            FollowCall(context, runs, node, kind, depth, walked, report);
+
+            if (exact is null)
+            {
+                ITypeSymbol? receiver = on is null
+                    ? previousResult
+                    : model.GetTypeInfo(on, context.CancellationToken).Type;
+                ReportOverridable(node, receiver, runs, kind, report);
+            }
+
+            // A Cast a second from or a join runs on its own source hands its result to that clause, not
+            // to the chain the operators after it run on.
+            if (cast is null || cast == query.FromClause.Expression)
+                previousResult = runs.ReturnType;
+        }
+    }
+
+    /// <summary>The operators <paramref name="query"/> runs, in the order it runs them.</summary>
+    /// <remarks>
+    /// Document order is the rewrite order. A <c>Cast</c> comes with the source its own clause names, and a
+    /// nested query is left for the walk to reach as an expression.
+    /// </remarks>
+    private static IEnumerable<(SyntaxNode Node, ISymbol? Chosen, ExpressionSyntax? Cast)> GetQueryOperators(
+        SyntaxNodeAnalysisContext context,
+        SemanticModel model,
+        QueryExpressionSyntax query)
+    {
+        // The predicate is asked of the query itself before it is asked of anything inside it, so the
+        // query has to answer for itself that its own clauses are to be read.
+        foreach (SyntaxNode node in query.DescendantNodes(
+            child => child == query || child is not QueryExpressionSyntax))
+        {
+            switch (node)
+            {
+                // A clause can carry two operators: naming the element type turns the source that clause
+                // names into a Cast it runs ahead of the operator the clause itself is.
+                case QueryClauseSyntax clause:
+                    QueryClauseInfo chosen = model.GetQueryClauseInfo(clause, context.CancellationToken);
+                    yield return (clause, chosen.CastInfo.Symbol, GetCastSource(clause));
+                    yield return (clause, chosen.OperationInfo.Symbol, null);
+                    break;
+
+                // A select or a group names the value it produces rather than the Select or GroupBy
+                // producing it, and an ordering names the key rather than the OrderBy or ThenBy it is
+                // handed to.
+                case SelectOrGroupClauseSyntax or OrderingSyntax:
+                    yield return (node, model.GetSymbolInfo(node, context.CancellationToken).Symbol, null);
+                    break;
+            }
+        }
+    }
+
+    /// <summary>The sequence a clause's <c>Cast</c> runs on, where the clause names one.</summary>
+    /// <remarks>
+    /// Only a from and a join can be explicitly typed, and each runs its <c>Cast</c> on the sequence it
+    /// introduces. Any other clause carries no <c>Cast</c>, so none of them has a source to name.
+    /// </remarks>
+    private static ExpressionSyntax? GetCastSource(QueryClauseSyntax clause)
+        => clause switch
+        {
+            FromClauseSyntax from => from.Expression,
+            JoinClauseSyntax join => join.InExpression,
+            _ => null,
+        };
+
+    /// <summary>Follows the members a <c>foreach</c> runs on the enumerator it makes.</summary>
+    /// <remarks>
+    /// The members are the ones the binder chose. Framework members without source stop the walk in
+    /// <see cref="FollowCall"/>.
+    /// </remarks>
+    private static void FollowIteration(
+        SyntaxNodeAnalysisContext context,
+        SemanticModel model,
+        SyntaxNode body,
+        CommonForEachStatementSyntax loop,
+        int depth,
+        Dictionary<ISymbol, int> walked,
+        Action<SyntaxNode, string, ISymbol, string> report)
+    {
+        ForEachStatementInfo iteration = model.GetForEachStatementInfo(loop);
+        ITypeSymbol? sequence = model.GetTypeInfo(loop.Expression, context.CancellationToken).Type;
+        ITypeSymbol? enumerator = iteration.GetEnumeratorMethod?.ReturnType;
+
+        // Only the sequence is a value the callback can be shown the making of; the enumerator is whatever
+        // GetEnumerator handed back.
+        INamedTypeSymbol? madeSequence = FollowValueCreation(
+            context,
+            model,
+            body,
+            loop.Expression,
+            loop,
+            depth,
+            walked,
+            report);
+
+        IMethodSymbol? Follow(
+            ITypeSymbol? receiver,
+            INamedTypeSymbol? made,
+            IMethodSymbol? member,
+            string? kind = null,
+            INamedTypeSymbol? dispatch = null)
+        {
+            // A member reached through an interface is resolved on the type the value was made as, which can
+            // reimplement the interface and run a body the static type's mapping never names.
+            ITypeSymbol? dispatchedOn = made is not null && member?.ContainingType is { TypeKind: TypeKind.Interface }
+                ? made
+                : receiver;
+            if (RunsOn(dispatchedOn, member) is not { } bound)
+                return null;
+
+            IMethodSymbol run = RunsAsMade(made ?? dispatch, bound);
+            kind ??= DescribeCallKind(run);
+            FollowCall(context, run, loop, kind, depth, walked, report);
+
+            if (made is null)
+            {
+                ReportOverridable(
+                    loop,
+                    receiver,
+                    run,
+                    kind,
+                    report,
+                    member?.ContainingType is { TypeKind: TypeKind.Interface });
+            }
+
+            return run;
+        }
+
+        // An override can narrow GetEnumerator's return type. A sealed one is exactly the enumerator the loop
+        // then advances, whatever the binder's declaration returned.
+        ITypeSymbol? advanced = Follow(sequence, madeSequence, iteration.GetEnumeratorMethod)?.ReturnType
+                                ?? enumerator;
+        INamedTypeSymbol? exactEnumerator =
+            advanced is INamedTypeSymbol { IsSealed: true } narrowed
+            && !SymbolEqualityComparer.Default.Equals(narrowed, enumerator)
+                ? narrowed
+                : null;
+        // An unsealed narrowed enumerator still guarantees at least its own overrides.
+        INamedTypeSymbol? narrowedEnumerator =
+            exactEnumerator is null
+            && advanced is INamedTypeSymbol unsealed
+            && !SymbolEqualityComparer.Default.Equals(unsealed, enumerator)
+                ? unsealed
+                : null;
+        Follow(
+            advanced, exactEnumerator, iteration.MoveNextMethod, dispatch: narrowedEnumerator);
+        Follow(advanced, exactEnumerator, iteration.CurrentProperty?.GetMethod, "property", narrowedEnumerator);
+        Follow(
+            advanced, exactEnumerator, iteration.DisposeMethod, dispatch: narrowedEnumerator);
+
+        // An await foreach awaits what MoveNextAsync and DisposeAsync hand back, with no await written.
+        if (iteration.IsAsynchronous)
+        {
+            ReportImplicitAwait(context, iteration.MoveNextAwaitableInfo, loop, "an await foreach", report);
+            ReportImplicitAwait(context, iteration.DisposeAwaitableInfo, loop, "an await foreach", report);
+        }
+    }
+
+    /// <summary>The member that runs where the loop names one an interface declares.</summary>
+    /// <remarks>
+    /// An interface member has no body, so the receiver's implementation is returned, which also finds an
+    /// explicit one. A member picked by pattern is returned unchanged.
+    /// </remarks>
+    private static IMethodSymbol? RunsOn(ITypeSymbol? receiver, IMethodSymbol? member)
+    {
+        if (member is null || receiver is null || member.ContainingType is not { TypeKind: TypeKind.Interface })
+            return member;
+
+        return receiver.FindImplementationForInterfaceMember(member) as IMethodSymbol ?? member;
+    }
+
+    /// <param name="value">
+    /// The value being deconstructed where the source spells it, so a making it holds can pick the override
+    /// that runs; null for a loop's elements and for the parts of a nested deconstruction.
+    /// </param>
+    private static void FollowDeconstruction(
+        SyntaxNodeAnalysisContext context,
+        SemanticModel model,
+        SyntaxNode body,
+        DeconstructionInfo deconstruction,
+        ExpressionSyntax? value,
+        ITypeSymbol? receiver,
+        SyntaxNode node,
+        int depth,
+        Dictionary<ISymbol, int> walked,
+        Action<SyntaxNode, string, ISymbol, string> report)
+    {
+        if (deconstruction.Method is { } deconstruct)
+        {
+            INamedTypeSymbol? made = value is null
+                ? null
+                : FollowValueCreation(
+                    context,
+                    model,
+                    body,
+                    value,
+                    node,
+                    depth,
+                    walked,
+                    report);
+            IMethodSymbol runs = RunsAsMade(made, deconstruct);
+            string kind = DescribeCallKind(runs);
+
+            if (runs.IsImplicitlyDeclared)
+                FollowGeneratedDeconstruct(context, runs, made, receiver, node, depth, walked, report);
+            else
+                FollowCall(context, runs, node, kind, depth, walked, report);
+
+            if (made is null)
+                ReportOverridable(node, receiver, runs, kind, report);
+        }
+
+        // Each nested part is deconstructed as the static type its slot hands out: a Deconstruct's out
+        // parameter, or a tuple's element.
+        ImmutableArray<ITypeSymbol> parts = deconstruction.Method is { } method
+            ? method.Parameters.Skip(RunsAStaticMethod(method) && method.ReducedFrom is null ? 1 : 0)
+                .Select(static parameter => parameter.Type)
+                .ToImmutableArray()
+            : receiver is INamedTypeSymbol { IsTupleType: true } tuple
+                ? tuple.TupleElements.Select(static element => element.Type).ToImmutableArray()
+                : ImmutableArray<ITypeSymbol>.Empty;
+
+        for (int index = 0; index < deconstruction.Nested.Length; index++)
+        {
+            ITypeSymbol? part = parts.Length == deconstruction.Nested.Length ? parts[index] : null;
+            FollowDeconstruction(
+                context, model, body, deconstruction.Nested[index], null, part, node, depth, walked, report);
+        }
+    }
+}

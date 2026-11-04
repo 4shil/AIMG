@@ -234,3 +234,239 @@ public sealed partial class MetadataCallbackPurityAnalyzer
         SyntaxNodeAnalysisContext context,
         SemanticModel model,
         ExpressionSyntax reference,
+        IFieldSymbol field)
+        => field.IsReadOnly
+           && ReachesMemberOnItsOwn(context, model, reference, field)
+           && !IsWrittenInAConstructor(context, field);
+
+    private static ExpressionSyntax? GetAliasedFieldInitializer(
+        SyntaxNodeAnalysisContext context,
+        IPropertySymbol property)
+    {
+        foreach (SyntaxReference declaration in property.DeclaringSyntaxReferences)
+        {
+            if (declaration.GetSyntax(context.CancellationToken) is not PropertyDeclarationSyntax syntax
+                || GetInvariantCandidate(syntax) is not { } candidate)
+            {
+                continue;
+            }
+
+            ExpressionSyntax named = StripParentheses(candidate);
+            if (named is not (IdentifierNameSyntax or MemberAccessExpressionSyntax))
+                continue;
+
+            SemanticModel getterModel = GetSemanticModel(context, named.SyntaxTree);
+            if (getterModel.GetSymbolInfo(named, context.CancellationToken).Symbol is IFieldSymbol field
+                && HoldsOneCreation(context, getterModel, named, field))
+            {
+                return GetFieldInitializer(context, field);
+            }
+        }
+
+        return null;
+    }
+
+    private static bool ReachesMemberOnItsOwn(
+        SyntaxNodeAnalysisContext context,
+        SemanticModel model,
+        ExpressionSyntax reference,
+        ISymbol member)
+    {
+        if (reference is not MemberAccessExpressionSyntax access)
+            return true;
+
+        ExpressionSyntax qualifier = StripParentheses(access.Expression);
+
+        return member.IsStatic
+            ? model.GetSymbolInfo(qualifier, context.CancellationToken).Symbol is ITypeSymbol
+            : qualifier is ThisExpressionSyntax;
+    }
+
+    private static bool IsWrittenInAConstructor(SyntaxNodeAnalysisContext context, ISymbol field)
+    {
+        INamedTypeSymbol type = field.OriginalDefinition.ContainingType!;
+
+        foreach (IMethodSymbol constructor in type.InstanceConstructors.Concat(type.StaticConstructors))
+        {
+            foreach (SyntaxReference declaration in constructor.OriginalDefinition.DeclaringSyntaxReferences)
+            {
+                if (declaration.GetSyntax(context.CancellationToken) is ConstructorDeclarationSyntax syntax
+                    && IsWrittenWithin(context, syntax, field))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static ExpressionSyntax? GetUnreassignedLocalInitializer(
+        SyntaxNodeAnalysisContext context,
+        ILocalSymbol local)
+    {
+        foreach (SyntaxReference declaration in local.DeclaringSyntaxReferences)
+        {
+            if (declaration.GetSyntax(context.CancellationToken)
+                is not VariableDeclaratorSyntax { Initializer.Value: { } value } declarator)
+            {
+                continue;
+            }
+
+            SyntaxNode scope = declarator.FirstAncestorOrSelf<MemberDeclarationSyntax>()
+                ?? declarator.SyntaxTree.GetRoot(context.CancellationToken);
+
+            if (!IsWrittenWithin(context, scope, local))
+                return value;
+        }
+
+        return null;
+    }
+
+    private static bool IsWrittenWithin(SyntaxNodeAnalysisContext context, SyntaxNode scope, ISymbol symbol)
+    {
+        SemanticModel model = GetSemanticModel(context, scope.SyntaxTree);
+        ISymbol declared = symbol.OriginalDefinition;
+
+        foreach (SyntaxNode node in scope.DescendantNodes())
+        {
+            foreach (ExpressionSyntax written in GetWriteTargets(node))
+            {
+                ISymbol? target = model.GetSymbolInfo(written, context.CancellationToken).Symbol;
+                if (SymbolEqualityComparer.Default.Equals(target?.OriginalDefinition, declared))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static IEnumerable<ExpressionSyntax> GetWriteTargets(SyntaxNode node)
+    {
+        switch (node)
+        {
+            // A deconstruction writes the elements of the tuple on its left and not the tuple itself.
+            case AssignmentExpressionSyntax { Left: TupleExpressionSyntax tuple }:
+                foreach (ArgumentSyntax element in tuple.Arguments)
+                    yield return element.Expression;
+
+                break;
+
+            case AssignmentExpressionSyntax assignment:
+                yield return assignment.Left;
+
+                break;
+
+            case ArgumentSyntax argument when !argument.RefKindKeyword.IsKind(SyntaxKind.None):
+                yield return argument.Expression;
+
+                break;
+
+            case PrefixUnaryExpressionSyntax prefix
+                when prefix.IsKind(SyntaxKind.PreIncrementExpression)
+                    || prefix.IsKind(SyntaxKind.PreDecrementExpression):
+                yield return prefix.Operand;
+
+                break;
+
+            case PostfixUnaryExpressionSyntax postfix
+                when postfix.IsKind(SyntaxKind.PostIncrementExpression)
+                    || postfix.IsKind(SyntaxKind.PostDecrementExpression):
+                yield return postfix.Operand;
+
+                break;
+        }
+    }
+
+    private static ExpressionSyntax? GetReceiver(SyntaxNode reference) => reference switch
+    {
+        SimpleNameSyntax name when name.Parent is MemberAccessExpressionSyntax access && access.Name == name
+            => access.Expression,
+        SimpleNameSyntax name when name.Parent is MemberBindingExpressionSyntax binding && binding.Name == name
+            => ConditionalAccessSyntax.FindReceiver(binding),
+        // An object initializer writes its member with no receiver beside it, because the receiver is the
+        // object the initializer belongs to. A member of a nested initializer has no such spelling: the
+        // object it writes into is whatever the outer member handed back, which is not a making.
+        SimpleNameSyntax name when name.Parent is AssignmentExpressionSyntax
+        {
+            Parent: InitializerExpressionSyntax { Parent: BaseObjectCreationExpressionSyntax made },
+        } member && member.Left == name
+            => made,
+        // A property pattern names its member with no receiver beside it either, because the receiver is
+        // whatever the pattern is matched against, which the is or the switch spells beside it.
+        SimpleNameSyntax name when name.Parent is BaseExpressionColonSyntax
+        {
+            Parent: SubpatternSyntax subpattern,
+        }
+            => GetMatchedExpression(subpattern),
+        ImplicitElementAccessSyntax element when element.Parent is AssignmentExpressionSyntax
+        {
+            Parent: InitializerExpressionSyntax { Parent: BaseObjectCreationExpressionSyntax made },
+        } assignment && assignment.Left == element
+            => made,
+        ElementAccessExpressionSyntax element => element.Expression,
+        _ => null,
+    };
+
+    /// <summary>The expression the pattern <paramref name="pattern"/> belongs to is matched against.</summary>
+    /// <remarks>
+    /// An is, a switch expression and a switch statement each spell what they match beside the pattern,
+    /// and the combinators between hand that same value down unchanged. A subpattern of a nested property
+    /// pattern reads off what the outer member returned rather than off a making, so it is not answered.
+    /// </remarks>
+    private static ExpressionSyntax? GetMatchedExpression(SyntaxNode pattern)
+    {
+        SyntaxNode? matched = pattern.Parent;
+
+        while (matched is PropertyPatternClauseSyntax or RecursivePatternSyntax
+               or ParenthesizedPatternSyntax or BinaryPatternSyntax or UnaryPatternSyntax)
+        {
+            matched = matched.Parent;
+        }
+
+        return matched switch
+        {
+            IsPatternExpressionSyntax match => match.Expression,
+            SwitchExpressionArmSyntax { Parent: SwitchExpressionSyntax chosen } => chosen.GoverningExpression,
+            CasePatternSwitchLabelSyntax { Parent.Parent: SwitchStatementSyntax statement }
+                => statement.Expression,
+            _ => null,
+        };
+    }
+
+    private static ExpressionSyntax StripParentheses(ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+            expression = parenthesized.Expression;
+
+        return expression;
+    }
+
+    private static bool RunsGetter(ExpressionSyntax access)
+        => access.Parent is not AssignmentExpressionSyntax assignment
+            || assignment.Left != access
+            || !assignment.IsKind(SyntaxKind.SimpleAssignmentExpression)
+            || WritesThroughTheMember(assignment);
+
+    private static bool RunsSetter(ExpressionSyntax access) => access.Parent switch
+    {
+        AssignmentExpressionSyntax assignment
+            => assignment.Left == access && !WritesThroughTheMember(assignment),
+        PrefixUnaryExpressionSyntax prefix => prefix.IsKind(SyntaxKind.PreIncrementExpression)
+            || prefix.IsKind(SyntaxKind.PreDecrementExpression),
+        PostfixUnaryExpressionSyntax postfix => postfix.IsKind(SyntaxKind.PostIncrementExpression)
+            || postfix.IsKind(SyntaxKind.PostDecrementExpression),
+        _ => false,
+    };
+
+    /// <summary>
+    /// Whether an assignment writes into what its left side hands back rather than replacing it.
+    /// </summary>
+    /// <remarks>
+    /// A nested initializer - <c>new A { B = { C = 1 } }</c> - is written as an assignment but sets
+    /// nothing: it reads <c>B</c> and writes into the object that read returns. It is the one assignment
+    /// whose left side runs the getter, and the only place an initializer body appears on the right.
+    /// </remarks>
+    private static bool WritesThroughTheMember(AssignmentExpressionSyntax assignment)
+        => assignment.Right is InitializerExpressionSyntax;
+}

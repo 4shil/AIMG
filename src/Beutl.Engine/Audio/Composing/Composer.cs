@@ -302,3 +302,307 @@ public partial class Composer : IComposer
         {
             // Don't leak the mix buffer if a step after the mix throws.
             mixedBuffer?.Dispose();
+            throw;
+        }
+        finally
+        {
+            // Dispose every consumed per-node buffer, even on a throw partway through.
+            foreach (var input in buffers)
+            {
+                input.Buffer?.Dispose();
+            }
+        }
+    }
+
+    private void ProcessEntry(AudioNodeEntry entry, AudioProcessContext context, bool isPlayback, List<MixInput> buffers)
+    {
+        if (entry.OutputNodes is not { } outputNodes) return;
+        var latencies = _alignmentLatency > 0 ? GetFixedLatencies(entry) : null;
+        for (int i = 0; i < outputNodes.Length; i++)
+        {
+            AudioNode outputNode = outputNodes[i];
+            AudioDelayLine? delay = GetOutputDelay(entry, outputNode, latencies?[i], isPlayback);
+            AudioBuffer buffer = outputNode.Process(context);
+            int trailingSilence = outputNode is ClipNode { InlineDrainLatencySamples: int latency } clip
+                ? Math.Max(0, clip.InlinePaddingSamples - latency)
+                : 0;
+            buffers.Add(new MixInput(buffer, delay, trailingSilence));
+        }
+
+        RecordInlineDrainBudget(entry, outputNodes);
+    }
+
+    private List<AudioNodeEntry> GetFlushableEntries(List<AudioNodeEntry> entries)
+    {
+        var result = new List<AudioNodeEntry>();
+        foreach (var entry in entries)
+        {
+            if (!CanFlushEntry(entry))
+                entry.ClearTail();
+            else if (entry.OutputNodes is not null)
+                result.Add(entry);
+        }
+        return result;
+    }
+
+    // Residual latency tails are heard at the front of the next contiguous window.
+    private List<AudioNodeEntry> GetEndedSoundTails()
+    {
+        // Flush only across contiguous windows; seeks and restarts invalidate cached tail timing.
+        if (_previousRange is not { } previous)
+            return [];
+
+        return _previousEntry.FindAll(entry => entry.OutputNodes is not null && CanDrainEndedEntry(entry, previous.End));
+    }
+
+    private bool CanDrainEndedEntry(AudioNodeEntry entry, MediaTime previousEnd)
+        => !_currentEntry.Contains(entry) && CanFlushEntry(entry)
+            && entry.SoundRange.End - previousEnd <= AudioProcessContext.TimestampQuantizationTolerance;
+
+    private void PromoteEntries(TimeRange timeRange)
+    {
+        var previous = _previousEntry.ToArray();
+        _previousEntry.Clear();
+
+        foreach (var entry in _currentEntry)
+        {
+            _previousEntry.Add(entry);
+        }
+
+        foreach (var entry in previous)
+        {
+            if (_currentEntry.Contains(entry))
+                continue;
+
+            // A window that is not contiguous has already discarded every previous entry.
+            if (CanFlushEntry(entry)
+                && entry.OutputNodes is { } outputNodes
+                && GetEntryLatency(entry, outputNodes, SampleRate) > 0)
+            {
+                _previousEntry.Add(entry);
+            }
+            else
+                entry.ClearTail();
+        }
+
+        _previousRange = timeRange;
+    }
+
+    private List<AudioNodeEntry> GetRetainedEntries()
+    {
+        var entries = new List<AudioNodeEntry>(_currentEntry.Count + _previousEntry.Count);
+        entries.AddRange(_currentEntry);
+        foreach (var entry in _previousEntry)
+        {
+            if (!entries.Contains(entry))
+            {
+                entries.Add(entry);
+            }
+        }
+
+        return entries;
+    }
+
+    internal static bool IsContiguous(MediaTime previousEnd, MediaTime nextStart)
+    {
+        MediaTime difference = nextStart - previousEnd;
+        return difference >= -AudioProcessContext.TimestampQuantizationTolerance
+               && difference <= AudioProcessContext.TimestampQuantizationTolerance;
+    }
+
+    private bool CanFlushEntry(AudioNodeEntry entry)
+    {
+        if (entry.IsDirty || !entry.Sound.IsEnabled.Value || entry.Sound.TimeRange.Value != entry.SoundRange)
+            return false;
+
+        return _lastEligibility is not { } eligibility || eligibility.Contains(entry.Sound);
+    }
+
+    private void DiscardRetainedState(IEnumerable<AudioNodeEntry> entries)
+    {
+        foreach (var entry in entries)
+        {
+            entry.ClearTail();
+        }
+
+        ResetWindowState();
+    }
+
+    private void ResetWindowState()
+    {
+        _currentEntry.Clear();
+        _previousEntry.Clear();
+        _previousRange = null;
+        _lastEligibility = null;
+        _alignmentLatency = 0;
+        _audioLayerId = null;
+    }
+
+    private AudioBuffer MixBuffers(List<MixInput> buffers, int windowSamples)
+    {
+        AudioBuffer? firstBuffer = null;
+        foreach (var input in buffers)
+        {
+            if (input.Buffer is not { } buffer)
+                continue;
+            if (buffer.ChannelCount != ChannelLayout.ChannelCount)
+                throw new InvalidOperationException("Audio buffer channel count does not match the composer layout.");
+            firstBuffer ??= buffer;
+        }
+        var mixedBuffer = new AudioBuffer(firstBuffer?.SampleRate ?? SampleRate, ChannelLayout.ChannelCount,
+            firstBuffer?.SampleCount ?? windowSamples);
+
+        // Dispose the mix buffer rather than leak it if a (possibly disposed) source read throws.
+        try
+        {
+            foreach (var (buffer, delay, trailingSilence) in buffers)
+            {
+                int sampleCount = Math.Min(mixedBuffer.SampleCount, buffer?.SampleCount ?? 0);
+                if (delay != null)
+                {
+                    int liveSamples = Math.Min(sampleCount, (buffer?.SampleCount ?? 0) - trailingSilence);
+                    delay.MixInto(buffer, sampleCount, mixedBuffer, 1f, mixedBuffer.SampleCount - liveSamples);
+                    continue;
+                }
+
+                for (int ch = 0; ch < mixedBuffer.ChannelCount; ch++)
+                {
+                    Span<float> mixedChannel = mixedBuffer.GetChannelData(ch);
+                    ReadOnlySpan<float> sourceChannel = buffer != null ? buffer.GetChannelData(ch)[..sampleCount] : default;
+                    for (int i = 0; i < sampleCount; i++)
+                    {
+                        mixedChannel[i] += sourceChannel[i];
+                    }
+                }
+            }
+
+            return mixedBuffer;
+        }
+        catch
+        {
+            mixedBuffer.Dispose();
+            throw;
+        }
+    }
+
+    private void ApplyMasterEffects(AudioBuffer buffer)
+        => ApplyMasterStage(buffer, MasterGain, ClampsToFullScale);
+
+    // The master stage of a mix, also applied by waveform previews that process a sound without a composer.
+    internal static void ApplyMasterStage(AudioBuffer buffer, float gain, bool clampToFullScale)
+    {
+        // Apply master limiter to prevent clipping
+        for (int ch = 0; ch < buffer.ChannelCount; ch++)
+        {
+            var channelData = buffer.GetChannelData(ch);
+            if (gain != 1f)
+            {
+                foreach (ref float sample in channelData)
+                    sample *= gain;
+            }
+
+            AudioMath.ApplyLimiter(channelData, 1.0f, 10.0f);
+            // The limiter's soft ratio still lets a loud mix, such as a large gain or a delay fed back at
+            // 100%, far past full scale, and it lets NaN through.
+            if (clampToFullScale)
+                AudioMath.ClampToFullScale(channelData);
+        }
+    }
+
+    /// <summary>
+    /// Invalidates the cache, forcing recreation on next use.
+    /// </summary>
+    public void InvalidateCache()
+    {
+        foreach (var kvp in _audioCache)
+        {
+            if (kvp.Value.EditedHandler is { } handler)
+                kvp.Key.Edited -= handler;
+            kvp.Value.Dispose();
+        }
+
+        _audioCache.Clear();
+
+        // Invalidation also clears previous-window state so disposed graphs cannot be flushed.
+        ResetWindowState();
+    }
+
+    private void ComposeSound(Sound.Resource resource)
+    {
+        var entry = GetOrUpdateEntry(resource);
+        entry.SoundRange = entry.Sound.TimeRange.Value;
+        entry.TailBudgets.Clear();
+        _currentEntry.Add(entry);
+    }
+
+    private AudioNodeEntry GetOrUpdateEntry(Sound.Resource resource)
+    {
+        Sound sound = resource.RequireOriginal();
+        if (!_audioCache.TryGetValue(sound, out var entry))
+        {
+            entry = new AudioNodeEntry { Sound = sound };
+            _audioCache.AddOrUpdate(sound, entry);
+
+            var handler = new EventHandler((s, e) => OnSoundEdited(sound, e));
+            sound.Edited += handler;
+            entry.EditedHandler = handler;
+        }
+
+        // Adding children on the Resource side raises no Edited, so compare the Version too.
+        if (entry.IsDirty || entry.Version != resource.Version)
+        {
+            // AudioContextはDisposeしない。AudioNodeが解放されてしまうので
+            var context = new AudioContext(SampleRate, ChannelLayout);
+
+            context.BeginUpdate(entry.Nodes);
+            sound.Compose(context, resource);
+            AudioNode[] outputNodes = context.GetOutputNodes().ToArray();
+            entry.OutputNodes = outputNodes;
+            context.EndUpdate();
+
+            entry.Nodes.Clear();
+            entry.Nodes.AddRange(context.Nodes);
+            entry.DuckingNodes = [.. entry.Nodes.OfType<DuckingNode>()];
+            entry.LevelTaps = [.. entry.Nodes.OfType<LevelTapNode>()];
+
+            entry.FixedLatencies = null;
+            if (entry.IsDirty)
+            {
+                entry.ClearTail();
+            }
+            else
+            {
+                entry.TailBudgets.Clear();
+                // Reused outputs still own their queued audio when the flow inputs change.
+                if (entry.Delays is { } delays)
+                {
+                    foreach (AudioNode output in delays.Keys.ToArray())
+                    {
+                        if (!outputNodes.Contains(output, ReferenceEqualityComparer.Instance))
+                            delays.Remove(output);
+                    }
+                }
+            }
+            entry.Version = resource.Version;
+            entry.IsDirty = false;
+        }
+
+        return entry;
+    }
+
+    private void OnSoundEdited(Sound sound, EventArgs e)
+    {
+        if (_audioCache.TryGetValue(sound, out var entry))
+        {
+            entry.IsDirty = true;
+        }
+    }
+
+    protected virtual void OnDispose(bool disposing)
+    {
+        if (disposing)
+        {
+            InvalidateCache();
+        }
+    }
+}

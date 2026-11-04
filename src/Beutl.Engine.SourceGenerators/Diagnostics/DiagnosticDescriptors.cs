@@ -122,3 +122,127 @@ public static class DiagnosticDescriptors
             + "than accepted, so the bound can cost a diagnostic and never hide one. A called method whose "
             + "body has no source here is where the walk stops without reporting: the rule did inspect the "
             + "callback, so the callee is a bound on an inspected callback rather than an uninspected one, "
+            + "and reporting it would reject every callback that names Math.Clamp. The walk also enters "
+            + "what a body runs without naming, on those same terms and under that same bound: a "
+            + "constructor - its own body, the constructor it chains to, the base constructor it runs "
+            + "without saying so, and the instance field and property initialisers that run with it - and "
+            + "a user-defined operator or conversion, which the source spells as punctuation or, for an "
+            + "implicit conversion, as nothing at all. A collection initialiser on an object creation runs "
+            + "an Add per element, in the single-argument form and in the braced multi-argument one, and "
+            + "the element binds to nothing that names it, so that Add is walked as well; braces filling a "
+            + "member rather than the creation - new Outer { Inner = { value } } - call Add on an instance "
+            + "the callback did not make and are the receiver case below. An extension method the body "
+            + "calls in instance "
+            + "form is walked too, because writing value.Shift() rather than Extensions.Shift(value) "
+            + "changes only the spelling: the method that runs is static, and every value it reads - the "
+            + "receiver included - is an argument the call site passed it, so following it asks nothing "
+            + "about an instance. An instance member is walked on those same terms when this rule can "
+            + "point at the object creation that made the receiver: an object creation names the exact "
+            + "type it makes, so the member the call binds to is the member that runs. That creation is "
+            + "the one written at the call site, the one initialising a readonly field the callback "
+            + "reaches on its own - named directly or through one hop of a set-less property whose getter "
+            + "names that field and nothing else - or the one initialising a local nothing assigns again. "
+            + "Its constructor is walked only where the creation itself is written inside the body being "
+            + "walked, because a constructor that ran before the callback was handed over froze one value "
+            + "into one instance and has no later recording to answer differently at, while one the "
+            + "callback runs on every invocation reads its statics afresh each time; the members called "
+            + "on the instance are walked either way. A property or "
+            + "indexer contributes the accessor the reference actually runs - the getter for a read, the "
+            + "setter for an assignment - and an auto-property's accessor, having no body, is the "
+            + "no-source case. A receiver the call did not make is where the walk stops, and not only "
+            + "because it cannot be identified: these callbacks are handed the objects they work through, "
+            + "so a member called on one of those is the engine behind it, whose loggers, shared contexts "
+            + "and pools say nothing about whether the callback answers the same way twice. What is still "
+            + "invisible to it: what a callee with no source here reads, what an instance member "
+            + "computes on a receiver the call did not make, and what a call this build removes "
+            + "would have read, because a [Conditional] helper whose symbol is not defined here is "
+            + "in no program this build ships - so a callback whose only unproven read is inside "
+            + "one is reported in Debug and accepted in Release, which is the honest answer for "
+            + "each. Treat silence as the absence of the shape authors usually write, not as a "
+            + "purity proof.");
+
+    public static readonly DiagnosticDescriptor MissingScanProperties = new(
+        id: "BESG006",
+        title: "CoreObject constructor does not register the type's properties",
+        messageFormat:
+            "'{0}' declares properties, but this constructor does not call ScanProperties<{0}>(), so they are "
+            + "not saved, edited or recorded in history",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor UnmarkedRenderNodeMutation = new(
+        id: "BESG005",
+        title: "Render node changes state its Process reads without marking the node changed",
+        messageFormat:
+            "'{0}.{1}' changes '{2}', which '{0}.Process' reads, and no MarkChanged() call on this node is "
+            + "reachable from it. A node that reports no changes keeps its render-cache entry, so this "
+            + "change would not reach a frame the cache serves. {3}. This rule reads an "
+            + "assignment written inside '{0}' or a type it inherits from - to the state itself, to an "
+            + "element of it, or through a call that changes it in place - and the "
+            + "declaration of an auto-property, a field-like event or a field that code outside '{0}' can "
+            + "write, so it staying silent is not proof that every mutation is marked.",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true,
+        description:
+            "Deciding in general whether a render node's recorded output can go stale is not possible, and "
+            + "this rule does not try. It reports two shapes, both about state the node's Process reads. "
+            + "The first is a change: a member of the node's own type, or of a type it inherits "
+            + "from below RenderNode, assigns an instance field, an "
+            + "auto-property, the backing store a property names with the field keyword, or an element of "
+            + "one of those - _points[0] = value, which changes exactly the value Process reads back - or "
+            + "calls a member on one of those that changes it in place, _items.Add(x), read by the name "
+            + "of the call against a curated set of the in-place mutators the collection types are "
+            + "written with, and skipped where the call cannot write its receiver at all - a static "
+            + "method, a readonly member, a member of a readonly struct, or a member of string - and "
+            + "neither that member nor a method of the same type it calls on this node marks that node "
+            + "with MarkChanged(), and something outside the node - a public, internal or protected "
+            + "internal member, or an explicit interface implementation - can reach that member without "
+            + "marking either, because a write no caller can run unmarked leaves nothing stale. The "
+            + "second is a declaration, because an assignment is not always written "
+            + "where the rule can read it: a member the node's own type or a source base type in the same "
+            + "compilation declares that code outside it can write - an auto-property whose setter is "
+            + "neither private nor init-only, a field-like event "
+            + "that is not private, or a field that is neither private nor readonly - has no body for the "
+            + "first shape to read and no assignment inside the type for it to find, because the write is "
+            + "made by whoever holds the node. The fix for it is the declaration - give the setter or the "
+            + "event accessors a body that marks, or narrow the member to private, init-only or readonly "
+            + "so that only the node's own code, which the first shape does read, can write it. "
+            + "Declarations available only as metadata stay invisible because their source shape cannot be "
+            + "distinguished here. The Process both shapes read is the "
+            + "override filling the RenderNode slot, inherited or not, and not a same-named overload "
+            + "declared beside it. Everything else stays "
+            + "invisible - an assignment made through a helper on another type or through a virtual call, "
+            + "or through a ref parameter rebound onto the node's state; "
+            + "an in-place change made by a call this rule does not know the name of, because that set is "
+            + "a list of names and not a proof, so a mutating Bump is missed and a pure Add of one's own "
+            + "type is reported; a write past the "
+            + "name to a member of whatever the state holds, such as _child.Bounds = value, which is "
+            + "another object's state and not this node's; an assignment guarded by a branch that skips "
+            + "the MarkChanged() call the rule found elsewhere in the same member; an assignment in a "
+            + "member that names MarkChanged without ever invoking it, because the suppression is by "
+            + "symbol and not by invocation - which is what lets a method group handed to a scheduler or "
+            + "stored in a delegate count - so naming it clears the member as much as calling it does; "
+            + "an assignment in a member that only a marking member of this node reaches, which is how a "
+            + "helper that reports what it changed and leaves the marking to its caller is written, and "
+            + "which is judged for this node alone - a derived type reaching the same helper unmarked is "
+            + "reported where that type is analyzed; and any assignment "
+            + "written inside Process itself or a method Process calls, which are excluded so that ordinary "
+            + "memoization is not reported. The "
+            + "runtime cross-check in Beutl.Engine, not this rule, is what covers those. Treat silence as "
+            + "the absence of the shape authors usually write, not as a proof that the node is safe to skip.");
+
+    public static readonly DiagnosticDescriptor PropertyReferenceComparison = new(
+        id: "BESG007",
+        title: "Property objects compared by reference",
+        messageFormat:
+            "'{0}' compares two property objects by reference, not their values: compare their Value, or call "
+            + "ReferenceEquals when the same property object is meant",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true,
+        description:
+            "Since value-only properties are property objects, a.Id == b.Id and a.Id.Equals(b.Id) compile but are "
+            + "false for two objects with the same id.");
+}
