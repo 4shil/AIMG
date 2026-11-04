@@ -551,3 +551,557 @@ public sealed partial class HtmlClip : Drawable, IOriginalDurationProvider
             int count,
             out IHtmlPageProvider provider,
             out HtmlFrameService.FrameJob current,
+            List<HtmlFrameService.FrameJob> ahead)
+        {
+            provider = null!;
+            current = default;
+            if (count <= 0
+                || !_canLookahead
+                || ClipId is not null
+                || !TryGetFrameJob(out provider, out current))
+            {
+                return false;
+            }
+
+            int maxCount = Math.Min(count, 8);
+            double halfFrame = 0.5 / _frameRate;
+            for (int k = 1; k <= maxCount; k++)
+            {
+                if (k / _frameRate >= _remainingElementSeconds - halfFrame)
+                {
+                    break;
+                }
+
+                ahead.Add(current with { Seconds = (_frame + k) / _frameRate });
+            }
+
+            return ahead.Count > 0;
+        }
+
+        /// <summary>Whether the pages of this clip can be drawn over a picture of what is behind them, which a last resort asks of them.</summary>
+        internal bool CanReadBackdrop => _provider is { SupportsBackdrop: true };
+
+        // An effect that is not there, or is turned off, or holds only such effects, changes nothing.
+        private static bool IsPlain(FilterEffect.Resource? effect)
+            => effect is null || !effect.IsEnabled || (effect is FilterEffectGroup.Resource group && group.Children.All(IsPlain));
+
+        /// <summary>
+        /// Says what the page knows of its clips at the time of this frame, or null when it cannot: where it paints each, where a clip
+        /// painted above another has a greater number, and, if asked, what the style of each does to what is behind it. A page can stack
+        /// its clips differently as it plays, so it is asked for every time that is drawn.
+        /// </summary>
+        internal IReadOnlyDictionary<string, HtmlClipPaintInfo>? GetClips(bool includeStyles)
+        {
+            if (!IsEnabled
+                || _isThumbnail
+                || _provider is not { SupportsClipSets: true } provider
+                || _plannedRequest is not { } request
+                || Source is not { } source)
+            {
+                return null;
+            }
+
+            try
+            {
+                return HtmlFrameService.For(provider).GetClips(
+                    request, source.Revision, PageSeconds, _frameRate, _variablesJson, includeStyles, _cancellationToken);
+            }
+            catch (HtmlPageException)
+            {
+                // The page that cannot be asked cannot be drawn either, and the draw says why; until then the clips are drawn alone.
+                return null;
+            }
+        }
+
+        /// <summary>Gives the clip what its render draws, or none for the part of the page that is its own.</summary>
+        internal void AssignGroup(HtmlGroupAssignment? group)
+        {
+            if (Equals(_group, group))
+            {
+                return;
+            }
+
+            _group = group;
+            EnsureBackdrop(group?.Reading ?? HtmlClipReading.None);
+            Version++;
+        }
+
+        // The effect that the filter of the backdrop is, and the clip that keeps it to the clip's box, are the clip's own, made when the
+        // clip is given a reading that has a backdrop and let go when it is given another or the clip is.
+        private void EnsureBackdrop(HtmlClipReading reading)
+        {
+            if (!reading.HasBackdrop)
+            {
+                DisposeBackdrop();
+                return;
+            }
+
+            HtmlClipShape shape = reading.Shape;
+            var key = new BackdropKey(reading.Backdrop, shape.Width, shape.Height, shape.TopLeft, shape.TopRight, shape.BottomRight, shape.BottomLeft);
+            if (_backdrop is not null && _backdropKey == key)
+            {
+                return;
+            }
+
+            DisposeBackdrop();
+            if (!HtmlCssMapping.TryParseBackdropFilter(reading.Backdrop, out List<HtmlBackdropFunction>? functions))
+            {
+                return;
+            }
+
+            FilterEffect.Resource effect = HtmlCssMapping.CreateEffect(functions).ToResource(CompositionContext.Default);
+            Geometry.Resource? clip = null;
+            if (shape.IsRounded)
+            {
+                clip = new RoundedRectGeometry
+                {
+                    Width = { Value = shape.Width },
+                    Height = { Value = shape.Height },
+                    CornerRadius = { Value = shape.Radii },
+                }.ToResource(CompositionContext.Default);
+            }
+
+            _backdrop = new BackdropResources(effect, clip);
+            _backdropKey = key;
+        }
+
+        private void DisposeBackdrop()
+        {
+            _backdrop?.Dispose();
+            _backdrop = null;
+        }
+
+        partial void PostDispose(bool disposing)
+        {
+            if (disposing)
+            {
+                DisposeBackdrop();
+            }
+        }
+
+        private readonly record struct BackdropKey(
+            string Backdrop, float Width, float Height, float TopLeft, float TopRight, float BottomRight, float BottomLeft);
+
+        private sealed class BackdropResources(FilterEffect.Resource effect, Geometry.Resource? clip) : IDisposable
+        {
+            public FilterEffect.Resource Effect { get; } = effect;
+
+            public Geometry.Resource? Clip { get; } = clip;
+
+            public void Dispose()
+            {
+                Effect.Dispose();
+                Clip?.Dispose();
+            }
+        }
+
+        // A clip whose style reads what is behind it where Beutl has drawn something is drawn as the reading says: the backdrop, filtered,
+        // inside the clip's box and under the picture, and the picture blended with what is behind it as the page says.
+        protected override void RenderCore(GraphicsContext2D context)
+        {
+            if (_group is { DrawsGroup: true, Reading.Kind: HtmlReadKind.LastResort })
+            {
+                if (!TryRenderOverBackdrop(context))
+                {
+                    base.RenderCore(context);
+                }
+
+                return;
+            }
+
+            if (_group is not { DrawsGroup: true, Reading: { Kind: HtmlReadKind.Mapped } reading })
+            {
+                base.RenderCore(context);
+                return;
+            }
+
+            Size availableSize = context.Size;
+            Size size = MeasureCore(availableSize);
+            Matrix transform = GetTransformMatrix(availableSize, size);
+            if (reading.HasBackdrop && _backdrop is { } backdrop)
+            {
+                IBackdrop snapshot = context.Snapshot();
+                HtmlClipShape shape = reading.Shape;
+                // The element's own opacity and Beutl's: the filtered backdrop is a part of the element, and fades with it.
+                float backdropOpacity = Math.Clamp(reading.BackdropOpacity * (Opacity / 100f), 0f, 1f);
+                using (context.PushTransform(transform))
+                using (context.PushTransform(Matrix.CreateTranslation(shape.X, shape.Y)))
+                using (backdrop.Clip is { } rounded
+                    ? context.PushClip(rounded)
+                    : context.PushClip(new Rect(0, 0, shape.Width, shape.Height)))
+                // What the page shows of its backdrop inside the box is the filtered image and not the backdrop and the image: it replaces
+                // it, unless the element is not opaque, and then the two mix.
+                using (context.PushTransform(Matrix.Identity, TransformOperator.Set))
+                using (context.PushBlendMode(backdropOpacity >= 0.999f ? BlendMode.Src : BlendMode.SrcOver))
+                using (context.PushOpacity(backdropOpacity))
+                using (context.PushFilterEffect(backdrop.Effect))
+                {
+                    context.DrawBackdrop(snapshot);
+                }
+            }
+
+            // A blend mode that the clip was given in Beutl is what the user chose; the page's is where there is none.
+            BlendMode blend = reading.Blend is { } mapped && BlendMode == BlendMode.SrcOver ? mapped : BlendMode;
+            using (context.PushBlendMode(blend))
+            using (context.PushTransform(transform))
+            using (context.PushOpacity(Opacity / 100f))
+            using (FilterEffect == null ? new() : context.PushFilterEffect(FilterEffect))
+            {
+                OnDraw(context);
+            }
+        }
+
+        // The part is drawn by the page over a copy of what Beutl has drawn under it. The clip is where it was for the editor, and draws
+        // nothing of its own: what the page made of the copy is the picture. False where this clip cannot be drawn so.
+        private bool TryRenderOverBackdrop(GraphicsContext2D context)
+        {
+            if (_group?.Clips is not { } parts
+                || _provider is not { SupportsBackdrop: true } provider
+                || Source is not { IsOffline: false, Folder: { } folder, EntryFile: { } entry } source)
+            {
+                return false;
+            }
+
+            Size availableSize = context.Size;
+            Size size = MeasureCore(availableSize);
+            int width = (int)size.Width;
+            int height = (int)size.Height;
+            if (width <= 0 || height <= 0 || (long)width * height > MaxPixels)
+            {
+                return false;
+            }
+
+            var request = new HtmlPageRequest(folder, entry, width, height, PageScale(context.OutputScale, width, height));
+            var backdrop = new HtmlBackdropFrame(
+                provider, request, source.Revision, PageSeconds, _frameRate, _variablesJson, parts, size, _cancellationToken, Report, ReportWarnings);
+            using (context.PushTransform(GetTransformMatrix(availableSize, size)))
+            {
+                context.DrawNode(
+                    (Backdrop: backdrop, Size: size),
+                    static p => new HtmlBackdropRenderNode(p.Backdrop, p.Size),
+                    static (node, p) => node.Update(p.Backdrop, p.Size));
+                _drawsOverBackdrop = true;
+                try
+                {
+                    OnDraw(context);
+                }
+                finally
+                {
+                    _drawsOverBackdrop = false;
+                }
+            }
+
+            return true;
+        }
+
+        // Reads what is under the part at the moment it is drawn, so the result is never cached: what is under it is not the node's to know.
+        private sealed class HtmlBackdropRenderNode(HtmlBackdropFrame backdrop, Size size) : RenderNode
+        {
+            private static readonly RenderResourceSlot<HtmlBackdropFrame> s_slot = new();
+
+            private HtmlBackdropFrame _backdrop = backdrop;
+            private Size _size = size;
+
+            public bool Update(HtmlBackdropFrame backdrop, Size size)
+            {
+                if (ReferenceEquals(_backdrop, backdrop) && _size == size)
+                {
+                    return false;
+                }
+
+                _backdrop = backdrop;
+                _size = size;
+                MarkChanged();
+                return true;
+            }
+
+            public override void Process(RenderNodeContext context)
+            {
+                context.DisableRenderCache();
+                RenderResource<HtmlBackdropFrame> resource = context.Borrow(_backdrop);
+                // The editor picks the clip by the node that draws nothing and holds its place; this one is only the work.
+                context.Publish(context.RawTargetCommand(
+                    RawTargetCommandDescription.Create(
+                        new CommandState(resource),
+                        static (session, state) => session.UseResource(state.Resource, value => value.Draw(session.Canvas)),
+                        new Rect(_size),
+                        RenderHitTestContract.None,
+                        resources: [s_slot.Bind(resource)])));
+            }
+
+            private readonly record struct CommandState(RenderResource<HtmlBackdropFrame> Resource);
+        }
+
+        private static string WriteVariables(IReadOnlyList<HtmlVariable.Resource> variables)
+        {
+            if (variables.Count == 0)
+            {
+                return "{}";
+            }
+
+            var buffer = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                writer.WriteStartObject();
+                var written = new HashSet<string>(StringComparer.Ordinal);
+                foreach (HtmlVariable.Resource variable in variables)
+                {
+                    // A name the page cannot read by, or one given twice, is passed over; the first one counts.
+                    if (string.IsNullOrEmpty(variable.Name) || !written.Add(variable.Name))
+                    {
+                        continue;
+                    }
+
+                    writer.WritePropertyName(variable.Name);
+                    variable.WriteValue(writer);
+                }
+
+                writer.WriteEndObject();
+            }
+
+            return Encoding.UTF8.GetString(buffer.WrittenSpan);
+        }
+
+        protected override Size MeasureCore(Size availableSize) => new(
+            ToPixels(ResolveDimension(Width, availableSize.Width)),
+            ToPixels(ResolveDimension(Height, availableSize.Height)));
+
+        private static float ResolveDimension(float value, float available)
+        {
+            float extent = value == 0 ? available : value;
+            return float.IsFinite(extent) ? Math.Max(extent, 0) : 0;
+        }
+
+        private static int ToPixels(float value) => (int)Math.Clamp(MathF.Round(value), 0, MaxSide);
+
+        protected override void OnDraw(GraphicsContext2D context)
+        {
+            if (_isThumbnail || Source is not { } source)
+            {
+                return;
+            }
+
+            Size size = MeasureCore(context.Size);
+            int width = (int)size.Width;
+            int height = (int)size.Height;
+            if (width <= 0 || height <= 0)
+            {
+                return;
+            }
+
+            if (source.IsOffline || source.Folder is not { } folder || source.EntryFile is not { } entry)
+            {
+                Report("The HTML file is not there.");
+                return;
+            }
+
+            if (_provider is not { } provider)
+            {
+                Report("This host has no browser to draw HTML clips with.");
+                return;
+            }
+
+            if ((long)width * height > MaxPixels)
+            {
+                Report($"The clip is {width} by {height} pixels, which is more than a page can be drawn at.");
+                return;
+            }
+
+            var request = new HtmlPageRequest(folder, entry, width, height, PageScale(context.OutputScale, width, height));
+
+            // A clip that is drawn with the clips next to it asks for all of them in one render, and only the lowest of them does.
+            HtmlClipSet? parts = _group?.Clips ?? HtmlClipSet.FromClipId(ClipId);
+            bool draws = (_group?.DrawsGroup ?? true) && !_drawsOverBackdrop;
+            context.DrawNode((Clip: this, Request: request, Provider: provider, Size: new Size(width, height), Parts: parts, Draws: draws),
+                static p => new HtmlFrameRenderNode(p.Clip, p.Request, p.Provider, p.Size, p.Parts, p.Draws),
+                static (node, p) => node.Update(p.Clip, p.Request, p.Provider, p.Size, p.Parts, p.Draws));
+        }
+
+        private void Report(string? error, HtmlPageFailure kind = HtmlPageFailure.Failed)
+        {
+            Error = error;
+            if (GetOriginal() is HtmlClip original)
+            {
+                original.ReportRenderError(error);
+                // A clip that has no frame of its page, or draws none of its own, has nothing that the page said of it.
+                original.ReportRenderWarnings([]);
+            }
+
+            if (error is null)
+            {
+                _loggedError = null;
+            }
+            else if (!string.Equals(_loggedError, error, StringComparison.Ordinal))
+            {
+                // Once for each reason: a clip that cannot draw asks again on every frame.
+                _loggedError = error;
+                if (kind == HtmlPageFailure.RendererInstalling)
+                {
+                    // The first HTML clip of every new install finds the browser being downloaded. That is how things go, not a
+                    // failure, and the error log is read for failures: a download that failed says so as one.
+                    Logger.LogInformation("An HTML clip waits for its page: {Reason}", error);
+                }
+                else
+                {
+                    Logger.LogError("An HTML clip could not draw its page: {Reason}", error);
+                }
+            }
+        }
+
+        // What the page reported while it drew the frame that the clip shows. It follows the report that the clip drew, which clears it.
+        private void ReportWarnings(IReadOnlyList<string> warnings)
+            => (GetOriginal() as HtmlClip)?.ReportRenderWarnings(warnings);
+
+        // The clip got a frame, and it is for these variables: how long the page is, is asked for them. Not where the evaluation only
+        // plans the frame (a thumbnail gets none), or where the draw fails.
+        private void ReportDrawn() => (GetOriginal() as HtmlClip)?.ReportVariables(_variablesJson);
+
+        /// <summary>Gives the frame of the clip's time, or null, with the reason in <see cref="Error"/>.</summary>
+        /// <param name="parts">What the frame draws of the page: the clip's own part, or the parts of the group it draws for.</param>
+        private Counter<HtmlFrame>? FetchFrame(IHtmlPageProvider provider, HtmlPageRequest request, HtmlClipSet? parts)
+        {
+            if (Source is not { } source)
+            {
+                return null;
+            }
+
+            try
+            {
+                Counter<HtmlFrame> frame = HtmlFrameService.For(provider).GetFrame(
+                    request, source.Revision, PageSeconds, _frameRate, _variablesJson, parts, _cancellationToken);
+                Report(null);
+                ReportDrawn();
+                // The frame may have come from the cache, and says what the page reported when it was drawn.
+                ReportWarnings(frame.Value.Warnings);
+                return frame;
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch (HtmlPageException ex)
+            {
+                Report(ex.Message, ex.Failure);
+                return null;
+            }
+        }
+
+        private sealed class HtmlFrameRenderNode : RenderNode
+        {
+            private (Resource Resource, int Version)? _clip;
+            private HtmlPageRequest _request;
+            private IHtmlPageProvider _provider;
+            private Size _size;
+            private HtmlClipSet? _parts;
+            private bool _draws;
+            private Counter<HtmlFrame>? _frame;
+
+            public HtmlFrameRenderNode(
+                Resource clip, HtmlPageRequest request, IHtmlPageProvider provider, Size size, HtmlClipSet? parts, bool draws)
+            {
+                _request = request;
+                _provider = provider;
+                _size = size;
+                _parts = parts;
+                _draws = draws;
+                Fetch(clip);
+            }
+
+            public bool Update(
+                Resource clip, HtmlPageRequest request, IHtmlPageProvider provider, Size size, HtmlClipSet? parts, bool draws)
+            {
+                bool sameAsked = request == _request
+                    && ReferenceEquals(provider, _provider)
+                    && size == _size
+                    && Equals(parts, _parts)
+                    && draws == _draws;
+                if (sameAsked && clip.Compare(_clip))
+                {
+                    return false;
+                }
+
+                _request = request;
+                _provider = provider;
+                _size = size;
+                _parts = parts;
+                _draws = draws;
+                HtmlFrame? before = _frame?.Value;
+                Fetch(clip);
+                // A page that is as it was gives the frame it gave before, and what was drawn of it stays what is drawn.
+                if (sameAsked && before is not null && ReferenceEquals(before, _frame?.Value))
+                {
+                    return false;
+                }
+
+                MarkChanged();
+                return true;
+            }
+
+            private void Fetch(Resource clip)
+            {
+                // Drawing a page takes a few milliseconds, so it is done once, when the clip moves to another frame. A clip that a
+                // group is drawn by another of does not draw: it has no frame, and no failure to report.
+                Counter<HtmlFrame>? next = null;
+                if (_draws)
+                {
+                    next = clip.FetchFrame(_provider, _request, _parts);
+                }
+                else
+                {
+                    clip.Report(null);
+                }
+
+                _frame?.Release();
+                _frame = next;
+                _clip = clip.Capture();
+            }
+
+            public override void Process(RenderNodeContext context)
+            {
+                if (_frame is not { } frame)
+                {
+                    if (!_draws)
+                    {
+                        // The group's picture is drawn by another clip, but this one is still there for the editor: it has its place in
+                        // the frame, so that what is picked at a point and what is selected stay what the timeline holds.
+                        context.Publish(context.PaintedSource(
+                            state: _size,
+                            draw: static (_, _, _, _) => { },
+                            fill: null,
+                            pen: null,
+                            outputBounds: new Rect(_size),
+                            hitTest: RenderHitTestContract.OutputBounds,
+                            scale: RenderScaleContract.Vector,
+                            directReplayAtExactIntegerReduction: false,
+                            deviceGridSensitivity: RenderDeviceGridSensitivity.Insensitive,
+                            supportsDirectDstOut: true));
+                    }
+
+                    return;
+                }
+
+                HtmlFrame htmlFrame = frame.Value;
+                // What the draw may use is what the request borrows: the bitmap of a frame in memory, or the texture's frame.
+                object borrowed = htmlFrame.Bitmap ?? (object)htmlFrame;
+                context.Publish(context.PaintedSource(
+                    state: (Frame: htmlFrame, Size: _size),
+                    draw: static (canvas, fill, _, state) =>
+                        canvas.DrawHtmlFrameScaled(state.Frame, new Rect(state.Size), fill),
+                    fill: Brushes.Resource.White,
+                    pen: null,
+                    outputBounds: new Rect(_size),
+                    hitTest: RenderHitTestContract.OutputBounds,
+                    scale: RenderScaleContract.Custom(_request.DeviceScaleFactor, static (density, _) => density),
+                    directReplayAtExactIntegerReduction: false,
+                    supportsDirectDstOut: true,
+                    resources: [context.Borrow(borrowed)]));
+            }
+
+            protected override void OnDispose(bool disposing)
+            {
+                _frame?.Release();
+                _frame = null;
+            }
+        }
+    }
+}

@@ -290,3 +290,295 @@ public sealed class LimiterNode : AudioNode
             // Dispose the output the caller never received rather than leak it.
             output.Dispose();
             OutputBuffersDisposedAfterFailure++;
+            throw;
+        }
+    }
+
+    // A frozen lookahead drains at the terminal lookahead while the other parameters stay animated.
+    private AudioBuffer ProcessAnimated(AudioBuffer input, AudioProcessContext context, int? frozenLookaheadSamples)
+    {
+        var output = new AudioBuffer(input.SampleRate, input.ChannelCount, input.SampleCount);
+        try
+        {
+            // Per-chunk animation-sampling scratch, sized to the actual work (capped at
+            // AnimationChunkSize) so small buffers pay a proportionally small stack cost.
+            int scratchSize = Math.Min(AnimationChunkSize, input.SampleCount);
+            Span<float> thresholds = stackalloc float[scratchSize];
+            Span<float> releases = stackalloc float[scratchSize];
+            Span<float> lookaheads = stackalloc float[scratchSize];
+            Span<float> makeups = stackalloc float[scratchSize];
+
+            // Lookahead can vary per sample here, which the deque cannot track, so this path rescans
+            // directly. Invalidate the deque so a later static chunk on the same node rebuilds it.
+            _dequeLookahead = -1;
+
+            int channelCount = _delayLines!.Length;
+            int sampleCount = input.SampleCount;
+            ReadOnlySpan<float> inRaw = input.GetRawSpan();
+            Span<float> outRaw = output.GetRawSpan();
+
+            int processed = 0;
+            while (processed < sampleCount)
+            {
+                int chunkSize = Math.Min(AnimationChunkSize, sampleCount - processed);
+
+                var chunkRange = context.GetChunkRange(processed, chunkSize);
+
+                context.AnimationSampler.SampleBuffer(Threshold, chunkRange, context.SampleRate, thresholds[..chunkSize]);
+                context.AnimationSampler.SampleBuffer(Release, chunkRange, context.SampleRate, releases[..chunkSize]);
+                if (frozenLookaheadSamples is null)
+                    context.AnimationSampler.SampleBuffer(Lookahead, chunkRange, context.SampleRate, lookaheads[..chunkSize]);
+                context.AnimationSampler.SampleBuffer(MakeupGain, chunkRange, context.SampleRate, makeups[..chunkSize]);
+
+                for (int i = 0; i < chunkSize; i++)
+                {
+                    // Derive recomputes one Exp + two Pow per sample — the deliberate cost of
+                    // sample-accurate automation. The common no-animation case takes ProcessStatic,
+                    // which derives the coefficients once per call.
+                    DerivedCoefficients c;
+                    if (frozenLookaheadSamples is { } frozen)
+                    {
+                        c = DeriveWithLookaheadSamples(thresholds[i], releases[i], makeups[i], context.SampleRate, frozen);
+                    }
+                    else
+                    {
+                        c = Derive(thresholds[i], releases[i], lookaheads[i], makeups[i], context.SampleRate);
+                        _lastDerived = c;
+                        _hasLastDerived = true;
+                    }
+
+                    int idx = processed + i;
+                    // The window maximum comes from ScanWindowPeak over the ring, so IngestSample's
+                    // returned peak is ignored here (only its delay-line/peak-ring side-effects matter).
+                    _ = IngestSample(inRaw, sampleCount, channelCount, idx);
+                    float windowPeak = ScanWindowPeak(c.LookaheadSamples);
+                    EmitSample(outRaw, sampleCount, channelCount, idx, windowPeak, c.ThresholdLin, c.MakeupLin, c.LookaheadSamples, c.ReleaseCoef);
+                }
+
+                processed += chunkSize;
+            }
+
+            return output;
+        }
+        catch
+        {
+            // Dispose the output the caller never received rather than leak it.
+            output.Dispose();
+            OutputBuffersDisposedAfterFailure++;
+            throw;
+        }
+    }
+
+    // Feeds one sample per channel into the delay lines and the peak ring and returns the
+    // channel-linked peak max(|s_ch|), so one shared gain preserves inter-channel phase. inRaw is
+    // channel-major (ch * sampleCount + i). NaN/Inf samples are coerced to 0: otherwise NaN passes
+    // through the delay line and Inf drives targetGain to 0, turning `Inf * 0` into NaN.
+    private float IngestSample(ReadOnlySpan<float> inRaw, int sampleCount, int channelCount, int sampleIndex)
+    {
+        float currentPeak = 0f;
+        for (int ch = 0; ch < channelCount; ch++)
+        {
+            float s = inRaw[ch * sampleCount + sampleIndex];
+            if (!float.IsFinite(s))
+            {
+                if (!_warnedNonFiniteInputSample)
+                {
+                    // Error severity, matching ClampFinite: a NaN/Inf in the stream is an upstream
+                    // DSP defect that would corrupt output.
+                    s_logger.LogError(
+                        "LimiterNode: non-finite input sample at channel={Channel}, index={Index}, value={Value}. " +
+                        "Likely an upstream DSP defect corrupting the audio stream; coercing to 0.",
+                        ch, sampleIndex, s);
+                    _warnedNonFiniteInputSample = true;
+                }
+
+                s = 0f;
+            }
+
+            float abs = MathF.Abs(s);
+            if (abs > currentPeak)
+                currentPeak = abs;
+
+            _delayLines![ch].Write(s);
+        }
+
+        _peakBuffer!.Write(currentPeak);
+        _globalPos++;
+        return currentPeak;
+    }
+
+    // Applies the gain envelope to one output sample on every channel. With lookahead=0 this
+    // degrades to a hard-clipper-style limiter.
+    private void EmitSample(
+        Span<float> outRaw,
+        int sampleCount,
+        int channelCount,
+        int sampleIndex,
+        float windowPeak,
+        float thresholdLin,
+        float makeupLin,
+        int lookaheadSamples,
+        float releaseCoef)
+    {
+        float targetGain;
+        if (windowPeak > thresholdLin)
+        {
+            targetGain = thresholdLin / windowPeak;
+        }
+        else
+        {
+            targetGain = 1f;
+        }
+
+        if (targetGain < _currentGain)
+        {
+            _currentGain = targetGain;
+        }
+        else
+        {
+            _currentGain = targetGain + (_currentGain - targetGain) * releaseCoef;
+        }
+
+        float finalGain = _currentGain * makeupLin;
+
+        for (int ch = 0; ch < channelCount; ch++)
+        {
+            float delayed = _delayLines![ch].Read(lookaheadSamples);
+            outRaw[ch * sampleCount + sampleIndex] = delayed * finalGain;
+        }
+    }
+
+    // Direct O(lookahead) window maximum over the peak ring [0..lookaheadSamples]. Read(0) is the
+    // just-written peak; Read(lookaheadSamples) is the peak the sample now exiting the delay line is
+    // about to face, so reduction lands before it. Used by the animated path (per-sample window).
+    private float ScanWindowPeak(int lookaheadSamples)
+    {
+        float windowPeak = 0f;
+        int windowSize = lookaheadSamples + 1;
+        for (int j = 0; j < windowSize; j++)
+        {
+            float v = _peakBuffer!.Read(j);
+            if (v > windowPeak)
+                windowPeak = v;
+        }
+
+        return windowPeak;
+    }
+
+    // O(1)-amortized sliding-window maximum: pushes the just-written peak (at _globalPos-1) onto the
+    // monotonic deque, evicts entries older than [pos - lookaheadSamples, pos], and returns the
+    // front (the max). Equivalent to ScanWindowPeak for constant lookahead; needs EnsureDeque first.
+    private float PushWindowPeak(float value, int lookaheadSamples)
+    {
+        int mask = _dqMask;
+        long pos = _globalPos - 1;
+
+        while (_dqCount > 0 && _dqVal![(_dqHead + _dqCount - 1) & mask] <= value)
+            _dqCount--;
+
+        int tail = (_dqHead + _dqCount) & mask;
+        _dqVal![tail] = value;
+        _dqPos![tail] = pos;
+        _dqCount++;
+
+        long windowStart = pos - lookaheadSamples;
+        while (_dqPos[_dqHead] < windowStart)
+        {
+            _dqHead = (_dqHead + 1) & mask;
+            _dqCount--;
+        }
+
+        return _dqVal[_dqHead];
+    }
+
+    // (Re)builds the monotonic deque so PushWindowPeak can continue incrementally for the given
+    // lookahead. No-op when it already tracks this length. After a reset the deque starts empty;
+    // when the lookahead changes on a reused node it is rebuilt from the retained peak ring once.
+    private void EnsureDeque(int lookaheadSamples)
+    {
+        if (_dequeLookahead == lookaheadSamples)
+            return;
+
+        _dqHead = 0;
+        _dqCount = 0;
+
+        int mask = _dqMask;
+        long last = _globalPos - 1;
+        if (last >= 0)
+        {
+            int span = (int)Math.Min(lookaheadSamples + 1L, last + 1L);
+            // Iterate oldest-to-newest (Read(j) is the peak j samples back) so the deque ends up
+            // front=oldest with values monotonically decreasing front-to-back.
+            for (int j = span - 1; j >= 0; j--)
+            {
+                float v = _peakBuffer!.Read(j);
+                long pos = last - j;
+
+                while (_dqCount > 0 && _dqVal![(_dqHead + _dqCount - 1) & mask] <= v)
+                    _dqCount--;
+
+                int tail = (_dqHead + _dqCount) & mask;
+                _dqVal![tail] = v;
+                _dqPos![tail] = pos;
+                _dqCount++;
+            }
+        }
+
+        _dequeLookahead = lookaheadSamples;
+    }
+
+    /// <summary>
+    /// Clears the delay and gain state so the next Process() call is not treated as contiguous.
+    /// Process() calls this on a chunk discontinuity. The non-finite warning latches are kept.
+    /// </summary>
+    public void Reset()
+    {
+        if (_delayLines != null)
+        {
+            foreach (var line in _delayLines)
+            {
+                line.Clear();
+            }
+        }
+
+        _peakBuffer?.Clear();
+        _currentGain = 1f;
+        _lastTimeRangeEnd = null;
+
+        // A reset leaves no terminal coefficients for a drain.
+        _hasLastDerived = false;
+
+        // Discard the deque. _globalPos restarts at 0 to stay aligned with the cleared _peakBuffer,
+        // and the lookahead marker is invalidated so the next static chunk rebuilds from scratch.
+        _dqHead = 0;
+        _dqCount = 0;
+        _dequeLookahead = -1;
+        _globalPos = 0;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            ReleaseBuffers();
+        }
+
+        base.Dispose(disposing);
+    }
+
+    private void ReleaseBuffers()
+    {
+        if (_delayLines != null)
+        {
+            foreach (var line in _delayLines)
+            {
+                line.Dispose();
+            }
+
+            _delayLines = null;
+        }
+
+        _peakBuffer?.Dispose();
+        _peakBuffer = null;
+    }
+}

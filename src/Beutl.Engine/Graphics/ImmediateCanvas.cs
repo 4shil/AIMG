@@ -289,3 +289,295 @@ public partial class ImmediateCanvas : IDisposable, IPopable
             intent,
             flushOnDispose: false,
             deviceOrigin);
+
+    /// <summary>
+    /// Opens the canvas a custom effect paints into: an executor-managed canvas set up for custom-effect execution
+    /// when the executor owns the target, a standalone one otherwise, either way carrying the effect's materializer.
+    /// </summary>
+    internal static ImmediateCanvas CreateCustomEffectCanvas(
+        RenderTarget renderTarget,
+        float density,
+        float maxWorkingScale,
+        Size logicalSize,
+        RenderIntent intent,
+        bool executorManaged,
+        DrawableBrushMaterializer? drawableBrushMaterializer)
+    {
+        ImmediateCanvas canvas;
+        if (executorManaged)
+        {
+            canvas = CreateExecutorManaged(
+                renderTarget,
+                density,
+                maxWorkingScale,
+                logicalSize,
+                intent);
+            canvas._allowDeferredSameContextSampling = true;
+            canvas._submitOnDispose = true;
+        }
+        else
+        {
+            canvas = new ImmediateCanvas(
+                renderTarget,
+                intent,
+                density,
+                maxWorkingScale,
+                logicalSize);
+        }
+
+        canvas.DrawableBrushMaterializer = drawableBrushMaterializer;
+        return canvas;
+    }
+
+    internal RenderTarget _renderTarget
+    {
+        get
+        {
+            if (IsGuardedCallbackCanvas)
+            {
+                throw new InvalidOperationException(
+                    "The backing render target cannot be extracted from a guarded callback canvas.");
+            }
+
+            return _renderTargetValue;
+        }
+    }
+
+    public void Clear()
+    {
+        VerifyPixelOperation(isClear: true);
+        Canvas.Clear();
+    }
+
+    public void Clear(Color color)
+    {
+        VerifyPixelOperation(isClear: true);
+        Canvas.Clear(color.ToSKColor());
+    }
+
+    internal void ReplaceAffectedRegion(Color color)
+    {
+        VerifyPixelOperation();
+        using var paint = new SKPaint
+        {
+            Color = color.ToSKColor(),
+            BlendMode = SKBlendMode.Src,
+            IsAntialias = false,
+        };
+        Canvas.DrawPaint(paint);
+    }
+
+    public void ClipRect(Rect clip, ClipOperation operation = ClipOperation.Intersect)
+    {
+        VerifyAccess();
+        Canvas.ClipRect(clip.ToSKRect(), operation.ToSKClipOperation());
+    }
+
+    /// <summary>
+    /// Intersects the clip with every device pixel <paramref name="clip"/> touches.
+    /// </summary>
+    /// <remarks>
+    /// A non-antialiased clip snaps to the nearest pixel and would cut partial edge coverage, so the rect is widened
+    /// to whole pixels; antialiasing the clip instead would multiply the bound's own edge coverage into the content's.
+    /// </remarks>
+    internal void ClipRectCoveringDevicePixels(Rect clip)
+    {
+        VerifyAccess();
+        SKMatrix transform = Canvas.TotalMatrix;
+        if (!transform.TryInvert(out SKMatrix inverse))
+        {
+            ClipRect(clip);
+            return;
+        }
+
+        if (transform.SkewX == 0
+            && transform.SkewY == 0
+            && transform.Persp0 == 0
+            && transform.Persp1 == 0)
+        {
+            // An axis-aligned map takes a rect to a rect, so the covering pixels have an exact
+            // preimage. A bound already sitting on the device grid therefore stays untouched.
+            SKRect device = transform.MapRect(clip.ToSKRect());
+            var covering = new SKRect(
+                MathF.Floor(device.Left),
+                MathF.Floor(device.Top),
+                MathF.Ceiling(device.Right),
+                MathF.Ceiling(device.Bottom));
+            if (IsFinite(covering))
+            {
+                SKRect local = inverse.MapRect(covering);
+                if (IsFinite(local))
+                {
+                    ClipRect(new Rect(local.Left, local.Top, local.Width, local.Height));
+                    return;
+                }
+            }
+
+            ClipRect(clip);
+            return;
+        }
+
+        // Rotation and skew take the rect to a parallelogram, which has no pixel-aligned preimage.
+        // Widening by whatever one device pixel measures along each local axis still covers the snap.
+        float horizontal = MathF.Abs(inverse.ScaleX) + MathF.Abs(inverse.SkewX);
+        float vertical = MathF.Abs(inverse.SkewY) + MathF.Abs(inverse.ScaleY);
+        ClipRect(
+            float.IsFinite(horizontal) && float.IsFinite(vertical)
+                ? clip.Inflate(new Thickness(horizontal, vertical))
+                : clip);
+
+        static bool IsFinite(SKRect rect)
+            => float.IsFinite(rect.Left)
+               && float.IsFinite(rect.Top)
+               && float.IsFinite(rect.Right)
+               && float.IsFinite(rect.Bottom);
+    }
+
+    public void ClipPath(Geometry.Resource geometry, ClipOperation operation = ClipOperation.Intersect)
+    {
+        VerifyAccess();
+        VerifyCallbackResource(geometry, nameof(geometry));
+        Canvas.ClipPath(geometry.GetCachedPath(), operation.ToSKClipOperation(), true);
+    }
+
+    public void Dispose() => Dispose(disposing: true);
+
+    private void Dispose(bool disposing)
+    {
+        if (_executionToken is not null && !IsDisposed)
+        {
+            throw new InvalidOperationException(
+                "Executor-managed callback canvases cannot be disposed by callback code.");
+        }
+
+        // Claimed here, not inside CloseCore: Run can return with the cleanup still queued, so a
+        // second Dispose would see IsDisposed false and queue a rival one, double-disposing the paints.
+        if (Interlocked.Exchange(ref _disposeClaimed, 1) != 0)
+        {
+            return;
+        }
+
+        if (!disposing)
+        {
+            GpuResourceRelease.DispatchFinalizer(
+                _dispatcher,
+                () => CloseCore(_flushOnDispose, _submitOnDispose));
+            return;
+        }
+
+        GpuResourceRelease.Run(
+            _dispatcher,
+            () => CloseCore(_flushOnDispose, _submitOnDispose));
+    }
+
+    private void CloseCore(bool flush, bool submit)
+    {
+        // Must suppress the finalizer before any backend operation that might throw.
+        IsDisposed = true;
+        GC.SuppressFinalize(this);
+        try
+        {
+            if (flush && GraphicsContextFactory.SharedContext is { } context)
+            {
+                context.SkiaContext.Flush(true, true);
+                RecordFlush(ImmediateCanvasFlushKind.CanvasClose);
+                GpuResourceReclaimQueue.DrainAfterContextSync();
+            }
+            else if (submit && _renderTarget.RawValue.Context is GRContext submitContext)
+            {
+                submitContext.Flush(true, false);
+                RecordFlush(ImmediateCanvasFlushKind.CanvasSubmit);
+            }
+
+            while (_states.TryPop(out CanvasPushedState? state))
+            {
+                state.Pop(this);
+            }
+
+            // Undo the base Save() (density != 1). Guard Canvas.Handle: SkiaSharp may have
+            // zeroed it during GrContext teardown; RestoreToCount on a zero Handle SIGSEGVs.
+            if (_baseSaveCount >= 0 && Canvas is not null && Canvas.Handle != IntPtr.Zero)
+            {
+                Canvas.RestoreToCount(_baseSaveCount);
+            }
+        }
+        catch
+        {
+            // Best-effort backend-state cleanup; disposal must still release managed paints.
+        }
+        finally
+        {
+            DrawableBrushMaterializer = null;
+            RenderTargetLeaseSession = null;
+            _sharedFillPaint?.Dispose();
+            _sharedStrokePaint?.Dispose();
+        }
+    }
+
+    internal bool CanUseDirectOpacity => _directBlendMode != BlendMode.DstOut && !_productRectangleCoverage;
+
+    internal bool CanUseDirectBlendMode => _directBlendMode is null && _directOpacityFilter is null && !_productRectangleCoverage;
+
+    private void ConfigureStrokePaint(Rect bounds, Pen.Resource? pen, float? scale = null)
+    {
+        SharedStrokePaint.Reset();
+
+        if (pen != null && pen.Thickness != 0)
+        {
+            CreateCanvasBrushConstructor(
+                bounds,
+                pen.Brush,
+                _directBlendMode ?? BlendMode.SrcOver,
+                scale ?? _currentDensity,
+                Canvas.TotalMatrix).ConfigurePaint(SharedStrokePaint);
+            ApplyDirectOpacityToBrushPaint(SharedStrokePaint);
+        }
+    }
+
+    private void ConfigureFillPaint(Rect bounds, Brush.Resource? brush, float? scale = null)
+    {
+        SharedFillPaint.Reset();
+        CreateCanvasBrushConstructor(
+            bounds,
+            brush,
+            _directBlendMode ?? BlendMode.SrcOver,
+            scale ?? _currentDensity,
+            Canvas.TotalMatrix).ConfigurePaint(SharedFillPaint);
+        ApplyDirectOpacityToBrushPaint(SharedFillPaint);
+    }
+
+    private void ApplyDirectOpacityToBrushPaint(SKPaint paint)
+    {
+        if (_directOpacity is not { } opacity)
+            return;
+
+        if (paint.Shader is null && paint.ColorFilter is null)
+        {
+            SKColorF color = paint.ColorF;
+            paint.ColorF = new SKColorF(color.Red, color.Green, color.Blue, color.Alpha * opacity);
+            return;
+        }
+
+        if (_directOpacityFilter is not null)
+            paint.ColorFilter = _directOpacityFilter;
+    }
+
+    internal SKColorFilter? ApplyDirectPaintState(SKPaint paint)
+    {
+        if (_directBlendMode is { } blendMode)
+            paint.BlendMode = (SKBlendMode)blendMode;
+        if (_directOpacityFilter is { } opacityFilter)
+        {
+            if (paint.ColorFilter is { } existingFilter)
+            {
+                SKColorFilter composed = SKColorFilter.CreateCompose(opacityFilter, existingFilter);
+                paint.ColorFilter = composed;
+                return composed;
+            }
+
+            paint.ColorFilter = opacityFilter;
+        }
+
+        return null;
+    }
+}

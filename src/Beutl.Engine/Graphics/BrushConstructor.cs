@@ -366,3 +366,371 @@ public readonly struct BrushConstructor(
 
             // Fast path for immutable ImageBrush sources when no cropping/tiling-padding intermediate is needed:
             // build the SKShader directly over the cached SKImage, avoiding intermediate target allocation,
+            // rasterization, and GPU->CPU ToRasterImage() readback.
+            if (skImage is not null
+                && !ownsImage
+                && _renderTargetLeaseSession is not { HasTargetFactory: true }
+                && CanUseDirectImageShader(tileBrush, in calc, contentSize))
+            {
+                SKMatrix directTransform = tileTransform
+                    .PreConcat(calc.IntermediateTransform.ToSKMatrix())
+                    .PreConcat(SKMatrix.CreateScale(1f / contentDensity, 1f / contentDensity));
+                bool isUnscaledPixelAligned = false;
+                if (_canvasTotalMatrix is { } canvasTotalMatrix)
+                {
+                    SKMatrix imageToDevice = canvasTotalMatrix.PreConcat(directTransform);
+                    isUnscaledPixelAligned =
+                        MathF.Abs(imageToDevice.ScaleX - 1f) < 1e-4f
+                        && MathF.Abs(imageToDevice.ScaleY - 1f) < 1e-4f
+                        && MathF.Abs(imageToDevice.SkewX) < 1e-4f
+                        && MathF.Abs(imageToDevice.SkewY) < 1e-4f
+                        && imageToDevice.Persp0 == 0f
+                        && imageToDevice.Persp1 == 0f
+                        && imageToDevice.Persp2 == 1f
+                        && MathF.Abs(imageToDevice.TransX - MathF.Round(imageToDevice.TransX)) < 1e-4f
+                        && MathF.Abs(imageToDevice.TransY - MathF.Round(imageToDevice.TransY)) < 1e-4f;
+                }
+                return isUnscaledPixelAligned
+                    ? skImage.ToShader(tileX, tileY, directTransform)
+                    : skImage.ToShader(
+                        tileX,
+                        tileY,
+                        tileBrush.BitmapInterpolationMode.ToSKSamplingOptions(),
+                        directTransform);
+            }
+
+            if (skPicture != null)
+            {
+                s = ResolveSvgTileDensity(tileBrush, calc.IntermediateSize, s);
+            }
+
+            int iw = Math.Max(1, (int)MathF.Ceiling((float)calc.IntermediateSize.Width * s));
+            int ih = Math.Max(1, (int)MathF.Ceiling((float)calc.IntermediateSize.Height * s));
+
+            intermediate = AcquireTileIntermediate(iw, ih, out intermediateLease);
+
+            if (intermediate == null)
+            {
+                s_logger.LogWarning(
+                    "Tile-brush intermediate allocation failed ({Width}x{Height} px, density {Scale}); preview fill degrades to transparent, delivery render fails fast.",
+                    iw, ih, s);
+                ThrowIfDeliveryContentLoss(
+                    $"Tile-brush intermediate allocation failed ({iw}x{ih} px, density {s}).");
+                _renderTargetLeaseSession?.MarkContentDropped();
+                return null;
+            }
+
+            RasterizeTileContent(intermediate, tileBrush, in calc, skImage, skPicture, contentSize, s, contentDensity);
+
+            // Compensate the dense intermediate: Scale(1/s) un-densifies texture coords to logical.
+            tileTransform = tileTransform.PreConcat(SKMatrix.CreateScale(1f / s, 1f / s));
+
+            using (SKImage snapshot = intermediate.Value.Snapshot())
+            using (SKImage raster = snapshot.ToRasterImage())
+            {
+                return raster.ToShader(tileX, tileY, tileTransform);
+            }
+        }
+        finally
+        {
+            if (ownsImage)
+                skImage?.Dispose();
+            // A leased target belongs to the pool: release the lease, never the target behind it.
+            if (intermediateLease is not null)
+                intermediateLease.Dispose();
+            else
+                intermediate?.Dispose();
+        }
+    }
+
+    private static bool CanUseDirectImageShader(
+        TileBrush.Resource tileBrush,
+        in TileBrushCalculator calc,
+        Size contentSize)
+    {
+        if (tileBrush is not ImageBrush.Resource)
+            return false;
+
+        Rect source = tileBrush.SourceRect.ToPixels(contentSize);
+        const float eps = 1e-3f;
+        if (MathF.Abs(source.X) > eps
+            || MathF.Abs(source.Y) > eps
+            || MathF.Abs(source.Width - contentSize.Width) > eps
+            || MathF.Abs(source.Height - contentSize.Height) > eps)
+        {
+            return false;
+        }
+
+        Rect transformed = new Rect(contentSize).TransformToAABB(calc.IntermediateTransform);
+        Rect intermediateRect = new Rect(calc.IntermediateSize);
+        if (tileBrush.TileMode == TileMode.None)
+        {
+            return calc.IntermediateClip.X <= transformed.X + eps
+                && calc.IntermediateClip.Y <= transformed.Y + eps
+                && calc.IntermediateClip.Right >= transformed.Right - eps
+                && calc.IntermediateClip.Bottom >= transformed.Bottom - eps
+                && transformed.X >= -eps
+                && transformed.Y >= -eps
+                && transformed.Right <= intermediateRect.Width + eps
+                && transformed.Bottom <= intermediateRect.Height + eps;
+        }
+
+        return MathF.Abs(transformed.X) <= eps
+            && MathF.Abs(transformed.Y) <= eps
+            && MathF.Abs(transformed.Width - intermediateRect.Width) <= eps
+            && MathF.Abs(transformed.Height - intermediateRect.Height) <= eps
+            && calc.IntermediateClip.X <= eps
+            && calc.IntermediateClip.Y <= eps
+            && calc.IntermediateClip.Right >= intermediateRect.Width - eps
+            && calc.IntermediateClip.Bottom >= intermediateRect.Height - eps;
+    }
+
+    /// <summary>
+    /// Resolves the image or vector drawing a tile brush tiles at density <paramref name="s"/>, with the
+    /// logical size and the device pixels per logical unit of its content. The caller disposes <paramref name="skImage"/>
+    /// only when <paramref name="ownsImage"/> is <see langword="true"/> (never <paramref name="skPicture"/>, which belongs to the source).
+    /// </summary>
+    /// <returns><see langword="false"/> when the brush has no image to tile; the fill degrades to transparent.</returns>
+    private bool TryResolveTileSource(
+        TileBrush.Resource tileBrush,
+        float s,
+        out SKImage? skImage,
+        out bool ownsImage,
+        out SKPicture? skPicture,
+        out Size contentSize,
+        out float contentDensity)
+    {
+        skImage = null;
+        ownsImage = false;
+        skPicture = null;
+        contentSize = default;
+        contentDensity = 0;
+        if (tileBrush is DrawableBrush.Resource drawableBrush)
+        {
+            if (_drawableBrushMaterializer is not { } materializer)
+            {
+                s_logger.LogWarning(
+                    "DrawableBrush '{Brush}' cannot be materialized because no runtime materializer is available; preview fill degrades to transparent, delivery render fails fast.",
+                    drawableBrush);
+                ThrowIfDeliveryContentLoss(
+                    $"DrawableBrush '{drawableBrush}' cannot be materialized because the host supplied no runtime materializer.");
+                return false;
+            }
+
+            if (materializer(drawableBrush, Bounds, s) is not { } materialized)
+            {
+                s_logger.LogWarning(
+                    "The drawable-brush materializer returned no image for '{Brush}'; the fill degrades to transparent.",
+                    drawableBrush);
+                return false;
+            }
+
+            skImage = materialized.Image;
+            ownsImage = true;
+            contentSize = materialized.ContentBounds.Size;
+            contentDensity = s;
+            return true;
+        }
+
+        if (tileBrush is ImageBrush.Resource imageBrush)
+        {
+            if (imageBrush.Source?.Picture is { } picture
+                && imageBrush.Source.FrameSize.Width > 0
+                && imageBrush.Source.FrameSize.Height > 0)
+            {
+                skPicture = picture;
+                contentSize = imageBrush.Source.FrameSize.ToSize(1);
+                contentDensity = 1f;
+                return true;
+            }
+
+            if (imageBrush.Source?.Bitmap is not { } bitmap)
+            {
+                s_logger.LogWarning(
+                    "Image brush '{Brush}' has no pixels to tile; the fill degrades to transparent.",
+                    imageBrush);
+                ThrowIfDeliveryContentLoss($"Image brush '{imageBrush}' has no pixels to tile.");
+                return false;
+            }
+
+            if (imageBrush.Source.CachedImage is { } cachedImage)
+            {
+                skImage = cachedImage;
+                ownsImage = false;
+            }
+            else
+            {
+                skImage = bitmap.CreateImageWithoutCopy();
+                ownsImage = true;
+            }
+            contentSize = new Size(bitmap.Width, bitmap.Height);
+            contentDensity = 1f; // the bitmap's native pixels ARE the logical content (1:1)
+            return true;
+        }
+
+        throw new InvalidOperationException($"'{tileBrush.GetType().Name}' not supported.");
+    }
+
+    private float ResolveSvgTileDensity(TileBrush.Resource tileBrush, Size intermediateSize, float baseScale)
+    {
+        float desired = _svgCanvasDensity;
+        if (tileBrush.Transform is not null && float.IsFinite(desired) && desired > 0f)
+        {
+            desired = TransformRenderNode.RescaleDemand(
+                EffectiveScale.At(desired), CreateBrushTransform(tileBrush.TransformOrigin, tileBrush.Transform)).Value;
+        }
+
+        if (!float.IsFinite(desired))
+            return baseScale;
+
+        desired = MathF.Min(desired, MaxWorkingScale);
+        if (desired <= baseScale)
+            return baseScale;
+
+        float clamped = BufferDimensionBudget.Resolve(BufferBudgetScope.Allocation)
+            .ClampWorkingScale(new Rect(intermediateSize), desired);
+        return MathF.Max(baseScale, clamped);
+    }
+
+    /// <summary>
+    /// Allocates the tile intermediate through the caller's <see cref="IRenderTargetFactory"/> when the lease session
+    /// has one, and directly otherwise; <paramref name="lease"/> is the lease to release instead of the target.
+    /// </summary>
+    private RenderTarget? AcquireTileIntermediate(int width, int height, out RenderTargetLease? lease)
+    {
+        var size = new PixelSize(width, height);
+        if (_renderTargetLeaseSession is { } leaseSession)
+        {
+            lease = leaseSession.TryAcquire(size);
+            return lease?.Target;
+        }
+
+        lease = null;
+        return RenderTarget.CreateUnpooled(size, _renderTargetLeaseSession);
+    }
+
+    private void RasterizeTileContent(
+        RenderTarget intermediate,
+        TileBrush.Resource tileBrush,
+        in TileBrushCalculator calc,
+        SKImage? skImage,
+        SKPicture? skPicture,
+        Size contentSize,
+        float s,
+        float contentDensity)
+    {
+        // Density 1: the SetMatrix below builds an absolute device matrix with Scale(s) folded in.
+        // Use an executor-managed canvas so disposal does not force a synchronous Flush(true, true).
+        ImmediateCanvas canvas = ImmediateCanvas.CreateExecutorManaged(
+            intermediate,
+            1f,
+            MaxWorkingScale,
+            new Size(intermediate.Width, intermediate.Height),
+            Intent);
+        try
+        {
+            canvas.DrawableBrushMaterializer = _drawableBrushMaterializer;
+            if (!intermediate.HasTransparentContents)
+                canvas.Canvas.Clear();
+            canvas.Canvas.Save();
+            Rect clip = calc.IntermediateClip;
+            canvas.Canvas.ClipRect(new SKRect(
+                (float)clip.Left * s, (float)clip.Top * s, (float)clip.Right * s, (float)clip.Bottom * s));
+            SKMatrix draw = SKMatrix.CreateScale(s, s)
+                .PreConcat(calc.IntermediateTransform.ToSKMatrix());
+
+            if (skPicture is not null)
+            {
+                canvas.Canvas.SetMatrix(draw);
+                canvas.Canvas.ClipRect(SKRect.Create(contentSize.Width, contentSize.Height));
+                canvas.Canvas.DrawPicture(skPicture);
+            }
+            else
+            {
+                draw = draw.PreConcat(SKMatrix.CreateScale(1f / contentDensity, 1f / contentDensity));
+                canvas.Canvas.SetMatrix(draw);
+                using var paintTmp = new SKPaint();
+                canvas.Canvas.DrawImage(skImage!, 0, 0, tileBrush.BitmapInterpolationMode.ToSKSamplingOptions(),
+                    paintTmp);
+            }
+
+            canvas.Canvas.Restore();
+        }
+        finally
+        {
+            canvas.CloseWithoutFlush();
+        }
+    }
+
+    private static SKShaderTileMode ToShaderTileMode(TileMode mode, TileMode flipAxis)
+        => mode == TileMode.None
+            ? SKShaderTileMode.Decal
+            : mode == flipAxis || mode == TileMode.FlipXY
+                ? SKShaderTileMode.Mirror
+                : SKShaderTileMode.Repeat;
+
+    /// <summary>Fails the render when <see cref="Intent"/> is <see cref="RenderIntent.Delivery"/>.</summary>
+    private void ThrowIfDeliveryContentLoss(string message)
+    {
+        if (Intent == RenderIntent.Delivery)
+        {
+            throw new InvalidOperationException(message);
+        }
+    }
+
+    private void ConfigureTileBrush(SKPaint paint, TileBrush.Resource tileBrush)
+    {
+        using var shader = CreateTileShader(tileBrush);
+        if (shader != null)
+        {
+            paint.Shader = shader;
+        }
+        else
+        {
+            paint.Color = SKColors.Transparent;
+        }
+    }
+
+    private SKShader? CreatePerlinNoiseShader(PerlinNoiseBrush.Resource perlinNoiseBrush)
+    {
+        SKShader? shader = perlinNoiseBrush.PerlinNoiseType switch
+        {
+            PerlinNoiseType.Turbulence => SKShader.CreatePerlinNoiseTurbulence(
+                perlinNoiseBrush.BaseFrequencyX / 100f,
+                perlinNoiseBrush.BaseFrequencyY / 100f,
+                perlinNoiseBrush.Octaves,
+                perlinNoiseBrush.Seed),
+            PerlinNoiseType.Fractal => SKShader.CreatePerlinNoiseFractalNoise(
+                perlinNoiseBrush.BaseFrequencyX / 100f,
+                perlinNoiseBrush.BaseFrequencyY / 100f,
+                perlinNoiseBrush.Octaves,
+                perlinNoiseBrush.Seed),
+            _ => null
+        };
+
+        if (shader == null) return null;
+
+        if (perlinNoiseBrush.Transform == null) return shader;
+
+        Matrix transform = CreateBrushTransform(perlinNoiseBrush.TransformOrigin, perlinNoiseBrush.Transform);
+
+        if (!transform.IsIdentity)
+        {
+            SKShader tmp = shader;
+            shader = shader.WithLocalMatrix(transform.ToSKMatrix());
+            tmp.Dispose();
+        }
+
+        return shader;
+    }
+
+    private void ConfigurePerlinNoiseBrush(SKPaint paint, PerlinNoiseBrush.Resource perlinNoiseBrush)
+    {
+        using SKShader? shader = CreatePerlinNoiseShader(perlinNoiseBrush);
+        if (shader != null)
+        {
+            paint.Shader = shader;
+        }
+    }
+
+}

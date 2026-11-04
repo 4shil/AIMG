@@ -363,3 +363,368 @@ public sealed class AudioContext : IDisposable
             return AddNode(Reclaim(existing));
         }
 
+        return AddNode(new ShiftNode { Offset = offset });
+    }
+
+    /// <summary>
+    /// Creates and adds a clip node to the context.
+    /// </summary>
+    /// <param name="start">The start time of the clip.</param>
+    /// <param name="duration">The duration of the clip.</param>
+    public ClipNode CreateClipNode(MediaTime start, MediaTime duration)
+    {
+        ThrowIfDisposed();
+        if (duration <= MediaTime.Zero)
+            throw new ArgumentOutOfRangeException(nameof(duration), "Duration must be positive.");
+
+        if (_previousNodes?.OfType<ClipNode>().FirstOrDefault(n => n.Duration == duration && n.Start == start) is { } existing)
+        {
+            return AddNode(Reclaim(existing));
+        }
+
+        var node = new ClipNode
+        {
+            Start = start,
+            Duration = duration
+        };
+        return AddNode(node);
+    }
+
+    /// <summary>
+    /// Creates and adds a mixer node to the context.
+    /// </summary>
+    /// <returns>The created mixer node.</returns>
+    public MixerNode CreateMixerNode()
+    {
+        ThrowIfDisposed();
+
+        if (_previousNodes?.OfType<MixerNode>().FirstOrDefault() is { } existing)
+        {
+            return AddNode(Reclaim(existing));
+        }
+
+        var node = new MixerNode();
+        return AddNode(node);
+    }
+
+    /// <summary>
+    /// Creates and adds a resample node to the context.
+    /// </summary>
+    /// <param name="sourceSampleRate">The source sample rate for resampling.</param>
+    /// <returns>The created resample node.</returns>
+    public ResampleNode CreateResampleNode(int sourceSampleRate)
+    {
+        ThrowIfDisposed();
+        if (sourceSampleRate <= 0)
+            throw new ArgumentOutOfRangeException(nameof(sourceSampleRate), "Source sample rate must be positive.");
+
+        if (_previousNodes?.OfType<ResampleNode>().FirstOrDefault(n => n.SourceSampleRate == sourceSampleRate) is { } existing)
+        {
+            return AddNode(Reclaim(existing));
+        }
+
+        var node = new ResampleNode { SourceSampleRate = sourceSampleRate };
+        return AddNode(node);
+    }
+
+    /// <summary>
+    /// Creates and adds a speed node to the context.
+    /// </summary>
+    /// <param name="speed">The playback speed multiplier (100.0 = normal speed).</param>
+    /// <returns>The created speed node.</returns>
+    public SpeedNode CreateSpeedNode(IProperty<float> speed) => CreateSpeedNode(speed, ChannelCount);
+
+    public SpeedNode CreateSpeedNode(IProperty<float> speed, int channelCount)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(speed);
+
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(channelCount);
+        if (_previousNodes?.OfType<SpeedNode>().FirstOrDefault(n => ReferenceEquals(n.Speed, speed)) is { } existing)
+        {
+            existing.ChannelCount = channelCount;
+            return AddNode(Reclaim(existing));
+        }
+
+        var node = new SpeedNode
+        {
+            Speed = speed,
+            ChannelCount = channelCount
+        };
+        return AddNode(node);
+    }
+
+    /// <summary>
+    /// Connects the current node to another node.
+    /// </summary>
+    /// <param name="destination">The destination node.</param>
+    /// <returns>The destination node.</returns>
+    public T ConnectTo<T>(T destination) where T : AudioNode
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(destination, nameof(destination));
+
+        if (_currentNode == null)
+            throw new InvalidOperationException("No current node to connect from. Add a node first.");
+
+        Connect(_currentNode, destination);
+        _currentNode = destination;
+        return destination;
+    }
+
+    /// <summary>
+    /// Connects two nodes.
+    /// </summary>
+    /// <param name="source">The source node.</param>
+    /// <param name="destination">The destination node.</param>
+    public void Connect(AudioNode source, AudioNode destination)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(source, nameof(source));
+        ArgumentNullException.ThrowIfNull(destination, nameof(destination));
+
+        if (ReferenceEquals(source, destination))
+            throw new ArgumentException("Cannot connect a node to itself.");
+
+        if (!ContainsReference(_nodes, source))
+            AddNode(source);
+        if (!ContainsReference(_nodes, destination))
+            AddNode(destination);
+
+        destination.AddInput(source);
+        _outputNodes.Remove(source);
+    }
+
+    /// <summary>
+    /// Marks a node as an output node.
+    /// </summary>
+    /// <param name="node">The node to mark as output.</param>
+    public void MarkAsOutput(AudioNode node)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(node, nameof(node));
+
+        if (!ContainsReference(_nodes, node))
+            AddNode(node);
+
+        _outputNodes.Add(node);
+    }
+
+    /// <summary>
+    /// Sets the current node for chaining operations.
+    /// </summary>
+    /// <param name="node">The node to set as current.</param>
+    /// <returns>The node.</returns>
+    public T SetCurrent<T>(T node) where T : AudioNode
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(node, nameof(node));
+
+        if (!ContainsReference(_nodes, node))
+            throw new ArgumentException("Node must be added to the context first.", nameof(node));
+
+        _currentNode = node;
+        return node;
+    }
+
+    /// <summary>
+    /// Gets the output nodes in the context.
+    /// </summary>
+    /// <returns>The output nodes.</returns>
+    public IEnumerable<AudioNode> GetOutputNodes()
+    {
+        ThrowIfDisposed();
+        return _outputNodes;
+    }
+
+    /// <summary>
+    /// Clears all nodes and connections from the context.
+    /// </summary>
+    public void Clear()
+    {
+        ThrowIfDisposed();
+
+        foreach (var node in _nodes)
+        {
+            node.Dispose();
+        }
+
+        _nodes.Clear();
+        _outputNodes.Clear();
+        _currentNode = null;
+    }
+
+    /// <summary>
+    /// Clears all connections while keeping nodes.
+    /// </summary>
+    public void ClearConnections()
+    {
+        ThrowIfDisposed();
+
+        foreach (AudioNode node in _nodes)
+        {
+            node.ClearInputs();
+        }
+
+        _outputNodes.Clear();
+        _currentNode = null;
+    }
+
+    /// <summary>
+    /// Removes a specific node from the context.
+    /// </summary>
+    /// <param name="node">The node to remove.</param>
+    public void RemoveNode(AudioNode node)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(node, nameof(node));
+
+        if (!RemoveReference(_nodes, node))
+            return;
+
+        foreach (AudioNode otherNode in _nodes)
+        {
+            otherNode.RemoveInput(node);
+        }
+
+        _outputNodes.Remove(node);
+        if (ReferenceEquals(_currentNode, node))
+            _currentNode = null;
+    }
+
+    /// <summary>
+    /// Gets whether this context has been disposed.
+    /// </summary>
+    public bool IsDisposed => _disposed;
+
+    /// <summary>
+    /// Gets the list of nodes in this context.
+    /// </summary>
+    public IReadOnlyList<AudioNode> Nodes => _nodes;
+
+    /// <summary>
+    /// Begins a differential update session.
+    /// </summary>
+    public void BeginUpdate(IEnumerable<AudioNode> previousNodes)
+    {
+        ThrowIfDisposed();
+
+        _previousNodes = previousNodes.ToList();
+
+        _nodes.Clear();
+        _outputNodes.Clear();
+        _currentNode = null;
+    }
+
+    /// <summary>
+    /// Completes a differential update session.
+    /// </summary>
+    public void EndUpdate()
+    {
+        ThrowIfDisposed();
+
+        if (_previousNodes is { Count: > 0 })
+        {
+            foreach (var prevNode in _previousNodes)
+            {
+                if (!ContainsReference(_nodes, prevNode))
+                {
+                    foreach (AudioNode node in _nodes)
+                    {
+                        node.RemoveInput(prevNode);
+                    }
+                    prevNode.Dispose();
+                }
+            }
+
+            _previousNodes = null;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        Clear();
+        _disposed = true;
+    }
+
+    private static bool ContainsReference(IReadOnlyList<AudioNode> nodes, AudioNode node)
+    {
+        return IndexOfReference(nodes, node) >= 0;
+    }
+
+    private static int IndexOfReference(IReadOnlyList<AudioNode> nodes, AudioNode node)
+    {
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            if (ReferenceEquals(nodes[i], node))
+                return i;
+        }
+
+        return -1;
+    }
+
+    // Takes a node matched in the previous graph out of the reuse pool and detaches its old inputs.
+    private TNode Reclaim<TNode>(TNode node)
+        where TNode : AudioNode
+    {
+        RemoveReference(_previousNodes!, node);
+        node.ClearInputs();
+        return node;
+    }
+
+    // Routing changes invalidate buffered samples, even when the channel count stays the same.
+    private void RetireDependentNodes(AudioNode source)
+    {
+        HashSet<AudioNode> affected = new(ReferenceEqualityComparer.Instance) { source };
+        bool added;
+        do
+        {
+            added = false;
+            foreach (var node in _previousNodes!)
+            {
+                if (!affected.Contains(node) && node.Inputs.Any(affected.Contains))
+                    added |= affected.Add(node);
+            }
+        } while (added);
+
+        foreach (var node in affected)
+        {
+            if (!ReferenceEquals(node, source))
+            {
+                RemoveReference(_previousNodes!, node);
+                node.Dispose();
+            }
+        }
+    }
+
+    // A context for a child sound that takes its reused nodes from this context's pool.
+    internal AudioContext CreateChildContext()
+    {
+        var child = new AudioContext(SampleRate, ChannelLayout);
+        child._previousNodes = _previousNodes;
+        return child;
+    }
+
+    private static bool RemoveReference(List<AudioNode> nodes, AudioNode node)
+    {
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            if (ReferenceEquals(nodes[i], node))
+            {
+                nodes.RemoveAt(i);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (_disposed)
+            throw new ObjectDisposedException(nameof(AudioContext));
+    }
+}

@@ -346,3 +346,352 @@ internal sealed class SpectralNoiseReducer : IReadAheadInput
             Advance(n);
             written += n;
         }
+    }
+
+    private int PrepareBlock(int count, Func<long, NoiseReductionSettings> settingsAt)
+    {
+        while (true)
+        {
+            if (_blockCount == 0)
+            {
+                ProcessFrame(settingsAt(_nextFrame + _frameSize / 2));
+                continue;
+            }
+            long blockPosition = _blockPosition + _blockOffset;
+            if (blockPosition < _outputPosition)
+            {
+                int skip = (int)Math.Min(_blockCount, _outputPosition - blockPosition);
+                _blockOffset += skip;
+                _blockCount -= skip;
+                continue;
+            }
+            return Math.Min(_blockCount, count);
+        }
+    }
+
+    private void Advance(int count)
+    {
+        _blockOffset += count;
+        _blockCount -= count;
+        _outputPosition += count;
+    }
+
+    private void ProcessFrame(in NoiseReductionSettings settings)
+    {
+        long start = _nextFrame;
+        double fraction = AnalyzeFrame(start);
+        if (fraction >= MinFrameEnergyFraction)
+        {
+            // Only frames made entirely of real input describe the noise floor, each one once.
+            if (fraction >= 1 && start > _trackedUntil)
+            {
+                TrackNoise(settings.AdaptationSeconds);
+                _trackedUntil = start;
+            }
+
+            if (ComputeGains(settings))
+                ApplyCorrection();
+        }
+
+        EmitBlock(start);
+        _nextFrame = start + _hopSize;
+    }
+
+    // Windows and transforms the frame at start, then stores the mean power of all channels per bin.
+    // Returns the share of the window's energy that falls on real input; the power is normalized by it,
+    // so a frame cut by the start or end of the stream is judged by the audio it does contain.
+    private double AnalyzeFrame(long start)
+    {
+        int offset = (int)(start - _inputBase);
+        float[] window = _window;
+        for (int pair = 0; pair < _real.Length; pair++)
+        {
+            float[] real = _real[pair], imag = _imag[pair];
+            int channel = pair * 2;
+            float[] first = _input[channel];
+            if (channel + 1 < _channels)
+            {
+                float[] second = _input[channel + 1];
+                for (int n = 0; n < _frameSize; n++)
+                {
+                    float w = window[n];
+                    real[n] = w * first[offset + n];
+                    imag[n] = w * second[offset + n];
+                }
+            }
+            else
+            {
+                for (int n = 0; n < _frameSize; n++)
+                    real[n] = window[n] * first[offset + n];
+                Array.Clear(imag);
+            }
+            Fft.Forward(real, imag);
+        }
+
+        long validStart = Math.Max(start, _origin);
+        long validEnd = Math.Min(start + _frameSize, _paddingStart);
+        double fraction = validEnd > validStart
+            ? (_windowEnergy[validEnd - start] - _windowEnergy[validStart - start]) / _windowEnergy[_frameSize]
+            : 0;
+        if (fraction < MinFrameEnergyFraction)
+            return fraction;
+
+        // With z = l + i r, |L[k]|^2 + |R[k]|^2 = (|Z[k]|^2 + |Z[N-k]|^2) / 2.
+        float scale = (float)(0.5 / _channels / fraction);
+        int mask = _frameSize - 1;
+        float[] power = _power;
+        Array.Clear(power);
+        for (int pair = 0; pair < _real.Length; pair++)
+        {
+            float[] real = _real[pair], imag = _imag[pair];
+            for (int k = 0; k < _bins; k++)
+            {
+                int mirror = (_frameSize - k) & mask;
+                float re = real[k];
+                float im = imag[k];
+                float mirrorRe = real[mirror];
+                float mirrorIm = imag[mirror];
+                // A sum of squares is never -0, so adding it to the cleared +0 leaves its bits alone.
+                power[k] += re * re + im * im + mirrorRe * mirrorRe + mirrorIm * mirrorIm;
+            }
+        }
+
+        for (int k = 0; k < _bins; k++)
+            power[k] *= scale;
+
+        return fraction;
+    }
+
+    private void SmoothPower()
+    {
+        for (int k = 0; k < _bins; k++)
+            _smoothedPower[k] = PowerSmoothing * _smoothedPower[k] + (1 - PowerSmoothing) * _power[k];
+    }
+
+    private void TrackNoise(float adaptationSeconds)
+    {
+        if (_seeded || _trackedFrames > 0)
+        {
+            SmoothPower();
+        }
+        else
+        {
+            _power.CopyTo(_smoothedPower, 0);
+        }
+
+        _trackedFrames++;
+        if (!_seeded && _trackedFrames <= s_warmUpFrames)
+            return;
+
+        for (int k = 0; k < _bins; k++)
+            _subWindowMin[k] = MathF.Min(_subWindowMin[k], _smoothedPower[k]);
+
+        if (++_subWindowFrames >= GetSubWindowLength(adaptationSeconds))
+        {
+            _subWindowMin.CopyTo(_subWindowMins, _ringIndex * _bins);
+            _subWindowLengths[_ringIndex] = _subWindowFrames;
+            _ringIndex = (_ringIndex + 1) % SubWindowCount;
+            _ringCount = Math.Min(_ringCount + 1, SubWindowCount);
+            Array.Fill(_subWindowMin, float.PositiveInfinity);
+            _subWindowFrames = 0;
+        }
+
+        UpdateNoise();
+    }
+
+    private void UpdateNoise()
+    {
+        int frames = _subWindowFrames;
+        for (int u = 0; u < _ringCount; u++)
+            frames += _subWindowLengths[u];
+
+        if (frames == 0)
+        {
+            Array.Clear(_noise);
+            return;
+        }
+
+        float bias = GetMinimumBias(frames, _channels);
+        for (int k = 0; k < _bins; k++)
+        {
+            float minimum = _subWindowFrames > 0 ? _subWindowMin[k] : float.PositiveInfinity;
+            for (int u = 0; u < _ringCount; u++)
+                minimum = MathF.Min(minimum, _subWindowMins[u * _bins + k]);
+
+            _noise[k] = minimum * bias;
+        }
+    }
+
+    // Returns whether any bin is attenuated.
+    private bool ComputeGains(in NoiseReductionSettings settings)
+    {
+        float floor = MathF.Pow(10f, -settings.ReductionDb / 20f);
+        float overestimate = MathF.Pow(10f, settings.SensitivityDb / 10f);
+
+        // Smoothing sets how long the a priori SNR remembers earlier frames, from 0.1 s to 2 s. Longer
+        // memory keeps random noise peaks from opening the gain, which would sound as warbling.
+        float priorWeight = (float)Math.Exp(-_hopSeconds / (0.1 * Math.Pow(20, settings.Smoothing / 100f)));
+
+        bool attenuates = false;
+        for (int k = 0; k < _bins; k++)
+        {
+            float power = _power[k];
+            float noise = _noise[k] * overestimate;
+            float gain = 1f;
+
+            // Without a noise estimate there is nothing to tell apart from the signal.
+            if (floor < 1f && noise > MinNoisePower)
+            {
+                float posterior = power / noise;
+                float instantaneous = MathF.Max(posterior - 1f, 0f);
+                float prior = _hasCleanPower
+                    ? priorWeight * (_cleanPower[k] / noise) + (1f - priorWeight) * instantaneous
+                    : instantaneous;
+                prior = Math.Clamp(prior, MinPriorSnr, MaxPriorSnr);
+
+                // The decision-directed estimate lags the signal by a frame. Re-estimating the SNR from
+                // the current frame filtered by that gain removes the lag, so onsets and consonants
+                // survive.
+                float filtered = prior / (1f + prior);
+                prior = MathF.Min(filtered * filtered * posterior, MaxPriorSnr);
+                gain = MathF.Max(prior / (1f + prior), floor);
+                attenuates |= gain < 1f;
+            }
+
+            _gain[k] = gain;
+            _cleanPower[k] = gain * gain * power;
+        }
+
+        _hasCleanPower = true;
+        return attenuates;
+    }
+
+    // Overlap-adds the time-domain difference between the filtered and the dry frame.
+    private void ApplyCorrection()
+    {
+        int half = _frameSize / 2;
+        float[] window = _window;
+        for (int pair = 0; pair < _real.Length; pair++)
+        {
+            float[] real = _real[pair], imag = _imag[pair];
+            for (int k = 0; k < _frameSize; k++)
+            {
+                // Mirrored bins share a gain; conjugating around Forward computes the inverse.
+                float difference = _gain[k <= half ? k : _frameSize - k] - 1f;
+                real[k] *= difference;
+                imag[k] *= -difference;
+            }
+            Fft.Forward(real, imag);
+            int channel = pair * 2;
+            float[] first = _overlap[channel];
+            if (channel + 1 < _channels)
+            {
+                float[] second = _overlap[channel + 1];
+                for (int n = 0; n < _frameSize; n++)
+                {
+                    float w = window[n] * _synthesisScale;
+                    first[n] += w * real[n];
+                    second[n] -= w * imag[n];
+                }
+            }
+            else
+            {
+                for (int n = 0; n < _frameSize; n++)
+                {
+                    float w = window[n] * _synthesisScale;
+                    first[n] += w * real[n];
+                }
+            }
+        }
+    }
+
+    private void EmitBlock(long start)
+    {
+        // No later frame overlaps [start, start + hop), so these samples are final.
+        if (start + _hopSize > _outputPosition)
+        {
+            int offset = (int)(start - _inputBase);
+            for (int channel = 0; channel < _channels; channel++)
+            {
+                float[] block = _block[channel], input = _input[channel], overlap = _overlap[channel];
+                for (int i = 0; i < _hopSize; i++)
+                    block[i] = input[offset + i] + overlap[i];
+            }
+
+            _blockPosition = start;
+            _blockOffset = 0;
+            _blockCount = _hopSize;
+        }
+
+        int remaining = _frameSize - _hopSize;
+        foreach (float[] channel in _overlap)
+        {
+            Array.Copy(channel, _hopSize, channel, 0, remaining);
+            Array.Clear(channel, remaining, _hopSize);
+        }
+    }
+
+    // Returns the offset in the input arrays where count new samples go.
+    private int PrepareWrite(int count)
+    {
+        int used = checked((int)(_inputEnd - _inputBase));
+        int required = checked(used + count);
+        if (required <= _input[0].Length)
+            return used;
+
+        // Input before the next frame has been emitted. One frame of it stays for EndInputAt.
+        long discard = _nextFrame - _frameSize - _inputBase;
+        if (discard > 0)
+        {
+            int shift = (int)discard;
+            foreach (float[] channel in _input)
+                Array.Copy(channel, shift, channel, 0, used - shift);
+            _inputBase += shift;
+            used -= shift;
+            required -= shift;
+        }
+
+        if (required > _input[0].Length)
+        {
+            int capacity = (int)BitOperations.RoundUpToPowerOf2((uint)required);
+            for (int channel = 0; channel < _channels; channel++)
+                Array.Resize(ref _input[channel], capacity);
+        }
+
+        return used;
+    }
+
+    private int GetSubWindowLength(float adaptationSeconds)
+        => Math.Max(1, (int)Math.Round(adaptationSeconds / (SubWindowCount * _hopSeconds)));
+
+    // The minimum of the smoothed power over a window of frames sits below the mean noise power;
+    // this factor restores the mean. Measured on Gaussian noise for windows of 2^i frames, it is the
+    // geometric mean of identical channels (2.52 over a 2 s window) and independent ones (1.92), so
+    // either estimate is within 0.6 dB.
+    internal static float GetMinimumBias(int frames, int channels = 2)
+    {
+        ReadOnlySpan<float> bias =
+        [
+            1.0000f, 1.0417f, 1.1102f, 1.2112f, 1.3482f, 1.5169f, 1.7042f,
+            1.8971f, 2.0887f, 2.2763f, 2.4605f, 2.6422f, 2.8230f,
+        ];
+
+        // The bias grows linearly with the logarithm of the window length.
+        double index = Math.Log2(Math.Max(frames, 1));
+        int lower = Math.Min((int)index, bias.Length - 2);
+        double fraction = index - lower;
+        float stereoBias = (float)(bias[lower] + (bias[lower + 1] - bias[lower]) * fraction);
+        // Averaging N independent periodograms reduces their standard deviation by sqrt(N).
+        // Scale the measured stereo log-bias by sqrt(2/N), approaching unity as channels grow.
+        // This approximation retains the correlated/independent stereo calibration exactly.
+        return channels == 2 ? stereoBias : (float)Math.Pow(stereoBias, Math.Sqrt(2d / channels));
+    }
+
+    internal static long FloorToHop(long position, int hop) => position - FloorMod(position, hop);
+
+    private static long FloorMod(long value, int divisor)
+    {
+        long remainder = value % divisor;
+        return remainder < 0 ? remainder + divisor : remainder;
+    }
+}
