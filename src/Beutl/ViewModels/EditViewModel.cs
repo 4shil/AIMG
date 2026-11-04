@@ -390,3 +390,396 @@ public sealed partial class EditViewModel
     public ReactivePropertySlim<Beutl.Graphics.Size> PreviewSurfaceSize { get; }
 
     public ReadOnlyReactivePropertySlim<SceneComposer> Composer { get; }
+
+    public ReactivePropertySlim<bool> IsEnabled { get; } = new(true);
+
+    public PlayerViewModel Player { get; private set; }
+
+    public BufferStatusViewModel BufferStatus { get; private set; }
+
+    public HistoryManager HistoryManager { get; private set; }
+
+    internal EditorUsageTracker? Usage { get; }
+
+    public ReadOnlyReactivePropertySlim<FrameCacheManager> FrameCacheManager { get; private set; }
+
+    public EditorExtension Extension => SceneEditorExtension.Instance;
+
+    public CoreObject Object => Scene;
+
+    IReactiveProperty<bool> IEditorContext.IsEnabled => IsEnabled;
+
+    public DockHostViewModel DockHost { get; }
+
+    public async ValueTask DisposeAsync()
+    {
+        _logger.LogInformation("Disposing EditViewModel ({SceneId}).", SceneId);
+        Scene scene = Scene;
+        Exception? firstFailure = null;
+
+        void RecordFailure(Exception error)
+        {
+            if (Interlocked.CompareExchange(ref firstFailure, error, null) is not null)
+            {
+                try { _logger.LogWarning(error, "An additional editor cleanup step failed ({SceneId}).", SceneId); }
+                catch { } // Preserve the original disposal failure even if its diagnostic cannot be written.
+            }
+        }
+
+        void Cleanup(Action action)
+        {
+            try { action(); }
+            catch (Exception error) { RecordFailure(error); }
+        }
+
+        async ValueTask CleanupAsync(Func<ValueTask> action)
+        {
+            try { await action(); }
+            catch (Exception error) { RecordFailure(error); }
+        }
+
+        // Block any proxy-invalidation flush already posted to the UI thread from running after this
+        // nulls Scene / disposes FrameCacheManager below.
+        _disposed = true;
+        // Before the sync that holds what is still to be written is let go of with the rest.
+        Cleanup(FlushHtmlCompositions);
+        Cleanup(_autoSaveCancellation.Cancel);
+        Cleanup(DismissMissingMediaNotification);
+        Cleanup(() => EditorService.ReleaseSharedMediaFolderNoticeOwner(this));
+        Cleanup(HasMediaRepairs.Dispose);
+        this.GetRequiredService<GlobalConfiguration>().EditorConfig.PropertyChanged -= OnEditorConfigPropertyChanged;
+        try
+        {
+            if (scene.Uri is not null && !Workspace.IsWorktreeMutationActive)
+            {
+                using IDisposable fileWrite = await Workspace.BeginProjectFileWriteAsync(
+                    CancellationToken.None);
+                SaveState();
+            }
+            else if (scene.Uri is not null)
+            {
+                _logger.LogDebug(
+                    "Skipping the final view-state save during a worktree mutation ({SceneId}).",
+                    SceneId);
+            }
+        }
+        catch (Exception error)
+        {
+            RecordFailure(error);
+        }
+        finally
+        {
+            // A view-state save failure must not strand a retired editor's resources. Attempt
+            // every cleanup step, and report the original error only after ownership is released.
+            Cleanup(() => _editorSelection.Select(null));
+            // Player を破棄する前にイベント購読を外し、Subject 破棄後の OnNext を抑止する。
+            Cleanup(DisposeCommandStateNotifier);
+            Cleanup(DockHost.Dispose);
+            // Retire and cancel UI-initiated element operations before waiting for handler leases.
+            // Awaiting yields the UI thread so cancellation continuations can release those leases.
+            await CleanupAsync(_elementAdder.DisposeAsync);
+            await CleanupAsync(() => Player.DisposeAsync());
+            Cleanup(_services.Dispose);
+            Cleanup(_historyMutationPlaybackGuard.Dispose);
+            Cleanup(_disposables.Dispose);
+            // Renders that captured the fork keep it; the font pickers' copies of its fonts go with the editor.
+            Cleanup(() => Beutl.Controls.ControlFonts.Release(_fonts));
+            Cleanup(IsEnabled.Dispose);
+            Player = null!;
+            BufferStatus = null!;
+
+            // Closing the editor discards every live and redoable owner of unsaved sidecars and
+            // resources, so its scene-scoped temporary directory must not survive the tab.
+            Cleanup(() => UnsavedSceneStorage.Cleanup(scene.Id.Value));
+            Scene = null!;
+            Cleanup(HistoryManager.Clear);
+            Cleanup(() => FrameCacheManager.Value.Dispose());
+            Cleanup(FrameCacheManager.Dispose);
+        }
+
+        if (firstFailure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstFailure).Throw();
+
+        _logger.LogInformation("Disposed EditViewModel ({SceneId}).", SceneId);
+    }
+
+    public T? FindToolTab<T>(Func<T, bool> condition)
+        where T : IToolContext
+    {
+        return DockHost.FindToolTab(condition);
+    }
+
+    public T? FindToolTab<T>()
+        where T : IToolContext
+    {
+        return FindToolTab<T>(_ => true);
+    }
+
+    public bool OpenToolTab(IToolContext item)
+    {
+        return DockHost.OpenToolTab(item);
+    }
+
+    public void CloseToolTab(IToolContext item)
+    {
+        DockHost.CloseToolTab(item);
+    }
+
+    public ValueTask<bool> UndoAsync()
+    {
+        if (_disposed || !IsEnabled.Value) return ValueTask.FromResult(false);
+
+        // During a drag, Undo cancels only the drag, as Escape does.
+        if (HistoryManager.TryCancelGesture())
+            return ValueTask.FromResult(true);
+
+        return ExecuteHistoryMutationAsync(
+            "Undo",
+            "Undoing last command.",
+            "Undo completed.",
+            // Undo() takes back uncommitted edits before the stack, so it can change the scene when CanUndo is false.
+            () => HistoryManager.CanUndo || HistoryManager.HasPendingOperations,
+            HistoryManager.Undo);
+    }
+
+    public ValueTask<bool> RedoAsync()
+    {
+        return ExecuteHistoryMutationAsync(
+            "Redo",
+            "Redoing last undone command.",
+            "Redo completed.",
+            // Redo() takes back uncommitted edits as Undo() does, so it can change the scene when CanRedo is false.
+            () => HistoryManager.CanRedo || HistoryManager.HasPendingOperations,
+            HistoryManager.Redo);
+    }
+
+    internal ValueTask<bool> JumpToHistoryAsync(int index)
+    {
+        return ExecuteHistoryMutationAsync(
+            $"JumpTo({index})",
+            null,
+            null,
+            // A blocked jump still drains pending edits, so pause before that commit.
+            () => HistoryManager.HasPendingOperations || HistoryManager.WouldJumpToMove(index),
+            () => HistoryManager.JumpTo(index));
+    }
+
+    // Resolves the entry inside the guarded change: flushing pending edits first can shift or drop entries.
+    // A cancellation (the user switched editors) leaves this history alone. One that arrives while playback
+    // pauses still lets the guard drain pending edits, but only while paused: whether to pause does not
+    // depend on the token, since a drain without the pause would race a live player.
+    internal ValueTask<bool> JumpToHistoryAsync(HistoryEntry entry, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested) return ValueTask.FromResult(false);
+
+        int IndexOf() => Array.IndexOf(HistoryManager.GetEntriesSnapshot(), entry);
+        return ExecuteHistoryMutationAsync(
+            "JumpTo",
+            null,
+            null,
+            () => HistoryManager.HasPendingOperations
+                  || IndexOf() is var index and >= 0 && HistoryManager.WouldJumpToMove(index),
+            () => !cancellationToken.IsCancellationRequested
+                  && IndexOf() is var index and >= 0 && HistoryManager.JumpTo(index));
+    }
+
+    ValueTask<bool> IHistoryNavigator.JumpToAsync(int index) => JumpToHistoryAsync(index);
+
+    ValueTask<bool> IHistoryNavigator.JumpToAsync(HistoryEntry entry, CancellationToken cancellationToken)
+        => JumpToHistoryAsync(entry, cancellationToken);
+
+    internal ValueTask<TResult> ExecuteGuardedHistoryMutationAsync<TResult>(
+        Func<bool> shouldPause,
+        Func<TResult> mutate,
+        CancellationToken cancellationToken = default)
+    {
+        return _historyMutationPlaybackGuard.RunAsync(
+            Player,
+            () =>
+            {
+                // Closing or suspension can start while the playback guard waits.
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (IsEnabled.Value) HistoryManager.FlushPendingMutations();
+            },
+            shouldPause,
+            mutate,
+            cancellationToken);
+    }
+
+    private async ValueTask<bool> ExecuteHistoryMutationAsync(
+        string operationName,
+        string? startMessage,
+        string? completedMessage,
+        Func<bool> shouldPause,
+        Func<bool> mutate)
+    {
+        if (_disposed || !IsEnabled.Value) return false;
+
+        UsageTelemetry? usage = UsageTelemetry.Current;
+        long epoch = 0;
+        bool collect = usage?.TryGetCollectionEpoch(out epoch) == true;
+        string tool = Usage?.ActiveTool ?? "Editor";
+        try
+        {
+            if (startMessage is not null)
+            {
+                _logger.LogInformation("{Message}", startMessage);
+            }
+
+            bool changed = await ExecuteGuardedHistoryMutationAsync(
+                () => IsEnabled.Value && shouldPause(),
+                () => IsEnabled.Value && mutate());
+            if (changed && collect)
+                usage!.Record("editor.history", tool,
+                    operationName is "Undo" or "Redo" ? operationName : "JumpTo", epoch: epoch);
+            if (changed && completedMessage is not null)
+            {
+                _logger.LogInformation("{Message}", completedMessage);
+            }
+
+            return changed;
+        }
+        catch (ObjectDisposedException ex)
+        {
+            _logger.LogDebug(ex, "{OperationName} skipped because the editor is disposed.", operationName);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "{OperationName} failed.", operationName);
+            this.GetRequiredService<INotificationService>().ShowError(Strings.History,
+                ex is HistoryReplayException ? Strings.History_RestrictedAfterFailure : Strings.History_OperationFailed);
+            return false;
+        }
+    }
+
+    // Serializing an element to find that its file already holds it takes as long as writing it, so a save writes the
+    // elements edited since the last one. The first save writes them all: it also brings their files up to the current
+    // format. So does one that moved files or repaired media, which change what elements save without an operation.
+    // A file that has gone is written again however it went.
+    private Element[] GetElementsToSave(Scene scene, UnsavedSceneStorage.SaveRelocation relocation)
+    {
+        Element[] children = [.. scene.Children];
+        if (_unsavedElements.All || relocation.MovesFiles || HasMediaRepairs.Value) return children;
+
+        var save = new bool[children.Length];
+        Parallel.For(0, children.Length, index =>
+        {
+            Element element = children[index];
+            save[index] = element.Uri is not { } uri || !File.Exists(uri.LocalPath);
+        });
+        return [.. children.Where((element, index) => save[index] || _unsavedElements.Contains(element))];
+    }
+
+    // Workers write the elements while the user can go on editing, which can also stop one from being read. What that
+    // touched is written again in one go on the thread that edits, so the files hold the elements as they are at that
+    // moment. Edits after it belong to the next save.
+    private long StoreElements(Scene scene, Element[] elements)
+    {
+        var unread = new ConcurrentBag<Element>();
+        // These block on the disk, and what the user does meanwhile can need a pool thread.
+        var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount - 1) };
+        Parallel.ForEach(elements, options, element =>
+        {
+            try
+            {
+                CoreSerializer.StoreToUri(element, element.Uri!);
+            }
+            catch (Exception ex) when (ex is not (IOException or UnauthorizedAccessException))
+            {
+                unread.Add(element);
+            }
+        });
+
+        return Dispatcher.UIThread.Invoke(() =>
+        {
+            HashSet<Element> again = [.. unread];
+            Element[] retried = [.. scene.Children.Where(element => again.Contains(element) || _unsavedElements.Contains(element))];
+            // An element edited meanwhile was not among the files checked before the save began.
+            if (!MaySaveOver(retried.Select(element => element.Uri?.LocalPath).OfType<string>()))
+                throw new IOException("Another writer changed the file of an element edited during the save.");
+
+            foreach (Element element in retried)
+                CoreSerializer.StoreToUri(element, element.Uri!);
+
+            _unsavedElements.Clear();
+            return _sceneChangeRevision;
+        });
+    }
+
+    public async ValueTask<bool> SaveAsync()
+    {
+        using IDisposable fileWrite = await Workspace.BeginProjectFileWriteAsync(CancellationToken.None);
+        return await SaveInReservedWorkspaceAsync();
+    }
+
+    // The caller holds either the project-file write lease or a worktree reservation.
+    internal async ValueTask<bool> SaveInReservedWorkspaceAsync()
+    {
+        if (_disposed) return false;
+
+        // The files of the HTML compositions hold the times of their clips, which the scene reads back when it opens.
+        FlushHtmlCompositions();
+
+        using UsageTelemetry.Operation? usage = UsageTelemetry.Current?.Begin("scene.save");
+        Scene scene = Scene;
+        _logger.LogInformation("Saving scene ({SceneId}).", scene.Id.Value);
+        Uri sceneUri = scene.Uri
+            ?? throw new InvalidOperationException("An unsaved scene needs a destination before it can be saved.");
+        UnsavedSceneStorage.SaveRelocation relocation = new(scene, sceneUri);
+        // Moving files makes a save write every element, so what it writes is known before the move.
+        Element[] elements = GetElementsToSave(scene, relocation);
+        // Another writer's change to the files this save replaces is not written over until the user chooses to.
+        if (!MaySaveOver(elements.Select(element => element.Uri?.LocalPath).OfType<string>().Prepend(sceneUri.LocalPath)))
+            return false;
+
+        bool savedAll;
+        long savedRevision;
+        // A failure at any step restores the project, scene, element and resource files this
+        // save replaced, instead of leaving the files written before it on disk.
+        using (StorageWriteTransaction transaction = StorageWriteTransaction.Begin())
+        {
+            try
+            {
+                relocation.Apply();
+                savedAll = elements.Length == scene.Children.Count;
+                _unsavedElements.Clear();
+                long revision = 0;
+                await Task.Run(() => transaction.WriteInBatch(() => revision = StoreElements(scene, elements)));
+                // The scene is stored without SaveReferencedObjects, which would store the children
+                // again, so its fingerprint file is saved, or removed, here too.
+                scene.SaveMediaFingerprintFile();
+                // The scene is the commit record for every child/resource URI. Persist it only
+                // after every referenced file is durable at its new location.
+                CoreSerializer.StoreToUri(scene, sceneUri, CoreSerializationMode.Write);
+                transaction.Commit();
+                savedRevision = revision;
+            }
+            catch
+            {
+                relocation.Rollback();
+                transaction.Rollback();
+                _unsavedElements.AddAll();
+                throw;
+            }
+        }
+
+        relocation.Commit();
+        _savedSceneChangeRevision = savedRevision;
+        // This walk also grows with the scene, and closing the project reports what the saves in between did not.
+        if (savedAll && scene.FindHierarchicalParent<Project>() is { } project)
+            await Task.Run(() => DuplicateIds.Report(project, "save"));
+
+        if (_disposed) return true;
+
+        SaveState(isExplicitUserSave: true);
+        _logger.LogInformation("Scene ({SceneId}) saved successfully.", scene.Id.Value);
+        usage?.Complete();
+
+        HasMediaRepairs.Value = false;
+        CaptureSavedMediaUris();
+        ScheduleMediaFingerprints(force: !_fingerprintsFlushedForSave);
+        _fingerprintsFlushedForSave = false;
+        return true;
+    }
+}

@@ -288,3 +288,294 @@ public sealed partial class EditViewModel : IMediaRepairHost
             return;
 
         INotificationService notifications = this.GetRequiredService<INotificationService>();
+        using var cloningNotice = new CancellationTokenSource();
+        notifications.Show(new Beutl.Services.Notification(
+            Strings.SharedMediaFolder,
+            string.Format(MissingMediaStrings.CloningFolder, name),
+            NotificationType.Information,
+            Expiration: Timeout.InfiniteTimeSpan)
+        {
+            CancellationToken = cloningNotice.Token,
+        });
+        try
+        {
+            if (EditorService.AppServices.GetService<SharedMediaFolderService>() is not { } host)
+            {
+                notifications.ShowError(Strings.SharedMediaFolder,
+                    string.Format(MissingMediaStrings.CloneFailed, name, Strings.HostedGit_CloneFailed));
+                return;
+            }
+
+            SharedMediaCloneResult result = await host.CloneAsync(
+                name, remote, destination, EditorService.ApiApplication, CancellationToken.None);
+            switch (result)
+            {
+                case SharedMediaCloneResult.Cloned:
+                case SharedMediaCloneResult.FoundExisting:
+                    EditorService.ClosePresentSharedMediaFolderNotices();
+                    break;
+                case SharedMediaCloneResult.Canceled:
+                    break;
+                case SharedMediaCloneResult.SignInRequired:
+                    notifications.ShowError(Strings.SharedMediaFolder,
+                        string.Format(MissingMediaStrings.CloneSignInRequired, name));
+                    break;
+                case SharedMediaCloneResult.Failed failed:
+                    notifications.ShowError(Strings.SharedMediaFolder,
+                        string.Format(MissingMediaStrings.CloneFailed, name, failed.Reason));
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not clone shared media folder {Name}.", name);
+            notifications.ShowError(Strings.SharedMediaFolder,
+                string.Format(MissingMediaStrings.CloneFailed, name, ex.Message));
+        }
+        finally
+        {
+            _cloningSharedMediaFolders.Remove(name);
+            cloningNotice.Cancel();
+        }
+    }
+
+    private async Task ChooseDownloadDestinationForFolderAsync(string name, string remote)
+    {
+        if (((IEditorWindowHost)this).FindWindow()?.StorageProvider is not { } storage) return;
+        string? defaultRoot = EditorService.AppServices.GetService<SharedMediaFolderService>()?.Current.DefaultRoot;
+        IStorageFolder? start = null;
+        if (!string.IsNullOrEmpty(defaultRoot) && Directory.Exists(defaultRoot))
+        {
+            try
+            {
+                start = await storage.TryGetFolderFromPathAsync(defaultRoot);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not open the default shared media folder root {Path}.", defaultRoot);
+            }
+        }
+
+        IReadOnlyList<IStorageFolder> folders;
+        try
+        {
+            folders = await storage.OpenFolderPickerAsync(new FolderPickerOpenOptions
+            {
+                Title = string.Format(Strings.SharedMediaFolder_ChooseDownloadParent, name),
+                AllowMultiple = false,
+                SuggestedStartLocation = start,
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not open the folder picker for shared media folder {Name}.", name);
+            return;
+        }
+
+        if (folders.FirstOrDefault()?.TryGetLocalPath() is not { } picked
+            || EditorService.AppServices.GetService<SharedMediaFolderService>() is not { } host)
+        {
+            return;
+        }
+
+        string destination;
+        try
+        {
+            destination = await host.ResolvePickedDestinationAsync(name, remote, picked, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not resolve the download destination for shared media folder {Name}.", name);
+            return;
+        }
+
+        await CloneSharedMediaFolderAsync(name, remote, destination);
+    }
+
+    // The notice belongs to the project and stays when this scene's tab closes, so this runs on a closed editor too: its
+    // window is then the main window, and the project service moves the media of the editors still open.
+    private async Task ChooseSharedMediaFolderAsync(string name)
+    {
+        if (((IEditorWindowHost)this).FindWindow()?.StorageProvider is not { } storage) return;
+        IReadOnlyList<IStorageFolder> folders;
+        try
+        {
+            folders = await storage.OpenFolderPickerAsync(new FolderPickerOpenOptions
+            {
+                Title = MissingMediaStrings.ChooseFolder,
+                AllowMultiple = false,
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not open the folder picker for shared media folder {Name}.", name);
+            return;
+        }
+
+        if (folders.FirstOrDefault()?.TryGetLocalPath() is { } path
+            && EditorService.AppServices.GetService<SharedMediaFolderService>() is { } host)
+        {
+            try
+            {
+                host.SetLocation(name, path);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not move shared media folder {Name} to {Path}.", name, path);
+                return;
+            }
+
+            EditorService.ClosePresentSharedMediaFolderNotices();
+            NotifyMissingMedia();
+        }
+    }
+
+    // The warning outlives a switch to another project, whose tabs must not get a second editor for this scene.
+    private async Task ShowMissingMediaAsync()
+    {
+        if (_disposed || !await EditorService.ShowTabItemAsync(Scene)) return;
+        await OpenMissingMediaAsync();
+    }
+
+    internal void DismissMissingMediaNotification()
+    {
+        _missingMediaNotification?.Cancel();
+        _missingMediaNotification?.Dispose();
+        _missingMediaNotification = null;
+    }
+
+    CancellationToken IMediaRepairHost.RepairCancellationToken => MediaRepairCancellationToken;
+
+    bool IMediaRepairHost.HasMediaRepairs
+    {
+        get => HasMediaRepairs.Value;
+        set => HasMediaRepairs.Value = value;
+    }
+
+    MissingMediaService IMediaRepairHost.MissingMediaDetector => _missingMediaDetector;
+
+    Task<IReadOnlyList<MissingMedia>> IMediaRepairHost.FindMissingMediaAsync(CancellationToken token)
+        => _missingMediaDetector.FindMissingAsync(Scene, _mediaReferences, token);
+
+    IReadOnlyList<MediaReference> IMediaRepairHost.GetMediaReferencesForRepair()
+        => _mediaReferences.GetReferences(includeSharedReferences: true);
+
+    private IFileSource[] GetMediaSources()
+        => [.. _mediaReferences.GetReferences().Select(reference => reference.Value).OfType<IFileSource>()];
+
+    Task IMediaRepairHost.RefreshMissingMediaAsync() => OpenMissingMediaAsync(refresh: true);
+
+    void IMediaRepairHost.DismissMissingMediaNotification() => DismissMissingMediaNotification();
+
+    IDisposable IMediaRepairHost.SuspendEditor() => EditorService.SuspendEditor(this);
+
+    ValueTask<bool> IMediaRepairHost.SaveRepairsAsync() => SaveInReservedWorkspaceAsync();
+
+    void IMediaRepairHost.ScheduleMediaFingerprints(bool finishSaveSnapshot)
+        => ScheduleMediaFingerprints(finishSaveSnapshot: finishSaveSnapshot);
+
+    void IMediaRepairHost.ReloadBundledFonts()
+        => _bundledFonts.LoadProjectFonts(Scene.FindHierarchicalParent<Project>() ?? new Project { Uri = Scene.Uri });
+
+    void IMediaRepairHost.ClearRenderCaches()
+    {
+        Renderer.Value.ClearAllCaches();
+        FrameCacheManager.Value.Clear();
+        Player.QueuePreviewRender();
+    }
+
+    internal void OnProjectAssetsRelinked(IEnumerable<CoreObject> savedDocuments)
+    {
+        if (_disposed) return;
+        ((IMediaRepairHost)this).ClearRenderCaches();
+        // A saved document can include other changed sources. Separately stored
+        // documents keep their previous media baseline until they are saved.
+        foreach (CoreObject document in savedDocuments)
+        {
+            CoreSerializer.Visit(document, visit =>
+            {
+                if (visit.Parent != null && visit.Value is CoreObject { Uri: not null })
+                    return CoreSerializationVisitAction.SkipChildren;
+                if (MissingMediaService.GetUri(visit.Value) is { IsFile: true } uri)
+                    _savedMediaUris.Add(uri.AbsoluteUri);
+                return CoreSerializationVisitAction.Continue;
+            });
+        }
+        ScheduleMediaFingerprints(force: true);
+        NotifyMissingMedia();
+    }
+
+    internal async Task OpenMissingMediaAsync(bool refresh = false)
+    {
+        if (_disposed || _openingMissingMedia) return;
+        var existing = FindToolTab<MissingMediaViewModel>();
+        if (existing != null && !refresh)
+        {
+            EditorService.ActivateTabItem(Scene);
+            OpenToolTab(existing);
+            return;
+        }
+        if (existing?.IsBusy.Value == true) return;
+        CancellationToken cancellationToken = existing?.CancellationToken ?? MediaRepairCancellationToken;
+        _openingMissingMedia = true;
+        existing?.SetBusy(true);
+        try
+        {
+            using var suspension = EditorService.SuspendEditor(this);
+            await Player.Pause();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_disposed) return;
+            foreach (IFileSource source in GetMediaSources())
+            {
+                if (source is MediaSource media) media.InvalidateResourceCache();
+                else if (source is ModelSource { MeshCount: 0 })
+                {
+                    try
+                    {
+                        Uri uri = source.Uri;
+                        var loaded = await Task.Run(() =>
+                        {
+                            var model = new ModelSource(); model.ReadFrom(uri); return model;
+                        }, cancellationToken);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (_disposed) return;
+                        using (HistoryManager.SuppressRecording())
+                            ResourceRelocationService.RelinkFileSource(source, uri, loaded);
+                        _unsavedElements.AddAll();
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
+                    {
+                        _logger.LogWarning(ex, "Could not reload restored model {Uri}.", source.Uri);
+                    }
+                }
+            }
+            ScheduleMediaFingerprints();
+            Renderer.Value.ClearAllCaches();
+            FrameCacheManager.Value.Clear();
+            Player.QueuePreviewRender();
+
+            var missing = await _missingMediaDetector.FindMissingAsync(Scene, _mediaReferences, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (existing != null) existing.RefreshRows(missing);
+            else
+            {
+                existing = new MissingMediaViewModel(this, missing);
+                if (!OpenToolTab(existing))
+                {
+                    existing.Dispose();
+                    return;
+                }
+            }
+            EditorService.ActivateTabItem(Scene);
+            OpenToolTab(existing);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            _openingMissingMedia = false;
+            existing?.SetBusy(false);
+        }
+    }
+}

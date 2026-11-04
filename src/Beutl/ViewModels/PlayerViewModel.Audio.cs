@@ -234,3 +234,239 @@ public partial class PlayerViewModel
                 return ((AudioBuffer?)null, MediaTime.Zero);
 
             MediaTime sceneEnd = GetPlaybackEnd(scene);
+            SceneComposer composer = EditViewModel.Composer.Value;
+            AudioBuffer? audio = composer.ComposePlayback(new TimeRange(time, s_second), sceneEnd, generation);
+            if (audio is not null)
+                SilenceTailBeyondSceneEnd(audio, time, sceneEnd);
+
+            return (audio, sceneEnd);
+        });
+    }
+
+    private (AudioBuffer? Audio, MediaTime SceneEnd) FillPlaybackAudio(
+        MediaTime time, Scene scene, MediaTime startTime, int channels, int generation,
+        CancellationToken playbackToken, LoopPlayback? loop)
+    {
+        if (loop == null) return FillAudioData(time, scene, generation, playbackToken);
+
+        // Plan cuts on the audio worker. A selection read must never dispatch to the UI from
+        // the compose thread, which the UI can be waiting to drain during Pause.
+        AudioBuffer buffer = loop.ComposeAudio(time - startTime, channels, (range, passEnd) =>
+            ComposeThread.Dispatcher.Invoke(() =>
+            {
+                if (_isPausing || playbackToken.IsCancellationRequested || !_sessionGuard.Owns(generation))
+                    return null;
+
+                return ComposeLoopAudio(EditViewModel.Composer.Value, range, passEnd,
+                    scene.Start.Value + scene.Duration.Value, generation);
+            }));
+        return (buffer, loop.EndTime is { } end ? startTime + end : MediaTime.MaxValue);
+    }
+
+    // Each pass plays like a scene that ends at the pass end, so the fixed latency is compensated
+    // at its start and the delayed samples drain before the wrap.
+    internal static AudioBuffer? ComposeLoopAudio(
+        SceneComposer composer, TimeRange range, MediaTime passEnd, MediaTime sceneEnd, int generation)
+    {
+        AudioBuffer? audio = composer.ComposePlayback(range, passEnd, generation, LoopPlayback.BufferDuration);
+        if (audio != null)
+            SilenceTailBeyondSceneEnd(audio, range.Start, sceneEnd);
+        return audio;
+    }
+
+    // Scene.Start + Duration を超えた末尾サンプルをゼロ埋めする。
+    // 編集中に Duration が縮んでバッファ全体が範囲外になるケースもありうる。
+    internal static void SilenceTailBeyondSceneEnd(
+        AudioBuffer audio, MediaTime bufferStart, MediaTime sceneEndTime)
+    {
+        if (sceneEndTime <= bufferStart)
+        {
+            audio.Clear();
+            return;
+        }
+
+        MediaTime bufferEnd = bufferStart + MediaTime.FromSeconds(audio.SampleCount / (double)audio.SampleRate);
+        if (bufferEnd <= sceneEndTime) return;
+
+        double keepSeconds = (sceneEndTime - bufferStart).ToSeconds();
+        int keepSamples = (int)Math.Ceiling(keepSeconds * audio.SampleRate);
+        keepSamples = Math.Clamp(keepSamples, 0, audio.SampleCount);
+
+        for (int channel = 0; channel < audio.ChannelCount; channel++)
+        {
+            audio.GetChannelData(channel)[keepSamples..].Clear();
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private async Task PlayWithXA2(XAudioContext audioContext, AudioChannelLayout projectLayout,
+        bool useMultichannelBackend, Scene scene,
+        AudioPlaybackClock clock, MediaTime startTime, int sampleRate, int generation, CancellationToken playbackToken,
+        LoopPlayback? loop)
+    {
+        playbackToken.ThrowIfCancellationRequested();
+        using var sink = new XAudio2AudioSink(audioContext, projectLayout, useMultichannelBackend);
+        AudioSinkRefillLoop refill = CreateRefillLoop(sink, scene, clock, startTime, sampleRate, projectLayout.ChannelCount,
+            generation, playbackToken, loop,
+            () => _logger.LogWarning(
+                "XAudio2 backend did not advance SamplesPlayed within the startup deadline; falling back to wall-clock timing."));
+        // XAudio2 can stop the voice from any thread, so cancellation silences it at once
+        // instead of waiting for a synchronous buffer composition to return.
+        await RunAudioPlaybackWithImmediateStopAsync(playbackToken, sink.Stop, () => refill.RunAsync(playbackToken))
+            .ConfigureAwait(false);
+    }
+
+    private AudioSinkRefillLoop CreateRefillLoop(IAudioSink sink, Scene scene, AudioPlaybackClock clock,
+        MediaTime startTime, int sampleRate, int channels, int generation, CancellationToken playbackToken,
+        LoopPlayback? loop, Action onStartupStalled)
+    {
+        return new AudioSinkRefillLoop
+        {
+            Sink = sink,
+            Clock = clock,
+            StartTime = startTime,
+            SampleRate = sampleRate,
+            BufferDuration = loop == null ? s_second : LoopPlayback.BufferDuration,
+            RefillInterval = loop == null ? AudioSinkRefillLoop.PollInterval : LoopPlayback.PollInterval,
+            Compose = time => FillPlaybackAudio(time, scene, startTime, channels, generation, playbackToken, loop),
+            Publish = (audio, bufferStartTime) =>
+                _sessionGuard.TryApply(generation, () => PublishPlaybackAudio(audio, bufferStartTime, startTime, loop)),
+            IsPlaying = () => IsPlaying.Value,
+            OnStartupStalled = onStartupStalled,
+            OnStalled = loop is null ? null : loop.FinishStalledAudio,
+        };
+    }
+
+    internal static async Task RunAudioPlaybackWithImmediateStopAsync(
+        CancellationToken token, Action stop, Func<Task> playback)
+    {
+        using CancellationTokenRegistration stopPlayback = token.Register(stop);
+        await playback().ConfigureAwait(false);
+    }
+
+    [SupportedOSPlatform("macos")]
+    private async Task PlayWithAVSampleBufferRenderer(AVSampleBufferAudioRenderer renderer, Scene scene,
+        AudioPlaybackClock clock, MediaTime startTime, int sampleRate, int channels, int generation,
+        CancellationToken playbackToken, LoopPlayback? loop)
+    {
+        MediaTime bufferDuration = loop == null ? s_second : LoopPlayback.BufferDuration;
+        TimeSpan refillInterval = loop == null ? AudioSinkRefillLoop.PollInterval : LoopPlayback.PollInterval;
+        long bufferSamples = bufferDuration.ToSamples(sampleRate, MidpointRounding.AwayFromZero);
+        MediaTime cur = startTime;
+        MediaTime sceneEndTime = default;
+        long nextSample = 0;
+        bool hasAudio = false;
+        bool audioClockValid = false;
+        bool started = false;
+
+        bool IsActive() => IsPlaying.Value && !playbackToken.IsCancellationRequested && _sessionGuard.Owns(generation);
+
+        void CheckPlayback()
+        {
+            if (!IsActive()) throw new OperationCanceledException(playbackToken);
+        }
+
+        void AnchorClock()
+        {
+            if (hasAudio && audioClockValid)
+                clock.Anchor(startTime + MediaTime.FromSeconds(renderer.PositionSeconds));
+        }
+
+        async Task FillAndQueue()
+        {
+            CheckPlayback();
+            MediaTime bufferStartTime = cur;
+            var bufferData = FillPlaybackAudio(cur, scene, startTime, channels, generation, playbackToken, loop);
+            sceneEndTime = bufferData.SceneEnd;
+            using AudioBuffer? audio = bufferData.Audio;
+            CheckPlayback();
+
+            if (audio is { SampleCount: > 0 })
+            {
+                long deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 2;
+                // Composition runs outside the renderer's gate, so cancellation can stop native
+                // playback immediately even if the compose dispatcher is blocked.
+                while (!renderer.TryEnqueue(audio, nextSample))
+                {
+                    CheckPlayback();
+                    if (!started && Stopwatch.GetTimestamp() >= deadline)
+                        throw new AVSampleBufferAudioRendererException("The renderer was not ready within the startup deadline.");
+                    await Task.Delay(10, playbackToken).ConfigureAwait(false);
+                }
+
+                nextSample += audio.SampleCount;
+                hasAudio = true;
+                _sessionGuard.TryApply(generation, () => PublishPlaybackAudio(audio, bufferStartTime, startTime, loop));
+            }
+            else
+            {
+                nextSample += bufferSamples;
+            }
+            cur += bufferDuration;
+        }
+
+        async Task PlaybackLoop()
+        {
+            await FillAndQueue().ConfigureAwait(false);
+            // Do not wait for a second buffer at rate 0 if the renderer is already backpressuring.
+            if (cur < sceneEndTime && renderer.IsReadyForMoreMediaData)
+                await FillAndQueue().ConfigureAwait(false);
+
+            CheckPlayback();
+            renderer.Play();
+            started = true;
+            audioClockValid = await AudioSinkRefillLoop.WaitForFirstSampleAsync(
+                () => renderer.PositionSeconds > 0, hasAudio, playbackToken).ConfigureAwait(false);
+            CheckPlayback();
+            if (hasAudio && !audioClockValid)
+                throw new AVSampleBufferAudioRendererException("The timebase did not advance within the startup deadline.");
+            AnchorClock();
+            clock.SignalStarted();
+
+            while (IsActive() && cur < sceneEndTime)
+            {
+                // Keep at most two buffers ahead of the native playhead.
+                if (nextSample - renderer.PositionSeconds * sampleRate <= bufferSamples
+                    && renderer.IsReadyForMoreMediaData)
+                {
+                    await FillAndQueue().ConfigureAwait(false);
+                }
+                AnchorClock();
+                await Task.Delay(refillInterval, playbackToken).ConfigureAwait(false);
+            }
+
+            // The final chunk is silence-padded at the scene boundary, just like OpenAL's buffers.
+            while (IsActive() && hasAudio && renderer.PositionSeconds < (double)nextSample / sampleRate)
+            {
+                AnchorClock();
+                await Task.Delay(refillInterval, playbackToken).ConfigureAwait(false);
+            }
+        }
+
+        try
+        {
+            await RunAudioPlaybackWithImmediateStopAsync(playbackToken, renderer.Stop, PlaybackLoop)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            renderer.Stop();
+        }
+    }
+
+    private async Task PlayWithOpenAL(AudioContext audioContext, AudioChannelLayout projectLayout, Scene scene,
+        AudioPlaybackClock clock, MediaTime startTime, int sampleRate, int generation, CancellationToken playbackToken,
+        LoopPlayback? loop)
+    {
+        playbackToken.ThrowIfCancellationRequested();
+        using var sink = new OpenALAudioSink(audioContext, projectLayout);
+        AudioSinkRefillLoop refill = CreateRefillLoop(sink, scene, clock, startTime, sampleRate, projectLayout.ChannelCount,
+            generation, playbackToken, loop,
+            () => _logger.LogWarning(
+                "OpenAL backend did not advance SampleOffset within the startup deadline; falling back to wall-clock timing."));
+        await refill.RunAsync(playbackToken).ConfigureAwait(false);
+    }
+}

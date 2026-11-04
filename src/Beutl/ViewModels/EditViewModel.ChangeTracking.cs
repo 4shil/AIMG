@@ -272,3 +272,278 @@ public partial class EditViewModel
         }
 
         if (MediaReferencesChanged())
+        {
+            ScheduleMediaFingerprints();
+            NotifyMissingMedia();
+        }
+        // 影響を受けるタイムレンジを取得
+        List<TimeRange> affectedRanges = GetAffectedTimeRanges(list, out List<TimeRange> followerRanges);
+
+        if (affectedRanges.Count > 0)
+        {
+            // The queued preview must neither read the old frame nor lose its new one to a late invalidation.
+            Rational rate = Player.GetFrameRate();
+            FrameCacheManager.Value.DeleteAndUpdateBlocks(affectedRanges
+                .Select(item => FrameCacheRanges.ToFrameRange(item, rate)));
+
+            // The edit asks for a render only where the edited element itself shows.
+            if (Player.IsEditAffectingPreview(followerRanges))
+                Player.QueuePreviewRender();
+        }
+
+        long changeRevision = ++_sceneChangeRevision;
+        if (!IsAutoSaveSuppressedForTesting)
+        {
+            AutoSave(list, changeRevision);
+        }
+    }
+
+    private void AutoSave(IList<ChangeOperation> list, long changeRevision)
+    {
+        // The session is busy from the moment the edit queues the save, through the wait for the project's files,
+        // until the save has finished or failed.
+        IDisposable activity = Workspace.Activity.Begin(SessionActivityKind.AutoSave);
+        try
+        {
+            Dispatcher.UIThread.InvokeAsync(() => AutoSaveAsync(list, changeRevision, activity));
+        }
+        catch
+        {
+            activity.Dispose();
+            throw;
+        }
+    }
+
+    private async Task AutoSaveAsync(IList<ChangeOperation> list, long changeRevision, IDisposable activity)
+    {
+        using (activity)
+        {
+            try
+            {
+                using IDisposable fileWrite =
+                    await Workspace.BeginProjectFileWriteAsync(
+                        _autoSaveCancellation.Token);
+                if (_disposed)
+                {
+                    return;
+                }
+
+                list = [.. list, .. ReadAddedHtmlCompositions()];
+                // Another writer's change to these files waits for the user; the edits stay unsaved meanwhile.
+                IReadOnlyList<string> files = AutoSaveService.FilesToWrite(list);
+                if (!MaySaveOver(files))
+                    return;
+
+                _autoSaveFailed = false;
+                var savedMediaUris = CollectMediaUris();
+                var savedFingerprints = new Dictionary<string, MediaFileFingerprint>(Scene.MediaFingerprints);
+                await _autoSaveService.AutoSaveAsync(list, _autoSaveCancellation.Token);
+                if (_disposed) return;
+                if (!_autoSaveFailed)
+                {
+                    // A failed batch can leave older changes on disk until the next full save.
+                    if (_savedSceneChangeRevision == changeRevision - 1)
+                        _savedSceneChangeRevision = changeRevision;
+                    CaptureSavedMediaUris(savedMediaUris, savedFingerprints);
+                    ScheduleMediaFingerprints();
+                    SaveState();
+                }
+            }
+            catch (OperationCanceledException)
+                when (_autoSaveCancellation.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "An exception occurred while auto-saving the editor state.");
+            }
+        }
+    }
+
+    private List<TimeRange> GetAffectedTimeRanges(IList<ChangeOperation> list, out List<TimeRange> followerRanges)
+    {
+        followerRanges = WithTransitions(
+            _propertyReferences.GetAffectedElements(list).Select(element => element.Range));
+        return [.. WithTransitions(list.SelectMany(GetAffectedTimeRangesFromOperation)).Union(followerRanges)];
+    }
+
+    private List<TimeRange> WithTransitions(IEnumerable<TimeRange> source)
+    {
+        List<TimeRange> ranges = [.. source.Where(range => !range.IsEmpty).Distinct()];
+        // A clip boundary transition draws its elements past their own ranges, so the frames it plays over
+        // change along with either element.
+        ranges.AddRange(ElementTransitions.GetRegionsNear(Scene, ranges));
+
+        return ranges;
+    }
+
+    private IEnumerable<TimeRange> GetAffectedTimeRangesFromOperation(ChangeOperation operation)
+    {
+        if (operation is IUpdatePropertyValueOperation updateOp)
+        {
+            TimeRange? range = GetAffectedTimeRangeFromUpdateOperation(updateOp);
+            if (range.HasValue)
+            {
+                yield return range.Value;
+            }
+
+            yield break;
+        }
+
+        if (operation is ICollectionChangeOperation collectionOp)
+        {
+            if (IsMarkerListChange(collectionOp))
+            {
+                if (((Scene)collectionOp.Object).TimingAffectsRender)
+                {
+                    yield return InputRange();
+                }
+
+                yield break;
+            }
+
+            if (IsInputListChange(collectionOp)
+                || FindSceneInputFromObject(collectionOp.Object) is not null
+                || collectionOp.Items.Any(item => item is CoreObject coreObj && FindSceneInputFromObject(coreObj) is not null))
+            {
+                yield return InputRange();
+                yield break;
+            }
+
+            Element? element = FindElementFromObject(collectionOp.Object);
+            if (element != null)
+            {
+                yield return element.Range;
+            }
+
+            foreach (Element? item in collectionOp.Items
+                         .Select(i => i is CoreObject coreObj ? FindElementFromObject(coreObj) : null)
+                         .Where(i => i != null))
+            {
+                yield return item!.Range;
+            }
+        }
+    }
+
+    // An input, or a marker that an expression reads, can change every element, also one past the end of the scene.
+    private TimeRange InputRange()
+        => Scene.Children.Aggregate(
+            new TimeRange(Scene.Start.Value, Scene.Duration.Value), (range, element) => range.Union(element.Range));
+
+    private static bool IsMarkerListChange(ICollectionChangeOperation operation)
+        => operation.Object is Scene
+           && PropertyPathHelper.GetPropertyNameFromPath(operation.PropertyPath) == nameof(Scene.Markers);
+
+    private static bool IsInputListChange(ICollectionChangeOperation operation)
+        => operation.Object is Scene
+           && PropertyPathHelper.GetPropertyNameFromPath(operation.PropertyPath) == nameof(Scene.Inputs);
+
+    private static SceneInput? FindSceneInputFromObject(object obj)
+        => (obj as IHierarchical)?.EnumerateAncestors<SceneInput>().FirstOrDefault();
+
+    private TimeRange? GetAffectedTimeRangeFromUpdateOperation(IUpdatePropertyValueOperation updateOp)
+    {
+        CoreObject obj = updateOp.Object;
+        string propertyPath = updateOp.PropertyPath;
+
+        // The beat grid draws nothing either, unless an expression reads it with Beat(n).
+        if (obj is Scene scene)
+        {
+            string sceneProperty = PropertyPathHelper.GetPropertyNameFromPath(propertyPath);
+            return sceneProperty is nameof(Scene.Bpm) or nameof(Scene.BeatOffset) && scene.TimingAffectsRender
+                ? InputRange()
+                : null;
+        }
+
+        // Markers draw nothing, unless an expression reads them: then a marker's time or name can move any frame.
+        if (obj is SceneMarker marker)
+        {
+            string markerProperty = PropertyPathHelper.GetPropertyNameFromPath(propertyPath);
+            return markerProperty is nameof(Marker.Time) or nameof(CoreObject.Name)
+                   && marker.FindHierarchicalParent<Scene>()?.TimingAffectsRender == true
+                ? InputRange()
+                : null;
+        }
+
+        if (obj is SceneInput input)
+        {
+            return PropertyPathHelper.GetPropertyNameFromPath(propertyPath) == nameof(CoreObject.Name)
+                ? null
+                : InputRange();
+        }
+
+        if (obj is Element element)
+        {
+            string propertyName = PropertyPathHelper.GetPropertyNameFromPath(propertyPath);
+            if (propertyName == nameof(Element.Start) || propertyName == nameof(Element.Length))
+            {
+                TimeRange currentRange = element.Range;
+
+                if (updateOp.OldValue is MediaTime oldTime)
+                {
+                    TimeRange oldRange = propertyName == nameof(Element.Start)
+                        ? currentRange.WithStart(oldTime)
+                        : currentRange.WithDuration(oldTime);
+                    return currentRange.Union(oldRange);
+                }
+
+                return currentRange;
+            }
+
+            return element.Range;
+        }
+
+        // Video-mute, solo, and audio-mute can all change graphics output (audio-mute
+        // via audio-driven visualizers); only lock is editor-only and cache-neutral.
+        if (obj is TimelineLayer layer)
+        {
+            string propertyName = PropertyPathHelper.GetPropertyNameFromPath(propertyPath);
+            // ZIndex is absent because a layer's ZIndex only changes in
+            // LayerMoveService.ApplyMove, whose Element.ZIndex writes already
+            // invalidate the same frame ranges via the Element branch above.
+            bool affectsGraphics = propertyName is nameof(TimelineLayer.IsVideoMuted)
+                or nameof(TimelineLayer.IsSolo)
+                or nameof(TimelineLayer.IsAudioMuted);
+            if (!affectsGraphics) return null;
+
+            // Solo re-filters every layer; video/audio-mute only affect their own zIndex.
+            bool soloChanged = propertyName == nameof(TimelineLayer.IsSolo);
+            TimeRange? union = null;
+            foreach (Element el in Scene.Children)
+            {
+                if (!soloChanged && el.ZIndex.Value != layer.ZIndex.Value) continue;
+                union = union is { } u ? u.Union(el.Range) : el.Range;
+            }
+
+            return union;
+        }
+
+        Element? parentElement = FindElementFromObject(obj);
+        if (parentElement != null)
+        {
+            return parentElement.Range;
+        }
+
+        if (FindSceneInputFromObject(obj) is not null)
+        {
+            return InputRange();
+        }
+
+        return null;
+    }
+
+    private static Element? FindElementFromObject(CoreObject obj)
+    {
+        if (obj is Element element)
+        {
+            return element;
+        }
+
+        if (obj is IHierarchical hierarchical)
+        {
+            return hierarchical.EnumerateAncestors<Element>().FirstOrDefault();
+        }
+
+        return null;
+    }
+}

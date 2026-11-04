@@ -188,3 +188,194 @@ public sealed partial class MainViewModel : BasePageViewModel
 
     public ChatToMotionViewModel ChatToMotion { get; }
 
+    // Exposed so views bound to this composition root (MainView, MacWindow) can read the
+    // injected singletons via their DataContext.
+    internal ProjectService ProjectService => _projectService;
+
+    // A hosted repository deleted through one project list of this window, so the others stop listing it: each
+    // lists the repositories it fetched itself.
+    internal event Action<RecentProjectsFeed, Guid>? HostedRepositoryDeleted;
+
+    internal void PublishHostedRepositoryDeleted(RecentProjectsFeed sender, Guid repositoryId)
+        => HostedRepositoryDeleted?.Invoke(sender, repositoryId);
+
+    internal EditorService EditorService => _editorService;
+
+    // The version control of the window's projects.
+    internal VersionControlCoordinators VersionControl => _versionControl;
+
+    // beutl-docs' screenshot tool reads this by reflection (tools/screenshots/Scenarios.cs).
+    internal VersionControlCoordinator VersionControlCoordinator => _versionControl.Current;
+
+    internal RepositoryCloneWorkflow RepositoryClone { get; }
+
+    internal ExtensionProvider ExtensionProvider => _app.ExtensionProvider;
+
+    internal AgentHostEndpoint AgentHostEndpoint => _agentHostEndpoint;
+
+    internal BeutlAgentWorkspaceHost AgentWorkspaceHost => _agentWorkspaceHost;
+
+    internal ProjectDiskDeletion ProjectDiskDeletion { get; }
+
+    internal ProjectDiskRename ProjectDiskRename { get; }
+
+    internal SceneDiskRename SceneDiskRename { get; }
+
+    internal Task RenameCurrentProjectAsync() => RenameCurrentProjectAsync(_editorService);
+
+    // dialogHost is the window the rename was asked for in.
+    internal async Task RenameCurrentProjectAsync(Beutl.Editor.Components.Helpers.IEditorWindowHost dialogHost)
+    {
+        if (_projectService.CurrentProject.Value is { Uri.IsFile: true } project)
+            await ProjectDiskRename.RenameAsync(project.Uri.LocalPath, dialogHost);
+    }
+
+    internal async Task RenameSceneTabAsync(EditorTabItem? item)
+    {
+        if (item?.Context.Value?.Object is ProjectSystem.Scene scene)
+            await SceneDiskRename.RenameAsync(_projectService.CurrentProject.Value, scene);
+    }
+
+    // shownTab is the scene of the window the export was asked for in, whose frame becomes the project's picture. It is the
+    // scene of the main window when none is given.
+    internal async Task<ExportResult> ExportProjectAsync(
+        Project project,
+        string outputPath,
+        IProgress<(string Message, double Progress)>? progress = null,
+        CancellationToken cancellationToken = default,
+        IReadOnlyReactiveProperty<EditorTabItem?>? shownTab = null)
+    {
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            return await Dispatcher.UIThread.InvokeAsync(
+                () => ExportProjectAsync(project, outputPath, progress, cancellationToken, shownTab));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        // The transition is held only while the export sets up, so the user can switch to another loaded project
+        // during the copy. The guards taken meanwhile keep this project's files, editors and model stable until the
+        // copy ends: a close of the project waits for the package export, and a worktree mutation is refused.
+        var guards = new Stack<IDisposable>();
+        Media.FontManager? fonts = null;
+        ExportResult result;
+        try
+        {
+            await _projectService.RunExclusiveOfTransitionsAsync(async () =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                // The native picker may have stayed open while another operation changed projects.
+                if (!ReferenceEquals(_projectService.CurrentProject.Value, project))
+                    return;
+
+                // The export holds and suspends only this project's files and editors.
+                EditorWorkspace workspace = _editorService.WorkspaceFor(project);
+                guards.Push(workspace.BeginPackageExport());
+                guards.Push(workspace.BeginObservedOutputOperation());
+                EditViewModel[] editors = [.. workspace.TabItems.Select(tab => tab.Context.Value).OfType<EditViewModel>()];
+
+                // The frame on screen, unless it is playing, goes into the package as the project's picture, for a
+                // template made from it.
+                EditViewModel? shown =
+                    (shownTab ?? _editorService.SelectedTabItem).Value?.Context.Value
+                        is EditViewModel { Player.IsPlaybackActive: false } selected
+                    && editors.Contains(selected)
+                        ? selected
+                        : null;
+
+                // Suspended before anything is awaited, so no edit lands between the request and the copy.
+                guards.Push(workspace.SuspendEditors());
+                if (shown is not null && project.Uri is { IsFile: true } projectUri)
+                    await ProjectThumbnailService.CaptureAndSaveAsync(
+                        shown, projectUri.LocalPath, _projectService.Sessions.Ledger, cancellationToken);
+
+                guards.Push(await workspace.BeginProjectFileWriteAsync(cancellationToken));
+                foreach (EditViewModel editor in editors)
+                {
+                    editor.HistoryManager.FlushPendingMutations();
+                    editor.HistoryManager.Commit();
+                    // And each scene's layout as it is now. The layout is extra in a package, so the export goes on
+                    // without it.
+                    try
+                    {
+                        editor.SaveViewState();
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        _logger.LogWarning(ex, "Failed to save the dock layout of a scene for the package.");
+                    }
+                }
+
+                if (!await _editorService.SaveProjectFilesAsync(project, cancellationToken))
+                    throw new IOException(MessageStrings.FileSaveException);
+
+                fonts = _projectService.GetFonts(project);
+            }, cancellationToken);
+
+            result = fonts is null
+                ? new ExportResult(false, [])
+                : await ProjectPackageService.Current.ExportAsync(project, fonts, AppServices.GetRequiredService<DecoderRegistry>(), outputPath, progress, cancellationToken);
+        }
+        catch (Exception failure)
+        {
+            ReleaseExportGuards(guards, failure, _logger);
+            throw;
+        }
+
+        ReleaseExportGuards(guards, null, _logger);
+        return result;
+    }
+
+    // Releases every guard, last taken first, even when one fails, so a failed release never keeps the package-export
+    // guard held and a close of the project waiting for it. The failures are logged when the export already failed,
+    // so its own exception reaches the caller, and thrown together otherwise.
+    internal static void ReleaseExportGuards(Stack<IDisposable> guards, Exception? exportFailure, ILogger logger)
+    {
+        List<Exception>? failures = null;
+        while (guards.TryPop(out IDisposable? guard))
+        {
+            try
+            {
+                guard.Dispose();
+            }
+            catch (Exception ex)
+            {
+                (failures ??= []).Add(ex);
+            }
+        }
+
+        if (failures is null)
+            return;
+
+        if (exportFailure is null)
+            throw new AggregateException(failures);
+
+        foreach (Exception failure in failures)
+            logger.LogError(failure, "Failed to release a guard of a package export that had failed.");
+    }
+
+    public IReadOnlyReactiveProperty<bool> IsProjectOpened { get; }
+
+    public ReadOnlyObservableCollection<ToolTabExtension> ToolTabExtensions => _app.ToolTabExtensions;
+
+    public ReadOnlyObservableCollection<EditorExtension> EditorExtensions => _app.EditorExtensions;
+
+    public ReadOnlyObservableCollection<ToolWindowExtension> ToolWindowExtensions => _app.ToolWindowExtensions;
+
+    public ContextCommandManager ContextCommandManager => _app.ContextCommandManager;
+
+    internal bool TryBeginStartupNotices() => _app.TryBeginStartupNotices();
+
+    internal SettingsSyncService? SettingsSync => _app.SettingsSync;
+
+    internal ToolWindowLauncher ToolWindows => _app.ToolWindows;
+
+    public SettingsDialogViewModel CreateSettingsDialog()
+    {
+        return new SettingsDialogViewModel(Services,
+            _beutlClients,
+            ExtensionProvider,
+            VersionControl.RequestIdentityAsync,
+            _agentWorkspaceHost.RefreshProviders,
+            _editorService);
+    }
+}

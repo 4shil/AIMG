@@ -340,3 +340,345 @@ public class EditorHostViewModel
         session.MayCloseWithoutSaving = hasSnapshot
             ? await versionControl!.AskToCloseWithoutSnapshotAsync(session)
             : await AskToCloseWithoutSavingAsync(session);
+        return session.MayCloseWithoutSaving;
+    }
+
+    private async Task DisposeTabsAsync(IEnumerable<EditorTabItem> items)
+    {
+        foreach (EditorTabItem item in items)
+        {
+            // Capture FilePath before DisposeAsync nulls out the underlying context.
+            string? filePath = item.FilePath.Value;
+            try
+            {
+                await item.DisposeAsync();
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to dispose editor tab item. FilePath={FilePath}", filePath);
+            }
+        }
+    }
+
+    private sealed record ClosedProjectSelection(CoreObject? SelectedObject);
+
+    internal sealed record ProjectLifecycleProgress(string Title, string Message);
+
+    private Task RestoreAfterAbortedCloseAsync(
+        Project project,
+        CoreObject? selectedObject,
+        bool projectClosed)
+    {
+        if (projectClosed || !ReferenceEquals(_projectService.CurrentProject.Value, project)
+            || ReferenceEquals(_subscribedProject, project))
+        {
+            return Task.CompletedTask;
+        }
+
+        return QueueOperationAsync(async () =>
+        {
+            // A save veto leaves the original tabs published. Only rebuild tabs that were torn down.
+            await DispatchAsync(() => OnProjectChangedAsync(project, null, saveChanges: false));
+            if (selectedObject is ProjectItem selectedItem && project.Items.Contains(selectedItem))
+            {
+                await DispatchAsync(() =>
+                {
+                    _editorService.ActivateTabItem(selectedItem);
+                    return Task.CompletedTask;
+                });
+            }
+        });
+    }
+
+    private static async Task DispatchAsync(Func<Task> action)
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            await action();
+        }
+        else
+        {
+            await Dispatcher.UIThread.InvokeAsync(action);
+        }
+    }
+
+    public IReactiveProperty<EditorTabItem?> SelectedTabItem => _editorService.SelectedTabItem;
+
+    // adoptTabsAside takes the editors of @new opened while it was loaded in the background, which join its tabs.
+    private async Task OnProjectChangedAsync(
+        Project? @new, Project? old, bool saveChanges, ProjectService.ProjectCloseContext? closeContext = null,
+        bool adoptTabsAside = false)
+    {
+        var oldItems = _editorService.TabItems.ToArray();
+        if (saveChanges && !await _editorService.SaveSceneEditorsBeforeCloseAsync(oldItems)
+            && !await MayCloseWithoutSavingAsync(closeContext))
+        {
+            throw new ProjectCloseAbortedException(MessageStrings.FileSaveException);
+        }
+
+        // Taken only now, so a switch that the save above stops leaves them aside for the next time.
+        EditorTabItem[] adopted = adoptTabsAside
+                                  && @new is not null
+                                  && _editorService.TryTakeInactiveTabs(@new, out EditorService.InactiveTabSet? aside)
+            ? aside.Items
+            : [];
+        var stale = new List<EditorTabItem>();
+        try
+        {
+            try
+            {
+                _editorService.SelectedTabItem.Value = null;
+                _editorService.TabItems.Clear();
+
+                if (old != null)
+                {
+                    UnsubscribeFromProject(old);
+                }
+
+                if (@new != null)
+                {
+                    SubscribeToProject(@new);
+                    // First, so the tabs of the project's items reuse them. One whose item left the project goes.
+                    foreach (EditorTabItem item in adopted)
+                    {
+                        if (item.Context.Value is null)
+                            continue;
+
+                        if (item.Context.Value.Object is ProjectItem projectItem && !@new.Items.Contains(projectItem))
+                            stale.Add(item);
+                        else
+                            _editorService.TabItems.Add(item);
+                    }
+
+                    foreach (ProjectItem item in @new.Items)
+                    {
+                        _editorService.ActivateTabItem(item);
+                    }
+                }
+            }
+            finally
+            {
+                await DisposeTabsAsync([.. oldItems, .. stale]);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Unhandled exception in {Method}. OldProject={OldProject} NewProject={NewProject}",
+                nameof(OnProjectChangedAsync),
+                SafeLocalPath(old?.Uri),
+                SafeLocalPath(@new?.Uri));
+            _editorService.AppServices.GetRequiredService<INotificationService>().ShowError(Strings.Project, MessageStrings.OperationFailed);
+        }
+    }
+
+    private void Project_Items_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        long generation;
+        lock (_operationGate)
+        {
+            generation = _subscriptionGeneration;
+        }
+
+        // Capture the mutation's navigation policy before queueing: a background edit scope may
+        // have ended by the time this collection notification reaches the editor host.
+        bool activateAddedItems = _editorService.ActivateAddedProjectItems;
+        _ = QueueOperationAsync(() => HandleProjectItemsChangedAsync(sender, e, generation, activateAddedItems));
+    }
+
+    private async Task HandleProjectItemsChangedAsync(
+        object? sender,
+        NotifyCollectionChangedEventArgs e,
+        long generation,
+        bool activateAddedItems)
+    {
+        Project project;
+        lock (_operationGate)
+        {
+            // The property hands out the events of the list in it.
+            if (generation != _subscriptionGeneration
+                || _subscribedProject is null
+                || !ReferenceEquals(sender, _subscribedProject.Items.Value))
+            {
+                return;
+            }
+
+            project = _subscribedProject;
+        }
+
+        try
+        {
+            if (e.Action == NotifyCollectionChangedAction.Add &&
+                e.NewItems != null)
+            {
+                if (!activateAddedItems)
+                    return;
+
+                foreach (ProjectItem item in e.NewItems.OfType<ProjectItem>())
+                {
+                    _editorService.ActivateTabItem(item);
+                }
+            }
+            else if (e.Action == NotifyCollectionChangedAction.Remove &&
+                     e.OldItems != null)
+            {
+                // Whoever removed the item still has to write the project, and puts it back when that fails.
+                await Task.Yield();
+                foreach (ProjectItem item in e.OldItems.OfType<ProjectItem>())
+                {
+                    if (project.Items.Contains(item))
+                        continue;
+
+                    try
+                    {
+                        // Nothing else selects another tab when the one on screen closes. One that a window of its own shows
+                        // stays there.
+                        if (ReferenceEquals(_editorService.SelectedTabItem.Value?.Context.Value?.Object, item)
+                            && project.Items.FirstOrDefault(other => !ReferenceEquals(other, item) && !IsDetached(other))
+                                is { } next)
+                        {
+                            _editorService.ActivateTabItem(next);
+                        }
+
+                        await _editorService.CloseTabItem(item);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(
+                            ex,
+                            "Failed to close tab for removed project item. FilePath={FilePath}",
+                            SafeLocalPath(item.Uri));
+                    }
+                }
+            }
+            else
+            {
+                _logger.LogWarning(
+                    "Unhandled project items collection change. Action={Action} NewCount={NewCount} OldCount={OldCount}",
+                    e.Action,
+                    e.NewItems?.Count,
+                    e.OldItems?.Count);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Unhandled exception in {Method}. Action={Action}",
+                nameof(HandleProjectItemsChangedAsync),
+                e.Action);
+            _editorService.AppServices.GetRequiredService<INotificationService>().ShowError(Strings.Project, MessageStrings.OperationFailed);
+        }
+    }
+
+    private bool IsDetached(ProjectItem item)
+        => _editorService.TryGetTabItem(item, out EditorTabItem? tab) && _editorService.IsDetached(tab);
+
+    private Task QueueOperationAsync(Func<Task> operation)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        Task previous;
+        TaskCompletionSource completion = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_operationGate)
+        {
+            previous = _operationTail;
+            _operationTail = completion.Task;
+        }
+
+        _ = CompleteOperationAsync(previous, operation, completion);
+        return completion.Task;
+    }
+
+    private async Task CompleteOperationAsync(
+        Task previous,
+        Func<Task> operation,
+        TaskCompletionSource completion)
+    {
+        try
+        {
+            try
+            {
+                await previous;
+            }
+            catch (Exception ex) when (!ShouldLogPreviousOperationFailure(ex))
+            {
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(
+                    ex,
+                    "A previous editor-host operation failed before the next operation ran.");
+            }
+
+            await operation();
+            completion.TrySetResult();
+        }
+        catch (OperationCanceledException ex)
+        {
+            completion.TrySetCanceled(ex.CancellationToken);
+        }
+        catch (Exception ex)
+        {
+            completion.TrySetException(ex);
+        }
+    }
+
+    internal static bool ShouldLogPreviousOperationFailure(Exception ex)
+        => ex is not (OperationCanceledException or ProjectCloseAbortedException);
+
+    private void SubscribeToProject(Project project)
+    {
+        lock (_operationGate)
+        {
+            if (ReferenceEquals(_subscribedProject, project))
+            {
+                return;
+            }
+
+            if (_subscribedProject is { } previous)
+            {
+                previous.Items.CollectionChanged -= Project_Items_CollectionChanged;
+            }
+
+            project.Items.CollectionChanged += Project_Items_CollectionChanged;
+            _subscribedProject = project;
+            _subscriptionGeneration++;
+        }
+    }
+
+    private void UnsubscribeFromProject(Project project)
+    {
+        lock (_operationGate)
+        {
+            if (ReferenceEquals(_subscribedProject, project))
+            {
+                project.Items.CollectionChanged -= Project_Items_CollectionChanged;
+                _subscribedProject = null;
+                _subscriptionGeneration++;
+            }
+        }
+    }
+
+    // Uri.LocalPath throws InvalidOperationException for relative URIs; protect log
+    // formatting inside catch blocks from masking the original exception.
+    private static string? SafeLocalPath(Uri? uri)
+    {
+        if (uri is null)
+            return null;
+        return uri.IsAbsoluteUri ? uri.LocalPath : uri.OriginalString;
+    }
+}
