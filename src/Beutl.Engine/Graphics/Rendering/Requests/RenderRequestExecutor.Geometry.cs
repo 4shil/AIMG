@@ -226,3 +226,232 @@ internal sealed partial class RenderRequestExecutor
             OpaqueRenderDescription description,
             IReadOnlyList<MaterializedRenderValue> inputs,
             IReadOnlyList<bool> inputReadbacks,
+            IList<RenderExecutionInputRange> inputRanges,
+            Rect outputBounds,
+            EffectiveScale declaredScale,
+            RenderValueCardinality cardinality)
+        {
+            Rect requiredRegion = ResolveFragmentRequirement(fragment, outputBounds);
+            if (requiredRegion.Width == 0 || requiredRegion.Height == 0)
+                return [];
+
+            var inputImages = new List<SurfaceSnapshot.Lease>();
+            var executionInputs = new List<RenderExecutionInput>(inputs.Count);
+            var outputLeases = new Dictionary<OpaqueRenderOutput, MaterializedRenderValue>(
+                ReferenceEqualityComparer.Instance);
+            var published = new List<MaterializedRenderValue>();
+            bool succeeded = false;
+            RenderExecutionSessionToken token = CreateExecutionSessionToken();
+            try
+            {
+                IReadOnlyList<MaterializedRenderValue> result = token.RunAndComplete(
+                    () =>
+                    {
+                        for (int inputIndex = 0; inputIndex < inputs.Count; inputIndex++)
+                        {
+                            MaterializedRenderValue input = inputs[inputIndex];
+                            bool requiresReadback = inputReadbacks[inputIndex];
+                            var snapshot = SurfaceSnapshot.Take(input.Target.Value);
+                            inputImages.Add(snapshot);
+                            executionInputs.Add(CreateExecutionInput(token, input, snapshot.Image, requiresReadback));
+                        }
+
+                        // A source whose rasterization reaches outside the bounds it publishes declares the
+                        // extra room here rather than publishing the wider rectangle, which would move it.
+                        Thickness rasterOutset = fragment.Kind == RenderFragmentKind.OpaqueSource
+                            ? description.Bounds.RasterOutset
+                            : default;
+                        bool preserveRasterApron = description.HasDirectReplayMaterializationContract
+                                                   && fragment.Kind == RenderFragmentKind.OpaqueSource;
+                        float density = ResolveOpaqueWorkingDensity(
+                            fragment,
+                            inputs,
+                            declaredScale,
+                            outputBounds,
+                            rasterOutset,
+                            preserveRasterApron);
+
+                        var session = new OpaqueRenderSession(
+                            token,
+                            executionInputs,
+                            inputRanges,
+                            outputBounds,
+                            new RenderPlacement(requiredRegion, EffectiveScale.At(density), _activeDeviceGridOffset),
+                            _options.OutputScale,
+                            _options.MaxWorkingScale,
+                            _options,
+                            description.Resources,
+                            (owner, logicalBounds, requestedOutputDensity) =>
+                            {
+                                float outputDensity = requestedOutputDensity is { } requested
+                                    ? Math.Min(requested, _options.MaxWorkingScale)
+                                    : density;
+                                if (requestedOutputDensity.HasValue)
+                                {
+                                    Rect densityBounds = logicalBounds
+                                        .Inflate(rasterOutset)
+                                        .Translate(_activeDeviceGridOffset);
+                                    outputDensity = preserveRasterApron
+                                        ? BufferDimensionBudget.EngineCeiling.ClampWorkingScaleToRasterApron(
+                                            densityBounds,
+                                            outputDensity)
+                                        : BufferDimensionBudget.EngineCeiling.ClampWorkingScaleToExactFootprint(
+                                            densityBounds,
+                                            outputDensity);
+                                }
+
+                                EffectiveScale outputScale = EffectiveScale.At(outputDensity);
+                                Rect rasterFootprint = logicalBounds.Inflate(rasterOutset);
+                                PixelRect? physicalDeviceBounds = preserveRasterApron
+                                    ? RenderScaleUtilities.AddRasterApron(
+                                        PixelRect.FromRect(rasterFootprint, outputDensity))
+                                    : rasterOutset == default
+                                        ? null
+                                        : PixelRect.FromRect(rasterFootprint, outputDensity);
+                                MaterializedRenderValue value = CreateOwnedValue(
+                                    logicalBounds,
+                                    outputScale,
+                                    outputBounds,
+                                    physicalDeviceBounds,
+                                    allowPreviewDrop: _previewDropEligibleMaterializations.Contains(fragment));
+                                value.TextPart = ((OpaqueRenderFragmentPayload)fragment.Payload!).TextPart;
+                                var canvas = new RenderCallbackCanvas(
+                                    token,
+                                    outputDensity,
+                                    logicalBounds,
+                                    value.DeviceBounds,
+                                    () => CreateExecutorCanvas(
+                                        value.Target,
+                                        outputDensity,
+                                        _options.MaxWorkingScale,
+                                        value.RasterBounds.Size,
+                                        _options.Intent,
+                                        value.DeviceBounds.Position),
+                                    CallbackCanvasCapability.Draw,
+                                    rasterBounds: value.RasterBounds);
+                                var output = new OpaqueRenderOutput(
+                                    owner,
+                                    canvas,
+                                    _ => ReleaseUnpublished(value));
+                                outputLeases.Add(output, value);
+                                return output;
+                            },
+                            output =>
+                            {
+                                MaterializedRenderValue value = outputLeases[output];
+
+                                // Empty bounds mean no output; publishing would request an invalid zero-extent crop.
+                                if (output.Placement.LogicalBounds.Width <= 0 || output.Placement.LogicalBounds.Height <= 0)
+                                    return;
+
+                                if (value.Bounds != output.Placement.LogicalBounds)
+                                {
+                                    MaterializedRenderValue cropped = CropValue(
+                                        value,
+                                        output.Placement.LogicalBounds,
+                                        allowPreviewDrop: _previewDropEligibleMaterializations.Contains(fragment));
+                                    ReleaseUnpublished(value);
+                                    outputLeases[output] = cropped;
+                                    value = cropped;
+                                }
+                                published.Add(value);
+                            },
+                            requiresDepth: _depthRequiredFragments.Contains(fragment),
+                            attachDepth: (output, graphicsContext, sourceDepth, metadata) =>
+                            {
+                                MaterializedRenderValue value = outputLeases[output];
+                                float scale = value.EffectiveScale.Value;
+                                Rect depthRaster = new(
+                                    value.RasterBounds.X,
+                                    value.RasterBounds.Y,
+                                    sourceDepth.Width / scale,
+                                    sourceDepth.Height / scale);
+                                var depthFrame = new Shaders.ShaderImageFrame(
+                                    value.CompleteBounds,
+                                    depthRaster,
+                                    new PixelSize(sourceDepth.Width, sourceDepth.Height),
+                                    scale);
+                                value.SetDepth(RenderDepthSnapshot.CopyFrom(
+                                    graphicsContext,
+                                    sourceDepth,
+                                    depthFrame,
+                                    metadata));
+                            });
+
+                        description.Execute(session);
+                        ValidateOutputCount(cardinality, published.Count);
+                        if (description.BackendBoundary != RenderBackendBoundary.None && published.Count != 0)
+                        {
+                            RecordSynchronization();
+                        }
+                        return published.ToArray();
+                    });
+                succeeded = true;
+                return result;
+            }
+            finally
+            {
+                foreach (SurfaceSnapshot.Lease snapshot in inputImages)
+                    snapshot.Dispose();
+
+                foreach (MaterializedRenderValue value in outputLeases.Values)
+                {
+                    if (!succeeded || !published.Contains(value))
+                        ReleaseUnpublished(value);
+                }
+            }
+        }
+
+        private float ResolveOpaqueWorkingDensity(
+            RenderFragmentReference fragment,
+            IReadOnlyList<MaterializedRenderValue> inputs,
+            EffectiveScale declaredScale,
+            Rect outputBounds,
+            Thickness rasterOutset,
+            bool preserveRasterApron)
+        {
+            float density = declaredScale.IsUnbounded
+                ? RenderScaleUtilities.ResolveWorkingScale(
+                    inputs.SelectToArray(static value => value.EffectiveScale),
+                    _options.OutputScale,
+                    _options.MaxWorkingScale)
+                : declaredScale.Value;
+            density = BufferDimensionBudget.EngineCeiling.ClampWorkingScaleToExactFootprint(
+                outputBounds.Inflate(rasterOutset).Translate(_activeDeviceGridOffset),
+                density);
+            density = RenderMaterializationDensityPolicy.Clamp(
+                fragment,
+                density);
+            if (preserveRasterApron)
+            {
+                density = BufferDimensionBudget.EngineCeiling.ClampWorkingScaleToRasterApron(
+                    outputBounds.Inflate(rasterOutset).Translate(_activeDeviceGridOffset),
+                    density);
+            }
+
+            return density;
+        }
+
+        private IReadOnlyList<MaterializedRenderValue> MaterializeExternal(
+            RenderFragmentReference fragment)
+        {
+            var payload = (MaterializedInputRenderFragmentPayload)fragment.Payload!;
+            MaterializedInputDescription description = payload.Description;
+            MaterializedRenderValue value = description.Target.Registry.Use(
+                description.Target,
+                target =>
+                {
+                    description.ValidateTargetDeviceSize(target);
+                    return CreateOwnedShallowCopy(
+                        target,
+                        description.Placement.LogicalBounds,
+                        description.Placement.Scale,
+                        description.Placement.DeviceBounds,
+                        description.Placement.DeviceGridOffset);
+                });
+            _ownedValues.Add(value);
+            return [value];
+        }
+
+    }
+}

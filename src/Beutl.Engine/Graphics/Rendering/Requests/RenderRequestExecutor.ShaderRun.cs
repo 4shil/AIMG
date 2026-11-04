@@ -255,3 +255,260 @@ internal sealed partial class RenderRequestExecutor
             MaterializedRenderValue input,
             Rect outputBounds,
             Rect requiredRegion,
+            PixelRect outputDeviceBounds,
+            Rect outputRasterBounds,
+            float outputScale,
+            SKRuntimeEffectUniforms uniforms,
+            SKRuntimeEffectChildren runtimeChildren,
+            List<SKShader> children)
+        {
+            RenderExecutionSessionToken bindingToken = CreateExecutionSessionToken();
+            bindingToken.RunAndComplete(
+                () =>
+                {
+                    var contexts = new ShaderExecutionContext?[run.Program.StageCount];
+                    for (int index = 0; index < contexts.Length; index++)
+                    {
+                        if (!run.GetDescription(_graph, index).HasExecutionContextBinder)
+                            continue;
+                        contexts[index] = CreateCompiledShaderStageContext(
+                            run,
+                            index,
+                            bindingToken,
+                            input,
+                            outputBounds,
+                            requiredRegion,
+                            outputDeviceBounds,
+                            outputRasterBounds,
+                            outputScale);
+                    }
+
+                    BindCompiledShaderBindingsCore(
+                        run,
+                        contexts,
+                        uniforms,
+                        runtimeChildren,
+                        children);
+                });
+        }
+
+        private void BindCompiledShaderBindingsCore(
+            CompiledShaderRun run,
+            ShaderExecutionContext?[]? contexts,
+            SKRuntimeEffectUniforms uniforms,
+            SKRuntimeEffectChildren runtimeChildren,
+            List<SKShader> children)
+        {
+            foreach (ref readonly SkslMergedBindingLayout layout in run.Program.Bindings.AsSpan())
+            {
+                int localIndex = layout.StageIndex;
+                if ((uint)localIndex >= (uint)run.Program.StageCount)
+                {
+                    throw new InvalidOperationException(
+                        "A merged shader binding references a non-canonical stage index.");
+                }
+
+                ShaderDescription description = run.GetDescription(_graph, localIndex);
+                ShaderExecutionContext? context = contexts?[localIndex];
+                if (layout.Kind == SkslBindingKind.Uniform)
+                {
+                    ShaderArgumentBinder.BindUniform(
+                        description,
+                        layout.BindingIndex,
+                        layout.MergedName,
+                        context,
+                        uniforms);
+                }
+                else
+                {
+                    ShaderArgumentBinder.BindResource(
+                        description,
+                        layout.BindingIndex,
+                        layout.MergedName,
+                        context,
+                        runtimeChildren,
+                        children);
+                }
+            }
+        }
+
+        // Only valid while the run's source child is mapped against the same frame's raster bounds; the two
+        // shifts cancel, so the program keeps sampling the texel the destination pixel already resolved to.
+        private void PaintInEvaluationFrame(
+            ShaderRunDestination destination,
+            SKShader shader,
+            ShaderEvaluationFrame frame)
+        {
+            PixelPoint fragmentOrigin = destination.DeviceBounds.Position - frame.DeviceBounds.Position;
+            if (fragmentOrigin == default)
+            {
+                PaintInEvaluationFrameCore(destination, shader);
+                return;
+            }
+
+            using SKShader rebased = shader.WithLocalMatrix(
+                SKMatrix.CreateTranslation(-fragmentOrigin.X, -fragmentOrigin.Y));
+            PaintInEvaluationFrameCore(destination, rebased);
+        }
+
+        private void PaintInEvaluationFrameCore(ShaderRunDestination destination, SKShader shader)
+        {
+            if (destination.MaterializedOutput is { } output)
+            {
+                PaintOverValue(output, shader);
+                return;
+            }
+
+            DirectShaderRunPlan directPlan = destination.DirectPlan;
+            using SKShader mapped = shader.WithLocalMatrix(
+                SKMatrix.CreateScaleTranslation(
+                    1f / directPlan.Density,
+                    1f / directPlan.Density,
+                    directPlan.OutputDeviceBounds.X / directPlan.Density,
+                    directPlan.OutputDeviceBounds.Y / directPlan.Density));
+            using var paint = new SKPaint
+            {
+                Shader = mapped,
+                IsAntialias = false,
+            };
+            ImmediateCanvas canvas = destination.DirectCanvas
+                ?? throw new InvalidOperationException("A direct shader destination requires a canvas.");
+            canvas.VerifyAccess();
+            canvas.ApplyDirectPaintState(paint);
+            canvas.Canvas.DrawRect(directPlan.RasterBounds.ToSKRect(), paint);
+        }
+
+        private void PaintInEvaluationFrame(
+            MaterializedRenderValue output,
+            SKShader shader,
+            ShaderEvaluationFrame frame)
+            => PaintInEvaluationFrame(ShaderRunDestination.ForMaterialized(output), shader, frame);
+
+        private readonly struct ShaderRunDestination
+        {
+            private ShaderRunDestination(
+                MaterializedRenderValue? materializedOutput,
+                ImmediateCanvas? directCanvas,
+                DirectShaderRunPlan directPlan)
+            {
+                MaterializedOutput = materializedOutput;
+                DirectCanvas = directCanvas;
+                DirectPlan = directPlan;
+            }
+
+            public MaterializedRenderValue? MaterializedOutput { get; }
+
+            public ImmediateCanvas? DirectCanvas { get; }
+
+            public DirectShaderRunPlan DirectPlan { get; }
+
+            public PixelRect DeviceBounds => MaterializedOutput?.DeviceBounds ?? DirectPlan.OutputDeviceBounds;
+
+            public Rect RasterBounds => MaterializedOutput?.RasterBounds ?? DirectPlan.RasterBounds;
+
+            public float Scale => MaterializedOutput?.EffectiveScale.Value ?? DirectPlan.Density;
+
+            public static ShaderRunDestination ForMaterialized(MaterializedRenderValue output)
+            {
+                ArgumentNullException.ThrowIfNull(output);
+                return new ShaderRunDestination(output, null, default);
+            }
+
+            public static ShaderRunDestination ForDirect(
+                ImmediateCanvas canvas,
+                DirectShaderRunPlan directPlan)
+            {
+                ArgumentNullException.ThrowIfNull(canvas);
+                return new ShaderRunDestination(null, canvas, directPlan);
+            }
+        }
+
+        private ShaderExecutionContext CreateCompiledShaderStageContext(
+            CompiledShaderRun run,
+            int stageIndex,
+            RenderExecutionSessionToken bindingToken,
+            MaterializedRenderValue runInput,
+            Rect runOutputBounds,
+            Rect runRequiredRegion,
+            PixelRect runOutputDeviceBounds,
+            Rect runOutputRasterBounds,
+            float runWorkingScale)
+        {
+            bool isFirst = stageIndex == 0;
+            bool isLast = stageIndex == run.StageFragmentIndices.Length - 1;
+            RenderFragmentReference fragment = run.GetStage(_graph, stageIndex);
+            ShaderDescription description = run.GetDescription(_graph, stageIndex);
+            RenderFragmentReference fragmentInput = fragment.Inputs.Single();
+            Rect inputBounds = isFirst
+                ? runInput.Bounds
+                : ResolveFragmentRequirement(fragmentInput, fragmentInput.Bounds);
+            Rect outputBounds = isLast ? runOutputBounds : fragment.Bounds;
+            Rect requiredRegion = isLast
+                ? runRequiredRegion
+                : ResolveFragmentRequirement(fragment, fragment.Bounds);
+            EffectiveScale inputEffectiveScale = isFirst
+                ? runInput.EffectiveScale
+                : EffectiveScale.At(runWorkingScale);
+            float workingScale = runWorkingScale;
+            Vector deviceGridOffset = new(
+                (runOutputDeviceBounds.X / workingScale) - runOutputRasterBounds.X,
+                (runOutputDeviceBounds.Y / workingScale) - runOutputRasterBounds.Y);
+            PixelRect deviceBounds;
+            if (description.Kind == ShaderDescriptionKind.WholeSource)
+            {
+                deviceBounds = RasterShaderMapping.CreateWholeSourceFrame(
+                        outputBounds,
+                        runOutputDeviceBounds,
+                        runOutputRasterBounds,
+                        workingScale)
+                    .DeviceBounds;
+            }
+            else
+            {
+                deviceBounds = isLast
+                    ? runOutputDeviceBounds
+                    : PixelRect.FromRect(
+                        requiredRegion.Translate(deviceGridOffset),
+                        workingScale);
+            }
+
+            Rect rasterBounds = deviceBounds
+                .ToRect(workingScale)
+                .Translate(-deviceGridOffset);
+            return new ShaderExecutionContext(
+                bindingToken,
+                inputBounds,
+                outputBounds,
+                requiredRegion,
+                deviceBounds,
+                rasterBounds.Position,
+                inputEffectiveScale,
+                _options.OutputScale,
+                workingScale,
+                _options.MaxWorkingScale,
+                _options.Intent,
+                _options.Purpose,
+                isFirst && description.Kind == ShaderDescriptionKind.WholeSource
+                    ? RasterShaderMapping.SemanticRasterOrigin(
+                        runInput.Bounds,
+                        runInput.EffectiveScale.Value,
+                        runInput.DeviceBounds,
+                        runInput.RasterBounds)
+                    : null,
+                wholeSource: description.Kind == ShaderDescriptionKind.WholeSource);
+        }
+
+        private ProgramCacheLease<CachedSkRuntimeEffect> AcquireProgram(
+            CompiledShaderRun run,
+            ProgramCacheContextKey contextKey)
+        {
+            return _programCaches.Sksl.GetOrCreate(
+                run.Program,
+                contextKey,
+                CachedSkRuntimeEffect.Create);
+        }
+
+        private ProgramCacheContextKey CreateProgramContextKey(SkslBackendBudget budget)
+            => SkRuntimeEffectProgramCache.CreateContextKey(_programCacheContext, budget);
+    }
+}

@@ -521,3 +521,526 @@ internal sealed partial class RenderRequestExecutor
                         Description.Access: TargetAccess.Readback,
                     }
                     || ReadsOwnTarget(input))
+                {
+                    reads = true;
+                    break;
+                }
+            }
+
+            _ownTargetReaders[fragment] = reads;
+            return reads;
+        }
+
+        private Rect ResolveTargetRegion(
+            TargetRegion region,
+            RenderFragmentReference fragment,
+            ImmediateCanvas destination)
+        {
+            return region.Kind switch
+            {
+                TargetRegionKind.Empty => Rect.Empty,
+                TargetRegionKind.Region => region.Value,
+                TargetRegionKind.Full
+                    when fragment.Id is { } id
+                         && _resolvedExecutionDomains?.TryGetValue(id, out Rect domain) == true => domain,
+                TargetRegionKind.Full when _options.TargetDomain is { } domain => domain,
+                TargetRegionKind.Full => new Rect(default, destination.LogicalSize),
+                _ => throw new InvalidOperationException("The target region is uninitialized."),
+            };
+        }
+
+        private static Bitmap TakeTargetSnapshot(ref Bitmap? snapshot)
+        {
+            Bitmap result = snapshot
+                ?? throw new InvalidOperationException("The target snapshot was already consumed.");
+            snapshot = null;
+            return result;
+        }
+
+        private static Bitmap SnapshotTarget(
+            ImmediateCanvas destination,
+            Rect requiredRegion)
+        {
+            using RenderTarget target = RenderTarget.GetRenderTarget(destination);
+            using Bitmap snapshot = target.Snapshot();
+            PixelRect targetBounds = new(0, 0, snapshot.Width, snapshot.Height);
+            PixelRect sourceRegion = PixelRect.FromRect(
+                    requiredRegion.TransformToAABB(destination.Transform),
+                    1)
+                .Intersect(targetBounds);
+            if (sourceRegion.Width == 0 || sourceRegion.Height == 0)
+            {
+                throw new InvalidOperationException(
+                    "A target readback requirement must resolve to a non-empty region on the current target.");
+            }
+
+            return snapshot.ExtractSubset(sourceRegion);
+        }
+
+        private IReadOnlyList<MaterializedRenderValue> MaterializeLayer(
+            RenderFragmentReference fragment,
+            ImmediateCanvas currentTarget,
+            EffectiveScale? requestedScale)
+        {
+            Rect domain = ((LayerRenderFragmentPayload)fragment.Payload!).Domain
+                ?? fragment.Bounds;
+            EffectiveScale scale = ClampToActiveDeviceGrid(
+                fragment.Bounds,
+                requestedScale ?? ResolveConcreteScale(fragment));
+            Vector? deviceGridOffset = RequiresLocalDestructiveDeviceGrid(fragment)
+                ? default(Vector)
+                : null;
+            MaterializedRenderValue value = CreateLayerValue(
+                fragment,
+                domain,
+                scale,
+                deviceGridOffset,
+                allowPreviewDrop: _previewDropEligibleMaterializations.Contains(fragment));
+            value.TextPart = GetReplayTextPart(fragment);
+            bool collectDepth = _depthRequiredFragments.Contains(fragment);
+            bool trackCoverage = collectDepth && ContainsDstOverBlend(fragment);
+            RenderDepthSnapshot? accumulatedDepth = null;
+            Backend.ITexture2D? accumulatedCoverage = null;
+            ShaderImageFrame dstFrame = new(
+                value.CompleteBounds,
+                value.RasterBounds,
+                value.DeviceBounds.Size,
+                value.EffectiveScale.Value);
+            bool succeeded = false;
+            try
+            {
+                using (var canvas = CreateValueCanvas(value))
+                using (canvas.PushTransform(value.RasterAlignmentTransform))
+                {
+                    ClipToLayerDomain(canvas, value);
+                    if (!collectDepth
+                        && fragment.Inputs.Length == 1
+                        && IsMatchingTargetLayerScope(fragment.Inputs[0], canvas, domain))
+                    {
+                        // The finite Layer already provides the target-layer isolation surface.
+                        ReplayTargetLayerScopeIntoExistingLayer(
+                            fragment.Inputs[0],
+                            canvas,
+                            currentTarget);
+                    }
+                    else
+                    {
+                        int backdropSourceCount = _backdropSources?.Count ?? 0;
+                        if (backdropSourceCount != 0)
+                            _backdropSources!.Add(currentTarget);
+                        SKCanvas? previousDepthCanvas = _activeLayerDepthCanvas;
+                        Action<MaterializedRenderValue, ImmediateCanvas>? previousDepthCollector = _activeLayerDepthCollector;
+                        Action? previousDepthClear = _activeLayerDepthClear;
+                        float previousLayerOpacity = _activeLayerOpacity;
+                        bool previousAllowsDepthless = _activeLayerAllowsDepthlessCoverage;
+                        bool previousDstOver = _activeLayerDstOver;
+                        try
+                        {
+                            Backend.IGraphicsContext? gfx = collectDepth ? Backend.GraphicsContextFactory.SharedContext : null;
+                            if (gfx is not null)
+                            {
+                                Matrix baseLayerTransform = canvas.Transform;
+                                bool hasInverseBase = baseLayerTransform.TryInvert(out Matrix invBaseLayerTransform);
+                                _activeLayerDepthCanvas = canvas.Canvas;
+                                _activeLayerOpacity = 1f;
+                                _activeLayerAllowsDepthlessCoverage = true;
+                                _activeLayerDstOver = false;
+                                _activeLayerDepthClear = () =>
+                                {
+                                    accumulatedDepth?.Dispose();
+                                    accumulatedDepth = null;
+                                    accumulatedCoverage?.Dispose();
+                                    accumulatedCoverage = null;
+                                };
+                                _activeLayerDepthCollector = (inputVal, drawDestination) =>
+                                {
+                                    Matrix relativeTransform = hasInverseBase
+                                        ? drawDestination.Transform * invBaseLayerTransform
+                                        : Matrix.Identity;
+                                    RenderDepthSnapshot? inputDepth = inputVal.Depth;
+                                    Backend.ITexture2D? colorTex = inputVal.Target.Texture;
+                                    bool preparedColor = false;
+                                    ShaderImageFrame colorFrame = new(
+                                        inputVal.CompleteBounds,
+                                        inputVal.RasterBounds,
+                                        inputVal.DeviceBounds.Size,
+                                        inputVal.EffectiveScale.Value);
+
+                                    void EnsureColorPrepared()
+                                    {
+                                        if (!preparedColor && colorTex is not null)
+                                        {
+                                            inputVal.Target.PrepareForSampling(RenderTargetSamplingIntent.BackendInterop);
+                                            preparedColor = true;
+                                        }
+                                    }
+
+                                    if (accumulatedDepth is null)
+                                    {
+                                        if (inputDepth is not null)
+                                        {
+                                            if (_activeLayerDstOver && accumulatedCoverage is not null)
+                                            {
+                                                EnsureColorPrepared();
+                                                accumulatedDepth = DepthTransformPasses.CompositeOver(
+                                                    gfx,
+                                                    underDepth: null,
+                                                    inputDepth,
+                                                    colorTex,
+                                                    colorFrame,
+                                                    relativeTransform,
+                                                    dstFrame,
+                                                    _activeLayerOpacity,
+                                                    dstOver: true,
+                                                    underCoverage: accumulatedCoverage);
+                                            }
+                                            else if (relativeTransform.IsIdentity
+                                                && fragment.Inputs.Length == 1
+                                                && inputDepth.Frame.PixelSize == dstFrame.PixelSize
+                                                && inputDepth.Frame.RasterBounds == dstFrame.RasterBounds
+                                                && inputDepth.Frame.Scale == dstFrame.Scale)
+                                            {
+                                                accumulatedDepth = inputDepth.AddRef();
+                                            }
+                                            else
+                                            {
+                                                accumulatedDepth = DepthTransformPasses.Transform(
+                                                    gfx, inputDepth, relativeTransform, dstFrame);
+                                            }
+                                        }
+                                    }
+                                    else if (inputDepth is not null || (_activeLayerAllowsDepthlessCoverage && _activeLayerOpacity >= 0.5f && colorTex is not null))
+                                    {
+                                        EnsureColorPrepared();
+                                        RenderDepthSnapshot? composited = DepthTransformPasses.CompositeOver(
+                                            gfx,
+                                            accumulatedDepth,
+                                            inputDepth,
+                                            colorTex,
+                                            colorFrame,
+                                            relativeTransform,
+                                            dstFrame,
+                                            _activeLayerOpacity,
+                                            _activeLayerDstOver,
+                                            underCoverage: accumulatedCoverage);
+                                        if (composited is not null)
+                                        {
+                                            accumulatedDepth.Dispose();
+                                            accumulatedDepth = composited;
+                                        }
+                                    }
+
+                                    if (trackCoverage && colorTex is not null && _activeLayerOpacity > 1e-4f)
+                                    {
+                                        EnsureColorPrepared();
+                                        Backend.ITexture2D? updatedCoverage = DepthTransformPasses.CompositeCoverage(
+                                            gfx,
+                                            accumulatedCoverage,
+                                            colorTex,
+                                            colorFrame,
+                                            relativeTransform,
+                                            dstFrame,
+                                            _activeLayerOpacity);
+                                        if (updatedCoverage is not null)
+                                        {
+                                            accumulatedCoverage?.Dispose();
+                                            accumulatedCoverage = updatedCoverage;
+                                        }
+                                    }
+                                };
+                            }
+                            else
+                            {
+                                _activeLayerDepthCanvas = null;
+                                _activeLayerDepthCollector = null;
+                                _activeLayerDepthClear = null;
+                                _activeLayerOpacity = 1f;
+                                _activeLayerAllowsDepthlessCoverage = true;
+                                _activeLayerDstOver = false;
+                            }
+
+                            foreach (RenderFragmentReference input in fragment.Inputs)
+                            {
+                                Replay(input, canvas);
+                            }
+                        }
+                        finally
+                        {
+                            _activeLayerDepthCanvas = previousDepthCanvas;
+                            _activeLayerDepthCollector = previousDepthCollector;
+                            _activeLayerDepthClear = previousDepthClear;
+                            _activeLayerOpacity = previousLayerOpacity;
+                            _activeLayerAllowsDepthlessCoverage = previousAllowsDepthless;
+                            _activeLayerDstOver = previousDstOver;
+                            RemoveBackdropSources(backdropSourceCount);
+                        }
+                    }
+                }
+
+                if (accumulatedDepth is not null)
+                {
+                    value.SetDepth(accumulatedDepth);
+                    accumulatedDepth = null;
+                }
+
+                succeeded = true;
+                return [value];
+            }
+            finally
+            {
+                accumulatedDepth?.Dispose();
+                accumulatedCoverage?.Dispose();
+                if (!succeeded)
+                    ReleaseUnpublished(value);
+            }
+        }
+
+        private static bool ContainsDstOverBlend(RenderFragmentReference layerFragment)
+        {
+            var visited = new HashSet<RenderFragmentReference>();
+            var stack = new Stack<RenderFragmentReference>();
+            foreach (RenderFragmentReference input in layerFragment.Inputs)
+                stack.Push(input);
+
+            while (stack.Count > 0)
+            {
+                RenderFragmentReference current = stack.Pop();
+                if (!visited.Add(current))
+                    continue;
+
+                if (current.Kind == RenderFragmentKind.Blend
+                    && current.Payload is BlendRenderFragmentPayload { BlendMode: BlendMode.DstOver })
+                {
+                    return true;
+                }
+
+                if (current.Kind == RenderFragmentKind.Layer)
+                    continue;
+
+                foreach (RenderFragmentReference child in current.Inputs)
+                    stack.Push(child);
+            }
+
+            return false;
+        }
+
+        private IReadOnlyList<MaterializedRenderValue> CaptureTarget(
+            RenderFragmentReference fragment,
+            ImmediateCanvas currentTarget)
+        {
+            TargetCaptureDescription description = fragment.Payload switch
+            {
+                TargetCaptureRenderFragmentPayload payload => payload.Description,
+                BuiltInBackdropCaptureRenderFragmentPayload payload => payload.Description,
+                _ => throw new InvalidOperationException("The target-capture payload is invalid."),
+            };
+            Rect bounds = fragment.Kind == RenderFragmentKind.BuiltInBackdropCapture
+                ? fragment.Bounds
+                : description.Bounds;
+            EffectiveScale scale = description.Scale.PreservesTargetSupply
+                ? EffectiveScale.At(DeviceGridAlignment.ResolveLocalDensity(currentTarget))
+                : ResolveConcreteScale(fragment);
+            scale = ClampToActiveDeviceGrid(bounds, scale);
+            MaterializedRenderValue value = CreateOwnedValue(
+                bounds,
+                scale,
+                allowPreviewDrop: _previewDropEligibleMaterializations.Contains(fragment));
+            bool succeeded = false;
+            try
+            {
+                using (var canvas = CreateValueCanvas(value))
+                using (canvas.PushTransform(value.RasterAlignmentTransform))
+                {
+                    canvas.ClipRect(bounds);
+                    bool capturesBackingTarget = fragment.Id is { } fragmentId
+                        && _regions.BackingTargetBackdropCaptures.Contains(fragmentId);
+                    if (fragment.Kind == RenderFragmentKind.BuiltInBackdropCapture)
+                    {
+                        if (_backdropSources is not null)
+                        {
+                            foreach (ImmediateCanvas backdropSource in _backdropSources)
+                            {
+                                if (_excludedBackdropSources?.Contains(backdropSource.Canvas) != true)
+                                    DrawTargetIntoCapture(backdropSource, canvas, capturesBackingTarget);
+                            }
+                        }
+                    }
+
+                    if (fragment.Kind != RenderFragmentKind.BuiltInBackdropCapture
+                        || _excludedBackdropSources?.Contains(currentTarget.Canvas) != true)
+                        DrawTargetIntoCapture(currentTarget, canvas, capturesBackingTarget);
+                }
+
+                succeeded = true;
+                return [value];
+            }
+            finally
+            {
+                if (!succeeded)
+                    ReleaseUnpublished(value);
+            }
+        }
+
+        private void ReplayTargetLayerScope(
+            RenderFragmentReference fragment,
+            ImmediateCanvas destination,
+            EffectiveScale callerScale)
+        {
+            Rect domain = ResolveTargetLayerScopeDomain(fragment, destination);
+            if (domain.Width == 0 || domain.Height == 0)
+                return;
+
+            EffectiveScale scale = EffectiveScale.At(destination.Density);
+            Vector deviceGridOffset = RequiresLocalDestructiveDeviceGrid(fragment)
+                ? default
+                : DeviceGridAlignment.ResolveLogicalOffset(destination);
+            scale = ClampToDeviceGrid(domain, scale, deviceGridOffset);
+            MaterializedRenderValue value = CreateLayerValue(fragment, domain, scale, deviceGridOffset);
+            try
+            {
+                using (var canvas = CreateValueCanvas(value))
+                using (canvas.PushTransform(value.RasterAlignmentTransform))
+                {
+                    ClipToLayerDomain(canvas, value);
+                    ReplayScopeInputs(fragment, canvas, destination, callerScale);
+                }
+
+                DrawValue(value, destination);
+            }
+            finally
+            {
+                ReleaseUnpublished(value);
+            }
+        }
+
+        private Rect ResolveTargetLayerScopeDomain(
+            RenderFragmentReference fragment,
+            ImmediateCanvas destination)
+            => ResolveTargetRegion(
+                ((TargetLayerScopeRenderFragmentPayload)fragment.Payload!).Region,
+                fragment,
+                destination);
+
+        private bool IsMatchingTargetLayerScope(
+            RenderFragmentReference fragment,
+            ImmediateCanvas destination,
+            Rect domain)
+            => fragment.Kind == RenderFragmentKind.TargetLayerScope
+               && ResolveTargetLayerScopeDomain(fragment, destination) == domain;
+
+        private void ReplayTargetLayerScopeIntoExistingLayer(
+            RenderFragmentReference scope,
+            ImmediateCanvas destination,
+            ImmediateCanvas backdropSource)
+        {
+            ExecuteReplayIsland(
+                scope,
+                () => ReplayScopeInputs(scope, destination, backdropSource, callerScale: null));
+        }
+
+        // Replays a target layer scope's inputs into target, with backdropSource beneath them for the backdrop
+        // captures they take. A scope that does not contribute to the backdrop keeps target out of those captures.
+        // Without a caller scale, each input is replayed at the scale target's density asks of it.
+        private void ReplayScopeInputs(
+            RenderFragmentReference scope,
+            ImmediateCanvas target,
+            ImmediateCanvas backdropSource,
+            EffectiveScale? callerScale)
+        {
+            int backdropSourceCount = _backdropSources?.Count ?? 0;
+            (_backdropSources ??= []).Add(backdropSource);
+            bool excludeBackdrop = !((TargetLayerScopeRenderFragmentPayload)scope.Payload!).ContributesToBackdrop
+                && (_excludedBackdropSources ??= []).Add(target.Canvas);
+            try
+            {
+                foreach (RenderFragmentReference input in scope.Inputs)
+                {
+                    if (callerScale is { } scale)
+                        Replay(input, target, scale);
+                    else
+                        Replay(input, target);
+                }
+            }
+            finally
+            {
+                RemoveBackdropSources(backdropSourceCount);
+                if (excludeBackdrop) _excludedBackdropSources!.Remove(target.Canvas);
+            }
+        }
+
+        private static void DrawTargetIntoCapture(
+            ImmediateCanvas sourceCanvas,
+            ImmediateCanvas captureCanvas,
+            bool capturesBackingTarget)
+        {
+            using RenderTarget source = RenderTarget.GetRenderTarget(sourceCanvas);
+            if (capturesBackingTarget)
+            {
+                float sourceDensity = sourceCanvas.SurfaceDensity;
+                captureCanvas.DrawRenderTargetScaledWithoutFlush(
+                    source,
+                    new Rect(
+                        sourceCanvas.DeviceOrigin.X / sourceDensity,
+                        sourceCanvas.DeviceOrigin.Y / sourceDensity,
+                        source.Width / sourceDensity,
+                        source.Height / sourceDensity));
+                return;
+            }
+
+            // Target-local captures are authored in the target's logical space, so place the surface
+            // through the inverse of its transform. A singular transform has no visible local pixels.
+            if (!DeviceGridAlignment.TryResolveSurfaceToLogical(sourceCanvas, out Matrix toLocal))
+                return;
+
+            using (captureCanvas.PushTransform(toLocal))
+            {
+                captureCanvas.DrawRenderTargetScaledWithoutFlush(
+                    source,
+                    new Rect(0, 0, source.Width, source.Height));
+            }
+        }
+
+        private void RemoveBackdropSources(int count)
+        {
+            if (_backdropSources is null || _backdropSources.Count <= count)
+                return;
+
+            _backdropSources.RemoveRange(count, _backdropSources.Count - count);
+            if (_backdropSources.Count == 0)
+                _backdropSources = null;
+        }
+
+        private static bool RequiresLocalDestructiveDeviceGrid(RenderFragmentReference fragment)
+        {
+            if (fragment.Kind == RenderFragmentKind.Blend
+                && fragment.Payload is BlendRenderFragmentPayload payload
+                && BlendModeRenderNode.RequiresFullTargetRegion(payload.BlendMode))
+            {
+                return payload.BlendMode switch
+                {
+                    BlendMode.DstIn => fragment.Inputs.Any(RequiresLocalDestructiveDeviceGrid),
+                    BlendMode.DstOut => !CanReplayWithDirectDstOut(fragment.Inputs.Single()),
+                    _ => true,
+                };
+            }
+
+            return fragment.Inputs.Any(RequiresLocalDestructiveDeviceGrid);
+        }
+
+        private static bool CanReplayWithDirectDstOut(RenderFragmentReference fragment)
+        {
+            return fragment.Kind switch
+            {
+                RenderFragmentKind.OpaqueSource
+                    => ((OpaqueRenderFragmentPayload)fragment.Payload!).Description.SupportsDirectDstOut,
+                RenderFragmentKind.TargetScope
+                    => fragment.Inputs.All(CanReplayWithDirectDstOut),
+                RenderFragmentKind.Opacity
+                    => ((OpacityRenderFragmentPayload)fragment.Payload!).Opacity == 1f
+                       && fragment.Inputs.All(CanReplayWithDirectDstOut),
+                _ => false,
+            };
+        }
+
+    }
+}

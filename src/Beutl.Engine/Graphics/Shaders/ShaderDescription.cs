@@ -247,3 +247,253 @@ public sealed class ShaderDescription
     internal static ShaderDescription CurrentPixel(
         SkslSource source,
         SpirvShaderLowering spirvLowering,
+        Action<ShaderBindingBuilder>? bindings,
+        RenderHitTestContract? hitTest = null,
+        IReadOnlyList<RenderResourceBinding>? hitTestResources = null)
+    {
+        ArgumentNullException.ThrowIfNull(spirvLowering);
+        return CreateCurrentPixel(source, spirvLowering, bindings, hitTest, hitTestResources);
+    }
+
+    /// <summary>Creates a materializing shader stage that may sample arbitrary upstream locations.</summary>
+    /// <param name="source">
+    /// SkSL with one <c>half4 main(float2 coord)</c> and an implicit <c>uniform shader src;</c> input.
+    /// </param>
+    /// <param name="bounds">An initialized pure input-to-output bounds contract.</param>
+    /// <param name="bindings">
+    /// An immediate declaration callback for bindings other than <c>src</c>; registered binders run during execution.
+    /// </param>
+    /// <param name="sourceTileMode">The tile mode used when the implicit source is sampled outside its bounds.</param>
+    /// <param name="inputDemand">
+    /// Maps resolved output demand to the input density required by resampling.
+    /// </param>
+    /// <returns>An immutable deferred shader description.</returns>
+    /// <remarks>
+    /// May lead a fused run of CurrentPixel stages. <c>coord</c> is in local output-device pixels.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="source"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">
+    /// The bounds contract, source grammar, entry point, declarations, or supplied bindings are invalid or
+    /// incompatible.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="sourceTileMode"/> is not a defined <see cref="SKShaderTileMode"/> value.
+    /// </exception>
+    public static ShaderDescription WholeSource(
+        string source,
+        RenderBoundsContract bounds,
+        Action<ShaderBindingBuilder>? bindings = null,
+        SKShaderTileMode sourceTileMode = SKShaderTileMode.Decal,
+        RenderInputDemandContract inputDemand = default,
+        RenderHitTestContract? hitTest = null,
+        IReadOnlyList<RenderResourceBinding>? hitTestResources = null)
+    {
+        ThrowIfInvalidWholeSourceContract(bounds, hitTest, sourceTileMode);
+        return CreateWholeSource(
+            new SkslSource(source, ShaderDescriptionKind.WholeSource),
+            bounds,
+            bindings,
+            sourceTileMode,
+            inputDemand,
+            hitTest,
+            hitTestResources);
+    }
+
+    /// <summary>Creates a materializing shader stage from a source that was already normalized and validated.</summary>
+    /// <inheritdoc cref="WholeSource(string, RenderBoundsContract, Action{ShaderBindingBuilder}, SKShaderTileMode, RenderInputDemandContract, RenderHitTestContract?, IReadOnlyList{RenderResourceBinding})" path="/param|/remarks|/exception"/>
+    public static ShaderDescription WholeSource(
+        SkslSource source,
+        RenderBoundsContract bounds,
+        Action<ShaderBindingBuilder>? bindings,
+        SKShaderTileMode sourceTileMode,
+        RenderInputDemandContract inputDemand = default,
+        RenderHitTestContract? hitTest = null,
+        IReadOnlyList<RenderResourceBinding>? hitTestResources = null)
+    {
+        if (source.Kind != ShaderDescriptionKind.WholeSource)
+            throw new ArgumentException("The parsed source is not a WholeSource source.", nameof(source));
+        ThrowIfInvalidWholeSourceContract(bounds, hitTest, sourceTileMode);
+        return CreateWholeSource(source, bounds, bindings, sourceTileMode, inputDemand, hitTest, hitTestResources);
+    }
+
+    private static ShaderDescription CreateCurrentPixel(
+        SkslSource source,
+        SpirvShaderLowering? spirvLowering,
+        Action<ShaderBindingBuilder>? bindings,
+        RenderHitTestContract? hitTest,
+        IReadOnlyList<RenderResourceBinding>? hitTestResources)
+    {
+        if (source.Kind != ShaderDescriptionKind.CurrentPixel)
+            throw new ArgumentException("The parsed source is not a CurrentPixel source.", nameof(source));
+        hitTest?.ThrowIfUninitialized(nameof(hitTest));
+
+        return new ShaderDescription(
+            source,
+            spirvLowering,
+            RenderBoundsContract.Identity,
+            RenderInputDemandContract.Unchanged,
+            bindings,
+            SKShaderTileMode.Decal,
+            hitTest,
+            RenderDescriptionValidation.CopyResourceBindings(
+                hitTestResources,
+                nameof(hitTestResources)));
+    }
+
+    private static void ThrowIfInvalidWholeSourceContract(
+        RenderBoundsContract bounds,
+        RenderHitTestContract? hitTest,
+        SKShaderTileMode sourceTileMode)
+    {
+        bounds.ThrowIfUninitialized(nameof(bounds));
+        hitTest?.ThrowIfUninitialized(nameof(hitTest));
+        if (!Enum.IsDefined(sourceTileMode))
+            throw new ArgumentOutOfRangeException(nameof(sourceTileMode), sourceTileMode, "The source tile mode is invalid.");
+    }
+
+    private static ShaderDescription CreateWholeSource(
+        SkslSource source,
+        RenderBoundsContract bounds,
+        Action<ShaderBindingBuilder>? bindings,
+        SKShaderTileMode sourceTileMode,
+        RenderInputDemandContract inputDemand,
+        RenderHitTestContract? hitTest,
+        IReadOnlyList<RenderResourceBinding>? hitTestResources)
+        => new(
+            source,
+            spirvLowering: null,
+            bounds,
+            inputDemand,
+            bindings,
+            sourceTileMode,
+            hitTest,
+            RenderDescriptionValidation.CopyResourceBindings(
+                hitTestResources,
+                nameof(hitTestResources)));
+
+    private static void ValidateBindings(
+        SkslSource source,
+        ShaderBindingBuilder? builder,
+        IReadOnlyList<ShaderUniformBinding> uniforms,
+        IReadOnlyList<ShaderResourceBinding> resources,
+        ShaderDescriptionKind kind)
+    {
+        for (int index = 0; index < uniforms.Count; index++)
+        {
+            ShaderUniformBinding uniform = uniforms[index];
+            if (!source.Uniforms.TryGetValue(uniform.Name, out SkslUniformDeclaration declaration))
+                throw new ArgumentException($"The shader does not declare uniform '{uniform.Name}'.", nameof(uniforms));
+            if (declaration.IsShader)
+                throw new ArgumentException($"Shader declaration '{uniform.Name}' requires a resource binding.", nameof(uniforms));
+            uniform.ValidateDeclaration(declaration);
+        }
+
+        for (int index = 0; index < resources.Count; index++)
+        {
+            ShaderResourceBinding resource = resources[index];
+            if (kind == ShaderDescriptionKind.WholeSource && resource.Name == "src")
+            {
+                throw new ArgumentException(
+                    "The implicit WholeSource input 'src' cannot be supplied as an explicit resource binding.",
+                    nameof(resources));
+            }
+
+            if (!source.Uniforms.TryGetValue(resource.Name, out SkslUniformDeclaration declaration))
+                throw new ArgumentException($"The shader does not declare resource '{resource.Name}'.", nameof(resources));
+            if (!declaration.IsShader)
+                throw new ArgumentException($"Uniform '{resource.Name}' requires a uniform binding.", nameof(resources));
+            if (kind == ShaderDescriptionKind.CurrentPixel
+                && resource.CoordinateSpace != ShaderResourceCoordinateSpace.Value)
+            {
+                throw new ArgumentException(
+                    "CurrentPixel shader resources must use Value coordinates.",
+                    nameof(resources));
+            }
+        }
+
+        foreach ((string name, SkslUniformDeclaration declaration) in source.Uniforms)
+        {
+            if (kind == ShaderDescriptionKind.WholeSource
+                && name == "src"
+                && declaration.IsShader)
+            {
+                continue;
+            }
+
+            if (builder?.ContainsName(name) != true)
+                throw new ArgumentException($"Shader binding '{name}' was declared but not supplied.", nameof(uniforms));
+        }
+
+        if (kind == ShaderDescriptionKind.WholeSource
+            && (!source.Uniforms.TryGetValue("src", out SkslUniformDeclaration sourceDeclaration)
+                || !sourceDeclaration.IsShader))
+        {
+            throw new ArgumentException(
+                "A WholeSource shader must declare its implicit upstream input as 'uniform shader src;'.",
+                nameof(source));
+        }
+    }
+
+}
+
+internal sealed class ShaderDescriptionStructuralIdentity(
+    ShaderDescriptionKind kind,
+    string source,
+    object? spirvLowering,
+    object bounds,
+    object inputDemand,
+    object? hitTest,
+    SKShaderTileMode tileMode,
+    ShaderBindingStructuralIdentity[] uniforms,
+    ShaderResourceStructuralIdentity[] resources)
+    : IEquatable<ShaderDescriptionStructuralIdentity>
+{
+    public bool Equals(ShaderDescriptionStructuralIdentity? other)
+        => other is not null
+           && kind == other.Kind
+           && source == other.Source
+           && Equals(spirvLowering, other.SpirvLowering)
+           && Equals(bounds, other.Bounds)
+           && Equals(inputDemand, other.InputDemand)
+           && Equals(hitTest, other.HitTest)
+           && tileMode == other.TileMode
+           && uniforms.AsSpan().SequenceEqual(other.Uniforms)
+           && resources.AsSpan().SequenceEqual(other.Resources);
+
+    public override bool Equals(object? obj) => obj is ShaderDescriptionStructuralIdentity other && Equals(other);
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(kind);
+        hash.Add(source, StringComparer.Ordinal);
+        hash.Add(spirvLowering);
+        hash.Add(bounds);
+        hash.Add(inputDemand);
+        hash.Add(hitTest);
+        hash.Add(tileMode);
+        foreach (ShaderBindingStructuralIdentity item in uniforms)
+            hash.Add(item);
+        foreach (ShaderResourceStructuralIdentity item in resources)
+            hash.Add(item);
+        return hash.ToHashCode();
+    }
+
+    private ShaderDescriptionKind Kind => kind;
+    private string Source => source;
+    private object? SpirvLowering => spirvLowering;
+    private object Bounds => bounds;
+    private object InputDemand => inputDemand;
+    private object? HitTest => hitTest;
+    private SKShaderTileMode TileMode => tileMode;
+    private ShaderBindingStructuralIdentity[] Uniforms => uniforms;
+    private ShaderResourceStructuralIdentity[] Resources => resources;
+}
+
+internal readonly record struct ShaderBindingStructuralIdentity(string Name, object DefinitionFingerprint);
+
+internal readonly record struct ShaderResourceStructuralIdentity(
+    string Name,
+    ShaderResourceCoordinateSpace CoordinateSpace,
+    Type ResourceType,
+    object BinderIdentity);

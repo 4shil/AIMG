@@ -323,3 +323,329 @@ internal sealed partial class RenderTargetPool : IDisposable
     /// <see langword="false"/> to skip the clear; the slot's contents stay unknown either way.
     /// </param>
     internal bool TryAcquire(
+        RenderTargetLeaseSession request,
+        PixelSize deviceSize,
+        [NotNullWhen(true)] out RenderTargetLease? lease,
+        [NotNullWhen(false)] out RenderTargetAllocationException? failure,
+        bool clearContents = true)
+    {
+        VerifyActive(request);
+        if (deviceSize.Width <= 0 || deviceSize.Height <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(deviceSize),
+                deviceSize,
+                "A pooled render target requires a positive device size.");
+        }
+
+        // Planning clamps a density to the engine's fixed ceiling so a plan means the same thing on every
+        // device, which leaves a request past a smaller device's limit reaching here. Handing that to the
+        // backend asks for an attachment it cannot make - undefined behaviour rather than a failed
+        // allocation - so it declines instead, and the caller's own degradation contract takes over.
+        lease = null;
+        if (ExceedsBufferBudget(request, deviceSize, out int maxDimension))
+        {
+            failure = CreateAllocationFailure(deviceSize, maxDimension);
+            return false;
+        }
+
+        // An idle target joins the live set when it is leased, just as a freshly allocated target does.
+        if (!request.TryReserveLiveBytes(deviceSize, out long byteSize, out failure))
+            return false;
+
+        try
+        {
+            if (TryTakeAvailable(deviceSize, out TargetSlot? slot))
+            {
+                lease = LeaseReusedSlot(slot!, request, clearContents);
+                return true;
+            }
+
+            _misses++;
+            RenderTarget? target = CreateTarget(deviceSize, request);
+            if (target is null && _retainedBytes > 0)
+            {
+                EvictAllAvailable(request, failures: null);
+                target = CreateTarget(deviceSize, request);
+            }
+
+            if (target is null)
+            {
+                failure = CreateAllocationFailure(deviceSize);
+                return false;
+            }
+
+            lease = AdoptCreatedTarget(target, deviceSize, request, byteSize, clearContents);
+            return true;
+        }
+        finally
+        {
+            if (lease is null)
+                request.ReleaseLiveBytes(byteSize);
+        }
+    }
+
+    private RenderTargetLease LeaseReusedSlot(
+        TargetSlot reusable,
+        RenderTargetLeaseSession request,
+        bool clearContents)
+    {
+        try
+        {
+            ValidateReusableSlot(reusable, request);
+            if (clearContents)
+                reusable.Target.ClearToTransparent();
+        }
+        catch
+        {
+            Evict(reusable, request, failures: null);
+            throw;
+        }
+
+        _reuses++;
+        return Lease(request, reusable);
+    }
+
+    private RenderTargetLease AdoptCreatedTarget(
+        RenderTarget target,
+        PixelSize deviceSize,
+        RenderTargetLeaseSession request,
+        long byteSize,
+        bool clearContents)
+    {
+        bool accepted = false;
+        bool targetIsForeign = ReferenceEquals(target, request.ExternalTarget) || _knownTargets.Contains(target);
+        bool targetSharesLiveSurface = !targetIsForeign && SharesLiveSurface(target, request);
+        try
+        {
+            SKSurface surface = ValidateFactoryTarget(target, deviceSize, request);
+            if (clearContents && !target.HasTransparentContents)
+                target.ClearToTransparent();
+            long nextOwnedBytes = checked(_ownedBytes + byteSize);
+            var slot = new TargetSlot(target, surface, deviceSize, byteSize);
+            _ownedSlots.Add(slot);
+            _knownTargets.Add(target);
+            _knownSurfaces.Add(surface);
+            _ownedBytes = nextOwnedBytes;
+            _creates++;
+            accepted = true;
+            return Lease(request, slot);
+        }
+        catch
+        {
+            if (!accepted)
+            {
+                if (targetSharesLiveSurface)
+                    ReleaseRejectedWrapper(target, request);
+                else if (!targetIsForeign)
+                    DisposeRejectedTarget(target, request);
+            }
+
+            throw;
+        }
+    }
+
+    internal void Release(RenderTargetLease lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        VerifyLease(lease);
+        ReleaseCore(lease);
+    }
+
+    internal void DeferRelease(RenderTargetLease lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        VerifyLease(lease);
+        lease.State = RenderTargetLeaseState.Deferred;
+    }
+
+    internal void CompleteDeferredRelease(RenderTargetLease lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        VerifyPoolOwnership(lease);
+        if (lease.State == RenderTargetLeaseState.Evicted)
+            return;
+        if (lease.State != RenderTargetLeaseState.Deferred)
+        {
+            throw new InvalidOperationException(
+                $"The render-target lease cannot complete a deferred release from {lease.State}.");
+        }
+
+        VerifySlotHolds(lease);
+        ReleaseCore(lease);
+    }
+
+    private void ReleaseCore(RenderTargetLease lease)
+    {
+        TargetSlot slot = lease.Slot;
+        DischargeLease(lease, RenderTargetLeaseState.Released);
+        slot.LastUsedEpoch = _requestEpoch;
+
+        if (_disposed || !IsCurrentContext(lease.Session) || slot.Target.IsDisposed)
+        {
+            lease.State = RenderTargetLeaseState.Evicted;
+            Evict(slot, lease.Session, failures: null);
+            return;
+        }
+
+        AddAvailable(slot);
+        TrimToByteBudget(lease.Session);
+        if (!_ownedSlots.Contains(slot))
+            lease.State = RenderTargetLeaseState.Evicted;
+    }
+
+    internal RenderTarget TransferToAcceptedCache(RenderTargetLease lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        VerifyLease(lease);
+
+        TargetSlot slot = lease.Slot;
+        DischargeLease(lease, RenderTargetLeaseState.CacheTransferred);
+        RemoveOwnedSlot(slot);
+        return slot.Target;
+    }
+
+    internal void EndSession(RenderTargetLeaseSession request)
+    {
+        if (ReferenceEquals(_activeSession, request))
+            _activeSession = null;
+    }
+
+    private RenderTargetLeaseSession BeginSessionCore(
+        RenderIntent intent,
+        object contextIdentity,
+        nint? expectedContextHandle,
+        RenderTarget? externalTarget)
+    {
+        if (_activeSession is not null)
+        {
+            throw new InvalidOperationException(
+                "Concurrent render-target allocation sessions on one renderer are unsupported.");
+        }
+
+        List<Exception> failures = [];
+        if (_hasContext && !ReferenceEquals(_contextIdentity, contextIdentity))
+            EvictAllAvailable(request: null, failures);
+
+        if (!_hasContext || !ReferenceEquals(_contextIdentity, contextIdentity))
+        {
+            _contextIdentity = contextIdentity;
+            _graphicsContext = externalTarget?.RawValue.Context ?? contextIdentity as GRRecordingContext;
+            _contextHandle = expectedContextHandle ?? 0;
+            _hasContext = expectedContextHandle.HasValue;
+            _contextGeneration++;
+        }
+        else if (expectedContextHandle.HasValue && _contextHandle != expectedContextHandle.Value)
+        {
+            EvictAllAvailable(request: null, failures);
+            _graphicsContext = externalTarget?.RawValue.Context ?? contextIdentity as GRRecordingContext;
+            _contextHandle = expectedContextHandle.Value;
+            _hasContext = true;
+            _contextGeneration++;
+        }
+        else if (externalTarget?.RawValue.Context is { } graphicsContext)
+        {
+            _graphicsContext = graphicsContext;
+        }
+
+        ThrowCleanupFailures(failures);
+        _requestEpoch++;
+        var session = new RenderTargetLeaseSession(
+            this,
+            intent,
+            contextIdentity,
+            _contextGeneration,
+            expectedContextHandle,
+            externalTarget,
+            _options.MaximumLiveBytes);
+        _activeSession = session;
+        TrimIdle(session);
+        return session;
+    }
+
+    private RenderTargetLease Lease(
+        RenderTargetLeaseSession request,
+        TargetSlot slot)
+    {
+        var lease = new RenderTargetLease(request, slot);
+        slot.ActiveLease = lease;
+        _leasedTargets++;
+        _peakLiveTargets = Math.Max(_peakLiveTargets, _leasedTargets);
+        request.Register(lease);
+        return lease;
+    }
+
+    /// <summary>
+    /// Settles a rejected wrapper that shares a live surface: a <see cref="RenderTarget.ShallowCopy"/> is disposed
+    /// to drop its count; a fresh wrapper must not free the surface, so only its finalizer is suppressed.
+    /// </summary>
+    private static void ReleaseRejectedWrapper(RenderTarget target, RenderTargetLeaseSession request)
+    {
+        if (target.SharesSurfaceOwnership)
+        {
+            DisposeRejectedTarget(target, request);
+            return;
+        }
+
+        GC.SuppressFinalize(target);
+    }
+
+    private static void DisposeRejectedTarget(RenderTarget target, RenderTargetLeaseSession request)
+    {
+        try
+        {
+            target.Dispose();
+        }
+        catch (Exception cleanup)
+        {
+            request.RecordCleanupFailure(cleanup);
+        }
+    }
+
+    private RenderTarget? CreateTarget(PixelSize deviceSize, RenderTargetLeaseSession request)
+        => _factory is null
+            ? CreateDefaultTarget(deviceSize, ResolveAllocationContextHandle(request))
+            : _factory.Create(GetAllocationDescriptor(deviceSize, request));
+
+    private RenderTargetAllocationDescriptor GetAllocationDescriptor(
+        PixelSize deviceSize,
+        RenderTargetLeaseSession request)
+        => new(
+            deviceSize,
+            _graphicsContext,
+            ResolveAllocationContextHandle(request));
+
+    // Only a request rendering into a caller-owned destination carries a handle of its own. A
+    // target-less request on a pool that already bound a context still has to allocate on that
+    // context, because every surface the pool hands out is checked against it.
+    private nint? ResolveAllocationContextHandle(RenderTargetLeaseSession request)
+        => request.ExpectedContextHandle ?? (_hasContext ? _contextHandle : null);
+
+    private static RenderTarget? CreateDefaultTarget(
+        PixelSize deviceSize,
+        nint? contextHandle)
+    {
+        if (contextHandle == 0)
+        {
+            SKSurface? surface = SKSurface.Create(new SKImageInfo(
+                deviceSize.Width,
+                deviceSize.Height,
+                SKColorType.RgbaF16,
+                SKAlphaType.Premul,
+                SKColorSpace.CreateSrgbLinear()));
+            return surface is null
+                ? null
+                : new CpuRenderTarget(surface, deviceSize);
+        }
+
+        return RenderTarget.Create(deviceSize.Width, deviceSize.Height);
+    }
+
+    private const string CleanupFailureMessage = "One or more pooled render targets failed to dispose.";
+
+    private static void ThrowCleanupFailures(List<Exception> failures)
+        => CleanupFailures.ThrowIfAny(failures, CleanupFailureMessage);
+
+    private sealed class CpuRenderTarget(SKSurface surface, PixelSize size)
+        : RenderTarget(surface, size.Width, size.Height);
+}

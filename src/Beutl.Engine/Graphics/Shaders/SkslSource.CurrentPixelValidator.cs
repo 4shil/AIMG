@@ -321,3 +321,327 @@ public sealed partial class SkslSource
             string previous = _tokens[index - 1].Text;
             if (previous is "{" or ";" or "}")
                 return true;
+            return previous == "("
+                   && index >= 2
+                   && _tokens[index - 2].Text == "for";
+        }
+
+        private void ValidateFunction(FunctionDeclaration function)
+        {
+            ValidateIdentifiers(function.BodyStart, function.BodyEnd, function.Locals);
+            ValidateResourceSampling(function.BodyStart, function.BodyEnd, function.Locals);
+        }
+
+        private void ValidateResourceSampling(
+            int start,
+            int end,
+            HashSet<string>? locals)
+        {
+            for (int index = start; index + 2 < end; index++)
+            {
+                if (_tokens[index].Text != "." || _tokens[index + 1].Text != "eval")
+                    continue;
+
+                if (index == start
+                    || !_tokens[index - 1].IsIdentifier
+                    || Resolve(_tokens[index - 1].Text, locals) != SymbolKind.Shader
+                    || _tokens[index + 2].Text != "(")
+                {
+                    throw ValidationError(
+                        "CurrentPixel resource sampling must use a directly declared shader binding followed by '.eval(...)'.");
+                }
+
+                int close = FindMatching(index + 2, "(", ")");
+                if (close > end)
+                    throw ValidationError("A CurrentPixel resource eval call escapes its validated expression.");
+                int argumentStart = index + 3;
+                if (argumentStart == close || ContainsTopLevelComma(argumentStart, close))
+                {
+                    throw ValidationError(
+                        "CurrentPixel resource eval requires exactly one value-coordinate expression.");
+                }
+            }
+        }
+
+        private void ValidateIdentifiers(int start, int end, HashSet<string>? locals)
+        {
+            for (int index = start; index < end; index++)
+            {
+                SkslToken token = _tokens[index];
+                if (!token.IsIdentifier)
+                    continue;
+
+                string name = token.Text;
+                if (name.StartsWith("sk_", StringComparison.Ordinal)
+                    || s_forbiddenIdentifiers.Contains(name))
+                {
+                    throw ValidationError(
+                        $"CurrentPixel cannot use coordinate, derivative, or stage built-in '{name}'.");
+                }
+
+                if (index > start && _tokens[index - 1].Text == ".")
+                {
+                    if (name != "eval" && !IsSwizzle(name))
+                    {
+                        throw ValidationError(
+                            $"CurrentPixel member '{name}' is not a value swizzle or restricted resource eval.");
+                    }
+                    continue;
+                }
+
+                if (s_languageKeywords.Contains(name)
+                    || s_precisionQualifiers.Contains(name)
+                    || s_valueTypes.Contains(name))
+                {
+                    continue;
+                }
+
+                if (s_valueBuiltins.Contains(name))
+                {
+                    if (index + 1 >= end || _tokens[index + 1].Text != "(")
+                        throw ValidationError($"CurrentPixel built-in '{name}' must be called directly.");
+                    continue;
+                }
+
+                SymbolKind? kind = Resolve(name, locals);
+                switch (kind)
+                {
+                    case SymbolKind.Value:
+                        break;
+                    case SymbolKind.Function:
+                        if (index + 1 >= end || _tokens[index + 1].Text != "(")
+                            throw ValidationError("CurrentPixel helper functions cannot be retained as values.");
+                        break;
+                    case SymbolKind.Shader:
+                        if (index + 3 >= end
+                            || _tokens[index + 1].Text != "."
+                            || _tokens[index + 2].Text != "eval"
+                            || _tokens[index + 3].Text != "(")
+                        {
+                            throw ValidationError(
+                                $"CurrentPixel shader resource '{name}' may be used only through restricted '.eval(...)'.");
+                        }
+                        break;
+                    default:
+                        throw ValidationError(
+                            $"CurrentPixel identifier '{name}' is not a declared value or an allowed deterministic built-in.");
+                }
+            }
+        }
+
+        private SymbolKind? Resolve(string name, HashSet<string>? locals)
+        {
+            if (locals?.Contains(name) == true)
+                return SymbolKind.Value;
+            return _globals.TryGetValue(name, out SymbolKind kind) ? kind : null;
+        }
+
+        private void AddGlobal(string name, SymbolKind kind)
+        {
+            if (_allLocalNames.Contains(name) || !_globals.TryAdd(name, kind))
+                throw ValidationError($"CurrentPixel declaration '{name}' conflicts with another declaration.");
+        }
+
+        private void AddLocal(string name, HashSet<string> locals)
+        {
+            ValidateDeclaredName(name, allowApply: false);
+            if (_globals.ContainsKey(name) || !locals.Add(name))
+                throw ValidationError($"CurrentPixel local '{name}' shadows another declaration.");
+            _allLocalNames.Add(name);
+        }
+
+        private static void ValidateDeclaredName(string name, bool allowApply)
+        {
+            if (name == "src" || name == "main" || name == "apply" && !allowApply)
+            {
+                throw ValidationError($"CurrentPixel declaration name '{name}' is reserved by the renderer.");
+            }
+            if (name.StartsWith("__beutl", StringComparison.Ordinal)
+                || IsFilterEffectBindingName(name)
+                || name.StartsWith("sk_", StringComparison.Ordinal)
+                || s_languageKeywords.Contains(name)
+                || s_precisionQualifiers.Contains(name)
+                || s_valueTypes.Contains(name)
+                || s_valueBuiltins.Contains(name)
+                || s_forbiddenIdentifiers.Contains(name))
+            {
+                throw ValidationError($"CurrentPixel declaration name '{name}' cannot be renamed safely.");
+            }
+        }
+
+        private bool ContainsToken(int start, int end, string value)
+        {
+            for (int index = start; index < end; index++)
+            {
+                if (_tokens[index].Text == value)
+                    return true;
+            }
+            return false;
+        }
+
+        private int FindStatementEnd(int start, int limit = int.MaxValue)
+        {
+            int parentheses = 0;
+            int brackets = 0;
+            int braces = 0;
+            int end = Math.Min(limit, _tokens.Count);
+            for (int index = start; index < end; index++)
+            {
+                switch (_tokens[index].Text)
+                {
+                    case "(": parentheses++; break;
+                    case ")":
+                        if (parentheses == 0)
+                            throw ValidationError("A CurrentPixel declaration crosses its containing scope.");
+                        parentheses--;
+                        break;
+                    case "[": brackets++; break;
+                    case "]":
+                        if (brackets == 0)
+                            throw ValidationError("A CurrentPixel declaration has an invalid array expression.");
+                        brackets--;
+                        break;
+                    case "{": braces++; break;
+                    case "}":
+                        if (braces == 0)
+                            throw ValidationError("A CurrentPixel declaration crosses its containing block.");
+                        braces--;
+                        break;
+                    case ";" when parentheses == 0 && brackets == 0 && braces == 0:
+                        return index;
+                }
+            }
+
+            throw ValidationError("A CurrentPixel declaration must end with ';'.");
+        }
+
+        private bool ContainsTopLevelComma(int start, int end)
+        {
+            int parentheses = 0;
+            int brackets = 0;
+            int braces = 0;
+            for (int index = start; index < end; index++)
+            {
+                switch (_tokens[index].Text)
+                {
+                    case "(": parentheses++; break;
+                    case ")": parentheses--; break;
+                    case "[": brackets++; break;
+                    case "]": brackets--; break;
+                    case "{": braces++; break;
+                    case "}": braces--; break;
+                    case "," when parentheses == 0 && brackets == 0 && braces == 0:
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private int FindTopLevelCommaOrEnd(int start, int end)
+        {
+            int parentheses = 0;
+            int brackets = 0;
+            for (int index = start; index < end; index++)
+            {
+                switch (_tokens[index].Text)
+                {
+                    case "(": parentheses++; break;
+                    case ")": parentheses--; break;
+                    case "[": brackets++; break;
+                    case "]": brackets--; break;
+                    case "," when parentheses == 0 && brackets == 0:
+                        return index;
+                }
+            }
+            return end;
+        }
+
+        private int FindMatching(int openIndex, string open, string close)
+        {
+            Expect(openIndex, open, $"Expected '{open}'.");
+            int depth = 0;
+            for (int index = openIndex; index < _tokens.Count; index++)
+            {
+                if (_tokens[index].Text == open)
+                    depth++;
+                else if (_tokens[index].Text == close && --depth == 0)
+                    return index;
+            }
+            throw ValidationError($"The CurrentPixel source has an unmatched '{open}'.");
+        }
+
+        private int? ParseOptionalFixedArray(ref int index, int limit = int.MaxValue)
+        {
+            int end = Math.Min(limit, _tokens.Count);
+            if (index >= end || _tokens[index].Text != "[")
+                return null;
+            if (index + 2 >= end
+                || !int.TryParse(_tokens[index + 1].Text, out int extent)
+                || extent <= 0
+                || _tokens[index + 2].Text != "]")
+            {
+                throw ValidationError("CurrentPixel arrays require one positive fixed integer extent.");
+            }
+            index += 3;
+            return extent;
+        }
+
+        private void SkipPrecision(ref int index, int limit = int.MaxValue)
+        {
+            if (index < Math.Min(limit, _tokens.Count) && s_precisionQualifiers.Contains(_tokens[index].Text))
+                index++;
+        }
+
+        private string ReadIdentifier(ref int index, string message, int limit = int.MaxValue)
+        {
+            if (index >= Math.Min(limit, _tokens.Count) || !_tokens[index].IsIdentifier)
+                throw ValidationError(message);
+            return _tokens[index++].Text;
+        }
+
+        private void Expect(int index, string expected, string message)
+        {
+            if (index >= _tokens.Count || _tokens[index].Text != expected)
+                throw ValidationError(message);
+        }
+
+        private static bool IsSwizzle(string name)
+        {
+            if (name.Length is < 1 or > 4)
+                return false;
+            return IsSwizzleAlphabet(name, "xyzw")
+                   || IsSwizzleAlphabet(name, "rgba")
+                   || IsSwizzleAlphabet(name, "stpq");
+        }
+
+        private static bool IsSwizzleAlphabet(string value, string alphabet)
+        {
+            foreach (char current in value)
+            {
+                if (!alphabet.Contains(current, StringComparison.Ordinal))
+                    return false;
+            }
+            return true;
+        }
+
+        private static ArgumentException ValidationError(string message)
+            => new(message, "source");
+
+        private enum SymbolKind
+        {
+            Value,
+            Shader,
+            Function,
+        }
+
+        private readonly record struct ParameterDeclaration(string Type, string Name, int? ArrayExtent);
+
+        private readonly record struct ExpressionRange(int Start, int End);
+
+        private sealed record FunctionDeclaration(int BodyStart, int BodyEnd, HashSet<string> Locals);
+    }
+
+    private sealed record CurrentPixelValidationResult(
+        IReadOnlyDictionary<string, SkslUniformDeclaration> Uniforms,
+        IReadOnlySet<string> TopLevelSymbols);
+}
