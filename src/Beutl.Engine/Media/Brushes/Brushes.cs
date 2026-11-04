@@ -354,3 +354,359 @@ public static partial class Brushes
     /// Gets an <see cref="Colors.LightPink"/> colored brush.
     /// </summary>
     public static SolidColorBrush LightPink => KnownColor.LightPink.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.LightSalmon"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush LightSalmon => KnownColor.LightSalmon.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.LightSeaGreen"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush LightSeaGreen => KnownColor.LightSeaGreen.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.LightSkyBlue"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush LightSkyBlue => KnownColor.LightSkyBlue.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.LightSlateGray"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush LightSlateGray => KnownColor.LightSlateGray.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.LightSteelBlue"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush LightSteelBlue => KnownColor.LightSteelBlue.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.LightYellow"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush LightYellow => KnownColor.LightYellow.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Lime"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Lime => KnownColor.Lime.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.LimeGreen"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush LimeGreen => KnownColor.LimeGreen.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Linen"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Linen => KnownColor.Linen.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Magenta"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Magenta => KnownColor.Magenta.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Maroon"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Maroon => KnownColor.Maroon.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.MediumAquamarine"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush MediumAquamarine => KnownColor.MediumAquamarine.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.MediumBlue"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush MediumBlue => KnownColor.MediumBlue.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.MediumOrchid"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush MediumOrchid => KnownColor.MediumOrchid.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.MediumPurple"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush MediumPurple => KnownColor.MediumPurple.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.MediumSeaGreen"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush MediumSeaGreen => KnownColor.MediumSeaGreen.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.MediumSlateBlue"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush MediumSlateBlue => KnownColor.MediumSlateBlue.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.MediumSpringGreen"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush MediumSpringGreen => KnownColor.MediumSpringGreen.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.MediumTurquoise"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush MediumTurquoise => KnownColor.MediumTurquoise.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.MediumVioletRed"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush MediumVioletRed => KnownColor.MediumVioletRed.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.MidnightBlue"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush MidnightBlue => KnownColor.MidnightBlue.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.MintCream"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush MintCream => KnownColor.MintCream.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.MistyRose"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush MistyRose => KnownColor.MistyRose.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Moccasin"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Moccasin => KnownColor.Moccasin.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.NavajoWhite"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush NavajoWhite => KnownColor.NavajoWhite.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Navy"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Navy => KnownColor.Navy.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.OldLace"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush OldLace => KnownColor.OldLace.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Olive"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Olive => KnownColor.Olive.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.OliveDrab"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush OliveDrab => KnownColor.OliveDrab.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Orange"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Orange => KnownColor.Orange.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.OrangeRed"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush OrangeRed => KnownColor.OrangeRed.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Orchid"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Orchid => KnownColor.Orchid.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.PaleGoldenrod"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush PaleGoldenrod => KnownColor.PaleGoldenrod.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.PaleGreen"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush PaleGreen => KnownColor.PaleGreen.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.PaleTurquoise"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush PaleTurquoise => KnownColor.PaleTurquoise.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.PaleVioletRed"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush PaleVioletRed => KnownColor.PaleVioletRed.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.PapayaWhip"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush PapayaWhip => KnownColor.PapayaWhip.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.PeachPuff"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush PeachPuff => KnownColor.PeachPuff.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Peru"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Peru => KnownColor.Peru.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Pink"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Pink => KnownColor.Pink.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Plum"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Plum => KnownColor.Plum.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.PowderBlue"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush PowderBlue => KnownColor.PowderBlue.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Purple"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Purple => KnownColor.Purple.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Red"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Red => KnownColor.Red.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.RosyBrown"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush RosyBrown => KnownColor.RosyBrown.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.RoyalBlue"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush RoyalBlue => KnownColor.RoyalBlue.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.SaddleBrown"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush SaddleBrown => KnownColor.SaddleBrown.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Salmon"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Salmon => KnownColor.Salmon.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.SandyBrown"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush SandyBrown => KnownColor.SandyBrown.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.SeaGreen"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush SeaGreen => KnownColor.SeaGreen.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.SeaShell"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush SeaShell => KnownColor.SeaShell.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Sienna"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Sienna => KnownColor.Sienna.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Silver"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Silver => KnownColor.Silver.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.SkyBlue"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush SkyBlue => KnownColor.SkyBlue.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.SlateBlue"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush SlateBlue => KnownColor.SlateBlue.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.SlateGray"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush SlateGray => KnownColor.SlateGray.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Snow"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Snow => KnownColor.Snow.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.SpringGreen"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush SpringGreen => KnownColor.SpringGreen.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.SteelBlue"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush SteelBlue => KnownColor.SteelBlue.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Tan"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Tan => KnownColor.Tan.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Teal"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Teal => KnownColor.Teal.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Thistle"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Thistle => KnownColor.Thistle.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Tomato"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Tomato => KnownColor.Tomato.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Transparent"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Transparent => KnownColor.Transparent.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Turquoise"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Turquoise => KnownColor.Turquoise.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Violet"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Violet => KnownColor.Violet.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Wheat"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Wheat => KnownColor.Wheat.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.White"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush White => KnownColor.White.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.WhiteSmoke"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush WhiteSmoke => KnownColor.WhiteSmoke.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.Yellow"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush Yellow => KnownColor.Yellow.ToBrush();
+
+    /// <summary>
+    /// Gets an <see cref="Colors.YellowGreen"/> colored brush.
+    /// </summary>
+    public static SolidColorBrush YellowGreen => KnownColor.YellowGreen.ToBrush();
+}

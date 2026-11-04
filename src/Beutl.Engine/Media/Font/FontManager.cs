@@ -404,3 +404,410 @@ public sealed partial class FontManager
         {
             ref FrozenDictionary<Typeface, SKTypeface>? value
                 = ref CollectionsMarshal.GetValueRefOrAddDefault(_fonts, fontFamily, out bool exists);
+
+            if (exists)
+            {
+                if (!value!.ContainsKey(tf) || replaceExisting)
+                {
+                    // Replaced faces can still be held by renderers; keep their handles alive.
+                    value = value.Where(entry => entry.Key != tf).Append(new(tf, typeface))
+                        .ToFrozenDictionary();
+                    if (_deferredFonts.TryGetValue(fontFamily, out var deferred))
+                        deferred[tf] = new Lazy<SKTypeface?>(() => typeface);
+                    return true;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                value = new Dictionary<Typeface, SKTypeface> { [tf] = typeface }.ToFrozenDictionary();
+                if (_deferredFonts.TryGetValue(fontFamily, out var deferred))
+                    deferred[tf] = new Lazy<SKTypeface?>(() => typeface);
+                return true;
+            }
+        }
+    }
+
+    public static IEnumerable<SKTypeface> OpenFontFaces(string file)
+    {
+        int count = GetFontFaceCount(file);
+        FontCollection? collection = null;
+        for (int index = 0; index < count; index++)
+        {
+            SKTypeface? face = index == 0 || !OperatingSystem.IsMacOS()
+                ? SKTypeface.FromFile(file, index)
+                : (collection ??= new FontCollection(file)).LoadCopy(index);
+            if (face is not null) yield return face;
+        }
+    }
+
+    // The family of every face of a file; on macOS later faces are named from their tables instead of copied.
+    internal static IEnumerable<string> ReadFamilyNames(string file)
+    {
+        int count = GetFontFaceCount(file);
+        for (int index = 0; index < (OperatingSystem.IsMacOS() ? Math.Min(count, 1) : count); index++)
+        {
+            using SKTypeface? face = SKTypeface.FromFile(file, index);
+            if (face is not null) yield return face.FamilyName;
+        }
+
+        if (count > 1 && OperatingSystem.IsMacOS())
+        {
+            using FileStream stream = File.OpenRead(file);
+            foreach ((_, string family, _) in FontCollection.ReadLaterFamilies(stream, count))
+                yield return family;
+        }
+    }
+
+    private static int GetFontFaceCount(string file)
+    {
+        try
+        {
+            using var stream = File.OpenRead(file);
+            Span<byte> header = stackalloc byte[12];
+            return GetFontFaceCount(header[..stream.Read(header)], stream.Length);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 0; }
+    }
+
+    private static int GetFontFaceCount(ReadOnlySpan<byte> header, long length)
+    {
+        if (header.Length < 12 || !header[..4].SequenceEqual("ttcf"u8)) return 1;
+        uint count = BinaryPrimitives.ReadUInt32BigEndian(header[8..]);
+        return count > 0 && count <= 1024 && 12L + count * 4 <= length ? (int)count : 0;
+    }
+
+    // Every manager of a root shares the faces of the same file while any of them, or text drawn with them, holds them.
+    private SKTypeface? LoadSharedFace(string hash, int index, Func<SKTypeface?> load)
+    {
+        string key = hash + ":" + index;
+        Dictionary<string, WeakReference<SKTypeface>> cache = _root._sharedFaces;
+        lock (cache)
+        {
+            if (cache.TryGetValue(key, out WeakReference<SKTypeface>? cached) && cached.TryGetTarget(out SKTypeface? live))
+                return live;
+            SKTypeface? face = load();
+            if (face is not null)
+            {
+                // Entries of faces that went are dropped as faces are added, so the cache does not grow with them.
+                if (cache.Count > 0 && cache.Count % 64 == 0)
+                {
+                    foreach ((string staleKey, WeakReference<SKTypeface> stale) in cache)
+                    {
+                        if (!stale.TryGetTarget(out _))
+                            cache.Remove(staleKey);
+                    }
+                }
+
+                cache[key] = new WeakReference<SKTypeface>(face);
+            }
+            return face;
+        }
+    }
+
+    private static void AddLazyFace(
+        Dictionary<FontFamily, List<(FontCollection Collection, int Index)>> lazyFaces,
+        FontFamily family, FontCollection collection, int index)
+    {
+        if (!lazyFaces.TryGetValue(family, out var faces))
+            lazyFaces[family] = faces = [];
+        faces.Add((collection, index));
+    }
+
+    // Loads the lazy faces of the family with their own keys. Callers hold _gate.
+    private void LoadLazyFaces(FontFamily family)
+    {
+        if (_lazyProjectFaces.Remove(family, out var projectFaces))
+        {
+            foreach (IGrouping<string, SKTypeface> loaded in projectFaces
+                         .Select(lazy => LoadLazyFace(lazy.Collection, lazy.Index))
+                         .OfType<SKTypeface>()
+                         .GroupBy(face => face.FamilyName))
+            {
+                var loadedFamily = new FontFamily(loaded.Key);
+                SKTypeface[] known = _projectFonts.TryGetValue(loadedFamily, out var existing) ? [.. existing.Values] : [];
+                _projectFonts[loadedFamily] = TypefaceCollection.Create([.. known, .. loaded]);
+            }
+        }
+
+        if (_lazyFaces.Remove(family, out var faces))
+        {
+            foreach ((FontCollection collection, int index) in faces)
+            {
+                // A shared face can be in use elsewhere.
+                if (LoadLazyFace(collection, index) is { } face && !AddFont(face) && collection.Hash is null)
+                    face.Dispose();
+            }
+        }
+    }
+
+    private SKTypeface? LoadLazyFace(FontCollection collection, int index)
+    {
+        try
+        {
+            return collection.Hash is { } hash
+                ? LoadSharedFace(hash, index, () => collection.LoadCopy(index))
+                : collection.LoadCopy(index);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogError(ex, "Failed to load font from {File}", collection.File);
+            return null;
+        }
+    }
+
+    public ImmutableArray<Typeface> GetTypefaces(FontFamily fontFamily)
+    {
+        lock (_gate)
+        {
+            LoadLazyFaces(fontFamily);
+            if (_projectFonts.TryGetValue(fontFamily, out var project))
+                return project.Keys;
+            if (_parent is not null)
+                return _parent.GetTypefaces(fontFamily);
+            if (_deferredFonts.TryGetValue(fontFamily, out var deferred))
+                return [.. deferred.Keys];
+            return _fonts.TryGetValue(fontFamily, out var value) ? value.Keys : [];
+        }
+    }
+
+    internal SKTypeface ResolveSkia(Typeface typeface)
+    {
+        lock (_gate)
+        {
+            // An unregistered family is ordinary input (uninstalled font, or a subfamily name such
+            // as "Inter 28pt"), so this runs inside the render pass and must not throw.
+            if (TryResolveTypeface(typeface, out SKTypeface? face))
+            {
+                return _root._faces.Get(face, typeface.Weight);
+            }
+
+            // ToSkia() runs per text layout, so an unregistered family in a multi-frame render
+            // would log once per frame per layout; report each missing family once.
+            if (_reportedMissingFamilies.Add(typeface.FontFamily))
+            {
+                _logger.LogWarning(
+                    "Font family '{FontFamily}' is not registered; falling back to '{Fallback}'",
+                    typeface.FontFamily.Name,
+                    DefaultTypeface.FontFamily.Name);
+            }
+
+            return TryResolveTypeface(new Typeface(DefaultTypeface.FontFamily, typeface.Style, typeface.Weight), out var fallback)
+                ? _root._faces.Get(fallback, typeface.Weight)
+                : _root._faces.GetRenderFace(SKTypeface.Default);
+        }
+    }
+
+    // Test-only (via InternalsVisibleTo): the face a registered typeface renders with.
+    internal SKTypeface GetRenderFace(SKTypeface typeface)
+    {
+        return _root._faces.GetRenderFace(typeface);
+    }
+
+    // Callers hold _gate. A fork asks its parent, under the parent's gate, for a family it does not hold.
+    private bool TryResolveTypeface(Typeface typeface, out SKTypeface face)
+    {
+        LoadLazyFaces(typeface.FontFamily);
+        if (_projectFonts.TryGetValue(typeface.FontFamily, out var project))
+        {
+            face = project.Get(typeface);
+            return true;
+        }
+        if (_parent is not null)
+        {
+            lock (_parent._gate)
+                return _parent.TryResolveTypeface(typeface, out face);
+        }
+        if (_deferredFonts.TryGetValue(typeface.FontFamily, out var deferred)
+            && deferred.Get(typeface).Value is { } loaded)
+        {
+            face = loaded;
+            return true;
+        }
+        if (_fonts.TryGetValue(typeface.FontFamily, out var fonts))
+        {
+            face = fonts.Get(typeface);
+            return true;
+        }
+        face = null!;
+        return false;
+    }
+
+    public bool IsRegistered(FontFamily fontFamily)
+    {
+        lock (_gate)
+        {
+            if (_projectFonts.ContainsKey(fontFamily) || _lazyProjectFaces.ContainsKey(fontFamily))
+                return true;
+            if (_parent is not null)
+                return _parent.IsRegistered(fontFamily);
+            return _fonts.ContainsKey(fontFamily) || _deferredFonts.ContainsKey(fontFamily) || _lazyFaces.ContainsKey(fontFamily);
+        }
+    }
+}
+
+// Maps a matched typeface to the face text draws with. Entries are keyed weakly by the matched typeface, so the faces
+// made for fonts a closed project loaded go with them. Shared by a root and its forks, so it locks for itself.
+internal sealed class FaceCache(SKFontManager? manager)
+{
+    private readonly Lock _gate = new();
+    private readonly ConditionalWeakTable<SKTypeface, SKTypeface> _renderFaces = new();
+    private readonly ConditionalWeakTable<SKTypeface, WeightInstances> _weights = new();
+
+    public SKTypeface Get(SKTypeface typeface, FontWeight weight)
+    {
+        lock (_gate) return InstantiateWeight(GetRenderFaceCore(typeface), weight);
+    }
+
+    // On Windows the face is FreeType's, created from the same font data (see FreeTypeFonts); without a manager it is
+    // the typeface itself.
+    public SKTypeface GetRenderFace(SKTypeface typeface)
+    {
+        lock (_gate) return GetRenderFaceCore(typeface);
+    }
+
+    private SKTypeface GetRenderFaceCore(SKTypeface typeface)
+    {
+        if (manager is null)
+        {
+            return typeface;
+        }
+
+        if (!_renderFaces.TryGetValue(typeface, out SKTypeface? face))
+        {
+            // CreateTypeface takes the stream over. A font the manager cannot open keeps drawing as is.
+            SKStreamAsset? stream = typeface.OpenStream(out int index);
+            face = (stream is null ? null : manager.CreateTypeface(stream, index)) ?? typeface;
+            _renderFaces.Add(typeface, face);
+        }
+
+        return face;
+    }
+
+    // A variable font registers once, as its default instance, so every weight resolves to that instance.
+    // Move the matched typeface along its wght axis to the requested weight instead; a typeface without the
+    // axis, or already at that weight, is returned as is.
+    private SKTypeface InstantiateWeight(SKTypeface typeface, FontWeight weight)
+    {
+        WeightInstances instances = _weights.GetValue(typeface, static face => new WeightInstances(WeightAxis.Find(face)));
+        if (instances.Axis is not { } weightAxis)
+        {
+            return typeface;
+        }
+
+        // Skia clamps to the axis as well; clamping first keeps a single instance per rendered weight.
+        float value = Math.Clamp((float)weight, weightAxis.Min, weightAxis.Max);
+        if (value == weightAxis.Position)
+        {
+            return typeface;
+        }
+
+        if (!instances.Faces.TryGetValue(value, out SKTypeface? instance))
+        {
+            ReadOnlySpan<SKFontVariationPositionCoordinate> position = [new() { Axis = WeightAxis.Tag, Value = value }];
+            instance = typeface.Clone(position) ?? typeface;
+            instances.Faces.Add(value, instance);
+        }
+
+        return instance;
+    }
+
+    // Axis is null when the typeface has no wght axis; Faces holds its instances by wght value.
+    private sealed class WeightInstances(WeightAxis? axis)
+    {
+        public WeightAxis? Axis { get; } = axis;
+
+        public Dictionary<float, SKTypeface> Faces { get; } = [];
+    }
+
+    private readonly record struct WeightAxis(float Min, float Max, float Position)
+    {
+        public static readonly SKFourByteTag Tag = new('w', 'g', 'h', 't');
+
+        public static WeightAxis? Find(SKTypeface typeface)
+        {
+            foreach (SKFontVariationAxis axis in typeface.VariationDesignParameters)
+            {
+                if (!axis.Tag.Equals(Tag))
+                {
+                    continue;
+                }
+
+                // A typeface created at a named instance sits at that instance rather than the axis default.
+                float position = axis.Default;
+                foreach (SKFontVariationPositionCoordinate coordinate in typeface.VariationDesignPosition)
+                {
+                    if (coordinate.Axis.Equals(Tag))
+                    {
+                        position = coordinate.Value;
+                    }
+                }
+
+                return new WeightAxis(axis.Min, axis.Max, position);
+            }
+
+            return null;
+        }
+    }
+}
+
+internal static class TypefaceCollection
+{
+    public static FrozenDictionary<Typeface, SKTypeface> Create(SKTypeface[] typefaces)
+    {
+        // Two files can describe the same family/style/weight — a material package
+        // shipping a font the system already has, say — and ToFrozenDictionary throws on
+        // a duplicate key, which would take out the whole FontManager initializer.
+        var map = new Dictionary<Typeface, SKTypeface>(typefaces.Length);
+        foreach (SKTypeface typeface in typefaces)
+        {
+            map.TryAdd(Typeface.FromSKTypeface(typeface), typeface);
+        }
+
+        return map.ToFrozenDictionary();
+    }
+
+    public static TValue Get<TValue>(this IReadOnlyDictionary<Typeface, TValue> typefaces, Typeface key)
+    {
+        if (typefaces.TryGetValue(key, out TValue? typeface))
+        {
+            return typeface;
+        }
+
+        int initialWeight = (int)key.Weight;
+
+        int weight = (int)key.Weight;
+
+        weight -= weight % 50; // make sure we start at a full weight
+
+        for (int i = 0; i < 2; i++)
+        {
+            for (int j = 0; j < initialWeight; j += 50)
+            {
+                if (weight - j >= 100)
+                {
+                    if (typefaces.TryGetValue(new Typeface(key.FontFamily, (FontStyle)i, (FontWeight)(weight - j)), out typeface))
+                    {
+                        return typeface;
+                    }
+                }
+
+                if (weight + j > 900)
+                {
+                    continue;
+                }
+
+                if (typefaces.TryGetValue(new Typeface(key.FontFamily, (FontStyle)i, (FontWeight)(weight + j)), out typeface))
+                {
+                    return typeface;
+                }
+            }
+        }
+
+        //Nothing was found so we try to get a regular typeface.
+        return typefaces.TryGetValue(new Typeface(key.FontFamily), out typeface) ? typeface : typefaces.Values.First();
+    }
+}

@@ -810,3 +810,816 @@ internal sealed class HtmlFrameService
         double seconds,
         double frameRate,
         string variablesJson,
+        bool includeStyles,
+        CancellationToken cancellationToken)
+    {
+        var page = new PageKey(request.Folder, request.EntryFile, request.Width, request.Height, request.DeviceScaleFactor, revision);
+        var ofPage = new OrderPage(request.Folder, request.EntryFile, request.Width, request.Height, revision);
+        double fps = frameRate > 0 && double.IsFinite(frameRate) ? frameRate : 30;
+        double at = Math.Round(seconds * fps) / fps;
+        // A time past the end of the page is its end, as it is for a frame, and it is one answer. The length is the one that is kept for these
+        // values, which is what the frames of this clip are held by, and not the tab's (a tab goes from one set of values to another): it is
+        // read before the answers that are kept are looked through, which are kept by the time that they were asked at, so that the time that
+        // is looked for is the time that was stored. Where it is not known the time is as it was asked.
+        if (KnownDuration(page, variablesJson) is { } length)
+        {
+            at = Clamp(at, length);
+        }
+
+        HtmlPageRequest open = request with { VariablesJson = variablesJson };
+        lock (_lock)
+        {
+            if (_pagesThatCannotSay.Contains(ofPage))
+            {
+                return null;
+            }
+
+            if (TryGetClips(new OrderKey(ofPage, variablesJson, at), includeStyles, out IReadOnlyDictionary<string, HtmlClipPaintInfo>? known))
+            {
+                return known;
+            }
+
+            if (!_pages.ContainsKey(new InstanceKey(page, 0)))
+            {
+                foreach (InstanceKey other in _pages.Keys)
+                {
+                    if (other.Lane == 0 && other.Page with { Scale = page.Scale } == page)
+                    {
+                        page = other.Page;
+                        open = open with { DeviceScaleFactor = other.Page.Scale };
+                        break;
+                    }
+                }
+            }
+        }
+
+        while (true)
+        {
+            PageEntry entry = GetOrOpenPage(page, open, cancellationToken);
+            lock (entry.Gate)
+            {
+                if (entry.IsClosed)
+                {
+                    continue;
+                }
+
+                // The length may have been learned while this waited for the tab, or be known only to the tab of another scale that answers (page
+                // is that tab's here, which says the same length for the same values).
+                double time = Clamp(at, KnownDuration(page, variablesJson));
+                var key = new OrderKey(ofPage, variablesJson, time);
+                lock (_lock)
+                {
+                    if (TryGetClips(key, includeStyles, out IReadOnlyDictionary<string, HtmlClipPaintInfo>? asked))
+                    {
+                        return asked;
+                    }
+                }
+
+                IReadOnlyDictionary<string, HtmlClipPaintInfo>? clips;
+                try
+                {
+                    clips = entry.Page.QueryClips(time, variablesJson, includeStyles, cancellationToken);
+                    RecordDuration(entry, variablesJson);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is not HtmlPageException)
+                {
+                    Drop(entry);
+                    throw new HtmlPageException($"The page could not be asked for its clips: {ex.Message}", HtmlPageFailure.Failed, ex);
+                }
+                catch (HtmlPageException)
+                {
+                    Drop(entry);
+                    throw;
+                }
+
+                lock (_lock)
+                {
+                    KeepClips(key, clips, includeStyles);
+                }
+
+                return clips;
+            }
+        }
+    }
+
+    /// <summary>Opens the page, if it is not open, and says how long it is for the variables of the request.</summary>
+    /// <returns>
+    /// The length in seconds from <c>window.__hf.duration</c> as the page gave it when it was drawn or asked with those variables last, or null
+    /// when the page does not say, or has not been drawn with them: a page can take its length from a variable.
+    /// </returns>
+    /// <exception cref="HtmlPageException">The page could not be opened.</exception>
+    public double? GetDuration(HtmlPageRequest request, long revision, CancellationToken cancellationToken)
+    {
+        var page = new PageKey(request.Folder, request.EntryFile, request.Width, request.Height, request.DeviceScaleFactor, revision);
+        GetOrOpenPage(page, request, cancellationToken);
+        return KnownDuration(page, request.VariablesJson ?? NoVariables);
+    }
+
+    /// <summary>
+    /// Says how long the page of this file is, when a page of it has said it: the length that it gave last, for the variables that it was last
+    /// drawn or asked with. It opens nothing.
+    /// </summary>
+    /// <returns>Whether the page gave a length.</returns>
+    public bool TryGetKnownDuration(string folder, string entryFile, out double seconds)
+    {
+        lock (_lock)
+        {
+            if (_knownDurations.TryGetValue((folder, entryFile), out double? known) && known is { } length)
+            {
+                seconds = length;
+                return true;
+            }
+        }
+
+        seconds = 0;
+        return false;
+    }
+
+    /// <summary>
+    /// Says how long the page of this file is for these variables, when a page of it has been drawn or asked with them: a page can take its
+    /// length from a variable, so the length that it gave for other values is not it. It opens nothing.
+    /// </summary>
+    /// <returns>Whether the page gave a length for these variables.</returns>
+    public bool TryGetKnownDuration(string folder, string entryFile, string variablesJson, out double seconds)
+    {
+        lock (_lock)
+        {
+            // The page at another size says the same length, and the file as it was before a change is another page: the newest counts.
+            long newest = long.MinValue;
+            double? length = null;
+            foreach ((DurationKey key, double? known) in _durations)
+            {
+                if (key.Page.Revision >= newest
+                    && string.Equals(key.Variables, variablesJson, StringComparison.Ordinal)
+                    && string.Equals(key.Page.EntryFile, entryFile, StringComparison.Ordinal)
+                    && string.Equals(key.Page.Folder, folder, StringComparison.Ordinal))
+                {
+                    newest = key.Page.Revision;
+                    length = known;
+                }
+            }
+
+            seconds = length ?? 0;
+            return length is not null;
+        }
+    }
+
+    /// <summary>Closes every page, and lets go of every frame; clips that are drawing a frame keep theirs.</summary>
+    public void Clear()
+    {
+        List<PageEntry> pages;
+        List<Counter<HtmlFrame>> frames;
+        lock (_lock)
+        {
+            pages = [.. _pages.Values];
+            _pages.Clear();
+            frames = [.. _frames.Values.Select(f => f.Counter)];
+            _frames.Clear();
+            _recent.Clear();
+            _openFailures.Clear();
+            _paintOrders.Clear();
+            _recentOrders.Clear();
+            _pagesThatCannotSay.Clear();
+            _weights.Clear();
+            _frameBytes = 0;
+        }
+
+        foreach (Counter<HtmlFrame> frame in frames)
+        {
+            frame.Release();
+        }
+
+        foreach (PageEntry page in pages)
+        {
+            page.Close();
+        }
+    }
+
+    private static double Clamp(double seconds, double? duration)
+    {
+        seconds = double.IsFinite(seconds) ? Math.Max(0, seconds) : 0;
+        return duration is { } length and > 0 ? Math.Min(seconds, length) : seconds;
+    }
+
+    // The time a frame is drawn at is what makes its pixels, so it is what the frame is kept by: frame 15 of 30 fps and frame 30 of
+    // 60 fps are the same frame, and frame 15 of 60 fps is not.
+    private static FrameKey MakeKey(PageKey page, double seconds, double fps, string variablesJson, HtmlClipSet? clips)
+        => new(page, Math.Round(seconds * fps) / fps, variablesJson, clips);
+
+    // The tab that draws a frame in the lane. A lane besides the first is a tab that is opened when a frame asks for two renders of the page
+    // at once, and it is opened for the frames after it: a frame does not wait for a browser to start, so until the lane is open the frame
+    // is drawn by the first one.
+    private PageEntry GetEntry(PageKey page, int lane, HtmlPageRequest request, CancellationToken cancellationToken)
+    {
+        if (lane > 0 && lane < MaxLanes && TryGetLane(page, lane, request) is { } extra)
+        {
+            return extra;
+        }
+
+        return GetOrOpenPage(page, request, cancellationToken);
+    }
+
+    // The open tab of the lane, or null: it is not there, in which case it starts to open, or it is opening.
+    private PageEntry? TryGetLane(PageKey page, int lane, HtmlPageRequest request)
+    {
+        var key = new InstanceKey(page, lane);
+        PageEntry entry;
+        lock (_lock)
+        {
+            if (_pages.TryGetValue(key, out PageEntry? existing))
+            {
+                existing.LastUsed = ++_clock;
+                existing.LastTick = Environment.TickCount64;
+                return existing.IsOpen ? existing : null;
+            }
+
+            // A lane is a copy of the page that is open, and only of a page that is.
+            if (!_pages.TryGetValue(new InstanceKey(page, 0), out PageEntry? first)
+                || !first.IsOpen
+                || _openFailures.TryGetValue(key, out OpenFailure failure) && Environment.TickCount64 - failure.At < OpenRetryDelay.TotalMilliseconds
+                || _pages.Keys.Count(static k => k.Lane > 0) >= MaxExtraLanes)
+            {
+                return null;
+            }
+
+            entry = new PageEntry(key) { LastUsed = ++_clock, LastTick = Environment.TickCount64 };
+            _pages[key] = entry;
+        }
+
+        // Opened by a thread of its own, behind the gate that frames of the lane wait at, so that none of them waits for it.
+        _ = Task.Factory.StartNew(
+            () => OpenExtra(entry, request),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+        return null;
+    }
+
+    private void OpenExtra(PageEntry entry, HtmlPageRequest request)
+    {
+        BeforeOpening?.Invoke(entry.Key.Lane);
+        lock (entry.Gate)
+        {
+            // The tab was closed to make room, or with the others, before this had the gate: nothing is left that it could be opened for, and
+            // a page that was opened for it now would stay open, since nobody closes an entry that was closed.
+            if (entry.IsClosed)
+            {
+                return;
+            }
+
+            try
+            {
+                Open(entry, request, CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogDebug(ex, "A second tab of an HTML page could not be opened; the frames are drawn by the first");
+                return;
+            }
+        }
+
+        // It is open, and unused until a frame asks for it: it is closed if none does for as long as a lane may go unused.
+        lock (_lock)
+        {
+            entry.LastTick = Environment.TickCount64;
+            ArmIdleTimer();
+        }
+    }
+
+    // Closes the lanes besides the first that have not drawn for ExtraLaneIdle: each is a browser tab that holds the memory of a page. A timer
+    // calls it, when the first of them is due, and it sets the timer again for the next.
+    private void CloseIdleLanes()
+    {
+        List<PageEntry>? idle = null;
+        long now = Environment.TickCount64;
+        lock (_lock)
+        {
+            foreach ((InstanceKey key, PageEntry entry) in _pages)
+            {
+                if (key.Lane > 0 && entry.IsOpen && now - entry.LastTick >= _extraLaneIdle.TotalMilliseconds)
+                {
+                    (idle ??= []).Add(entry);
+                }
+            }
+
+            if (idle is not null)
+            {
+                foreach (PageEntry entry in idle)
+                {
+                    _pages.Remove(entry.Key);
+                }
+            }
+
+            ArmIdleTimer();
+        }
+
+        if (idle is not null)
+        {
+            foreach (PageEntry entry in idle)
+            {
+                entry.Close();
+            }
+        }
+    }
+
+    // Under _lock. Wakes the service when the first of the lanes besides the first is due to be closed, which is ExtraLaneIdle after it was
+    // last used; one that is used meanwhile is found not to be due then, and the timer is set for the next.
+    private void ArmIdleTimer()
+    {
+        long due = long.MaxValue;
+        foreach ((InstanceKey key, PageEntry entry) in _pages)
+        {
+            if (key.Lane > 0 && entry.IsOpen)
+            {
+                due = Math.Min(due, entry.LastTick + (long)_extraLaneIdle.TotalMilliseconds);
+            }
+        }
+
+        if (due == long.MaxValue)
+        {
+            _idleTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+            return;
+        }
+
+        _idleTimer ??= new Timer(static state => ((HtmlFrameService)state!).CloseIdleLanes(), this, Timeout.Infinite, Timeout.Infinite);
+        _idleTimer.Change(Math.Max(1, due - Environment.TickCount64), Timeout.Infinite);
+    }
+
+    private PageEntry GetOrOpenPage(PageKey page, HtmlPageRequest request, CancellationToken cancellationToken)
+    {
+        var key = new InstanceKey(page, 0);
+        while (true)
+        {
+            List<PageEntry>? evicted = null;
+            PageEntry entry;
+            lock (_lock)
+            {
+                if (_pages.TryGetValue(key, out PageEntry? existing))
+                {
+                    existing.LastUsed = ++_clock;
+                    existing.LastTick = Environment.TickCount64;
+                    entry = existing;
+                }
+                else
+                {
+                    if (_openFailures.TryGetValue(key, out OpenFailure failure))
+                    {
+                        if (Environment.TickCount64 - failure.At < OpenRetryDelay.TotalMilliseconds)
+                        {
+                            throw new HtmlPageException(failure.Message, failure.Kind);
+                        }
+
+                        _openFailures.Remove(key);
+                    }
+
+                    entry = new PageEntry(key) { LastUsed = ++_clock, LastTick = Environment.TickCount64 };
+                    if (_pages.Count(static p => p.Key.Lane == 0) >= MaxOpenPages)
+                    {
+                        // The page used longest ago goes, and its lanes with it: a lane is a copy of a page that is no longer open.
+                        InstanceKey oldest = _pages.Where(static p => p.Key.Lane == 0).MinBy(static p => p.Value.LastUsed).Key;
+                        evicted = [];
+                        foreach (InstanceKey other in _pages.Keys.Where(k => k.Page == oldest.Page).ToArray())
+                        {
+                            evicted.Add(_pages[other]);
+                            _pages.Remove(other);
+                        }
+                    }
+
+                    _pages[key] = entry;
+                }
+            }
+
+            if (evicted is not null)
+            {
+                foreach (PageEntry closing in evicted)
+                {
+                    closing.Close();
+                }
+            }
+
+            if (!entry.IsOpen)
+            {
+                BeforeOpening?.Invoke(0);
+            }
+
+            // Several clips can ask for one page at once: the first opens it, and the others wait here for it.
+            lock (entry.Gate)
+            {
+                if (entry.IsOpen)
+                {
+                    return entry;
+                }
+
+                // The page was evicted to make room, or closed with the others, before it was opened (frames of several pages drawn at once
+                // evict an entry that is not open yet): a page that was opened for it now would stay open. Another entry is made.
+                if (entry.IsClosed)
+                {
+                    continue;
+                }
+
+                if (entry.Failed)
+                {
+                    // The one that was opening it failed and told the others by this; they ask again.
+                    continue;
+                }
+
+                Open(entry, request, cancellationToken);
+                return entry;
+            }
+        }
+    }
+
+    // Opens the page of the entry, under its gate, and records what it said of itself; a page that cannot be opened is forgotten, and
+    // not tried again for a while.
+    private void Open(PageEntry entry, HtmlPageRequest request, CancellationToken cancellationToken)
+    {
+        InstanceKey key = entry.Key;
+        try
+        {
+            entry.Page = _provider.Open(request, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            entry.Failed = true;
+            HtmlPageException? failure = ex as HtmlPageException;
+            if (ex is not OperationCanceledException)
+            {
+                failure ??= new HtmlPageException($"The page could not be opened: {ex.Message}", HtmlPageFailure.Failed, ex);
+            }
+
+            lock (_lock)
+            {
+                if (_pages.TryGetValue(key, out PageEntry? current) && ReferenceEquals(current, entry))
+                {
+                    _pages.Remove(key);
+                }
+
+                // A browser that is not installed, or is being downloaded, is found out at once, and may be installed by the next frame.
+                if (failure is { Failure: not (HtmlPageFailure.RendererMissing or HtmlPageFailure.RendererInstalling) })
+                {
+                    _openFailures[key] = new OpenFailure(Environment.TickCount64, failure.Message, failure.Failure);
+                }
+            }
+
+            if (failure is null || ReferenceEquals(failure, ex))
+            {
+                throw;
+            }
+
+            throw failure;
+        }
+
+        RecordDuration(entry, request.VariablesJson ?? NoVariables);
+        lock (_lock)
+        {
+            _openFailures.Remove(key);
+        }
+    }
+
+    // Under the gate of the entry, after a call into its page. A page says its length each time that it is opened, drawn or asked, and a page
+    // that took it from a variable says another for values that it loads again for: what it says now is its length for the variables of the
+    // call. It is kept by the variables, for every tab, which is what a frame is held to the end of the page by, and for the clips that ask
+    // how long their page is.
+    private double? RecordDuration(PageEntry entry, string variablesJson)
+    {
+        double? duration = entry.Page.HasFrameContract ? entry.Page.Duration : null;
+        PageKey page = entry.Key.Page;
+        lock (_lock)
+        {
+            KeepDuration(new DurationKey(page, variablesJson), duration, replace: true);
+            _knownDurations[(page.Folder, page.EntryFile)] = duration;
+        }
+
+        return duration;
+    }
+
+    // Under _lock. The values of a clip that animate are a set for each frame, so the lengths are let go of at a limit; the ones that are kept
+    // with a frame come back with it (TryGetCached).
+    private void KeepDuration(DurationKey key, double? duration, bool replace)
+    {
+        if (_durations.ContainsKey(key))
+        {
+            if (replace)
+            {
+                _durations[key] = duration;
+            }
+
+            return;
+        }
+
+        if (_durations.Count >= Math.Max(1, MaxDurations))
+        {
+            _durations.Clear();
+        }
+
+        _durations[key] = duration;
+    }
+
+    private void Drop(PageEntry entry)
+    {
+        lock (_lock)
+        {
+            if (_pages.TryGetValue(entry.Key, out PageEntry? current) && ReferenceEquals(current, entry))
+            {
+                _pages.Remove(entry.Key);
+            }
+        }
+
+        entry.Close();
+    }
+
+    private bool TryGetCached(FrameKey key, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Counter<HtmlFrame>? counter)
+    {
+        lock (_lock)
+        {
+            if (_frames.TryGetValue(key, out FrameEntry? entry) && entry.Counter.TryAddRef())
+            {
+                _recent.Remove(entry.Node);
+                _recent.AddFirst(entry.Node);
+                // The page is not asked for a frame that is served from here, so a length that the limit let go of while the frame was kept
+                // would not be said again, and the clip that shows the frame would not know how long its page is: it comes back with the frame.
+                KeepDuration(new DurationKey(key.Page, key.Variables), entry.Duration, replace: false);
+                counter = entry.Counter;
+                return true;
+            }
+        }
+
+        counter = null;
+        return false;
+    }
+
+    // A frame that stands for the frame of another time says there what the page reported at its own: the clip that shows it reports it, and
+    // the page may not have reported it at that other time. A frame with something to say is therefore not one that a page is asked to
+    // stand in for a later time; the page is drawn there, and what it reports then is what that frame says.
+    private bool TryGetCachedWithoutWarnings(FrameKey key, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Counter<HtmlFrame>? counter)
+    {
+        if (TryGetCached(key, out counter))
+        {
+            if (counter.Value.Warnings.Count == 0)
+            {
+                return true;
+            }
+
+            counter.Release();
+            counter = null;
+        }
+
+        return false;
+    }
+
+    // Under _lock. An answer kept without the styles does not serve a question that wants them.
+    private bool TryGetClips(OrderKey key, bool includeStyles, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out IReadOnlyDictionary<string, HtmlClipPaintInfo>? clips)
+    {
+        if (_paintOrders.TryGetValue(key, out ClipsEntry? entry) && (entry.HasStyles || !includeStyles))
+        {
+            _recentOrders.Remove(entry.Node);
+            _recentOrders.AddFirst(entry.Node);
+            clips = entry.Clips;
+            return true;
+        }
+
+        clips = null;
+        return false;
+    }
+
+    // Under _lock. A page that cannot say is remembered for the page, and not for a time: it is the page that cannot.
+    private void KeepClips(OrderKey key, IReadOnlyDictionary<string, HtmlClipPaintInfo>? clips, bool hasStyles)
+    {
+        if (clips is null)
+        {
+            _pagesThatCannotSay.Add(key.Page);
+            return;
+        }
+
+        if (_paintOrders.TryGetValue(key, out ClipsEntry? old))
+        {
+            _recentOrders.Remove(old.Node);
+        }
+
+        var node = new LinkedListNode<OrderKey>(key);
+        _recentOrders.AddFirst(node);
+        _paintOrders[key] = new ClipsEntry(clips, hasStyles, node);
+        while (_paintOrders.Count > Math.Max(1, MaxPaintOrders))
+        {
+            LinkedListNode<OrderKey> last = _recentOrders.Last!;
+            _recentOrders.RemoveLast();
+            _paintOrders.Remove(last.Value);
+        }
+    }
+
+    private bool IsKept(FrameKey key, Counter<HtmlFrame> counter)
+    {
+        lock (_lock)
+        {
+            return _frames.TryGetValue(key, out FrameEntry? entry) && ReferenceEquals(entry.Counter, counter);
+        }
+    }
+
+    // The frame of an earlier time stands for the frame of this time, as the page says it is as it was: kept under this time as well, with a
+    // reference of its own. The pixels are the same, so they are counted once, and only until the last of the times that hold them goes.
+    private void KeepAlias(FrameKey key, Counter<HtmlFrame> counter, double? duration)
+    {
+        counter.AddRef();
+        try
+        {
+            Keep(key, counter, counter.Value.ByteCount, duration);
+        }
+        catch
+        {
+            if (!IsKept(key, counter))
+            {
+                counter.Release();
+            }
+
+            throw;
+        }
+    }
+
+    // The length is the one that the page said for the variables of the frame when it was drawn.
+    private void Keep(FrameKey key, Counter<HtmlFrame> counter, long bytes, double? duration)
+    {
+        List<Counter<HtmlFrame>>? released = null;
+        lock (_lock)
+        {
+            // The new entry is weighed before the one it replaces is let go, so a picture that is kept again under the same time is not
+            // taken off the scale for a moment.
+            Weigh(counter, bytes);
+            if (_frames.TryGetValue(key, out FrameEntry? old))
+            {
+                (released ??= []).Add(old.Counter);
+                _recent.Remove(old.Node);
+                Unweigh(old.Counter);
+            }
+
+            var node = new LinkedListNode<FrameKey>(key);
+            _recent.AddFirst(node);
+            _frames[key] = new FrameEntry(counter, node, duration);
+            while ((_frameBytes > FrameBudgetBytes || _frames.Count > MaxFrameEntries) && _recent.Count > 1)
+            {
+                LinkedListNode<FrameKey> last = _recent.Last!;
+                _recent.RemoveLast();
+                FrameEntry victim = _frames[last.Value];
+                _frames.Remove(last.Value);
+                Unweigh(victim.Counter);
+                (released ??= []).Add(victim.Counter);
+            }
+        }
+
+        if (released is not null)
+        {
+            foreach (Counter<HtmlFrame> frame in released)
+            {
+                frame.Release();
+            }
+        }
+    }
+
+    // Under _lock. A picture weighs what it is once, however many of the entries hold it: a frame that stands for the frames of other times
+    // is the same picture, and while any of them is kept the picture is in memory. Counted by the entry, an alias that weighs nothing would
+    // go on holding the picture after the entry that weighs it was pushed out, and the cache would hold more than the budget says.
+    private void Weigh(Counter<HtmlFrame> counter, long bytes)
+    {
+        if (_weights.TryGetValue(counter, out Weight? weight))
+        {
+            weight.Entries++;
+            return;
+        }
+
+        _weights[counter] = new Weight(bytes) { Entries = 1 };
+        _frameBytes += bytes;
+    }
+
+    // Under _lock. The bytes are given back when the last entry that holds the picture goes.
+    private void Unweigh(Counter<HtmlFrame> counter)
+    {
+        Weight weight = _weights[counter];
+        if (--weight.Entries == 0)
+        {
+            _weights.Remove(counter);
+            _frameBytes -= weight.Bytes;
+        }
+    }
+
+    private readonly record struct OpenFailure(long At, string Message, HtmlPageFailure Kind);
+
+    private readonly record struct DrawingEntry(TaskCompletionSource Done, int Lane, bool CanFallbackToLane0);
+
+    private readonly record struct PageKey(string Folder, string EntryFile, int Width, int Height, float Scale, long Revision);
+
+    // A page is open in one tab for each lane it is drawn in; the lane is not part of what a frame is, so frames are kept by PageKey.
+    private readonly record struct InstanceKey(PageKey Page, int Lane);
+
+    // What a tab drew last of a page: the parts, with the variables that make the page.
+    private readonly record struct DrawnKey(HtmlClipSet? Clips, string Variables);
+
+    private readonly record struct FrameKey(PageKey Page, double Seconds, string Variables, HtmlClipSet? Clips);
+
+    private readonly record struct DurationKey(PageKey Page, string Variables);
+
+    // The order of the clips of a page does not depend on the scale it is drawn at.
+    private readonly record struct OrderPage(string Folder, string EntryFile, int Width, int Height, long Revision);
+
+    // It is the order of a page at a time, as the variables make the page.
+    private readonly record struct OrderKey(OrderPage Page, string Variables, double Seconds);
+
+    private sealed record FrameEntry(Counter<HtmlFrame> Counter, LinkedListNode<FrameKey> Node, double? Duration);
+
+    /// <summary>What a picture weighs, and how many entries of the cache hold it.</summary>
+    private sealed class Weight(long bytes)
+    {
+        public long Bytes { get; } = bytes;
+
+        public int Entries { get; set; }
+    }
+
+    /// <summary>What a page said of its clips at a time, whether that has the styles, and its place in the list of those used lately.</summary>
+    private sealed record ClipsEntry(IReadOnlyDictionary<string, HtmlClipPaintInfo> Clips, bool HasStyles, LinkedListNode<OrderKey> Node);
+
+    private sealed class PageEntry(InstanceKey key)
+    {
+        // The most that a tab remembers of what it drew: frames of a page that is drawn with variables that animate are each of their own.
+        private const int MaxDrawn = 64;
+
+        private IHtmlPage? _page;
+
+        public readonly Lock Gate = new();
+
+        public InstanceKey Key { get; } = key;
+
+        public IHtmlPage Page
+        {
+            get => Volatile.Read(ref _page)!;
+            set => Volatile.Write(ref _page, value);
+        }
+
+        public long LastUsed { get; set; }
+
+        /// <summary>When the tab was last asked for, as <see cref="Environment.TickCount64"/> says.</summary>
+        public long LastTick { get; set; }
+
+        /// <summary>Number of in-flight draws currently assigned to this tab; updated via Interlocked.</summary>
+        public int ActiveDraws;
+
+        /// <summary>Consecutive newly rendered (non-reused) frames per clip set/variables (tracked on lane 0 under <see cref="_lock"/>).</summary>
+        private readonly Dictionary<DrawnKey, int> _freshDraws = [];
+
+        public int GetFreshDraws(DrawnKey parts) => _freshDraws.GetValueOrDefault(parts);
+
+        public void RecordFreshDraw(DrawnKey parts, bool reused)
+        {
+            if (reused)
+            {
+                _freshDraws[parts] = 0;
+                return;
+            }
+
+            if (_freshDraws.Count >= MaxDrawn && !_freshDraws.ContainsKey(parts))
+            {
+                _freshDraws.Clear();
+            }
+
+            _freshDraws[parts] = Math.Min(_freshDraws.GetValueOrDefault(parts) + 1, 8);
+        }
+
+        public bool Failed { get; set; }
+
+        public bool IsOpen => Volatile.Read(ref _page) is not null;
+
+        /// <summary>Where the frame that this tab drew last of some parts is kept; read and written under <see cref="Gate"/>.</summary>
+        public Dictionary<DrawnKey, FrameKey> Drawn { get; } = [];
+
+        public void Remember(DrawnKey parts, FrameKey frame)
+        {
+            if (Drawn.Count >= MaxDrawn && !Drawn.ContainsKey(parts))
+            {
+                Drawn.Clear();
+            }
+
+            Drawn[parts] = frame;
+        }
+
+        /// <summary>Whether the page was closed; read under <see cref="Gate"/>.</summary>
+        public bool IsClosed { get; private set; }
+
+        public void Close()
+        {
+            // A page that is being drawn finishes first; closing waits for the gate.
+            lock (Gate)
+            {
+                IsClosed = true;
+                try
+                {
+                    Page?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogDebug(ex, "A page did not close cleanly");
+                }
+            }
+        }
+    }
+}

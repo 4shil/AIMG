@@ -425,3 +425,431 @@ public static partial class Brushes
         /// </summary>
         public static SolidColorBrush.Resource LightPink { get; } =
             KnownColor.LightPink.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.LightSalmon"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource LightSalmon { get; } =
+            KnownColor.LightSalmon.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.LightSeaGreen"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource LightSeaGreen { get; } =
+            KnownColor.LightSeaGreen.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.LightSkyBlue"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource LightSkyBlue { get; } =
+            KnownColor.LightSkyBlue.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.LightSlateGray"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource LightSlateGray { get; } =
+            KnownColor.LightSlateGray.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.LightSteelBlue"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource LightSteelBlue { get; } =
+            KnownColor.LightSteelBlue.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.LightYellow"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource LightYellow { get; } =
+            KnownColor.LightYellow.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Lime"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Lime { get; } =
+            KnownColor.Lime.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.LimeGreen"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource LimeGreen { get; } =
+            KnownColor.LimeGreen.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Linen"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Linen { get; } =
+            KnownColor.Linen.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Magenta"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Magenta { get; } =
+            KnownColor.Magenta.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Maroon"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Maroon { get; } =
+            KnownColor.Maroon.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.MediumAquamarine"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource MediumAquamarine { get; } =
+            KnownColor.MediumAquamarine.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.MediumBlue"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource MediumBlue { get; } =
+            KnownColor.MediumBlue.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.MediumOrchid"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource MediumOrchid { get; } =
+            KnownColor.MediumOrchid.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.MediumPurple"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource MediumPurple { get; } =
+            KnownColor.MediumPurple.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.MediumSeaGreen"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource MediumSeaGreen { get; } =
+            KnownColor.MediumSeaGreen.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.MediumSlateBlue"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource MediumSlateBlue { get; } =
+            KnownColor.MediumSlateBlue.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.MediumSpringGreen"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource MediumSpringGreen { get; } =
+            KnownColor.MediumSpringGreen.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.MediumTurquoise"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource MediumTurquoise { get; } =
+            KnownColor.MediumTurquoise.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.MediumVioletRed"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource MediumVioletRed { get; } =
+            KnownColor.MediumVioletRed.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.MidnightBlue"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource MidnightBlue { get; } =
+            KnownColor.MidnightBlue.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.MintCream"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource MintCream { get; } =
+            KnownColor.MintCream.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.MistyRose"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource MistyRose { get; } =
+            KnownColor.MistyRose.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Moccasin"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Moccasin { get; } =
+            KnownColor.Moccasin.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.NavajoWhite"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource NavajoWhite { get; } =
+            KnownColor.NavajoWhite.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Navy"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Navy { get; } =
+            KnownColor.Navy.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.OldLace"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource OldLace { get; } =
+            KnownColor.OldLace.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Olive"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Olive { get; } =
+            KnownColor.Olive.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.OliveDrab"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource OliveDrab { get; } =
+            KnownColor.OliveDrab.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Orange"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Orange { get; } =
+            KnownColor.Orange.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.OrangeRed"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource OrangeRed { get; } =
+            KnownColor.OrangeRed.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Orchid"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Orchid { get; } =
+            KnownColor.Orchid.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.PaleGoldenrod"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource PaleGoldenrod { get; } =
+            KnownColor.PaleGoldenrod.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.PaleGreen"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource PaleGreen { get; } =
+            KnownColor.PaleGreen.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.PaleTurquoise"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource PaleTurquoise { get; } =
+            KnownColor.PaleTurquoise.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.PaleVioletRed"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource PaleVioletRed { get; } =
+            KnownColor.PaleVioletRed.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.PapayaWhip"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource PapayaWhip { get; } =
+            KnownColor.PapayaWhip.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.PeachPuff"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource PeachPuff { get; } =
+            KnownColor.PeachPuff.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Peru"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Peru { get; } =
+            KnownColor.Peru.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Pink"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Pink { get; } =
+            KnownColor.Pink.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Plum"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Plum { get; } =
+            KnownColor.Plum.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.PowderBlue"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource PowderBlue { get; } =
+            KnownColor.PowderBlue.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Purple"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Purple { get; } =
+            KnownColor.Purple.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Red"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Red { get; } =
+            KnownColor.Red.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.RosyBrown"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource RosyBrown { get; } =
+            KnownColor.RosyBrown.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.RoyalBlue"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource RoyalBlue { get; } =
+            KnownColor.RoyalBlue.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.SaddleBrown"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource SaddleBrown { get; } =
+            KnownColor.SaddleBrown.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Salmon"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Salmon { get; } =
+            KnownColor.Salmon.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.SandyBrown"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource SandyBrown { get; } =
+            KnownColor.SandyBrown.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.SeaGreen"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource SeaGreen { get; } =
+            KnownColor.SeaGreen.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.SeaShell"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource SeaShell { get; } =
+            KnownColor.SeaShell.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Sienna"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Sienna { get; } =
+            KnownColor.Sienna.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Silver"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Silver { get; } =
+            KnownColor.Silver.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.SkyBlue"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource SkyBlue { get; } =
+            KnownColor.SkyBlue.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.SlateBlue"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource SlateBlue { get; } =
+            KnownColor.SlateBlue.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.SlateGray"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource SlateGray { get; } =
+            KnownColor.SlateGray.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Snow"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Snow { get; } =
+            KnownColor.Snow.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.SpringGreen"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource SpringGreen { get; } =
+            KnownColor.SpringGreen.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.SteelBlue"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource SteelBlue { get; } =
+            KnownColor.SteelBlue.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Tan"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Tan { get; } =
+            KnownColor.Tan.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Teal"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Teal { get; } =
+            KnownColor.Teal.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Thistle"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Thistle { get; } =
+            KnownColor.Thistle.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Tomato"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Tomato { get; } =
+            KnownColor.Tomato.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Transparent"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Transparent { get; } =
+            KnownColor.Transparent.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Turquoise"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Turquoise { get; } =
+            KnownColor.Turquoise.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Violet"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Violet { get; } =
+            KnownColor.Violet.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Wheat"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Wheat { get; } =
+            KnownColor.Wheat.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.White"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource White { get; } =
+            KnownColor.White.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.WhiteSmoke"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource WhiteSmoke { get; } =
+            KnownColor.WhiteSmoke.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.Yellow"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource Yellow { get; } =
+            KnownColor.Yellow.ToBrush().ToResource(CompositionContext.Default);
+
+        /// <summary>
+        /// Gets an <see cref="Colors.YellowGreen"/> colored brush.
+        /// </summary>
+        public static SolidColorBrush.Resource YellowGreen { get; } =
+            KnownColor.YellowGreen.ToBrush().ToResource(CompositionContext.Default);
+    }
+}

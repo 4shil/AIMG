@@ -390,3 +390,395 @@ public sealed partial class ProxyJobQueue : IProxyJobQueue
                 return;
 
             if (!item.TryStart())
+            {
+                RetireCanceled(item);
+                return;
+            }
+
+            bool requeued = false;
+            try
+            {
+                // ResolveGenerator runs inside the guarded region: the provider is plugin-supplied
+                // and a throw must fail this job, not the drain loop.
+                IProxyGenerator? generator = ResolveGenerator();
+                if (generator is null)
+                {
+                    requeued = await DeferUntilGeneratorRegisteredAsync(item).ConfigureAwait(false);
+                }
+                else
+                {
+                    item.Job.StatusMessage = null;
+                    bool generated = await GenerateAsync(generator, item).ConfigureAwait(false);
+                    if (generated && item.TryCompleteSuccess())
+                    {
+                        Interlocked.Exchange(ref _consecutiveUnavailable, 0);
+                        OnJobChanged(item.Job, ProxyJobChangeKind.Succeeded);
+                    }
+                    else if (generated)
+                    {
+                        CompleteCanceled(item);
+                    }
+                }
+            }
+            catch (Exception) when (item.Token.IsCancellationRequested)
+            {
+                // Cancellation owns terminal classification once requested, even when the
+                // generator concurrently reports another error.
+                await item.WaitForCancellationCallbacksAsync().ConfigureAwait(false);
+                CompleteCanceled(item);
+            }
+            catch (ProxyGenerationSkippedException ex)
+            {
+                CompleteSkippedOrCanceled(item, ex.Message);
+            }
+            catch (ProxyGeneratorUnavailableException ex)
+            {
+                requeued = await HandleGeneratorUnavailableAsync(item, ex).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                FailJob(item, ex, cancellationWins: true);
+            }
+
+            if (!requeued)
+            {
+                Remove(item);
+                item.Dispose();
+                return;
+            }
+
+            await WaitForGeneratorResumeOrDisposeAsync(item.Token).ConfigureAwait(false);
+
+            if (_disposeCts.IsCancellationRequested)
+                return;
+        }
+    }
+
+    // Returns whether the item was requeued; otherwise it has been completed as canceled.
+    private Task<bool> DeferUntilGeneratorRegisteredAsync(WorkItem item)
+    {
+        item.Job.Status = ProxyJobStatus.Running;
+        OnJobChanged(item.Job, ProxyJobChangeKind.Started);
+        // No generator has registered yet. Keep the job queued and re-probe after the same
+        // bounded backoff used for unavailable generators; extension loading may register one.
+        item.Job.StatusMessage = "Waiting for proxy generator registration.";
+        return RequeueForRetryAsync(item);
+    }
+
+    // Returns whether the item was requeued; otherwise it has reached a terminal state.
+    private Task<bool> HandleGeneratorUnavailableAsync(WorkItem item, ProxyGeneratorUnavailableException ex)
+    {
+        // A racing InvalidateGenerator writes null under _lock; the terminal-vs-requeue
+        // decision must not act on a stale non-null read.
+        bool generatorStillCached;
+        bool hasAvailabilitySignal;
+        lock (_lock)
+        {
+            generatorStillCached = _generator != null;
+            hasAvailabilitySignal = _generatorAvailability != null;
+        }
+
+        if (generatorStillCached && !hasAvailabilitySignal)
+        {
+            // With no availability signal the queue can never learn the generator recovered,
+            // so requeuing would occupy the serial queue forever (e.g. a build without FFmpeg).
+            // Treat it as a terminal skip instead.
+            CompleteSkippedOrCanceled(item, ex.Message);
+            return Task.FromResult(false);
+        }
+
+        // Environmental unavailability, or a generator swapped mid-generate: keep the job queued and re-probe after a
+        // backoff. The reason stays visible in the UI until the next dispatch clears it.
+        item.Job.StatusMessage = ex.Message;
+        return RequeueForRetryAsync(item);
+    }
+
+    private async Task<bool> GenerateAsync(IProxyGenerator generator, WorkItem item)
+    {
+        ExceptionDispatchInfo? generationFailure = null;
+        try
+        {
+            item.Token.ThrowIfCancellationRequested();
+            item.Job.Status = ProxyJobStatus.Running;
+            OnJobChanged(item.Job, ProxyJobChangeKind.Started);
+            await generator.GenerateAsync(item.Job).ConfigureAwait(false);
+            item.Token.ThrowIfCancellationRequested();
+        }
+        catch (Exception ex)
+        {
+            generationFailure = ExceptionDispatchInfo.Capture(ex);
+        }
+
+        bool successfulGenerationSealed = generationFailure is null
+                                          && item.TryCloseCancellationWindow();
+
+        if (generationFailure is not null
+            && IsReportableGenerationFailure(generationFailure.SourceException, item.Token))
+        {
+            await PublishGenerationFailureAsync(item, generationFailure.SourceException)
+                .ConfigureAwait(false);
+            return false;
+        }
+
+        if (generationFailure is not null && item.Token.IsCancellationRequested)
+        {
+            await item.WaitForCancellationCallbacksAsync().ConfigureAwait(false);
+        }
+
+        generationFailure?.Throw();
+        if (!successfulGenerationSealed)
+        {
+            await item.WaitForCancellationCallbacksAsync().ConfigureAwait(false);
+            item.Token.ThrowIfCancellationRequested();
+            throw new InvalidOperationException(
+                "Proxy generation completed after its terminal transition was closed.");
+        }
+
+        return true;
+    }
+
+    // Skips, unavailability and the item's own cancellation are rethrown for ProcessOneAsync to classify;
+    // any other generation failure is recorded in the store before terminal publication.
+    private static bool IsReportableGenerationFailure(Exception failure, CancellationToken token)
+    {
+        return failure is not (ProxyGenerationSkippedException or ProxyGeneratorUnavailableException)
+            && (failure is not OperationCanceledException || !token.IsCancellationRequested);
+    }
+
+    private async Task PublishGenerationFailureAsync(WorkItem item, Exception failure)
+    {
+        item.Job.Error = failure;
+        FailureRegistration failureRegistration = RegisterFailure(
+            item.Job,
+            failure.Message);
+
+        Exception? rollbackFailure = null;
+        var rollbackSync = new object();
+        bool failureCanPublish;
+        using (item.Token.Register(() =>
+               {
+                   if (!item.TryClaimCancellationDuringCleanup())
+                   {
+                       return;
+                   }
+
+                   Exception? currentRollbackFailure = RollBackFailure(
+                       item.Job,
+                       failureRegistration);
+                   if (currentRollbackFailure is not null)
+                   {
+                       lock (rollbackSync)
+                       {
+                           rollbackFailure = currentRollbackFailure;
+                       }
+                   }
+               }))
+        {
+            failureCanPublish = item.TryCloseCancellationWindow();
+            if (!failureCanPublish)
+            {
+                await item.WaitForCancellationCallbacksAsync().ConfigureAwait(false);
+            }
+        }
+
+        Exception? synchronizedRollbackFailure;
+        lock (rollbackSync)
+        {
+            synchronizedRollbackFailure = rollbackFailure;
+        }
+
+        if (!failureCanPublish
+            || !item.TryClaimNonCancellationTerminal(cancellationWins: false))
+        {
+            if (synchronizedRollbackFailure is null)
+            {
+                item.Job.Error = null;
+                item.Job.Status = ProxyJobStatus.Canceled;
+                OnJobChanged(item.Job, ProxyJobChangeKind.Canceled);
+                return;
+            }
+
+            item.TryClaimNonCancellationTerminal(cancellationWins: false);
+            item.Job.Error = new AggregateException(
+                "Proxy generation failed and cancellation rollback did not complete.",
+                failure,
+                synchronizedRollbackFailure);
+        }
+
+        // Observers of terminal failure can already read the Failed store entry.
+        item.Job.Status = ProxyJobStatus.Failed;
+        OnJobChanged(item.Job, ProxyJobChangeKind.Failed);
+    }
+
+    private async Task<bool> RequeueForRetryAsync(WorkItem item)
+    {
+        if (!item.ResetForRetry())
+        {
+            await item.WaitForCancellationCallbacksAsync().ConfigureAwait(false);
+            CompleteCanceled(item);
+            return false;
+        }
+
+        OnJobChanged(item.Job, ProxyJobChangeKind.Enqueued);
+        return true;
+    }
+
+    private async Task WaitForGeneratorResumeOrDisposeAsync(CancellationToken jobCancellation)
+    {
+        Task resumeTask;
+        lock (_lock)
+        {
+            // Retry immediately only if availability is known to have returned; otherwise back off
+            // (including when the generator exposes no availability signal) to avoid a busy retry loop.
+            if (_generatorAvailability is { IsAvailable: true })
+                return;
+
+            _resumeAfterGeneratorUnavailable ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+            resumeTask = _resumeAfterGeneratorUnavailable.Task;
+        }
+
+        TimeSpan backoff = NextUnavailableBackoff();
+        // Wake on the parked job's own cancellation too: otherwise canceling it leaves the single
+        // drain loop asleep for up to the backoff (30s), blocking every later job behind it.
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token, jobCancellation);
+        try
+        {
+            await resumeTask.WaitAsync(backoff, linked.Token).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // Backoff elapsed with no availability signal: fall through so the drain loop re-probes
+            // the generator on the next queued job, letting a transient failure self-recover.
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private TimeSpan NextUnavailableBackoff()
+    {
+        int attempt = Interlocked.Increment(ref _consecutiveUnavailable);
+        return ExponentialBackoff(attempt, _minUnavailableBackoff, _maxUnavailableBackoff);
+    }
+
+    // The exponent cap keeps the factor finite over a long streak.
+    private static TimeSpan ExponentialBackoff(int attempt, TimeSpan minimum, TimeSpan maximum)
+    {
+        double factor = Math.Pow(2, Math.Min(attempt - 1, 16));
+        double milliseconds = Math.Min(maximum.TotalMilliseconds, minimum.TotalMilliseconds * factor);
+        return TimeSpan.FromMilliseconds(milliseconds);
+    }
+
+    private WorkItem? TakeNextDispatchable()
+    {
+        lock (_lock)
+        {
+            WorkItem? best = null;
+            foreach (WorkItem candidate in _items)
+            {
+                if (!candidate.Published
+                    || candidate.Job.Status != ProxyJobStatus.Queued
+                    || candidate.Cancellation.IsCancellationRequested)
+                {
+                    continue;
+                }
+
+                if (best == null || candidate.Job.Priority > best.Job.Priority)
+                    best = candidate;
+            }
+
+            return best;
+        }
+    }
+
+    private void OnGeneratorAvailabilityChanged(object? sender, EventArgs e)
+    {
+        if (_generatorAvailability?.IsAvailable != true)
+            return;
+
+        TaskCompletionSource? resume;
+        lock (_lock)
+        {
+            resume = _resumeAfterGeneratorUnavailable;
+            _resumeAfterGeneratorUnavailable = null;
+        }
+
+        resume?.TrySetResult();
+    }
+
+    private void CompleteCanceled(WorkItem item)
+    {
+        // Concurrent callers (CancelAll, a failed enqueue write, the drain-exit sweep) can race
+        // on the same item; the guarded transition makes exactly one of them win, so consumers
+        // never observe a duplicate Canceled notification.
+        lock (_lock)
+        {
+            if (IsTerminal(item.Job.Status))
+                return;
+
+            item.Job.Status = ProxyJobStatus.Canceled;
+        }
+
+        OnJobChanged(item.Job, ProxyJobChangeKind.Canceled);
+    }
+
+    private void RetireCanceled(WorkItem item)
+    {
+        CompleteCanceled(item);
+        Remove(item);
+        item.Dispose();
+    }
+
+    private void CancelItem(WorkItem item)
+    {
+        if (item.Cancel())
+        {
+            // The drain loop discards this item's channel permit and re-selects from _items, so it
+            // never reaches ProcessOneAsync to be disposed; dispose here to release its linked CTS.
+            RetireCanceled(item);
+        }
+    }
+
+    private void Remove(WorkItem item)
+    {
+        lock (_lock)
+        {
+            var key = (item.Job.Source, item.Job.Preset, item.Job.Deinterlace);
+            if (_itemsByKey.TryGetValue(key, out WorkItem? current)
+                && ReferenceEquals(current, item))
+            {
+                _itemsByKey.Remove(key);
+            }
+
+            _items.Remove(item);
+        }
+    }
+
+    private void OnJobChanged(ProxyJob job, ProxyJobChangeKind kind)
+    {
+        if (JobChanged is { } handlers)
+            NotifyJobChanged(new ProxyJobChangedEventArgs { Job = job, Kind = kind }, handlers);
+    }
+
+    private void NotifyJobChanged(ProxyJobChangedEventArgs args, EventHandler<ProxyJobChangedEventArgs> handlers)
+    {
+        foreach (EventHandler<ProxyJobChangedEventArgs> handler in Delegate.EnumerateInvocationList(handlers))
+        {
+            try
+            {
+                handler(this, args);
+            }
+            catch (Exception ex)
+            {
+                try { s_logger.LogError(ex, "A JobChanged subscriber threw for job {JobId} ({Kind}).", args.Job.JobId, args.Kind); }
+                catch { }
+            }
+        }
+    }
+
+    private static bool IsTerminal(ProxyJobStatus status)
+        => status is ProxyJobStatus.Succeeded
+            or ProxyJobStatus.Failed
+            or ProxyJobStatus.Canceled
+            or ProxyJobStatus.Skipped;
+}
