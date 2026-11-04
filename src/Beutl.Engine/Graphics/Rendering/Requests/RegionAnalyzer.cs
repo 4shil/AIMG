@@ -328,3 +328,333 @@ internal sealed partial class RegionAnalyzer
         {
             RenderFragmentReference reference = topologicalOrder[index];
             int idx = GetIndex(reference);
+            RequiredRegion requirement = GetRequirement(fragmentRequirements, idx);
+            Rect? targetDomain = targetDomains[idx];
+
+            RequiredRegion? targetRequirement = GetTargetAccessRequirement(
+                reference,
+                requirement,
+                targetDomain);
+            if (targetRequirement is { } target)
+            {
+                hasAnyTargetRequirement = true;
+                if (!target.IsEmpty)
+                    hasAnyNonEmptyTargetRequirement = true;
+                changed |= UnionRequirement(targetRequirements, idx, target);
+            }
+
+            if (reference.Inputs.IsDefaultOrEmpty)
+                continue;
+
+            if (requirement.IsEmpty)
+            {
+                for (int inputIndex = 0; inputIndex < reference.Inputs.Length; inputIndex++)
+                {
+                    changed |= UnionRequirement(
+                        fragmentRequirements,
+                        GetIndex(reference.Inputs[inputIndex]),
+                        RequiredRegion.Empty);
+                }
+                continue;
+            }
+
+            if (reference.Inputs.Length == 1
+                && TryGetSingleInputRequirement(reference, requirement, targetDomain, out RequiredRegion singleInputReq))
+            {
+                changed |= UnionRequirement(
+                    fragmentRequirements,
+                    GetIndex(reference.Inputs[0]),
+                    singleInputReq);
+                continue;
+            }
+
+            ImmutableArray<RequiredRegion> inputRequirements = GetInputRequirements(
+                reference,
+                requirement,
+                targetDomain);
+            if (inputRequirements.Length != reference.Inputs.Length)
+            {
+                throw new InvalidOperationException(
+                    "Region analysis must produce exactly one requirement per fragment input.");
+            }
+
+            for (int inputIndex = 0; inputIndex < reference.Inputs.Length; inputIndex++)
+            {
+                changed |= UnionRequirement(
+                    fragmentRequirements,
+                    GetIndex(reference.Inputs[inputIndex]),
+                    inputRequirements[inputIndex]);
+            }
+        }
+
+        return changed;
+    }
+
+    private static bool PropagateTargetTokenRequirements(
+        TargetDependencyPlan plan,
+        int[] tokenProducers,
+        ImmutableArray<TargetScopePlan> scopes,
+        RenderFragmentReference?[] referencesById,
+        RequiredRegion[] targetRequirements,
+        RequiredRegion[] fragmentRequirements,
+        ref int[]? scopeAncestorScratch,
+        ref int[]? destinationPathScratch)
+    {
+        bool changed = false;
+        ImmutableArray<TargetDependencyStep> steps = plan.Steps;
+
+        for (int stepIndex = 0; stepIndex < steps.Length; stepIndex++)
+        {
+            TargetDependencyStep consumer = steps[stepIndex];
+            int consumerIdx = checked((int)consumer.FragmentId.Value - 1);
+            RequiredRegion targetRequirement = targetRequirements[consumerIdx];
+            if (!targetRequirement.IsInitialized || targetRequirement.IsEmpty)
+                continue;
+
+            TargetTokenId token = consumer.InputToken;
+            TargetScopeId requirementScope = consumer.ScopeId;
+            RequiredRegion requirement = targetRequirement;
+            while ((uint)token.Value < (uint)tokenProducers.Length
+                   && tokenProducers[token.Value] is int producerStepIndex and >= 0)
+            {
+                TargetDependencyStep producer = steps[producerStepIndex];
+                int producerIdx = checked((int)producer.FragmentId.Value - 1);
+                RenderFragmentReference producerReference = referencesById[producerIdx]!;
+                TargetScopeId fragmentScope = ResolveFragmentOutputScope(
+                    producerReference,
+                    producer.ScopeId,
+                    scopes);
+                RequiredRegion fragmentRequirement = MapRequirementBetweenScopes(
+                    requirement,
+                    requirementScope,
+                    fragmentScope,
+                    scopes,
+                    referencesById,
+                    ref scopeAncestorScratch,
+                    ref destinationPathScratch);
+
+                if (producer.Kind != TargetDependencyKind.Capture)
+                {
+                    changed |= UnionRequirement(
+                        fragmentRequirements,
+                        producerIdx,
+                        fragmentRequirement);
+                }
+
+                requirement = MapRequirementBetweenScopes(
+                    requirement,
+                    requirementScope,
+                    producer.ScopeId,
+                    scopes,
+                    referencesById,
+                    ref scopeAncestorScratch,
+                    ref destinationPathScratch);
+                requirementScope = producer.ScopeId;
+                token = producer.InputToken;
+            }
+        }
+
+        return changed;
+    }
+
+    private static TargetScopeId ResolveFragmentOutputScope(
+        RenderFragmentReference reference,
+        TargetScopeId executionScope,
+        ImmutableArray<TargetScopePlan> scopes)
+    {
+        TargetScopePlan scope = GetScope(scopes, executionScope);
+        return scope.OwnerFragmentId == reference.Id && scope.ParentId is { } parentId
+            ? parentId
+            : executionScope;
+    }
+
+    private static RequiredRegion MapRequirementBetweenScopes(
+        RequiredRegion requirement,
+        TargetScopeId sourceScopeId,
+        TargetScopeId destinationScopeId,
+        ImmutableArray<TargetScopePlan> scopes,
+        RenderFragmentReference?[] referencesById,
+        ref int[]? scopeAncestorScratch,
+        ref int[]? destinationPathScratch)
+    {
+        if (requirement.IsEmpty || sourceScopeId == destinationScopeId)
+            return requirement;
+
+        TargetScopePlan sourceScope = GetScope(scopes, sourceScopeId);
+        Rect mapped = requirement.IsFull
+            ? requirement.Resolve(
+                sourceScope.ResolvedDomain
+                ?? throw new InvalidOperationException(
+                    "A Full target-token requirement cannot cross an unresolved target scope."))
+            : requirement.Value;
+
+        // Fast path: source is a direct child of destination.
+        if (sourceScope.ParentId == destinationScopeId)
+            return RequiredRegion.Region(MapChildToParent(mapped, sourceScope, referencesById));
+
+        TargetScopePlan destinationScope = GetScope(scopes, destinationScopeId);
+        // Fast path: destination is a direct child of source.
+        if (destinationScope.ParentId == sourceScopeId)
+            return RequiredRegion.Region(MapParentToChild(mapped, destinationScope, referencesById));
+
+        // Fast path: siblings sharing one parent.
+        if (sourceScope.ParentId is { } sharedParent && sharedParent == destinationScope.ParentId)
+        {
+            mapped = MapChildToParent(mapped, sourceScope, referencesById);
+            mapped = MapParentToChild(mapped, destinationScope, referencesById);
+            return RequiredRegion.Region(mapped);
+        }
+
+        // General path: size dense scratch arrays once per analysis (scopes is invariant).
+        if (scopeAncestorScratch is null || destinationPathScratch is null)
+        {
+            int maxScopeId = scopes.Length;
+            for (int i = 0; i < scopes.Length; i++)
+            {
+                if (scopes[i].Id.Value > maxScopeId)
+                    maxScopeId = scopes[i].Id.Value;
+            }
+
+            int requiredLength = maxScopeId + 1;
+            scopeAncestorScratch ??= new int[requiredLength];
+            destinationPathScratch ??= new int[requiredLength];
+        }
+
+        // Mark source ancestors using a cleared slice.
+        int markedCount = 0;
+        TargetScopeId? cursor = sourceScopeId;
+        while (cursor is { } current)
+        {
+            scopeAncestorScratch[current.Value] = 1;
+            markedCount++;
+            cursor = GetScope(scopes, current).ParentId;
+        }
+
+        int destinationPathCount = 0;
+        cursor = destinationScopeId;
+        while (cursor is { } current && scopeAncestorScratch[current.Value] == 0)
+        {
+            destinationPathScratch[destinationPathCount++] = current.Value;
+            cursor = GetScope(scopes, current).ParentId;
+        }
+
+        // Clear ancestor marks before potentially throwing or continuing.
+        TargetScopeId? clearCursor = sourceScopeId;
+        while (clearCursor is { } current && markedCount > 0)
+        {
+            scopeAncestorScratch[current.Value] = 0;
+            markedCount--;
+            clearCursor = GetScope(scopes, current).ParentId;
+        }
+
+        TargetScopeId commonAncestor = cursor
+            ?? throw new InvalidOperationException(
+                "Target-token scopes must belong to one rooted scope tree.");
+        cursor = sourceScopeId;
+        while (cursor != commonAncestor)
+        {
+            TargetScopePlan child = GetScope(scopes, cursor!.Value);
+            mapped = MapChildToParent(mapped, child, referencesById);
+            cursor = child.ParentId;
+        }
+
+        for (int index = destinationPathCount - 1; index >= 0; index--)
+        {
+            TargetScopePlan child = GetScope(scopes, new TargetScopeId(destinationPathScratch[index]));
+            mapped = MapParentToChild(mapped, child, referencesById);
+        }
+
+        return RequiredRegion.Region(mapped);
+    }
+
+    private static Rect MapChildToParent(
+        Rect requirement,
+        TargetScopePlan child,
+        RenderFragmentReference?[] referencesById)
+    {
+        Rect mapped = child.OwnerFragmentId is { } ownerId
+                      && referencesById[checked((int)ownerId.Value - 1)]!.TryGetScopeBoundsContract(out RenderBoundsContract bounds)
+            ? bounds.TransformBounds(requirement)
+            : requirement;
+        return mapped;
+    }
+
+    private static Rect MapParentToChild(
+        Rect requirement,
+        TargetScopePlan child,
+        RenderFragmentReference?[] referencesById)
+    {
+        Rect mapped = child.OwnerFragmentId is { } ownerId
+                      && referencesById[checked((int)ownerId.Value - 1)]!.TryGetScopeBoundsContract(out RenderBoundsContract bounds)
+            ? bounds.GetRequiredInputBounds(requirement)
+            : requirement;
+        return child.ResolvedDomain is { } domain
+            ? mapped.Intersect(domain)
+            : mapped;
+    }
+
+    private static ImmutableArray<RenderFragmentReference> GetTopologicalOrder(
+        IReadOnlyList<RenderFragmentReference> roots,
+        out RenderRequestId requestId,
+        out int maxFragmentIndex)
+    {
+        requestId = default;
+        maxFragmentIndex = 0;
+        if (roots.Count == 0)
+            return [];
+
+        for (int i = 0; i < roots.Count; i++)
+        {
+            RenderFragmentReference root = roots[i];
+            ArgumentNullException.ThrowIfNull(root);
+            RenderFragmentId id = GetId(root);
+            if (i == 0)
+                requestId = id.RequestId;
+            int count = checked((int)id.Value);
+            if (count > maxFragmentIndex)
+                maxFragmentIndex = count;
+        }
+
+        var result = ImmutableArray.CreateBuilder<RenderFragmentReference>(maxFragmentIndex);
+        var visited = new bool[maxFragmentIndex];
+        int currentMax = maxFragmentIndex;
+        for (int i = 0; i < roots.Count; i++)
+            Visit(roots[i], ref visited, ref currentMax, result);
+
+        maxFragmentIndex = currentMax;
+        return result.ToImmutable();
+
+        static void Visit(
+            RenderFragmentReference reference,
+            ref bool[] visited,
+            ref int maxIndex,
+            ImmutableArray<RenderFragmentReference>.Builder result)
+        {
+            int idx = GetIndex(reference);
+            if (idx >= visited.Length)
+            {
+                Array.Resize(ref visited, idx + 1);
+            }
+            if (idx + 1 > maxIndex)
+                maxIndex = idx + 1;
+
+            if (visited[idx])
+                return;
+            visited[idx] = true;
+
+            ImmutableArray<RenderFragmentReference> inputs = reference.Inputs;
+            for (int i = 0; i < inputs.Length; i++)
+                Visit(inputs[i], ref visited, ref maxIndex, result);
+
+            result.Add(reference);
+        }
+    }
+
+    private static RenderFragmentId GetId(RenderFragmentReference reference)
+        => reference.Id
+           ?? throw new InvalidOperationException(
+               "Region analysis requires every fragment to be committed to the request graph.");
+
+    private static int GetIndex(RenderFragmentReference reference)
+        => checked((int)GetId(reference).Value - 1);
+}

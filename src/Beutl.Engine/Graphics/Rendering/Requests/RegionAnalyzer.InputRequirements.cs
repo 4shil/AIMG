@@ -297,3 +297,303 @@ internal sealed partial class RegionAnalyzer
             ForwardIdentity: RenderBoundsStructuralIdentity
             {
                 Kind: RenderBoundsContractKind.FullInput or RenderBoundsContractKind.CustomFullInput,
+            },
+        };
+    }
+
+    private static bool IsIdentityMap(OpaqueRenderBoundsContract bounds)
+    {
+        return bounds.StructuralIdentity is OpaqueRenderBoundsStructuralIdentity
+        {
+            Kind: OpaqueRenderBoundsKind.Map,
+            ForwardIdentity: RenderBoundsStructuralIdentity
+            {
+                Kind: RenderBoundsContractKind.Identity,
+            },
+        };
+    }
+
+    private static ImmutableArray<RequiredRegion> MapScopedIdentityInputs(
+        RenderFragmentReference reference,
+        RequiredRegion outputRequirement,
+        Rect? targetDomain)
+    {
+        var result = ImmutableArray.CreateBuilder<RequiredRegion>(reference.Inputs.Length);
+        foreach (RenderFragmentReference input in reference.Inputs)
+            result.Add(RestrictToSemanticCoverage(input, outputRequirement, targetDomain));
+        return result.MoveToImmutable();
+    }
+
+    private static ImmutableArray<RequiredRegion> MapDestructiveBlendInput(
+        RenderFragmentReference reference,
+        RequiredRegion outputRequirement)
+    {
+        if (reference.Inputs.Length != 1)
+        {
+            throw new InvalidOperationException(
+                "A destructive blend command requires exactly one source input.");
+        }
+
+        return [outputRequirement.Intersect(reference.Inputs[0].Bounds)];
+    }
+
+    private static ImmutableArray<RequiredRegion> MapEffectItem(
+        RenderFragmentReference reference,
+        RequiredRegion outputRequirement,
+        FilterEffectSegmentRenderFragmentPayload payload,
+        Rect? targetDomain)
+    {
+        // A custom effect without bounds leaves its segment to the owning target domain. One that declares where it reads
+        // still narrows the segment's inputs, as long as they have bounds to narrow. A segment that takes parts needs all
+        // of its stream's values, which a stream input standing for several of them cannot promise.
+        if (outputRequirement.IsFull
+            || (reference.BoundsRequirement != RenderFragmentBoundsRequirement.Finite
+                && !(payload.HasCallbackFootprint && HasFiniteBounds(reference)))
+            || (payload.TakesParts && !HasOneValuePerStreamInput(reference, payload)))
+        {
+            return FullInputs(reference);
+        }
+
+        Rect requestedOutput = outputRequirement.Resolve(ResolveSemanticBounds(reference, targetDomain));
+        var stream = new EffectItemStream(
+            ResolveStreamBounds(reference, payload),
+            reference.EffectiveScale.IsUnbounded ? 1 : reference.EffectiveScale.Value);
+        if (!EffectItemSamplingSupport.TryResolveSampledInput(
+                payload.BoundsItems,
+                payload.StreamInputCount,
+                requestedOutput,
+                out Rect requested,
+                stream))
+        {
+            return FullInputs(reference);
+        }
+
+        var result = ImmutableArray.CreateBuilder<RequiredRegion>(reference.Inputs.Length);
+        for (int index = 0; index < reference.Inputs.Length; index++)
+        {
+            // A brush dependency is sampled by an opaque callback over the whole brush frame, so its
+            // region cannot be narrowed by the stream's backward region.
+            if (index >= payload.StreamInputCount)
+            {
+                result.Add(RequiredRegion.Full);
+                continue;
+            }
+
+            RenderFragmentReference input = reference.Inputs[index];
+            RequiredRegion required = RestrictToSemanticCoverage(input, RequiredRegion.Region(requested), targetDomain);
+            // A value the segment reads nothing of still has to reach it in its place, with its complete bounds, so it
+            // is asked for no more than a corner of itself.
+            if (payload.TakesParts && required.IsEmpty && !input.Bounds.IsEmpty)
+                required = RequiredRegion.Region(ResolveCorner(input.Bounds));
+
+            result.Add(required);
+        }
+
+        return result.MoveToImmutable();
+    }
+
+    private static bool HasOneValuePerStreamInput(
+        RenderFragmentReference reference,
+        FilterEffectSegmentRenderFragmentPayload payload)
+    {
+        for (int index = 0; index < payload.StreamInputCount; index++)
+        {
+            if (reference.Inputs[index].ValueCardinality.Maximum != 1)
+                return false;
+        }
+
+        return true;
+    }
+
+    private static Rect ResolveStreamBounds(
+        RenderFragmentReference reference,
+        FilterEffectSegmentRenderFragmentPayload payload)
+    {
+        Rect bounds = default;
+        for (int index = 0; index < payload.StreamInputCount; index++)
+            bounds = bounds.Union(reference.Inputs[index].Bounds);
+        return bounds;
+    }
+
+    private static Rect ResolveCorner(Rect bounds)
+        => new(bounds.Position, new Size(MathF.Min(1, bounds.Width), MathF.Min(1, bounds.Height)));
+
+    private static bool HasFiniteBounds(RenderFragmentReference reference)
+    {
+        if (!RenderRectValidation.IsFiniteNonNegative(reference.Bounds))
+            return false;
+
+        foreach (RenderFragmentReference input in reference.Inputs)
+        {
+            if (!RenderRectValidation.IsFiniteNonNegative(input.Bounds))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static ImmutableArray<RequiredRegion> MapOpacityMask(
+        RenderFragmentReference reference,
+        RequiredRegion outputRequirement,
+        Rect? targetDomain)
+    {
+        var result = ImmutableArray.CreateBuilder<RequiredRegion>(reference.Inputs.Length);
+        result.Add(RestrictToSemanticCoverage(reference.Inputs[0], outputRequirement, targetDomain));
+        for (int index = 1; index < reference.Inputs.Length; index++)
+            result.Add(RequiredRegion.Full);
+        return result.MoveToImmutable();
+    }
+
+    private static RequiredRegion RestrictToSemanticCoverage(
+        RenderFragmentReference input,
+        RequiredRegion requirement,
+        Rect? targetDomain)
+    {
+        RequiredRegion result = requirement.Intersect(input.Bounds);
+        if (TargetWriteMetadataResolver.Resolve(input, targetDomain) is { } affected)
+            result = result.Union(requirement.Intersect(affected));
+        return result;
+    }
+
+    private static Rect ResolveSemanticBounds(
+        RenderFragmentReference reference,
+        Rect? targetDomain)
+    {
+        Rect result = reference.Bounds;
+        if (TargetWriteMetadataResolver.Resolve(reference, targetDomain) is { } affected)
+            result = result.Union(affected);
+        return result;
+    }
+
+    private static ImmutableArray<RequiredRegion> MapScopeInputs(
+        RenderFragmentReference reference,
+        RequiredRegion outputRequirement,
+        Rect domain)
+    {
+        if (domain.Width == 0 || domain.Height == 0)
+        {
+            return RepeatInputs(RequiredRegion.Empty, reference.Inputs.Length);
+        }
+
+        var result = ImmutableArray.CreateBuilder<RequiredRegion>(reference.Inputs.Length);
+        foreach (RenderFragmentReference input in reference.Inputs)
+        {
+            RequiredRegion inputRequirement = RequiredRegion.Empty;
+            if (input.ContributesValuesToTarget)
+            {
+                inputRequirement = inputRequirement.Union(
+                    outputRequirement.Intersect(input.Bounds.Intersect(domain)));
+            }
+
+            if (TargetWriteMetadataResolver.Resolve(input, domain) is { } affected)
+            {
+                inputRequirement = inputRequirement.Union(
+                    outputRequirement.Intersect(affected.Intersect(domain)));
+            }
+
+            result.Add(inputRequirement);
+        }
+
+        return result.MoveToImmutable();
+    }
+
+    private static ImmutableArray<RequiredRegion> MapIdentityInputs(
+        RenderFragmentReference reference,
+        RequiredRegion outputRequirement)
+    {
+        var result = ImmutableArray.CreateBuilder<RequiredRegion>(reference.Inputs.Length);
+        foreach (RenderFragmentReference input in reference.Inputs)
+        {
+            result.Add(outputRequirement.IsFull
+                ? RequiredRegion.Full
+                : outputRequirement.Intersect(input.Bounds));
+        }
+        return result.MoveToImmutable();
+    }
+
+    private static ImmutableArray<RequiredRegion> FullInputs(RenderFragmentReference reference)
+        => RepeatInputs(RequiredRegion.Full, reference.Inputs.Length);
+
+    private static ImmutableArray<RequiredRegion> RepeatInputs(RequiredRegion region, int count)
+    {
+        if (count == 0)
+            return [];
+
+        ImmutableArray<RequiredRegion>.Builder builder = ImmutableArray.CreateBuilder<RequiredRegion>(count);
+        for (int index = 0; index < count; index++)
+            builder.Add(region);
+        return builder.MoveToImmutable();
+    }
+
+    private static RequiredRegion? GetTargetAccessRequirement(
+        RenderFragmentReference reference,
+        RequiredRegion outputRequirement,
+        Rect? targetDomain)
+    {
+        return reference.Payload switch
+        {
+            TargetCaptureRenderFragmentPayload capture
+                => MapTargetAccess(outputRequirement, capture.Description.SourceRegion, targetDomain),
+            BuiltInBackdropCaptureRenderFragmentPayload capture
+                => MapTargetAccess(outputRequirement, capture.Description.SourceRegion, targetDomain),
+            TargetCommandRenderFragmentPayload command
+                when command.Description.Access == TargetAccess.Readback
+                => MapTargetAccess(RequiredRegion.Full, command.Description.AffectedRegion, targetDomain),
+            TargetCommandRenderFragmentPayload command
+                => MapTargetAccess(outputRequirement, command.Description.AffectedRegion, targetDomain),
+            BlendRenderFragmentPayload blend
+                when BlendModeRenderNode.RequiresFullTargetRegion(blend.BlendMode)
+                => MapTargetAccess(outputRequirement, TargetRegion.Full, targetDomain),
+            RawTargetCommandRenderFragmentPayload
+                => outputRequirement.IsEmpty ? RequiredRegion.Empty : RequiredRegion.Full,
+            RawTargetScopeRenderFragmentPayload
+                => outputRequirement.IsEmpty ? RequiredRegion.Empty : RequiredRegion.Full,
+            TargetLayerScopeRenderFragmentPayload layer
+                => MapTargetAccess(outputRequirement, layer.Region, targetDomain),
+            LayerRenderFragmentPayload layer
+                => outputRequirement.Intersect(layer.Domain ?? reference.Bounds),
+            _ => null,
+        };
+    }
+
+    private static RequiredRegion MapTargetAccess(
+        RequiredRegion requirement,
+        TargetRegion access,
+        Rect? targetDomain)
+    {
+        if (requirement.IsEmpty || access.Kind == TargetRegionKind.Empty)
+            return RequiredRegion.Empty;
+        if (access.Kind == TargetRegionKind.Full && requirement.IsFull)
+            return RequiredRegion.Full;
+
+        Rect domain = ResolveTargetRegion(access, targetDomain);
+        return requirement.IsFull
+            ? RequiredRegion.Region(domain)
+            : requirement.Intersect(domain);
+    }
+
+    private static Rect ResolveTargetRegion(TargetRegion region, Rect? targetDomain)
+        => region.TryResolve(targetDomain, out Rect resolved)
+            ? resolved
+            : throw new RenderTargetDomainRequiredException(
+                "A target-less request with Full target access requires a finite TargetDomain.");
+
+    private static bool UnionRequirement(
+        RequiredRegion[] requirements,
+        int index,
+        RequiredRegion requirement)
+    {
+        RequiredRegion previous = GetRequirement(requirements, index);
+        RequiredRegion combined = previous.Union(requirement);
+        requirements[index] = combined;
+        return combined != previous;
+    }
+
+    private static RequiredRegion GetRequirement(
+        RequiredRegion[] requirements,
+        int index)
+    {
+        RequiredRegion requirement = requirements[index];
+        return requirement.IsInitialized ? requirement : RequiredRegion.Empty;
+    }
+}
