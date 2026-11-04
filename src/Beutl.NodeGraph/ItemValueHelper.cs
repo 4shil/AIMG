@@ -330,3 +330,335 @@ public static class ItemValueHelper
             {
                 value = parsed;
                 return true;
+            }
+
+            return false;
+        });
+    }
+
+    public static void AcceptNumber(this ItemValue<Vector> itemValue)
+    {
+        itemValue.RegisterReceiver((source, out value) =>
+        {
+            value = default;
+
+            if (ToNumber(source, out float numValue))
+            {
+                value = new Vector(numValue, numValue);
+                return true;
+            }
+
+            if (source is ItemValue<Size> size)
+            {
+                value = new Vector(size.Value.Width, size.Value.Height);
+                return true;
+            }
+
+            if (source is ItemValue<Point> point)
+            {
+                value = new Vector(point.Value.X, point.Value.Y);
+                return true;
+            }
+
+            if (source is ItemValue<string> str
+                && Vector.TryParse(str.Value, out Vector parsed))
+            {
+                value = parsed;
+                return true;
+            }
+
+            return false;
+        });
+    }
+
+    public static void AcceptNumber(this ItemValue<Point> itemValue)
+    {
+        itemValue.RegisterReceiver((source, out value) =>
+        {
+            value = default;
+
+            if (ToNumber(source, out float numValue))
+            {
+                value = new Point(numValue, numValue);
+                return true;
+            }
+
+            if (source is ItemValue<Size> size)
+            {
+                value = new Point(size.Value.Width, size.Value.Height);
+                return true;
+            }
+
+            if (source is ItemValue<Vector> vec)
+            {
+                value = new Point(vec.Value.X, vec.Value.Y);
+                return true;
+            }
+
+            if (source is ItemValue<string> str
+                && Point.TryParse(str.Value, out Point parsed))
+            {
+                value = parsed;
+                return true;
+            }
+
+            return false;
+        });
+    }
+
+    public static void AcceptNumber(this ItemValue<Size> itemValue)
+    {
+        itemValue.RegisterReceiver((source, out value) =>
+        {
+            value = default;
+
+            if (ToNumber(source, out float numValue))
+            {
+                value = new Size(numValue, numValue);
+                return true;
+            }
+
+            if (source is ItemValue<Point> point)
+            {
+                value = new Size(point.Value.X, point.Value.Y);
+                return true;
+            }
+
+            if (source is ItemValue<Vector> vec)
+            {
+                value = new Size(vec.Value.X, vec.Value.Y);
+                return true;
+            }
+
+            if (source is ItemValue<string> str
+                && Size.TryParse(str.Value, out Size parsed))
+            {
+                value = parsed;
+                return true;
+            }
+
+            return false;
+        });
+    }
+
+    public static void AcceptNumber(this ItemValue<Rect> itemValue)
+    {
+        itemValue.RegisterReceiver((source, out value) =>
+        {
+            value = default;
+
+            if (ToNumber(source, out float numValue))
+            {
+                value = new Rect(numValue, numValue, numValue, numValue);
+                return true;
+            }
+
+            if (source is ItemValue<Size> size)
+            {
+                value = new Rect(size.Value);
+                return true;
+            }
+
+            if (source is ItemValue<string> str
+                && Rect.TryParse(str.Value, out Rect parsed))
+            {
+                value = parsed;
+                return true;
+            }
+
+            return false;
+        });
+    }
+
+    public static void AcceptNumber(this ItemValue<PixelPoint> itemValue)
+    {
+        itemValue.RegisterReceiver((source, out value) =>
+        {
+            value = default;
+
+            if (ToNumber(source, out int numValue))
+            {
+                value = new PixelPoint(numValue, numValue);
+                return true;
+            }
+
+            if (source is ItemValue<PixelSize> size)
+            {
+                value = new PixelPoint(size.Value.Width, size.Value.Height);
+                return true;
+            }
+
+            if (source is ItemValue<string> str
+                && PixelPoint.TryParse(str.Value, out PixelPoint parsed))
+            {
+                value = parsed;
+                return true;
+            }
+
+            return false;
+        });
+    }
+
+    public static void AcceptNumber(this ItemValue<PixelSize> itemValue)
+    {
+        itemValue.RegisterReceiver((source, out value) =>
+        {
+            value = default;
+
+            if (ToNumber(source, out int numValue))
+            {
+                value = new PixelSize(numValue, numValue);
+                return true;
+            }
+
+            if (source is ItemValue<PixelPoint> point)
+            {
+                value = new PixelSize(point.Value.X, point.Value.Y);
+                return true;
+            }
+
+            if (source is ItemValue<string> str
+                && PixelSize.TryParse(str.Value, out PixelSize parsed))
+            {
+                value = parsed;
+                return true;
+            }
+
+            return false;
+        });
+    }
+
+    public static void AcceptNumber(this ItemValue<PixelRect> itemValue)
+    {
+        itemValue.RegisterReceiver((source, out value) =>
+        {
+            value = default;
+
+            if (ToNumber(source, out int numValue))
+            {
+                value = new PixelRect(numValue, numValue, numValue, numValue);
+                return true;
+            }
+
+            if (source is ItemValue<PixelSize> size)
+            {
+                value = new PixelRect(size.Value);
+                return true;
+            }
+
+            if (source is ItemValue<string> str
+                && PixelRect.TryParse(str.Value, out PixelRect parsed))
+            {
+                value = parsed;
+                return true;
+            }
+
+            return false;
+        });
+    }
+
+    // A number is a time in seconds.
+    public static void AcceptNumber(this ItemValue<MediaTime> itemValue)
+    {
+        itemValue.RegisterReceiver((source, out value) =>
+        {
+            value = default;
+
+            if (ToNumber(source, out double numValue))
+            {
+                value = MediaTime.FromSeconds(numValue);
+                return true;
+            }
+
+            return false;
+        });
+    }
+
+    private static bool ToNumber<T>(IItemValue source, out T value)
+        where T : INumber<T>
+    {
+        try
+        {
+            if (source is ItemValue<double> @double)
+            {
+                value = T.CreateTruncating(@double.Value);
+            }
+            else if (source is ItemValue<Half> half)
+            {
+                value = T.CreateTruncating(half.Value);
+            }
+            else if (source is ItemValue<short> @short)
+            {
+                value = T.CreateTruncating(@short.Value);
+            }
+            else if (source is ItemValue<long> @long)
+            {
+                value = T.CreateTruncating(@long.Value);
+            }
+            else if (source is ItemValue<Int128> int128)
+            {
+                value = T.CreateTruncating(int128.Value);
+            }
+            else if (source is ItemValue<nint> nint)
+            {
+                value = T.CreateTruncating(nint.Value);
+            }
+            else if (source is ItemValue<sbyte> @sbyte)
+            {
+                value = T.CreateTruncating(@sbyte.Value);
+            }
+            else if (source is ItemValue<float> @float)
+            {
+                value = T.CreateTruncating(@float.Value);
+            }
+            else if (source is ItemValue<char> @char)
+            {
+                value = T.CreateTruncating(@char.Value);
+            }
+            else if (source is ItemValue<decimal> @decimal)
+            {
+                value = T.CreateTruncating(@decimal.Value);
+            }
+            else if (source is ItemValue<ushort> @ushort)
+            {
+                value = T.CreateTruncating(@ushort.Value);
+            }
+            else if (source is ItemValue<uint> @uint)
+            {
+                value = T.CreateTruncating(@uint.Value);
+            }
+            else if (source is ItemValue<ulong> @ulong)
+            {
+                value = T.CreateTruncating(@ulong.Value);
+            }
+            else if (source is ItemValue<UInt128> uInt128)
+            {
+                value = T.CreateTruncating(uInt128.Value);
+            }
+            else if (source is ItemValue<nuint> nuint)
+            {
+                value = T.CreateTruncating(nuint.Value);
+            }
+            else if (source is ItemValue<byte> @byte)
+            {
+                value = T.CreateTruncating(@byte.Value);
+            }
+            else if (source is ItemValue<int> @int)
+            {
+                value = T.CreateTruncating(@int.Value);
+            }
+            else
+            {
+                value = default!;
+                return false;
+            }
+
+            return true;
+        }
+        catch
+        {
+            value = default!;
+            return false;
+        }
+    }
+}

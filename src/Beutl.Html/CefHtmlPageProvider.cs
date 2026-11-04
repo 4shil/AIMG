@@ -193,3 +193,199 @@ public sealed class CefHtmlPageProvider : IHtmlPageProvider
         {
             ArgumentNullException.ThrowIfNull(clips);
             ArgumentNullException.ThrowIfNull(backdrop);
+            // The picture is the frame's own format; anything else is brought to it.
+            using Bitmap? converted = backdrop.ColorType == BitmapColorType.Bgra8888
+                                      && backdrop.AlphaType == BitmapAlphaType.Premul
+                                      && backdrop.ColorSpace == BitmapColorSpace.Srgb
+                ? null
+                : backdrop.Convert(BitmapColorType.Bgra8888, BitmapAlphaType.Premul, BitmapColorSpace.Srgb);
+            Bitmap source = converted ?? backdrop;
+            // The frame is drawn back over the picture it was made from, once and at once, so it is read into memory: a texture of the GPU
+            // would have to outlive a draw that the renderer has not submitted when this returns.
+            HtmlPage.DirectRenderResult rendered = Draw(
+                () => _page.RenderOverDirectAsync(seconds, variablesJson, clips, source, requirePixels: true, cancellationToken),
+                cancellationToken);
+            IReadOnlyList<string> warnings = Said(rendered.Warnings);
+            return HtmlFrame.FromBitmap(rendered.Bitmap!, warnings);
+        }
+
+        private HtmlFrame RenderFrame(Func<bool, HtmlPage.DirectRenderResult?> render)
+            => RenderFrameOrUnchanged(render)
+               ?? throw new HtmlPageException("The page said that nothing had changed, and was not asked.", HtmlPageFailure.Failed);
+
+        // Null where the page says that it is as it was at the frame that the render was asked to compare with.
+        private HtmlFrame? RenderFrameOrUnchanged(Func<bool, HtmlPage.DirectRenderResult?> render)
+        {
+            // What the page reported to the draw that asked for a texture, when the texture could not be opened and the page is drawn again.
+            IReadOnlyList<string> earlier = [];
+
+            // A kind that this thread cannot open now (Windows opens a texture on the render thread only) is a frame of pixels, this time.
+            if (_textures && _kind is { } kind && HtmlFrame.CanOpenSharedTextures(kind))
+            {
+                if (render(false) is not { } textured)
+                {
+                    return null;
+                }
+
+                IReadOnlyList<string> warnings = Said(textured.Warnings);
+                if (textured.SharedTexture is not { } texture)
+                {
+                    // The worker could not make a texture of this frame, and wrote the pixels.
+                    return Stamped(HtmlFrame.FromBitmap(textured.Bitmap!, warnings), textured.Stamp);
+                }
+
+                if (HtmlFrame.FromSharedTexture(texture, warnings) is { } opened)
+                {
+                    return Stamped(opened, textured.Stamp);
+                }
+
+                earlier = warnings;
+
+                // This process cannot open the texture, so the page is asked for pixels, from now on as well.
+                _textures = false;
+                s_logger.LogWarning("The renderer could not open a texture of an HTML page; the page's frames are read into memory instead");
+            }
+
+            if (render(true) is not { } pixels)
+            {
+                return null;
+            }
+
+            IReadOnlyList<string> said = Said(pixels.Warnings);
+            // The second draw is the second seek at the time, and a page that reports once reported it to the first.
+            return Stamped(HtmlFrame.FromBitmap(pixels.Bitmap!, HtmlWarnings.Join(earlier, said)), pixels.Stamp);
+        }
+
+        // The stamp is what the worker answers to a question whether the page is as it was when it drew the frame.
+        private HtmlFrame Stamped(HtmlFrame frame, long stamp)
+        {
+            if (stamp != 0)
+            {
+                _stamps.AddOrUpdate(frame, new StampBox(stamp));
+            }
+
+            return frame;
+        }
+
+        private sealed class StampBox(long value)
+        {
+            public long Value { get; } = value;
+        }
+
+        public Bitmap Render(double seconds, string? variablesJson, CancellationToken cancellationToken)
+            => Render(seconds, variablesJson, clipId: null, cancellationToken);
+
+        public Bitmap Render(double seconds, string? variablesJson, string? clipId, CancellationToken cancellationToken)
+        {
+            HtmlPage.DirectRenderResult rendered = RenderPageDirect(seconds, variablesJson, clipId, requirePixels: true, cancellationToken)
+                ?? throw new HtmlPageException("The page said that nothing had changed, and was not asked.", HtmlPageFailure.Failed);
+            Said(rendered.Warnings);
+            return rendered.Bitmap!;
+        }
+
+        public Bitmap Render(double seconds, string? variablesJson, HtmlClipSet clips, CancellationToken cancellationToken)
+        {
+            ArgumentNullException.ThrowIfNull(clips);
+            HtmlPage.DirectRenderResult rendered = RenderPageDirect(seconds, variablesJson, clips, requirePixels: true, cancellationToken)
+                ?? throw new HtmlPageException("The page said that nothing had changed, and was not asked.", HtmlPageFailure.Failed);
+            Said(rendered.Warnings);
+            return rendered.Bitmap!;
+        }
+
+        public IReadOnlyDictionary<string, int>? GetPaintOrder(double seconds, string? variablesJson, CancellationToken cancellationToken)
+            => Draw(() => _page.QueryPaintOrderAsync(seconds, variablesJson, cancellationToken), cancellationToken);
+
+        public IReadOnlyDictionary<string, HtmlClipPaintInfo>? QueryClips(
+            double seconds, string? variablesJson, bool includeStyles, CancellationToken cancellationToken)
+            => Draw(() => _page.QueryClipsAsync(seconds, variablesJson, includeStyles, cancellationToken), cancellationToken);
+
+        private HtmlPage.DirectRenderResult? RenderPageDirect(
+            double seconds, string? variablesJson, string? clipId, bool requirePixels, CancellationToken cancellationToken)
+            => Draw(() => _page.RenderDirectAsync(seconds, variablesJson, clipId, requirePixels, since: 0, cancellationToken), cancellationToken);
+
+        private HtmlPage.DirectRenderResult? RenderPageDirect(
+            double seconds, string? variablesJson, HtmlClipSet clips, bool requirePixels, CancellationToken cancellationToken)
+            => Draw(() => _page.RenderDirectAsync(seconds, variablesJson, clips, requirePixels, since: 0, cancellationToken), cancellationToken);
+
+        // When there is no SynchronizationContext on this thread, await directly to avoid a ThreadPool hop per frame.
+        private static T Draw<T>(Func<Task<T>> ask, CancellationToken cancellationToken)
+        {
+            try
+            {
+                return SynchronizationContext.Current is null
+                    ? ask().GetAwaiter().GetResult()
+                    : Task.Run(ask, cancellationToken).GetAwaiter().GetResult();
+            }
+            catch (Exception ex) when (ex is HtmlWorkerException or IOException or ObjectDisposedException)
+            {
+                throw new HtmlPageException(ex.Message, HtmlPageFailure.Failed, ex);
+            }
+        }
+
+        public IReadOnlyList<HtmlClipMeasure>? MeasureClips(
+            double seconds, string? variablesJson, IReadOnlyList<string> clipIds, CancellationToken cancellationToken)
+        {
+            HtmlMeasureClipsResponse response = Draw(
+                () => _page.MeasureClipsAsync(seconds, variablesJson, clipIds, cancellationToken),
+                cancellationToken);
+
+            Said(response.Warnings);
+            return
+            [
+                .. response.Clips.Select(clip => new HtmlClipMeasure(
+                    clip.ClipId,
+                    clip.Found,
+                    clip.Tag,
+                    clip.Visible,
+                    clip.Box,
+                    clip.Matrix,
+                    clip.Content,
+                    clip.ObjectFit,
+                    clip.ObjectPosition,
+                    clip.Opacity,
+                    clip.NaturalWidth,
+                    clip.NaturalHeight,
+                    clip.Unsupported)),
+            ];
+        }
+
+        // What the page reported, as the people who read it should have it: without the worker's own addresses. It goes to the log, and
+        // returns for the frame that it was reported with, which carries it to the clips that show the frame.
+        private IReadOnlyList<string> Said(IReadOnlyList<string> warnings)
+        {
+            if (warnings.Count == 0)
+            {
+                return warnings;
+            }
+
+            string[] said = new string[warnings.Count];
+            for (int i = 0; i < said.Length; i++)
+            {
+                said[i] = s_pageOrigin.Replace(warnings[i], "");
+            }
+
+            // A page that complains does it on every frame; each complaint is logged once.
+            foreach (string warning in said)
+            {
+                if (_reported.Count < 64 && _reported.Add(warning))
+                {
+                    s_logger.LogWarning("An HTML page reported: {Warning}", warning);
+                }
+            }
+
+            return said;
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                Task.Run(async () => await _page.DisposeAsync()).GetAwaiter().GetResult();
+            }
+            catch (Exception ex) when (ex is HtmlWorkerException or IOException or ObjectDisposedException)
+            {
+                s_logger.LogDebug(ex, "An HTML page did not close cleanly");
+            }
+        }
+    }
+}

@@ -349,3 +349,354 @@ public sealed class GraphSnapshot : IDisposable
     {
         foreach (var ctx in _contexts)
         {
+            ctx.Inherit(context);
+            ctx.Outer = context as GraphCompositionContext;
+            ctx.LoopStep = ctx.Outer?.LoopStep;
+
+            LoadAnimatedValues(ctx.Resource, ctx.Time);
+
+            ctx.Resource.Update(ctx);
+
+            PropagateOutputs(ctx.Resource);
+        }
+
+        PostChangedStatuses();
+    }
+
+    // Adds the render node each OutputNode of model received in the last evaluation.
+    internal void CollectOutputRenderNodes(GraphModel model, List<RenderNode> result)
+    {
+        foreach (var node in model.Nodes)
+        {
+            if (node is OutputNode outputNode)
+            {
+                int slotIndex = FindSlotIndex(outputNode);
+                if (slotIndex < 0) continue;
+
+                var resource = GetResource(slotIndex);
+                if (resource == null) continue;
+
+                if (!resource.ItemIndexMap.TryGetValue(outputNode.InputPort, out int itemIndex))
+                    continue;
+
+                IItemValue? itemValue = GetItemValue(slotIndex, itemIndex);
+                if (itemValue?.GetBoxed() is RenderNode renderNode)
+                {
+                    result.Add(renderNode);
+                }
+            }
+        }
+    }
+
+    internal int FindSlotIndex(GraphNode? node)
+    {
+        if (node == null) return -1;
+        for (int i = 0; i < _resources.Length; i++)
+        {
+            if (_resources[i].GetOriginal() == node) return i;
+        }
+
+        return -1;
+    }
+
+    internal GraphNode.Resource? GetResource(int slotIndex)
+        => slotIndex >= 0 && slotIndex < _resources.Length ? _resources[slotIndex] : null;
+
+    internal GraphCompositionContext? GetContext(int slotIndex)
+        => slotIndex >= 0 && slotIndex < _contexts.Length ? _contexts[slotIndex] : null;
+
+    internal IItemValue? GetItemValue(int slotIndex, int itemIndex)
+    {
+        if (slotIndex < 0 || slotIndex >= _resources.Length) return null;
+        var resource = _resources[slotIndex];
+        if (itemIndex < 0 || itemIndex >= resource.ItemValues.Length) return null;
+        return resource.ItemValues[itemIndex];
+    }
+
+    internal bool HasInputConnection(int slotIndex, int itemIndex)
+        => _connectedInputs.Contains((slotIndex, itemIndex));
+
+    internal void CollectListInputValues<T>(int slotIndex, int itemIndex, IList<T?> result)
+    {
+        var key = (slotIndex, itemIndex);
+
+        if (_inputConnectionMap.TryGetValue(key, out var connIndices))
+        {
+            foreach (int connIdx in connIndices)
+            {
+                ref var conn = ref _connections[connIdx];
+                IItemValue outputValue = _resources[conn.OutputSlotIndex].ItemValues[conn.OutputItemIndex];
+                if (outputValue is IReadOnlyItemValue<T> typed)
+                {
+                    result.Add(typed.GetValue());
+                    _statuses[connIdx] = new(ConnectionStatus.Success);
+                }
+                else if (typeof(T).IsAssignableFrom(typeof(RenderNode))
+                         && GetOutputPicture(conn.OutputSlotIndex, conn.OutputItemIndex) is { } picture)
+                {
+                    result.Add((T?)(object?)picture.Value.Value);
+                    _statuses[connIdx] = picture.Status;
+                }
+                else if (outputValue.GetBoxed() is T unboxed)
+                {
+                    result.Add(unboxed);
+                    _statuses[connIdx] = new(ConnectionStatus.Convert);
+                }
+                else
+                {
+                    _statuses[connIdx] = new(ConnectionStatus.Error);
+                }
+            }
+        }
+    }
+
+    private void LoadAnimatedValues(GraphNode.Resource resource, MediaTime time)
+    {
+        GraphNode node = resource.RequireOriginal();
+        for (int i = 0; i < resource.Members.Length; i++)
+        {
+            INodeMember item = resource.Members[i];
+            // 接続がある入力は上流から値が来るのでスキップ
+            if (_connectedInputs.Contains((resource.SlotIndex, i))) continue;
+            if (item.Property is null || item is IEnginePropertyBackedInputPort) continue;
+
+            if (item.Property is IAnimatablePropertyAdapter { Animation: { } animation })
+            {
+                if (!animation.UseGlobalClock.Value)
+                {
+                    // The animation takes a scene time and counts from where it is attached, which a graph
+                    // outside the hierarchy does not have, so the node's own start decides the local time.
+                    resource.ItemValues[i].TryLoadFromAnimation(animation, animation.ToScene(time - node.Start));
+                }
+                else
+                {
+                    resource.ItemValues[i].TryLoadFromAnimation(animation, time);
+                }
+            }
+            else
+            {
+                resource.ItemValues[i].TryCopyFrom(item.Property);
+            }
+        }
+    }
+
+    private void PropagateOutputs(GraphNode.Resource resource)
+    {
+        GraphNode node = resource.RequireOriginal();
+        for (int itemIdx = 0; itemIdx < resource.Members.Length; itemIdx++)
+        {
+            if (!_outputConnectionMap.TryGetValue((resource.SlotIndex, itemIdx), out var connIndices))
+                continue;
+
+            IItemValue outputValue = resource.ItemValues[itemIdx];
+            foreach (int ci in CollectionsMarshal.AsSpan(connIndices))
+            {
+                ref var conn = ref _connections[ci];
+                IItemValue inputValue = _resources[conn.InputSlotIndex].ItemValues[conn.InputItemIndex];
+
+                if (TakesPictures(conn.InputSlotIndex, inputValue)
+                    && GetOutputPicture(resource.SlotIndex, itemIdx) is { } picture)
+                {
+                    inputValue.PropagateFrom(picture.Value);
+                    _statuses[ci] = picture.Status;
+                }
+                else
+                {
+                    var propagateResult = inputValue.PropagateFrom(outputValue);
+                    _statuses[ci] = new(propagateResult switch
+                    {
+                        PropagateResult.Success => ConnectionStatus.Success,
+                        PropagateResult.Converted => ConnectionStatus.Convert,
+                        _ => ConnectionStatus.Error
+                    });
+                }
+
+                if (conn is { OriginalConnection.Input.Value.Value: IEnginePropertyBackedInputPort inputNodePort })
+                {
+                    inputNodePort.CopyFrom(inputValue);
+                }
+            }
+        }
+    }
+
+    // A graph's output takes any object, and only ever keeps a picture.
+    private bool TakesPictures(int inputSlot, IItemValue input)
+        => input is IReadOnlyItemValue<RenderNode> || _resources[inputSlot].RequireOriginal() is OutputNode;
+
+    // The picture form of an output, shared by all that read it, or null when its value has none.
+    private OutputPicture? GetOutputPicture(int slot, int item)
+    {
+        object? wire = _resources[slot].ItemValues[item].GetBoxed();
+        if (wire is not (null or IPictureWire)) return null;
+
+        if (wire is not IPictureWire pictureWire)
+        {
+            // An output that made a picture and now carries nothing takes it away again.
+            if (!_outputPictures.TryGetValue((slot, item), out OutputPicture? previous)) return null;
+            previous.Wire = null;
+            previous.Value.Value = null;
+            return previous;
+        }
+
+        if (!_outputPictures.TryGetValue((slot, item), out OutputPicture? picture))
+            _outputPictures.Add((slot, item), picture = new OutputPicture());
+
+        if (!ReferenceEquals(picture.Wire, wire))
+        {
+            if (!pictureWire.UpdatePicture(
+                    ref picture.Form, _resources[slot].RequireOriginal(), _resources[slot].Members[item], _contexts[slot]))
+                return null;
+
+            picture.Wire = wire;
+            picture.Value.Value = picture.Form?.RenderNode;
+        }
+
+        return picture;
+    }
+
+    private sealed class OutputPicture
+    {
+        public IWirePicture? Form;
+        public object? Wire;
+        public readonly ItemValue<RenderNode?> Value = new();
+
+        public EvaluatedConnectionStatus Status => Form?.HasFailed == true
+            ? new(ConnectionStatus.Error, HasFailedPicture: true)
+            : new(ConnectionStatus.Convert);
+    }
+
+    private readonly record struct EvaluatedConnectionStatus(ConnectionStatus Status, bool HasFailedPicture = false);
+
+    private void PostChangedStatuses()
+    {
+        List<(Connection, EvaluatedConnectionStatus)>? changed = null;
+        for (int i = 0; i < _statuses.Length; i++)
+        {
+            EvaluatedConnectionStatus status = _statuses[i];
+            // Zero is a connection that no evaluation has reached yet.
+            if (status.Status == 0 || status == _postedStatuses[i]) continue;
+
+            _postedStatuses[i] = status;
+            (changed ??= []).Add((_connections[i].OriginalConnection, status));
+        }
+
+        if (changed != null)
+            PostStatuses(changed);
+    }
+
+    private static void PostStatuses(List<(Connection Connection, EvaluatedConnectionStatus Status)> statuses)
+    {
+        void Write()
+        {
+            foreach ((Connection connection, EvaluatedConnectionStatus status) in statuses)
+            {
+                // A connection removed meanwhile keeps the Disconnected that its removal set.
+                if (connection.HierarchicalParent != null)
+                {
+                    connection.HasFailedPicture = status.HasFailedPicture;
+                    connection.Status.Value = status.Status;
+                }
+            }
+        }
+
+        if (PostToDocumentThread is { } post)
+            post(Write);
+        else
+            Write();
+    }
+
+    private static void DisposeItemValues(IItemValue[] itemValues, int count, ref ExceptionDispatchInfo? failure)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            try
+            {
+                itemValues[i].Dispose();
+            }
+            catch (Exception ex)
+            {
+                failure ??= ExceptionDispatchInfo.Capture(ex);
+            }
+        }
+    }
+
+    private void Uninitialize(ExceptionDispatchInfo? failure = null)
+    {
+        GraphNode.Resource[] resources = _resources;
+        int resourceCount = _resourceCount;
+        int initializedResourceCount = _initializedResourceCount;
+
+        // Release the snapshot's ownership first so a failed or reentrant cleanup cannot repeat it.
+        _resources = [];
+        _contexts = [];
+        _connections = [];
+        _statuses = [];
+        _postedStatuses = [];
+        _resourceCount = 0;
+        _initializedResourceCount = 0;
+        _builtChanges = 0;
+
+        _outputConnectionMap.Clear();
+        _connectedInputs.Clear();
+        _inputConnectionMap.Clear();
+        OutputPicture[] outputPictures = [.. _outputPictures.Values];
+        _outputPictures.Clear();
+
+        for (int i = 0; i < resourceCount; i++)
+        {
+            GraphNode.Resource resource = resources[i];
+            if (i < initializedResourceCount)
+            {
+                try
+                {
+                    resource.Uninitialize();
+                }
+                catch (Exception ex)
+                {
+                    failure ??= ExceptionDispatchInfo.Capture(ex);
+                }
+            }
+
+            try
+            {
+                resource.Dispose();
+            }
+            catch (Exception ex)
+            {
+                failure ??= ExceptionDispatchInfo.Capture(ex);
+            }
+
+            DisposeItemValues(resource.ItemValues, resource.ItemValues.Length, ref failure);
+        }
+
+        foreach (OutputPicture picture in outputPictures)
+        {
+            try
+            {
+                picture.Form?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                failure ??= ExceptionDispatchInfo.Capture(ex);
+            }
+        }
+
+        failure?.Throw();
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.CompareExchange(ref _lifecycleInProgress, 1, 0) != 0)
+            throw new InvalidOperationException("A graph snapshot lifecycle operation is already in progress.");
+        try
+        {
+            Uninitialize();
+            _outputConnectionMap.Clear();
+            _connectedInputs.Clear();
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _lifecycleInProgress, 0);
+        }
+    }
+}

@@ -631,3 +631,637 @@ public sealed partial class FFmpegReader : MediaReader
         return _filterFrame;
     }
 
+    private unsafe bool TryReadThumbnailKeyframe(long target, [NotNullWhen(true)] out MediaFrame? frame)
+    {
+        frame = null;
+        if (_demuxer == null || _videoDecoder == null || !double.IsFinite(_videoAvgFrameRateDouble)
+            || _videoAvgFrameRateDouble <= 0 || (VideoInfo.NumFrames > 0 && target >= VideoInfo.NumFrames))
+            return false;
+
+        long timestamp = (long)Math.Round(target / _videoAvgFrameRateDouble * ffmpeg.AV_TIME_BASE)
+            + (_demuxer.StartTime == ffmpeg.AV_NOPTS_VALUE ? 0 : _demuxer.StartTime);
+        if (ffmpeg.av_seek_frame(_demuxer, -1, timestamp, ffmpeg.AVSEEK_FLAG_BACKWARD) < 0)
+            return false;
+
+        // Switching back to exact reads must restore the decoder's presentation window.
+        _needsExactSeek = true;
+        ResetVideoDecoder();
+        _keyframesOnly = true;
+        try
+        {
+            if (!DecodeNextVideoFrame() || !IsUsableVideoFrame(ActiveVideoFrame))
+                return false;
+
+            AVFrame* decoded = ActiveVideoFrame;
+            // Open GOPs, sparse keyframes and imprecise seeks fall back to exact sampling.
+            if ((decoded->flags & ffmpeg.AV_FRAME_FLAG_KEY) == 0
+                || _videoNowFrame > target || target - _videoNowFrame > _videoAvgFrameRateDouble)
+                return false;
+
+            frame = ActiveVideoFrame;
+            return true;
+        }
+        finally
+        {
+            _keyframesOnly = false;
+            _videoDecoder.SkipFrame = AVDiscard.AVDISCARD_DEFAULT;
+        }
+    }
+
+    private unsafe void InitFilterGraph(MediaFrame videoFrame)
+    {
+        int width = videoFrame.Width;
+        int height = videoFrame.Height;
+        var srcPixFmt = (AVPixelFormat)videoFrame.Format;
+
+        // 入力パラメータが変わっていなければ再構築不要
+        if (MatchesFilterInput(videoFrame))
+            return;
+
+        // Invalidate the cache before rebuilding so that if the build below throws, the next
+        // call rebuilds from scratch instead of matching a stale cache and reusing a
+        // half-initialised graph.
+        _filterWidth = 0;
+        _filterHeight = 0;
+        _filterSrcPixFmt = AVPixelFormat.AV_PIX_FMT_NONE;
+
+        _filterGraph?.Dispose();
+
+        _filterGraph = new MediaFilterGraph();
+
+        var bufferSrc = new MediaFilter(MediaFilter.VideoSources.Buffer);
+        var bufferSink = new MediaFilter(MediaFilter.VideoSinks.Buffersink);
+
+        var timeBase = _videoStream!.TimeBase;
+        var aspect = videoFrame.SampleAspectRatio;
+        var frameRate = _videoStream.AvgFrameRate;
+
+        _bufferSrcCtx =
+            _filterGraph.AddVideoSrcFilter(bufferSrc, width, height, srcPixFmt, timeBase, aspect, frameRate);
+        var filterInput = _bufferSrcCtx;
+        if (_deinterlace.Mode != DeinterlaceMode.Off)
+            filterInput = AddDeinterlaceFilter(filterInput);
+
+        var dstPixFmt = _isHdr ? AVPixelFormat.AV_PIX_FMT_RGBA64LE : AVPixelFormat.AV_PIX_FMT_BGRA;
+        _bufferSinkCtx = _filterGraph.AddVideoSinkFilter(bufferSink, [dstPixFmt]);
+
+        // HDR (PQ/HLG): RGBA64LEに変換のみ。
+        // 輝度マッピングはSkiaの色空間変換で行う（BuildHdrColorSpaceの色空間で基準白が1.0になる）
+        // SDR: BGRAに変換
+        string pixelFormats = _isHdr ? "pix_fmts=rgba64le" : "pix_fmts=bgra";
+        var formatFilter = new MediaFilter("format");
+        var formatCtx = _filterGraph.AddFilter(formatFilter, pixelFormats);
+
+        // The conversion is the scaler's, and the one libavfilter inserts takes its default flags. For 4:2:0 and 4:2:2 SDR
+        // video those come out up to 2 below the exact value (white at 253) wherever arm64's NEON path does not run: a
+        // width that is not a multiple of 16, or an odd height, as screen recordings often have. Both flags make it exact
+        // there, at several times the cost, so the sizes that path takes keep it; on x64 they stay up to 1 low. #4293
+        // would convert on the GPU instead.
+        PixelSize outputSize = GetVideoOutputSize(new PixelSize(width, height));
+        bool downscale = outputSize.Width != width || outputSize.Height != height;
+        if (downscale || !_isHdr && (width % 16 != 0 || height % 2 != 0))
+        {
+            string scaleOptions = downscale
+                ? FormattableString.Invariant($"w={outputSize.Width}:h={outputSize.Height}:flags=area+accurate_rnd+full_chroma_int")
+                : "flags=accurate_rnd+full_chroma_int";
+            var scaleCtx = _filterGraph.AddFilter(new MediaFilter("scale"), scaleOptions);
+            filterInput.LinkTo(0, scaleCtx);
+            scaleCtx.LinkTo(0, formatCtx);
+        }
+        else
+        {
+            filterInput.LinkTo(0, formatCtx);
+        }
+
+        formatCtx.LinkTo(0, _bufferSinkCtx);
+
+        _filterGraph.Initialize();
+        if (_deinterlace.Mode != DeinterlaceMode.Off)
+            _filteredTimeBase = ffmpeg.av_q2d(ffmpeg.av_buffersink_get_time_base(_bufferSinkCtx));
+
+        _filterWidth = width;
+        _filterHeight = height;
+        _filterSrcPixFmt = srcPixFmt;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            ClearVideoProbeFrames();
+            _filteredNextFrame?.Dispose();
+            _filteredShownFrame?.Dispose();
+            _deinterlaceAudioDemuxer?.Dispose();
+            _filterFrame?.Dispose();
+            _filterFrame = null;
+
+            _filterGraph?.Dispose();
+            _filterGraph = null;
+            _bufferSrcCtx = null;
+            _bufferSinkCtx = null;
+
+            _sampleConverter?.Dispose();
+            _sampleConverter = null;
+
+            _videoDecoder?.Dispose();
+            _videoDecoder = null;
+
+            _audioDecoder?.Dispose();
+            _audioDecoder = null;
+
+            _swVideoFrame?.Dispose();
+            _swVideoFrame = null;
+
+            _currentVideoFrame?.Dispose();
+            _currentVideoFrame = null;
+
+            _shownVideoFrame?.Dispose();
+            _shownVideoFrame = null;
+
+            _currentAudioFrame?.Dispose();
+            _currentAudioFrame = null;
+
+            _packet?.Dispose();
+            _packet = null;
+
+            _pendingVideoPacket?.Dispose();
+            _pendingVideoPacket = null;
+
+            _demuxer?.Dispose();
+            _demuxer = null;
+        }
+
+        base.Dispose(disposing);
+    }
+
+    private bool GrabAudio()
+    {
+        if (_demuxer == null || _audioDecoder == null || _packet == null || _audioStream == null ||
+            _currentAudioFrame == null)
+            return false;
+
+        _currentAudioFrame.Unref();
+
+        foreach (var packet in (_deinterlaceAudioDemuxer ?? _demuxer).ReadPackets(_packet))
+        {
+            if (packet.StreamIndex == _audioStream.Index)
+            {
+                foreach (var _ in _audioDecoder.DecodePacket(packet, _currentAudioFrame))
+                {
+                    UpdateAudioTimestamp();
+                    return true;
+                }
+            }
+        }
+
+        // フラッシュ：残りのフレームを取り出す
+        foreach (var _ in _audioDecoder.DecodePacket(null, _currentAudioFrame))
+        {
+            UpdateAudioTimestamp();
+            return true;
+        }
+
+        return false;
+    }
+
+    private void UpdateAudioTimestamp()
+    {
+        if (_currentAudioFrame == null || _audioStream == null || _audioDecoder == null || _demuxer == null)
+            return;
+
+        long? position = _currentAudioFrame.Pts == ffmpeg.AV_NOPTS_VALUE
+            ? null
+            : SamplePosition(
+                (_currentAudioFrame.Pts * ffmpeg.av_q2d(_audioStream.TimeBase)) - (AudioOriginTime * ffmpeg.av_q2d(s_time_base)),
+                _audioDecoder.SampleRate);
+        long fromPts = position ?? _audioNextTimestamp;
+
+        // A frame over 0.1 s after the previous one follows a gap, as in aresample; less is rounding or drift.
+        bool afterGap = fromPts - _audioNextTimestamp > _audioDecoder.SampleRate / 10;
+        _audioNowTimestamp = _audioSeek || afterGap ? fromPts : _audioNextTimestamp;
+        _audioSeek = false;
+        _audioSilenceStart = long.MaxValue;
+        _audioNextTimestamp = _audioNowTimestamp + _currentAudioFrame.NbSamples;
+    }
+
+    // The sample at the time, or null for a time an int sample position cannot address, as a crafted PTS gives.
+    internal static long? SamplePosition(double seconds, int sampleRate)
+    {
+        double sample = Math.Round(seconds * sampleRate);
+        return Math.Abs(sample) <= int.MaxValue ? (long)sample : null;
+    }
+
+    // Sample 0 is the container start; WAV gives none, and its timestamps start at 0.
+    private long AudioOriginTime => _demuxer!.StartTime == ffmpeg.AV_NOPTS_VALUE ? 0 : _demuxer.StartTime;
+
+    private unsafe void SeekAudio(long sample_pos)
+    {
+        if (_demuxer == null || _audioDecoder == null) return;
+
+        long timestamp = sample_pos * 1000000 / _audioDecoder.SampleRate + AudioOriginTime;
+        (_deinterlaceAudioDemuxer ?? _demuxer).Seek(timestamp, -1);
+        ffmpeg.avcodec_flush_buffers(_audioDecoder);
+        _audioSeek = true;
+
+        while (GrabAudio() && _audioNextTimestamp < sample_pos)
+        {
+        }
+
+        if (_audioNowTimestamp > sample_pos)
+            _audioSilenceStart = sample_pos;
+    }
+
+    private static bool IsUsableVideoFrame([NotNullWhen(true)] MediaFrame? frame)
+        => frame != null && FFmpegFrameValidation.IsUsableVideoFrame(frame.Format, frame.Width, frame.Height);
+
+    // The decoded frame takes the screen, and the frame after it decodes into the buffers the previous one held.
+    private bool AdvanceVideo()
+    {
+        if (_isHWDecoding)
+            (_shownVideoFrame, _swVideoFrame) = (_swVideoFrame, _shownVideoFrame);
+        else
+            (_shownVideoFrame, _currentVideoFrame) = (_currentVideoFrame, _shownVideoFrame);
+        _shownFrameNumber = _videoNowFrame;
+
+        if (GrabVideo())
+            return true;
+
+        // The last frame stays on screen until it ends, and at least for its own number.
+        _videoEnded = true;
+        _videoNowFrame = Math.Max(
+            _shownFrameNumber + 1, GetVideoFrameNumber(_shownVideoFrame!.Pts + _shownVideoFrame.Duration));
+        return false;
+    }
+
+    private bool GrabVideo()
+    {
+        if (_videoProbeFrames?.TryDequeue(out var probed) == true)
+        {
+            MoveVideoFrame(probed, ActiveVideoFrame!);
+            probed.Dispose();
+            _videoNowFrame = GetNowFrame();
+            return true;
+        }
+
+        return DecodeNextVideoFrame();
+    }
+
+    private bool DecodeNextVideoFrame()
+    {
+        if (_demuxer == null || _videoDecoder == null || _packet == null || _videoStream == null)
+            return false;
+
+        if (DecodePendingVideoPacket())
+        {
+            _videoNowFrame = GetNowFrame();
+            return true;
+        }
+
+        foreach (var packet in _demuxer.ReadPackets(_packet))
+        {
+            if (packet.StreamIndex == _videoStream.Index
+                && (DecodeVideoPacket(packet) || DecodePendingVideoPacket()))
+            {
+                _videoNowFrame = GetNowFrame();
+                return true;
+            }
+        }
+
+        // フラッシュ：残りのフレームを取り出す
+        if (DecodeVideoPacket(null))
+        {
+            _videoNowFrame = GetNowFrame();
+            return true;
+        }
+
+        return false;
+    }
+
+    // Unlike MediaDecoder.DecodePacket, keeps a packet that avcodec_send_packet rejects with EAGAIN so it can be
+    // resent instead of lost when the demuxer reuses its buffer, and copies hardware frame props after the transfer.
+    private unsafe bool DecodeVideoPacket(MediaPacket? packet)
+    {
+        // A seek only needs reference pictures before its target. A packet that presents before a frame
+        // already decoded in full, whose number is still at most the target, never reaches the screen.
+        // Packet durations cannot tell this: they are decode order intervals, which differ from the
+        // presentation intervals around a frame rate change. Decode normally when timestamps are unknown.
+        // FFmpeg captures skip_frame per packet.
+        bool superseded = _videoDiscardBefore != long.MinValue
+            && packet != null && packet.Pts != ffmpeg.AV_NOPTS_VALUE
+            && packet.Pts < _videoDecodedPts && GetVideoFrameNumber(_videoDecodedPts) <= _videoDiscardBefore;
+        _videoDecoder!.SkipFrame = _keyframesOnly ? AVDiscard.AVDISCARD_NONKEY
+            : superseded ? AVDiscard.AVDISCARD_NONREF : AVDiscard.AVDISCARD_DEFAULT;
+        int ret = _videoDecoder!.SendPacket(packet);
+        if (ret >= 0 && !superseded && packet != null && packet.Pts != ffmpeg.AV_NOPTS_VALUE)
+            _videoDecodedPts = Math.Max(_videoDecodedPts, packet.Pts);
+        if (ret == ffmpeg.AVERROR(ffmpeg.EAGAIN) && packet != null)
+        {
+            KeepPendingVideoPacket(packet);
+        }
+        else
+        {
+            if (packet != null && ReferenceEquals(packet, _pendingVideoPacket))
+                DiscardPendingVideoPacket();
+
+            if (ret < 0 && ret != ffmpeg.AVERROR(ffmpeg.EAGAIN) && ret != ffmpeg.AVERROR_EOF)
+                ret.ThrowIfError();
+        }
+
+        // Like DecodePacket, a receive error ends this packet without throwing.
+        if (_videoDecoder.ReceiveFrame(_currentVideoFrame) < 0)
+            return false;
+
+        if (_isHWDecoding)
+            TransferHardwareFrame(_currentVideoFrame!, _swVideoFrame!);
+
+        return true;
+    }
+
+    // Resends the rejected packet before anything read after it. Receiving the pending output makes the
+    // decoder accept the resend, so a second attempt only fails if the decoder breaks that contract.
+    private bool DecodePendingVideoPacket()
+    {
+        for (int attempt = 0; _hasPendingVideoPacket && attempt < 2; attempt++)
+        {
+            if (DecodeVideoPacket(_pendingVideoPacket))
+                return true;
+        }
+
+        DiscardPendingVideoPacket();
+        return false;
+    }
+
+    private unsafe void KeepPendingVideoPacket(MediaPacket packet)
+    {
+        if (!ReferenceEquals(packet, _pendingVideoPacket))
+        {
+            _pendingVideoPacket ??= new MediaPacket();
+            _pendingVideoPacket.Unref();
+            ffmpeg.av_packet_ref(_pendingVideoPacket, packet).ThrowIfError();
+        }
+
+        _hasPendingVideoPacket = true;
+    }
+
+    private void DiscardPendingVideoPacket()
+    {
+        _pendingVideoPacket?.Unref();
+        _hasPendingVideoPacket = false;
+    }
+
+    private static unsafe void TransferHardwareFrame(AVFrame* hwFrame, AVFrame* swFrame)
+    {
+        if (hwFrame->hw_frames_ctx == null)
+        {
+            // The decoder produced a software frame despite the device context.
+            ffmpeg.av_frame_unref(swFrame);
+            ffmpeg.av_frame_ref(swFrame, hwFrame).ThrowIfError();
+            return;
+        }
+
+        // Downloading into the previous frame's buffers avoids a full-frame allocation per decode, which is
+        // only valid while nothing else references them and the downloaded geometry is unchanged.
+        var framesContext = (AVHWFramesContext*)hwFrame->hw_frames_ctx->data;
+        if (swFrame->buf[0] != null
+            && (ffmpeg.av_frame_is_writable(swFrame) == 0
+                || swFrame->width != hwFrame->width
+                || swFrame->height != hwFrame->height
+                || (AVPixelFormat)swFrame->format != framesContext->sw_format))
+        {
+            ffmpeg.av_frame_unref(swFrame);
+        }
+
+        ffmpeg.av_frame_side_data_free(&swFrame->side_data, &swFrame->nb_side_data);
+        ffmpeg.av_dict_free(&swFrame->metadata);
+
+        ffmpeg.av_hwframe_transfer_data(swFrame, hwFrame, 0).ThrowIfError();
+        ffmpeg.av_frame_copy_props(swFrame, hwFrame).ThrowIfError();
+    }
+
+    // Both video seek paths run this right after moving the demuxer.
+    private unsafe void ResetVideoDecoder()
+    {
+        ffmpeg.avcodec_flush_buffers(_videoDecoder);
+        ClearVideoProbeFrames();
+        DiscardPendingVideoPacket();
+        _videoDecodedPts = long.MinValue;
+    }
+
+    private unsafe void SeekVideo(long frame)
+    {
+        if (_demuxer == null || _videoDecoder == null) return;
+
+        void SeekOnly(long targetFrame)
+        {
+            long timestamp = (long)Math.Round(targetFrame * 1000000.0 / _videoAvgFrameRateDouble + _demuxer.StartTime,
+                MidpointRounding.AwayFromZero);
+            _demuxer.Seek(timestamp, -1);
+            ResetVideoDecoder();
+            _shownVideoFrame!.Unref();
+            _videoEnded = false;
+            GrabVideo();
+        }
+
+        _videoDiscardBefore = frame;
+        try
+        {
+            SeekOnly(frame);
+            // 移動先が目的地より進んでいることがあるためその場合は戻る
+            long f = frame - (_videoNowFrame - frame) - 3;
+            while (_videoNowFrame > frame)
+            {
+                if (f < 0) f = 0;
+                SeekOnly(f);
+                if (f == 0) break;
+                f -= 30;
+            }
+
+            // The last frame that starts by the target takes the screen, or the first one when none does.
+            if (IsUsableVideoFrame(ActiveVideoFrame))
+            {
+                while (AdvanceVideo() && _videoNowFrame <= frame)
+                {
+                }
+            }
+        }
+        finally
+        {
+            _videoDiscardBefore = long.MinValue;
+            _videoDecoder.SkipFrame = AVDiscard.AVDISCARD_DEFAULT;
+        }
+    }
+
+    // Counts from the container start, like the seek target in SeekVideo.
+    private long GetNowFrame()
+    {
+        var frame = ActiveVideoFrame;
+        if (frame == null || _demuxer == null) return 0;
+        return GetVideoFrameNumber(frame.Pts);
+    }
+
+    private long GetVideoFrameNumber(long pts)
+    {
+        double seconds = pts * _videoTimeBaseDouble - _demuxer!.StartTime / (double)ffmpeg.AV_TIME_BASE;
+        return (long)(seconds * _videoAvgFrameRateDouble + 0.5);
+    }
+
+    // The frame number where the stream ends. The sample count also holds samples an edit list hides, and variable
+    // frame rate media does not have one frame per number.
+    private long GetVideoFrameCount()
+    {
+        if (_videoStream!.StartTime == ffmpeg.AV_NOPTS_VALUE || _videoStream.Duration <= 0)
+            return _firstVideoFrame + _videoStream.NbFrames;
+
+        return GetVideoFrameNumber(_videoStream.StartTime + _videoStream.Duration);
+    }
+
+    private void ConfigureVideoStream()
+    {
+        if (!_hasVideo || _videoStream == null) return;
+
+        AVHWDeviceType? hwDeviceType = HardwareAcceleration.ToHWDeviceType((int)Settings.Acceleration.Value);
+
+        try
+        {
+            // デコーダー作成
+            _videoDecoder = MediaDecoder.CreateDecoder(
+                _videoStream.CodecparRef,
+                ctx =>
+                {
+                    ApplyThreadCount(ctx);
+
+                    if (Settings.Acceleration.Value != FFmpegDecodingSettings.AccelerationOptions.Software)
+                    {
+                        try
+                        {
+                            // 1のとき成功
+                            int result = ctx.InitHWDeviceContext(hwDeviceType);
+                            _isHWDecoding = result != 0;
+                        }
+                        catch
+                        {
+                            _logger.LogWarning(
+                                "Failed to initialize HW device context, falling back to software decoding");
+                            _isHWDecoding = false;
+                        }
+                    }
+                });
+        }
+        catch
+        {
+            _logger.LogError("Failed to create video decoder");
+            _hasVideo = false;
+            return;
+        }
+
+        if (_videoDecoder == null)
+        {
+            _hasVideo = false;
+            return;
+        }
+
+        // フレーム初期化
+        _currentVideoFrame = new MediaFrame();
+        _shownVideoFrame = new MediaFrame();
+        if (_isHWDecoding)
+        {
+            _swVideoFrame = new MediaFrame();
+        }
+
+        // TimeBase計算
+        _videoTimeBaseDouble = ffmpeg.av_q2d(_videoStream.TimeBase);
+        _videoAvgFrameRateDouble = ffmpeg.av_q2d(_videoStream.AvgFrameRate);
+    }
+
+    private void ApplyThreadCount(MediaCodecContext ctx)
+    {
+        if (Settings.ThreadCount.Value != 0)
+        {
+            ctx.ThreadCount = Math.Min(
+                Environment.ProcessorCount,
+                Settings.ThreadCount.Value > 0 ? Settings.ThreadCount.Value : AutoThreadCountLimit);
+        }
+        else
+        {
+            ctx.ThreadCount = 0;
+        }
+    }
+
+    private void ConfigureAudioStream()
+    {
+        if (!_hasAudio || _audioStream == null) return;
+
+        try
+        {
+            // デコーダー作成
+            _audioDecoder = MediaDecoder.CreateDecoder(
+                _audioStream.CodecparRef,
+                ctx =>
+                {
+                    ApplyThreadCount(ctx);
+                    // Without it, FFmpeg keeps the PTS of a frame whose leading samples it skips (MP3 and Opus delay).
+                    ctx.PktTimebase = _audioStream.TimeBase;
+                });
+        }
+        catch
+        {
+            _logger.LogError("Failed to create audio decoder");
+            _hasAudio = false;
+            return;
+        }
+
+        if (_audioDecoder == null)
+        {
+            _hasAudio = false;
+            return;
+        }
+
+        _audioOutputLayout = GetOutputLayout(_audioDecoder.ChLayout);
+
+        // フレーム初期化
+        _currentAudioFrame = new MediaFrame();
+        // The first frame takes its position from the PTS, as after a seek.
+        _audioSeek = true;
+    }
+
+    private unsafe VideoColorTags GetPacketColorSpace(out bool hasIccProfile)
+    {
+        AVCodecParameters* codec = _videoStream!.Codecpar;
+        VideoColorTags tags = ColorSpaceHelper.ReadTags(codec);
+        _isHdr = BitmapColorSpaceMapping.IsHdrTransfer(tags.Transfer);
+
+        AVPacketSideData* psd = ffmpeg.av_packet_side_data_get(
+            codec->coded_side_data,
+            codec->nb_coded_side_data,
+            AVPacketSideDataType.AV_PKT_DATA_ICC_PROFILE);
+        if (psd != null)
+        {
+            _colorspace = BitmapColorSpace.CreateIcc(new ReadOnlySpan<byte>(psd->data, (int)psd->size));
+        }
+        hasIccProfile = _colorspace != null;
+
+        _colorspace ??= _isHdr
+            ? BitmapColorSpaceMapping.BuildHdrColorSpace(tags.Transfer, tags.Primaries)
+            : BitmapColorSpaceMapping.BuildTargetColorSpace(tags.Transfer, tags.Primaries);
+
+        _logger.LogInformation("Video color space: {ColorSpace} ({Hdr})", _colorspace, _isHdr ? "HDR" : "SDR");
+        return tags;
+    }
+}
+
+public struct VideoFrameInfo
+{
+    public int Width;
+    public int Height;
+    public int BytesPerPixel;
+    public BitmapColorSpace ColorSpace;
+    public int DataLength;
+}
+
+public struct AudioFrameInfo
+{
+    public int SampleRate;
+    public int NumChannels;
+    public int NumSamples;
+    public int DataLength;
+}

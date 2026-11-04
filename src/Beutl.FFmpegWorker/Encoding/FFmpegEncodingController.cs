@@ -425,3 +425,430 @@ public class FFmpegEncodingController(string outputFile, FFmpegEncodingSettings 
             codecContext.GopSize = VideoSettings.KeyframeRate.Value;
             codecContext.ThreadCount = ResolveThreadCount(settings.ThreadCount.Value);
 
+            ConfigureVideoColor(codecContext, outFormat);
+
+            var hwType = HardwareAcceleration.ToHWDeviceType((int)settings.Acceleration.Value);
+            codecContext.InitHWDeviceContext(hwType);
+
+            if ((outFormat.Flags & ffmpeg.AVFMT_GLOBALHEADER) != 0)
+            {
+                codecContext.Flags |= ffmpeg.AV_CODEC_FLAG_GLOBAL_HEADER;
+            }
+        }, options);
+        // Read once the encoder is open: an encoder option such as color_primaries is applied then.
+        ColorPrimariesName = ffmpeg.av_color_primaries_name(encoder.ColorPrimaries);
+        ColorTransferName = ffmpeg.av_color_transfer_name(encoder.ColorTrc);
+        ColorMatrixName = ffmpeg.av_color_space_name(encoder.Colorspace);
+        ColorRangeName = ffmpeg.av_color_range_name(encoder.ColorRange);
+        // FFmpeg leaves the options the encoder did not take in the dictionary; only the rest were written.
+        var leftover = new HashSet<string>(options.Keys, StringComparer.Ordinal);
+        WrittenVideoOptions = selectedOptions.Where(option => !leftover.Contains(option.Key))
+            .GroupBy(option => option.Key, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.Last().Value, StringComparer.Ordinal);
+        if (!RejectUnknownOptions)
+        {
+            string[] ignored = [.. leftover.Order(StringComparer.Ordinal)];
+            if (ignored.Length > 0)
+            {
+                AddWarning(
+                    $"The {codec.Name} encoder does not know the option(s): {string.Join(", ", ignored)}.");
+            }
+        }
+        ResolvedPixelFormatName = ffmpeg.av_get_pix_fmt_name(encoder.PixFmt);
+        stream = muxer.AddStream(encoder);
+
+        // Apple QuickTime requires 'hvc1' sample entry type for HEVC playback
+        if (stream.Codecpar->codec_id == AVCodecID.AV_CODEC_ID_HEVC)
+        {
+            // MKTAG('h','v','c','1')
+            stream.Codecpar->codec_tag = 0x31637668;
+        }
+
+        _isHdr = ColorSpaceHelper.IsHdrTransfer(encoder.ColorTrc);
+        _targetColorSpace = _isHdr
+            ? ColorSpaceHelper.BuildHdrColorSpace(encoder.ColorTrc, encoder.ColorPrimaries)
+            : ColorSpaceHelper.BuildTargetColorSpace(encoder.ColorTrc, encoder.ColorPrimaries);
+
+        InitEncodeFilterGraph(encoder);
+
+        videoFrame.Width = VideoSettings.SourceSize.Value.Width;
+        videoFrame.Height = VideoSettings.SourceSize.Value.Height;
+        videoFrame.Format = _isHdr
+            ? (int)AVPixelFormat.AV_PIX_FMT_RGBA64LE
+            : (int)AVPixelFormat.AV_PIX_FMT_BGRA;
+        videoFrame.ColorPrimaries = encoder.ColorPrimaries;
+        videoFrame.ColorTrc = encoder.ColorTrc;
+        videoFrame.Colorspace = AVColorSpace.AVCOL_SPC_RGB;
+        videoFrame.ColorRange = AVColorRange.AVCOL_RANGE_JPEG;
+        videoFrame.AllocateBuffer();
+    }
+
+    private unsafe void ConfigureVideoColor(MediaCodecContext context, OutputFormat format)
+    {
+        context.ColorTrc = (AVColorTransferCharacteristic)(int)VideoSettings.ColorTrc.Value;
+        context.ColorPrimaries = (AVColorPrimaries)(int)VideoSettings.ColorPrimaries.Value;
+        context.Colorspace = (AVColorSpace)(int)VideoSettings.ColorSpace.Value;
+        context.ColorRange = (AVColorRange)(int)VideoSettings.ColorRange.Value;
+        // The bitmap color-space mapper falls back to sRGB for unsupported logarithmic curves.
+        if (context.ColorTrc is AVColorTransferCharacteristic.AVCOL_TRC_LOG or AVColorTransferCharacteristic.AVCOL_TRC_LOG_SQRT)
+            context.ColorTrc = AVColorTransferCharacteristic.AVCOL_TRC_IEC61966_2_1;
+        bool hdr = ColorSpaceHelper.IsHdrTransfer(context.ColorTrc);
+        bool rgb = (ffmpeg.av_pix_fmt_desc_get(context.PixFmt)->flags & ffmpeg.AV_PIX_FMT_FLAG_RGB) != 0;
+        VideoColorTarget target = rgb ? VideoColorTarget.Rgb
+            // Every JPEG-family codec follows JFIF, and the mjpeg decoders read them as BT.601.
+            : context.CodecId is AVCodecID.AV_CODEC_ID_MJPEG or AVCodecID.AV_CODEC_ID_MJPEGB
+                or AVCodecID.AV_CODEC_ID_AMV or AVCodecID.AV_CODEC_ID_LJPEG ? VideoColorTarget.Jpeg
+            : context.PixFmt is AVPixelFormat.AV_PIX_FMT_YUVJ420P or AVPixelFormat.AV_PIX_FMT_YUVJ422P
+                or AVPixelFormat.AV_PIX_FMT_YUVJ444P or AVPixelFormat.AV_PIX_FMT_YUVJ440P
+                or AVPixelFormat.AV_PIX_FMT_YUVJ411P ? VideoColorTarget.FullRangeYCbCr
+            : VideoColorTarget.YCbCr;
+        VideoColorTags defaults = VideoColorDefaults.Get(target, hdr, RecordsColor(context.CodecId, format));
+
+        // Resolve unspecified values at encode time so saved presets and all callers get the same defaults.
+        if (context.ColorTrc == AVColorTransferCharacteristic.AVCOL_TRC_UNSPECIFIED)
+            context.ColorTrc = ColorSpaceHelper.ToFFmpeg(defaults.Transfer);
+        if (context.ColorPrimaries == AVColorPrimaries.AVCOL_PRI_UNSPECIFIED)
+            context.ColorPrimaries = ColorSpaceHelper.ToFFmpeg(defaults.Primaries);
+        if (context.Colorspace == AVColorSpace.AVCOL_SPC_UNSPECIFIED)
+            context.Colorspace = ColorSpaceHelper.ToFFmpeg(defaults.Matrix);
+        if (context.ColorRange == AVColorRange.AVCOL_RANGE_UNSPECIFIED)
+            context.ColorRange = ColorSpaceHelper.ToFFmpeg(defaults.Range);
+    }
+
+    // Bitstreams with a colour description, or containers that store one for any codec.
+    private static bool RecordsColor(AVCodecID codec, OutputFormat format)
+        => codec is AVCodecID.AV_CODEC_ID_H264 or AVCodecID.AV_CODEC_ID_HEVC or AVCodecID.AV_CODEC_ID_VVC
+            or AVCodecID.AV_CODEC_ID_AV1 or AVCodecID.AV_CODEC_ID_VP9 or AVCodecID.AV_CODEC_ID_MPEG2VIDEO
+            or AVCodecID.AV_CODEC_ID_PRORES
+            || format.Name is "mov" or "mp4" or "matroska" or "webm";
+
+    public override async ValueTask Encode(IFrameProvider frameProvider, ISampleProvider sampleProvider,
+        CancellationToken cancellationToken)
+    {
+        _warnings.Clear();
+        bool encodeVideo = false, encodeAudio = false;
+        OutputFormat outputFormat = GuessOutputFormat(OutputFile);
+        // A muxer that writes through a stream has no URL, and movflags=+faststart reopens the file by its URL to move the
+        // index to the front. Only an encode with container options opens the file by its path, and it does so buffered:
+        // MediaMuxer.Create(path) opens it directly, and a packet over 256 KiB then fails with EIO.
+        using FileStream? fs = ContainerOptions.Count == 0 ? File.Create(OutputFile) : null;
+        using (var muxer = fs is null
+            ? BufferedFileMuxer.Create(OutputFile, outputFormat)
+            : MediaMuxer.Create(fs, outputFormat))
+        using (var videoFrame = new MediaFrame())
+        using (var audioFrame = new MediaFrame())
+        {
+            SampleConverter? swr = null;
+            var outFormat = muxer.Format;
+
+            var encoders = new List<(MediaEncoder, MediaStream)>();
+            (MediaEncoder Encoder, MediaStream Stream)? audioRef = null;
+            (MediaEncoder Encoder, MediaStream Stream)? videoRef = null;
+            bool headerWritten = false;
+            bool encodeCompletedSuccessfully = false;
+            try
+            {
+                if (!VideoOnly && outFormat.AudioCodec != AVCodecID.AV_CODEC_ID_NONE)
+                {
+                    ConfigureAudioStream(outFormat, muxer, audioFrame, sampleProvider, out var encoder, out var stream, out swr);
+                    encoders.Add((encoder, stream));
+                    audioRef = (encoder, stream);
+                    encodeAudio = true;
+                }
+
+                // MP3 names PNG as its video codec for cover art, so the container alone does not decide this.
+                if (outFormat.VideoCodec != AVCodecID.AV_CODEC_ID_NONE && frameProvider.FrameCount > 0)
+                {
+                    ConfigureVideoStream(outFormat, muxer, videoFrame, out var encoder, out var stream);
+                    encoders.Add((encoder, stream));
+                    videoRef = (encoder, stream);
+                    encodeVideo = true;
+                }
+
+                muxer.DumpFormat();
+                var headerOptions = new MediaDictionary(ContainerOptions);
+                muxer.WriteHeader(headerOptions);
+                if (headerOptions.Count > 0)
+                {
+                    string[] unknown = [.. headerOptions.Keys
+                        .Distinct(StringComparer.Ordinal)
+                        .Order(StringComparer.Ordinal)];
+                    string message = $"The {outFormat.Name} muxer "
+                        + (RejectUnknownOptions
+                            ? $"does not know the option(s): {string.Join(", ", unknown)}."
+                            : $"ignored the option(s): {string.Join(", ", unknown)}.");
+                    if (RejectUnknownOptions)
+                        throw new InvalidOperationException(message);
+                    AddWarning(message);
+                }
+                headerWritten = true;
+
+                var videoState = new EncodeState();
+                var audioState = new EncodeState();
+                while ((encodeVideo || encodeAudio) && !cancellationToken.IsCancellationRequested)
+                {
+                    if (encodeVideo &&
+                        (!encodeAudio || ffmpeg.av_compare_ts(videoState.NextPts,
+                            videoRef!.Value.Encoder.TimeBase,
+                            audioState.NextPts, audioRef!.Value.Encoder.TimeBase) <= 0))
+                    {
+                        encodeVideo = await WriteVideoFrame(
+                            muxer, videoRef!.Value.Encoder, videoRef!.Value.Stream, videoFrame, videoState, frameProvider);
+                    }
+                    else
+                    {
+                        encodeAudio = await WriteAudioFrame(
+                            muxer, swr!, audioRef!.Value.Encoder, audioRef!.Value.Stream, audioFrame, audioState, sampleProvider);
+                    }
+                }
+
+                // Report cancellation as OperationCanceledException, not success or a muxer error.
+                cancellationToken.ThrowIfCancellationRequested();
+
+                encodeCompletedSuccessfully = true;
+            }
+            finally
+            {
+                Exception? muxerFinalizationError = headerWritten ? FinalizeMuxer(muxer, encoders) : null;
+
+                ReleaseEncodingResources(encoders, swr);
+
+                // Surface muxer finalization failures to the caller so a truncated
+                // output file is not reported as a successful encode. If the try
+                // block already failed, let that original exception propagate
+                // instead of overwriting it.
+                if (encodeCompletedSuccessfully && muxerFinalizationError is not null)
+                {
+                    ExceptionDispatchInfo.Capture(muxerFinalizationError).Throw();
+                }
+            }
+        }
+    }
+
+    private Exception? FinalizeMuxer(MediaMuxer muxer, List<(MediaEncoder, MediaStream)> encoders)
+    {
+        Exception? error = null;
+
+        // An export that stopped early still holds frames inside its encoders, and only a flush returns them. Each encoder
+        // flushes into its own stream, as the encode loop does when it runs to the end, which leaves nothing here.
+        // MediaMuxer.FlushCodecs wrote every packet to stream 0 whichever encoder it came from, so a video encoder's
+        // packets went to the audio stream of an MP4, where the muxer refused them, and it ignored each write's result.
+        foreach ((MediaEncoder encoder, MediaStream stream) in encoders)
+        {
+            try
+            {
+                WriteFrame(muxer, encoder, stream, null);
+            }
+            catch (Exception ex)
+            {
+                // The other encoder and the trailer follow all the same: the partial file still needs its index.
+                _logger.LogWarning(
+                    ex, "Failed to flush the {MediaType} encoder of {OutputFile}.", encoder.CodecType, OutputFile);
+                error ??= ex;
+            }
+        }
+
+        try
+        {
+            muxer.WriteTrailer();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to finalize muxer output for {OutputFile}.", OutputFile);
+            error ??= ex;
+        }
+
+        return error;
+    }
+
+    private void ReleaseEncodingResources(List<(MediaEncoder, MediaStream)> encoders, SampleConverter? swr)
+    {
+        foreach (var (encoder, _) in encoders)
+        {
+            DisposeQuietly(encoder, nameof(MediaEncoder));
+        }
+        DisposeQuietly(swr, nameof(SampleConverter));
+        DisposeQuietly(_filterGraph, nameof(MediaFilterGraph));
+
+        _filterGraph = null;
+        _bufferSrcCtx = null;
+        _bufferSinkCtx = null;
+    }
+
+    private void DisposeQuietly(IDisposable? disposable, string resourceName)
+    {
+        if (disposable is null) return;
+        try
+        {
+            disposable.Dispose();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to dispose {Resource} during FFmpeg encoding cleanup.", resourceName);
+        }
+    }
+
+    private static unsafe OutputFormat GuessOutputFormat(string outputFile)
+    {
+        OutputFormat outputFormat = OutputFormat.GuessFormat(null, outputFile, null);
+        // GuessFormat returns a wrapper even when the native format pointer is null.
+        if ((AVOutputFormat*)outputFormat == null)
+        {
+            throw new InvalidOperationException(
+                $"Could not determine FFmpeg output format from the file extension: {outputFile}");
+        }
+
+        return outputFormat;
+    }
+
+    private static async ValueTask<MediaFrame?> GetAudioFrame(MediaFrame frame, SampleConverter swr, EncodeState state,
+        ISampleProvider sampleProvider)
+    {
+        int remaining = (int)Math.Min(frame.NbSamples, sampleProvider.SampleCount - state.NextPts);
+        if (remaining <= 0)
+            return null;
+
+        using var audio = await sampleProvider.ReadNextSamples(frame.NbSamples);
+        if (audio is null)
+            return null;
+
+        if (audio.ChannelCount != frame.ChLayout.nb_channels)
+            throw new InvalidOperationException("The audio buffer does not match the provider channel layout.");
+
+        unsafe
+        {
+            AudioConversion.Interleave(audio, new Span<float>((void*)frame.Data[0],
+                checked(frame.NbSamples * sampleProvider.ChannelLayout.ChannelCount)));
+        }
+
+        var converted = swr.ConvertFrame(frame, out _, out _);
+        // The provider pads its last block; only real samples belong to the exported duration.
+        converted.NbSamples = Math.Min(converted.NbSamples, remaining);
+        converted.Pts = state.NextPts;
+        state.NextPts += converted.NbSamples;
+
+        return converted;
+    }
+
+    private static async ValueTask<bool> WriteAudioFrame(
+        MediaMuxer muxer, SampleConverter swr, MediaEncoder encoder, MediaStream stream,
+        MediaFrame src, EncodeState state,
+        ISampleProvider sampleProvider)
+    {
+        var f = await GetAudioFrame(src, swr, state, sampleProvider);
+        try
+        {
+            return WriteFrame(muxer, encoder, stream, f);
+        }
+        finally
+        {
+            f?.Dispose();
+        }
+    }
+
+    private async ValueTask<MediaFrame?> GetVideoFrame(
+        MediaFrame srcFrame, EncodeState state, IFrameProvider frameProvider)
+    {
+        using Bitmap? bitmap = await frameProvider.ReadNextFrame();
+        if (bitmap is null)
+            return null;
+
+        BitmapColorType targetColorType = _isHdr ? BitmapColorType.Rgba16161616 : BitmapColorType.Bgra8888;
+        BitmapAlphaType targetAlphaType = _isHdr ? BitmapAlphaType.Unpremul : BitmapAlphaType.Premul;
+        BitmapColorSpace targetColorSpace = _targetColorSpace!;
+
+        if (bitmap.ColorType == targetColorType
+            && bitmap.AlphaType == targetAlphaType
+            && bitmap.ColorSpace.Equals(targetColorSpace))
+        {
+            unsafe
+            {
+                // Already in the encoder's target format/color space (e.g. GPU-converted SDR); copy directly.
+                FFmpegUtil.CopyPlane(bitmap.Data, bitmap.RowBytes,
+                    (IntPtr)srcFrame.Data[0], srcFrame.Linesize[0],
+                    bitmap.Width * bitmap.BytesPerPixel, bitmap.Height);
+            }
+        }
+        else
+        {
+            bool convertedDirectly;
+            unsafe
+            {
+                // Convert directly into FFmpeg's AVFrame buffer without allocating an intermediate Bitmap.
+                convertedDirectly = bitmap.TryConvertInto(
+                    (IntPtr)srcFrame.Data[0],
+                    srcFrame.Linesize[0],
+                    targetColorType,
+                    targetAlphaType,
+                    targetColorSpace);
+            }
+
+            if (!convertedDirectly)
+            {
+                using var converted = bitmap.Convert(targetColorType, targetAlphaType, targetColorSpace);
+                unsafe
+                {
+                    // FFmpeg aligns each row independently, so its stride can exceed the bitmap's row size.
+                    FFmpegUtil.CopyPlane(converted.Data, converted.RowBytes,
+                        (IntPtr)srcFrame.Data[0], srcFrame.Linesize[0],
+                        converted.Width * converted.BytesPerPixel, converted.Height);
+                }
+            }
+        }
+
+        // AVFilter: 画素形式の変換と寸法合わせ
+        const int AV_BUFFERSRC_FLAG_KEEP_REF = 8;
+        _bufferSrcCtx!.WriteFrame(srcFrame, AV_BUFFERSRC_FLAG_KEEP_REF);
+
+        var filterOutput = new MediaFrame();
+        int ret = _bufferSinkCtx!.GetFrame(filterOutput);
+        if (ret < 0)
+        {
+            filterOutput.Dispose();
+            return null;
+        }
+
+        filterOutput.Pts = state.NextPts;
+        state.NextPts += 1;
+        return filterOutput;
+    }
+
+    private async ValueTask<bool> WriteVideoFrame(
+        MediaMuxer muxer, MediaEncoder encoder,
+        MediaStream stream, MediaFrame srcFrame,
+        EncodeState state, IFrameProvider frameProvider)
+    {
+        var f = await GetVideoFrame(srcFrame, state, frameProvider);
+        try
+        {
+            return WriteFrame(muxer, encoder, stream, f);
+        }
+        finally
+        {
+            f?.Dispose();
+        }
+    }
+
+    private static unsafe bool WriteFrame(MediaMuxer muxer, MediaEncoder encoder, MediaStream stream,
+        MediaFrame? frame)
+    {
+        foreach (var pkt in encoder.EncodeFrame(frame))
+        {
+            pkt.StreamIndex = stream.Index;
+            // Encoders such as libx264 leave a video packet's duration unset, and the muxer needs it for the last
+            // sample, which has no next timestamp to take its length from: a one-frame video would otherwise last
+            // zero seconds. Each packet holds one frame, so give it one frame interval in the encoder's time base.
+            if (pkt.Duration == 0 && encoder.CodecType == AVMediaType.AVMEDIA_TYPE_VIDEO)
+                pkt.Duration = ffmpeg.av_rescale_q(1, ffmpeg.av_inv_q(encoder.Framerate), encoder.TimeBase);
+            ffmpeg.av_packet_rescale_ts(pkt, encoder.TimeBase, stream.TimeBase);
+            muxer.WritePacket(pkt).ThrowIfError();
+        }
+
+        return frame != null;
+    }
+
+    // The encoding settings' ThreadCount, read as the decoder reads its own: 0 lets FFmpeg choose, a positive
+    // count is capped at the processor count, and the default -1 keeps the automatic count of up to 16.
+    internal static int ResolveThreadCount(int threadCount)
+        => threadCount == 0 ? 0 : Math.Min(Environment.ProcessorCount, threadCount > 0 ? threadCount : 16);
+}

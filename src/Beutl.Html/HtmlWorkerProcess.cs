@@ -389,3 +389,395 @@ public sealed class HtmlWorkerProcess : IDisposable
             process.EnableRaisingEvents = true;
             process.Exited += (_, _) => OnExited(generation);
             if (process.HasExited)
+            {
+                OnExited(generation);
+            }
+
+            s_logger.LogInformation("HTML renderer started (process {Pid}, generation {Generation}, sandbox {Sandbox})", process.Id, generation, sandbox ? "on" : "off");
+        }
+        catch
+        {
+            server.Dispose();
+            if (process is not null)
+            {
+                KillQuietly(process);
+                process.Dispose();
+            }
+
+            throw;
+        }
+    }
+
+    // The exit of a process is reported by its Exited event and by the check that follows the subscription to it, which can both
+    // see the same exit; the generation is told once.
+    internal void OnExited(int generation)
+    {
+        bool current;
+        lock (_gate)
+        {
+            current = generation == _generation && generation != _reportedGeneration;
+            if (current)
+            {
+                _ready = false;
+                _reportedGeneration = generation;
+            }
+        }
+
+        if (current && !_disposed.IsCancellationRequested)
+        {
+            s_logger.LogWarning("The HTML renderer stopped (generation {Generation})", generation);
+            Crashed?.Invoke(generation);
+        }
+    }
+
+    /// <summary>Raised when a page whose open was cancelled has been closed in the worker, with its id. For tests.</summary>
+    internal event Action<int>? AbandonedPageClosed;
+
+    /// <summary>
+    /// Handles an answer that nobody waits for. An open that was cancelled while the worker was loading the page still ends with the
+    /// page in the worker, and its id reaches nobody who could close it, so it is closed here. A frame that was cancelled while the
+    /// worker drew it (a pause stops the frames in flight) still ends, on Windows, with the handle of a texture that the worker gave
+    /// this process, and no frame takes it over to close it: it is closed here, or the texture would live until the editor quits.
+    /// </summary>
+    internal void OnDroppedResponse(IpcConnection connection, IpcMessage message)
+    {
+        s_logger.LogWarning("Dropped IPC response {Id} {Type}", message.Id, message.Type);
+        if (message.Type == MessageType.OpenHtmlPageResult
+            && message.Error is null
+            && message.GetPayload<HtmlOpenPageResponse>() is { PageId: > 0 } opened)
+        {
+            // This runs on the connection's receive loop, which has to go on to read the answer to the close.
+            _ = CloseAbandonedPageAsync(connection, opened.PageId);
+        }
+        else if (OperatingSystem.IsWindows()
+            && message.Type == MessageType.RenderHtmlFrameResult
+            && message.Error is null
+            && message.GetPayload<HtmlRenderFrameResponse>() is { SharedTexture.Handle: not 0 } rendered)
+        {
+            // Only Windows gives this process a handle of its own; a macOS surface is looked up by its id and holds nothing here.
+            HtmlPageFrame.CloseHandle((nint)rendered.SharedTexture.Handle);
+        }
+    }
+
+    private async Task CloseAbandonedPageAsync(IpcConnection connection, int pageId)
+    {
+        try
+        {
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await connection.SendAndReceiveAsync(
+                IpcMessage.Create(connection.NextId(), MessageType.CloseHtmlPage, new HtmlClosePageRequest { PageId = pageId }),
+                limit.Token);
+            s_logger.LogInformation("Closed page {PageId}, whose open was cancelled", pageId);
+            AbandonedPageClosed?.Invoke(pageId);
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException or FFmpegWorkerException)
+        {
+            // The worker is gone, and the page with it.
+        }
+    }
+
+    private const string HostLibraryName = "Beutl.CefWorker.Host.dll";
+    private const string HostPrefix = "BeutlCefHost-";
+    private static readonly TimeSpan s_staleHostAge = TimeSpan.FromMinutes(10);
+    private static readonly System.Text.RegularExpressions.Regex s_hostFileName = new(@"^BeutlCefHost-[0-9a-f]{12}\.(exe|dll)(\.[0-9a-f]{32}\.tmp)?$");
+
+    /// <summary>
+    /// Makes the executable that a worker is started through on Windows, where Chromium's sandbox is set up by CEF's bootstrap:
+    /// a copy of <c>bootstrapc.exe</c> and, beside it under the same name, the DLL the bootstrap loads (<c>Beutl.CefWorker.Host.dll</c>,
+    /// which starts the worker's assembly inside the bootstrap's process). The bootstrap needs <c>chrome_elf.dll</c> next to it,
+    /// so both go in CEF's <c>Release</c> folder. The name carries a hash of the DLL, so that the copies of different versions of
+    /// the application, which share the CEF folder, do not take each other's, and has no dot, which the bootstrap would cut at.
+    /// </summary>
+    /// <remarks>
+    /// The bootstrap refuses a mixture of signed and unsigned files (itself, <c>chrome_elf.dll</c> and the DLL): the copies are as
+    /// signed as their originals are.
+    /// </remarks>
+    internal static bool TryDeployBootstrap(string root, string hostLibrary, out string host)
+    {
+        host = string.Empty;
+        string bootstrap = CefLayout.WindowsBootstrap(root);
+        if (!File.Exists(bootstrap) || !File.Exists(hostLibrary))
+        {
+            s_logger.LogWarning(
+                "CEF's sandbox bootstrap ({Bootstrap}) or its client DLL ({Library}) is missing; the renderer runs without the sandbox", bootstrap, hostLibrary);
+            return false;
+        }
+
+        try
+        {
+            string release = CefLayout.ReleaseDirectory(root);
+            string stem = HostPrefix + Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(hostLibrary)).AsSpan(0, 6));
+            PlaceCopy(hostLibrary, Path.Combine(release, stem + ".dll"));
+            PlaceCopy(bootstrap, Path.Combine(release, stem + ".exe"));
+            RemoveStaleHosts(release, stem);
+            host = Path.Combine(release, stem + ".exe");
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            s_logger.LogWarning(ex, "The sandbox's bootstrap could not be placed in {Root}; the renderer runs without the sandbox", root);
+            return false;
+        }
+    }
+
+    // The bootstrap stops with a crash, and a report of it, when it cannot load its DLL (a file the system's policy does not allow, one
+    // that is damaged): loading it here first finds that out without one.
+    private static bool CanLoad(string library)
+    {
+        if (System.Runtime.InteropServices.NativeLibrary.TryLoad(library, out nint handle))
+        {
+            System.Runtime.InteropServices.NativeLibrary.Free(handle);
+            return true;
+        }
+
+        s_logger.LogWarning("{Library} cannot be loaded, so CEF's bootstrap could not load it either; the renderer runs without the sandbox", library);
+        return false;
+    }
+
+    // The file is whole or not there, also when two editors make it at once: written beside, then moved into place. A copy that
+    // is already there and the same is left alone, which a copy in use has to be. Its time says when it was last wanted.
+    private static void PlaceCopy(string source, string destination)
+    {
+        if (SameContent(source, destination))
+        {
+            Touch(destination);
+            return;
+        }
+
+        string temporary = $"{destination}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.Copy(source, temporary);
+            File.SetLastWriteTimeUtc(temporary, DateTime.UtcNow);
+            File.Move(temporary, destination, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            try
+            {
+                File.Delete(temporary);
+            }
+            catch (Exception inner) when (inner is IOException or UnauthorizedAccessException)
+            {
+            }
+
+            // Another process placed the same file first, and is running it.
+            if (!SameContent(source, destination))
+            {
+                throw;
+            }
+
+            Touch(destination);
+        }
+    }
+
+    private static void Touch(string path)
+    {
+        try
+        {
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // It is in use by a process that holds it fixed; it is in use, which is as good.
+        }
+    }
+
+    private static bool SameContent(string a, string b)
+    {
+        try
+        {
+            var first = new FileInfo(a);
+            var second = new FileInfo(b);
+            return first.Exists && second.Exists && first.Length == second.Length && File.ReadAllBytes(a).AsSpan().SequenceEqual(File.ReadAllBytes(b));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    // The copies of an older version of the application stay in the CEF folder, and are taken away once nothing has asked for them
+    // for a while: one in use cannot be removed, and one that was wanted a moment ago may be about to be started by another editor.
+    private static void RemoveStaleHosts(string release, string keepStem)
+    {
+        foreach (string path in Directory.EnumerateFiles(release, HostPrefix + "*"))
+        {
+            string name = Path.GetFileName(path);
+            if (name.StartsWith(keepStem, StringComparison.Ordinal) || !s_hostFileName.IsMatch(name))
+            {
+                continue;
+            }
+
+            try
+            {
+                if (DateTime.UtcNow - File.GetLastWriteTimeUtc(path) > s_staleHostAge)
+                {
+                    File.Delete(path);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // It is in use, or another process removed it first.
+            }
+        }
+    }
+
+    private const string LauncherPrefix = "Beutl.CefWorker.";
+
+    /// <summary>
+    /// Makes the link that the worker is started through on macOS: one per deployed worker, named after where it is, so that
+    /// an app, a test run and a tool that each carry a worker share the CEF folder without taking each other's link.
+    /// </summary>
+    internal static bool TryLinkLauncher(string root, string worker, out string link)
+    {
+        string target = Path.GetFullPath(worker);
+        link = Path.Combine(root, LauncherPrefix + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(target)).AsSpan(0, 4)));
+        try
+        {
+            RemoveStaleLaunchers(root, link);
+            var existing = new FileInfo(link);
+            if (existing.LinkTarget is { } current && string.Equals(Path.GetFullPath(current, root), target, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (existing.Exists || existing.LinkTarget is not null)
+            {
+                existing.Delete();
+            }
+
+            File.CreateSymbolicLink(link, target);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            s_logger.LogWarning(ex, "The renderer could not be linked into {Root}; its processes run without the macOS sandbox", root);
+            return false;
+        }
+    }
+
+    // A link whose worker is gone (the app was moved, a test folder deleted) points at nothing; links of workers that are
+    // still there belong to something that may be running.
+    private static void RemoveStaleLaunchers(string root, string keep)
+    {
+        foreach (string path in Directory.EnumerateFileSystemEntries(root, LauncherPrefix + "*"))
+        {
+            if (string.Equals(path, keep, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            try
+            {
+                var info = new FileInfo(path);
+                if (info.LinkTarget is { } target && !File.Exists(Path.GetFullPath(target, root)))
+                {
+                    info.Delete();
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Another process removed it first, or it is not ours to remove.
+            }
+        }
+    }
+
+    private static void ObserveFault(Task task)
+        => _ = task.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+
+    private static void KillQuietly(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+        }
+    }
+
+    /// <summary>Ends the worker at once, as when it does not answer. The next call that needs it starts another.</summary>
+    public void Kill()
+    {
+        Process? process;
+        lock (_gate)
+        {
+            process = _process;
+            _ready = false;
+        }
+
+        if (process is not null)
+        {
+            KillQuietly(process);
+        }
+    }
+
+    private void Stop(bool shuttingDown = false)
+    {
+        Process? process;
+        IpcConnection? connection;
+        lock (_gate)
+        {
+            process = _process;
+            connection = _connection;
+            _process = null;
+            _connection = null;
+            _ready = false;
+        }
+
+        if (shuttingDown && process is not null)
+        {
+            try
+            {
+                // Keep both ends of the pipe alive while the worker closes pages, shuts down CEF and removes its profile.
+                process.WaitForExit(2000);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+            }
+        }
+
+        connection?.Dispose();
+        if (process is not null)
+        {
+            KillQuietly(process);
+            process.Dispose();
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed.IsCancellationRequested)
+        {
+            return;
+        }
+
+        _disposed.Cancel();
+        RequestShutdown();
+        Stop(shuttingDown: true);
+    }
+
+    private void RequestShutdown()
+    {
+        IpcConnection? connection;
+        lock (_gate)
+        {
+            connection = _connection;
+        }
+
+        if (connection is not null)
+        {
+            try
+            {
+                connection.SendAsync(IpcMessage.CreateSimple(0, MessageType.Shutdown)).AsTask().Wait(2000);
+            }
+            catch (Exception ex) when (ex is IOException or AggregateException or ObjectDisposedException)
+            {
+            }
+        }
+    }
+}
