@@ -166,3 +166,172 @@ internal sealed class RemoteThreadActions(IRemoteAgentHosts hosts, RemoteProject
         }
     }
 
+    private static bool IsProjectMaterialPath(string projectRoot, string path)
+    {
+        string materials = Path.Combine(projectRoot, "resources", "materials");
+        string relative = Path.GetRelativePath(materials, path);
+        if (Path.IsPathRooted(relative) || relative == ".."
+            || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            return false;
+        string current = projectRoot;
+        foreach (string component in Path.GetRelativePath(projectRoot, path)
+                     .Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, component);
+            if (ProjectAssetPaths.GetAttributes(current) is { } attributes
+                && attributes.HasFlag(FileAttributes.ReparsePoint))
+                return false;
+        }
+        return true;
+    }
+
+    public async Task<object?> RespondPermissionAsync(RemotePermissionResponseParams parameters, CancellationToken cancellationToken)
+    {
+        var (file, thread) = await catalog.FindThreadAsync(parameters.ProjectId, parameters.ThreadId, cancellationToken).ConfigureAwait(false);
+        AgentAnswerResult result = await hosts.RunWithAgentHostAsync(file, false, (host, _) =>
+            Task.FromResult(host.Runtime.RespondToPermission(thread.Id, parameters.RequestId, ToAgent(parameters.Decision))),
+            cancellationToken).ConfigureAwait(false);
+        Check(result);
+        return null;
+    }
+
+    public async Task<object?> AnswerQuestionAsync(RemoteQuestionAnswerParams parameters, CancellationToken cancellationToken)
+    {
+        // The protocol's options do not check the nullability of collection elements.
+        if (parameters.Answers is null || parameters.Answers.Values.Any(answer => answer is null || answer.Any(value => value is null)))
+            throw new RemoteRpcException(RemoteErrorCodes.InvalidParams, "Each answer must be an array of strings.");
+        var (file, thread) = await catalog.FindThreadAsync(parameters.ProjectId, parameters.ThreadId, cancellationToken).ConfigureAwait(false);
+        AgentAnswerResult result = await hosts.RunWithAgentHostAsync(file, false, (host, _) =>
+            Task.FromResult(host.Runtime.AnswerQuestion(thread.Id, parameters.RequestId, parameters.Answers)),
+            cancellationToken).ConfigureAwait(false);
+        Check(result);
+        return null;
+    }
+
+    public async Task<object?> CancelTurnAsync(RemoteThreadParams parameters, CancellationToken cancellationToken)
+    {
+        var (file, thread) = await catalog.FindThreadAsync(parameters.ProjectId, parameters.ThreadId, cancellationToken).ConfigureAwait(false);
+        await hosts.RunWithAgentHostAsync<object?>(file, false, async (host, _) =>
+        {
+            await AgentThreadRemoteControl.CancelTurnAsync(host, file, thread.Id, cancellationToken);
+            return null;
+        }, cancellationToken).ConfigureAwait(false);
+        return null;
+    }
+
+    public async Task<object?> RespondSurfaceAsync(RemoteSurfaceResponseParams parameters, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(parameters.ToolCallId) || string.IsNullOrWhiteSpace(parameters.SurfaceId))
+            throw new RemoteRpcException(RemoteErrorCodes.InvalidParams, "toolCallId and surfaceId are required.");
+        bool hasOption = !string.IsNullOrWhiteSpace(parameters.OptionId);
+        bool hasFormValues = parameters.FormValues is { ValueKind: not JsonValueKind.Null and not JsonValueKind.Undefined };
+        if (hasFormValues && parameters.FormValues!.Value.ValueKind != JsonValueKind.Object)
+            throw new RemoteRpcException(RemoteErrorCodes.InvalidParams,
+                "formValues is an object keyed by field ID.");
+        bool hasForm = hasFormValues || parameters.FormSkipped;
+        bool hasState = hasOption || hasForm;
+        if (hasOption && hasForm)
+            throw new RemoteRpcException(RemoteErrorCodes.InvalidParams,
+                "An answer is an option choice or a form result, not both.");
+        if (parameters.FormSkipped && hasFormValues)
+            throw new RemoteRpcException(RemoteErrorCodes.InvalidParams,
+                "A skipped form has no answers.");
+        Guid? surfaceTurnId = null;
+        if (!string.IsNullOrWhiteSpace(parameters.SurfaceTurnId))
+        {
+            if (!Guid.TryParse(parameters.SurfaceTurnId, out Guid parsed))
+                throw new RemoteRpcException(RemoteErrorCodes.InvalidParams, "surfaceTurnId is not a UUID.");
+            surfaceTurnId = parsed;
+        }
+        bool hasPrompt = !string.IsNullOrWhiteSpace(parameters.Prompt);
+        bool hasNavigate = !string.IsNullOrWhiteSpace(parameters.NavigateUri);
+        if (hasPrompt && hasNavigate)
+            throw new RemoteRpcException(RemoteErrorCodes.InvalidParams,
+                "A surface response runs a prompt or opens a link, not both.");
+        if (!hasState && !hasPrompt && !hasNavigate)
+            throw new RemoteRpcException(RemoteErrorCodes.InvalidParams,
+                "Send an option choice, form result, prompt or navigateUri.");
+
+        var (file, thread) = await catalog.FindThreadAsync(parameters.ProjectId, parameters.ThreadId, cancellationToken).ConfigureAwait(false);
+        await hosts.RunWithAgentHostAsync<object?>(file, true, async (host, editor) =>
+        {
+            if (hasNavigate)
+            {
+                if (!AgentUiSurfaceValidator.IsSafeNavigationUri(parameters.NavigateUri)
+                    || !Uri.TryCreate(parameters.NavigateUri, UriKind.Absolute, out Uri? uri)
+                    || AgentMarkdownLink.Parse(uri) is not { } link)
+                    throw new RemoteRpcException(RemoteErrorCodes.InvalidParams,
+                        "The surface action's link is not a beutl:// link.");
+                if (editor is null)
+                    throw new RemoteRpcException(RemoteErrorCodes.ProjectNotOpen,
+                        "The project has no open editor on the desktop to show the link in.");
+                if (!await host.TryOpenMarkdownLinkAsync(editor, file, link, cancellationToken))
+                    throw new RemoteRpcException(RemoteErrorCodes.InvalidParams,
+                        "The link could not be opened on the desktop.");
+            }
+            if (hasPrompt)
+            {
+                try
+                {
+                    await AgentThreadRemoteControl.SendAsync(host, file, thread, FindProvider(host, thread.ProviderId),
+                        parameters.Prompt!, editor, cancellationToken);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    throw new RemoteRpcException(RemoteErrorCodes.ThreadBusy, ex.Message);
+                }
+            }
+            if (hasState)
+            {
+                await AgentThreadRemoteControl.RespondSurfaceAsync(host, file, thread.Id, surfaceTurnId, parameters.ToolCallId,
+                    parameters.SurfaceId, hasOption ? parameters.OptionId : null,
+                    hasFormValues ? parameters.FormValues : null, parameters.FormSkipped, cancellationToken);
+            }
+            return null;
+        }, cancellationToken).ConfigureAwait(false);
+        return null;
+    }
+
+    private static void Check(AgentAnswerResult result)
+    {
+        switch (result)
+        {
+            case AgentAnswerResult.NotPending:
+                throw new RemoteRpcException(RemoteErrorCodes.RequestNotPending,
+                    "The request waits for no answer: it was answered already, or its turn ended.");
+            case AgentAnswerResult.NotOffered:
+                throw new RemoteRpcException(RemoteErrorCodes.InvalidParams, "The request does not offer that decision.");
+        }
+    }
+
+    private static AgentProviderDescriptor FindProvider(IAgentWorkspaceHost host, string providerId)
+        => host.GetProviders().FirstOrDefault(provider => provider.Id == providerId)
+           ?? throw new RemoteRpcException(RemoteErrorCodes.InvalidParams, "The provider is not set up on the host.");
+
+    internal static AgentPermissionMode ToAgent(RemotePermissionMode mode) => mode switch
+    {
+        RemotePermissionMode.Supervised => AgentPermissionMode.Supervised,
+        RemotePermissionMode.AutoAcceptEdits => AgentPermissionMode.AutoAcceptEdits,
+        RemotePermissionMode.FullAccess => AgentPermissionMode.FullAccess,
+        RemotePermissionMode.Auto => AgentPermissionMode.Auto,
+        // A number the enum does not name, which the string enum converter lets through.
+        _ => throw new RemoteRpcException(RemoteErrorCodes.InvalidParams, "permissionMode is not a permission mode."),
+    };
+
+    internal static RemotePermissionMode ToRemote(AgentPermissionMode mode) => mode switch
+    {
+        AgentPermissionMode.Supervised => RemotePermissionMode.Supervised,
+        AgentPermissionMode.AutoAcceptEdits => RemotePermissionMode.AutoAcceptEdits,
+        AgentPermissionMode.FullAccess => RemotePermissionMode.FullAccess,
+        _ => RemotePermissionMode.Auto,
+    };
+
+    internal static AgentPermissionDecision ToAgent(RemotePermissionDecision decision) => decision switch
+    {
+        RemotePermissionDecision.AllowOnce => AgentPermissionDecision.AllowOnce,
+        RemotePermissionDecision.AllowAlways => AgentPermissionDecision.AllowAlways,
+        RemotePermissionDecision.RejectOnce => AgentPermissionDecision.RejectOnce,
+        RemotePermissionDecision.RejectAlways => AgentPermissionDecision.RejectAlways,
+        _ => throw new RemoteRpcException(RemoteErrorCodes.InvalidParams, "decision is not a permission decision."),
+    };
+}

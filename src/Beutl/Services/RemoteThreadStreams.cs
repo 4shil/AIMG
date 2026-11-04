@@ -305,3 +305,311 @@ internal sealed class RemoteThreadStreams
                 return new RemoteTimelineEntry(element, IsCut: true);
         }
         element = Serialize(new AgentErrorNotice(entry.ThreadId, entry.TurnId, entry.Timestamp,
+            "This event is too large to show on the phone."));
+        return new RemoteTimelineEntry(element, IsCut: true);
+    }
+
+    private static JsonElement Serialize(AgentTimelineEvent entry)
+        => JsonSerializer.SerializeToElement(entry, AgentTimelineJson.Options);
+
+    private static int Size(JsonElement element) => RemoteJson.Utf8Length(element);
+
+    // The entry's share of a message: the event and the members around it.
+    private static int Size(RemoteTimelineEntry entry) => Size(entry.Event) + 32;
+
+    // The start of a text, at most `bytes` long in UTF-8, ending in an ellipsis.
+    internal static string Cut(string text, int bytes)
+    {
+        if (Encoding.UTF8.GetByteCount(text) <= bytes)
+            return text;
+        int length = Math.Min(text.Length, Math.Max(0, bytes / 3));
+        if (length > 0 && char.IsHighSurrogate(text[length - 1]))
+            length--;
+        return text[..length] + "…";
+    }
+
+    // The session's state is dropped when it ends, from its first subscribe on, whether or not that subscribe finishes.
+    private long NextGeneration(RemoteSession session, Guid threadId)
+    {
+        bool first;
+        long next;
+        lock (_gate)
+        {
+            first = _subscriptions.TryAdd(session, []);
+            next = NextNumber(session);
+            _generations[(session, threadId)] = next;
+        }
+        if (first)
+        {
+            session.Closed += (_, _) => DisposeAll(session);
+            // It may have ended before the handler was added.
+            if (session.IsClosed)
+                DisposeAll(session);
+        }
+        return next;
+    }
+
+    // Under _gate.
+    private long NextNumber(RemoteSession session)
+        => _counters[session] = _counters.GetValueOrDefault(session) + 1;
+
+    // A failed subscribe's count goes, unless a later request or a kept subscription of the thread still needs it.
+    private void ForgetGeneration(RemoteSession session, Guid threadId, long generation)
+    {
+        lock (_gate)
+        {
+            if (_generations.GetValueOrDefault((session, threadId)) == generation
+                && !(_subscriptions.TryGetValue(session, out var held) && held.ContainsKey(threadId)))
+            {
+                _generations.Remove((session, threadId));
+            }
+        }
+    }
+
+    internal int HeldThreads
+    {
+        get
+        {
+            lock (_gate)
+                return _generations.Count;
+        }
+    }
+
+    // The sessions anything is kept for.
+    internal int HeldSessions
+    {
+        get
+        {
+            lock (_gate)
+                return _subscriptions.Keys.Concat(_counters.Keys).Concat(_generations.Keys.Select(key => key.Session)).Distinct().Count();
+        }
+    }
+
+    // Keeps one subscription per thread and session; a new one replaces the one before. Null once the session ended, false
+    // when a later subscribe or unsubscribe of the thread came first.
+    private bool? Keep(RemoteSession session, Guid threadId, Subscription subscription, long generation)
+    {
+        Subscription? replaced;
+        lock (_gate)
+        {
+            // Its state is gone once it ended.
+            if (session.IsClosed || !_subscriptions.TryGetValue(session, out var held))
+                return null;
+            if (_generations.GetValueOrDefault((session, threadId)) != generation)
+                return false;
+            held.Remove(threadId, out replaced);
+            held[threadId] = subscription;
+        }
+        replaced?.Dispose();
+        return true;
+    }
+
+    private void DisposeAll(RemoteSession session)
+    {
+        Dictionary<Guid, Subscription>? held;
+        lock (_gate)
+        {
+            _subscriptions.Remove(session, out held);
+            _counters.Remove(session);
+            foreach (var key in _generations.Keys.Where(key => key.Session == session).ToList())
+                _generations.Remove(key);
+        }
+        foreach (Subscription subscription in held?.Values ?? Enumerable.Empty<Subscription>())
+            subscription.Dispose();
+    }
+
+    // Live events of one thread for one session: text deltas wait a moment to be joined, anything else goes at once,
+    // and every event keeps its order.
+    private sealed class Subscription(RemoteSession session, Guid threadId, TimeSpan batchDelay) : IDisposable
+    {
+        private readonly object _gate = new();
+        private List<PendingItem> _pending = [];
+        private bool _started;
+        private bool _scheduled;
+        private bool _disposed;
+
+        private readonly record struct PendingItem(AgentTimelineEvent? Event, AgentThreadRewound? Rewound);
+
+        private AgentThreadObservation? _observation;
+
+        // Disposed with the subscription, at once if that has happened already.
+        public AgentThreadObservation? Observation
+        {
+            set
+            {
+                bool disposed;
+                lock (_gate)
+                {
+                    _observation = value;
+                    disposed = _disposed;
+                }
+                if (disposed)
+                    value?.Dispose();
+            }
+        }
+
+        public void OnEvent(AgentTimelineEvent entry)
+        {
+            bool now;
+            lock (_gate)
+            {
+                if (_disposed)
+                    return;
+                if (_pending.Count > 0 && _pending[^1].Event is { } last && Join(last, entry) is { } joined)
+                    _pending[^1] = new PendingItem(joined, null);
+                else
+                    _pending.Add(new PendingItem(entry, null));
+
+                bool delta = entry is AgentAssistantTextDelta or AgentReasoningDelta;
+                now = _started && !delta;
+                if (_started && delta && !_scheduled)
+                {
+                    _scheduled = true;
+                    _ = FlushLaterAsync();
+                }
+            }
+            if (now)
+                Flush();
+        }
+
+        public void OnRewound(AgentThreadRewound rewound)
+        {
+            bool now;
+            lock (_gate)
+            {
+                if (_disposed)
+                    return;
+                _pending.Add(new PendingItem(null, rewound));
+                now = _started;
+            }
+            if (now)
+                Flush();
+        }
+
+        // Sends the stored part, then what arrived while it was read. The first message replaces the phone's copy of
+        // the turn; the rest of the turn follows in order.
+        public void Start(IReadOnlyList<RemoteTimelineEntry> stored, string? turnId)
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                    return;
+                bool first = true;
+                foreach (var chunk in Chunks(stored))
+                {
+                    Send(new RemoteThreadEvents(threadId.ToString("D"), chunk, Replace: first, TurnId: first ? turnId : null));
+                    first = false;
+                }
+                if (first)
+                    Send(new RemoteThreadEvents(threadId.ToString("D"), [], Replace: true, TurnId: turnId));
+                _started = true;
+            }
+            Flush();
+        }
+
+        private static IEnumerable<List<RemoteTimelineEntry>> Chunks(IEnumerable<RemoteTimelineEntry> entries)
+        {
+            var chunk = new List<RemoteTimelineEntry>();
+            int size = 0;
+            foreach (RemoteTimelineEntry item in entries)
+            {
+                int itemSize = Size(item);
+                if (chunk.Count > 0 && size + itemSize > MaxPageBytes)
+                {
+                    yield return chunk;
+                    chunk = [];
+                    size = 0;
+                }
+                chunk.Add(item);
+                size += itemSize;
+            }
+            if (chunk.Count > 0)
+                yield return chunk;
+        }
+
+        private async Task FlushLaterAsync()
+        {
+            try
+            {
+                await Task.Delay(batchDelay).ConfigureAwait(false);
+                Flush();
+            }
+            catch (Exception ex)
+            {
+                s_logger.LogWarning(ex, "Could not send agent thread events to a phone.");
+            }
+        }
+
+        private void Flush()
+        {
+            lock (_gate)
+            {
+                _scheduled = false;
+                if (_disposed || !_started || _pending.Count == 0)
+                    return;
+                List<PendingItem> items = _pending;
+                _pending = [];
+
+                var batch = new List<AgentTimelineEvent>();
+                foreach (PendingItem item in items)
+                {
+                    if (item.Event is { } entry)
+                    {
+                        batch.Add(entry);
+                        continue;
+                    }
+                    if (item.Rewound is not { } rewound)
+                        continue;
+                    FlushBatch(batch);
+                    if (session.Supports(RemoteThreadMethods.RewindCapability))
+                    {
+                        session.NotifyAs(RemoteThreadMethods.Rewound, new RemoteThreadRewound(
+                            threadId.ToString("D"),
+                            rewound.RewoundTurnId.ToString("D"),
+                            rewound.ThroughTurnId?.ToString("D")));
+                    }
+                }
+                FlushBatch(batch);
+            }
+        }
+
+        // As many messages as the cap needs, in order.
+        private void FlushBatch(List<AgentTimelineEvent> batch)
+        {
+            if (batch.Count == 0)
+                return;
+            foreach (var chunk in Chunks(batch.Select(Entry)))
+                Send(new RemoteThreadEvents(threadId.ToString("D"), chunk));
+            batch.Clear();
+        }
+
+        private void Send(RemoteThreadEvents events) => session.NotifyAs(RemoteThreadMethods.Event, events);
+
+        // Consecutive deltas of one message join while short.
+        private static AgentTimelineEvent? Join(AgentTimelineEvent last, AgentTimelineEvent next)
+            => (last, next) switch
+            {
+                (AgentAssistantTextDelta a, AgentAssistantTextDelta b)
+                    when a.TurnId == b.TurnId && a.MessageId == b.MessageId && a.ParentToolCallId == b.ParentToolCallId
+                         && a.Text.Length + b.Text.Length <= MaxJoinedTextLength
+                    => a with { Text = a.Text + b.Text },
+                (AgentReasoningDelta a, AgentReasoningDelta b)
+                    when a.TurnId == b.TurnId && a.ParentToolCallId == b.ParentToolCallId
+                         && a.Text.Length + b.Text.Length <= MaxJoinedTextLength
+                    => a with { Text = a.Text + b.Text },
+                _ => null,
+            };
+
+        public void Dispose()
+        {
+            AgentThreadObservation? observation;
+            lock (_gate)
+            {
+                _disposed = true;
+                _pending.Clear();
+                observation = _observation;
+            }
+            observation?.Dispose();
+        }
+    }
+}

@@ -315,3 +315,320 @@ internal sealed class RemoteProjectCatalog : IDisposable
     {
         IReadOnlyList<AgentThreadMetadata> threads = await _sources.ListThreadsAsync(file, cancellationToken).ConfigureAwait(false);
         int start = 0;
+        if (after is not null)
+        {
+            Guid id = ParseThreadId(after);
+            while (start < threads.Count && threads[start].Id != id) start++;
+            if (start == threads.Count)
+                throw new RemoteRpcException(RemoteErrorCodes.InvalidParams, "The thread cursor is no longer in the project.");
+            start++;
+        }
+
+        var active = _sources.GetActiveThreads()
+            .GroupBy(thread => thread.ThreadId)
+            .ToDictionary(group => group.Key, group => StateOf(group));
+        var page = new List<RemoteThreadSummary>();
+        int bytes = 0;
+        for (int i = start; i < threads.Count; i++)
+        {
+            AgentThreadMetadata thread = threads[i];
+            if (!includeArchived && thread.IsArchived) continue;
+            if (page.Count == limit) return new RemoteThreadList(page, page[^1].Id);
+
+            var summary = new RemoteThreadSummary(thread.Id.ToString("D"), thread.Title, thread.ProviderId,
+                thread.IsPinned, thread.IsArchived, thread.IsUnread, active.GetValueOrDefault(thread.Id, RemoteAgentState.Idle),
+                thread.UpdatedAt, thread.Model, thread.LastActivityAt);
+            if (!boundBytes)
+            {
+                page.Add(summary);
+                continue;
+            }
+
+            // Account for JSON escapes and separators. Even one exceptionally long title must let the page advance.
+            int size = RemoteJson.Utf8Length(RemoteJson.ToElement(summary)) + 1;
+            if (size > RemoteThreadStreams.MaxPageBytes)
+            {
+                // Leave room for three strings even when each byte needs a six-byte JSON escape.
+                const int budget = (RemoteThreadStreams.MaxPageBytes - 1024) / (3 * 6);
+                summary = summary with
+                {
+                    Title = RemoteThreadStreams.Cut(summary.Title, budget),
+                    Provider = RemoteThreadStreams.Cut(summary.Provider, budget),
+                    Model = summary.Model is { } model ? RemoteThreadStreams.Cut(model, budget) : null,
+                };
+                size = RemoteJson.Utf8Length(RemoteJson.ToElement(summary)) + 1;
+            }
+            if (bytes + size > RemoteThreadStreams.MaxPageBytes)
+                return new RemoteThreadList(page, page[^1].Id);
+            page.Add(summary);
+            bytes += size;
+        }
+        return new RemoteThreadList(page);
+    }
+
+    private async Task<(int Threads, int Unread)> CountThreadsAsync(string file, CancellationToken cancellationToken)
+    {
+        lock (_gate)
+        {
+            if (_threads.TryGetValue(file, out var counts))
+                return counts;
+        }
+
+        long changes;
+        lock (_gate) changes = _changes;
+        (int, int) result;
+        try
+        {
+            var threads = await _sources.ListThreadsAsync(file, cancellationToken).ConfigureAwait(false);
+            var shown = threads.Where(thread => !thread.IsArchived).ToArray();
+            result = (shown.Length, shown.Count(thread => thread.IsUnread));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            // A thread index that cannot be read lists the project without threads; the Agent tab reports the error.
+            s_logger.LogDebug(ex, "Could not list the agent threads of {Project}.", file);
+            return (0, 0);
+        }
+
+        lock (_gate)
+        {
+            // A count read across a change may be stale; the refresh that change queued reads it again.
+            if (_changes == changes)
+                _threads[file] = result;
+        }
+        return result;
+    }
+
+    // As the start screen: saving a scene leaves the project file alone, while closing the project renews the picture.
+    private static DateTimeOffset LastEdited(string file, string thumbnail)
+    {
+        DateTime edited = File.GetLastWriteTimeUtc(file);
+        if (File.Exists(thumbnail))
+        {
+            DateTime pictured = File.GetLastWriteTimeUtc(thumbnail);
+            if (pictured > edited)
+                edited = pictured;
+        }
+        return new DateTimeOffset(edited, TimeSpan.Zero);
+    }
+
+    private static string? ThumbnailVersion(string thumbnail)
+    {
+        var info = new FileInfo(thumbnail);
+        return info.Exists ? $"{info.LastWriteTimeUtc.Ticks:x}-{info.Length:x}" : null;
+    }
+
+    // The thumbnail resized on the desktop as a JPEG, small enough for one message.
+    internal static RemoteThumbnail? EncodeThumbnail(string path, string version, int maxSize)
+    {
+        using SKBitmap? source = SKBitmap.Decode(path);
+        if (source is null || source.Width <= 0 || source.Height <= 0)
+            return null;
+
+        double scale = Math.Min(1, (double)maxSize / Math.Max(source.Width, source.Height));
+        int width = Math.Max(1, (int)Math.Round(source.Width * scale));
+        int height = Math.Max(1, (int)Math.Round(source.Height * scale));
+        using SKBitmap? resized = width == source.Width && height == source.Height
+            ? null
+            : source.Resize(new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul),
+                new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));
+        using SKImage image = SKImage.FromBitmap(resized ?? source);
+
+        // The thumbnail is at most 480 x 270, which fits at any of these qualities; the loop only guards a larger file.
+        foreach (int quality in (ReadOnlySpan<int>)[85, 70, 50, 30])
+        {
+            using SKData? data = image.Encode(SKEncodedImageFormat.Jpeg, quality);
+            if (data is null)
+                return null;
+            string base64 = Convert.ToBase64String(data.AsSpan());
+            if (base64.Length <= MaxThumbnailBase64Bytes)
+                return new RemoteThumbnail(version, width, height, base64);
+        }
+        return null;
+    }
+
+    // A lookup needs only the project's ID. Unlike ReadFile this never reads a scene, and even a cache hit does not
+    // stat one; the stamp still covers the project file and its view state, as in ReadFile. _files is left alone, so
+    // the list still describes a project in full the first time it asks.
+    private string ReadId(string file)
+    {
+        var project = new FileInfo(file);
+        if (!project.Exists)
+            return PathId(file);
+
+        DateTime viewState = File.GetLastWriteTimeUtc(ProjectViewState.GetPath(file));
+        lock (_gate)
+        {
+            if (_files.TryGetValue(file, out var cached)
+                && cached.ProjectStamp == (project.LastWriteTimeUtc, project.Length, viewState))
+                return cached.Id;
+        }
+
+        try
+        {
+            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (JsonNode.Parse(stream) is JsonObject root
+                && root["Id"] is JsonValue idValue && idValue.TryGetValue(out string? text)
+                && Guid.TryParse(text, out Guid guid))
+                return guid.ToString("D");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or FormatException
+                                       or InvalidOperationException)
+        {
+            s_logger.LogDebug(ex, "Could not read the ID of {Project}.", file);
+        }
+        return PathId(file);
+    }
+
+    private FileDetails ReadFile(string file)
+    {
+        var project = new FileInfo(file);
+        if (!project.Exists)
+            return new FileDetails(PathId(file), true, null, default);
+
+        string? sceneFile = null;
+        DateTime viewState = File.GetLastWriteTimeUtc(ProjectViewState.GetPath(file));
+        lock (_gate)
+        {
+            if (_files.TryGetValue(file, out var cached)
+                && cached.ProjectStamp == (project.LastWriteTimeUtc, project.Length, viewState)
+                && cached.SceneStamp == SceneStamp(cached.SceneFile))
+            {
+                return cached;
+            }
+        }
+
+        string id = PathId(file);
+        RemoteSceneSummary? scene = null;
+        Rational? legacyRate = null;
+        try
+        {
+            using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                if (JsonNode.Parse(stream) is JsonObject root)
+                {
+                    if (root["Id"] is JsonValue idValue && idValue.TryGetValue(out string? text) && Guid.TryParse(text, out Guid guid))
+                        id = guid.ToString("D");
+                    sceneFile = SelectScene(file, root);
+                    legacyRate = LegacyFrameRate(root);
+                }
+            }
+            if (sceneFile is not null)
+                scene = ReadScene(sceneFile, legacyRate);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or FormatException
+                                       or InvalidOperationException)
+        {
+            // A project that cannot be read is still listed, as on the start screen, without a scene.
+            s_logger.LogDebug(ex, "Could not read the summary of {Project}.", file);
+        }
+
+        var details = new FileDetails(id, false, scene, (project.LastWriteTimeUtc, project.Length, viewState))
+        {
+            SceneFile = sceneFile,
+            SceneStamp = SceneStamp(sceneFile),
+        };
+        lock (_gate) _files[file] = details;
+        return details;
+    }
+
+    private static (DateTime, long) SceneStamp(string? sceneFile)
+    {
+        if (sceneFile is null)
+            return default;
+        var info = new FileInfo(sceneFile);
+        return info.Exists ? (info.LastWriteTimeUtc, info.Length) : default;
+    }
+
+    // The scene saved as the one to open on, or else the project's first scene, as the editor does.
+    private static string? SelectScene(string file, JsonObject root)
+    {
+        string directory = Path.GetDirectoryName(file)!;
+        var scenes = (root["items"] as JsonArray ?? [])
+            .Select(item => item is JsonValue value && value.TryGetValue(out string? relative) ? relative : null)
+            .OfType<string>()
+            // Absolute references are saved as file URIs.
+            .Select(reference => Uri.TryCreate(reference, UriKind.Absolute, out Uri? uri) && uri.IsFile
+                ? uri.LocalPath
+                : Path.GetFullPath(reference, directory))
+            .ToArray();
+        try
+        {
+            if (ProjectViewState.ReadSelectedSceneFile(file) is { } selected
+                && scenes.FirstOrDefault(scene => PathComparer.Equals(scene, selected)) is { } match)
+            {
+                return match;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            // As when the editor opens it: a state that cannot be read leaves the project on its first scene.
+            s_logger.LogDebug(ex, "Could not read the selected scene of {Project}.", file);
+        }
+        return scenes.FirstOrDefault();
+    }
+
+    // Reads the size, rate and length from the scene file alone; its elements are not read.
+    // Projects before 2.0.0-preview.17 kept the rate on the project, as a member or earlier as a variable; their
+    // scenes inherit it, as Scene.Deserialize does.
+    private static Rational? LegacyFrameRate(JsonObject root)
+    {
+        string? text = root["FrameRate"] is JsonValue member && member.TryGetValue(out string? value) ? value
+            : root["variables"]?["framerate"] is JsonValue variable && variable.TryGetValue(out string? legacy) ? legacy
+            : null;
+        return text is not null && Rational.TryParse(text, CultureInfo.InvariantCulture, out Rational rate) && rate > Rational.Zero
+            ? rate
+            : null;
+    }
+
+    internal static RemoteSceneSummary? ReadScene(string sceneFile, Rational? projectRate = null)
+    {
+        if (!File.Exists(sceneFile))
+            return null;
+        using var stream = new FileStream(sceneFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        if (JsonNode.Parse(stream) is not JsonObject root)
+            return null;
+
+        int width = root["Width"]?.GetValue<int>() ?? 0;
+        int height = root["Height"]?.GetValue<int>() ?? 0;
+        Rational rate = root["FrameRate"] is JsonValue rateValue && rateValue.TryGetValue(out string? rateText)
+                        && Rational.TryParse(rateText, out Rational parsed) && parsed > Rational.Zero
+            ? parsed
+            // A scene without a rate of its own inherits its project's, or runs at the default, 30 frames per second.
+            : projectRate ?? new Rational(30);
+        double duration = root["Duration"] switch
+        {
+            JsonValue value when value.TryGetValue(out long flicks) => new MediaTime(flicks).ToSeconds(),
+            JsonValue value when value.TryGetValue(out string? text) && TimeSpan.TryParse(text, out TimeSpan span) => span.TotalSeconds,
+            _ => 0,
+        };
+        return new RemoteSceneSummary(width, height, RateText(rate), duration);
+    }
+
+    // The frame rate as the protocol writes it: "30/1", where Rational.ToString writes "30".
+    internal static string RateText(Rational rate) => $"{rate.Numerator}/{rate.Denominator}";
+
+    private static string Normalize(string file) => Path.GetFullPath(file);
+
+    // For a project whose file cannot be read: stable for its path.
+    private static string PathId(string file)
+    {
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(OperatingSystem.IsWindows() ? file.ToUpperInvariant() : file));
+        return new Guid(hash.AsSpan(0, 16)).ToString("D");
+    }
+
+    public void Dispose()
+    {
+        _sources.Changed -= OnSourcesChanged;
+        _lifetime.Cancel();
+        _lifetime.Dispose();
+    }
+
+    private sealed record FileDetails(
+        string Id, bool IsMissing, RemoteSceneSummary? Scene, (DateTime Write, long Length, DateTime ViewState) ProjectStamp)
+    {
+        public string? SceneFile { get; init; }
+
+        public (DateTime, long) SceneStamp { get; init; }
+    }
+}

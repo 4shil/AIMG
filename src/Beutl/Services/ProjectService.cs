@@ -690,3 +690,695 @@ public sealed partial class ProjectService : IDisposable
             if (!activate)
             {
                 // A newer request takes the activation. This one still loads its project, which stays in the
+                // background.
+                if (target is null)
+                {
+                    target = ReadSession(projectUri);
+                    _logger.LogInformation("Loaded project without activating it. File: {File}", file);
+                    PublishTransitionCommitted(new ProjectTransitionCommit(ProjectSessionChange.Loaded, target));
+                }
+
+                usage?.Complete("skipped");
+                return target;
+            }
+
+            previous = Sessions.ActiveSession.Value;
+            if (target is null)
+            {
+                if (showsOpening)
+                {
+                    openingActivity = _editorService?.BeginLifecycleActivity(ProjectLifecycleActivity.OpeningProject);
+                    // The file is read on this thread, so let the overlay render first; otherwise it would only
+                    // appear once the read is over.
+                    if (openingActivity is not null)
+                        await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background);
+                }
+
+                // Loaded before the active project is left, so one that is invalid, or needs a newer Beutl, leaves it
+                // active.
+                loaded = target = ReadSession(projectUri);
+                Project project = target.Project;
+                activity?.SetTag("appVersion", project.AppVersion);
+                activity?.SetTag("minVersion", project.MinAppVersion);
+                if (previous is not null)
+                    await DeactivateSessionCoreAsync(previous, transition);
+            }
+            else if (previous is not null)
+            {
+                await DeactivateSessionCoreAsync(previous, transition);
+            }
+
+            transition.TargetSession = target;
+            await ActivateSessionCoreAsync(target, freshlyLoaded: loaded is not null);
+
+            _logger.LogInformation(
+                "Opened project. File: {File}, AppVersion: {AppVersion}, MinVersion: {MinVersion}, Reused: {Reused}",
+                file,
+                target.Project.AppVersion,
+                target.Project.MinAppVersion,
+                loaded is null);
+            usage?.Complete();
+            return target;
+        }
+        catch (Exception ex)
+        {
+            // The project file, or a file it references, needs a newer Beutl.
+            UnsupportedFileVersionException? unsupported = ExceptionHelpers.Find<UnsupportedFileVersionException>(ex);
+            if (unsupported is null)
+            {
+                activity?.SetStatus(ActivityStatusCode.Error);
+                _logger.LogError(ex, "Unable to open the project. File: {File}", file);
+            }
+            else
+            {
+                _logger.LogInformation("Skipping project open: {Message}", unsupported.Message);
+            }
+
+            // A project read for this request goes again; one that was loaded before stays loaded.
+            if (loaded is not null && !ReferenceEquals(Sessions.ActiveSession.Value, loaded))
+            {
+                Sessions.Remove(loaded);
+            }
+
+            // A restore or activation can fail after the previous session was deactivated.
+            await RestorePreviousSessionAsync(previous);
+
+            // The editor area is free again before the failure is reported.
+            openingActivity?.Dispose();
+            if (unsupported is not null)
+            {
+                var dialog = new FAContentDialog
+                {
+                    Title = MessageStrings.ProjectVersionMismatch_Title,
+                    Content = string.Format(MessageStrings.ProjectVersionMismatch_Content, unsupported.RequiredVersion),
+                    PrimaryButtonText = Strings.Close
+                };
+                // In the window of this project, as its transition waits for the answer, and another window can close.
+                await (_editorService is { } editors ? dialog.ShowForAsync(editors) : dialog.ShowAsync());
+                usage?.Complete("skipped");
+            }
+            else
+            {
+                _notifications.ShowError(Strings.Project, MessageStrings.FailedToOpenProject);
+            }
+
+            return null;
+        }
+        finally
+        {
+            openingActivity?.Dispose();
+        }
+    }
+
+    // Runs the close chain as a deactivation: the session stays loaded with its edits and the editor stops showing
+    // it. A handler can veto it with ProjectCloseAbortedException, which leaves the session active.
+    private async Task DeactivateSessionCoreAsync(ProjectSession session, ProjectTransitionContext transition)
+    {
+        VerifyTransition(transition);
+        if (!ReferenceEquals(Sessions.ActiveSession.Value, session))
+        {
+            return;
+        }
+
+        var closeContext = new ProjectCloseContext(session, ProjectCloseKind.Deactivate, ProjectCloseIntent.SaveChanges);
+        try
+        {
+            await InvokeCloseHandlersAsync(ClosingPreparing, closeContext, CancellationToken.None);
+            await InvokeCloseHandlersAsync(Closing, closeContext, CancellationToken.None);
+            await NotifyClosingFinalizingAsync(closeContext);
+            if (ReferenceEquals(Sessions.ActiveSession.Value, session))
+            {
+                Sessions.Activate(null);
+                session.FileChangeNotice?.Cancel();
+                session.FileChangeNotice = null;
+                Interlocked.Exchange(ref _projectNoticeDismissal, null)?.Cancel();
+                _logger.LogInformation("Deactivated project. Project: {Project}", session.Project.Uri);
+                PublishTransitionCommitted(new ProjectTransitionCommit(ProjectSessionChange.Deactivated, session));
+            }
+        }
+        finally
+        {
+            bool deactivated = !ReferenceEquals(Sessions.ActiveSession.Value, session);
+            await closeContext.CompleteAsync(deactivated, _logger);
+        }
+    }
+
+    // Runs the close chain for session, the active one or any other, and unloads it. Nothing happens for a session
+    // that is not loaded, or null, except that beforeCommit still has to agree.
+    private async Task CloseSessionCoreAsync(
+        ProjectSession? session,
+        ProjectTransitionContext transition,
+        CancellationToken cancellationToken,
+        ProjectCloseIntent closeIntent = ProjectCloseIntent.SaveChanges,
+        Func<Task<bool>>? beforeCommit = null,
+        Func<bool>? beforeFinalizing = null,
+        Func<string, bool>? reportAutomaticFailure = null)
+    {
+        VerifyTransition(transition);
+        if (session is null || !Sessions.Sessions.Contains(session))
+        {
+            if (beforeCommit is not null && !await beforeCommit())
+                throw new ProjectCloseAbortedException(MessageStrings.OperationFailed);
+            return;
+        }
+
+        transition.TargetSession ??= session;
+        // A package export or asset apply reads or rewrites the project's model and files until it ends, and a
+        // discarding close takes no write lease that would wait for it. Both take their barrier inside a transition,
+        // so none begins while this waits.
+        if (_editorService is { } editors)
+            await editors.WorkspaceFor(session).WaitForCloseBarriersAsync(cancellationToken);
+
+        var closeContext = new ProjectCloseContext(session, ProjectCloseKind.Close, closeIntent)
+        {
+            ReportAutomaticCloseFailure = reportAutomaticFailure,
+        };
+        try
+        {
+            await InvokeCloseHandlersAsync(ClosingPreparing, closeContext, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            await InvokeCloseHandlersAsync(Closing, closeContext, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (beforeFinalizing is not null && !beforeFinalizing())
+                throw new ProjectCloseAbortedException(MessageStrings.OperationFailed);
+            await NotifyClosingFinalizingAsync(closeContext);
+            // Keep the project published until the updater accepts the handoff. On failure, the aborted-close
+            // completions restore its editor tabs and the version control.
+            if (beforeCommit is not null && !await beforeCommit())
+                throw new ProjectCloseAbortedException(MessageStrings.OperationFailed);
+            CloseProjectImmediately(session, closeIntent);
+        }
+        finally
+        {
+            bool projectClosed = !Sessions.Sessions.Contains(session);
+            await closeContext.CompleteAsync(projectClosed, _logger);
+        }
+    }
+
+    // Takes the transition for a close of sessions once none of them runs a package export or an asset apply. One can
+    // begin between the wait outside the transition and the transition itself, so the close releases it and waits
+    // outside again then; it never waits for one while holding the transition, which would hold up other projects.
+    private async Task<ProjectTransitionScope> BeginCloseTransitionAsync(
+        ProjectSession[] sessions,
+        object owner,
+        CancellationToken cancellationToken,
+        bool cancelPendingOpens = true,
+        Project? scopedProject = null,
+        long? cancelOpenAttemptsThrough = null)
+    {
+        while (true)
+        {
+            await WaitForCloseBarriersOutsideTransitionAsync(sessions, cancellationToken);
+            ProjectTransitionScope transition = await BeginTransitionAsync(
+                ProjectTransitionPurpose.Normal,
+                owner,
+                cancellationToken,
+                cancelPendingOpens,
+                scopedProject,
+                cancelOpenAttemptsThrough);
+            if (!HasActiveCloseBarrier(sessions))
+                return transition;
+
+            await transition.DisposeAsync();
+        }
+    }
+
+    // Whether these sessions are still running a package export or an asset apply. No such work begins while the
+    // transition is held, so the close can wait for none once this answers false.
+    private bool HasActiveCloseBarrier(ProjectSession[] sessions)
+    {
+        if (_editorService is not { } editors)
+            return false;
+
+        foreach (ProjectSession session in sessions)
+        {
+            if (editors.WorkspaceFor(session).HasActiveCloseBarriers)
+                return true;
+        }
+
+        return false;
+    }
+
+    // A close waits for the package exports and asset applies of the sessions it targets before it takes the
+    // transition, so other projects can be shown meanwhile. No export starts once the transition is held, and
+    // CloseSessionCoreAsync checks again inside it.
+    private async Task WaitForCloseBarriersOutsideTransitionAsync(
+        ProjectSession[] sessions,
+        CancellationToken cancellationToken)
+    {
+        if (_editorService is not { } editors)
+            return;
+
+        var barriers = new List<Task>(sessions.Length);
+        var activities = new List<IDisposable>();
+        try
+        {
+            foreach (ProjectSession session in sessions)
+            {
+                EditorWorkspace workspace = editors.WorkspaceFor(session);
+                Task waiting = workspace.WaitForCloseBarriersAsync(cancellationToken);
+                barriers.Add(waiting);
+                if (!waiting.IsCompleted)
+                    activities.Add(workspace.BeginLifecycleActivity(ProjectLifecycleActivity.ClosingProject));
+            }
+
+            await Task.WhenAll(barriers);
+        }
+        finally
+        {
+            foreach (IDisposable activity in activities)
+                activity.Dispose();
+        }
+    }
+
+    // Closes session for a transition that opens it again, or its file under a new name. The file belongs to this
+    // window until the transition ends: another window would otherwise open the project in the middle.
+    private async Task CloseToOpenAgainAsync(
+        ProjectSession? session,
+        ProjectTransitionContext transition,
+        ProjectCloseIntent closeIntent,
+        CancellationToken cancellationToken)
+    {
+        if (session is not null && Sessions.Sessions.Contains(session))
+        {
+            // Another window that changes files looks at the loaded projects, and this one is about to be none of them.
+            transition.HoldUntilEnd(await Sessions.Ledger.BeginOpeningAsync(Sessions, cancellationToken));
+            if (session.FilePath is { } file && Sessions.TryReserve(file) is { } reservation)
+            {
+                reservation.ClosedProject = session.Project;
+                transition.HoldUntilEnd(reservation);
+            }
+        }
+
+        await CloseSessionCoreAsync(session, transition, cancellationToken, closeIntent);
+    }
+
+    // Unloads session without running the close chain. Every close path ends here, while the project is still whole.
+    internal void CloseProjectImmediately(
+        ProjectSession session,
+        ProjectCloseIntent closeIntent = ProjectCloseIntent.SaveChanges)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        if (!Sessions.Sessions.Contains(session))
+        {
+            return;
+        }
+
+        Project project = session.Project;
+        bool wasActive = ReferenceEquals(Sessions.ActiveSession.Value, session);
+        bool wasRecoveryTarget = wasActive
+            || string.Equals(_configuration.LastOpenedProjectFile.Value, session.FilePath, StringComparison.Ordinal);
+        DuplicateIds.Report(project, "close");
+        Sessions.Remove(session);
+        if (wasActive)
+            Interlocked.Exchange(ref _projectNoticeDismissal, null)?.Cancel();
+
+        if (wasRecoveryTarget)
+        {
+            try
+            {
+                // Crash recovery then offers a project still loaded, if any, rather than none.
+                _configuration.LastOpenedProjectFile.Value = FindMostRecentLoadedFile();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to update the last-opened project setting.");
+            }
+        }
+
+        RememberWindowProjects();
+        _logger.LogInformation("Closed project. Project: {Project}", project.Uri);
+        PublishTransitionCommitted(new ProjectTransitionCommit(
+            closeIntent == ProjectCloseIntent.DiscardChanges ? ProjectSessionChange.Discarded : ProjectSessionChange.Closed,
+            session));
+    }
+
+    // The file of the loaded session shown most recently, as the recent projects order them, or null when none is. A
+    // crash ends every window, so it can be one of another window.
+    private string? FindMostRecentLoadedFile()
+    {
+        string[] loaded = [.. Sessions.Ledger.Sessions.Select(session => session.FilePath).OfType<string>()];
+        if (loaded.Length == 0)
+            return null;
+
+        return _configuration.RecentProjects.FirstOrDefault(recent => loaded.Contains(recent, StringComparer.Ordinal))
+               ?? loaded[^1];
+    }
+
+    private async Task<Project?> CreateProjectCoreAsync(
+        int width,
+        int height,
+        Rational framerate,
+        int samplerate,
+        string name,
+        string location,
+        Func<Project, CancellationToken, Task>? beforeOpening,
+        SpeakerLayout channelLayout,
+        CancellationToken preparationCancellation,
+        ProjectTransitionContext transition)
+    {
+        VerifyTransition(transition);
+        await App.WaitLoadingExtensions();
+
+        using Activity? activity = Telemetry.StartActivity();
+        using UsageTelemetry.Operation? usage = UsageTelemetry.Current?.Begin("project.create");
+        activity?.SetTag(nameof(width), width);
+        activity?.SetTag(nameof(height), height);
+        activity?.SetTag(nameof(framerate), framerate.ToDouble());
+        activity?.SetTag(nameof(samplerate), samplerate);
+        return await CreateAndActivateAsync(
+            name,
+            location,
+            () =>
+            {
+                // The logs below read the project's folder from here on.
+                location = Path.Combine(location, name);
+                var scene = new Scene(width, height, name)
+                {
+                    Uri = UriHelper.CreateFromPath(Path.Combine(location, name, $"{name}.{EditorConstants.SceneFileExtension}")),
+                    FrameRate = { Value = framerate },
+                    SampleRate = { Value = samplerate },
+                    ChannelLayout = { Value = channelLayout },
+                };
+                var project = new Project()
+                {
+                    Items = { scene },
+                    Uri = UriHelper.CreateFromPath(Path.Combine(location, $"{name}.{EditorConstants.ProjectFileExtension}")),
+                    SharedMediaFolders = CurrentSharedMediaFolders,
+                };
+
+                CoreSerializer.StoreToUri(scene, scene.Uri);
+                ProjectPersistence.PersistOrRollback(
+                    () => CoreSerializer.StoreToUri(project, project.Uri),
+                    () =>
+                    {
+                        // The project write failed, so the scene file just saved is orphaned. Delete it
+                        // (best-effort); any directories created are left in place.
+                        try
+                        {
+                            File.Delete(scene.Uri.LocalPath);
+                        }
+                        catch (Exception deleteEx)
+                        {
+                            _logger.LogWarning(deleteEx, "Failed to delete orphaned scene file: {Uri}", scene.Uri);
+                        }
+                    });
+
+                return Task.FromResult(project);
+            },
+            beforeOpening,
+            preparationCancellation,
+            transition,
+            () =>
+            {
+                _logger.LogInformation("Created new project. Name: {Name}, Location: {Location}, Width: {Width}, Height: {Height}, Framerate: {Framerate}, Samplerate: {Samplerate}", name, location, width, height, framerate, samplerate);
+
+                usage?.Complete();
+            },
+            ex =>
+            {
+                if (ex is OperationCanceledException) usage?.Complete("cancelled");
+                activity?.SetStatus(ActivityStatusCode.Error);
+                _logger.LogError(ex, "Unable to create the project. Name: {Name}, Location: {Location}", name, location);
+            });
+    }
+
+    // The steps both ways of creating a project share, inside its creation transition. writeProject writes the files
+    // once the active session is deactivated; onCreated and onFailed log, onFailed before the rollback.
+    private async Task<Project?> CreateAndActivateAsync(
+        string name,
+        string location,
+        Func<Task<Project>> writeProject,
+        Func<Project, CancellationToken, Task>? beforeOpening,
+        CancellationToken preparationCancellation,
+        ProjectTransitionContext transition,
+        Action onCreated,
+        Action<Exception> onFailed)
+    {
+        ProjectSession? previous = null;
+        ProjectSession? created = null;
+        try
+        {
+            string projectFile = Path.Combine(location, name, $"{name}.{EditorConstants.ProjectFileExtension}");
+            // Writing the new files would pull them from under a project that is loaded from them, in this window or in
+            // another one.
+            if (Sessions.Find(projectFile) is not null || Sessions.TryReserve(projectFile) is not { } reservation)
+                throw new InvalidOperationException(MessageStrings.AlreadyExists);
+
+            // The new files belong to this window until their project is loaded, and no other window restores or
+            // switches versions over them meanwhile.
+            transition.HoldUntilEnd(reservation);
+            if (!reservation.TryKeepFiles())
+                throw new InvalidOperationException(MessageStrings.ProjectFilesBeingChanged);
+
+            previous = Sessions.ActiveSession.Value;
+            if (previous is not null)
+                await DeactivateSessionCoreAsync(previous, transition);
+
+            Project project = await writeProject();
+            // Baseline of the bytes this write produced. Taken before any await, so a later external edit differs.
+            string? writtenFingerprint = project.Uri is { IsFile: true } written
+                ? ProjectFileGuard.Fingerprint(written.LocalPath)
+                : null;
+            if (beforeOpening is not null)
+            {
+                try
+                {
+                    await beforeOpening(project, preparationCancellation);
+                }
+                catch (OperationCanceledException) when (preparationCancellation.IsCancellationRequested)
+                {
+                    // The request that canceled the step is waiting for this transition; the project
+                    // it created still opens for that request to act on.
+                }
+            }
+
+            transition.HoldUntilEnd(await Sessions.Ledger.BeginOpeningAsync(Sessions, CancellationToken.None));
+            created = LoadSession(project, fingerprint: writtenFingerprint);
+            transition.TargetSession = created;
+            await ActivateSessionCoreAsync(created, freshlyLoaded: true);
+            onCreated();
+            return project;
+        }
+        catch (Exception ex)
+        {
+            onFailed(ex);
+            if (created is not null && !ReferenceEquals(Sessions.ActiveSession.Value, created))
+                Sessions.Remove(created);
+
+            await RestorePreviousSessionAsync(previous);
+
+            // Surface the actual failure (disk full, permission denied, ...) instead of a generic message.
+            _notifications.ShowError(Strings.Error, ex.Message);
+            return null;
+        }
+    }
+
+    private void TryAddToRecentProjects(string file)
+    {
+        try
+        {
+            ViewConfig viewConfig = _configuration;
+            viewConfig.UpdateRecentProject(file);
+            viewConfig.UpdateRecentFile(file);
+            viewConfig.LastOpenedProjectFile.Value = file;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to update recent-project settings. File: {File}", file);
+        }
+
+        RememberWindowProjects();
+    }
+
+    // Puts a project loaded in the background in the project list, which marks it loaded, so the user can find it and switch
+    // to it. It does not become the project to open at the next start: the user has not opened it.
+    private void TryListRecentProject(string file)
+    {
+        try
+        {
+            _configuration.UpdateRecentProject(file);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to list a project loaded in the background. File: {File}", file);
+        }
+    }
+
+    // Writes down the projects that the windows show now, for crash recovery to open each in a window again. Only when one
+    // of them changes, and not when the user only goes to another window, as each change saves the settings file. The
+    // order is that of the windows then, followed by those that a recovery has yet to open.
+    internal void RememberWindowProjects()
+    {
+        try
+        {
+            string[] shown = [.. Sessions.Ledger.ShownProjectFiles];
+            _configuration.WindowProjectFiles.Replace(
+            [
+                .. shown,
+                .. Sessions.Ledger.RecoveringProjectFiles.Where(file => !shown.Any(other => FilePathComparison.AreSameCanonicalPath(other, file))),
+            ]);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to update the projects of the windows to recover after a crash.");
+        }
+    }
+
+    private void ReportUnavailableProjectFile(string file)
+    {
+        _logger.LogInformation("Skipping project open: file is unavailable. File: {File}", file);
+        _notifications.ShowInformation(Strings.File, MessageStrings.FileDoesNotExist);
+    }
+
+    private ProjectSession ReadSession(Uri uri)
+    {
+        string? fingerprint = ProjectFileGuard.Fingerprint(uri.LocalPath);
+        DateTime readSince = DateTime.UtcNow;
+        Project project;
+        using (OpenSharedMediaFoldersScope())
+            project = CoreSerializer.RestoreFromUri<Project>(uri);
+        return LoadSession(project, readSince, fingerprint);
+    }
+
+    // Loads project into a new session without activating it.
+    // readSince is when the project began to be read from its files, or null for one this process has just written.
+    private ProjectSession LoadSession(Project project, DateTime? readSince = null, string? fingerprint = null)
+    {
+        Media.FontManager projectFonts = Fonts.Fork();
+        projectFonts.LoadProjectFonts(project);
+        // The scene files as this copy has read them, to find what other writers save while it is loaded.
+        foreach (Scene scene in project.Items.OfType<Scene>())
+            SceneDiskChanges.Remember(scene, readSince);
+        ProjectSession session = Sessions.Add(project, projectFonts);
+        if (session.FilePath is { } path)
+            project.FileGuard = new ProjectFileGuard(path, fingerprint, current => ReportProjectChange(session, current));
+        return session;
+    }
+
+    // Makes session the active one and publishes it. On failure the session is deactivated again, and unloaded too
+    // when freshlyLoaded says it was just read for this transition; the caller then restores what was active.
+    private async Task ActivateSessionCoreAsync(ProjectSession session, bool freshlyLoaded)
+    {
+        Project project = session.Project;
+        try
+        {
+            Sessions.Activate(session);
+            await NotifyOpenedAsync(project);
+        }
+        catch
+        {
+            await RollBackFailedActivationAsync(
+                session,
+                freshlyLoaded ? ProjectCloseKind.Close : ProjectCloseKind.Deactivate);
+            throw;
+        }
+
+        // The notices concern what the file held, so a session shows them once, when it first becomes active.
+        if (!session.NoticesShown)
+        {
+            session.NoticesShown = true;
+            ShowProjectNotices(project);
+            CheckSharedMediaFolderRemoteMismatches(project);
+        }
+
+        if (session.FilePath is { } file)
+            TryAddToRecentProjects(file);
+
+        PublishTransitionCommitted(new ProjectTransitionCommit(ProjectSessionChange.Activated, session));
+    }
+
+    private void ShowProjectNotices(Project project)
+    {
+        Action? showDetails = _editorService is { } editorService ? () =>
+        {
+            if (ReferenceEquals(CurrentProject.Value, project))
+                editorService.OpenUndisplayableData(project);
+        }
+        : null;
+        Notification[] notices = new[]
+            {
+                Beutl.Editor.Services.UnmigratedNodeTreeNotice.Create(project, showDetails),
+                Beutl.Editor.Services.KeptUnknownDataNotice.Create(project, showDetails),
+            }
+            .OfType<Notification>()
+            .ToArray();
+        if (notices.Length == 0) return;
+
+        var dismissal = new CancellationTokenSource();
+        Interlocked.Exchange(ref _projectNoticeDismissal, dismissal)?.Cancel();
+        foreach (Notification notice in notices)
+        {
+            _notifications.Show(notice with { CancellationToken = dismissal.Token });
+        }
+    }
+
+    // Activates previous again after a switch away from it failed, so even its unsaved edits, tabs and history survive
+    // the failure. When that fails too, nothing is active: the start screen takes the editor area once the transition
+    // ends, and the user learns that the project could not be shown again, so they can pick it, or another, again.
+    private async Task RestorePreviousSessionAsync(ProjectSession? previous)
+    {
+        if (previous is null
+            || Sessions.ActiveSession.Value is not null
+            || !Sessions.Sessions.Contains(previous))
+        {
+            return;
+        }
+
+        try
+        {
+            await ActivateSessionCoreAsync(previous, freshlyLoaded: false);
+        }
+        catch (Exception recoveryFailure)
+        {
+            _logger.LogError(recoveryFailure, "Unable to restore the previous project. Project: {Project}", previous.Project.Uri);
+            string name = previous.FilePath is { } file ? Path.GetFileNameWithoutExtension(file) : previous.Project.Name.Value;
+            _notifications.ShowError(
+                Strings.Project,
+                string.Format(MessageStrings.CouldNotReturnToPreviousProject, name));
+        }
+    }
+
+    // Takes back an activation whose Opened handlers failed: the close chain runs as a deactivation for a session
+    // that was loaded before, which keeps its tabs and edits, and as a close for one just read from its file.
+    private async Task RollBackFailedActivationAsync(ProjectSession session, ProjectCloseKind kind)
+    {
+        if (!ReferenceEquals(Sessions.ActiveSession.Value, session))
+        {
+            if (kind == ProjectCloseKind.Close)
+                Sessions.Remove(session);
+            return;
+        }
+
+        var closeContext = new ProjectCloseContext(session, kind, ProjectCloseIntent.SaveChanges);
+        try
+        {
+            foreach (Func<ProjectCloseContext, CancellationToken, Task> handler
+                     in EnumerateRollbackCloseHandlers())
+            {
+                try
+                {
+                    await handler(closeContext, CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(
+                        ex,
+                        "A project-closing handler failed while rolling back project activation.");
+                }
+            }
+
+            await NotifyClosingFinalizingAsync(closeContext);
+
+            if (kind == ProjectCloseKind.Close)
+                Sessions.Remove(session);
+            else if (ReferenceEquals(Sessions.ActiveSession.Value, session))
+                Sessions.Activate(null);
+        }
+        finally
+        {
+            bool rolledBack = !ReferenceEquals(Sessions.ActiveSession.Value, session);
+            await closeContext.CompleteAsync(rolledBack, _logger);
+        }
+    }
+}

@@ -211,3 +211,216 @@ internal sealed class RemoteControlService : IAsyncDisposable
 
     internal RemoteTimelines? Timelines { get; }
 
+    internal RemoteFiles? Files { get; }
+
+    internal RemoteExports? Exports { get; }
+
+    public RemoteDesktopHost Host { get; }
+
+    public bool IsSignedIn => _api.AuthenticatedUser.Value is not null;
+
+    private sealed record ApprovedSession(string ProfileId, AuthenticatedUser? User);
+
+    private void AttachSession(RemoteSession session)
+    {
+        AuthenticatedUser? currentUser = _api.AuthenticatedUser.Value;
+        string current = currentUser?.Profile.Id ?? string.Empty;
+        string accepted;
+        lock (_gate)
+            accepted = _hostAccount ?? string.Empty;
+        if (accepted != current)
+            throw new RemoteRpcException(RemoteErrorCodes.InvalidParams,
+                "The desktop account changed. Reconnect to this desktop.");
+        session.Closed += (_, _) => _sessionAccounts.TryRemove(session, out _);
+        _sessionAccounts[session] = new ApprovedSession(accepted, currentUser);
+        if (session.IsClosed) _sessionAccounts.TryRemove(session, out _);
+        Methods.Attach(session);
+    }
+
+    // The hosted methods read the current account's repositories, so a session approved for an earlier account must not
+    // use them while the account change is stopping the old host.
+    private ApprovedSession EnsureSessionAccount(RemoteSession session)
+    {
+        AuthenticatedUser? currentUser = _api.AuthenticatedUser.Value;
+        string current = currentUser?.Profile.Id ?? string.Empty;
+        if (!_sessionAccounts.TryGetValue(session, out ApprovedSession? approved)
+            || approved.ProfileId != current || !ReferenceEquals(approved.User, currentUser))
+            throw new RemoteRpcException(RemoteErrorCodes.InvalidParams,
+                "The desktop account changed. Reconnect to this desktop.");
+        return approved;
+    }
+
+    // Completes when the host has followed the last change of the setting or the account.
+    internal Task UpdateCompletion { get { lock (_gate) return _update; } }
+
+    // The name phones show for this desktop.
+    internal static string DeviceName => Environment.MachineName;
+
+    internal static string Platform
+        => OperatingSystem.IsMacOS() ? $"macOS {Environment.OSVersion.Version}"
+            : OperatingSystem.IsWindows() ? $"Windows {Environment.OSVersion.Version}"
+            : RuntimeInformation.OSDescription;
+
+    // The first 16 characters of the key fingerprint, in groups of four, for a person to compare.
+    internal static string ShortFingerprint(RemotePublicKey key)
+        => string.Join(' ', key.Fingerprint[..16].Chunk(4).Select(chunk => new string(chunk)));
+
+    // The name a phone is shown by; one that gave none is an unknown device.
+    internal static string PhoneName(string name)
+        => string.IsNullOrWhiteSpace(name) ? SettingsStrings.RemoteControl_UnknownDevice : name;
+
+    public void SetAllowControl(bool value)
+    {
+        try { Store.SetAllowControl(value); }
+        catch (Exception ex) when (!ExceptionHelpers.ContainsFatalFailure(ex)) { ReportSaveFailure(ex); }
+    }
+
+    // The preview's DataChannel, when a phone moves its session there: the Mobile Preview tab's, or a phone's own stream.
+    public void AcceptDataChannel(IRemoteTransport transport) => _ = Host.AcceptAsync(transport);
+
+    public void Approve(RemotePublicKey key)
+    {
+        try
+        {
+            Host.Approve(key);
+            DismissPrompt(key);
+        }
+        catch (Exception ex) when (!ExceptionHelpers.ContainsFatalFailure(ex)) { ReportSaveFailure(ex); }
+    }
+
+    public void Deny(RemotePublicKey key)
+    {
+        try
+        {
+            Host.Deny(key);
+            DismissPrompt(key);
+        }
+        catch (Exception ex) when (!ExceptionHelpers.ContainsFatalFailure(ex)) { ReportSaveFailure(ex); }
+    }
+
+    public async Task RevokeAsync(RemotePublicKey key)
+    {
+        try { await Host.RevokeAsync(key).ConfigureAwait(false); }
+        catch (Exception ex) when (!ExceptionHelpers.ContainsFatalFailure(ex)) { ReportSaveFailure(ex); }
+    }
+
+    private void ReportSaveFailure(Exception exception)
+    {
+        _logger.LogWarning(exception, "Could not save remote control settings.");
+        _notifications.ShowWarning(SettingsStrings.RemoteControl, SettingsStrings.RemoteControl_SaveFailed);
+    }
+
+    private void Update()
+    {
+        string? profile = _api.AuthenticatedUser.Value?.Profile.Id;
+        try { Store.SetAccount(profile); }
+        catch (Exception ex) when (!ExceptionHelpers.ContainsFatalFailure(ex))
+        {
+            _logger.LogWarning(ex, "Could not save the remote control account.");
+            _notifications.ShowWarning(SettingsStrings.RemoteControl, SettingsStrings.RemoteControl_SaveFailed);
+        }
+        lock (_gate)
+        {
+            if (_disposed) return;
+            string? account = profile;
+            bool allowControl = Store.AllowControl;
+            // Another account's phones must not keep their sessions, so a change of account stops before it starts.
+            bool wasRunning = _runningFor is not null;
+            bool restart = _runningFor is not null && account != _runningFor;
+            _runningFor = account;
+            if (restart || !allowControl)
+                Exports?.CancelRunningExports();
+            // One change at a time, in order: a stop still in progress must finish before the next start.
+            _update = _update.ContinueWith(async _ =>
+            {
+                if (restart || account is null)
+                {
+                    await Host.StopAsync().ConfigureAwait(false);
+                    lock (_gate)
+                        _hostAccount = null;
+                    DismissAllPrompts();
+                }
+                if (account is null) return;
+                if (!wasRunning || restart)
+                {
+                    lock (_gate)
+                        _hostAccount = account;
+                    Host.Start(allowControl);
+                }
+                else await Host.SetControlAllowedAsync(allowControl).ConfigureAwait(false);
+                if (!allowControl) DismissAllPrompts();
+            }, TaskScheduler.Default).Unwrap();
+        }
+    }
+
+    private void OnApprovalRequested(object? sender, RemoteApprovalRequest request)
+    {
+        var dismiss = new CancellationTokenSource();
+        // Read before the source is published: an answer elsewhere disposes it.
+        CancellationToken dismissed = dismiss.Token;
+        lock (_gate)
+        {
+            if (_disposed || _prompts.ContainsKey(request.Key)) return;
+            _prompts[request.Key] = dismiss;
+        }
+        string name = PhoneName(request.Name);
+        _notifications.Show(new Notification(
+            string.Format(SettingsStrings.RemoteControl_ApprovalTitle, name),
+            string.Format(SettingsStrings.RemoteControl_ApprovalMessage, name, ShortFingerprint(request.Key)),
+            NotificationType.Warning,
+            // The phone keeps asking until the user answers here or in the Account settings.
+            Expiration: Timeout.InfiniteTimeSpan,
+            Actions:
+            [
+                new NotificationAction(SettingsStrings.RemoteControl_Allow, () => Approve(request.Key)),
+                new NotificationAction(SettingsStrings.RemoteControl_Deny, () => Deny(request.Key)),
+            ])
+        {
+            CancellationToken = dismissed
+        });
+    }
+
+    private void DismissPrompt(RemotePublicKey key)
+    {
+        CancellationTokenSource? dismiss;
+        lock (_gate) _prompts.Remove(key, out dismiss);
+        dismiss?.Cancel();
+        dismiss?.Dispose();
+    }
+
+    private void DismissAllPrompts()
+    {
+        CancellationTokenSource[] prompts;
+        lock (_gate)
+        {
+            prompts = [.. _prompts.Values];
+            _prompts.Clear();
+        }
+        foreach (var dismiss in prompts)
+        {
+            dismiss.Cancel();
+            dismiss.Dispose();
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        Task update;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            update = _update;
+        }
+        _userSubscription.Dispose();
+        try { await update.ConfigureAwait(false); }
+        catch (Exception ex) { _logger.LogWarning(ex, "Remote control did not stop cleanly."); }
+        await Host.DisposeAsync().ConfigureAwait(false);
+        if (Playbacks is not null) await Playbacks.DisposeAsync().ConfigureAwait(false);
+        if (Timelines is not null) await Timelines.DisposeAsync().ConfigureAwait(false);
+        Files?.Dispose();
+        DismissAllPrompts();
+        Projects?.Dispose();
+        (_projectSources as IDisposable)?.Dispose();
+    }
+}
