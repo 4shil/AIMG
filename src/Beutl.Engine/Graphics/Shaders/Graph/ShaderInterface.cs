@@ -221,3 +221,226 @@ internal sealed partial class ShaderInterface
                 throw new NotSupportedException($"Binding {slot}: this shader resource type is not supported yet.");
             Bindings.Add(new(checked((int)slot), descriptor, size, stride, readOnly, imageFormat, kind, numericType, comparison));
         }
+    }
+
+    private uint Constant(uint id) => checked((uint)_constants[id]);
+
+    private void ReadStageVariables(uint type, uint id, Dictionary<(uint, uint, bool), string> variables)
+    {
+        if (_decorations.ContainsKey((id, 11))) // BuiltIn
+            return;
+        uint location = _decorations.GetValueOrDefault((id, 30u), uint.MaxValue);
+        uint component = _decorations.GetValueOrDefault((id, 31u));
+        (ushort op, uint[] args) = _types[type];
+        if (op == 30 && _decorations.ContainsKey((type, 2))) // interface block
+        {
+            for (uint member = 0; member < args.Length; member++)
+            {
+                if (_members.ContainsKey((type, member, 11)))
+                    continue;
+                location = _members.GetValueOrDefault((type, member, 30u), location);
+                Add(args[member], location, _members.GetValueOrDefault((type, member, 31u), component),
+                    _members.ContainsKey((type, member, 15)) || _decorations.ContainsKey((id, 15)));
+                location = checked(location + LocationCount(args[member]));
+            }
+        }
+        else
+            Add(type, location, component, _decorations.ContainsKey((id, 15)));
+
+        void Add(uint valueType, uint valueLocation, uint valueComponent, bool patch)
+        {
+            if (valueLocation == uint.MaxValue)
+                throw new NotSupportedException("Shader stage inputs and outputs must declare a location or a built-in.");
+            variables.Add((valueLocation, valueComponent, patch), InterfaceType(valueType));
+            if (ReferenceEquals(variables, _inputs))
+                _inputTypes.Add((valueLocation, valueComponent, patch), valueType);
+        }
+    }
+
+    // SPIR-V IDs are local to a module; compare structural types across independently compiled stages.
+    private string InterfaceType(uint type)
+    {
+        (ushort op, uint[] args) = _types[type];
+        return op switch
+        {
+            21 => $"int{args[0]}:{args[1]}",
+            22 => $"float{args[0]}",
+            23 or 24 => $"{op}({InterfaceType(args[0])},{args[1]})",
+            28 => $"array({InterfaceType(args[0])},{_constants[args[1]]})",
+            30 => $"struct({string.Join(",", args.Select(InterfaceType))})",
+            _ => throw new NotSupportedException($"Unsupported shader stage interface type (SPIR-V opcode {op})."),
+        };
+    }
+
+    private uint LocationCount(uint type)
+    {
+        (ushort op, uint[] args) = _types[type];
+        return checked(op switch
+        {
+            21 or 22 => 1u,
+            23 => (_types[args[0]].Args[0] * args[1] + 127) / 128,
+            24 => LocationCount(args[0]) * args[1],
+            28 => LocationCount(args[0]) * Constant(args[1]),
+            30 => args.Aggregate(0u, (count, member) => checked(count + LocationCount(member))),
+            _ => throw new NotSupportedException($"Unsupported shader stage interface type (SPIR-V opcode {op})."),
+        });
+    }
+
+    // Shared by renderer preflight and user-script validation; this requires no device resources.
+    internal static void ValidateProgram(IReadOnlyDictionary<ShaderStage, ShaderInterface> interfaces,
+        ShaderPassDescription pass)
+    {
+        var writableBindings = interfaces.Values.SelectMany(shader => shader.Bindings)
+            .Where(binding => !binding.ReadOnly).Select(binding => binding.Slot).ToHashSet();
+        foreach ((ShaderStage stage, ShaderInterface shader) in interfaces)
+            shader.Validate(pass, stage, writableBindings);
+        if (pass.Program!.IsCompute)
+            return;
+        ShaderInterface previous = interfaces[ShaderStage.Vertex];
+        foreach (ShaderStage stage in new[] { ShaderStage.TessellationControl, ShaderStage.TessellationEvaluation, ShaderStage.Geometry, ShaderStage.Fragment })
+        {
+            if (!interfaces.TryGetValue(stage, out ShaderInterface? current)) continue;
+            current.ValidateInputs(previous, pass.Name);
+            previous = current;
+        }
+    }
+
+    public void ValidateInputs(ShaderInterface vertex, string passName)
+    {
+        foreach ((var location, string type) in _inputs)
+        {
+            if (!vertex._outputs.TryGetValue(location, out string? outputType) || outputType != type)
+                throw new ArgumentException($"Pass '{passName}': stage input at location {location.Location}, component {location.Component} does not match the preceding stage output.");
+        }
+    }
+
+    private void ValidateVertexInputs(ShaderPassDescription pass)
+    {
+        foreach ((var location, uint type) in _inputTypes)
+            Validate(type, location.Location);
+
+        void Validate(uint type, uint location)
+        {
+            (ushort op, uint[] args) = _types[type];
+            if (op is 24 or 28) // matrix columns and array elements occupy consecutive locations
+            {
+                uint count = op == 24 ? args[1] : Constant(args[1]);
+                for (uint i = 0; i < count; i++)
+                    Validate(args[0], checked(location + i * LocationCount(args[0])));
+                return;
+            }
+            NumericType? numericType = NumericTypeOf(type);
+            if (!pass.Draw.Attributes.Any(a => a.Location == location))
+                throw new ArgumentException($"Pass '{pass.Name}': missing vertex attribute at location {location}.");
+            VertexAttributeDescription attribute = pass.Draw.Attributes.First(a => a.Location == location);
+            // Vulkan fills missing vector components with (0,0,0,1) and discards unused components.
+            // Numeric type and bit width must match, including component-packed shader inputs.
+            if (numericType is null || attribute.Format.GetNumericType() != numericType)
+                throw new ArgumentException($"Pass '{pass.Name}': vertex attribute at location {location} does not match the shader's numeric type.");
+        }
+    }
+
+    // A 32-bit scalar, or a vector of up to four of them.
+    private NumericType? NumericTypeOf(uint type)
+    {
+        (ushort op, uint[] args) = _types[type];
+        if (op == 23 && args[1] <= 4) (op, args) = _types[args[0]];
+        if (args.Length == 0 || args[0] != 32)
+            return null;
+        return op switch
+        {
+            22 => NumericType.Float,
+            21 => args[1] == 1 ? NumericType.SInt : NumericType.UInt,
+            _ => null,
+        };
+    }
+
+    private int SizeOf(uint type, int matrixStride = 0, bool rowMajor = false)
+    {
+        (ushort op, uint[] args) = _types[type];
+        return checked(op switch
+        {
+            20 => 4,
+            21 or 22 => (int)args[0] / 8,
+            23 => SizeOf(args[0]) * (int)args[1],
+            24 when matrixStride > 0 => matrixStride * (int)(rowMajor ? _types[args[0]].Args[1] : args[1]),
+            24 => SizeOf(args[0]) * (int)args[1],
+            28 => (int)_decorations.GetValueOrDefault((type, 6u), (uint)SizeOf(args[0], matrixStride, rowMajor)) * (int)_constants[args[1]],
+            29 => 0,
+            30 => StructSize(type, args),
+            _ => throw new NotSupportedException($"Unsupported shader buffer member type (SPIR-V opcode {op})."),
+        });
+    }
+
+    private int StructSize(uint type, uint[] members)
+    {
+        int size = 0;
+        for (uint i = 0; i < members.Length; i++)
+        {
+            int offset = checked((int)_members.GetValueOrDefault((type, i, 35u), (uint)size));
+            int memberSize = SizeOf(members[i], checked((int)_members.GetValueOrDefault((type, i, 7u))),
+                _members.ContainsKey((type, i, 4)));
+            size = Math.Max(size, checked(offset + memberSize));
+        }
+        return size;
+    }
+
+    public void Validate(ShaderPassDescription pass, ShaderStage stage, IReadOnlySet<int>? writableBindings = null)
+    {
+        if (stage == ShaderStage.Vertex)
+            ValidateVertexInputs(pass);
+        ValidateArguments(pass, stage, writableBindings);
+        if (stage == ShaderStage.Fragment
+            && !ColorLocations.SetEquals(Enumerable.Range(0, pass.Attachments.Length)))
+            throw new ArgumentException($"Pass '{pass.Name}': fragment output locations do not match the color attachments.");
+    }
+
+    /// <summary>The checks of <see cref="Validate"/> on what a pipeline's identity leaves open: the pass's constants,
+    /// the resources it binds and its attachments' locations.</summary>
+    public void ValidateArguments(ShaderPassDescription pass, ShaderStage stage, IReadOnlySet<int>? writableBindings)
+    {
+        if (PushConstantSize > VulkanPipeline3D.MaxPushConstantsSize || pass.Constants.Length < PushConstantSize)
+            throw new ArgumentException($"Pass '{pass.Name}' requires {PushConstantSize} push-constant bytes; supplied {pass.Constants.Length}.");
+        foreach (Binding declared in Bindings)
+        {
+            ShaderPassBinding? bound = null;
+            foreach (ShaderPassBinding binding in pass.Bindings)
+            {
+                if (binding.Binding == declared.Slot)
+                {
+                    bound = binding;
+                    break;
+                }
+            }
+            if (bound is null || bound.Type != declared.Type)
+                throw new ArgumentException($"Pass '{pass.Name}', binding {declared.Slot}: expected {declared.Type}.");
+            if (bound.Metadata && declared.MinimumSize > ShaderImageFrame.ParameterSize)
+                throw new ArgumentException($"Pass '{pass.Name}', binding {declared.Slot}: image parameters contain three vec4 values.");
+            if (declared.ImageFormat is { } format && bound.Resource is ShaderImage image && image.Format != format)
+                throw new ArgumentException($"Pass '{pass.Name}', binding {declared.Slot}: shader image format {format} does not match {image.Format}.");
+            if (declared.Kind is { } imageKind && bound.Resource is ShaderImage sampled
+                && (sampled.Kind != imageKind || sampled.Format.GetNumericType() != declared.NumericType
+                    || declared.Type == DescriptorType.CombinedImageSampler
+                        && (declared.Comparison != bound.Sampler.Compare.HasValue || declared.Comparison && !sampled.Format.IsDepthFormat())))
+                throw new ArgumentException($"Pass '{pass.Name}', binding {declared.Slot}: image dimensions, numeric type or depth comparison do not match the shader.");
+            if (bound.Resource is ShaderBuffer buffer)
+            {
+                if (buffer.ByteLength < declared.MinimumSize || declared.ArrayStride != 0 && buffer.Stride != declared.ArrayStride)
+                    throw new ArgumentException($"Pass '{pass.Name}', binding {declared.Slot}: buffer size or element stride does not match the shader.");
+            }
+            if (declared.Type is DescriptorType.StorageBuffer or DescriptorType.StorageImage)
+            {
+                string kind = declared.Type == DescriptorType.StorageBuffer ? "buffer" : "image";
+                if (!declared.ReadOnly && (bound.Access & ResourceAccess.Write) == 0)
+                    throw new ArgumentException($"Pass '{pass.Name}', binding {declared.Slot}: declare a readonly {kind} in the shader or a writable binding in the graph.");
+                if (declared.ReadOnly && (bound.Access & ResourceAccess.Write) != 0
+                    && writableBindings?.Contains(declared.Slot) != true)
+                    throw new ArgumentException($"Pass '{pass.Name}', binding {declared.Slot}: a readonly {kind} cannot have write access in the graph.");
+            }
+        }
+        if (stage == ShaderStage.Fragment)
+            foreach (ShaderColorAttachment attachment in pass.Attachments)
+                if (_colorCategories.TryGetValue(attachment.Location, out NumericType category) && category != attachment.Image.Format.GetNumericType())
+                    throw new ArgumentException($"Pass '{pass.Name}': color location {attachment.Location} does not match the attachment's numeric type.");
+    }
+}

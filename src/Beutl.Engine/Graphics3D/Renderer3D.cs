@@ -680,3 +680,685 @@ internal sealed class Renderer3D : IRenderer3D
                     WorldMatrix = world,
                     DistanceToCamera = GizmoHitTester.GetViewDepth(
                         camera.Position,
+                        camera.Target,
+                        float.NegativeInfinity,
+                        world.Translation),
+                    Order = transparentEntries.Count,
+                    Part = part,
+                });
+            }
+        });
+
+        transparentEntries.Sort(static (a, b) =>
+        {
+            int byDepth = b.DistanceToCamera.CompareTo(a.DistanceToCamera);
+            return byDepth != 0 ? byDepth : a.Order.CompareTo(b.Order);
+        });
+    }
+
+    /// <summary>
+    /// Calculates the bounding sphere of all visible objects in the scene.
+    /// Used for directional light shadow mapping.
+    /// </summary>
+    private static (Vector3 Center, float Radius) CalculateSceneBounds(IReadOnlyList<Object3D.Resource> objects)
+    {
+        var min = new Vector3(float.MaxValue);
+        var max = new Vector3(float.MinValue);
+
+        Object3DTraversal.ForEachEnabled(objects, (obj, world) =>
+        {
+            for (int part = 0; part < obj.PartCount; part++)
+            {
+                // Only shadow casters and lit receivers need to be in the shadow map; a transparent surface such
+                // as a 2D card does not sample it.
+                bool takesPartInShadows = obj.PartCastsVisibleShadow(part)
+                    || (obj.ReceiveShadows && obj.GetPartMaterial(part)?.IsTransparent != true);
+                if (takesPartInShadows && obj.GetPartMesh(part) is { VertexCount: > 0 } mesh)
+                {
+                    BoundingBox box = mesh.GetBoundingBox();
+                    for (int i = 0; i < 8; i++)
+                    {
+                        var corner = new Vector3(
+                            (i & 1) == 0 ? box.Min.X : box.Max.X,
+                            (i & 2) == 0 ? box.Min.Y : box.Max.Y,
+                            (i & 4) == 0 ? box.Min.Z : box.Max.Z);
+                        Vector3 transformed = Vector3.Transform(corner, world);
+                        min = Vector3.Min(min, transformed);
+                        max = Vector3.Max(max, transformed);
+                    }
+                }
+            }
+        });
+
+        if (min.X == float.MaxValue)
+            return (Vector3.Zero, 1f);
+
+        var center = (min + max) * 0.5f;
+        var radius = Math.Max(Vector3.Distance(min, max) * 0.5f, 1f);
+        return (center, radius);
+    }
+
+    /// <summary>
+    /// Where <paramref name="target"/> sits in the scene, with the transforms of the groups it is nested in.
+    /// </summary>
+    internal static Vector3 GetWorldPosition(IReadOnlyList<Object3D.Resource> roots, Object3D.Resource target)
+    {
+        return (target.GetWorldMatrix() * GetParentWorldMatrix(roots, target)).Translation;
+    }
+
+    /// <summary>
+    /// How <paramref name="target"/> is turned in the scene: its own rotation followed by the rotation of the
+    /// groups it is nested in, without their scale.
+    /// </summary>
+    internal static Quaternion GetWorldOrientation(IReadOnlyList<Object3D.Resource> roots, Object3D.Resource target)
+    {
+        Quaternion local = Quaternion.CreateFromYawPitchRoll(
+            target.Rotation.Y * MathF.PI / 180f,
+            target.Rotation.X * MathF.PI / 180f,
+            target.Rotation.Z * MathF.PI / 180f);
+        return Quaternion.Concatenate(local, GetRotation(GetParentWorldMatrix(roots, target)));
+    }
+
+    // The rotation part of a transform that may also scale unevenly or shear: its axes made orthonormal.
+    internal static Quaternion GetRotation(Matrix4x4 matrix)
+    {
+        var x = new Vector3(matrix.M11, matrix.M12, matrix.M13);
+        var y = new Vector3(matrix.M21, matrix.M22, matrix.M23);
+        if (x.LengthSquared() < 1e-12f || y.LengthSquared() < 1e-12f)
+            return Quaternion.Identity;
+
+        x = Vector3.Normalize(x);
+        y -= x * Vector3.Dot(x, y);
+        if (y.LengthSquared() < 1e-12f)
+            return Quaternion.Identity;
+
+        y = Vector3.Normalize(y);
+        Vector3 z = Vector3.Cross(x, y);
+        var rotation = new Matrix4x4(
+            x.X, x.Y, x.Z, 0,
+            y.X, y.Y, y.Z, 0,
+            z.X, z.Y, z.Z, 0,
+            0, 0, 0, 1);
+        return Quaternion.Normalize(Quaternion.CreateFromRotationMatrix(rotation));
+    }
+
+    /// <summary>
+    /// The combined transform of the groups <paramref name="target"/> is nested in, or the identity for an
+    /// object at the root.
+    /// </summary>
+    internal static Matrix4x4 GetParentWorldMatrix(IReadOnlyList<Object3D.Resource> roots, Object3D.Resource target)
+    {
+        return TryFindParentMatrix(roots, target, Matrix4x4.Identity, out Matrix4x4 parent)
+            ? parent
+            : Matrix4x4.Identity;
+
+        static bool TryFindParentMatrix(
+            IReadOnlyList<Object3D.Resource> objects,
+            Object3D.Resource target,
+            Matrix4x4 parentMatrix,
+            out Matrix4x4 parent)
+        {
+            foreach (Object3D.Resource obj in objects)
+            {
+                if (ReferenceEquals(obj, target))
+                {
+                    parent = parentMatrix;
+                    return true;
+                }
+
+                if (TryFindParentMatrix(obj.GetChildResources(), target, obj.GetWorldMatrix() * parentMatrix, out parent))
+                    return true;
+            }
+
+            parent = default;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Removes any selected object that is a descendant of another selected object so batch transforms do not
+    /// double-apply to nested children.
+    /// </summary>
+    internal static List<Object3D.Resource> FilterTopmostSelected(
+        IReadOnlyList<Object3D.Resource> roots,
+        IReadOnlyList<Object3D.Resource> selected)
+    {
+        if (selected.Count <= 1)
+            return [.. selected];
+
+        var selectedSet = new HashSet<Object3D.Resource>(selected, ReferenceEqualityComparer.Instance);
+        var topmost = new List<Object3D.Resource>(selected.Count);
+        CollectTopmost(roots, selectedSet, ancestorSelected: false, topmost);
+        return topmost;
+
+        static void CollectTopmost(
+            IReadOnlyList<Object3D.Resource> nodes,
+            HashSet<Object3D.Resource> selectedSet,
+            bool ancestorSelected,
+            List<Object3D.Resource> output)
+        {
+            foreach (Object3D.Resource obj in nodes)
+            {
+                if (!obj.IsEnabled)
+                    continue;
+
+                bool isSelected = selectedSet.Contains(obj);
+                if (isSelected && !ancestorSelected)
+                    output.Add(obj);
+
+                CollectTopmost(obj.GetChildResources(), selectedSet, ancestorSelected || isSelected, output);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Computes the shared world-space pivot (centroid of world origins) for the given selected objects.
+    /// </summary>
+    internal static Vector3 ComputeSelectionPivot(
+        IReadOnlyList<Object3D.Resource> roots,
+        IReadOnlyList<Object3D.Resource> selected)
+    {
+        if (selected.Count == 0)
+            return Vector3.Zero;
+
+        List<Object3D.Resource> topmost = FilterTopmostSelected(roots, selected);
+        if (topmost.Count == 0)
+            topmost = [.. selected];
+
+        Vector3 sum = Vector3.Zero;
+        foreach (Object3D.Resource obj in topmost)
+            sum += GetWorldPosition(roots, obj);
+
+        return sum / topmost.Count;
+    }
+
+    /// <summary>
+    /// Computes the combined world-space bounding box of <paramref name="targets"/> (including all nested children),
+    /// or of all enabled objects in <paramref name="roots"/> when <paramref name="targets"/> is null or empty.
+    /// </summary>
+    internal static bool TryComputeWorldBounds(
+        IReadOnlyList<Object3D.Resource> roots,
+        IReadOnlyList<Object3D.Resource>? targets,
+        out BoundingBox bounds)
+    {
+        var min = new Vector3(float.MaxValue);
+        var max = new Vector3(float.MinValue);
+        bool hasAnyPoint = false;
+
+        HashSet<Object3D.Resource>? targetSet = targets is { Count: > 0 }
+            ? new HashSet<Object3D.Resource>(targets, ReferenceEqualityComparer.Instance)
+            : null;
+
+        AccumulateBounds(roots, Matrix4x4.Identity, targetSet, inTargetSubtree: targetSet is null, ref min, ref max, ref hasAnyPoint);
+
+        if (!hasAnyPoint)
+        {
+            bounds = default;
+            return false;
+        }
+
+        bounds = new BoundingBox(min, max);
+        return true;
+
+        static void AccumulateBounds(
+            IReadOnlyList<Object3D.Resource> nodes,
+            Matrix4x4 parentMatrix,
+            HashSet<Object3D.Resource>? targetSet,
+            bool inTargetSubtree,
+            ref Vector3 min,
+            ref Vector3 max,
+            ref bool hasAnyPoint)
+        {
+            foreach (Object3D.Resource obj in nodes)
+            {
+                if (!obj.IsEnabled)
+                    continue;
+
+                Matrix4x4 world = obj.GetWorldMatrix() * parentMatrix;
+                bool include = inTargetSubtree || (targetSet != null && targetSet.Contains(obj));
+
+                if (include)
+                {
+                    bool addedMesh = false;
+                    for (int part = 0; part < obj.PartCount; part++)
+                    {
+                        if (obj.GetPartMesh(part) is { VertexCount: > 0 } mesh)
+                        {
+                            BoundingBox box = mesh.GetBoundingBox();
+                            for (int i = 0; i < 8; i++)
+                            {
+                                var corner = new Vector3(
+                                    (i & 1) == 0 ? box.Min.X : box.Max.X,
+                                    (i & 2) == 0 ? box.Min.Y : box.Max.Y,
+                                    (i & 4) == 0 ? box.Min.Z : box.Max.Z);
+                                Vector3 transformed = Vector3.Transform(corner, world);
+                                min = Vector3.Min(min, transformed);
+                                max = Vector3.Max(max, transformed);
+                                hasAnyPoint = true;
+                                addedMesh = true;
+                            }
+                        }
+                    }
+
+                    if (!addedMesh && obj.GetChildResources().Count == 0)
+                    {
+                        Vector3 pos = world.Translation;
+                        min = Vector3.Min(min, pos);
+                        max = Vector3.Max(max, pos);
+                        hasAnyPoint = true;
+                    }
+                }
+
+                AccumulateBounds(obj.GetChildResources(), world, targetSet, include, ref min, ref max, ref hasAnyPoint);
+            }
+        }
+    }
+
+    public SKSurface? CreateSkiaSurface()
+    {
+        ITexture2D? output = _viewport?.Output;
+        output?.PrepareForSkiaSampling(requireCompletion: false);
+        return output?.CreateSkiaSurface();
+    }
+
+    internal ITexture2D? ExportedDepthTexture => _hasExportedDepth ? _viewport?.DepthExport?.OutputTexture : null;
+
+    internal SKSurface? CreateGizmoOverlaySkiaSurface()
+    {
+        if (!_hasGizmoOverlay)
+            return null;
+
+        ITexture2D? output = _viewport?.GizmoOutput;
+        output?.PrepareForSkiaSampling(requireCompletion: false);
+        return output?.CreateSkiaSurface();
+    }
+
+    internal bool TryCopyDepth(Span<float> destination, out PixelSize size)
+    {
+        size = default;
+        if (_disposed || !_hasRenderedDepth || _viewport is not { } viewport) return false;
+        size = new PixelSize(Width, Height);
+        if (destination.Length < (long)size.Width * size.Height) return false;
+
+        ITexture2D depth;
+        if (_hasResolvedDepth)
+        {
+            depth = viewport.DepthResolve!.OutputTexture!;
+        }
+        else if (SampleCount > 1)
+        {
+            if (_pendingDepthResolveFallback != null)
+                return false;
+
+            try
+            {
+                depth = viewport.ResolveDepth();
+                _hasResolvedDepth = true;
+            }
+            catch (Exception failure) when (viewport.DepthResolve == null)
+            {
+                // Keep the already-rendered viewport intact so CreateSkiaSurface/DownloadPixels stay valid
+                // for this frame, and step down sample count with DepthResolve on the next Render.
+                _pendingDepthResolveFallback = (SampleCount / 2, LastSampleAllocationFailure ?? failure);
+                return false;
+            }
+        }
+        else
+        {
+            depth = viewport.Geometry.DepthTexture!;
+        }
+
+        var data = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(depth.DownloadPixels());
+        // Mirror the final color pass, which flips the offscreen framebuffer vertically.
+        for (int y = 0; y < size.Height; y++)
+            data.Slice((size.Height - 1 - y) * size.Width, size.Width).CopyTo(destination.Slice(y * size.Width));
+        return true;
+    }
+
+    public byte[] DownloadPixels()
+    {
+        return _viewport?.Output.DownloadPixels() ?? [];
+    }
+
+    public Object3D.Resource? HitTest(Point screenPoint)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (_lastCamera == null || _lastObjects == null || _lastObjects.Count == 0)
+            return null;
+
+        return HitTester3D.HitTest(ToDevice(screenPoint), Width, Height, _lastCamera, _lastObjects, SurfaceDensity);
+    }
+
+    /// <summary>
+    /// Performs hit testing and returns the path from root to the hit object.
+    /// </summary>
+    /// <param name="screenPoint">The point in LOGICAL render coordinates (<c>Scene3D.RenderWidth/Height</c> space).</param>
+    /// <returns>A list representing the path from root to the hit object, or empty if none.</returns>
+    public IReadOnlyList<Object3D.Resource> HitTestWithPath(Point screenPoint)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (_lastCamera == null || _lastObjects == null || _lastObjects.Count == 0)
+            return [];
+
+        return HitTester3D.HitTestWithPath(ToDevice(screenPoint), Width, Height, _lastCamera, _lastObjects, SurfaceDensity);
+    }
+
+    public GizmoAxis GizmoHitTest(Point screenPoint, Object3D.Resource? gizmoTarget, GizmoMode gizmoMode)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (_lastCamera == null || gizmoTarget == null || gizmoMode == GizmoMode.None)
+            return GizmoAxis.None;
+
+        return GizmoHitTester.HitTest(
+            ToDevice(screenPoint),
+            Width,
+            Height,
+            _lastCamera,
+            GetWorldPosition(_lastObjects ?? [], gizmoTarget),
+            GetWorldOrientation(_lastObjects ?? [], gizmoTarget),
+            gizmoMode);
+    }
+
+    public GizmoAxis GizmoHitTest(
+        Point screenPoint,
+        Vector3 gizmoPosition,
+        Quaternion gizmoOrientation,
+        GizmoMode gizmoMode,
+        GizmoSpace gizmoSpace)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (_lastCamera == null || gizmoMode == GizmoMode.None)
+            return GizmoAxis.None;
+
+        return GizmoHitTester.HitTest(
+            ToDevice(screenPoint),
+            Width,
+            Height,
+            _lastCamera,
+            gizmoPosition,
+            gizmoOrientation,
+            gizmoMode,
+            gizmoSpace);
+    }
+
+    internal GizmoAxis GizmoHitTest(Point screenPoint, LightMarker marker, GizmoMode gizmoMode, GizmoSpace gizmoSpace)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (_lastCamera == null)
+            return GizmoAxis.None;
+
+        return GizmoHitTester.HitTest(
+            ToDevice(screenPoint),
+            Width,
+            Height,
+            _lastCamera,
+            marker.Position,
+            marker.Orientation,
+            gizmoMode,
+            gizmoSpace,
+            LightGizmo.HasRollRing(isLight: true, gizmoMode, gizmoSpace));
+    }
+
+    internal LightMarker? LightMarkerHitTest(Point screenPoint)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (_lastCamera == null || _lastLights == null || Width <= 0 || Height <= 0)
+            return null;
+
+        List<LightMarker> markers = LightGizmo.CreateMarkers(_lastCamera, _lastLights, (float)Width / Height);
+        if (markers.Count == 0)
+            return null;
+
+        return LightGizmo.HitTest(ToDevice(screenPoint), Width, Height, _lastCamera, markers);
+    }
+
+    internal LightMarker? FindLightMarker(Guid lightId)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (_lastCamera == null || _lastLights == null || Width <= 0 || Height <= 0)
+            return null;
+
+        foreach (LightMarker marker in LightGizmo.CreateMarkers(_lastCamera, _lastLights, (float)Width / Height))
+        {
+            if (marker.Light.GetOriginal()?.Id.Value == lightId)
+                return marker;
+        }
+
+        return null;
+    }
+
+    // Logical input -> device px to match Width/Height (see SurfaceDensity).
+    private Point ToDevice(Point logicalPoint) =>
+        SurfaceDensity == 1f ? logicalPoint : logicalPoint * SurfaceDensity;
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        RenderNode3D.DisposeResources([_viewport, _shadowManager, _shaderCompiler as IDisposable]);
+    }
+
+    private sealed class ViewportResources(IGraphicsContext context, IShaderCompiler compiler) : IDisposable
+    {
+        private SkyboxPass? _skybox;
+        private EnvironmentLightingPass? _environment;
+        private AmbientOcclusionPass? _ambientOcclusion;
+        private BackgroundCapturePass? _backgroundCapture;
+
+        public GeometryPass Geometry { get; private set; } = null!;
+        public LightingPass Lighting { get; private set; } = null!;
+        public TransparentPass Transparent { get; private set; } = null!;
+        public GizmoPass Gizmo { get; private set; } = null!;
+        public FlipPass Flip { get; private set; } = null!;
+        public DepthResolvePass? DepthResolve { get; private set; }
+        public DepthExportPass? DepthExport { get; private set; }
+        public ITexture2D? GizmoOutput { get; private set; }
+        public ITexture2D Output { get; private set; } = null!;
+
+        public void Initialize(int width, int height, int sampleCount, bool allocateDepthResolve = false)
+        {
+            Geometry = new GeometryPass(context, compiler, sampleCount);
+            Geometry.Initialize(width, height);
+            ITexture2D depth = Geometry.DepthTexture!;
+
+            Lighting = new LightingPass(context, compiler, depth);
+            Lighting.Initialize(width, height);
+            ITexture2D litColor = Lighting.OutputTexture!;
+
+            Transparent = new TransparentPass(
+                context, compiler, depth, Geometry.PositionTexture!, EnsureBackgroundCaptureTarget);
+            Transparent.SetColorTexture(litColor);
+            Transparent.Initialize(width, height);
+
+            Gizmo = new GizmoPass(context, compiler, depth);
+            Gizmo.Initialize(width, height);
+            Gizmo.SetColorTexture(litColor);
+
+            Flip = new FlipPass(context, compiler);
+            Flip.SetInputTexture(litColor);
+            Flip.Initialize(width, height);
+
+            Output = context.CreateTexture2D(width, height, TextureFormat.RGBA16Float);
+
+            if (allocateDepthResolve)
+                EnsureDepthResolve();
+        }
+
+        private DepthResolvePass EnsureDepthResolve()
+        {
+            if (DepthResolve != null)
+                return DepthResolve;
+
+            var pass = new DepthResolvePass(context, compiler, Geometry.DepthTexture!);
+            try
+            {
+                pass.Initialize(Output.Width, Output.Height);
+            }
+            catch
+            {
+                pass.Dispose();
+                throw;
+            }
+
+            DepthResolve = pass;
+            return pass;
+        }
+
+        public ITexture2D ResolveDepth()
+        {
+            DepthResolvePass pass = EnsureDepthResolve();
+            pass.Execute();
+            return pass.OutputTexture!;
+        }
+
+        private DepthExportPass EnsureDepthExport()
+        {
+            if (DepthExport != null)
+                return DepthExport;
+
+            var pass = new DepthExportPass(context, compiler, Geometry.DepthTexture!);
+            try
+            {
+                pass.Initialize(Output.Width, Output.Height);
+            }
+            catch
+            {
+                pass.Dispose();
+                throw;
+            }
+
+            DepthExport = pass;
+            return pass;
+        }
+
+        public ITexture2D ExportDepth(
+            Camera3D.Resource camera,
+            float aspectRatio,
+            IReadOnlyList<TransparentObjectEntry> transparentObjects,
+            CompositionContext compositionContext,
+            float surfaceDensity)
+        {
+            DepthExportPass pass = EnsureDepthExport();
+            pass.Execute(camera, aspectRatio, transparentObjects, compositionContext, surfaceDensity);
+            return pass.OutputTexture!;
+        }
+
+        public ITexture2D EnsureGizmoOutput()
+            => GizmoOutput ??= context.CreateTexture2D(Output.Width, Output.Height, TextureFormat.RGBA16Float);
+
+        public bool HasSkyboxTarget => _skybox != null;
+        public bool HasAmbientOcclusionTarget => _ambientOcclusion != null;
+        public AmbientOcclusionPass? AmbientOcclusion => _ambientOcclusion;
+        public bool HasEnvironmentTarget => _environment != null;
+        public int EnvironmentCaptureCount => _environment?.CaptureCount ?? 0;
+
+        public void EnsureAmbientOcclusionTarget()
+        {
+            if (_ambientOcclusion != null)
+                return;
+
+            var pass = new AmbientOcclusionPass(
+                context, compiler, Geometry.PositionTexture!, Geometry.NormalMetallicTexture!);
+            try
+            {
+                pass.Initialize(Output.Width, Output.Height);
+            }
+            catch
+            {
+                pass.Dispose();
+                throw;
+            }
+
+            _ambientOcclusion = pass;
+        }
+
+        public BackgroundCapturePass EnsureBackgroundCaptureTarget()
+        {
+            if (_backgroundCapture != null)
+                return _backgroundCapture;
+
+            var pass = new BackgroundCapturePass(context, compiler);
+            try
+            {
+                pass.Initialize(Output.Width, Output.Height);
+            }
+            catch
+            {
+                pass.Dispose();
+                throw;
+            }
+
+            _backgroundCapture = pass;
+            return pass;
+        }
+
+        public void EnsureSkyboxTarget()
+        {
+            if (_skybox != null)
+                return;
+
+            var pass = new SkyboxPass(context, compiler);
+            try
+            {
+                pass.Initialize(Output.Width, Output.Height);
+            }
+            catch
+            {
+                pass.Dispose();
+                throw;
+            }
+
+            _skybox = pass;
+        }
+
+        public void EnsureEnvironmentTarget()
+        {
+            if (_environment != null)
+                return;
+
+            if (_skybox?.RenderPass is not { } captureRenderPass)
+                throw new InvalidOperationException("The skybox target must exist before the environment target.");
+
+            var pass = new EnvironmentLightingPass(context, compiler, captureRenderPass);
+            try
+            {
+                pass.Initialize(EnvironmentLightingPass.CaptureSize, EnvironmentLightingPass.CaptureSize);
+            }
+            catch
+            {
+                pass.Dispose();
+                throw;
+            }
+
+            _environment = pass;
+        }
+
+        public ITexture2D? RenderSkybox(Camera3D.Resource camera, Skybox3D.Resource skybox, float surfaceDensity)
+        {
+            EnsureSkyboxTarget();
+            return _skybox!.Execute(camera, skybox, surfaceDensity);
+        }
+
+        public (ITextureCubeArray Prefiltered, ITextureCube Irradiance)? UpdateEnvironment(
+            Skybox3D.Resource skybox, float surfaceDensity)
+        {
+            EnsureSkyboxTarget();
+            EnsureEnvironmentTarget();
+            return _environment!.Update(skybox, surfaceDensity);
+        }
+
+        public void Dispose()
+        {
+            RenderNode3D.DisposeResources([Flip, DepthResolve, DepthExport, Gizmo, Transparent, Lighting,
+                _environment, _skybox, _ambientOcclusion, _backgroundCapture, Geometry, GizmoOutput, Output]);
+        }
+    }
+}

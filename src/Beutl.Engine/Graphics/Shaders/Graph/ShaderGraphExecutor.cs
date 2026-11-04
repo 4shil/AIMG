@@ -273,3 +273,278 @@ internal static class ShaderGraphExecutor
             direct = RendersIntoOutput(graph, regions, mapping, context.RequireOwned<VulkanTexture2D>(output, nameof(output)),
                 usages[selected.Id], source, externalImages, sceneDepth);
             ShaderPassDescription? copy = null;
+            ProgramCacheLease<ShaderGraphPipeline>? copyLease = null;
+            if (direct)
+                images.Add(selected.Id, output);
+            else
+            {
+                copy = CopyPass(selected, [.. MemoryMarshal.AsBytes(mapping.AsSpan())]);
+                copyLease = acquireProgram(context, copy, s_copyIdentity);
+                leases.Add(copyLease);
+                if (copyLease.IsCacheHit)
+                    copyLease.Program.ValidateArguments(copy);
+            }
+            parameters = ShaderGraphParameters.Create(context, graph, frames, retainedImages);
+
+            BindInput((ShaderImage)graph.Resources[0], source);
+            if (graph.SceneDepthImageId >= 0 && descriptions.ContainsKey(graph.SceneDepthImageId))
+            {
+                ITexture2D depthTexture = sceneDepth?.Texture
+                    ?? throw new InvalidOperationException("The shader graph requires a scene depth texture.");
+                BindInput((ShaderImage)graph.Resources[graph.SceneDepthImageId], depthTexture);
+            }
+            foreach (ShaderImage external in graph.Resources.OfType<ShaderImage>())
+            {
+                if (external.ExternalIndex >= 0 && descriptions.ContainsKey(external.Id))
+                    BindInput(external, externalImages![external.ExternalIndex].Texture);
+            }
+
+            for (int index = 0; index < graph.Passes.Length; index++)
+            {
+                ShaderPassDescription pass = graph.Passes[index];
+                if (regions.PassRegions[index] is { IsEmpty: true })
+                {
+                    // Only independently evaluated color passes can be omitted.
+                }
+                else if (pass.Transfer is { } transfer)
+                {
+                    if (transfer.Source is { } src) Allocate(src, createView: false);
+                    Allocate(transfer.Destination, createView: false);
+                    ShaderGraphTransfers.Execute(context, transfer, storage, buffers);
+                    executedPasses++;
+                }
+                else
+                {
+                    foreach (ShaderPassBinding binding in pass.Bindings)
+                        if (!binding.Metadata) Allocate(binding.Resource);
+                    foreach (ShaderColorAttachment attachment in pass.Attachments) Allocate(attachment.Image, attachment: true);
+                    if (pass.DepthAttachment is { } depth) Allocate(depth.Image, attachment: true);
+                    foreach (ShaderBuffer buffer in pass.Draw.ReadBuffers) Allocate(buffer);
+                    PixelRect? scissor = null;
+                    if (!pass.Attachments.IsEmpty)
+                    {
+                        ShaderImageFrame frame = frames[pass.Attachments[0].Image.Id];
+                        PixelRect area = regions.PassRegions[index] is { } region
+                            ? ShaderGraphRegions.Scissor(frame, region) : new(0, 0, frame.PixelSize.Width, frame.PixelSize.Height);
+                        scheduledPixels += (long)area.Width * area.Height;
+                        if (regions.PassRegions[index].HasValue) scissor = area;
+                    }
+                    programs[index]!.Execute(pass, images, buffers, frames, parameters, scissor);
+                    executedPasses++;
+                }
+                foreach (ShaderResource resource in graph.ReleasesAfter[index])
+                    Release(resource);
+            }
+
+            // Normalize the selected image into the renderer's linear-premultiplied RGBA target. All
+            // intermediate formats remain untouched, including scalar data attachments.
+            if (!direct)
+            {
+                Allocate(selected);
+                images.Add(-1, output);
+                copyLease!.Program.Execute(copy!, images, buffers, frames, parameters);
+            }
+            completed = true;
+            return new(leases.Count(lease => lease.IsCacheHit), executedPasses, peakBytes,
+                imageAllocations, bufferAllocations, reuses, scheduledPixels);
+        }
+        finally
+        {
+            // Submission establishes queue order before returning pooled targets or backend-shared images.
+            // Native resource disposal is deferred by VulkanContext until recorded work completes.
+            try
+            {
+                context.FlushCommands(waitForCompletion: false);
+            }
+            catch
+            {
+                // The discarded command buffer held transitions the images already recorded as done.
+                completed = false;
+                throw;
+            }
+            finally
+            {
+                // A failed execution may have left an image mid-way, so only a completed one is kept.
+                imagePool.Release(image =>
+                {
+                    if (completed && retainedImages is not null && !image.IsBorrowed)
+                        retainedImages.Return(image);
+                    else
+                        image.Dispose();
+                });
+                // A buffer goes back only behind this execution's submission; the pool hands it out once that completes.
+                ShaderGraphImagePool? keptBuffers = completed ? retainedImages : null;
+                bufferPool.Release(buffer =>
+                {
+                    if (keptBuffers is not null)
+                        keptBuffers.ReturnBuffer(buffer, IntermediateBufferUsage);
+                    else
+                        buffer.Dispose();
+                });
+                parameters?.Release(keptBuffers);
+                foreach (ProgramCacheLease<ShaderGraphPipeline> lease in leases)
+                    lease.Dispose();
+            }
+        }
+
+        void BindInput(ShaderImage image, ITexture2D texture)
+        {
+            VulkanTexture2D owned = context.RequireOwned<VulkanTexture2D>(texture, nameof(source));
+            if ((usages[image.Id] & ~owned.Usage) != 0)
+            {
+                usages[image.Id] |= ImageUsageFlags.TransferDstBit;
+                Allocate(image);
+                context.CopyTexture(texture, images[image.Id]);
+            }
+            else
+            {
+                var borrowed = new ShaderGraphImage(context, descriptions[image.Id], owned.Usage, owned);
+                storage.Add(image.Id, borrowed);
+                imagePool.Add(borrowed);
+            }
+        }
+
+        void Allocate(ShaderResource resource, bool attachment = false, bool createView = true)
+        {
+            if (resource is ShaderImage image)
+            {
+                ShaderImage root = image.Root;
+                // The passes render the selected image straight into the output.
+                if (direct && root == graph.Output.RenderingImage)
+                    return;
+                if (!storage.TryGetValue(root.Id, out ShaderGraphImage? owner))
+                {
+                    ImageDescription description = descriptions[root.Id];
+                    owner = imagePool.Take(i => i.Supports(description, usages[root.Id]));
+                    if (owner is not null)
+                        reuses++;
+                    else if ((owner = retainedImages?.Take(context, description, usages[root.Id])) is not null)
+                    {
+                        // The image's layouts can match what this execution needs, so no transition would order
+                        // it after the work that used it last; one barrier orders every retained image at once.
+                        if (!synchronizedRetained)
+                        {
+                            ShaderGraphPipeline.SynchronizeResources(context);
+                            synchronizedRetained = true;
+                        }
+                        imagePool.Add(owner);
+                        Admit(owner.AllocationSize, resource.Name);
+                        reuses++;
+                    }
+                    else
+                    {
+                        CheckBudget(EstimateImageBytes(description), resource.Name);
+                        owner = new ShaderGraphImage(context, description, usages[root.Id]);
+                        imagePool.Add(owner);
+                        Admit(owner.AllocationSize, resource.Name);
+                        imageAllocations++;
+                    }
+                    storage.Add(root.Id, owner);
+                }
+                if (createView) images[image.Id] = owner.GetView(image, attachment);
+            }
+            else if (resource is ShaderBuffer buffer && !buffers.ContainsKey(buffer.Id))
+            {
+                // Host writes cannot overwrite bytes still read by earlier queued commands. Reuse
+                // only when a later GPU pass initializes the new logical buffer's contents.
+                VulkanBuffer? allocated = buffer.InitialData.IsEmpty
+                    ? bufferPool.Take(b => b.Size == (ulong)buffer.ByteLength) : null;
+                if (allocated is not null)
+                    reuses++;
+                else if ((allocated = retainedImages?.TakeBuffer(context, (ulong)buffer.ByteLength, IntermediateBufferUsage)) is not null)
+                {
+                    // Every submission that used it has completed, so the host may write it and the device reuse it.
+                    bufferPool.Add(allocated);
+                    Admit(allocated.AllocationSize, buffer.Name);
+                    reuses++;
+                }
+                else
+                {
+                    CheckBudget(buffer.ByteLength, buffer.Name);
+                    allocated = (VulkanBuffer)context.CreateBuffer((ulong)buffer.ByteLength, IntermediateBufferUsage,
+                        MemoryProperty.HostVisible | MemoryProperty.HostCoherent);
+                    bufferPool.Add(allocated);
+                    Admit(allocated.AllocationSize, buffer.Name);
+                    bufferAllocations++;
+                }
+                buffers.Add(buffer.Id, allocated);
+                if (!buffer.InitialData.IsEmpty) allocated.Upload<byte>(buffer.InitialData.AsSpan());
+            }
+        }
+
+        // Counts a new allocation's actual size, which can exceed its estimate, against the active budget.
+        void Admit(ulong allocationSize, string name)
+        {
+            CheckBudget(checked((long)allocationSize), name);
+            liveBytes = checked(liveBytes + (long)allocationSize);
+            peakBytes = Math.Max(peakBytes, liveBytes);
+        }
+
+        void CheckBudget(long bytes, string name)
+        {
+            if (bytes > MaximumTransientBytes - liveBytes && (imagePool.HasAvailable || bufferPool.HasAvailable))
+            {
+                // Reclaim retired, incompatible allocations only under pressure. Submission completion
+                // is required before their deferred native releases actually reduce memory usage.
+                liveBytes -= imagePool.ReclaimAvailable(static image => image.AllocationSize);
+                liveBytes -= bufferPool.ReclaimAvailable(static buffer => buffer.AllocationSize);
+                context.FlushCommands(waitForCompletion: true);
+            }
+            if (bytes > MaximumTransientBytes - liveBytes)
+                throw new InvalidOperationException($"Shader graph resource '{name}' exceeds the {MaximumTransientBytes}-byte active allocation budget.");
+        }
+
+        void Release(ShaderResource resource)
+        {
+            images.Remove(resource.Id);
+            if (resource is ShaderImage { IsView: false, IsInput: false } image
+                && storage.Remove(image.Id, out ShaderGraphImage? owner)) imagePool.Return(owner);
+            if (buffers.Remove(resource.Id, out IBuffer? buffer))
+                bufferPool.Return((VulkanBuffer)buffer);
+        }
+    }
+
+    /// <summary>The allocations one execution owns. A returned allocation waits for a compatible request
+    /// until budget pressure reclaims it, or until <see cref="Release"/> hands every allocation on.</summary>
+    private sealed class TransientPool<T> where T : class, IDisposable
+    {
+        private readonly HashSet<T> _owned = [];
+        private readonly List<T> _available = [];
+
+        public bool HasAvailable => _available.Count != 0;
+
+        public void Add(T item) => _owned.Add(item);
+
+        public void Return(T item) => _available.Add(item);
+
+        public T? Take(Predicate<T> match)
+        {
+            int index = _available.FindIndex(match);
+            if (index < 0)
+                return null;
+            T item = _available[index];
+            _available.RemoveAt(index);
+            return item;
+        }
+
+        /// <summary>Disposes every returned allocation and gives the bytes they held.</summary>
+        public long ReclaimAvailable(Func<T, ulong> allocationSize)
+        {
+            long bytes = 0;
+            foreach (T item in _available)
+            {
+                item.Dispose();
+                _owned.Remove(item);
+                bytes += checked((long)allocationSize(item));
+            }
+            _available.Clear();
+            return bytes;
+        }
+
+        public void Release(Action<T> release)
+        {
+            foreach (T item in _owned)
+                release(item);
+        }
+    }
+}

@@ -347,3 +347,353 @@ public sealed class ShaderGraphDescription
             return new ShaderGraphRegions(this, source, density, gridOffset, region).Frames;
         }
 
+        long PeakBytes(float density)
+        {
+            Dictionary<int, ShaderImageFrame>? fitted = density == framesDensity ? frames : FramesAt(density);
+            var changes = new long[Passes.Length + 2];
+            foreach (ShaderResource resource in Resources)
+            {
+                if (resource is ShaderImage { IsInput: true } || _firstUses[resource.Id] == int.MaxValue || resource is ShaderImage { IsView: true }) continue;
+                long bytes;
+                if (resource is ShaderImage image)
+                {
+                    (ShaderImage raster, Rect bounds) = rasters[image.Id];
+                    PixelSize size = raster.IsInput ? inputSize
+                        : fitted?[raster.Id].PixelSize ?? PixelRect.FromRect(bounds, density * raster.ResolutionScale).Size;
+                    bytes = ShaderGraphExecutor.EstimateImageBytes(
+                        image.DescriptionFor(new(Math.Max(1, size.Width), Math.Max(1, size.Height))));
+                }
+                else bytes = ((ShaderBuffer)resource).ByteLength;
+                changes[_firstUses[resource.Id]] = checked(changes[_firstUses[resource.Id]] + bytes);
+                changes[LastUses[resource.Id] + 1] = checked(changes[LastUses[resource.Id] + 1] - bytes);
+            }
+            long peak = sourceBytes, live = sourceBytes;
+            foreach (long change in changes)
+            {
+                live = checked(live + change);
+                peak = Math.Max(peak, live);
+            }
+            return peak;
+        }
+    }
+
+    private string CreateIdentity(bool includeValues)
+    {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
+        writer.Write(Resources.Length);
+        writer.Write(SceneDepthImageId);
+        writer.Write(PreservesDepth);
+        foreach (ShaderResource resource in Resources)
+        {
+            writer.Write(resource is ShaderImage);
+            if (resource is ShaderImage image)
+            {
+                writer.Write((int)image.Format);
+                writer.Write((int)image.Kind);
+                writer.Write(image.ExternalIndex);
+                writer.Write(image.IsSceneDepth);
+                writer.Write(image.Root.Id);
+                writer.Write(image.BaseMipLevel);
+                writer.Write(image.BaseArrayLayer);
+                writer.Write(image.MipLevels);
+                writer.Write(image.ArrayLayers);
+                writer.Write(image.Depth);
+                writer.Write(image.Description.HasValue);
+                writer.Write(image.Like?.Id ?? -1);
+                writer.Write(image.RasterSource?.Id ?? -1);
+                writer.Write(image.ExplicitBounds.HasValue);
+                writer.Write(image.BoundsFromGroup);
+                writer.Write(image.BoundsTransforms.Length);
+                if (includeValues)
+                {
+                    WriteOrigin(image.BoundsOrigin);
+                    foreach (Matrix transform in image.BoundsTransforms)
+                        WriteMatrix(transform);
+                    Rect bounds = image.ExplicitBounds ?? default;
+                    writer.Write(bounds.X);
+                    writer.Write(bounds.Y);
+                    writer.Write(bounds.Width);
+                    writer.Write(bounds.Height);
+                    writer.Write(image.Padding);
+                    writer.Write(image.ResolutionScale);
+                }
+            }
+            else if (resource is ShaderBuffer buffer)
+            {
+                writer.Write(buffer.Stride);
+                if (includeValues)
+                {
+                    writer.Write(buffer.Count);
+                    writer.Write(buffer.InitialData.Length);
+                }
+            }
+        }
+        writer.Write(Passes.Length);
+        // Each distinct pipeline is written once; a pass names its entry by index.
+        var programs = new Dictionary<ShaderProgramIdentity, int>();
+        var programSources = new List<string>();
+        foreach (ShaderProgramIdentity? identity in PassIdentities)
+        {
+            if (identity is not null && programs.TryAdd(identity, programs.Count))
+                programSources.Add(identity.Source);
+        }
+        writer.Write(programSources.Count);
+        foreach (string source in programSources)
+            writer.Write(source);
+        for (int index = 0; index < Passes.Length; index++)
+        {
+            ShaderPassDescription pass = Passes[index];
+            writer.Write(pass.RuntimeConstants.Length);
+            foreach (ShaderRuntimeConstant constant in pass.RuntimeConstants)
+            {
+                writer.Write((int)constant.Kind);
+                writer.Write(constant.Offset);
+                writer.Write(constant.Image?.Id ?? -1);
+                if (includeValues && constant.Kind == ShaderRuntimeConstantKind.BoundsOrigin)
+                    WriteOrigin(constant.Origin);
+            }
+            writer.Write(pass.PartialRendering);
+            writer.Write(pass.PartialImages);
+            writer.Write(pass.InputRegions.Count);
+            foreach ((int binding, ShaderInputRegion region) in pass.InputRegions.OrderBy(p => p.Key))
+            {
+                writer.Write(binding);
+                if (includeValues)
+                {
+                    WriteMatrix(region.Transform);
+                    writer.Write(region.Padding);
+                }
+            }
+            writer.Write(pass.OriginInputRegions.Count);
+            foreach ((int binding, ShaderOriginInputRegion region) in pass.OriginInputRegions.OrderBy(p => p.Key))
+            {
+                writer.Write(binding);
+                writer.Write(region.Transforms.Length);
+                if (!includeValues) continue;
+                WriteOrigin(region.Origin);
+                foreach (Matrix transform in region.Transforms)
+                    WriteMatrix(transform);
+            }
+            writer.Write(pass.Transfer is not null);
+            if (pass.Transfer is { } transfer)
+            {
+                writer.Write((int)transfer.Kind);
+                writer.Write(transfer.Source?.Id ?? -1);
+                writer.Write(transfer.Destination.Id);
+                writer.Write((int)transfer.Filter);
+                if (includeValues)
+                {
+                    writer.Write(transfer.Color.X); writer.Write(transfer.Color.Y);
+                    writer.Write(transfer.Color.Z); writer.Write(transfer.Color.W);
+                    writer.Write(transfer.Depth); writer.Write(transfer.Value);
+                }
+                continue;
+            }
+            writer.Write(programs[PassIdentities[index]!]);
+            writer.Write(pass.DepthAttachment?.Image.Id ?? -1);
+            if (includeValues && pass.DepthAttachment is { } depth)
+            {
+                writer.Write(depth.ClearDepth);
+                writer.Write(depth.ClearStencil);
+            }
+            writer.Write(pass.WorkImage?.Id ?? -1);
+            writer.Write(pass.Draw.Indirect?.Buffer.Id ?? -1);
+            if (includeValues && pass.Draw.Indirect is { } indirect)
+            {
+                writer.Write(indirect.Offset); writer.Write(indirect.Count);
+                writer.Write(indirect.Stride); writer.Write(indirect.CommandSize);
+            }
+            foreach (ShaderPassBinding binding in pass.Bindings)
+            {
+                writer.Write(binding.Resource.Id);
+                writer.Write((int)binding.Access);
+                writer.Write(binding.Metadata);
+            }
+            foreach (ShaderColorAttachment attachment in pass.Attachments)
+                writer.Write(attachment.Image.Id);
+            writer.Write(pass.Draw.Vertices.Length);
+            foreach (ShaderVertexBuffer vertex in pass.Draw.Vertices)
+            {
+                writer.Write(vertex.Binding);
+                writer.Write(vertex.Buffer.Id);
+                if (includeValues)
+                    writer.Write(vertex.Offset);
+            }
+            writer.Write(pass.Draw.Indices is not null);
+            if (pass.Draw.Indices is { } indices)
+            {
+                writer.Write(indices.Buffer.Id);
+                writer.Write((int)indices.Format);
+                if (includeValues)
+                    writer.Write(indices.Offset);
+            }
+            if (includeValues)
+            {
+                writer.Write(pass.Constants.Length);
+                writer.Write(pass.Constants.AsSpan());
+                writer.Write(pass.Work.X);
+                writer.Write(pass.Work.Y);
+                writer.Write(pass.Work.Z);
+                writer.Write(pass.DispatchThreads);
+                writer.Write(pass.Draw.FirstElement);
+                writer.Write(pass.Draw.VertexOffset);
+                writer.Write(pass.Draw.FirstInstance);
+            }
+        }
+        writer.Write(Output.Image.Id);
+        writer.Write(Output.RenderingImage.Id);
+        if (includeValues) writer.Write((int)Output.Color);
+        writer.Flush();
+        return Convert.ToBase64String(stream.GetBuffer(), 0, checked((int)stream.Length));
+
+        void WriteMatrix(Matrix matrix)
+        {
+            writer.Write(matrix.M11); writer.Write(matrix.M12);
+            writer.Write(matrix.M21); writer.Write(matrix.M22);
+            writer.Write(matrix.M31); writer.Write(matrix.M32);
+        }
+
+        void WriteOrigin(RelativePoint origin)
+        {
+            writer.Write((int)origin.Unit);
+            writer.Write(origin.Point.X); writer.Write(origin.Point.Y);
+        }
+    }
+
+    internal static ShaderProgramIdentity GetPipelineIdentity(ShaderPassDescription pass)
+    {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
+        writer.Write("ShaderGraphPipeline/v4");
+        WritePipelineIdentity(writer, pass);
+        writer.Flush();
+        return ShaderProgramIdentity.CreateSpirv(Convert.ToBase64String(stream.GetBuffer(), 0, checked((int)stream.Length)));
+    }
+
+    private static void WritePipelineIdentity(BinaryWriter writer, ShaderPassDescription pass)
+    {
+        writer.Write(pass.DepthAttachment is not null);
+        if (pass.DepthAttachment is { } depth)
+        {
+            writer.Write((int)depth.Image.Format);
+            writer.Write((int)depth.Load);
+        }
+        writer.Write(pass.DepthStencil.TestEnabled);
+        writer.Write(pass.DepthStencil.WriteEnabled);
+        writer.Write((int)pass.DepthStencil.Compare);
+        writer.Write(pass.DepthStencil.StencilEnabled);
+        WriteStencil(pass.DepthStencil.Front);
+        WriteStencil(pass.DepthStencil.Back);
+        writer.Write((int)pass.CullMode);
+        writer.Write((int)pass.FrontFace);
+        writer.Write(pass.PatchControlPoints);
+        writer.Write((int)pass.Draw.Topology);
+        writer.Write(pass.Draw.Bindings.Length);
+        foreach (VertexBindingDescription binding in pass.Draw.Bindings)
+        {
+            writer.Write(binding.Binding);
+            writer.Write(binding.Stride);
+            writer.Write((int)binding.InputRate);
+        }
+        writer.Write(pass.Draw.Attributes.Length);
+        foreach (VertexAttributeDescription attribute in pass.Draw.Attributes)
+        {
+            writer.Write(attribute.Location);
+            writer.Write(attribute.Binding);
+            writer.Write((int)attribute.Format);
+            writer.Write(attribute.Offset);
+        }
+        writer.Write(pass.Program!.Stages.Count);
+        Span<byte> value = stackalloc byte[sizeof(ulong)];
+        foreach ((ShaderStage stage, ShaderSource source) in pass.Program.Stages.OrderBy(s => s.Key))
+        {
+            writer.Write((int)stage);
+            writer.Write((int)source.Language);
+            writer.Write(source.Text);
+            SpecializationConstant[] constants = pass.Program.SpecializationConstants
+                .Where(c => (c.Stages & stage) != 0).OrderBy(c => c.ConstantId).ToArray();
+            writer.Write(constants.Length);
+            foreach (SpecializationConstant constant in constants)
+            {
+                writer.Write(constant.ConstantId);
+                writer.Write(constant.SizeInBytes);
+                constant.CopyValueTo(value);
+                writer.Write(value[..constant.SizeInBytes]);
+            }
+        }
+        writer.Write(pass.Bindings.Length);
+        foreach (ShaderPassBinding binding in pass.Bindings)
+        {
+            writer.Write(binding.Binding);
+            writer.Write((int)binding.Type);
+            writer.Write((int)binding.Sampler.MinFilter);
+            writer.Write((int)binding.Sampler.MagFilter);
+            writer.Write((int)binding.Sampler.AddressU);
+            writer.Write((int)binding.Sampler.AddressV);
+            writer.Write((int)binding.Sampler.AddressW);
+            writer.Write((int)binding.Sampler.MipmapFilter);
+            writer.Write(binding.Sampler.MinLod);
+            writer.Write(binding.Sampler.MaxLod);
+            writer.Write((int?)binding.Sampler.Compare ?? -1);
+        }
+        writer.Write(pass.Attachments.Length);
+        foreach (ShaderColorAttachment attachment in pass.Attachments)
+        {
+            writer.Write((int)attachment.Image.Format);
+            writer.Write((int)attachment.Load);
+        }
+        writer.Write(pass.Blend.Enabled);
+        writer.Write((int)pass.Blend.SourceColor);
+        writer.Write((int)pass.Blend.DestinationColor);
+        writer.Write((int)pass.Blend.ColorOperation);
+        writer.Write((int)pass.Blend.SourceAlpha);
+        writer.Write((int)pass.Blend.DestinationAlpha);
+        writer.Write((int)pass.Blend.AlphaOperation);
+
+        void WriteStencil(StencilFaceState face)
+        {
+            writer.Write((int)face.Compare); writer.Write((int)face.Fail);
+            writer.Write((int)face.DepthFail); writer.Write((int)face.Pass);
+            writer.Write(face.CompareMask); writer.Write(face.WriteMask); writer.Write(face.Reference);
+        }
+    }
+}
+
+// Keep the already-copied immutable buffers by reference instead of serializing large payloads into a
+// second allocation and a UTF-16 cache key. Hashes only select buckets; equality compares every byte.
+internal sealed class ShaderGraphValueIdentity : IEquatable<ShaderGraphValueIdentity>
+{
+    private readonly string _metadata;
+    private readonly ImmutableArray<ImmutableArray<byte>> _buffers;
+    private readonly int _hash;
+
+    public ShaderGraphValueIdentity(string metadata, ImmutableArray<ImmutableArray<byte>> buffers)
+    {
+        _metadata = metadata;
+        _buffers = buffers;
+        var hash = new HashCode();
+        hash.Add(metadata);
+        foreach (ImmutableArray<byte> buffer in buffers)
+            hash.AddBytes(buffer.AsSpan());
+        _hash = hash.ToHashCode();
+    }
+
+    public bool Equals(ShaderGraphValueIdentity? other)
+    {
+        if (ReferenceEquals(this, other))
+            return true;
+        if (other is null || _hash != other._hash || _metadata != other._metadata || _buffers.Length != other._buffers.Length)
+            return false;
+        for (int i = 0; i < _buffers.Length; i++)
+        {
+            if (!_buffers[i].AsSpan().SequenceEqual(other._buffers[i].AsSpan()))
+                return false;
+        }
+        return true;
+    }
+
+    public override bool Equals(object? obj) => obj is ShaderGraphValueIdentity other && Equals(other);
+
+    public override int GetHashCode() => _hash;
+}

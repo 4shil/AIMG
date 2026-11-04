@@ -247,3 +247,252 @@ internal sealed unsafe class ShaderGraphPipeline : IDisposable
             uint primitive = pass.Draw.Topology switch
             {
                 PrimitiveTopology.PointList => 19,
+                PrimitiveTopology.LineList or PrimitiveTopology.LineStrip => 20,
+                PrimitiveTopology.LineListAdjacency or PrimitiveTopology.LineStripAdjacency => 21,
+                PrimitiveTopology.TriangleListAdjacency or PrimitiveTopology.TriangleStripAdjacency => 23,
+                _ => 22,
+            };
+            if (tessellation)
+            {
+                var evaluation = _interfaces[ShaderStage.TessellationEvaluation].ExecutionModes;
+                primitive = evaluation.ContainsKey(10) ? 19u : evaluation.ContainsKey(25) ? 20u : 22u;
+            }
+            if (!geometry.ExecutionModes.ContainsKey(primitive))
+                throw new ArgumentException($"Pass '{pass.Name}': geometry input primitive does not match the preceding stage or topology.");
+            if (geometry.ExecutionModes.GetValueOrDefault(0u, 1u) > _limits.MaxGeometryShaderInvocations
+                || geometry.ExecutionModes.GetValueOrDefault(26u) > _limits.MaxGeometryOutputVertices)
+                throw new NotSupportedException($"Pass '{pass.Name}' exceeds geometry invocation or output vertex limits.");
+        }
+        else if (pass.Draw.Topology is PrimitiveTopology.LineListAdjacency or PrimitiveTopology.LineStripAdjacency
+                 or PrimitiveTopology.TriangleListAdjacency or PrimitiveTopology.TriangleStripAdjacency)
+            throw new ArgumentException($"Pass '{pass.Name}': adjacency topology requires a geometry stage.");
+    }
+
+    private void ValidateDrawArguments(ShaderPassDescription pass)
+    {
+        ShaderDrawDescription draw = pass.Draw;
+        draw.Validate(pass.Name, pass.Work.X, pass.Work.Y);
+        if (draw.Indirect is { } indirect
+            && (indirect.Count > _limits.MaxDrawIndirectCount || indirect.Count > 1 && !_context.EnabledFeatures.MultiDrawIndirect))
+            throw new NotSupportedException($"Pass '{pass.Name}' exceeds the enabled indirect draw count limit.");
+        foreach (ShaderVertexBuffer vertex in draw.Vertices)
+            if (vertex.Binding >= _limits.MaxVertexInputBindings)
+                throw new NotSupportedException($"Pass '{pass.Name}' exceeds vertex binding or stride limits.");
+    }
+
+    private void ValidateDraw(ShaderPassDescription pass)
+    {
+        ShaderDrawDescription draw = pass.Draw;
+        ValidateDrawArguments(pass);
+        if (draw.Topology == PrimitiveTopology.TriangleFan && !_context.SupportsTriangleFans)
+            throw new NotSupportedException($"Pass '{pass.Name}': this device does not support triangle fans.");
+        if (draw.Bindings.Length > _limits.MaxVertexInputBindings
+            || draw.Bindings.Any(b => b.Binding >= _limits.MaxVertexInputBindings || b.Stride > _limits.MaxVertexInputBindingStride))
+            throw new NotSupportedException($"Pass '{pass.Name}' exceeds vertex binding or stride limits.");
+        if (draw.Attributes.Length > _limits.MaxVertexInputAttributes
+            || draw.Attributes.Any(a => a.Location >= _limits.MaxVertexInputAttributes || a.Offset > _limits.MaxVertexInputAttributeOffset))
+            throw new NotSupportedException($"Pass '{pass.Name}' exceeds vertex attribute location or offset limits.");
+        uint alignment = _context.VertexStrideAlignment;
+        if (alignment > 0 && draw.Bindings.Any(b => b.Stride < alignment || b.Stride % alignment != 0))
+            throw new NotSupportedException($"Pass '{pass.Name}': this device requires vertex strides in positive multiples of {alignment} bytes.");
+        foreach (VertexAttributeDescription attribute in draw.Attributes)
+        {
+            _context.Vk.GetPhysicalDeviceFormatProperties(_context.PhysicalDevice,
+                VulkanFlagConverter.ToVulkan(attribute.Format), out FormatProperties properties);
+            if ((properties.BufferFeatures & FormatFeatureFlags.VertexBufferBit) == 0)
+                throw new NotSupportedException($"Pass '{pass.Name}': format {attribute.Format} does not support vertex input.");
+            if (!_context.SupportsVertexAttributeBeyondStride
+                && (ulong)attribute.Offset + (uint)ShaderDrawDescription.AttributeSize(attribute.Format)
+                    > draw.Bindings.First(b => b.Binding == attribute.Binding).Stride)
+                throw new NotSupportedException($"Pass '{pass.Name}': this device requires vertex attributes to fit within the binding stride.");
+        }
+    }
+
+    private void ValidateFormat(TextureFormat format, FormatFeatureFlags required, string pass)
+    {
+        if (!SupportsOptimalTiling(_context, format, required))
+            throw new NotSupportedException($"Pass '{pass}': format {format} does not support {required}.");
+    }
+
+    /// <summary>Whether optimally tiled images of <paramref name="format"/> have every <paramref name="required"/> feature.</summary>
+    internal static bool SupportsOptimalTiling(VulkanContext context, TextureFormat format, FormatFeatureFlags required)
+    {
+        context.Vk.GetPhysicalDeviceFormatProperties(context.PhysicalDevice, format.ToVulkanFormat(), out FormatProperties properties);
+        return (properties.OptimalTilingFeatures & required) == required;
+    }
+
+    private (uint X, uint Y, uint Z) ResolveGroups(ShaderPassDescription pass, (int X, int Y, int Z) work)
+    {
+        var size = _interfaces[ShaderStage.Compute].LocalSize;
+        return pass.DispatchThreads
+            ? (RoundUp(work.X, size.X), RoundUp(work.Y, size.Y), RoundUp(work.Z, size.Z))
+            : ((uint)work.X, (uint)work.Y, (uint)work.Z);
+
+        static uint RoundUp(int value, uint divisor) => checked((uint)(((ulong)value + divisor - 1) / divisor));
+    }
+
+    /// <remarks>The caller validates <paramref name="pass"/> first, with <see cref="ValidateArguments"/> when the
+    /// pipeline came from the cache: runtime parameter sizes and buffer ranges are deliberately absent from the
+    /// pipeline key, so a cached pipeline has only checked the pass it was created for.
+    /// <paramref name="parameters"/> holds the frames of the images the pass binds as metadata.</remarks>
+    public void Execute(ShaderPassDescription pass, IReadOnlyDictionary<int, ITexture2D> images,
+        IReadOnlyDictionary<int, IBuffer> buffers, IReadOnlyDictionary<int, ShaderImageFrame> frames,
+        ShaderGraphParameters? parameters, Beutl.Media.PixelRect? scissor = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        using VulkanDescriptorSetRecycler.Lease lease = _descriptorSets!.Rent();
+        VulkanDescriptorSet descriptors = lease.Set;
+        // One image can be bound both as a sampler and as storage. Every descriptor for it must
+        // name the same layout for the entire pass; transitioning in binding order would invalidate
+        // whichever descriptor was written first.
+        var layouts = new Dictionary<int, ImageLayout>();
+        foreach (var group in pass.Bindings.Where(b => !b.Metadata && b.Resource is ShaderImage)
+                     .GroupBy(b => ((ShaderImage)b.Resource).Root.Id))
+        {
+            ImageLayout layout = group.Any(b => b.Type == DescriptorType.StorageImage)
+                ? ImageLayout.General : ImageLayout.ShaderReadOnlyOptimal;
+            foreach (ShaderPassBinding binding in group)
+            {
+                VulkanTexture2D image = _context.RequireOwned<VulkanTexture2D>(images[binding.Resource.Id], nameof(images));
+                if ((binding.Access & ResourceAccess.Write) != 0) image.MarkContentsUnknown();
+                image.TransitionTo(layout);
+                layouts[binding.Resource.Id] = layout;
+            }
+        }
+        foreach (ShaderPassBinding binding in pass.Bindings)
+        {
+            switch (binding.Type)
+            {
+                case DescriptorType.CombinedImageSampler:
+                    descriptors.UpdateTexture(binding.Binding, images[binding.Resource.Id],
+                        _samplers[binding.Binding], layouts[binding.Resource.Id]);
+                    break;
+                case DescriptorType.StorageImage:
+                    descriptors.UpdateStorageImage(binding.Binding, images[binding.Resource.Id]);
+                    break;
+                case DescriptorType.StorageBuffer:
+                    descriptors.UpdateStorageBuffer(binding.Binding, buffers[binding.Resource.Id]);
+                    break;
+                case DescriptorType.UniformBuffer:
+                    if (binding.Metadata)
+                    {
+                        ShaderGraphParameters metadata = parameters
+                            ?? throw new InvalidOperationException($"Pass '{pass.Name}' binds image metadata without parameters.");
+                        descriptors.UpdateBuffer(binding.Binding, metadata.Buffer, metadata.OffsetOf(binding.Resource.Id),
+                            ShaderImageFrame.ParameterSize);
+                    }
+                    else
+                        descriptors.UpdateBuffer(binding.Binding, buffers[binding.Resource.Id]);
+                    break;
+            }
+        }
+        SynchronizeResources(_context);
+        if (_compute is { } compute)
+        {
+            CommandBuffer command = _context.GetRecordingCommandBuffer();
+            _context.Vk.CmdBindPipeline(command, PipelineBindPoint.Compute, compute.Handle);
+            DescriptorSet set = descriptors.Handle;
+            _context.Vk.CmdBindDescriptorSets(command, PipelineBindPoint.Compute, compute.Layout, 0, 1, &set, 0, null);
+            if (!pass.Constants.IsEmpty)
+            {
+                Span<byte> constants = stackalloc byte[pass.Constants.Length];
+                WriteConstants(constants, pass, frames);
+                fixed (byte* bytes = constants)
+                    _context.Vk.CmdPushConstants(command, compute.Layout, ShaderStageFlags.ComputeBit, 0, (uint)constants.Length, bytes);
+            }
+            if (pass.Draw.Indirect is { } indirect)
+                _context.Vk.CmdDispatchIndirect(command,
+                    _context.RequireOwned<VulkanBuffer>(buffers[indirect.Buffer.Id], nameof(buffers)).Handle, (ulong)indirect.Offset);
+            else
+            {
+                (int X, int Y, int Z) work = pass.Work;
+                if (pass.WorkImage is { } workImage)
+                {
+                    PixelSize pixels = frames[workImage.Id].PixelSize;
+                    work = (pixels.Width, pixels.Height, Math.Max(workImage.Depth, workImage.ArrayLayers));
+                }
+                (uint x, uint y, uint z) = ResolveGroups(pass, work);
+                ThrowIfTooManyGroups(pass, x, y, z);
+                _context.Vk.CmdDispatch(command, x, y, z);
+            }
+        }
+        else
+        {
+            ITexture2D[] targets = pass.Attachments.Select(a => images[a.Image.Id]).ToArray();
+            if (targets.Any(t => t.Width != targets[0].Width || t.Height != targets[0].Height))
+                throw new InvalidOperationException($"Pass '{pass.Name}' requires matching attachment dimensions.");
+            ITexture2D? depthTarget = pass.DepthAttachment is { } depth ? images[depth.Image.Id] : null;
+            using IFramebuffer3D framebuffer = _context.CreateFramebuffer3D(_renderPass!, targets, depthTarget);
+            _renderPass!.Begin(framebuffer, new Color[targets.Length], pass.DepthAttachment?.ClearDepth ?? 1,
+                pass.DepthAttachment?.ClearStencil ?? 0);
+            try
+            {
+                _renderPass.BindPipeline(_graphics!);
+                _renderPass.BindDescriptorSet(_graphics!, descriptors);
+                if (scissor is { } area)
+                    _renderPass.SetScissor(area);
+                if (!pass.Constants.IsEmpty)
+                {
+                    Span<byte> constants = stackalloc byte[pass.Constants.Length];
+                    WriteConstants(constants, pass, frames);
+                    _renderPass.SetPushConstants(constants);
+                }
+                foreach (ShaderVertexBuffer vertex in pass.Draw.Vertices)
+                    _renderPass.BindVertexBuffer((uint)vertex.Binding, buffers[vertex.Buffer.Id], (ulong)vertex.Offset);
+                if (pass.Draw.Indices is { } indices)
+                {
+                    _renderPass.BindIndexBuffer(buffers[indices.Buffer.Id],
+                        indices.Format == IndexFormat.UInt16 ? IndexType.Uint16 : IndexType.Uint32, (ulong)indices.Offset);
+                }
+                if (pass.Draw.Indirect is { } indirect)
+                    _renderPass.DrawIndirect(buffers[indirect.Buffer.Id], (ulong)indirect.Offset, (uint)indirect.Count,
+                        (uint)indirect.Stride, pass.Draw.Indices is not null);
+                else if (pass.Draw.Indices is not null)
+                {
+                    _renderPass.DrawIndexed((uint)pass.Work.X, (uint)pass.Work.Y, (uint)pass.Draw.FirstElement,
+                        pass.Draw.VertexOffset, (uint)pass.Draw.FirstInstance);
+                }
+                else
+                    _renderPass.Draw((uint)pass.Work.X, (uint)pass.Work.Y,
+                        (uint)pass.Draw.FirstElement, (uint)pass.Draw.FirstInstance);
+            }
+            finally
+            {
+                _renderPass.End();
+            }
+        }
+    }
+
+    private static void WriteConstants(Span<byte> constants, ShaderPassDescription pass, IReadOnlyDictionary<int, ShaderImageFrame> frames)
+    {
+        pass.Constants.AsSpan().CopyTo(constants);
+        foreach (ShaderRuntimeConstant constant in pass.RuntimeConstants)
+            constant.Write(constants, frames);
+    }
+
+    internal static void SynchronizeResources(VulkanContext context)
+    {
+        context.ThrowIfRenderPassActive();
+        var barrier = new MemoryBarrier
+        {
+            SType = StructureType.MemoryBarrier,
+            SrcAccessMask = AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit,
+            DstAccessMask = AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit,
+        };
+        context.Vk.CmdPipelineBarrier(context.GetRecordingCommandBuffer(), PipelineStageFlags.AllCommandsBit,
+            PipelineStageFlags.AllCommandsBit, 0, 1, &barrier, 0, null, 0, null);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        _descriptorSets?.Dispose();
+        _graphics?.Dispose();
+        _compute?.Dispose();
+        _renderPass?.Dispose();
+        foreach (VulkanSampler sampler in _samplers.Values)
+            sampler.Dispose();
+    }
+}
