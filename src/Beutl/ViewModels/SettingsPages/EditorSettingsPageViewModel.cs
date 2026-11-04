@@ -549,3 +549,555 @@ public sealed class EditorSettingsPageViewModel : IDisposable
 
         RefreshSharedMediaFolders();
     }
+
+    // Test seams: replace listing hosted repositories and cloning a folder, so settings tests need no server and no Git.
+    internal Func<CancellationToken, AuthenticatedUser, Task<IReadOnlyList<GitRepositorySummary>>>?
+        ListHostedMediaFoldersForTesting
+    { get; set; }
+
+    internal Func<string, string, string, BeutlApiApplication?, CancellationToken, Task<SharedMediaCloneResult>>?
+        CloneHostedMediaFolderForTesting
+    { get; set; }
+
+    public ReactiveProperty<bool> AutoAdjustSceneDuration { get; }
+
+    public ReactiveProperty<bool> SwapTimelineScrollDirection { get; }
+
+    public ReactiveProperty<bool> SeekOnTimelineClick { get; }
+
+    public ReactiveProperty<int> TimelineAutoScrollMode { get; }
+
+    public ReactiveProperty<int> TimeDisplayFormat { get; }
+
+    public ReactiveProperty<bool> ClampResizeToOriginalLength { get; }
+
+    public ReactiveProperty<bool> ShowTimelineThumbnailsByDefault { get; }
+
+    public ReactiveProperty<int> TimelineLayerSize { get; }
+
+    public ReactiveProperty<bool> EnablePointerLockInProperty { get; }
+
+    public ReactiveProperty<string> DefaultProjectDirectory { get; }
+
+    /// <summary>Gets whether the settings name a folder for new projects that is not there, or not a full path.</summary>
+    public ReadOnlyReactivePropertySlim<bool> IsDefaultProjectDirectoryMissing { get; }
+
+    public ReactiveProperty<bool> AutoUnloadIdleProject { get; }
+
+    public ReactiveProperty<int> IdleUnloadTimeoutMinutes { get; }
+
+    public ObservableCollection<SharedMediaFolderRowViewModel> SharedMediaFolderRows { get; } = [];
+
+    public ObservableCollection<HostedMediaFolderRowViewModel> HostedMediaFolderRows { get; } = [];
+
+    public ReactivePropertySlim<HostedListState> HostedListState { get; } = new(new HostedListStateType.Idle());
+
+    public ReactivePropertySlim<bool> IsHostedListLoadingRowVisible { get; } = new(false);
+
+    public ReactivePropertySlim<bool> IsHostedListFailed { get; } = new(false);
+
+    public ReactivePropertySlim<string?> HostedListFailureMessage { get; } = new(null);
+
+    internal string DownloadDefaultRoot
+        => _sharedMediaFolderService?.Current.DefaultRoot ?? _config.CreateSharedMediaFolders().DefaultRoot;
+
+    public string AddSharedMediaFolder(string folderPath)
+        => SharedMediaFolderNaming.Add(_config.SharedMediaFolders, folderPath);
+
+    public void SetSharedMediaFolderLocation(string name, string folderPath)
+        => SharedMediaFolderNaming.SetLocation(_config.SharedMediaFolders, name, folderPath);
+
+    public void RemoveSharedMediaFolder(string name)
+        => _config.SharedMediaFolders.Remove(name);
+
+    // The page asks when it is attached, and signing in asks again: the list changes with the account.
+    public void LoadHostedMediaFolders()
+    {
+        _ = LoadHostedMediaFoldersAsync();
+    }
+
+    public async Task LoadHostedMediaFoldersAsync()
+    {
+        if (_disposed)
+            return;
+        CancelHostedListRequest();
+        CancelLoadingRowDelay();
+        var cancellation = new CancellationTokenSource();
+        // Read once: canceling a request also disposes its source.
+        CancellationToken token = cancellation.Token;
+        _hostedListCancellation = cancellation;
+        int version = ++_hostedLoadVersion;
+        SetHostedListState(new HostedListStateType.Loading());
+        StartLoadingRowDelay(version);
+        HostedMediaFolderListResult result;
+        try
+        {
+            result = await LoadHostedMediaFoldersAsync(token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return;
+        }
+
+        // A list that arrives after its request was canceled or replaced, as by signing out, stays away.
+        if (_disposed || token.IsCancellationRequested || version != _hostedLoadVersion)
+            return;
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            ApplyHostedMediaFolderList(result, cancellation);
+        }
+        else
+        {
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (_disposed || token.IsCancellationRequested || version != _hostedLoadVersion)
+                    return;
+                ApplyHostedMediaFolderList(result, cancellation);
+            });
+        }
+    }
+
+    public async Task<HostedMediaFolderListResult> LoadHostedMediaFoldersAsync(CancellationToken cancellationToken)
+    {
+        if (_api is not { } api || api.AuthenticatedUser.Value is not { } owner)
+            return new HostedMediaFolderListResult.SignedOut();
+
+        IReadOnlyList<GitRepositorySummary> repositories;
+        try
+        {
+            repositories = ListHostedMediaFoldersForTesting is { } list
+                ? await list(cancellationToken, owner)
+                : await api.GetResource<HostedGitRepositoryService>().ListAsync(cancellationToken, owner);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (HostedGitApiException ex)
+        {
+            return new HostedMediaFolderListResult.Failed(ex.Message);
+        }
+        catch (Exception)
+        {
+            return new HostedMediaFolderListResult.Failed(Strings.HostedGit_RequestFailed);
+        }
+
+        SharedMediaFolders folders = _sharedMediaFolderService?.Current ?? _config.CreateSharedMediaFolders();
+        // Only a folder still on disk holds its repository: the remotes are learned in the background and can outlive a
+        // folder deleted since.
+        var remoteIds = new HashSet<Guid>();
+        foreach ((string name, string remote) in folders.Remotes)
+        {
+            if (HostedGitRemoteUrl.TryGetRepositoryId(remote, out Guid id) && Directory.Exists(folders.GetLocation(name)))
+                remoteIds.Add(id);
+        }
+
+        var candidates = new List<GitRepositorySummary>();
+        foreach (GitRepositorySummary repository in repositories)
+        {
+            if (!SharedMediaHostedRepositories.IsMedia(repository)
+                || !SharedMediaFolders.IsValidName(repository.Name)
+                || (Guid.TryParseExact(repository.Id, "D", out Guid repositoryId)
+                    && remoteIds.Contains(repositoryId))
+                || IsOccupied(folders.GetLocation(repository.Name)))
+            {
+                continue;
+            }
+
+            candidates.Add(repository);
+        }
+
+        candidates.Sort(static (left, right) =>
+            StringComparer.OrdinalIgnoreCase.Compare(left.Name, right.Name));
+        return new HostedMediaFolderListResult.Loaded(candidates);
+    }
+
+    // An empty folder can still take a download, as the cloner fills it; anything else at the location cannot.
+    private static bool IsOccupied(string location)
+    {
+        try
+        {
+            return File.Exists(location)
+                || (Directory.Exists(location) && Directory.EnumerateFileSystemEntries(location).Any());
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    internal IReadOnlyList<string> GetDownloadDestinations(SharedMediaRowViewModel row)
+        => _sharedMediaFolderService?.GetDownloadDestinations(row.Name) ?? [];
+
+    internal Task<string> ResolvePickedDestinationAsync(
+        SharedMediaRowViewModel row, string pickedFolder, CancellationToken cancellationToken = default)
+    {
+        if (_sharedMediaFolderService is not { } service || row.Repository is not { } repository
+            || string.IsNullOrEmpty(repository.Url))
+        {
+            return Task.FromResult(pickedFolder);
+        }
+
+        return service.ResolvePickedDestinationAsync(row.Name, repository.Url, pickedFolder, cancellationToken);
+    }
+
+    public async Task DownloadAsync(SharedMediaRowViewModel row, string destination)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        if (_sharedMediaFolderService is not { } service || row.Repository is not { } repository)
+            return;
+
+        SharedMediaCloneResult result;
+        try
+        {
+            if (CloneHostedMediaFolderForTesting is { } clone)
+            {
+                result = await service.CloneWithOverrideAsync(
+                    row.Name,
+                    repository.Url,
+                    destination,
+                    _api,
+                    (name, remote, destinationFolder, _, api, cancellationToken) =>
+                        clone(name, remote, destinationFolder, api, cancellationToken),
+                    CancellationToken.None);
+            }
+            else
+            {
+                result = await service.CloneAsync(
+                    row.Name, repository.Url, destination, _api, CancellationToken.None);
+            }
+        }
+        catch (Exception ex)
+        {
+            _notifications?.ShowError(
+                Strings.SharedMediaFolder,
+                string.Format(SettingsStrings.SharedMediaFolder_CloneFailed, row.Name, ex.Message));
+            return;
+        }
+
+        switch (result)
+        {
+            case SharedMediaCloneResult.Cloned cloned:
+                _notifications?.ShowSuccess(
+                    Strings.SharedMediaFolder,
+                    string.Format(SettingsStrings.SharedMediaFolder_Cloned, row.Name, cloned.Location));
+                break;
+            case SharedMediaCloneResult.FoundExisting found:
+                _notifications?.ShowInformation(
+                    Strings.SharedMediaFolder,
+                    string.Format(SettingsStrings.SharedMediaFolder_FoundExisting, row.Name, found.Location));
+                break;
+            case SharedMediaCloneResult.Failed failed:
+                _notifications?.ShowError(
+                    Strings.SharedMediaFolder,
+                    string.Format(SettingsStrings.SharedMediaFolder_CloneFailed, row.Name, failed.Reason));
+                break;
+            case SharedMediaCloneResult.SignInRequired:
+                _notifications?.ShowError(
+                    Strings.SharedMediaFolder,
+                    SettingsStrings.SharedMediaFolder_CloneSignIn);
+                break;
+            case SharedMediaCloneResult.Canceled:
+                break;
+        }
+    }
+
+    public void CancelDownload(SharedMediaRowViewModel row)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        _sharedMediaFolderService?.FindDownload(row.Name)?.Cancel();
+    }
+
+    public async Task PublishSharedMediaFolderAsync(SharedMediaFolderRowViewModel row)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        if (_sharedMediaFolderService is not { } service
+            || _notifications is not { } notifications
+            || !_publishingFolders.Add(row.Name))
+            return;
+
+        try
+        {
+            notifications.ShowInformation(
+                Strings.SharedMediaFolder,
+                string.Format(SettingsStrings.SharedMediaFolder_Publishing, row.Name));
+            SharedMediaPublishResult result = await service.PublishAsync(
+                row.Name,
+                _api,
+                _requestIdentity,
+                progress: null,
+                CancellationToken.None);
+            switch (result)
+            {
+                case SharedMediaPublishResult.Published published:
+                    notifications.ShowSuccess(
+                        Strings.SharedMediaFolder,
+                        string.Format(SettingsStrings.SharedMediaFolder_Published, row.Name, published.Remote));
+                    break;
+                case SharedMediaPublishResult.SignInRequired:
+                    notifications.ShowError(
+                        Strings.SharedMediaFolder,
+                        string.Format(SettingsStrings.SharedMediaFolder_PublishSignIn, row.Name));
+                    break;
+                case SharedMediaPublishResult.InsideAnotherRepository:
+                    notifications.ShowWarning(
+                        Strings.SharedMediaFolder,
+                        string.Format(SettingsStrings.SharedMediaFolder_PublishInsideRepository, row.Name));
+                    break;
+                case SharedMediaPublishResult.AlreadyHasRemote alreadyHasRemote:
+                    notifications.ShowWarning(
+                        Strings.SharedMediaFolder,
+                        string.Format(
+                            SettingsStrings.SharedMediaFolder_PublishAlreadyHasRemote,
+                            row.Name,
+                            alreadyHasRemote.Remote));
+                    break;
+                case SharedMediaPublishResult.Failed failed:
+                    notifications.ShowError(
+                        Strings.SharedMediaFolder,
+                        string.Format(SettingsStrings.SharedMediaFolder_PublishFailed, row.Name, failed.Reason));
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            notifications.ShowError(
+                Strings.SharedMediaFolder,
+                string.Format(SettingsStrings.SharedMediaFolder_PublishFailed, row.Name, ex.Message));
+        }
+        finally
+        {
+            _publishingFolders.Remove(row.Name);
+        }
+    }
+
+    private void ApplyHostedMediaFolderList(
+        HostedMediaFolderListResult result, CancellationTokenSource cancellation)
+    {
+        if (ReferenceEquals(_hostedListCancellation, cancellation))
+        {
+            _hostedListCancellation = null;
+            cancellation.Dispose();
+        }
+
+        CancelLoadingRowDelay();
+        switch (result)
+        {
+            case HostedMediaFolderListResult.Loaded loaded:
+                _listedHostedRepositories = loaded.Candidates;
+                SetHostedListState(new HostedListStateType.Idle());
+                break;
+            case HostedMediaFolderListResult.Failed failed:
+                _listedHostedRepositories = [];
+                SetHostedListState(new HostedListStateType.Failed(failed.Message));
+                break;
+            case HostedMediaFolderListResult.SignedOut:
+                _listedHostedRepositories = [];
+                SetHostedListState(new HostedListStateType.Idle());
+                break;
+        }
+
+        RefreshSharedMediaFolders();
+    }
+
+    private void SetHostedListState(HostedListState state)
+    {
+        HostedListState.Value = state;
+        IsHostedListFailed.Value = state is HostedListStateType.Failed;
+        HostedListFailureMessage.Value = state is HostedListStateType.Failed failed ? failed.Message : null;
+        IsHostedListLoadingRowVisible.Value = false;
+        if (state is not HostedListStateType.Loading)
+            CancelLoadingRowDelay();
+    }
+
+    private void StartLoadingRowDelay(int version)
+    {
+        CancelLoadingRowDelay();
+        var cancellation = new CancellationTokenSource();
+        _loadingRowDelayCancellation = cancellation;
+        _ = ShowLoadingRowAfterDelayAsync(version, cancellation.Token);
+    }
+
+    private void CancelLoadingRowDelay()
+    {
+        CancellationTokenSource? cancellation = _loadingRowDelayCancellation;
+        _loadingRowDelayCancellation = null;
+        if (cancellation is null)
+            return;
+        cancellation.Cancel();
+        cancellation.Dispose();
+    }
+
+    private async Task ShowLoadingRowAfterDelayAsync(int version, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            if (_disposed
+                || cancellationToken.IsCancellationRequested
+                || version != _hostedLoadVersion
+                || HostedListState.Value is not HostedListStateType.Loading)
+            {
+                return;
+            }
+
+            IsHostedListLoadingRowVisible.Value = true;
+        });
+    }
+
+    private void CancelHostedListRequest()
+    {
+        CancellationTokenSource? cancellation = _hostedListCancellation;
+        _hostedListCancellation = null;
+        if (cancellation is null)
+            return;
+        cancellation.Cancel();
+        cancellation.Dispose();
+    }
+
+    private void OnAuthenticatedUserChanged(AuthenticatedUser? user)
+    {
+        if (!_authenticatedUserSubscriptionInitialized)
+        {
+            _authenticatedUserSubscriptionInitialized = true;
+            _authenticatedUser = user;
+            return;
+        }
+
+        if (ReferenceEquals(_authenticatedUser, user))
+            return;
+        _authenticatedUser = user;
+        Dispatcher.UIThread.Post(() => ApplyAuthenticatedUserChange(user));
+    }
+
+    private void ApplyAuthenticatedUserChange(AuthenticatedUser? user)
+    {
+        if (_disposed)
+            return;
+        if (user is not null)
+        {
+            LoadHostedMediaFolders();
+            return;
+        }
+
+        _hostedLoadVersion++;
+        CancelHostedListRequest();
+        CancelLoadingRowDelay();
+        _listedHostedRepositories = [];
+        SetHostedListState(new HostedListStateType.Idle());
+        RefreshSharedMediaFolders();
+    }
+
+    private void OnSharedMediaFoldersChanged(object? sender, NotifyCollectionChangedEventArgs e)
+        => RefreshSharedMediaFolders();
+
+    private void OnSharedMediaFolderServiceChanged(object? sender, SharedMediaFoldersChangedEventArgs e)
+    {
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            Dispatcher.UIThread.Post(() => OnSharedMediaFolderServiceChanged(sender, e));
+            return;
+        }
+
+        if (!_disposed)
+            RefreshSharedMediaFolders();
+    }
+
+    private void OnDownloadsChanged(object? sender, EventArgs e)
+    {
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            Dispatcher.UIThread.Post(() => OnDownloadsChanged(sender, e));
+            return;
+        }
+
+        if (!_disposed)
+            RefreshSharedMediaFolders();
+    }
+
+    private void RefreshSharedMediaFolders()
+    {
+        if (_disposed)
+            return;
+        foreach (SharedMediaFolderRowViewModel row in SharedMediaFolderRows)
+            row.Dispose();
+        SharedMediaFolderRows.Clear();
+        foreach (HostedMediaFolderRowViewModel row in HostedMediaFolderRows)
+            row.Dispose();
+        HostedMediaFolderRows.Clear();
+
+        IReadOnlyList<GitRepositorySummary> listed = _listedHostedRepositories;
+        var byName = new Dictionary<string, GitRepositorySummary>(StringComparer.Ordinal);
+        foreach (GitRepositorySummary repository in listed)
+            byName.TryAdd(repository.Name, repository);
+
+        var shown = new HashSet<string>(StringComparer.Ordinal);
+        foreach ((string name, string location) in _config.SharedMediaFolders)
+        {
+            string? remote = _sharedMediaFolderService?.Current.GetRemote(name);
+            bool needsPublish = _sharedMediaFolderService?.Current.UnpublishedHostedFolders.Contains(name) == true;
+            GitRepositorySummary? repository = !Directory.Exists(location)
+                && byName.TryGetValue(name, out GitRepositorySummary? match)
+                    ? match
+                    : null;
+            SharedMediaFolderRows.Add(new SharedMediaFolderRowViewModel(
+                name, location, remote, repository, _sharedMediaFolderService, needsPublish));
+            shown.Add(name);
+        }
+
+        foreach (GitRepositorySummary repository in listed)
+        {
+            if (!shown.Add(repository.Name))
+                continue;
+            HostedMediaFolderRows.Add(new HostedMediaFolderRowViewModel(repository, _sharedMediaFolderService));
+        }
+
+        // Every running download keeps a row, and with it Cancel: one from Missing Media or the notice can be for a
+        // folder this list does not hold, and the list empties when signing out or failing to load.
+        if (_sharedMediaFolderService is { } service)
+        {
+            foreach (SharedMediaDownload download in service.Downloads
+                         .OrderBy(static download => download.Name, StringComparer.OrdinalIgnoreCase))
+            {
+                if (shown.Add(download.Name))
+                    HostedMediaFolderRows.Add(new HostedMediaFolderRowViewModel(download.Name, service));
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _authenticatedUserSubscription?.Dispose();
+        CancelHostedListRequest();
+        CancelLoadingRowDelay();
+        if (_sharedMediaFolderService is not null)
+        {
+            _sharedMediaFolderService.Changed -= OnSharedMediaFolderServiceChanged;
+            _sharedMediaFolderService.DownloadsChanged -= OnDownloadsChanged;
+        }
+        else
+        {
+            _config.SharedMediaFolders.CollectionChanged -= OnSharedMediaFoldersChanged;
+        }
+
+        foreach (SharedMediaFolderRowViewModel row in SharedMediaFolderRows)
+            row.Dispose();
+        foreach (HostedMediaFolderRowViewModel row in HostedMediaFolderRows)
+            row.Dispose();
+        HostedListState.Dispose();
+        IsHostedListLoadingRowVisible.Dispose();
+        IsHostedListFailed.Dispose();
+        HostedListFailureMessage.Dispose();
+        _disposables.Dispose();
+    }
+}

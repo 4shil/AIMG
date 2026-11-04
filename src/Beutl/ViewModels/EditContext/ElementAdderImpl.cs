@@ -338,3 +338,344 @@ internal sealed partial class ElementAdderImpl : IElementAdder, IAsyncDisposable
             : RandomFileNameGenerator.GenerateUri(
                 UnsavedSceneStorage.GetElementDirectory(scene.Id.Value),
                 EditorConstants.ElementFileExtension);
+    }
+
+    private ElementAddResult CommitBatch(
+        Scene scene,
+        Guid sceneId,
+        List<ElementCreationPlan> plans,
+        List<ElementAddItemResult> itemResults,
+        List<ImmutableHashSet<Guid>> groups,
+        List<bool> arrangements,
+        Func<Scene, Action?>? captureValidation,
+        CancellationToken cancellationToken)
+    {
+        CommitValidationFailure? commitValidation = RevalidateBeforeCommit(
+            scene,
+            sceneId,
+            plans,
+            itemResults);
+        if (commitValidation is not null)
+        {
+            return ElementAddResult.Failed(commitValidation.Failure);
+        }
+
+        CommitValidationFailure? gatedCommitValidation = null;
+        try
+        {
+            BeforeHistoryTransaction?.Invoke();
+            _context.HistoryManager.ExecuteInTransaction(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                gatedCommitValidation = RevalidateBeforeCommit(
+                    scene,
+                    sceneId,
+                    plans,
+                    itemResults);
+                if (gatedCommitValidation is not null)
+                    return;
+
+                Action? validate = captureValidation?.Invoke(scene);
+                Element[] joining = [.. itemResults.Where((_, i) => plans[i].Description.JoinsGroups).SelectMany(item => item.Elements)];
+                GroupBoxKeeper? boxes = joining.Length > 0 ? GroupBoxKeeper.Capture(scene, joining) : null;
+                var layerEnds = new Dictionary<(int Layer, bool StacksAboveScene), MediaTime>();
+                int? firstFreeLayer = null;
+                int? audioLayerDelta = null;
+                for (int index = 0; index < itemResults.Count; index++)
+                {
+                    IReadOnlyList<Element> elements = itemResults[index].Elements;
+                    ElementDescription description = plans[index].Description;
+                    var row = (description.Layer, description.StacksAboveScene);
+                    if (description.FollowsPrevious && layerEnds.TryGetValue(row, out MediaTime end))
+                    {
+                        MediaTime firstStart = elements.Min(element => element.Start.Value);
+                        foreach (Element element in elements)
+                        {
+                            element.Start.Value += end - firstStart;
+                        }
+                    }
+
+                    if (description.StacksAboveScene)
+                    {
+                        firstFreeLayer ??= scene.GetFirstFreeLayer();
+                        ElementPlacementHelper.StackAboveScene(scene, firstFreeLayer.Value, elements, arrangements[index]);
+                    }
+
+                    if (description.Group is { } group)
+                    {
+                        PutIntoGroup(scene, group, elements);
+                    }
+                    else if (description.PlaceOnSeparateAudioTrack)
+                    {
+                        audioLayerDelta ??= FindFileImportAudioLayerDelta(scene, itemResults, index);
+                        ElementPlacementHelper.MoveTogether(elements, MediaTime.Zero, audioLayerDelta.Value);
+                    }
+                    else if (arrangements[index])
+                    {
+                        ElementPlacementHelper.PlaceTogether(scene, elements);
+                    }
+
+                    foreach (Element element in elements)
+                    {
+                        scene.AddChild(
+                            element,
+                            arrangements[index] || description.PlaceOnSeparateAudioTrack
+                                ? ElementOverlapHandling.Allow
+                                : ElementOverlapHandling.Auto,
+                            _context.GetRequiredService<GlobalConfiguration>().EditorConfig.AutoAdjustSceneDuration.Value);
+                    }
+
+                    layerEnds[row] = elements.Max(element => element.Range.End);
+                }
+
+                boxes?.Apply();
+                Element[] takingIn = [.. itemResults.Where((_, i) => plans[i].Description.TakesInNextLayer).SelectMany(item => item.Elements)];
+                if (takingIn.Length > 0)
+                {
+                    // The groups around them grow with them.
+                    GroupBoxKeeper? around = GroupBoxKeeper.Capture(scene, takingIn);
+                    // From the last row up, so that a group takes in one that has its content already.
+                    foreach (Element element in takingIn.OrderByDescending(element => element.ZIndex.Value))
+                        GroupBoxKeeper.TakeInNextRow(scene, element);
+                    around?.Apply();
+                }
+
+                if (groups.Count > 0)
+                {
+                    scene.Groups.AddRange(groups);
+                }
+
+                validate?.Invoke();
+            }, CommandNames.AddElement, cancellationToken: cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return ElementAddResult.Failed(new ElementSceneMutationFailure(ex));
+        }
+
+        if (gatedCommitValidation is not null)
+        {
+            return ElementAddResult.Failed(gatedCommitValidation.Failure);
+        }
+
+        ElementAddResult result = ElementAddResult.Succeeded(itemResults);
+        _logger.LogInformation("Added {Count} elements successfully.", result.Elements.Count);
+        return result;
+    }
+
+    private static void PutIntoGroup(Scene scene, Guid group, IReadOnlyList<Element> elements)
+    {
+        int first = elements.Min(element => element.ZIndex.Value);
+        int rows = elements.Max(element => element.ZIndex.Value) - first + 1;
+        (int Row, TimeRange Range)[] times = [.. elements.Select(element => (element.ZIndex.Value - first, element.Range))];
+        if (scene.Children.FirstOrDefault(element => element.Id.Value == group) is not { } holder
+            || GroupElement.Of(holder) is not { } found
+            || GroupRoom.Make(scene, found, rows, times: times) is not { } row)
+        {
+            throw new InvalidOperationException("The group that the elements are for is gone or cannot hold them.");
+        }
+
+        ElementPlacementHelper.MoveTogether(elements, MediaTime.Zero, row - first);
+    }
+
+    private static int FindFileImportAudioLayerDelta(Scene scene, IReadOnlyList<ElementAddItemResult> items, int firstAudio)
+    {
+        int requestedLayer = items[firstAudio].Description.Layer;
+        int lastClipLayer = items.Take(firstAudio).SelectMany(item => item.Elements).Max(element => element.ZIndex.Value);
+        MediaTime start = items[firstAudio].Elements.Min(element => element.Start.Value);
+        MediaTime duration = MediaTime.Zero;
+        var offsets = new HashSet<int>();
+        foreach (ElementAddItemResult item in items.Skip(firstAudio).TakeWhile(item => item.Description.PlaceOnSeparateAudioTrack))
+        {
+            (TimeRange itemRange, _, _) = DuplicateHelper.ComputePlacementRange(item.Elements);
+            duration += itemRange.Duration;
+            foreach (Element element in item.Elements)
+            {
+                offsets.Add(element.ZIndex.Value - requestedLayer);
+            }
+        }
+
+        // Check the full sequence at the chosen start so later sound clips stay on the same track.
+        var range = new TimeRange(start, duration);
+        int layer = Math.Max(requestedLayer, checked(lastClipLayer + 1 - offsets.Min()));
+        while (offsets.Any(offset => scene.IsLayerLocked(checked(layer + offset))
+                                     || scene.ElementIndex.Overlaps(checked(layer + offset), range)))
+        {
+            layer = checked(layer + 1);
+        }
+
+        return layer - requestedLayer;
+    }
+
+    // The first locked layer among a request's layers, which refuses it. Requests placed on free layers at commit
+    // time already avoid any locked destination.
+    private static int? FindLockedTargetLayer(Scene scene, ElementDescription description, IEnumerable<int> layers)
+    {
+        if (description.StacksAboveScene || description.PlaceOnSeparateAudioTrack || description.Group is not null) return null;
+
+        foreach (int layer in layers)
+        {
+            if (scene.IsLayerLocked(layer)) return layer;
+        }
+
+        return null;
+    }
+
+    private CommitValidationFailure? RevalidateBeforeCommit(
+        Scene scene,
+        Guid expectedSceneId,
+        IReadOnlyList<ElementCreationPlan> plans,
+        IReadOnlyList<ElementAddItemResult> itemResults)
+    {
+        // A pull, a branch switch or a save suspends the editor, and may do so while the elements are prepared.
+        if (!_context.IsEnabled.Value)
+        {
+            return new CommitValidationFailure(new ElementEditorSuspendedFailure());
+        }
+
+        Scene currentScene = _context.Scene;
+        if (!ReferenceEquals(scene, currentScene)
+            || scene.Id.Value != expectedSceneId)
+        {
+            return new CommitValidationFailure(
+                new ElementSceneChangedFailure(expectedSceneId, currentScene.Id.Value));
+        }
+
+        for (int index = 0; index < plans.Count; index++)
+        {
+            ElementCreationPlan plan = plans[index];
+            if (FindLockedTargetLayer(scene, plan.Description, plan.TargetLayers) is { } lockedLayer)
+            {
+                return new CommitValidationFailure(
+                    new LockedElementLayerFailure(lockedLayer));
+            }
+
+            if (itemResults[index].Elements.Any(element => !plan.TargetLayers.Contains(element.ZIndex.Value)))
+            {
+                return new CommitValidationFailure(
+                    new InvalidElementMaterializationFailure(
+                        "A materialized element changed to a layer that was not reserved during preflight."));
+            }
+        }
+
+        var ids = scene.Children.Select(element => element.Id.Value).ToHashSet();
+        foreach (ElementAddItemResult item in itemResults)
+        {
+            foreach (Element element in item.Elements)
+            {
+                if (!ids.Add(element.Id.Value))
+                {
+                    return new CommitValidationFailure(
+                        new InvalidElementMaterializationFailure(
+                            "Materialized element identifiers must still be unique immediately before commit."));
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static ElementAddFailure? ValidateMaterialization(
+        ElementMaterialization materialization,
+        IReadOnlySet<int> targetLayers,
+        ISet<Element> knownElements,
+        ISet<Guid> knownElementIds)
+    {
+        if (materialization.Elements.Count == 0
+            || !materialization.Elements.Contains(materialization.PrimaryElement))
+        {
+            return new InvalidElementMaterializationFailure(
+                "A materialization must contain its primary element.");
+        }
+
+        var localIds = new HashSet<Guid>();
+        foreach (Element element in materialization.Elements)
+        {
+            if (!knownElements.Add(element))
+            {
+                return new InvalidElementMaterializationFailure(
+                    "A materialized element instance cannot appear more than once in a batch.");
+            }
+            if (!localIds.Add(element.Id.Value) || !knownElementIds.Add(element.Id.Value))
+            {
+                return new InvalidElementMaterializationFailure(
+                    "Materialized element identifiers must be unique within the scene and batch.");
+            }
+            if (!targetLayers.Contains(element.ZIndex.Value))
+            {
+                return new InvalidElementMaterializationFailure(
+                    $"Materialized layer {element.ZIndex.Value} was not reserved during preflight.");
+            }
+        }
+
+        foreach (IReadOnlySet<Guid> group in materialization.Groups)
+        {
+            if (group.Count < 2 || group.Any(id => !localIds.Contains(id)))
+            {
+                return new InvalidElementMaterializationFailure(
+                    "Materialized groups must contain at least two elements from the same result.");
+            }
+        }
+
+        return null;
+    }
+
+    private async ValueTask ReleasePipelineResourcesAsync(
+        IReadOnlyList<IElementSourcePreflight> preflightLeases,
+        IReadOnlyList<ElementMaterializationResource> materializationResources)
+    {
+        List<Exception>? errors = null;
+        for (int index = materializationResources.Count - 1; index >= 0; index--)
+        {
+            ElementMaterializationResource resource = materializationResources[index];
+            try
+            {
+                await resource.DisposeAsync();
+            }
+            catch (Exception ex)
+            {
+                (errors ??= []).Add(ex);
+            }
+        }
+
+        for (int index = preflightLeases.Count - 1; index >= 0; index--)
+        {
+            try
+            {
+                await preflightLeases[index].DisposeAsync();
+            }
+            catch (Exception ex)
+            {
+                (errors ??= []).Add(ex);
+            }
+        }
+
+        if (errors is not null)
+        {
+            foreach (Exception error in errors)
+            {
+                _logger.LogWarning(error, "An element pipeline resource failed to release.");
+            }
+        }
+    }
+
+    private static void ReleaseHandlerLeases(IReadOnlyList<IElementSourceHandlerLease> handlerLeases)
+    {
+        for (int index = handlerLeases.Count - 1; index >= 0; index--)
+        {
+            handlerLeases[index].Dispose();
+        }
+    }
+
+    private sealed record ElementCreationPlan(
+        ElementDescription Description,
+        IElementSourceHandlerLease HandlerLease,
+        IElementSourcePreflight Preflight,
+        IReadOnlySet<int> TargetLayers);
+
+    private sealed record CommitValidationFailure(ElementAddFailure Failure);
+}

@@ -313,3 +313,319 @@ internal sealed partial class ElementAdderImpl
                         "The element-set template handler received preflight state from another handler.")));
             }
 
+            Element[] elements = [.. setPreflight.Set.Elements];
+            ElementPlacementHelper.MoveTogether(elements, setPreflight.StartOffset, setPreflight.LayerOffset);
+
+            // The earliest element leads, so the timeline scrolls to where the set begins.
+            Element primary = elements
+                .OrderBy(element => element.Start.Value)
+                .ThenBy(element => element.ZIndex.Value)
+                .First();
+            // Kept together, so clips that overlap on one layer stay overlapped instead of being fitted apart.
+            return ValueTask.FromResult(ElementSourceMaterializationResult.Materialized(
+                new ElementMaterialization(
+                    primary,
+                    elements.Where(element => element != primary),
+                    setPreflight.Set.Groups)
+                {
+                    KeepsArrangement = true
+                }));
+        }
+    }
+
+    private sealed class FileSourceHandler(ElementAdderImpl owner) : IElementSourceHandler
+    {
+        public Type SourceType => typeof(ElementSource.File);
+
+        public async ValueTask<ElementSourcePreflightResult> PreflightAsync(
+            ElementSourcePreflightContext context,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string fileName = ((ElementSource.File)context.Description.Source).FileName;
+            // A composition says where its clips are and how long they are, so no length is asked for.
+            if (HtmlCompositionFiles.IsHtml(fileName))
+            {
+                return await owner.PreflightCompositionAsync(fileName, cancellationToken);
+            }
+
+            if (context.Description.Length is null)
+            {
+                return ElementSourcePreflightResult.Rejected(
+                    new ElementSourcePreflightFailure(
+                        "A file element source requires a requested length."));
+            }
+
+            FileSourceKind kind = MediaFileMatcher.IsImage(fileName)
+                ? FileSourceKind.Image
+                : MediaFileMatcher.Matches(fileName, owner.Decoders.FileExtensions.RegisteredVideo)
+                    ? FileSourceKind.Video
+                    : MediaFileMatcher.Matches(fileName, owner.Decoders.FileExtensions.RegisteredAudio)
+                        ? FileSourceKind.Audio
+                        : FileSourceKind.Unsupported;
+            if (kind == FileSourceKind.Unsupported)
+            {
+                return ElementSourcePreflightResult.Rejected(
+                    new UnsupportedElementSourceFailure(
+                        typeof(ElementSource.File),
+                        $"The file '{fileName}' is not supported by a registered media decoder."));
+            }
+
+            // Before the file is looked at, as the installation can end while it is.
+            RuntimeComponentInstaller[] beingInstalled = owner.FindMediaComponentsBeingInstalled();
+            MediaProbe probe = kind == FileSourceKind.Image
+                ? new MediaProbe(MediaProbeState.Opened, true, false)
+                : await Task.Run(() => owner.ProbeMediaFile(fileName), cancellationToken);
+            if (probe.State == MediaProbeState.Unsupported && await owner.WaitForMediaComponentsAsync(beingInstalled, cancellationToken))
+                probe = await Task.Run(() => owner.ProbeMediaFile(fileName), cancellationToken);
+            bool reject = probe.State == MediaProbeState.Unsupported;
+            if (probe.State == MediaProbeState.Opened)
+            {
+                // Containers such as .webm belong to both extension lists. When the
+                // opened stream has no video, import the audio that is actually there
+                // instead of rejecting a readable file because of its extension.
+                if (kind == FileSourceKind.Video && !probe.HasVideo && probe.HasAudio)
+                {
+                    kind = FileSourceKind.Audio;
+                }
+
+                reject = kind switch
+                {
+                    FileSourceKind.Video => !probe.HasVideo,
+                    FileSourceKind.Audio => !probe.HasAudio,
+                    _ => false,
+                };
+            }
+
+            if (reject)
+            {
+                return ElementSourcePreflightResult.Rejected(
+                    new UnsupportedElementSourceFailure(
+                        typeof(ElementSource.File),
+                        $"The file '{fileName}' exists but no registered media decoder could read its stream."));
+            }
+
+            bool hasAudio = kind == FileSourceKind.Video && probe.HasAudio;
+            int[] layers = hasAudio
+                ? [context.Description.Layer, context.Description.Layer + 1]
+                : [context.Description.Layer];
+            return ElementSourcePreflightResult.Ready(new FilePreflight(kind, hasAudio), layers);
+        }
+
+        public async ValueTask<ElementSourceMaterializationResult> MaterializeAsync(
+            ElementSourceMaterializationContext context,
+            IElementSourcePreflight preflight,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (preflight is CompositionPreflight composition)
+            {
+                // Its elements stay where the composition puts them: it is the page of the scene's own time.
+                HtmlCompositionImport import = composition.Import;
+                return ElementSourceMaterializationResult.Materialized(
+                    new ElementMaterialization(
+                        import.Elements[0],
+                        import.Elements.Skip(1),
+                        import.Groups)
+                    {
+                        KeepsArrangement = true
+                    });
+            }
+
+            if (preflight is not FilePreflight filePreflight)
+            {
+                return ElementSourceMaterializationResult.Rejected(
+                    new InvalidElementMaterializationFailure(
+                        "The file source handler received preflight state from another handler."));
+            }
+
+            string fileName = ((ElementSource.File)context.Description.Source).FileName;
+            var resources = new List<ElementMaterializationResource>();
+            try
+            {
+                switch (filePreflight.Kind)
+                {
+                    case FileSourceKind.Image:
+                        Element imageElement = CreateElementFor<SourceImage>(
+                            context.Description,
+                            fileName,
+                            out SourceImage sourceImage);
+                        sourceImage.Source.Value = ImageSource.Open(fileName);
+                        return ElementSourceMaterializationResult.Materialized(
+                            new ElementMaterialization(imageElement));
+
+                    case FileSourceKind.Video:
+                        Element videoElement = CreateElementFor<SourceVideo>(
+                            context.Description,
+                            fileName,
+                            out SourceVideo sourceVideo);
+                        VideoSource video = VideoSource.Open(fileName);
+                        sourceVideo.Source.Value = video;
+                        TrackDurationResource(
+                            videoElement,
+                            () => video.ToResource(new CompositionContext(MediaTime.Zero) { Decoders = owner.Decoders }),
+                            resource => !resource.IsOffline && resource.Duration > MediaTime.Zero
+                                ? resource.Duration
+                                : null,
+                            resources);
+
+                        if (!filePreflight.HasAudio)
+                        {
+                            return ElementSourceMaterializationResult.Materialized(
+                                new ElementMaterialization(videoElement, resources: resources));
+                        }
+
+                        Element soundElement = CreateElementFor<SourceSound>(
+                            context.Description,
+                            fileName,
+                            out SourceSound sourceSound);
+                        soundElement.ZIndex.Value++;
+                        owner.BeforeCompanionAudioMaterialization?.Invoke();
+                        SoundSource sound = SoundSource.Open(fileName);
+                        sourceSound.Source.Value = sound;
+                        TrackDurationResource(
+                            soundElement,
+                            () => sound.ToResource(new CompositionContext(MediaTime.Zero) { Decoders = owner.Decoders }),
+                            resource => resource.Duration > MediaTime.Zero ? resource.Duration : null,
+                            resources);
+
+                        return ElementSourceMaterializationResult.Materialized(
+                            new ElementMaterialization(
+                                videoElement,
+                                [soundElement],
+                                [ImmutableHashSet.Create(videoElement.Id.Value, soundElement.Id.Value)],
+                                resources));
+
+                    case FileSourceKind.Audio:
+                        Element audioElement = CreateElementFor<SourceSound>(
+                            context.Description,
+                            fileName,
+                            out SourceSound sourceAudio);
+                        SoundSource audio = SoundSource.Open(fileName);
+                        sourceAudio.Source.Value = audio;
+                        TrackDurationResource(
+                            audioElement,
+                            () => audio.ToResource(new CompositionContext(MediaTime.Zero) { Decoders = owner.Decoders }),
+                            resource => resource.Duration > MediaTime.Zero ? resource.Duration : null,
+                            resources);
+                        return ElementSourceMaterializationResult.Materialized(
+                            new ElementMaterialization(audioElement, resources: resources));
+
+                    default:
+                        return ElementSourceMaterializationResult.Rejected(
+                            new UnsupportedElementSourceFailure(typeof(ElementSource.File)));
+                }
+            }
+            catch (Exception materializationFailure)
+            {
+                List<Exception>? cleanupFailures = null;
+                for (int i = resources.Count - 1; i >= 0; i--)
+                {
+                    try
+                    {
+                        await resources[i].DisposeAsync();
+                    }
+                    catch (Exception cleanupFailure)
+                    {
+                        (cleanupFailures ??= []).Add(cleanupFailure);
+                    }
+                }
+
+                if (cleanupFailures is null)
+                    throw;
+                throw new AggregateException([materializationFailure, .. cleanupFailures]);
+            }
+        }
+    }
+
+    // Reads the composition and makes its elements, which can be done off the UI thread: nothing of them is in a scene yet.
+    private async ValueTask<ElementSourcePreflightResult> PreflightCompositionAsync(
+        string fileName, CancellationToken cancellationToken)
+    {
+        try
+        {
+            // The images and the videos are laid out as the page lays them out, which the browser says; the scene is the size of the
+            // page when the composition does not say.
+            var services = new HtmlCompositionServices(
+                path => HtmlCompositionFiles.GetMediaLength(Decoders, path),
+                (path, kind) => HtmlCompositionFiles.GetMediaSize(Decoders, path, kind),
+                Decoders.HtmlPages,
+                (_context.Scene.FrameSize.Value.Width, _context.Scene.FrameSize.Value.Height),
+                HtmlCompositionFiles.IsAnimatedImage);
+            HtmlCompositionImport import = await Task.Run(
+                () => HtmlCompositionImporter.Prepare(fileName, services, cancellationToken),
+                cancellationToken);
+            if (import.Plan.Composition.Clips.Count == 0)
+            {
+                return ElementSourcePreflightResult.Rejected(
+                    new UnsupportedElementSourceFailure(
+                        typeof(ElementSource.File),
+                        $"The HTML file '{fileName}' has no timed clips; add it as an HTML page."));
+            }
+
+            if (import.Plan.LayoutNotes is { Count: > 0 } layoutNotes)
+            {
+                // What of the page's own layout an image or a video does not keep, which the person would otherwise find out by looking.
+                string title = Path.GetFileName(fileName);
+                string message = string.Format(Strings.HtmlCompositionLayoutNotesFormat, string.Join(" ", layoutNotes));
+                Avalonia.Threading.Dispatcher.UIThread.Post(
+                    () => _context.GetRequiredService<INotificationService>().ShowInformation(title, message));
+            }
+
+            return ElementSourcePreflightResult.Ready(
+                new CompositionPreflight(import),
+                import.Elements.Select(element => element.ZIndex.Value).Distinct());
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ElementSourcePreflightResult.Rejected(
+                new ElementSourcePreflightFailure($"The HTML file '{fileName}' could not be read.", ex));
+        }
+    }
+
+    private enum FileSourceKind
+    {
+        Unsupported,
+        Image,
+        Video,
+        Audio,
+    }
+
+    private enum MediaProbeState
+    {
+        Opened,
+        Unsupported,
+        Unavailable,
+    }
+
+    private readonly record struct MediaProbe(MediaProbeState State, bool HasVideo, bool HasAudio);
+
+    private sealed record StatelessPreflight : IElementSourcePreflight
+    {
+        public static StatelessPreflight Instance { get; } = new();
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    // The elements of a composition, made when it was read.
+    private sealed record CompositionPreflight(HtmlCompositionImport Import) : IElementSourcePreflight
+    {
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed record FilePreflight(
+        FileSourceKind Kind,
+        bool HasAudio) : IElementSourcePreflight
+    {
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    // The set the template created, and how far its elements move to the place found for them.
+    private sealed record ElementSetPreflight(
+        ElementSet Set,
+        MediaTime StartOffset,
+        int LayerOffset) : IElementSourcePreflight
+    {
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+}

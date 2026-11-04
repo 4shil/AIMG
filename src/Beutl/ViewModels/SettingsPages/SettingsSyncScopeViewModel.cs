@@ -268,3 +268,273 @@ internal sealed class SettingsSyncScopeViewModel : IDisposable
         Refresh();
     }
 
+    private void UpdateSelector()
+    {
+        IsSelectorVisible.Value = IsSyncOn.Value && _rows.Count > 0;
+        UpdatePresentations();
+    }
+
+    private string FormatSentence() => string.Format(SettingsStrings.SettingsScope_ApplyChangesTo, _selected.Label.Value);
+
+    private void OnSelectionChanged(SettingsSyncScopeOption? option)
+    {
+        if (option is null)
+        {
+            SelectedOption.Value = _selected;
+            return;
+        }
+
+        _selected = option;
+        Sentence.Value = FormatSentence();
+        UpdateSession();
+        Activate();
+    }
+
+    // The scope is the service's, and so the process's: it follows the selector only while a dialog is open with sync on,
+    // and is Auto otherwise, as for an edit made outside the dialog. While another environment is chosen it is Auto too:
+    // what is edited outside the dialog is this PC's.
+    private void ApplyEditScope()
+    {
+        if (_service is null)
+            return;
+
+        SettingsSyncScopeViewModel? holder = s_open.FindLast(
+            open => ReferenceEquals(open._service, _service) && open.IsSyncOn.Value);
+        _service.EditScope = holder?.SelectedScope ?? SettingsSyncEditScope.Auto;
+    }
+
+    // Another environment is edited while the dialog is open with sync on and that environment chosen.
+    private void UpdateSession()
+    {
+        string? wanted = _isOpen && !_disposed && IsSyncOn.Value ? _selected.EnvironmentId : null;
+        if (_session?.EnvironmentId == wanted)
+            return;
+
+        SettingsSyncEnvironmentEditSession? next = null;
+        if (wanted is not null)
+        {
+            try
+            {
+                next = _service!.EditEnvironment(wanted);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(ex, "Could not read another environment's settings for the Settings dialog.");
+            }
+
+            if (next is null)
+            {
+                // Removed since the list was read, or its settings cannot be read: back to this PC's.
+                SelectedOption.Value = _allEnvironments;
+                return;
+            }
+        }
+
+        // The pages over the configuration left are closed next. What they write while they go is no edit.
+        if (_session is { } previous)
+        {
+            previous.Ended -= OnSessionEnded;
+            previous.Changed -= OnSessionChanged;
+            previous.Configuration.ConfigurationChanged -= OnConfigurationChanged;
+            previous.Dispose();
+        }
+
+        _session = next;
+        if (next is not null)
+        {
+            next.Ended += OnSessionEnded;
+            next.Changed += OnSessionChanged;
+            next.Configuration.ConfigurationChanged += OnConfigurationChanged;
+        }
+
+        EditedConfigurationChanged?.Invoke(this, EventArgs.Empty);
+        UpdatePresentations();
+        Refresh();
+    }
+
+    // The environment was removed, or sync turned off for settings. Raised inside a cycle's apply or a setter of the
+    // session's configuration, so the pages are swapped later.
+    private void OnSessionEnded(object? sender, EventArgs e)
+        => Dispatcher.UIThread.Post(() =>
+        {
+            if (ReferenceEquals(_session, sender) && !_disposed)
+                SelectedOption.Value = _allEnvironments;
+        });
+
+    // A sync changed what the environment's values are: which of its rows show, and what the read-only ones say.
+    private void OnSessionChanged(object? sender, EventArgs e) => UpdatePresentations();
+
+    private void UpdatePresentations()
+    {
+        IsOtherEnvironmentShown.Value = _session is not null && IsSelectorVisible.Value;
+        foreach (SettingsSyncRowViewModel row in (SettingsSyncRowViewModel[])[.. _rows, .. _otherRows])
+            row.Presentation.Value = PresentationOf(row);
+    }
+
+    // How a row shows for the environment the page is shown for. This PC's rows are all edited. Another environment's
+    // are edited too, except that a setting only its own PC sets shows its value as text, and that a row is hidden when
+    // this PC does not know the value: the setting is not synced, or the environment has no value of it.
+    private SettingsSyncRowPresentation PresentationOf(SettingsSyncRowViewModel row)
+    {
+        if (!IsOtherEnvironmentShown.Value || _session is not { } session)
+            return SettingsSyncRowPresentation.Editable;
+
+        if (row.Keys.Count == 0 || row.Keys.Any(key => !session.HasValue(key)))
+            return SettingsSyncRowPresentation.Hidden;
+
+        if (!row.Keys.Any(SettingsSyncScopes.IsOwnEnvironmentOnly))
+            return SettingsSyncRowPresentation.Editable;
+
+        string text = SettingsSyncValueFormatter.Format(
+            row.Keys, key => session.TryGetValue(key, out JsonNode? value) ? value : null);
+        return new SettingsSyncRowPresentation(
+            SettingsSyncRowMode.ReadOnly, text,
+            string.Format(SettingsStrings.SettingsScope_OnlyOnItsEnvironment, _selected.Label.Value));
+    }
+
+    // An edit is in the outbox before the cycle that pushes it starts, so the rows show it without waiting for the cycle.
+    // The edits of another environment are made in its copy of the configuration.
+    private void OnConfigurationChanged(object? sender, ConfigurationBase config)
+    {
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            Dispatcher.UIThread.Post(() => OnConfigurationChanged(sender, config));
+            return;
+        }
+
+        // The first edit opens the window and later ones join it, so a stream of edits cannot hold the rows back.
+        if (_disposed || _rows.Count == 0 || !IsSyncOn.Value || _editRefreshTimer is { IsEnabled: true })
+            return;
+
+        if (_editRefreshTimer is null)
+        {
+            _editRefreshTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = s_editRefreshDelay };
+            _editRefreshTimer.Tick += (_, _) => Refresh();
+        }
+
+        _editRefreshTimer.Start();
+    }
+
+    private void Update(IReadOnlyList<SettingsSyncRowViewModel> rows)
+    {
+        if (_service is null || !IsSyncOn.Value)
+        {
+            UpdateEnvironmentOptions([]);
+            foreach (SettingsSyncRowViewModel row in rows)
+                row.Clear();
+
+            return;
+        }
+
+        try
+        {
+            if (_environments is null)
+            {
+                _environments = _service.GetEnvironments();
+                UpdateEnvironmentOptions(_environments);
+            }
+
+            SettingsSyncEnvironmentInfo? edited = _session is { } session
+                ? _environments.FirstOrDefault(environment => environment.Id == session.EnvironmentId)
+                : null;
+            // The rows' settings are read together: each read takes the home's state lock and parses its files, here
+            // on the UI thread, and a page has a dozen settings (#5166).
+            IReadOnlyDictionary<string, SettingsSyncKeyValues> values =
+                _service.GetKeyValues([.. rows.SelectMany(row => row.Keys)]);
+            foreach (SettingsSyncRowViewModel row in rows)
+                row.Update(_environments, values, edited);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning(ex, "Could not read the synced settings for the Settings dialog.");
+            foreach (SettingsSyncRowViewModel row in rows)
+                row.Clear();
+        }
+    }
+
+    // Brings the selector's list in line with the environments: the other ones follow the two fixed choices, by name.
+    private void UpdateEnvironmentOptions(IReadOnlyList<SettingsSyncEnvironmentInfo> environments)
+    {
+        SettingsSyncEnvironmentInfo[] others =
+        [
+            .. environments
+                .Where(environment => !environment.IsThisEnvironment)
+                .OrderBy(environment => environment.Name, StringComparer.CurrentCultureIgnoreCase)
+                .ThenBy(environment => environment.Id, StringComparer.Ordinal)
+        ];
+
+        // The chosen environment is gone: back to "All environments" before its entry leaves the list, so that the box
+        // does not lose its selection to nothing.
+        if (_selected.EnvironmentId is { } chosen && Array.TrueForAll(others, environment => environment.Id != chosen))
+            SelectedOption.Value = _allEnvironments;
+
+        for (int i = _options.Count - 1; i >= FixedOptionCount; i--)
+        {
+            string id = _options[i].EnvironmentId!;
+            if (Array.TrueForAll(others, environment => environment.Id != id))
+                _options.RemoveAt(i);
+        }
+
+        for (int i = 0; i < others.Length; i++)
+        {
+            int target = FixedOptionCount + i;
+            int current = -1;
+            for (int j = FixedOptionCount; j < _options.Count; j++)
+            {
+                if (_options[j].EnvironmentId == others[i].Id)
+                {
+                    current = j;
+                    break;
+                }
+            }
+
+            if (current < 0)
+            {
+                _options.Insert(target, new SettingsSyncScopeOption(SettingsSyncEditScope.Auto, others[i].Name, others[i].Id));
+                continue;
+            }
+
+            if (current != target)
+                _options.Move(current, target);
+
+            _options[target].Label.Value = others[i].Name;
+        }
+
+        // The chosen environment can have been renamed.
+        Sentence.Value = FormatSentence();
+    }
+
+    private async Task RunAsync(Func<SettingsSyncService, Task> action)
+    {
+        if (_service is null || _disposed)
+            return;
+
+        try
+        {
+            // The write is recorded and applied here before the call first waits, which is for the cycle that pushes it.
+            Task task = action(_service);
+            // "Set every environment" changes what the chosen environment uses too.
+            _session?.Refresh();
+            Refresh();
+            await task;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+        {
+            // Sync was turned off or stopped after the row was drawn.
+            _logger.LogWarning(ex, "Could not change a synced setting from the Settings dialog.");
+        }
+
+        Refresh();
+    }
+}
+
+// A choice of the scope selector. Its label can change: the environment's name is part of it. EnvironmentId names another
+// environment whose settings the dialog then edits; the edits made elsewhere meanwhile are recorded as Scope says.
+internal sealed class SettingsSyncScopeOption(SettingsSyncEditScope scope, string label, string? environmentId = null)
+{
+    public SettingsSyncEditScope Scope { get; } = scope;
+
+    public string? EnvironmentId { get; } = environmentId;
+
+    public ReactivePropertySlim<string> Label { get; } = new(label);
+}
