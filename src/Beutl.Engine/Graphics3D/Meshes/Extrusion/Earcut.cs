@@ -503,3 +503,509 @@ internal static class Earcut
                     if (c.Y < minY) minY = c.Y;
                     if (c.Y > maxY) maxY = c.Y;
                     p = c;
+                } while (++k < K && p != stop);
+
+                _blockStop[b] = p;
+                int g = b * 4;
+                _blockBBox[g] = minX;
+                _blockBBox[g + 1] = minY;
+                _blockBBox[g + 2] = maxX;
+                _blockBBox[g + 3] = maxY;
+            } while (p != stop);
+        }
+
+        // when FilterPoints heals an edge head->tail (removing the collinear node between them), the
+        // healed edge can extend past head's frozen block bbox if its old far endpoint lived in another
+        // block; grow head's block bbox to cover tail so the leftward-ray prune can't false-skip it.
+        private void GrowBlock(Node head, Node tail)
+        {
+            int g = head.Z * 4;
+            if (tail.X < _blockBBox[g]) _blockBBox[g] = tail.X;
+            if (tail.Y < _blockBBox[g + 1]) _blockBBox[g + 1] = tail.Y;
+            if (tail.X > _blockBBox[g + 2]) _blockBBox[g + 2] = tail.X;
+            if (tail.Y > _blockBBox[g + 3]) _blockBBox[g + 3] = tail.Y;
+        }
+
+        private Node LiveBlockStop(int b)
+        {
+            Node stop = _blockStop[b];
+            while (stop.Prev.Next != stop) stop = stop.Next;
+            _blockStop[b] = stop;
+            return stop;
+        }
+
+        // the block's head node can be removed by FilterPoints during merges; advance it to the next
+        // live node so the walk doesn't start on (and immediately terminate at) a dead node. For the
+        // single full-ring seed block (head == stop) the same forward advance keeps them equal, so the
+        // do-while still laps the whole ring instead of collapsing to an empty walk.
+        private Node LiveBlockHead(int b)
+        {
+            Node head = _blockHead[b];
+            while (head.Prev.Next != head) head = head.Next;
+            _blockHead[b] = head;
+            return head;
+        }
+
+        // David Eberly's algorithm for finding a bridge between hole and outer polygon
+        private Node? FindHoleBridge(Node hole, Node outerNode)
+        {
+            Node p = outerNode;
+            double hx = hole.X;
+            double hy = hole.Y;
+            double qx = double.NegativeInfinity;
+            Node? m = null;
+
+            // find a segment intersected by a ray from the hole's leftmost point to the left;
+            // segment's endpoint with lesser x will be potential connection point
+            // unless they intersect at a vertex, then choose the vertex
+            if (PointEquals(hole, p)) return p;
+
+            // scan blocks; skip any whose bbox can't hold a crossing that beats qx and lies left
+            // of hx (the prune Morton order can't express — explicit per-axis [minY,maxY]/[minX,maxX])
+            for (int b = 0, g = 0; b < _numBlocks; b++, g += 4)
+            {
+                if (hy < _blockBBox[g + 1] || hy > _blockBBox[g + 3] || _blockBBox[g] > hx || _blockBBox[g + 2] <= qx) continue;
+
+                // ensure the walk's exclusive bound is live so we don't overrun into other blocks
+                Node stop = LiveBlockStop(b);
+
+                p = LiveBlockHead(b);
+                do
+                {
+                    if (p.Prev.Next == p)
+                    {
+                        // skip nodes removed by FilterPoints (stale in the index)
+                        if (PointEquals(hole, p.Next)) return p.Next;
+                        else if (hy <= p.Y && hy >= p.Next.Y && p.Next.Y != p.Y)
+                        {
+                            double x = p.X + (hy - p.Y) * (p.Next.X - p.X) / (p.Next.Y - p.Y);
+                            if (x <= hx && x > qx)
+                            {
+                                qx = x;
+                                m = p.X < p.Next.X ? p : p.Next;
+                                if (x == hx) return m; // hole touches outer segment; pick leftmost endpoint
+                            }
+                        }
+                    }
+
+                    p = p.Next;
+                } while (p != stop);
+            }
+
+            if (m == null) return null;
+
+            // look for points inside the triangle of hole point, segment intersection and endpoint;
+            // if there are no points found, we have a valid connection;
+            // otherwise choose the point of the minimum angle with the ray as connection point
+
+            double mx = m.X;
+            double my = m.Y;
+            double tminY = Math.Min(hy, my); // the triangle's y span; x span is [mx, hx]
+            double tmaxY = Math.Max(hy, my);
+            double tanMin = double.PositiveInfinity;
+
+            // scan the same blocks; skip any whose bbox can't overlap the triangle's [mx,hx]×[tminY,tmaxY] box
+            for (int b = 0, g = 0; b < _numBlocks; b++, g += 4)
+            {
+                if (_blockBBox[g + 2] < mx || _blockBBox[g] > hx || _blockBBox[g + 3] < tminY || _blockBBox[g + 1] > tmaxY) continue;
+
+                Node stop = LiveBlockStop(b);
+
+                p = LiveBlockHead(b);
+                do
+                {
+                    if (p.Prev.Next == p && hx >= p.X && p.X >= mx && hx != p.X && // skip dead nodes
+                        PointInTriangle(hy < my ? hx : qx, hy, mx, my, hy < my ? qx : hx, hy, p.X, p.Y))
+                    {
+                        double tan = Math.Abs(hy - p.Y) / (hx - p.X); // tangential
+
+                        // if hole point sits on p's horizontal edge (T-junction touch): the bridge runs
+                        // along that edge — LocallyInside rejects it as collinear, but it's valid
+                        if ((LocallyInside(p, hole) || (p.Y == hy && p.Next.Y == hy && p.Next.X > hx)) &&
+                            (tan < tanMin || (tan == tanMin && (p.X > m.X || (p.X == m.X && SectorContainsSector(m, p))))))
+                        {
+                            m = p;
+                            tanMin = tan;
+                        }
+                    }
+
+                    p = p.Next;
+                } while (p != stop);
+            }
+
+            return m;
+        }
+
+        // whether sector in vertex m contains sector in vertex p in the same coordinates
+        private static bool SectorContainsSector(Node m, Node p)
+        {
+            return Area(m.Prev, m, p.Prev) < 0 && Area(p.Next, m, m.Next) < 0;
+        }
+
+        // interlink polygon nodes in z-order: collect into an array, sort by z, relink
+        private void IndexCurve(Node start, double minX, double minY, double invSize)
+        {
+            Node p = start;
+            int n = 0;
+            do
+            {
+                // always (re)compute: Z may still hold a block index left over from EliminateHoles
+                p.Z = ZOrder(p.X, p.Y, minX, minY, invSize);
+                if (n == _sortArr.Length) Array.Resize(ref _sortArr, Math.Max(64, n * 2));
+                _sortArr[n++] = p;
+                p = p.Next;
+            } while (p != start);
+
+            SortNodes(n);
+
+            Node? prev = null;
+            for (int i = 0; i < n; i++)
+            {
+                Node node = _sortArr[i];
+                node.PrevZ = prev;
+                if (prev != null) prev.NextZ = node;
+                prev = node;
+            }
+
+            prev!.NextZ = null;
+
+            // drop the node refs but keep the capacity
+            Array.Clear(_sortArr, 0, n);
+            Array.Clear(_sortBuf, 0, Math.Min(n, _sortBuf.Length));
+        }
+
+        // sort the first n nodes of _sortArr by z, in place: insertion sort for small n (cheaper
+        // than histogram setup), else LSD radix in four 8-bit passes (covering z's 30 bits)
+        private void SortNodes(int n)
+        {
+            if (n <= 32)
+            {
+                for (int i = 1; i < n; i++)
+                {
+                    Node node = _sortArr[i];
+                    int z = node.Z;
+                    int j = i - 1;
+                    while (j >= 0 && _sortArr[j].Z > z)
+                    {
+                        _sortArr[j + 1] = _sortArr[j];
+                        j--;
+                    }
+
+                    _sortArr[j + 1] = node;
+                }
+
+                return;
+            }
+
+            if (_zArr.Length < n)
+            {
+                _zArr = new uint[n];
+                _zBuf = new uint[n];
+                _sortBuf = new Node[n];
+            }
+
+            for (int i = 0; i < n; i++) _zArr[i] = (uint)_sortArr[i].Z;
+
+            // even pass count lands the sorted result back in _sortArr
+            RadixPass(n, _sortArr, _zArr, _sortBuf, _zBuf, 0);
+            RadixPass(n, _sortBuf, _zBuf, _sortArr, _zArr, 8);
+            RadixPass(n, _sortArr, _zArr, _sortBuf, _zBuf, 16);
+            RadixPass(n, _sortBuf, _zBuf, _sortArr, _zArr, 24);
+        }
+
+        // one LSD radix pass: stably scatter the first n nodes (and their z) from src to dst,
+        // bucketed by the 8-bit digit of z at the given bit shift
+        private void RadixPass(int n, Node[] src, uint[] srcZ, Node[] dst, uint[] dstZ, int shift)
+        {
+            Array.Clear(_counts);
+            for (int i = 0; i < n; i++) _counts[(srcZ[i] >> shift) & 0xff]++;
+            // turn per-bucket counts into start offsets (prefix sum)
+            int sum = 0;
+            for (int b = 0; b < 256; b++)
+            {
+                int c = _counts[b];
+                _counts[b] = sum;
+                sum += c;
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                uint z = srcZ[i];
+                int pos = _counts[(z >> shift) & 0xff]++;
+                dst[pos] = src[i];
+                dstZ[pos] = z;
+            }
+        }
+
+        // z-order of a point given coords and inverse of the longer side of data bbox
+        private static int ZOrder(double x, double y, double minX, double minY, double invSize)
+        {
+            // coords are transformed into non-negative 15-bit integer range
+            int ix = (int)((x - minX) * invSize);
+            int iy = (int)((y - minY) * invSize);
+
+            ix = (ix | (ix << 8)) & 0x00FF00FF;
+            ix = (ix | (ix << 4)) & 0x0F0F0F0F;
+            ix = (ix | (ix << 2)) & 0x33333333;
+            ix = (ix | (ix << 1)) & 0x55555555;
+
+            iy = (iy | (iy << 8)) & 0x00FF00FF;
+            iy = (iy | (iy << 4)) & 0x0F0F0F0F;
+            iy = (iy | (iy << 2)) & 0x33333333;
+            iy = (iy | (iy << 1)) & 0x55555555;
+
+            return ix | (iy << 1);
+        }
+
+        // find the leftmost node of a polygon ring
+        private static Node GetLeftmost(Node start)
+        {
+            Node p = start,
+                leftmost = start;
+            do
+            {
+                if (p.X < leftmost.X || (p.X == leftmost.X && p.Y < leftmost.Y)) leftmost = p;
+                p = p.Next;
+            } while (p != start);
+
+            return leftmost;
+        }
+
+        // check if a point lies within a convex triangle
+        private static bool PointInTriangle(double ax, double ay, double bx, double by, double cx, double cy, double px, double py)
+        {
+            return (cx - px) * (ay - py) >= (ax - px) * (cy - py) &&
+                   (ax - px) * (by - py) >= (bx - px) * (ay - py) &&
+                   (bx - px) * (cy - py) >= (cx - px) * (by - py);
+        }
+
+        // check if a diagonal between two polygon nodes is valid (lies in polygon interior)
+        private static bool IsValidDiagonal(Node a, Node b)
+        {
+            bool zeroLength = PointEquals(a, b) && Area(a.Prev, a, a.Next) > 0 && Area(b.Prev, b, b.Next) > 0; // degenerate case
+            return a.Next.I != b.I && (zeroLength || LocallyInside(a, b) && LocallyInside(b, a) && // locally visible
+                (Area(a.Prev, a, b.Prev) != 0 || Area(a, b.Prev, b) != 0)) && // no opposite-facing sectors
+                !IntersectsPolygon(a, b) && (zeroLength || MiddleInside(a, b)); // doesn't intersect other edges, diagonal inside polygon
+        }
+
+        // signed area of a triangle
+        private static double Area(Node p, Node q, Node r)
+        {
+            return (q.Y - p.Y) * (r.X - q.X) - (q.X - p.X) * (r.Y - q.Y);
+        }
+
+        // check if two points are equal
+        private static bool PointEquals(Node p1, Node p2)
+        {
+            return p1.X == p2.X && p1.Y == p2.Y;
+        }
+
+        // check if two segments intersect; by default includes collinear boundary touches
+        private static bool Intersects(Node p1, Node q1, Node p2, Node q2, bool includeBoundary = true)
+        {
+            double o1 = Area(p1, q1, p2);
+            double o2 = Area(p1, q1, q2);
+            double o3 = Area(p2, q2, p1);
+            double o4 = Area(p2, q2, q1);
+
+            if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) return true;
+
+            if (!includeBoundary) return false;
+
+            if (o1 == 0 && OnSegment(p1, p2, q1)) return true; // p1, q1 and p2 are collinear and p2 lies on p1q1
+            if (o2 == 0 && OnSegment(p1, q2, q1)) return true; // p1, q1 and q2 are collinear and q2 lies on p1q1
+            if (o3 == 0 && OnSegment(p2, p1, q2)) return true; // p2, q2 and p1 are collinear and p1 lies on p2q2
+            if (o4 == 0 && OnSegment(p2, q1, q2)) return true; // p2, q2 and q1 are collinear and q1 lies on p2q2
+
+            return false;
+        }
+
+        // for collinear points p, q, r, check if point q lies on segment pr
+        private static bool OnSegment(Node p, Node q, Node r)
+        {
+            return q.X <= Math.Max(p.X, r.X) && q.X >= Math.Min(p.X, r.X) && q.Y <= Math.Max(p.Y, r.Y) && q.Y >= Math.Min(p.Y, r.Y);
+        }
+
+        // check if a polygon diagonal intersects any polygon segments
+        private static bool IntersectsPolygon(Node a, Node b)
+        {
+            // diagonal bbox; an edge whose bbox can't overlap it can't intersect it, so
+            // skip the orientation test for those (the common case — the diagonal is short)
+            double minX = Math.Min(a.X, b.X);
+            double maxX = Math.Max(a.X, b.X);
+            double minY = Math.Min(a.Y, b.Y);
+            double maxY = Math.Max(a.Y, b.Y);
+
+            Node p = a;
+            do
+            {
+                Node n = p.Next;
+                if ((p.X > maxX && n.X > maxX) || (p.X < minX && n.X < minX) ||
+                    (p.Y > maxY && n.Y > maxY) || (p.Y < minY && n.Y < minY))
+                {
+                    p = n;
+                    continue;
+                }
+
+                if (p.I != a.I && n.I != a.I && p.I != b.I && n.I != b.I &&
+                    Intersects(p, n, a, b)) return true;
+                p = n;
+            } while (p != a);
+
+            return false;
+        }
+
+        // check if a polygon diagonal is locally inside the polygon
+        private static bool LocallyInside(Node a, Node b)
+        {
+            return Area(a.Prev, a, a.Next) < 0
+                ? Area(a, b, a.Next) >= 0 && Area(a, a.Prev, b) >= 0
+                : Area(a, b, a.Prev) < 0 || Area(a, a.Next, b) < 0;
+        }
+
+        // check if the middle point of a polygon diagonal is inside the polygon
+        private static bool MiddleInside(Node a, Node b)
+        {
+            Node p = a;
+            bool inside = false;
+            double px = (a.X + b.X) / 2;
+            double py = (a.Y + b.Y) / 2;
+            do
+            {
+                Node n = p.Next;
+                if (((p.Y > py) != (n.Y > py)) && (px < (n.X - p.X) * (py - p.Y) / (n.Y - p.Y) + p.X))
+                    inside = !inside;
+                p = n;
+            } while (p != a);
+
+            return inside;
+        }
+
+        // link two polygon vertices with a bridge; if the vertices belong to the same ring, it splits polygon into two;
+        // if one belongs to the outer ring and another to a hole, it merges it into a single ring
+        private static Node SplitPolygon(Node a, Node b)
+        {
+            Node a2 = CreateNode(a.I, a.X, a.Y),
+                b2 = CreateNode(b.I, b.X, b.Y),
+                an = a.Next,
+                bp = b.Prev;
+
+            a.Next = b;
+            b.Prev = a;
+
+            a2.Next = an;
+            an.Prev = a2;
+
+            b2.Next = a2;
+            a2.Prev = b2;
+
+            bp.Next = b2;
+            b2.Prev = bp;
+
+            return b2;
+        }
+
+        // create a node and optionally link it with previous one (in a circular doubly linked list)
+        private static Node InsertNode(int i, double x, double y, Node? last)
+        {
+            Node p = CreateNode(i, x, y);
+
+            if (last == null)
+            {
+                p.Prev = p;
+                p.Next = p;
+            }
+            else
+            {
+                p.Next = last.Next;
+                p.Prev = last;
+                last.Next.Prev = p;
+                last.Next = p;
+            }
+
+            return p;
+        }
+
+        private void RemoveNode(Node p)
+        {
+            p.Next.Prev = p.Prev;
+            p.Prev.Next = p.Next;
+
+            if (p.PrevZ != null) p.PrevZ.NextZ = p.NextZ;
+            if (p.NextZ != null) p.NextZ.PrevZ = p.PrevZ;
+
+            // keep the hole-bridge index's block bboxes covering the healed prev->next edge
+            if (_indexActive) GrowBlock(p.Prev, p.Next);
+        }
+
+        private static Node CreateNode(int i, double x, double y)
+        {
+            return new Node(i, x, y);
+        }
+
+        // JavaScript's truthiness of a number: 0 and NaN are false
+        private static bool IsTruthy(double value)
+        {
+            return value != 0 && !double.IsNaN(value);
+        }
+    }
+
+    /// <summary>
+    /// Returns the relative difference between the polygon area and the area of its triangulation; a value
+    /// near 0 means a correct triangulation.
+    /// </summary>
+    /// <param name="data">The flat array of vertex coordinates passed to <see cref="Triangulate"/>.</param>
+    /// <param name="holeIndices">The hole indices passed to <see cref="Triangulate"/>.</param>
+    /// <param name="dim">The number of coordinates per vertex in <paramref name="data"/>.</param>
+    /// <param name="triangles">The output of <see cref="Triangulate"/>.</param>
+    public static double Deviation(ReadOnlySpan<double> data, ReadOnlySpan<int> holeIndices, int dim, IReadOnlyList<int> triangles)
+    {
+        bool hasHoles = holeIndices.Length > 0;
+        int outerLen = hasHoles ? holeIndices[0] * dim : data.Length;
+
+        double polygonArea = Math.Abs(SignedArea(data, 0, outerLen, dim));
+        if (hasHoles)
+        {
+            for (int i = 0, len = holeIndices.Length; i < len; i++)
+            {
+                int start = holeIndices[i] * dim;
+                int end = i < len - 1 ? holeIndices[i + 1] * dim : data.Length;
+                polygonArea -= Math.Abs(SignedArea(data, start, end, dim));
+            }
+        }
+
+        double trianglesArea = 0;
+        for (int i = 0; i < triangles.Count; i += 3)
+        {
+            int a = triangles[i] * dim;
+            int b = triangles[i + 1] * dim;
+            int c = triangles[i + 2] * dim;
+            trianglesArea += Math.Abs(
+                (data[a] - data[c]) * (data[b + 1] - data[a + 1]) -
+                (data[a] - data[b]) * (data[c + 1] - data[a + 1]));
+        }
+
+        // with no triangles, a polygon area within shoelace roundoff of zero (which scales with the
+        // squared coordinate magnitude) means the input was degenerate rather than mistriangulated
+        if (trianglesArea == 0)
+        {
+            double max = 0;
+            for (int i = 0; i < data.Length; i += dim) max = Math.Max(max, Math.Max(Math.Abs(data[i]), Math.Abs(data[i + 1])));
+            return Math.Abs(polygonArea) <= data.Length * max * max * NumberEpsilon ? 0 : 1;
+        }
+
+        return Math.Abs((trianglesArea - polygonArea) / polygonArea);
+    }
+
+    private static double SignedArea(ReadOnlySpan<double> data, int start, int end, int dim)
+    {
+        double sum = 0;
+        for (int i = start, j = end - dim; i < end; i += dim)
+        {
+            sum += (data[j] - data[i]) * (data[i + 1] + data[j + 1]);
+            j = i;
+        }
+
+        return sum;
+    }
+}

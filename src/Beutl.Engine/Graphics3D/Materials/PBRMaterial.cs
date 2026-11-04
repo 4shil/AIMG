@@ -227,3 +227,233 @@ public sealed partial class PBRMaterial : Material3D
             if (context.ReadsPartColorMapWhereCovered) textureFlags |= 128;
             if (straight) textureFlags |= 256;
 
+            // Recorded draws must retain immutable bindings until the backend completes them.
+            MaterialDrawBindings bindings = state.DrawBindings.Acquire();
+
+            state.UpdateColorMap(graphicsContext, bindings, 1, albedoTex, albedoFromPart);
+            state.UpdateTexture(bindings, 2, normalTex, FlatNormalFallback);
+            state.UpdateTexture(bindings, 3, metallicRoughnessTex, WhiteFallback);
+            state.UpdateTexture(bindings, 4, emissiveTex, BlackFallback);
+            state.UpdateTexture(bindings, 5, aoTex, WhiteFallback);
+
+            var ubo = new PBRMaterialUBO
+            {
+                Model = worldMatrix,
+                View = context.ViewMatrix,
+                Projection = context.ProjectionMatrix,
+                Albedo = Albedo.ToLinearPremultiplied(),
+                Emissive = Emissive.ToLinearPremultiplied().AsVector3() * EmissiveIntensity,
+                Metallic = Metallic,
+                Roughness = Roughness,
+                AmbientOcclusion = AmbientOcclusion,
+                NormalMapStrength = NormalMapStrength,
+                TextureFlags = textureFlags | (obj.ReceiveShadows ? 0 : 32),
+                Cutout = new Vector4(AlphaCutoff, renderPass.SampleCount, 0f, 0f),
+            };
+
+            state.DrawBindings.UploadAndBind(bindings, in ubo, renderPass, state.Pipeline);
+        }
+
+        partial void PostDispose(bool disposing)
+        {
+            IsPipelineInitialized = false;
+            _pipelineRenderPass = null;
+            foreach (MaterialPipelineState state in _pipelineStates)
+                state.Dispose();
+        }
+
+        /// <summary>
+        /// Uniform buffer object for PBR material (geometry pass).
+        /// </summary>
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PBRMaterialUBO
+        {
+            public Matrix4x4 Model;
+            public Matrix4x4 View;
+            public Matrix4x4 Projection;
+            public Vector4 Albedo;
+            public Vector3 Emissive;
+            public float Metallic;
+            public float Roughness;
+            public float AmbientOcclusion;
+            public float NormalMapStrength;
+            // bit flags: 1=albedo, 2=normal, 4=metallicRoughness, 8=emissive, 16=ao, 32=no shadows,
+            // 64=the albedo map is the part's, whose alpha is coverage, 128=and is always read where the part covers
+            // the pixel
+            public int TextureFlags;
+            // x: the alpha a pixel needs to be kept, y: the samples per pixel of the render pass.
+            public Vector4 Cutout;
+        }
+
+        // Both stages bind this block at descriptor binding 0, so they must declare the same fields in
+        // the same order as PBRMaterialUBO.
+        private const string MaterialUboSource = """
+            layout(binding = 0) uniform MaterialUBO {
+                mat4 model;
+                mat4 view;
+                mat4 projection;
+                vec4 albedo;
+                vec3 emissive;
+                float metallic;
+                float roughness;
+                float ambientOcclusion;
+                float normalMapStrength;
+                int textureFlags;
+                vec4 cutout;
+            } material;
+            """;
+
+        /// <summary>
+        /// Vertex shader for G-Buffer geometry pass with tangent support.
+        /// </summary>
+        private static string VertexShaderSource => $$"""
+            #version 450
+
+            layout(location = 0) in vec3 inPosition;
+            layout(location = 1) in vec3 inNormal;
+            layout(location = 2) in vec2 inTexCoord;
+            layout(location = 3) in vec4 inTangent;
+
+            {{MaterialUboSource}}
+
+            layout(location = 0) out vec3 fragWorldPos;
+            layout(location = 1) out vec3 fragNormal;
+            layout(location = 2) out vec2 fragTexCoord;
+            layout(location = 3) out mat3 fragTBN;
+            layout(location = 6) centroid out vec2 fragCoveredTexCoord;
+
+            void main() {
+                vec4 worldPos = material.model * vec4(inPosition, 1.0);
+                gl_Position = material.projection * material.view * worldPos;
+
+                fragWorldPos = worldPos.xyz;
+
+                mat3 normalMatrix = mat3(transpose(inverse(material.model)));
+                vec3 N = normalize(normalMatrix * inNormal);
+                // A tangent runs along the surface, so it follows the model matrix. The normal matrix would turn
+                // it within the surface under an uneven scale.
+                vec3 T = normalize(mat3(material.model) * inTangent.xyz);
+                // Re-orthogonalize T with respect to N
+                T = normalize(T - dot(T, N) * N);
+                vec3 B = cross(N, T) * inTangent.w;
+
+                fragNormal = N;
+                fragTexCoord = inTexCoord;
+                fragCoveredTexCoord = inTexCoord;
+                fragTBN = mat3(T, B, N);
+            }
+            """;
+
+        /// <summary>
+        /// Fragment shader for G-Buffer output with texture support.
+        /// Outputs: Position, Normal+Metallic, Albedo+Roughness, Emission+AO
+        /// </summary>
+        private static string FragmentShaderSource(int variant) => $$"""
+            #version 450
+            #define DOUBLE_SIDED {{((variant & DoubleSidedVariantBit) != 0 ? 1 : 0)}}
+            #define CUTOUT {{((variant & CutoutVariantBit) != 0 ? 1 : 0)}}
+
+            layout(location = 0) in vec3 fragWorldPos;
+            layout(location = 1) in vec3 fragNormal;
+            layout(location = 2) in vec2 fragTexCoord;
+            layout(location = 3) in mat3 fragTBN;
+            layout(location = 6) centroid in vec2 fragCoveredTexCoord;
+
+            {{MaterialUboSource}}
+
+            layout(binding = 1) uniform sampler2D albedoMap;
+            layout(binding = 2) uniform sampler2D normalMap;
+            layout(binding = 3) uniform sampler2D metallicRoughnessMap;
+            layout(binding = 4) uniform sampler2D emissiveMap;
+            layout(binding = 5) uniform sampler2D aoMap;
+
+            {{MaterialGpuResources.PartColorMapShaderSource}}
+            {{MaterialGpuResources.OpaqueColorMapShaderSource}}
+
+            // G-Buffer outputs
+            layout(location = 0) out vec4 outPosition;       // World position (RGB) + Valid flag (A)
+            layout(location = 1) out vec4 outNormalMetallic; // Normal (RGB encoded) + Metallic (A)
+            layout(location = 2) out vec4 outAlbedoRoughness; // Albedo (RGB) + Roughness (A)
+            layout(location = 3) out vec4 outEmissionAO;     // Emission (RGB) + AO (A)
+
+            void main() {
+                // Sample textures
+                vec4 metallicRoughnessSample = texture(metallicRoughnessMap, fragTexCoord);
+                vec4 emissiveSample = texture(emissiveMap, fragTexCoord);
+                float aoSample = texture(aoMap, fragTexCoord).r;
+
+                // Calculate final values
+                vec4 finalAlbedo = material.albedo;
+                if ((material.textureFlags & 1) != 0) {
+                    finalAlbedo *= (material.textureFlags & 64) != 0
+                        ? partColorMap(albedoMap, fragTexCoord, fragCoveredTexCoord, (material.textureFlags & 128) != 0)
+            #if CUTOUT
+                        : texture(albedoMap, fragTexCoord);
+            #else
+                        : opaqueColorMap(albedoMap, fragTexCoord, (material.textureFlags & 256) != 0);
+            #endif
+                }
+
+                float finalMetallic = material.metallic;
+                float finalRoughness = material.roughness;
+                if ((material.textureFlags & 4) != 0) {
+                    finalMetallic *= metallicRoughnessSample.b;
+                    finalRoughness *= metallicRoughnessSample.g;
+                }
+
+                vec3 finalEmissive = material.emissive;
+                if ((material.textureFlags & 8) != 0) {
+                    finalEmissive *= emissiveSample.rgb;
+                }
+
+                float finalAO = material.ambientOcclusion;
+                if ((material.textureFlags & 16) != 0) {
+                    finalAO *= aoSample;
+                }
+
+                // Normal mapping
+                vec3 N = normalize(fragNormal);
+                if ((material.textureFlags & 2) != 0) {
+                    vec3 normalSample = texture(normalMap, fragTexCoord).rgb;
+                    normalSample = normalSample * 2.0 - 1.0;
+                    normalSample.xy *= material.normalMapStrength;
+                    N = normalize(fragTBN * normalSample);
+                }
+
+            #if DOUBLE_SIDED
+                // A mirroring transform reverses the winding but not the normals.
+                if (gl_FrontFacing == (determinant(mat3(material.model)) < 0.0)) {
+                    N = -N;
+                }
+            #endif
+
+            #if CUTOUT
+                // After the texture reads: their derivatives are undefined once a neighbor is discarded.
+                // UnlitMaterial cuts out the same way and explains the steps.
+                float cutoff = material.cutout.x;
+                int samples = int(material.cutout.y);
+                float share = clamp((finalAlbedo.a - cutoff) / max(fwidth(finalAlbedo.a), 1e-4) + 1.0, 0.0, 1.0);
+                int kept = samples > 1 ? int(share * float(samples) + 0.5) : (finalAlbedo.a < cutoff ? 0 : 1);
+                if (kept == 0 || (finalAlbedo.a < cutoff && finalAlbedo.a < 1.0 / 255.0)) {
+                    discard;
+                }
+
+                gl_SampleMask[0] = kept >= samples ? -1 : (1 << kept) - 1;
+                finalAlbedo.rgb /= max(finalAlbedo.a, 1.0 / 255.0);
+            #endif
+
+                // Output world position with valid flag
+                outPosition = vec4(fragWorldPos, (material.textureFlags & 32) == 0 ? 1.0 : 2.0);
+
+                // Output normal (encoded to [0,1] range) with metallic
+                outNormalMetallic = vec4(N * 0.5 + 0.5, finalMetallic);
+
+                // Output albedo with roughness
+                outAlbedoRoughness = vec4(finalAlbedo.rgb, finalRoughness);
+
+                // Output emission with ambient occlusion
+                outEmissionAO = vec4(finalEmissive, finalAO);
+            }
+            """;
+    }
+}

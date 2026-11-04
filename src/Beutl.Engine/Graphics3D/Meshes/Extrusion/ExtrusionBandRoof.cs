@@ -480,3 +480,485 @@ internal sealed class ExtrusionBandRoof
                     }
 
                     return nodes[end.Index];
+                default:
+                    if (tops[end.Index] == int.MinValue && from >= 0)
+                        tops[end.Index] = float.IsNaN(roof.Tops[end.Index].X) ? -1 : Place(roof.Tops[end.Index], size, from);
+                    return tops[end.Index];
+            }
+        }
+
+        // The point at the position: one that is there already, or a new one in the triangle the way from a point
+        // leads to. -1 when the position is not inside the band.
+        private int Place(Vector2 position, float height, int from)
+        {
+            int existing = Find(position);
+            if (existing >= 0)
+                return existing;
+
+            int triangle = Walk(from, position, -1, null, out _);
+            if (triangle < 0)
+                return -1;
+
+            double nearest = double.PositiveInfinity;
+            int nearestEdge = -1;
+            for (int k = 0; k < 3; k++)
+            {
+                int p = _corners[(triangle * 3) + k], q = _corners[(triangle * 3) + ((k + 1) % 3)];
+                double distance = Orient(Points[p], Points[q], position) / Distance(Points[p], Points[q]);
+                if (distance < nearest)
+                {
+                    nearest = distance;
+                    nearestEdge = k;
+                }
+            }
+
+            if (!(nearest >= _near))
+            {
+                // On an edge: between two triangles the point parts both, and along a ring of its own height it is the
+                // ring's.
+                bool onRing = _neighbours[(triangle * 3) + nearestEdge] < 0;
+                if (onRing && _heights[_corners[(triangle * 3) + nearestEdge]] == height)
+                    return -1;
+
+                int parted = onRing ? -1 : SplitEdge(triangle, nearestEdge, position, height);
+                // A ring's edge stays whole, and the triangle across an edge can be so thin that the point lies beside
+                // it. The point goes into the triangle that holds it then, however near the edge: without it, every
+                // crease from here on would be missing.
+                if (parted >= 0 || !(nearest > 0))
+                    return parted;
+            }
+
+            return Insert(triangle, position, height);
+        }
+
+        private int AddPoint(Vector2 position, float height, int triangle)
+        {
+            int index = Points.Count;
+            Points.Add(position);
+            _heights.Add(height);
+            _triangleAt.Add(triangle);
+            _nextInCell.Add(-1);
+            AddToGrid(index);
+            return index;
+        }
+
+        private int Insert(int t, Vector2 position, float height)
+        {
+            int a = _corners[t * 3], b = _corners[(t * 3) + 1], c = _corners[(t * 3) + 2];
+            int acrossBc = _neighbours[(t * 3) + 1], acrossCa = _neighbours[(t * 3) + 2];
+            int n = AddPoint(position, height, t);
+            int t1 = AddTriangle(b, c, n, acrossBc, -1, t);
+            int t2 = AddTriangle(c, a, n, acrossCa, t, t1);
+            _neighbours[(t1 * 3) + 1] = t2;
+            _corners[(t * 3) + 2] = n;
+            _neighbours[(t * 3) + 1] = t1;
+            _neighbours[(t * 3) + 2] = t2;
+            Repoint(acrossBc, c, b, t1);
+            Repoint(acrossCa, a, c, t2);
+            _triangleAt[c] = t1;
+            return n;
+        }
+
+        // Parts the edge that starts at the triangle's corner k, and the two triangles along it, at the position.
+        private int SplitEdge(int t, int k, Vector2 position, float height)
+        {
+            int o = _neighbours[(t * 3) + k];
+            int a = _corners[(t * 3) + k], b = _corners[(t * 3) + ((k + 1) % 3)], c = _corners[(t * 3) + ((k + 2) % 3)];
+            int ko = EdgeOf(o, b, a);
+            if (ko < 0)
+                return -1;
+
+            int d = _corners[(o * 3) + ((ko + 2) % 3)];
+            // Each of the four must keep its area on the same side.
+            if (!(Orient(Points[a], position, Points[c]) > 0) || !(Orient(position, Points[b], Points[c]) > 0)
+                || !(Orient(Points[b], position, Points[d]) > 0) || !(Orient(position, Points[a], Points[d]) > 0))
+            {
+                return -1;
+            }
+
+            int acrossBc = _neighbours[(t * 3) + ((k + 1) % 3)], acrossCa = _neighbours[(t * 3) + ((k + 2) % 3)];
+            int acrossAd = _neighbours[(o * 3) + ((ko + 1) % 3)], acrossDb = _neighbours[(o * 3) + ((ko + 2) % 3)];
+            int n = AddPoint(position, height, t);
+            int t2 = _corners.Count / 3, o2 = t2 + 1;
+            SetTriangle(t, a, n, c, o2, t2, acrossCa);
+            AddTriangle(n, b, c, o, acrossBc, t);
+            SetTriangle(o, b, n, d, t2, o2, acrossDb);
+            AddTriangle(n, a, d, t, acrossAd, o);
+            Repoint(acrossBc, c, b, t2);
+            Repoint(acrossAd, d, a, o2);
+            _triangleAt[a] = t;
+            _triangleAt[b] = t2;
+            _triangleAt[c] = t;
+            _triangleAt[d] = o;
+            if (_creases.Remove(Undirected(a, b)))
+            {
+                _creases.Add(Undirected(a, n));
+                _creases.Add(Undirected(n, b));
+            }
+
+            return n;
+        }
+
+        private int AddTriangle(int a, int b, int c, int acrossAb, int acrossBc, int acrossCa)
+        {
+            int t = _corners.Count / 3;
+            _corners.Add(a);
+            _corners.Add(b);
+            _corners.Add(c);
+            _neighbours.Add(acrossAb);
+            _neighbours.Add(acrossBc);
+            _neighbours.Add(acrossCa);
+            return t;
+        }
+
+        private void SetTriangle(int t, int a, int b, int c, int acrossAb, int acrossBc, int acrossCa)
+        {
+            _corners[t * 3] = a;
+            _corners[(t * 3) + 1] = b;
+            _corners[(t * 3) + 2] = c;
+            _neighbours[t * 3] = acrossAb;
+            _neighbours[(t * 3) + 1] = acrossBc;
+            _neighbours[(t * 3) + 2] = acrossCa;
+        }
+
+        // Tells the triangle that its edge from one point to the other now has another triangle across it.
+        private void Repoint(int t, int from, int to, int across)
+        {
+            if (t < 0)
+                return;
+
+            int k = EdgeOf(t, from, to);
+            if (k >= 0)
+                _neighbours[(t * 3) + k] = across;
+        }
+
+        // Turns the edge that starts at the triangle's corner k to join the two corners across it.
+        private bool Turn(int t, int k, out int c, out int d)
+        {
+            int o = _neighbours[(t * 3) + k];
+            int a = _corners[(t * 3) + k], b = _corners[(t * 3) + ((k + 1) % 3)];
+            c = _corners[(t * 3) + ((k + 2) % 3)];
+            d = -1;
+            if (o < 0)
+                return false;
+
+            int ko = EdgeOf(o, b, a);
+            if (ko < 0)
+                return false;
+
+            d = _corners[(o * 3) + ((ko + 2) % 3)];
+            // The two triangles must make a shape the other diagonal lies inside.
+            double first = Orient(Points[a], Points[d], Points[c]), second = Orient(Points[d], Points[b], Points[c]);
+            double smallest = Math.Min(first, second);
+            if (!(smallest > 0) || smallest < 1e-12 * Math.Max(first, second))
+                return false;
+
+            int acrossBc = _neighbours[(t * 3) + ((k + 1) % 3)], acrossCa = _neighbours[(t * 3) + ((k + 2) % 3)];
+            int acrossAd = _neighbours[(o * 3) + ((ko + 1) % 3)], acrossDb = _neighbours[(o * 3) + ((ko + 2) % 3)];
+            SetTriangle(t, a, d, c, acrossAd, o, acrossCa);
+            SetTriangle(o, d, b, c, acrossDb, acrossBc, t);
+            Repoint(acrossAd, d, a, t);
+            Repoint(acrossBc, c, b, o);
+            _triangleAt[a] = t;
+            _triangleAt[b] = o;
+            _triangleAt[c] = t;
+            _triangleAt[d] = t;
+            return true;
+        }
+
+        // Makes the straight line between two points an edge by turning the edges that cross it.
+        private bool MakeEdge(int from, int to, int depth)
+        {
+            if (from == to)
+                return false;
+            if (HasEdge(from, to))
+            {
+                _creases.Add(Undirected(from, to));
+                return true;
+            }
+
+            _crossed.Clear();
+            int reached = Walk(from, Points[to], to, _crossed, out int through);
+            if (reached < 0)
+                return false;
+
+            // A point on the way parts the line in two.
+            if (through >= 0)
+                return depth < 4 && MakeEdge(from, through, depth + 1) && MakeEdge(through, to, depth + 1);
+
+            _toTurn.Clear();
+            foreach ((int Left, int Right) edge in _crossed)
+            {
+                if (_creases.Contains(Undirected(edge.Left, edge.Right)))
+                    return false;
+
+                _toTurn.Enqueue(edge);
+            }
+
+            Vector2 start = Points[from], end = Points[to];
+            int budget = (_toTurn.Count * _toTurn.Count * 4) + 32;
+            while (_toTurn.TryDequeue(out (int Left, int Right) edge))
+            {
+                if (--budget < 0)
+                    return false;
+
+                if (!FindEdge(edge.Right, edge.Left, out int t, out int k))
+                    return false;
+
+                if (!Turn(t, k, out int c, out int d))
+                {
+                    if (d < 0)
+                        return false;
+
+                    // Not yet: turning the others first makes room.
+                    _toTurn.Enqueue(edge);
+                    continue;
+                }
+
+                if (c == from || c == to || d == from || d == to)
+                    continue;
+
+                double sideOfC = Orient(start, end, Points[c]), sideOfD = Orient(start, end, Points[d]);
+                if (sideOfC > 0 && sideOfD < 0)
+                    _toTurn.Enqueue((c, d));
+                else if (sideOfC < 0 && sideOfD > 0)
+                    _toTurn.Enqueue((d, c));
+            }
+
+            if (!HasEdge(from, to))
+                return false;
+
+            _creases.Add(Undirected(from, to));
+            return true;
+        }
+
+        // Follows the straight line from a point toward a position through the triangles. Returns the triangle
+        // that holds the position, or the one that has the target as a corner, and -1 when the line leaves the
+        // band first. The edges it crosses go to crossed, each with its end on the left of the line first.
+        private int Walk(int from, Vector2 position, int target, List<(int Left, int Right)>? crossed, out int through)
+        {
+            through = -1;
+            if (!CollectFan(from))
+                return -1;
+
+            Vector2 start = Points[from];
+            double length = Distance(start, position);
+            if (!(length > 0))
+                return -1;
+
+            // The triangle at the point whose corner the line leaves through: the one it is deepest inside of.
+            int t = -1, left = -1, right = -1;
+            double deepest = double.NegativeInfinity;
+            foreach (int candidate in _fan)
+            {
+                int k = IndexOf(candidate, from);
+                int a = _corners[(candidate * 3) + ((k + 1) % 3)], b = _corners[(candidate * 3) + ((k + 2) % 3)];
+                if (a == target || b == target)
+                    return candidate;
+
+                double inside = Math.Min(
+                    Orient(start, Points[a], position) / Distance(start, Points[a]),
+                    Orient(start, position, Points[b]) / Distance(start, Points[b]));
+                if (inside > deepest)
+                {
+                    deepest = inside;
+                    t = candidate;
+                    right = a;
+                    left = b;
+                }
+            }
+
+            if (t < 0 || deepest < -_near)
+                return -1;
+
+            if (target < 0 && Orient(Points[right], Points[left], position) >= 0)
+                return t;
+
+            for (int steps = (_corners.Count / 3) + 16; steps > 0; steps--)
+            {
+                crossed?.Add((left, right));
+                int k = EdgeOf(t, right, left);
+                int o = k < 0 ? -1 : _neighbours[(t * 3) + k];
+                if (o < 0)
+                    return -1;
+
+                int ko = EdgeOf(o, left, right);
+                if (ko < 0)
+                    return -1;
+
+                int c = _corners[(o * 3) + ((ko + 2) % 3)];
+                if (c == target)
+                    return o;
+
+                double side = Orient(start, position, Points[c]);
+                if (target >= 0 && Math.Abs(side) <= _near * length && through < 0)
+                {
+                    // Only a point between the two ends parts the line.
+                    double along = (((double)Points[c].X - start.X) * ((double)position.X - start.X))
+                        + (((double)Points[c].Y - start.Y) * ((double)position.Y - start.Y));
+                    if (along > 0 && along < length * length)
+                    {
+                        through = c;
+                        return o;
+                    }
+                }
+
+                if (side > 0)
+                {
+                    if (target < 0 && Orient(Points[right], Points[c], position) >= 0)
+                        return o;
+
+                    left = c;
+                }
+                else
+                {
+                    if (target < 0 && Orient(Points[c], Points[left], position) >= 0)
+                        return o;
+
+                    right = c;
+                }
+
+                t = o;
+            }
+
+            return -1;
+        }
+
+        private bool HasEdge(int a, int b)
+        {
+            return FindEdge(a, b, out _, out _) || FindEdge(b, a, out _, out _);
+        }
+
+        // The triangle with an edge from one point to the other, and the corner the edge starts at.
+        private bool FindEdge(int from, int to, out int triangle, out int corner)
+        {
+            triangle = -1;
+            corner = -1;
+            if (!CollectFan(from))
+                return false;
+
+            foreach (int t in _fan)
+            {
+                int k = IndexOf(t, from);
+                if (_corners[(t * 3) + ((k + 1) % 3)] == to)
+                {
+                    triangle = t;
+                    corner = k;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // The triangles around a point, in _fan.
+        private bool CollectFan(int point)
+        {
+            _fan.Clear();
+            int first = _triangleAt[point];
+            if (first < 0)
+                return false;
+
+            int t = first;
+            for (int guard = 0; guard < 4096; guard++)
+            {
+                _fan.Add(t);
+                int k = IndexOf(t, point);
+                if (k < 0)
+                    return false;
+
+                t = _neighbours[(t * 3) + k];
+                if (t == first)
+                    return true;
+                if (t < 0)
+                    break;
+            }
+
+            // A point on a ring: the triangles on the other side of the first one.
+            t = first;
+            for (int guard = 0; guard < 4096; guard++)
+            {
+                int k = IndexOf(t, point);
+                if (k < 0)
+                    return false;
+
+                t = _neighbours[(t * 3) + ((k + 2) % 3)];
+                if (t < 0 || t == first)
+                    break;
+
+                _fan.Add(t);
+            }
+
+            return true;
+        }
+
+        private int IndexOf(int t, int point)
+        {
+            if (_corners[t * 3] == point)
+                return 0;
+            if (_corners[(t * 3) + 1] == point)
+                return 1;
+            return _corners[(t * 3) + 2] == point ? 2 : -1;
+        }
+
+        private int EdgeOf(int t, int from, int to)
+        {
+            int k = IndexOf(t, from);
+            return k >= 0 && _corners[(t * 3) + ((k + 1) % 3)] == to ? k : -1;
+        }
+
+        private long Cell(double x, double y)
+        {
+            return Key((int)Math.Floor(x / _cellSize), (int)Math.Floor(y / _cellSize));
+        }
+
+        private void AddToGrid(int point)
+        {
+            long cell = Cell(Points[point].X, Points[point].Y);
+            if (_firstInCell.TryGetValue(cell, out int first))
+                _nextInCell[point] = first;
+            _firstInCell[cell] = point;
+        }
+
+        // The nearest point within the tolerance of the position, or -1.
+        private int Find(Vector2 position)
+        {
+            int found = -1;
+            double nearest = _near;
+            int column = (int)Math.Floor(position.X / _cellSize), row = (int)Math.Floor(position.Y / _cellSize);
+            for (int dy = -1; dy <= 1; dy++)
+            {
+                for (int dx = -1; dx <= 1; dx++)
+                {
+                    if (!_firstInCell.TryGetValue(Key(column + dx, row + dy), out int point))
+                        continue;
+
+                    for (; point >= 0; point = _nextInCell[point])
+                    {
+                        double distance = Distance(Points[point], position);
+                        if (distance <= nearest)
+                        {
+                            nearest = distance;
+                            found = point;
+                        }
+                    }
+                }
+            }
+
+            return found;
+        }
+
+        private static double Distance(Vector2 a, Vector2 b)
+        {
+            double dx = (double)a.X - b.X, dy = (double)a.Y - b.Y;
+            return Math.Sqrt((dx * dx) + (dy * dy));
+        }
+
+        // Twice the area of the triangle, positive when it runs as the band's triangles do: counter-clockwise on
+        // the canvas.
+        private static double Orient(Vector2 a, Vector2 b, Vector2 c)
+        {
+            return (((double)b.Y - a.Y) * ((double)c.X - a.X)) - (((double)b.X - a.X) * ((double)c.Y - a.Y));
+        }
+    }
+}

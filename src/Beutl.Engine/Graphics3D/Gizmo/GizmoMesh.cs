@@ -279,3 +279,284 @@ internal static class GizmoMesh
             AddDoubleSidedTriangle(vertexList, indexList, headCenter, h1, h0, 0.4f);
         }
 
+        vertices = vertexList.ToArray();
+        indices = indexList.ToArray();
+    }
+
+    private static void AddDoubleSidedTriangle(
+        List<GizmoVertex> vertices,
+        List<uint> indices,
+        Vector3 a,
+        Vector3 b,
+        Vector3 c,
+        float brightness)
+    {
+        uint baseIndex = (uint)vertices.Count;
+        var color = new Vector3(brightness);
+        vertices.Add(new GizmoVertex(a, color));
+        vertices.Add(new GizmoVertex(b, color));
+        vertices.Add(new GizmoVertex(c, color));
+        indices.Add(baseIndex);
+        indices.Add(baseIndex + 1);
+        indices.Add(baseIndex + 2);
+        indices.Add(baseIndex);
+        indices.Add(baseIndex + 2);
+        indices.Add(baseIndex + 1);
+    }
+
+    private static void CreateArrow(Vector3 origin, Vector3 direction, Vector3 color, List<GizmoVertex> vertices, List<uint> indices)
+    {
+        uint baseIndex = (uint)vertices.Count;
+
+        GetPerpendicularBasis(direction, out var right, out var up);
+
+        float shaftLength = GizmoDimensions.ArrowLength - ArrowHeadLength;
+
+        for (int i = 0; i < CircleSegments; i++)
+        {
+            float angle = i * MathF.PI * 2 / CircleSegments;
+            float cos = MathF.Cos(angle);
+            float sin = MathF.Sin(angle);
+
+            var offset = right * cos * ArrowShaftRadius + up * sin * ArrowShaftRadius;
+
+            vertices.Add(new GizmoVertex(origin + offset, color));
+            vertices.Add(new GizmoVertex(origin + direction * shaftLength + offset, color));
+        }
+
+        AddCylinderSideIndices(indices, baseIndex);
+
+        uint coneBaseIndex = (uint)vertices.Count;
+        var coneBase = origin + direction * shaftLength;
+        var coneTip = origin + direction * GizmoDimensions.ArrowLength;
+
+        for (int i = 0; i < CircleSegments; i++)
+        {
+            float angle = i * MathF.PI * 2 / CircleSegments;
+            float cos = MathF.Cos(angle);
+            float sin = MathF.Sin(angle);
+
+            var offset = right * cos * ArrowHeadRadius + up * sin * ArrowHeadRadius;
+            vertices.Add(new GizmoVertex(coneBase + offset, color));
+        }
+
+        uint tipIndex = (uint)vertices.Count;
+        vertices.Add(new GizmoVertex(coneTip, color));
+
+        for (int i = 0; i < CircleSegments; i++)
+        {
+            uint i0 = coneBaseIndex + (uint)i;
+            uint i1 = coneBaseIndex + (uint)((i + 1) % CircleSegments);
+
+            indices.Add(i0);
+            indices.Add(i1);
+            indices.Add(tipIndex);
+        }
+
+        uint capCenterIndex = (uint)vertices.Count;
+        vertices.Add(new GizmoVertex(coneBase, color));
+
+        for (int i = 0; i < CircleSegments; i++)
+        {
+            uint i0 = coneBaseIndex + (uint)i;
+            uint i1 = coneBaseIndex + (uint)((i + 1) % CircleSegments);
+
+            indices.Add(i1);
+            indices.Add(i0);
+            indices.Add(capCenterIndex);
+        }
+    }
+
+    private static void CreateRing(Vector3 axis, Vector3 color, List<GizmoVertex> vertices, List<uint> indices)
+    {
+        uint baseIndex = (uint)vertices.Count;
+
+        // Calculate perpendicular vectors for the ring plane
+        var up = Math.Abs(Vector3.Dot(axis, Vector3.UnitY)) < 0.99f ? Vector3.UnitY : Vector3.UnitX;
+        var tangent1 = Vector3.Normalize(Vector3.Cross(axis, up));
+        var tangent2 = Vector3.Normalize(Vector3.Cross(axis, tangent1));
+
+        // Create torus (ring) - only draw 270 degrees for visibility
+        float arcAngle = MathF.PI * 1.5f; // 270 degrees
+
+        for (int i = 0; i <= RotateRingSegments; i++)
+        {
+            float majorAngle = i * arcAngle / RotateRingSegments;
+            float majorCos = MathF.Cos(majorAngle);
+            float majorSin = MathF.Sin(majorAngle);
+
+            var ringCenter = tangent1 * majorCos * GizmoDimensions.RotateRingRadius
+                + tangent2 * majorSin * GizmoDimensions.RotateRingRadius;
+            var ringDir = Vector3.Normalize(ringCenter);
+
+            // Create small circle around the ring center (tube cross-section)
+            for (int j = 0; j < CircleSegments; j++)
+            {
+                float minorAngle = j * MathF.PI * 2 / CircleSegments;
+                float minorCos = MathF.Cos(minorAngle);
+                float minorSin = MathF.Sin(minorAngle);
+
+                var tubeOffset = ringDir * minorCos * RotateRingThickness + axis * minorSin * RotateRingThickness;
+                vertices.Add(new GizmoVertex(ringCenter + tubeOffset, color));
+            }
+        }
+
+        // Indices for the torus
+        for (int i = 0; i < RotateRingSegments; i++)
+        {
+            for (int j = 0; j < CircleSegments; j++)
+            {
+                uint i0 = baseIndex + (uint)(i * CircleSegments + j);
+                uint i1 = baseIndex + (uint)(i * CircleSegments + (j + 1) % CircleSegments);
+                uint i2 = baseIndex + (uint)((i + 1) * CircleSegments + j);
+                uint i3 = baseIndex + (uint)((i + 1) * CircleSegments + (j + 1) % CircleSegments);
+
+                indices.Add(i0);
+                indices.Add(i2);
+                indices.Add(i1);
+                indices.Add(i1);
+                indices.Add(i2);
+                indices.Add(i3);
+            }
+        }
+    }
+
+    private static void CreateScaleAxis(Vector3 direction, Vector3 color, List<GizmoVertex> vertices, List<uint> indices)
+    {
+        uint baseIndex = (uint)vertices.Count;
+
+        // Calculate perpendicular vectors
+        GetPerpendicularBasis(direction, out var right, out var up);
+
+        // Create line (thin cylinder)
+        for (int i = 0; i < CircleSegments; i++)
+        {
+            float angle = i * MathF.PI * 2 / CircleSegments;
+            float cos = MathF.Cos(angle);
+            float sin = MathF.Sin(angle);
+
+            var offset = right * cos * ArrowShaftRadius + up * sin * ArrowShaftRadius;
+
+            vertices.Add(new GizmoVertex(offset, color));
+            vertices.Add(new GizmoVertex(direction * GizmoDimensions.ScaleLineLength + offset, color));
+        }
+
+        // Line indices
+        AddCylinderSideIndices(indices, baseIndex);
+
+        // Create cube at the end
+        CreateCube(direction * GizmoDimensions.ScaleLineLength, ScaleCubeSize, color, vertices, indices);
+    }
+
+    /// <summary>
+    /// Gets two unit vectors perpendicular to <paramref name="direction"/> and to each other, crossing with X instead
+    /// of Y when the direction is (nearly) along Y.
+    /// </summary>
+    private static void GetPerpendicularBasis(Vector3 direction, out Vector3 right, out Vector3 up)
+    {
+        up = Math.Abs(Vector3.Dot(direction, Vector3.UnitY)) < 0.99f ? Vector3.UnitY : Vector3.UnitX;
+        right = Vector3.Normalize(Vector3.Cross(direction, up));
+        up = Vector3.Normalize(Vector3.Cross(right, direction));
+    }
+
+    /// <summary>
+    /// Adds the side triangles of a cylinder whose <see cref="CircleSegments"/> bottom and top vertices alternate from
+    /// <paramref name="baseIndex"/>.
+    /// </summary>
+    private static void AddCylinderSideIndices(List<uint> indices, uint baseIndex)
+    {
+        for (int i = 0; i < CircleSegments; i++)
+        {
+            uint i0 = baseIndex + (uint)(i * 2);
+            uint i1 = baseIndex + (uint)(i * 2 + 1);
+            uint i2 = baseIndex + (uint)(((i + 1) % CircleSegments) * 2);
+            uint i3 = baseIndex + (uint)(((i + 1) % CircleSegments) * 2 + 1);
+
+            indices.Add(i0);
+            indices.Add(i2);
+            indices.Add(i1);
+            indices.Add(i1);
+            indices.Add(i2);
+            indices.Add(i3);
+        }
+    }
+
+    private static void CreateCube(Vector3 center, float size, Vector3 color, List<GizmoVertex> vertices, List<uint> indices)
+    {
+        uint baseIndex = (uint)vertices.Count;
+        float half = size * 0.5f;
+
+        // 8 cube vertices
+        Vector3[] cubeVerts =
+        [
+            center + new Vector3(-half, -half, half),
+            center + new Vector3(half, -half, half),
+            center + new Vector3(half, half, half),
+            center + new Vector3(-half, half, half),
+            center + new Vector3(half, -half, -half),
+            center + new Vector3(-half, -half, -half),
+            center + new Vector3(-half, half, -half),
+            center + new Vector3(half, half, -half)
+        ];
+
+        foreach (var v in cubeVerts)
+        {
+            vertices.Add(new GizmoVertex(v, color));
+        }
+
+        // 12 triangles (36 indices)
+        uint[] cubeIndices =
+        [
+            0, 2, 1, 0, 3, 2,
+            4, 6, 5, 4, 7, 6,
+            3, 7, 2, 3, 6, 7,
+            5, 1, 4, 5, 0, 1,
+            1, 7, 4, 1, 2, 7,
+            5, 3, 0, 5, 6, 3
+        ];
+
+        foreach (var idx in cubeIndices)
+        {
+            indices.Add(baseIndex + idx);
+        }
+    }
+
+    /// <summary>
+    /// Creates a plane indicator quad for translation gizmo.
+    /// The quad is positioned at (PlaneOffset, PlaneOffset) in the plane defined by axis1 and axis2.
+    /// </summary>
+    private static void CreatePlaneQuad(Vector3 axis1, Vector3 axis2, Vector3 color, List<GizmoVertex> vertices, List<uint> indices)
+    {
+        uint baseIndex = (uint)vertices.Count;
+
+        // Create a small quad in the plane defined by axis1 and axis2
+        // Positioned at offset from center
+        var corner = axis1 * GizmoDimensions.PlaneOffset + axis2 * GizmoDimensions.PlaneOffset;
+        var v0 = corner;
+        var v1 = corner + axis1 * GizmoDimensions.PlaneSize;
+        var v2 = corner + axis1 * GizmoDimensions.PlaneSize + axis2 * GizmoDimensions.PlaneSize;
+        var v3 = corner + axis2 * GizmoDimensions.PlaneSize;
+
+        vertices.Add(new GizmoVertex(v0, color));
+        vertices.Add(new GizmoVertex(v1, color));
+        vertices.Add(new GizmoVertex(v2, color));
+        vertices.Add(new GizmoVertex(v3, color));
+
+        // Two triangles for the quad (both sides for double-sided rendering)
+        // Front face
+        indices.Add(baseIndex + 0);
+        indices.Add(baseIndex + 1);
+        indices.Add(baseIndex + 2);
+        indices.Add(baseIndex + 0);
+        indices.Add(baseIndex + 2);
+        indices.Add(baseIndex + 3);
+
+        // Back face
+        indices.Add(baseIndex + 0);
+        indices.Add(baseIndex + 2);
+        indices.Add(baseIndex + 1);
+        indices.Add(baseIndex + 0);
+        indices.Add(baseIndex + 3);
+        indices.Add(baseIndex + 2);
+    }
+}
