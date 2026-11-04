@@ -259,3 +259,265 @@ internal sealed class AgentHostStoreTools(EditorService editor)
         [Description("Release title, at most 50 characters.")] string? title = null,
         [Description("Release notes, at most 1000 characters.")] string? releaseNotes = null,
         [Description("Beutl versions the release supports: a version or a NuGet version range. A store project's release keeps one.")] string? targetVersion = null,
+        [Description("true makes the release public; false hides it.")] bool? @public = null,
+        [Description("Release notes per language: [{\"lang\": a language code the Store supports, such as \"ja\", \"en\" or \"zh-CN\", \"releaseNotes\"}]. "
+            + "The Store rejects a language it does not support. "
+            + "\"\" removes that language's notes, so the Store shows releaseNotes instead.")] ReleaseTranslation[]? translations = null,
+        CancellationToken cancellationToken = default)
+        => RunAsync(async (app, token) =>
+        {
+            RequirePackageId(packageId);
+            string normalized = RequireVersion(version);
+            if (title is null && releaseNotes is null && targetVersion is null && @public is null && translations is null)
+                throw InvalidValue("Pass at least one change.", null);
+            if (translations is not null)
+                RequireUniqueLanguages(translations.Select(translation => translation?.Lang));
+
+            DeveloperReleaseResponse release = await StoreProjects.UpdateReleaseAsync(app, packageId, normalized,
+                new UpdateDeveloperReleaseRequest
+                {
+                    Title = title,
+                    Description = releaseNotes,
+                    TargetVersion = targetVersion,
+                    Published = @public,
+                    Translations = translations?.Select(translation => new DeveloperReleaseTranslationRequest
+                    {
+                        Lang = translation.Lang,
+                        Description = translation.ReleaseNotes,
+                    }).ToArray(),
+                }, token).ConfigureAwait(false);
+            Notify(editor, ExtensionsStrings.StoreProject_Title,
+                string.Format(ExtensionsStrings.StoreProject_ReleaseUpdated, packageId, release.Version), packageId);
+            return new UpdateReleaseResponse(packageId, ToRelease(release));
+        }, cancellationToken, release: true);
+
+    [McpServerTool(Name = "delete_store_release", Destructive = true, OpenWorld = true)]
+    [Description("Deletes a release from one of the signed-in user's Beutl Store projects, with its file. It cannot be undone, "
+        + "and the deleted version cannot be published to the project again: publish a higher version instead. "
+        + "Errors: sign_in_required, store_project_not_found, store_project_not_owned, release_not_found, store_request_failed.")]
+    public Task<ToolResult<DeleteReleaseResponse>> DeleteStoreRelease(
+        [Description("Package ID of one of the user's projects, as list_store_projects returns it.")] string packageId,
+        [Description("Version of the release, as read_store_project lists it.")] string version,
+        CancellationToken cancellationToken = default)
+        => RunAsync(async (app, token) =>
+        {
+            RequirePackageId(packageId);
+            string normalized = RequireVersion(version);
+            await StoreProjects.DeleteReleaseAsync(app, packageId, normalized, token).ConfigureAwait(false);
+            Notify(editor, ExtensionsStrings.StoreProject_Title,
+                string.Format(ExtensionsStrings.StoreProject_ReleaseDeleted, packageId, normalized), packageId);
+            return new DeleteReleaseResponse(packageId, normalized, "deleted");
+        }, cancellationToken, release: true);
+
+    [McpServerTool(Name = "delete_store_project", Destructive = true, OpenWorld = true)]
+    [Description("Deletes one of the signed-in user's Beutl Store projects: the whole project, every release and its listing. It cannot be undone. "
+        + "A package ID that was ever published stays reserved, so a project with it cannot be created again, by publish_extension either. "
+        + "Errors: sign_in_required, store_project_not_found, store_project_not_owned, store_request_failed.")]
+    public Task<ToolResult<DeleteProjectResponse>> DeleteStoreProject(
+        [Description("Package ID of one of the user's projects, as list_store_projects returns it.")] string packageId,
+        CancellationToken cancellationToken = default)
+        => RunAsync(async (app, token) =>
+        {
+            RequirePackageId(packageId);
+            await StoreProjects.DeleteAsync(app, packageId, token).ConfigureAwait(false);
+            // The project's dashboard page is gone, so the notification links nowhere.
+            Notify(editor, ExtensionsStrings.StoreProject_Title, string.Format(ExtensionsStrings.StoreProject_Deleted, packageId),
+                dashboardPackageId: null);
+            return new DeleteProjectResponse(packageId, "deleted");
+        }, cancellationToken);
+
+    internal static ProjectResponse ToProject(DeveloperPackageResponse project)
+    {
+        bool store = IsStore(project.Audience);
+        return new ProjectResponse(project.Name, Kind(project.Audience), project.Published, project.DisplayName,
+            project.ShortDescription, project.Description, project.PackageType, project.Tags, project.IconUrl,
+            [.. project.Screenshots.Select(screenshot => new Screenshot(screenshot.Id, screenshot.Url))],
+            [.. project.Translations.Select(translation => new ProjectTranslation(translation.Lang, translation.DisplayName,
+                translation.ShortDescription, translation.Description))],
+            [.. project.Releases.Select(ToRelease)],
+            PackagePublisher.DashboardUrl(project.Name), StoreProjects.StoreUrl(project.Name),
+            store ? Missing(project) : []);
+    }
+
+    internal static ToolError ToError(StoreProjectException exception, string? step = null, bool release = false)
+        => exception.Failure switch
+        {
+            StoreProjectFailure.SignInRequired => new ToolError("sign_in_required", exception.Message,
+                Hint: "Ask the user to sign in to Beutl, then call this again."),
+            StoreProjectFailure.ProjectNotFound => new ToolError("store_project_not_found", exception.Message, "packageId",
+                "list_store_projects lists the user's projects."),
+            StoreProjectFailure.NotOwner => new ToolError("store_project_not_owned", exception.Message, "packageId",
+                "Use the package ID of one of the user's own projects."),
+            StoreProjectFailure.ReleaseNotFound => new ToolError("release_not_found", exception.Message, "version",
+                "read_store_project lists the project's releases."),
+            StoreProjectFailure.ScreenshotNotFound => new ToolError("screenshot_not_found", exception.Message, "screenshots",
+                "read_store_project lists the project's screenshots."),
+            StoreProjectFailure.InvalidValue => new ToolError("invalid_value", exception.Message,
+                ToParameter(exception.Field, release) ?? step),
+            StoreProjectFailure.InvalidPackageName => new ToolError("invalid_package_id", exception.Message, Hint: PackageIdRule),
+            StoreProjectFailure.PackageNameUnavailable => new ToolError("package_id_unavailable", exception.Message,
+                Hint: "Use another package ID."),
+            StoreProjectFailure.InvalidImage => new ToolError("invalid_image", exception.Message, step,
+                "Use a PNG, JPEG, GIF or WebP image."),
+            StoreProjectFailure.ImageTooLarge => new ToolError("image_too_large", exception.Message, step,
+                $"Use an image of at most {StoreProjects.MaxImageBytes / (1024 * 1024)} MiB."),
+            StoreProjectFailure.QuotaExceeded => new ToolError("storage_quota_exceeded", exception.Message, step),
+            StoreProjectFailure.ReleaseHasNoFile => new ToolError("release_has_no_file", exception.Message, "public",
+                "Only a release published with its file can be made public; publish_extension publishes a new version."),
+            StoreProjectFailure.Failed when StoreRequestFailure.StatusCode(exception) is { } status =>
+                FormatStoreProjectFailure(exception, status, step),
+            _ => new ToolError("store_request_failed", exception.Message, step),
+        };
+
+    private static ToolError FormatStoreProjectFailure(StoreProjectException exception, HttpStatusCode status, string? step)
+    {
+        s_logger.LogWarning(exception, "A Beutl Store request failed.");
+        string prefix = $"The Store refused the request ({(int)status}): ";
+        string message = exception.Message.StartsWith(prefix, StringComparison.Ordinal)
+            ? $"The Beutl Store answered with an error ({(int)status}): {exception.Message[prefix.Length..]}"
+            : $"The Beutl Store answered with an error ({(int)status}).";
+        return new ToolError("store_request_failed", message, step, StoreRequestFailure.RetryHint);
+    }
+
+    // Tells the user what an agent changed in the Store, without stopping either of them.
+    internal static void Notify(EditorService editor, string title, string message, string? dashboardPackageId)
+    {
+        if (editor.AppServices.GetService(typeof(INotificationService)) is not INotificationService notifications)
+            return;
+
+        NotificationAction[]? actions = dashboardPackageId is null
+            ? null
+            : [new NotificationAction(ExtensionsStrings.StoreProject_OpenDashboard,
+                () => AppUpdateController.OpenUrl(notifications, PackagePublisher.DashboardUrl(dashboardPackageId)))];
+        notifications.ShowSuccess(title, message, actions: actions);
+    }
+
+    // The hint of an error that came after the Store accepted some changes.
+    internal static ToolError AfterPartialChange(ToolError error, string saved = "Some changes were saved before this failed")
+        => error with
+        {
+            Hint = $"{saved}; read_store_project shows the project as it is now."
+                   + (error.Hint is null ? "" : " " + error.Hint),
+        };
+
+    private async Task<ToolResult<T>> RunAsync<T>(Func<BeutlApiApplication, CancellationToken, Task<T>> run,
+        CancellationToken cancellationToken, bool release = false)
+    {
+        try
+        {
+            BeutlApiApplication app = RequireApplication();
+            using CancellationTokenSource lifetime = app.CreateLifetimeLinkedTokenSource(cancellationToken);
+            return ToolResult<T>.Success(await run(app, lifetime.Token).ConfigureAwait(false));
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new ToolResult<T>(default, ToToolError(ex, step: null, release, cancellationToken));
+        }
+    }
+
+    private static ToolError ToToolError(Exception exception, string? step, bool release, CancellationToken cancellationToken)
+    {
+        if (exception is ReconcileException reconcile)
+            return reconcile.Error;
+        if (exception is StoreProjectException store)
+            return ToError(store, step, release);
+        if (StoreRequestFailure.IsStoreRequestFailure(exception, cancellationToken))
+            return StoreRequestFailure.ToToolError(exception, step, StoreRequestFailure.RetryHint);
+
+        s_logger.LogWarning(exception, "A Beutl Store request failed.");
+        return new ToolError("store_request_failed", $"The Store request failed ({exception.GetType().Name}).", step,
+            "See the Beutl log for details.");
+    }
+
+    // The tool parameter a field of the Store's request stands for. Two have other names here.
+    private static string? ToParameter(string? field, bool release) => field switch
+    {
+        "published" => "public",
+        "description" when release => "releaseNotes",
+        "ids" => "screenshots",
+        _ => field,
+    };
+
+    private static ProjectRelease ToRelease(DeveloperReleaseResponse release)
+        => new(release.Version, release.Title, release.Description, release.TargetVersion, release.Published, release.HasFile,
+            release.Downloads, [.. release.Translations.Select(translation => new ReleaseTranslation(translation.Lang, translation.Description))]);
+
+    private static bool IsStore(string audience) => StringComparer.OrdinalIgnoreCase.Equals(audience, StoreProjects.StoreAudience);
+
+    private static string Kind(string audience) => IsStore(audience) ? "store" : "library";
+
+    private static string[] Missing(DeveloperPackageResponse project)
+    {
+        var missing = new List<string>();
+        if (string.IsNullOrWhiteSpace(project.DisplayName))
+            missing.Add("displayName");
+        if (string.IsNullOrWhiteSpace(project.ShortDescription))
+            missing.Add("shortDescription");
+        if (string.IsNullOrWhiteSpace(project.Description))
+            missing.Add("description");
+        if (string.IsNullOrEmpty(project.IconUrl))
+            missing.Add("icon");
+        if (project.Screenshots.Length == 0)
+            missing.Add("screenshots");
+        return [.. missing];
+    }
+
+    // Each entry that is not a path must be a screenshot the project has, once, so that the reorder holds exactly its
+    // screenshots.
+    private static void RequireKnownScreenshots(string[] screenshots, StoreImage?[] uploads, string[] current)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < screenshots.Length; i++)
+        {
+            if (uploads[i] is not null)
+                continue;
+
+            string id = screenshots[i];
+            if (!current.Contains(id, StringComparer.Ordinal))
+            {
+                throw new ReconcileException(new ToolError("screenshot_not_found",
+                    $"'{id}' is neither a screenshot of the project nor an absolute image path.", "screenshots",
+                    "read_store_project lists the project's screenshots."));
+            }
+
+            if (!seen.Add(id))
+                throw InvalidValue($"The screenshot '{id}' is listed twice.", "screenshots");
+        }
+    }
+
+    // One entry of listing text per language; the API decides which languages it accepts, so the list is not kept here.
+    private static void RequireUniqueLanguages(IEnumerable<string?> languages)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string? language in languages)
+        {
+            if (string.IsNullOrWhiteSpace(language))
+                throw InvalidValue("Each translation needs a lang.", "translations");
+            if (!seen.Add(language))
+                throw InvalidValue($"The translation for {language} is given twice.", "translations");
+        }
+    }
+
+    private static void RequirePackageId(string packageId)
+    {
+        if (string.IsNullOrWhiteSpace(packageId))
+            throw InvalidValue("Provide the package ID of one of the user's projects.", "packageId");
+    }
+
+    // The Store finds a release by its normalized version, so 1.0 finds 1.0.0.
+    private static string RequireVersion(string version)
+        => NuGetVersion.TryParse(version, out NuGetVersion? parsed)
+            ? parsed.ToNormalizedString()
+            : throw InvalidValue("Provide the release's version, such as 1.2.0.", "version");
+
+    private static ReconcileException InvalidValue(string message, string? target)
+        => new(new ToolError("invalid_value", message, target));
+
+    private BeutlApiApplication RequireApplication()
+        => editor.ApiApplication ?? throw new ReconcileException(new ToolError(ErrorCode.LiveUnavailable,
+            "The Beutl Store is unavailable in this Beutl instance."));
+}

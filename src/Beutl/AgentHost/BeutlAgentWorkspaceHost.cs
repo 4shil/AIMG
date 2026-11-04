@@ -248,3 +248,254 @@ internal sealed partial class BeutlAgentWorkspaceHost(
         {
             if (!frame.Save(stream, EncodedImageFormat.Png))
                 throw new IOException(AgentStrings.FrameCaptureFailed);
+        }, cancellationToken);
+        return file with { Label = string.Format(AgentStrings.FrameAt, Math.Round(seconds, 3)), Detail = edit.Scene.Name.Value };
+    }
+
+    public bool CanRevertTurn(IEditorContext editor, Guid turnId)
+        => editor is EditViewModel edit && IsAvailable(edit)
+            && endpoint.TurnHistory.HistoriesToRevert(turnId).Any(target => target.History is { } history && CanRevert(history, turnId));
+
+    private bool CanRevert(HistoryManager history, Guid turnId)
+        => IsAvailable(endpoint.FindEditor(history)) && endpoint.TurnHistory.CanRevert(history, turnId);
+
+    // Reverts the turn in every scene whose history still allows it; the scenes it cannot reach keep the turn's edits.
+    public Task<AgentTurnRevert> RevertTurnAsync(IEditorContext editor, Guid turnId, CancellationToken cancellationToken)
+        => RevertAsync(editor, endpoint.TurnHistory.HistoriesToRevert(turnId),
+            history => CanRevert(history, turnId), history => endpoint.TurnHistory.Revert(history, turnId), cancellationToken);
+
+    public Task<AgentTurnRevert> RevertTurnsAsync(IEditorContext editor, IReadOnlySet<Guid> turnIds, CancellationToken cancellationToken)
+    {
+        (HistoryManager? History, string Scene)[] scenes = [.. HistoriesOf(turnIds).Where(scene =>
+            IsLost(scene.History) || AgentTurnHistoryTracker.FindApplied(scene.History, turnIds).Length > 0)];
+        // The conversation goes back with all of the scenes or not at all, so none is undone while another cannot be.
+        if (scenes.Any(scene => scene.History is not { } history || !IsAvailable(endpoint.FindEditor(history))))
+            return Task.FromResult(new AgentTurnRevert(AgentTurnRevertResult.Unavailable, []));
+        if (scenes.Any(scene => !AgentTurnHistoryTracker.CanRevert(scene.History!, turnIds)))
+            return Task.FromResult(new AgentTurnRevert(AgentTurnRevertResult.HistoryChanged, []));
+        return RevertAsync(editor, scenes, history => AgentTurnHistoryTracker.CanRevert(history, turnIds),
+            history => AgentTurnHistoryTracker.Revert(history, turnIds), cancellationToken);
+    }
+
+    private async Task<AgentTurnRevert> RevertAsync(
+        IEditorContext editor, IReadOnlyList<(HistoryManager? History, string Scene)> scenes,
+        Func<HistoryManager, bool> canRevert, Func<HistoryManager, AgentTurnRevertResult> revert, CancellationToken cancellationToken)
+    {
+        if (editor is not EditViewModel edit || !IsAvailable(edit))
+            return new(AgentTurnRevertResult.Unavailable, []);
+
+        var results = new List<(string Scene, AgentTurnRevertResult Result)>();
+        foreach (var (history, scene) in scenes)
+        {
+            var result = AgentTurnRevertResult.Unavailable;
+            if (history is not null && endpoint.FindEditor(history) is { } owner && IsAvailable(owner))
+            {
+                result = await owner.ExecuteGuardedHistoryMutationAsync(
+                    () => canRevert(history),
+                    () => owner.IsEnabled.Value ? revert(history) : AgentTurnRevertResult.Unavailable,
+                    cancellationToken);
+            }
+            results.Add((scene, result));
+        }
+
+        string[] unreverted = [.. results.Where(item => item.Result != AgentTurnRevertResult.Reverted).Select(item => item.Scene)];
+        if (results.Count == 0)
+            return new(AgentTurnRevertResult.Unavailable, []);
+        if (unreverted.Length == 0)
+            return new(AgentTurnRevertResult.Reverted, []);
+        if (unreverted.Length < results.Count)
+            return new(AgentTurnRevertResult.PartlyReverted, unreverted);
+        return new(results.Any(item => item.Result == AgentTurnRevertResult.HistoryChanged)
+            ? AgentTurnRevertResult.HistoryChanged : AgentTurnRevertResult.Unavailable, unreverted);
+    }
+
+    public void ForgetTurn(Guid turnId) => endpoint.TurnHistory.Forget(turnId);
+
+    public AgentTurnEdits? FindTurnEdits(IEditorContext editor, IReadOnlyList<AgentTurnHistoryRecorded> turns)
+    {
+        var turnIds = turns.Select(turn => turn.TurnId).OfType<Guid>().ToHashSet();
+        var lost = turns.Where(turn => turn.TurnId is { } id
+            && endpoint.TurnHistory.HistoriesOf(id)?.All(scene => !IsLost(scene.History)) != true).ToArray();
+        string? obstacle = lost.Length > 0 ? AgentStrings.TurnEditsNotInHistory : null;
+        var changes = lost.SelectMany(DescribeRecordedEdits).ToList();
+        var editedTurns = lost.Select(turn => turn.TurnId).ToHashSet();
+        int count = lost.Sum(turn => turn.TransactionCount);
+
+        // The record of a turn covers all of its scenes, those included that are still open.
+        turnIds.ExceptWith(editedTurns.OfType<Guid>());
+        foreach (var (history, _) in HistoriesOf(turnIds))
+        {
+            if (IsLost(history) || endpoint.FindEditor(history) is not { } owner
+                || AgentTurnHistoryTracker.FindApplied(history, turnIds) is not { Length: > 0 } applied)
+                continue;
+            if (!IsAvailable(owner))
+                obstacle ??= AgentStrings.EditorUnavailable;
+            else if (!AgentTurnHistoryTracker.CanRevert(history, turnIds))
+                obstacle ??= AgentStrings.SceneEditedSinceTurn;
+            changes.AddRange(DescribeEdits(applied, owner.Scene).Select(change =>
+                ReferenceEquals(owner, editor) || change.StartsWith("Scene '", StringComparison.Ordinal)
+                    ? change : $"Scene '{owner.Scene.Name.Value}': {change}"));
+            editedTurns.UnionWith(applied.Select(edit => edit.Origin.TurnId));
+            count += applied.Length;
+        }
+        return count > 0 ? new(editedTurns.Count, count, changes, obstacle) : null;
+    }
+
+    // The editor of the scene has closed: its edits are in the scene, without a history that could undo them. So are those of
+    // a turn that ran before Beutl was restarted, of which the tracker does not know.
+    private bool IsLost([NotNullWhen(false)] HistoryManager? history) => history is null || endpoint.FindEditor(history) is null;
+
+    // Each once, though its scene can have had another name in every turn.
+    private IReadOnlyList<(HistoryManager? History, string Scene)> HistoriesOf(IEnumerable<Guid> turnIds)
+        => [.. turnIds.SelectMany(id => endpoint.TurnHistory.HistoriesOf(id) ?? []).DistinctBy(scene => scene.History)];
+
+    // The newest changes, as many as an agent can make use of.
+    private static IEnumerable<string> DescribeEdits(HistoryTransaction[] edits, Scene scene)
+        => edits.Reverse().SelectMany(edit => HistoryChangeSummarizer.SummarizeStrings(edit, scene) is { Count: > 0 } changes
+                ? changes.Reverse() : [HistoryChangeSummarizer.TransactionDisplayName(edit) ?? "Edit"])
+            .Take(40).Reverse();
+
+    private static IEnumerable<string> DescribeRecordedEdits(AgentTurnHistoryRecorded turn)
+    {
+        string changes = string.Join(", ", (turn.Changes ?? []).Distinct());
+        string scenes = string.Join(", ", (turn.Scenes ?? []).Select(scene => $"'{scene.Scene}'"));
+        yield return $"{turn.TransactionCount} edits" + (scenes.Length > 0 ? $" of {scenes}" : "") + (changes.Length > 0 ? $": {changes}" : "");
+    }
+
+    private async Task<IReadOnlyList<McpServerSpec>> GetMcpServersAsync(
+        Guid threadId, Action<string>? report, CancellationToken cancellationToken)
+    {
+        string? commandOverride = config.StdioCommand.Value?.Trim();
+        var server = string.IsNullOrEmpty(commandOverride) ? AgentToolkitMcpServerLocator.ResolveDefault() : new(commandOverride, []);
+        if (server is null)
+        {
+            report?.Invoke(AgentStrings.McpLauncherMissing);
+            return [];
+        }
+
+        if (report is not null && !endpoint.IsRunning)
+        {
+            // Startup is shared with the shell. A slow endpoint should not hold up the agent process.
+            try
+            {
+                await endpoint.StartAsync().WaitAsync(TimeSpan.FromSeconds(2), cancellationToken);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                s_logger.LogWarning(ex, "The live MCP endpoint was not ready when the agent turn began.");
+                report(AgentStrings.McpNotReady);
+            }
+        }
+
+        string argumentsOverride = config.StdioArguments.Value;
+        IReadOnlyList<string> arguments = string.IsNullOrWhiteSpace(argumentsOverride)
+            ? server.Arguments : AgentToolkitMcpServerCommand.ParseArguments(argumentsOverride);
+        // Thread IDs only correlate undo history. The stdio broker handles profile authentication.
+        var environment = new Dictionary<string, string>
+        {
+            ["AIMG_HOME"] = beutlHome,
+            [AgentHostPeerClient.AgentThreadEnvironmentVariable] = threadId.ToString("D")
+        };
+        // The launch's telemetry session correlates feedback with the logs a maintainer reads.
+        if (endpoint.FeedbackTraceId is { } feedbackTraceId && !string.IsNullOrWhiteSpace(feedbackTraceId))
+        {
+            environment[FeedbackClient.SessionIdEnvironmentVariable] = feedbackTraceId;
+        }
+
+        // The server reads no settings, so it is told the optional skills this tab offers, and serves their files (the
+        // references a skill's instructions name) as skill:// resources.
+        IReadOnlySet<string> optionalSkills = OptionalSkillGroups;
+        if (optionalSkills.Count > 0)
+        {
+            environment[AgentToolkitOptionalGroups.EnvironmentVariable] = AgentToolkitOptionalGroups.Format(optionalSkills);
+        }
+
+        return [new StdioMcpServerSpec("beutl", server.Command, arguments, environment)];
+    }
+
+    private AgentContextSnapshot CaptureContext(EditViewModel? editor, Guid threadId, string projectPath, bool includeScene,
+        IReadOnlyList<AgentAttachedFile> attachments, IReadOnlyList<AgentContextMention>? mentions)
+    {
+        // Without an editor the turn sees the project, and no scene.
+        if (editor is null)
+        {
+            return new(endpoint.InstanceId, projectPath, Path.GetFileNameWithoutExtension(projectPath), null, null, null, null,
+                null, null, null, [], attachments, mentions);
+        }
+        EnsureEditorAvailable(editor);
+        Scene scene = editor.Scene;
+        Project? project = scene.FindHierarchicalParent<Project>();
+        string projectName = (project ?? (CoreObject)scene).Name.Value;
+        if (string.IsNullOrWhiteSpace(projectName))
+            projectName = Path.GetFileNameWithoutExtension(projectPath);
+        if (!includeScene)
+            return new(endpoint.InstanceId, projectPath, projectName, null, null, null, null, null, null, null, [], attachments, mentions);
+
+        var size = scene.FrameSize.Value;
+        var clock = editor.GetRequiredService<IEditorClock>();
+        var selection = editor.GetRequiredService<IEditorSelection>();
+        (IReadOnlyList<AgentManualEditSummary>? editsSinceLastTurn, int? undoneSelfEditsCount) =
+            CaptureOutsideEdits(editor, threadId);
+        return new(endpoint.InstanceId, projectPath, projectName, scene.Id.Value.ToString("D"), scene.Name.Value,
+            size.Width, size.Height, scene.FrameRate.Value.ToDouble(), scene.Duration.Value.ToSeconds(),
+            clock.CurrentTime.Value.ToSeconds(), selection.SelectedElements.Select(element => element.Id.Value.ToString("D")).ToArray(),
+            attachments, mentions, editsSinceLastTurn, undoneSelfEditsCount);
+    }
+
+    // What other actors changed since this thread's last edit, so a later turn knows the scene moved
+    // under it. Read-only: never commits, undoes or flushes history.
+    private (IReadOnlyList<AgentManualEditSummary>? Edits, int? UndoneSelfEditsCount) CaptureOutsideEdits(
+        EditViewModel editor, Guid threadId)
+    {
+        HistoryOrigin self = HistoryOrigin.ForAgentTurn(threadId);
+        HistoryOutsideEditsSnapshot snapshot = editor.HistoryManager.CaptureOutsideEditsSnapshot(self);
+
+        List<AgentManualEditSummary>? edits = null;
+        // The commit-order boundary marks where this thread's work starts; without one every earlier
+        // edit is unrelated history, not work that happened after the thread's last edit.
+        if (snapshot.LastCommittedSelfSequence is not null && snapshot.OutsideEdits.Length > 0)
+        {
+            // Bound to the last 10 transactions before building change summaries on the UI thread.
+            HistoryTransactionSnapshot[] outside = snapshot.OutsideEdits.Length > 10
+                ? snapshot.OutsideEdits[^10..]
+                : snapshot.OutsideEdits;
+            Scene scene = editor.Scene;
+            edits = new List<AgentManualEditSummary>(outside.Length);
+            foreach (HistoryTransactionSnapshot item in outside)
+                edits.Add(SummarizeEdit(item.Transaction, scene, item.IsPending));
+        }
+
+        // With the agent's edits undone there is no self anchor in the undo stack; report the redo
+        // depth instead of listing the user's unrelated earlier history.
+        int undone = snapshot.UndoneSelfEditsCount
+            - snapshot.Redo.Count(edit => edit.Origin.IsSameActor(self) && endpoint.TurnHistory.IsForgotten(edit));
+        return (edits, undone > 0 ? undone : null);
+    }
+
+    private static AgentManualEditSummary SummarizeEdit(HistoryTransaction transaction, Scene scene, bool pending = false)
+        => new(
+            transaction.Id.ToString(CultureInfo.InvariantCulture),
+            HistoryChangeSummarizer.TransactionDisplayName(transaction, pending),
+            HistoryChangeSummarizer.ToOriginSummary(transaction.Origin).Kind,
+            HistoryChangeSummarizer.SummarizeStrings(transaction, scene),
+            DescribeOriginDetail(transaction.Origin));
+
+    private static string? DescribeOriginDetail(HistoryOrigin origin)
+        => origin.Kind switch
+        {
+            HistoryOriginKind.ExternalMcp => origin.ClientName ?? origin.ClientId,
+            HistoryOriginKind.AgentTurn => origin.ThreadId?.ToString("D"),
+            HistoryOriginKind.FileSession => origin.SessionId,
+            _ => null
+        };
+
+    private static void EnsureEditorAvailable(EditViewModel editor)
+    {
+        Dispatcher.UIThread.VerifyAccess();
+        if (!IsAvailable(editor))
+            throw new InvalidOperationException(AgentStrings.EditorUnavailable);
+    }
+
+    private static bool IsAvailable(EditViewModel? editor)
+        => editor is { IsDisposingOrDisposed: false } && editor.IsEnabled.Value;
+}

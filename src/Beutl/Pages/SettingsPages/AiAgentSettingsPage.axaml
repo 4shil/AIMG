@@ -423,3 +423,429 @@
                     </ctrls:OptionsGroupPanel>
                 </Border>
                 <TextBlock Foreground="{DynamicResource SystemFillColorCriticalBrush}"
+                           local:SettingsSyncRow.ThisEnvironmentOnly="True"
+                           IsVisible="{Binding RuntimeSettings.CustomProvidersError.Value, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                           Text="{Binding RuntimeSettings.CustomProvidersError.Value}" TextWrapping="Wrap" />
+
+                <TextBlock Margin="0,12,0,0"
+                           Text="{x:Static lang:SettingsStrings.AiAgents_NewThreads}"
+                           Theme="{StaticResource BodyStrongTextBlockStyle}" />
+                <Border Classes="options-group">
+                    <ctrls:OptionsGroupPanel>
+                        <!--  A model belongs to its provider, so both are chosen together, in the picker of the Agent tab.  -->
+                        <ctrls:OptionsDisplayItem Header="{x:Static lang:AgentStrings.Model}"
+                                                  Description="{Binding RuntimeSettings.DefaultModel.Description}"
+                                                  local:SettingsSyncRow.Keys="AiAgent.DefaultRuntimeProviderId AiAgent.DefaultModel AiAgent.DefaultReasoningEffort">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <DropDownButton x:Name="DefaultModel"
+                                                Classes="setting-choice"
+                                                x:DataType="avm:AgentDefaultModelViewModel"
+                                                DataContext="{Binding $parent[UserControl].((vm:AiAgentSettingsPageViewModel)DataContext).RuntimeSettings.DefaultModel}"
+                                                AutomationProperties.Name="{Binding Label}"
+                                                AutomationProperties.HelpText="{x:Static lang:AgentStrings.ModelPicker}">
+                                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="6">
+                                        <views:AgentProviderIcon Brand="{Binding Brand}" Width="15" Height="15"
+                                                                 VerticalAlignment="Center"
+                                                                 IsVisible="{Binding !IsProviderAutomatic}" />
+                                        <icons:FluentIcon Icon="Sparkle" FontSize="15"
+                                                          VerticalAlignment="Center"
+                                                          Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                          IsVisible="{Binding IsProviderAutomatic}" />
+                                        <TextBlock Grid.Column="1" Text="{Binding Label}" TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="2" Text="{Binding ReasoningEffortLabel}"
+                                                   IsVisible="{Binding !!ReasoningEffortLabel}"
+                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                   VerticalAlignment="Center" />
+                                    </Grid>
+                                    <DropDownButton.Flyout>
+                                        <Flyout Placement="BottomEdgeAlignedRight" FlyoutPresenterClasses="agent-model-picker"
+                                                Opening="OnDefaultModelPickerOpening" Opened="OnDefaultModelPickerOpened">
+                                            <views:AgentModelPickerView x:Name="DefaultModelPicker" />
+                                        </Flyout>
+                                    </DropDownButton.Flyout>
+                                </DropDownButton>
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+                        <ctrls:OptionsDisplayItem Header="{x:Static lang:AgentStrings.PermissionMode}"
+                                                  Description="{Binding RuntimeSettings.DefaultPermission.Value.Description}"
+                                                  local:SettingsSyncRow.Keys="AiAgent.DefaultPermissionMode">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ComboBox x:Name="RuntimeDefaultPermission"
+                                          Classes="setting-choice"
+                                          AutomationProperties.Name="{x:Static lang:AgentStrings.PermissionMode}"
+                                          ItemsSource="{Binding RuntimeSettings.PermissionChoices}"
+                                          SelectedItem="{Binding RuntimeSettings.DefaultPermission.Value}">
+                                    <ComboBox.SelectionBoxItemTemplate>
+                                        <DataTemplate x:DataType="avm:AgentPermissionChoiceItem">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <icons:FluentIcon Icon="{Binding Icon}" FontSize="15" VerticalAlignment="Center"
+                                                                  Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                                <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </ComboBox.SelectionBoxItemTemplate>
+                                    <!--  What each mode lets an agent do is read before one is chosen.  -->
+                                    <ComboBox.ItemTemplate>
+                                        <DataTemplate x:DataType="avm:AgentPermissionChoiceItem">
+                                            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8" MaxWidth="320">
+                                                <icons:FluentIcon Icon="{Binding Icon}" FontSize="15" Margin="0,2,0,0" VerticalAlignment="Top"
+                                                                  Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                                <StackPanel Grid.Column="1">
+                                                    <TextBlock Text="{Binding Label}" />
+                                                    <TextBlock Classes="row-detail" Text="{Binding Description}" TextWrapping="Wrap" />
+                                                </StackPanel>
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ComboBox.ItemTemplate>
+                                </ComboBox>
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+                    </ctrls:OptionsGroupPanel>
+                </Border>
+
+                <TextBlock Margin="0,12,0,0"
+                           Text="{x:Static lang:SettingsStrings.AiAgents_Messages}"
+                           Theme="{StaticResource BodyStrongTextBlockStyle}" />
+                <Border Classes="options-group">
+                    <ctrls:OptionsGroupPanel>
+                        <ctrls:OptionsDisplayItem Header="{x:Static lang:SettingsStrings.AiAgents_RuntimeComposerSendKey}"
+                                                  Description="{Binding RuntimeSettings.ComposerSendKey.Value.Description}"
+                                                  local:SettingsSyncRow.Keys="AiAgent.ComposerSendKey">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ComboBox x:Name="RuntimeComposerSendKey"
+                                          Classes="setting-choice"
+                                          AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_RuntimeComposerSendKey}"
+                                          ItemsSource="{Binding RuntimeSettings.ComposerSendKeys}"
+                                          SelectedItem="{Binding RuntimeSettings.ComposerSendKey.Value}">
+                                    <ComboBox.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:AgentComposerSendKeyOption">
+                                            <TextBlock Text="{Binding Label}" />
+                                        </DataTemplate>
+                                    </ComboBox.ItemTemplate>
+                                </ComboBox>
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+                        <ctrls:OptionsDisplayItem Header="{x:Static lang:AgentStrings.ActiveRunSendAction}"
+                                                  Description="{Binding RuntimeSettings.SendAction.Value.Description}"
+                                                  local:SettingsSyncRow.Keys="AiAgent.SteerOnSend">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ComboBox x:Name="RuntimeSendAction"
+                                          Classes="setting-choice"
+                                          AutomationProperties.Name="{x:Static lang:AgentStrings.ActiveRunSendAction}"
+                                          ItemsSource="{Binding RuntimeSettings.SendActions}"
+                                          SelectedItem="{Binding RuntimeSettings.SendAction.Value}">
+                                    <ComboBox.SelectionBoxItemTemplate>
+                                        <DataTemplate x:DataType="vm:AgentRuntimeSendOption">
+                                            <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+                                        </DataTemplate>
+                                    </ComboBox.SelectionBoxItemTemplate>
+                                    <ComboBox.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:AgentRuntimeSendOption">
+                                            <StackPanel MaxWidth="320">
+                                                <TextBlock Text="{Binding Label}" />
+                                                <TextBlock Classes="row-detail" Text="{Binding Description}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </ComboBox.ItemTemplate>
+                                </ComboBox>
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+                        <ctrls:OptionsDisplayItem Header="{x:Static lang:SettingsStrings.AiAgents_SuggestNextMessage}"
+                                                  Description="{x:Static lang:SettingsStrings.AiAgents_SuggestNextMessage_Description}"
+                                                  local:SettingsSyncRow.Keys="AiAgent.SuggestNextMessage">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ToggleSwitch x:Name="SuggestNextMessage" Classes="left" Theme="{StaticResource CompactToggleSwitchStyle}"
+                                              AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_SuggestNextMessage}"
+                                              IsChecked="{Binding RuntimeSettings.SuggestNextMessage.Value, Mode=TwoWay}" />
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+                        <ctrls:OptionsDisplayItem Header="{x:Static lang:SettingsStrings.AiAgents_EnableNotifications}"
+                                                  Description="{x:Static lang:SettingsStrings.AiAgents_EnableNotifications_Description}"
+                                                  local:SettingsSyncRow.Keys="AiAgent.EnableNotifications">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ToggleSwitch x:Name="EnableAgentNotifications" Classes="left" Theme="{StaticResource CompactToggleSwitchStyle}"
+                                              AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_EnableNotifications}"
+                                              IsChecked="{Binding RuntimeSettings.EnableNotifications.Value, Mode=TwoWay}" />
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+                        <ctrls:OptionsDisplayItem Header="{x:Static lang:SettingsStrings.AiAgents_EnableNotificationSound}"
+                                                  Description="{x:Static lang:SettingsStrings.AiAgents_EnableNotificationSound_Description}"
+                                                  IsEnabled="{Binding RuntimeSettings.EnableNotifications.Value}"
+                                                  local:SettingsSyncRow.Keys="AiAgent.EnableNotificationSound">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ToggleSwitch x:Name="EnableAgentNotificationSound" Classes="left" Theme="{StaticResource CompactToggleSwitchStyle}"
+                                              AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_EnableNotificationSound}"
+                                              IsChecked="{Binding RuntimeSettings.EnableNotificationSound.Value, Mode=TwoWay}" />
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+                    </ctrls:OptionsGroupPanel>
+                </Border>
+
+                <TextBlock Margin="0,12,0,0"
+                           Text="{x:Static lang:SettingsStrings.AiAgents_Editing}"
+                           Theme="{StaticResource BodyStrongTextBlockStyle}" />
+                <Border Classes="options-group">
+                    <ctrls:OptionsGroupPanel>
+                        <ctrls:OptionsDisplayItem Description="{x:Static lang:SettingsStrings.AiAgents_FollowLiveMcpEdits_Description}"
+                                                  Header="{x:Static lang:SettingsStrings.AiAgents_FollowLiveMcpEdits}"
+                                                  local:SettingsSyncRow.Keys="AiAgent.FollowLiveMcpEdits">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ToggleSwitch Classes="left"
+                                              AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_FollowLiveMcpEdits}"
+                                              IsChecked="{Binding FollowLiveMcpEdits.Value}"
+                                              Theme="{StaticResource CompactToggleSwitchStyle}" />
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+                        <!--  For the Agent tab and the skills installed below alike.  -->
+                        <ctrls:OptionsDisplayItem Description="{x:Static lang:SettingsStrings.AiAgents_FilmCraftSkill_Description}" Header="{x:Static lang:SettingsStrings.AiAgents_FilmCraftSkill}">
+                            <ctrls:OptionsDisplayItem.ActionButton>
+                                <ToggleSwitch x:Name="EnableFilmCraftSkill"
+                                              Classes="left"
+                                              AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_FilmCraftSkill}"
+                                              IsChecked="{Binding EnableFilmCraftSkill.Value}"
+                                              Theme="{StaticResource CompactToggleSwitchStyle}" />
+                            </ctrls:OptionsDisplayItem.ActionButton>
+                        </ctrls:OptionsDisplayItem>
+                    </ctrls:OptionsGroupPanel>
+                </Border>
+
+                <!--  What is installed for the agents on this PC, so none of it is shown for another environment.  -->
+                <DockPanel Margin="0,12,0,0" local:SettingsSyncRow.ThisEnvironmentOnly="True">
+                    <Button x:Name="UpdateAllExternalAgents" DockPanel.Dock="Right"
+                            Margin="16,0,29,0"
+                            VerticalAlignment="Center"
+                            Click="UpdateAllExternalAgents_Click"
+                            IsVisible="{Binding HasSeveralUpdates.Value}"
+                            Content="{x:Static lang:SettingsStrings.AiAgents_ExternalUpdateAll}" />
+                    <StackPanel VerticalAlignment="Center" Spacing="2">
+                        <TextBlock Text="{x:Static lang:SettingsStrings.AiAgents_ExternalAgents}"
+                                   Theme="{StaticResource BodyStrongTextBlockStyle}" />
+                        <TextBlock Text="{x:Static lang:SettingsStrings.AiAgents_ExternalAgents_Description}"
+                                   TextWrapping="Wrap"
+                                   Theme="{StaticResource CaptionTextBlockStyle}"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                </DockPanel>
+                <Border Classes="options-group" local:SettingsSyncRow.ThisEnvironmentOnly="True">
+                    <ctrls:OptionsGroupPanel>
+                        <ItemsControl x:Name="ExternalAgentList"
+                                      Grid.IsSharedSizeScope="True"
+                                      ItemsSource="{Binding ExternalAgents}"
+                                      ItemTemplate="{StaticResource ExternalAgentRowTemplate}">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <ctrls:OptionsGroupPanel />
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                        </ItemsControl>
+                        <ctrls:OptionsDisplayItem x:Name="ExternalInstallTo"
+                                                  Expands="True"
+                                                  Header="{x:Static lang:SettingsStrings.AiAgents_InstallTo}"
+                                                  Description="{x:Static lang:SettingsStrings.AiAgents_InstallTo_Description}">
+                            <ctrls:OptionsDisplayItem.Icon>
+                                <icons:FluentIcon Icon="Add" />
+                            </ctrls:OptionsDisplayItem.Icon>
+                            <ctrls:OptionsDisplayItem.Content>
+                                <!--  Nothing is applied before the button, so what to install is chosen with check boxes, not switches.  -->
+                                <StackPanel Margin="44,4,16,4" Spacing="8">
+                                    <Grid Classes="install-fields"
+                                          RowDefinitions="Auto,Auto,Auto,Auto,Auto"
+                                          ColumnSpacing="16">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="2*" MaxWidth="184" />
+                                            <ColumnDefinition Width="3*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock VerticalAlignment="Center" Text="{x:Static lang:SettingsStrings.AiAgents_Agent}" />
+                                        <ComboBox Grid.Column="1" x:Name="InstallAgent"
+                                                  HorizontalAlignment="Stretch"
+                                                  AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_Agent}"
+                                                  ItemsSource="{Binding AgentChoices}"
+                                                  SelectedItem="{Binding SelectedAgent.Value}">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:AgentChoiceItem">
+                                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                                        <views:AgentProviderIcon Brand="{Binding Brand}" Width="15" Height="15" VerticalAlignment="Center" />
+                                                        <TextBlock Text="{Binding DisplayName}" VerticalAlignment="Center" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+
+                                        <TextBlock Grid.Row="1" VerticalAlignment="Center" Text="{x:Static lang:SettingsStrings.AiAgents_Scope}"
+                                                   IsVisible="{Binding IsScopeSelectable.Value}" />
+                                        <ComboBox Grid.Row="1" Grid.Column="1"
+                                                  HorizontalAlignment="Stretch"
+                                                  IsVisible="{Binding IsScopeSelectable.Value}"
+                                                  AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_Scope}"
+                                                  ItemsSource="{Binding ScopeChoices}"
+                                                  SelectedItem="{Binding SelectedScope.Value}">
+                                            <ComboBox.SelectionBoxItemTemplate>
+                                                <DataTemplate x:DataType="vm:InstallScopeItem">
+                                                    <TextBlock Text="{Binding DisplayName}" />
+                                                </DataTemplate>
+                                            </ComboBox.SelectionBoxItemTemplate>
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:InstallScopeItem">
+                                                    <StackPanel>
+                                                        <TextBlock Text="{Binding DisplayName}" />
+                                                        <TextBlock Classes="row-detail" Text="{Binding Description}" TextWrapping="Wrap" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+
+                                        <TextBlock Grid.Row="2" VerticalAlignment="Center" Text="{x:Static lang:SettingsStrings.AiAgents_ProjectFolder}"
+                                                   IsVisible="{Binding IsProjectFolderVisible.Value}" />
+                                        <Grid Grid.Row="2" Grid.Column="1" ColumnDefinitions="*,Auto" ColumnSpacing="8"
+                                              IsVisible="{Binding IsProjectFolderVisible.Value}">
+                                            <TextBox x:Name="InstallProjectFolder"
+                                                     AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_ProjectFolder}"
+                                                     Text="{Binding ProjectRoot.Value}" />
+                                            <Button x:Name="BrowseProjectFolder" Grid.Column="1" Click="BrowseProjectRoot_Click" Content="{x:Static lang:Strings.Browse}" />
+                                        </Grid>
+
+                                        <TextBlock Grid.Row="3" Margin="0,10,0,4" Text="{x:Static lang:SettingsStrings.AiAgents_Components}" />
+                                        <Grid Grid.Row="3" Grid.Column="1" ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto,Auto,Auto" ColumnSpacing="16">
+                                            <CheckBox x:Name="InstallSkillsBox"
+                                                      Content="{x:Static lang:SettingsStrings.AiAgents_Skills}"
+                                                      ToolTip.Tip="{x:Static lang:SettingsStrings.AiAgents_Skills_Description}"
+                                                      IsChecked="{Binding InstallSkills.Value}" />
+                                            <TextBlock Grid.Column="1" Classes="row-detail" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                                       Text="{Binding ResolvedSkillsPath.Value, Converter={x:Static vm:HomePathDisplay.Converter}}"
+                                                       ToolTip.Tip="{Binding ResolvedSkillsPath.Value}"
+                                                       TextTrimming="PathSegmentEllipsis" />
+                                            <CheckBox Grid.Row="1" x:Name="InstallSubagentsBox"
+                                                      Content="{x:Static lang:SettingsStrings.AiAgents_Subagents}"
+                                                      ToolTip.Tip="{x:Static lang:SettingsStrings.AiAgents_Subagents_Description}"
+                                                      IsVisible="{Binding CanInstallSubagents.Value}"
+                                                      IsChecked="{Binding InstallSubagents.Value}" />
+                                            <!--  The choice is kept for the agents that take the part, so for one that does not, a
+                                                  box of its own stands in.  -->
+                                            <CheckBox Grid.Row="1"
+                                                      Content="{x:Static lang:SettingsStrings.AiAgents_Subagents}"
+                                                      IsEnabled="False"
+                                                      IsVisible="{Binding !CanInstallSubagents.Value}" />
+                                            <TextBlock Grid.Row="1" Grid.Column="1" Classes="row-detail" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                                       Text="{Binding ResolvedSubagentsPath.Value, Converter={x:Static vm:HomePathDisplay.Converter}}"
+                                                       ToolTip.Tip="{Binding ResolvedSubagentsPath.Value}"
+                                                       TextTrimming="PathSegmentEllipsis" />
+                                            <CheckBox Grid.Row="2" x:Name="InstallMcpBox"
+                                                      Content="{x:Static lang:SettingsStrings.AiAgents_Mcp}"
+                                                      ToolTip.Tip="{x:Static lang:SettingsStrings.AiAgents_Mcp_Description}"
+                                                      IsVisible="{Binding CanInstallMcpServer.Value}"
+                                                      IsChecked="{Binding InstallMcp.Value}" />
+                                            <CheckBox Grid.Row="2"
+                                                      Content="{x:Static lang:SettingsStrings.AiAgents_Mcp}"
+                                                      IsEnabled="False"
+                                                      IsVisible="{Binding !CanInstallMcpServer.Value}" />
+                                            <TextBlock Grid.Row="2" Grid.Column="1" x:Name="InstallMcpPath" Classes="row-detail" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                                       IsVisible="{Binding CanInstallMcp.Value}"
+                                                       Text="{Binding McpDestination.Value, Converter={x:Static vm:HomePathDisplay.Converter}}"
+                                                       ToolTip.Tip="{Binding ResolvedMcpConfigPath.Value}"
+                                                       TextTrimming="PathSegmentEllipsis" />
+                                            <TextBlock Grid.Row="3" Grid.ColumnSpan="2" x:Name="InstallMcpUnavailable" Classes="row-detail"
+                                                       IsVisible="{Binding !CanInstallMcp.Value}"
+                                                       Text="{Binding McpUnavailableMessage.Value}"
+                                                       TextWrapping="Wrap" />
+                                        </Grid>
+
+                                        <ToggleButton Grid.Row="4" Grid.Column="1" x:Name="InstallAdvanced" Classes="agent-disclosure" HorizontalAlignment="Left"
+                                                      AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_Advanced}">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <icons:FluentIcon Classes="agent-status agent-chevron agent-disclosure-glyph" VerticalAlignment="Center" />
+                                                <TextBlock Classes="row-detail agent-disclosure-label" Text="{x:Static lang:SettingsStrings.AiAgents_Advanced}" VerticalAlignment="Center" />
+                                            </StackPanel>
+                                        </ToggleButton>
+                                    </Grid>
+
+                                    <Grid x:Name="InstallAdvancedFields" Classes="install-fields"
+                                          ctrls:RevealMotion.IsShown="{Binding #InstallAdvanced.IsChecked}"
+                                          ctrls:RevealMotion.Mode="Slide"
+                                          RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto"
+                                          ColumnSpacing="16">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="2*" MaxWidth="184" />
+                                            <ColumnDefinition Width="3*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="1" Classes="row-detail" Text="{x:Static lang:SettingsStrings.AiAgents_Advanced_Description}" TextWrapping="Wrap" />
+                                        <TextBlock Grid.Row="1" VerticalAlignment="Center" Text="{x:Static lang:SettingsStrings.AiAgents_SkillsDirectory}" />
+                                        <TextBox Grid.Row="1" Grid.Column="1" AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_SkillsDirectory}" Text="{Binding SkillsDirectory.Value}" />
+                                        <TextBlock Grid.Row="2" VerticalAlignment="Center" Text="{x:Static lang:SettingsStrings.AiAgents_SubagentsDirectory}" />
+                                        <TextBox Grid.Row="2" Grid.Column="1" AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_SubagentsDirectory}" Text="{Binding SubagentsDirectory.Value}" />
+                                        <TextBlock Grid.Row="3" VerticalAlignment="Center" Text="{x:Static lang:SettingsStrings.AiAgents_McpConfigFileName}" IsVisible="{Binding CanCustomizeMcpConfig.Value}" />
+                                        <TextBox Grid.Row="3" Grid.Column="1" x:Name="InstallMcpConfigFile" AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_McpConfigFileName}" IsVisible="{Binding CanCustomizeMcpConfig.Value}" Text="{Binding McpConfigFileName.Value}" />
+                                        <TextBlock Grid.Row="4" VerticalAlignment="Center" Text="{x:Static lang:SettingsStrings.AiAgents_McpServersPropertyName}" IsVisible="{Binding CanCustomizeMcpConfig.Value}" />
+                                        <TextBox Grid.Row="4" Grid.Column="1" x:Name="InstallMcpProperty" AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_McpServersPropertyName}" IsVisible="{Binding CanCustomizeMcpConfig.Value}" Text="{Binding McpServersPropertyName.Value}" />
+                                        <TextBlock Grid.Row="5" VerticalAlignment="Center" Text="{x:Static lang:SettingsStrings.AiAgents_McpCommand}" />
+                                        <TextBox Grid.Row="5" Grid.Column="1" AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_McpCommand}" Text="{Binding McpCommand.Value}" />
+                                        <TextBlock Grid.Row="6" Margin="0,10,0,4" Text="{x:Static lang:SettingsStrings.AiAgents_McpArguments}" />
+                                        <TextBox Grid.Row="6" Grid.Column="1" MinHeight="60" AcceptsReturn="True"
+                                                 AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_McpArguments}"
+                                                 FontFamily="Cascadia Code,Consolas,Menlo,Monospace" FontSize="12"
+                                                 Text="{Binding McpArguments.Value}"
+                                                 TextWrapping="NoWrap" />
+                                    </Grid>
+
+                                    <StackPanel HorizontalAlignment="Right" Orientation="Horizontal" Spacing="8">
+                                        <ui:FAProgressRing Width="24" Height="24" IsVisible="{Binding IsInstalling.Value}" />
+                                        <Button x:Name="InstallButton"
+                                                Classes="accent"
+                                                IsEnabled="{Binding !IsInstalling.Value}"
+                                                Command="{Binding Install}"
+                                                Content="{x:Static lang:SettingsStrings.AiAgents_Install}" />
+                                    </StackPanel>
+
+                                    <SelectableTextBlock IsVisible="{Binding Status.Value, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                                         Text="{Binding Status.Value, Converter={x:Static vm:HomePathDisplay.Converter}}"
+                                                         TextWrapping="Wrap" />
+                                    <TextBox AcceptsReturn="True"
+                                             FontFamily="Cascadia Code,Consolas,Menlo,Monospace"
+                                             FontSize="12"
+                                             IsReadOnly="True"
+                                             IsVisible="{Binding ManualMcpSnippet.Value, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                             Text="{Binding ManualMcpSnippet.Value}"
+                                             TextWrapping="NoWrap" />
+                                    <ToggleButton x:Name="InstalledFilesToggle" Classes="agent-disclosure" HorizontalAlignment="Left"
+                                                  IsVisible="{Binding HasInstalledFiles.Value}"
+                                                  AutomationProperties.Name="{x:Static lang:SettingsStrings.AiAgents_InstalledFiles}">
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <icons:FluentIcon Classes="agent-status agent-chevron agent-disclosure-glyph" VerticalAlignment="Center" />
+                                            <TextBlock Classes="row-detail agent-disclosure-label" Text="{x:Static lang:SettingsStrings.AiAgents_InstalledFiles}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </ToggleButton>
+                                    <ItemsControl ItemsSource="{Binding InstalledFiles}">
+                                        <ItemsControl.IsVisible>
+                                            <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                                <Binding Path="HasInstalledFiles.Value" />
+                                                <Binding Path="#InstalledFilesToggle.IsChecked" />
+                                            </MultiBinding>
+                                        </ItemsControl.IsVisible>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="x:String">
+                                                <SelectableTextBlock FontFamily="Cascadia Code,Consolas,Menlo,Monospace"
+                                                                     FontSize="12"
+                                                                     Text="{Binding ., Converter={x:Static vm:HomePathDisplay.Converter}}"
+                                                                     TextWrapping="Wrap" />
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </ctrls:OptionsDisplayItem.Content>
+                        </ctrls:OptionsDisplayItem>
+                        <ui:FAInfoBar IsClosable="False"
+                                      IsOpen="{Binding IsMcpCommandMissing.Value}"
+                                      Message="{x:Static lang:SettingsStrings.AiAgents_McpMissing}"
+                                      Severity="Warning" />
+                    </ctrls:OptionsGroupPanel>
+                </Border>
+                <SelectableTextBlock x:Name="ExternalAgentsResult"
+                                     local:SettingsSyncRow.ThisEnvironmentOnly="True"
+                                     IsVisible="{Binding ExternalAgentsStatus.Value, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                     Text="{Binding ExternalAgentsStatus.Value, Converter={x:Static vm:HomePathDisplay.Converter}}"
+                                     TextWrapping="Wrap" />
+
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</UserControl>

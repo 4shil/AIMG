@@ -281,3 +281,287 @@ internal sealed class EditorBrowserDriver(EditorService editors) : IBrowserDrive
         => editor.DockHost.Factory.EnumerateTools().FirstOrDefault(tool => ReferenceEquals(tool.ToolContext, tab));
 
     // An address can carry what only the user should see, such as a search or a token, and so can a title. Until they
+    // let agents use the browser, an agent learns only which site a tab shows.
+    private static BrowserTabInfo Describe(EditViewModel editor, WebBrowserTabViewModel tab)
+    {
+        Uri uri = tab.CurrentUri;
+        bool readable = !BrowserTabAgent.IsWebSite(uri) || BrowserAgentPermissions.IsAllowed(tab.Profile);
+        return new BrowserTabInfo(
+            tab.Agent.Id,
+            readable ? uri.AbsoluteUri : uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped),
+            readable ? tab.PageTitle : null,
+            tab.IsLoading.Value,
+            tab.IsSelected.Value,
+            editor.Scene.Id.Value.ToString(),
+            editor.Scene.Name.Value);
+    }
+
+    internal static ReconcileException Unavailable(string message, string? hint = null)
+        => new(new ToolError(ErrorCode.BrowserUnavailable, message, null, hint));
+
+    internal static ToolError? ToToolError(Exception exception)
+        => exception switch
+        {
+            BrowserAgentException { Refusal: BrowserAgentRefusal.Denied } denied => new ToolError(
+                ErrorCode.BrowserPermissionDenied, denied.Message, null,
+                "Do not ask again on your own. Tell the user what you wanted the browser for, and go on without it."),
+            BrowserAgentException { Refusal: BrowserAgentRefusal.UploadDenied } denied => new ToolError(
+                ErrorCode.BrowserPermissionDenied, denied.Message, "paths",
+                "Do not ask again on your own. Tell the user which files you wanted to send and why."),
+            BrowserAgentException { Refusal: BrowserAgentRefusal.Stopped } stopped => new ToolError(
+                ErrorCode.BrowserPermissionDenied, stopped.Message, null,
+                "Stop using the browser until the user asks for it again."),
+            BrowserAgentException unavailable => new ToolError(ErrorCode.BrowserUnavailable, unavailable.Message),
+            ObjectDisposedException => new ToolError(
+                ErrorCode.StaleHandle, "The browser tab was closed.", "tabId", "Call list_browser_tabs for the open tabs."),
+            _ => null
+        };
+}
+
+// A browser tab held for one tool call. describe reads the tab, and show brings it to the front for a question, both on
+// the UI thread.
+internal sealed class EditorBrowserPage(
+    WebBrowserTabViewModel tab, BrowserTabAgentOperation operation, Func<BrowserTabInfo> describe, Func<IDisposable?> show) : IBrowserPage
+{
+    // A navigation an action starts is reported a moment after the script that caused it returns.
+    private static readonly TimeSpan s_navigationStartDelay = TimeSpan.FromMilliseconds(300);
+
+    // The page script answers at once; only an engine that lost the page takes longer.
+    private static readonly TimeSpan s_scriptTimeout = TimeSpan.FromSeconds(15);
+
+    // An engine that draws nothing, as in a minimized window, may never answer.
+    private static readonly TimeSpan s_captureTimeout = TimeSpan.FromSeconds(10);
+
+    private BrowserTabInfo _tab = describe();
+
+    public BrowserTabInfo Tab => _tab;
+
+    public string Host => operation.Host;
+
+    public ValueTask<string?> RunScriptAsync(string script, CancellationToken cancellationToken)
+        => RunScriptAsync(source => RequirePage().RunScriptAsync(source), script, cancellationToken);
+
+    public ValueTask<IReadOnlyList<IBrowserFrame>> ListFramesAsync(CancellationToken cancellationToken)
+        => OnTabAsync(_ => Task.FromResult<IReadOnlyList<IBrowserFrame>>(
+            RequirePage().Frames.Select(frame => new Frame(this, frame)).ToArray()), cancellationToken);
+
+    private ValueTask<string?> RunScriptAsync(Func<string, Task<string?>> run, string script, CancellationToken cancellationToken)
+        => OnTabAsync(async token =>
+        {
+            // The page script checks the site itself. This is the same check where the tab already knows it has
+            // gone elsewhere, before anything is sent to the page.
+            RequireSite();
+            string? result;
+            try
+            {
+                result = await run(script).WaitAsync(s_scriptTimeout, token);
+            }
+            catch (Exception ex) when (ex is not (OperationCanceledException or ReconcileException))
+            {
+                // An engine reports a script it could not parse or run by failing the call, and one whose page
+                // went away under it may never answer.
+                result = null;
+            }
+
+            _tab = describe();
+            return result;
+        }, cancellationToken);
+
+    public ValueTask<IReadOnlyList<BrowserUpload>> OpenUploadsAsync(
+        IReadOnlyList<string> paths, string site, long maxBytes, CancellationToken cancellationToken)
+        => OnTabAsync(async token =>
+        {
+            RequireSite();
+            (BrowserUpload Upload, string Path)[] files = await Task.Run(() => Open(paths, maxBytes), token);
+            try
+            {
+                string? project = tab.ProjectDirectory;
+                string[] outside = await Task.Run(
+                    () => files.Select(file => file.Path).Where(path => !BrowserAgentUpload.IsProjectMedia(path, project)).ToArray(), token);
+                if (outside.Length > 0) await tab.Agent.AskUploadAsync(new BrowserAgentUpload(site, outside), show, token);
+                return (IReadOnlyList<BrowserUpload>)files.Select(file => file.Upload).ToArray();
+            }
+            catch (Exception ex)
+            {
+                foreach ((BrowserUpload upload, _) in files) upload.Dispose();
+                if (EditorBrowserDriver.ToToolError(ex) is { } error) throw new ReconcileException(error);
+                throw;
+            }
+        }, cancellationToken);
+
+    // The files stay open while the user is asked, so that what they allow is what is sent.
+    private static (BrowserUpload Upload, string Path)[] Open(IReadOnlyList<string> paths, long maxBytes)
+    {
+        var files = new List<(BrowserUpload Upload, string Path)>();
+        try
+        {
+            long total = 0;
+            foreach (string path in paths)
+            {
+                string file = FilePathComparison.ResolveCanonicalPath(path);
+                if (!File.Exists(file)) throw ReconcileException.Rejected($"There is no file '{path}'.", "paths");
+                var content = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+                var upload = new BrowserUpload(Path.GetFileName(file), content);
+                files.Add((upload, file));
+                total += upload.Length;
+                if (total > maxBytes)
+                {
+                    throw ReconcileException.Rejected(
+                        $"The files hold more than {maxBytes / (1024 * 1024)} MB.", "paths", "Ask the user to choose them in the browser tab.");
+                }
+            }
+
+            return [.. files];
+        }
+        catch (Exception ex)
+        {
+            foreach ((BrowserUpload upload, _) in files) upload.Dispose();
+            if (ex is IOException or UnauthorizedAccessException)
+                throw ReconcileException.Rejected("A file cannot be read. " + ex.Message, "paths");
+            throw;
+        }
+    }
+
+    public ValueTask<byte[]> CaptureAsync(CancellationToken cancellationToken)
+        => OnTabAsync(async token =>
+        {
+            RequireSite();
+            try
+            {
+                return await RequirePage().CaptureAsync().WaitAsync(s_captureTimeout, token);
+            }
+            catch (Exception ex) when (ex is not (OperationCanceledException or ReconcileException))
+            {
+                throw EditorBrowserDriver.Unavailable(
+                    "The web view gave no picture of the page. " + ex.Message,
+                    "Beutl's window may be minimized, or the display asleep. browser_read_page works without a picture.");
+            }
+        }, cancellationToken);
+
+    public async ValueTask NavigateAsync(BrowserNavigation navigation, Uri? url, CancellationToken cancellationToken)
+        => await OnTabAsync<object?>(_ =>
+        {
+            IBrowserTabAgentPage page = RequirePage();
+            // A reload is of the page the call was made for.
+            if (navigation == BrowserNavigation.Reload) RequireSite();
+            switch (navigation)
+            {
+                case BrowserNavigation.Url:
+                    page.Navigate(url ?? throw new ArgumentNullException(nameof(url)));
+                    break;
+                case BrowserNavigation.Back when !page.GoBack():
+                    throw ReconcileException.Rejected("The tab has no page to go back to.", "action");
+                case BrowserNavigation.Forward when !page.GoForward():
+                    throw ReconcileException.Rejected("The tab has no page to go forward to.", "action");
+                case BrowserNavigation.Reload when !page.Reload():
+                    throw ReconcileException.Rejected("The tab shows no page to reload.", "action");
+                case BrowserNavigation.Stop:
+                    page.StopLoading();
+                    break;
+            }
+
+            return Task.FromResult<object?>(null);
+        }, cancellationToken).ConfigureAwait(false);
+
+    public async ValueTask DelayAsync(TimeSpan duration, CancellationToken cancellationToken)
+        => await OnTabAsync<object?>(async token =>
+        {
+            await Task.Delay(duration, token);
+            return null;
+        }, cancellationToken).ConfigureAwait(false);
+
+    public ValueTask<BrowserTabInfo> SettleAsync(TimeSpan timeout, CancellationToken cancellationToken)
+        => OnTabAsync(async token =>
+        {
+            await Task.Delay(s_navigationStartDelay, token);
+            await BrowserTabAgent.WaitUntilAsync(() => !tab.IsLoading.Value, timeout, token);
+            return _tab = describe();
+        }, cancellationToken);
+
+    public async ValueTask StartDownloadAsync(BrowserDownloadRequest? request, CancellationToken cancellationToken)
+        => await OnTabAsync<object?>(_ =>
+        {
+            RequireSite();
+            IBrowserTabAgentPage page = RequirePage();
+            if (tab.ProjectDownloadDirectory is not { } directory)
+                throw EditorBrowserDriver.Unavailable("The tab's scene is in no saved project to download into.");
+            BrowserReferrerPolicy? policy = request?.Referrer switch
+            {
+                BrowserReferrer.Origin => BrowserReferrerPolicy.Origin,
+                BrowserReferrer.SameOrigin => BrowserReferrerPolicy.SameOrigin,
+                BrowserReferrer.None => BrowserReferrerPolicy.NoReferrer,
+                _ => null
+            };
+            if (page.StartDownload(directory, request?.Url, request?.FileName, policy, request?.Document) is null)
+            {
+                throw new ReconcileException(page.OfferedDownload is { } offered
+                    ? new ToolError(ErrorCode.BrowserDownloadFailed, $"The tab is asking the user about {offered}.", null,
+                        "Call browser_download without ref and url to save that file first.")
+                    : new ToolError(ErrorCode.BrowserDownloadFailed, "The tab is still saving another file.", null,
+                        "Call browser_download without ref and url to wait for it."));
+            }
+
+            return Task.FromResult<object?>(null);
+        }, cancellationToken).ConfigureAwait(false);
+
+    public ValueTask<BrowserDownload> ReadDownloadAsync(CancellationToken cancellationToken)
+        => OnTabAsync(_ =>
+        {
+            if (tab.Agent.Page?.Download is not { IsWaiting: false } last)
+                return Task.FromResult(new BrowserDownload(BrowserDownloadState.None));
+
+            var download = new BrowserDownload(
+                last.FilePath != null ? BrowserDownloadState.Completed
+                : last.Error != null ? BrowserDownloadState.Failed : BrowserDownloadState.Running,
+                last.FileName, last.FilePath, last.Progress.Received, last.Progress.Total, last.Error, last.IsReported);
+            last.IsReported = !last.IsRunning;
+            return Task.FromResult(download);
+        }, cancellationToken);
+
+    public ValueTask<string?> ReadOfferedDownloadAsync(CancellationToken cancellationToken)
+        => OnTabAsync(_ => Task.FromResult(tab.Agent.Page?.OfferedDownload), cancellationToken);
+
+    public async ValueTask DisposeAsync()
+        => await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            // A file the page starts from now on is the user's to decide about.
+            tab.Agent.Page?.EndDownloadWait();
+            operation.Dispose();
+        });
+
+    private sealed class Frame(EditorBrowserPage page, BrowserFrameScript frame) : IBrowserFrame
+    {
+        public int Id => frame.Id;
+
+        public ValueTask<string?> RunScriptAsync(string script, CancellationToken cancellationToken)
+            => page.RunScriptAsync(frame.RunScriptAsync, script, cancellationToken);
+    }
+
+    private void RequireSite()
+    {
+        if (BrowserTabAgent.HostOf(tab.CurrentUri) == operation.Host) return;
+        throw new ReconcileException(new ToolError(
+            ErrorCode.BrowserPageChanged,
+            $"The tab now shows {(tab.CurrentUri.IdnHost is { Length: > 0 } now ? now : "a blank page")}, not {(operation.Host.Length > 0 ? operation.Host : "a blank page")}.",
+            "tabId",
+            "Call the tool again to work on the page the tab shows now."));
+    }
+
+    private IBrowserTabAgentPage RequirePage()
+        => tab.Agent.Page
+            ?? throw EditorBrowserDriver.Unavailable("The browser tab no longer shows a page.", "Call list_browser_tabs for the open tabs.");
+
+    // Runs on the UI thread, and ends when the user stops the agent in the tab.
+    private async ValueTask<T> OnTabAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken cancellationToken)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, operation.Stopped);
+        try
+        {
+            return await EditorBrowserDriver.OnUiThreadAsync(() => action(linked.Token), linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (operation.Stopped.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new ReconcileException(EditorBrowserDriver.ToToolError(BrowserTabAgent.Stopped())!);
+        }
+    }
+}
