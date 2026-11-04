@@ -381,3 +381,387 @@ internal sealed partial class GitCliVersionControlService
     internal static async Task<bool> RefExistsAsync(
         RepositoryInfo repository,
         IGitCliRunner runner,
+        string refName,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await runner.RunAsync(
+                repository,
+                ["show-ref", "--verify", "--quiet", refName],
+                GitCommandOptions.Local,
+                cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (GitOperationException)
+        {
+            return false;
+        }
+    }
+
+    private async Task<WorkspaceStatus> GetSnapshotStatusCoreAsync(
+        CancellationToken cancellationToken)
+    {
+        RepositoryInfo repository = GetRepository();
+        IGitCliRunner runner = await GetInstalledRunnerCoreAsync(cancellationToken).ConfigureAwait(false);
+        return await GetStatusCoreAsync(
+                repository,
+                runner,
+                cancellationToken,
+                CreateSnapshotExcludePathspecs(repository))
+            .ConfigureAwait(false);
+    }
+
+    private static async Task<WorkspaceStatus> GetStatusCoreAsync(
+        RepositoryInfo repository,
+        IGitCliRunner runner,
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? extraPathspecs = null)
+    {
+        string projectPathspec = extraPathspecs is null
+            ? repository.Pathspec
+            : CreateSnapshotBasePathspec(repository);
+        var arguments = new List<string>
+        {
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--ahead-behind",
+            "--untracked-files=all",
+            "-z",
+            "--",
+            projectPathspec,
+        };
+        if (extraPathspecs is not null)
+        {
+            arguments.AddRange(extraPathspecs);
+        }
+
+        // Status filters each file whose stat data changed, so its time grows with the media.
+        GitCommandResult result = await runner.RunAsync(
+            repository,
+            arguments,
+            new GitCommandOptions(
+                GitCommandExecutionKind.LocalUnbounded,
+                UseLiteralPathspecs: extraPathspecs is null),
+            cancellationToken).ConfigureAwait(false);
+        WorkspaceStatus status = ParseStatus(result.Stdout);
+        if (!repository.IsNestedInForeignRepo || status.HasConflicts)
+        {
+            return status;
+        }
+
+        GitCommandResult unmerged = await runner.RunAsync(
+            repository,
+            ["ls-files", "--unmerged"],
+            GitCommandOptions.Local,
+            cancellationToken).ConfigureAwait(false);
+        return string.IsNullOrWhiteSpace(unmerged.Stdout)
+            ? status
+            : status with { HasConflicts = true };
+    }
+
+    private async Task<IReadOnlyList<CommitInfo>> GetHistoryCoreAsync(
+        int skip,
+        int take,
+        CancellationToken cancellationToken)
+    {
+        RepositoryInfo repository = GetRepository();
+        IGitCliRunner runner = await GetInstalledRunnerCoreAsync(cancellationToken).ConfigureAwait(false);
+        GitCommandResult result = await runner.RunAsync(
+            repository,
+            [
+                "-c",
+                "trailer.separators=:=",
+                "log",
+                "--no-show-signature",
+                "--format=%H%x00%h%x00%an%x00%aI%x00%s%x00%(trailers:key=Beutl-Snapshot,valueonly)%x00",
+                "-z",
+                $"--skip={skip}",
+                "-n",
+                take.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "--",
+                repository.Pathspec,
+            ],
+            GitCommandOptions.Local,
+            cancellationToken).ConfigureAwait(false);
+        return ParseHistory(result.Stdout);
+    }
+
+    private async Task<IReadOnlyList<FileChange>> GetCommitFilesCoreAsync(
+        string sha,
+        CancellationToken cancellationToken)
+    {
+        RepositoryInfo repository = GetRepository();
+        IGitCliRunner runner = await GetInstalledRunnerCoreAsync(cancellationToken).ConfigureAwait(false);
+        GitCommandResult result = await runner.RunAsync(
+            repository,
+            [
+                "show",
+                "--no-show-signature",
+                "--first-parent",
+                "--name-status",
+                "--format=",
+                "-z",
+                sha,
+                "--",
+                repository.Pathspec,
+            ],
+            GitCommandOptions.Local,
+            cancellationToken).ConfigureAwait(false);
+        return ParseCommitFiles(result.Stdout);
+    }
+
+    private async Task<string> GetDiffCoreAsync(
+        string sha,
+        string? path,
+        CancellationToken cancellationToken)
+    {
+        RepositoryInfo repository = GetRepository();
+        IGitCliRunner runner = await GetInstalledRunnerCoreAsync(cancellationToken).ConfigureAwait(false);
+        string pathspec = path is null
+            ? repository.Pathspec
+            : ValidateDiffPath(repository, path);
+        GitCommandResult result = await runner.RunAsync(
+            repository,
+            [
+                "show",
+                "--no-show-signature",
+                "--first-parent",
+                "--no-color",
+                "--format=",
+                "--no-ext-diff",
+                "--unified=3",
+                sha,
+                "--",
+                pathspec,
+            ],
+            GitCommandOptions.Local with { MaxStdoutBytes = MaxDiffBytes },
+            cancellationToken).ConfigureAwait(false);
+        return result.StdoutTruncated
+            ? string.Concat(result.Stdout, DiffTruncationMarker)
+            : result.Stdout;
+    }
+
+    private async Task<IReadOnlyList<BranchInfo>> GetBranchesCoreAsync(
+        CancellationToken cancellationToken)
+    {
+        RepositoryInfo repository = GetRepository();
+        IGitCliRunner runner = await GetInstalledRunnerCoreAsync(cancellationToken).ConfigureAwait(false);
+        GitCommandResult result = await runner.RunAsync(
+            repository,
+            ["for-each-ref", "--format=%(refname)%00%(HEAD)%00%(symref)",
+                "refs/heads/", OriginRefPrefix],
+            GitCommandOptions.Local,
+            cancellationToken).ConfigureAwait(false);
+        var locals = new List<BranchInfo>();
+        // Branches that so far exist only on origin, the one remote Beutl works with, which git switch also
+        // offers to check out. origin/HEAD only names the remote's default branch.
+        var remotes = new List<string>();
+        foreach (string record in result.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string[] fields = record.TrimEnd('\r').Split('\0');
+            if (fields.Length != 3)
+            {
+                continue;
+            }
+            if (fields[0].StartsWith("refs/heads/", StringComparison.Ordinal))
+            {
+                locals.Add(new BranchInfo(fields[0]["refs/heads/".Length..], fields[1].Trim() == "*"));
+            }
+            else if (fields[0].StartsWith(OriginRefPrefix, StringComparison.Ordinal) && fields[2].Length == 0)
+            {
+                remotes.Add(fields[0][OriginRefPrefix.Length..]);
+            }
+        }
+
+        var localNames = locals.Select(static branch => branch.Name).ToHashSet(StringComparer.Ordinal);
+        return [.. locals, .. remotes.Where(name => name.Length > 0 && !localNames.Contains(name))
+            .Select(static name => new BranchInfo(name, false, IsRemote: true))];
+    }
+
+    private async Task<IReadOnlyList<RemoteInfo>> GetRemotesCoreAsync(
+        CancellationToken cancellationToken)
+    {
+        RepositoryInfo repository = GetRepository();
+        IGitCliRunner runner = await GetInstalledRunnerCoreAsync(cancellationToken).ConfigureAwait(false);
+        string? url = await GetOriginUrlAsync(repository, runner, cancellationToken).ConfigureAwait(false);
+        return url is null ? [] : [new RemoteInfo("origin", url)];
+    }
+
+    internal static async Task<string?> GetOriginUrlAsync(
+        RepositoryInfo repository, IGitCliRunner runner, CancellationToken cancellationToken)
+    {
+        try
+        {
+            string url = await ReadUrlAsync(["remote", "get-url", "origin"]).ConfigureAwait(false);
+            if (url.Length == 0)
+                return null;
+            if (url != "origin")
+                return url;
+
+            // A push-only origin has no fetch URL. Git reports the literal remote name
+            // for get-url in that case, which is also a valid relative URL if explicit.
+            try
+            {
+                if ((await ReadUrlAsync(["config", "--get", "remote.origin.url"]).ConfigureAwait(false)).Length > 0)
+                    return url;
+            }
+            catch (GitOperationException ex) when (ex.ExitCode == 1)
+            {
+            }
+
+            return await ReadUrlAsync(["remote", "get-url", "--push", "origin"]).ConfigureAwait(false);
+        }
+        catch (GitOperationException ex) when (IsMissingRemoteFailure(ex))
+        {
+            return null;
+        }
+
+        async Task<string> ReadUrlAsync(string[] arguments)
+            => (await runner.RunAsync(repository, arguments, GitCommandOptions.Local, cancellationToken)
+                .ConfigureAwait(false)).Stdout.Trim();
+    }
+
+    private static SnapshotKind ParseSnapshotKind(string trailer)
+    {
+        string[] values = trailer.Split(
+            ['\r', '\n'],
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (values.Length != 1)
+        {
+            return SnapshotKind.Manual;
+        }
+
+        return values[0].ToLowerInvariant() switch
+        {
+            "manual" => SnapshotKind.Manual,
+            "save" => SnapshotKind.Save,
+            "close" => SnapshotKind.Close,
+            "safety" => SnapshotKind.Safety,
+            "restore" => SnapshotKind.Restore,
+            "recovery" => SnapshotKind.Recovery,
+            "init" => SnapshotKind.Init,
+            _ => SnapshotKind.Manual,
+        };
+    }
+
+    private static bool IsNotRepositoryFailure(GitOperationException exception)
+    {
+        return exception.Stderr.Contains(
+                   "not a git repository",
+                   StringComparison.OrdinalIgnoreCase)
+               || exception.Stderr.Contains(
+                   "not in a git directory",
+                   StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsMissingRemoteFailure(GitOperationException exception)
+    {
+        return exception.Stderr.Contains(
+                   "No such remote",
+                   StringComparison.OrdinalIgnoreCase)
+               || exception.Stderr.Contains(
+                   "does not appear to be a git repository",
+                   StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static RemoteOpResult MapRemoteFailure(GitOperationException exception)
+    {
+        string stderr = exception.Stderr;
+        if (ContainsAny(
+                stderr,
+                "non-fast-forward",
+                "not possible to fast-forward",
+                "fetch first",
+                "divergent branches",
+                "[rejected]"))
+        {
+            return new RemoteOpResult.Diverged(stderr);
+        }
+
+        if (ContainsAny(
+                stderr,
+                "authentication failed",
+                "permission denied",
+                "could not read username",
+                "publickey",
+                "access denied",
+                "authorization failed"))
+        {
+            return new RemoteOpResult.AuthFailed(Strings.VersionControl_AuthenticationFailed, stderr);
+        }
+
+        if (ContainsAny(
+                stderr,
+                "could not resolve host",
+                "failed to connect",
+                "network is unreachable",
+                "connection timed out",
+                "connection refused"))
+        {
+            return new RemoteOpResult.Offline(stderr);
+        }
+
+        return new RemoteOpResult.Failed(stderr);
+    }
+
+    private static bool ContainsAny(string value, params string[] candidates)
+    {
+        foreach (string candidate in candidates)
+        {
+            if (value.Contains(candidate, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static FileChangeStatus MapNameStatus(char status)
+    {
+        return status switch
+        {
+            'A' => FileChangeStatus.Added,
+            'D' => FileChangeStatus.Deleted,
+            _ => FileChangeStatus.Modified,
+        };
+    }
+
+    private static string ValidateDiffPath(RepositoryInfo repository, string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        string normalized = NormalizeGitPath(path);
+        if (Path.IsPathFullyQualified(path)
+            || normalized.StartsWith("/", StringComparison.Ordinal)
+            || normalized.Split('/').Any(static segment => segment == ".."))
+        {
+            throw new ArgumentException("The diff path must be repository-relative.", nameof(path));
+        }
+
+        if (repository.Pathspec != "."
+            && !string.Equals(normalized, repository.Pathspec, StringComparison.Ordinal)
+            && !normalized.StartsWith($"{repository.Pathspec}/", StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                "The diff path must be inside the project pathspec.",
+                nameof(path));
+        }
+
+        return normalized;
+    }
+
+    private static (int Ahead, int Behind) ParseAheadBehindCounts(string output)
+    {
+        string[] values = output.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (values.Length != 2
+            || !int.TryParse(values[0], out int ahead)
+            || !int.TryParse(values[1], out int behind))
+        {
+            throw new InvalidOperationException("Git returned invalid ahead/behind counts.");
+        }
+
+        return (ahead, behind);
+    }
+}

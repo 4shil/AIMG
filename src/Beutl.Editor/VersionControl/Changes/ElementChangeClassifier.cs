@@ -424,3 +424,430 @@ internal sealed partial class ElementChangeClassifier
 
             if (oldAnimation is not null)
             {
+                Add(
+                    ProjectChangeKind.AnimationRemoved,
+                    Format(Strings.VersionChange_AnimationRemovedFormat, display),
+                    frame,
+                    display,
+                    key,
+                    time: GetFirstKeyFrameTime(oldAnimation, frame.OldAnchorStart));
+            }
+
+            if (newAnimation is not null)
+            {
+                Add(
+                    ProjectChangeKind.AnimationAdded,
+                    Format(Strings.VersionChange_AnimationAddedFormat, display),
+                    frame,
+                    display,
+                    key,
+                    time: GetFirstKeyFrameTime(newAnimation, frame.NewAnchorStart));
+            }
+        }
+    }
+
+    // Key frame items belong to the animated property: their object path ends at its owner and their property name
+    // is the property's. Other members of the animation, such as UseGlobalClock, are the animation's own.
+    private void CompareAnimation(
+        Frame frame, string key, string display, JsonObject oldAnimation, JsonObject newAnimation)
+    {
+        Guid? id = PersistedJson.TryGetId(newAnimation, out Guid animationId) ? animationId : null;
+        Frame animationFrame = frame.Enter(id, display, PersistedType.Of(newAnimation, null).Type);
+        foreach ((string name, string? oldKey, string? newKey)
+                 in PersistedMembers.PairMembers(oldAnimation, newAnimation, animationFrame.OwnerType))
+        {
+            if (name is PersistedJson.IdKey or PersistedJson.TypeKey)
+            {
+                continue;
+            }
+
+            if (name == KeyFramesKey && PersistedJson.Get(oldAnimation, oldKey) is JsonArray oldKeyFrames
+                                     && PersistedJson.Get(newAnimation, newKey) is JsonArray newKeyFrames)
+            {
+                CompareKeyFrames(
+                    frame,
+                    key,
+                    display,
+                    oldKeyFrames,
+                    newKeyFrames,
+                    GetTimeOrigin(oldAnimation, frame.OldAnchorStart),
+                    GetTimeOrigin(newAnimation, frame.NewAnchorStart));
+            }
+            else
+            {
+                CompareMember(
+                    animationFrame, name, oldAnimation, oldKey, newAnimation, newKey, ProjectChangeKind.PropertyChanged);
+            }
+        }
+    }
+
+    // A key frame list is kept in time order, so a key frame that moved past another is reported as moved, not
+    // reordered. The items belong to the animated property: member is its display name when the owner frame does
+    // not already end at it, as a port frame does.
+    private void CompareKeyFrames(
+        Frame frame,
+        string key,
+        string? member,
+        JsonArray oldKeyFrames,
+        JsonArray newKeyFrames,
+        MediaTime oldOrigin,
+        MediaTime newOrigin)
+    {
+        Type? propertyType = GetValueType(frame, key);
+        var (oldItems, oldPositions) = IdentityItems.Of(oldKeyFrames);
+        var (newItems, newPositions) = IdentityItems.Of(newKeyFrames);
+
+        foreach ((Guid id, JsonObject keyFrame) in oldItems)
+        {
+            if (!newPositions.ContainsKey(id))
+            {
+                Add(
+                    ProjectChangeKind.KeyFrameRemoved,
+                    Strings.VersionChange_KeyFrameRemoved,
+                    frame,
+                    member,
+                    key,
+                    oldValue: ChangeValueFormatter.Format(keyFrame[ValueKey], GetKeyFrameValueType(keyFrame, propertyType)),
+                    time: oldOrigin + GetKeyTime(keyFrame),
+                    keyFrameId: id);
+            }
+        }
+
+        foreach ((Guid id, JsonObject keyFrame) in newItems)
+        {
+            MediaTime time = newOrigin + GetKeyTime(keyFrame);
+            Type? valueType = GetKeyFrameValueType(keyFrame, propertyType);
+            if (!oldPositions.TryGetValue(id, out int oldPosition))
+            {
+                Add(
+                    ProjectChangeKind.KeyFrameAdded,
+                    Strings.VersionChange_KeyFrameAdded,
+                    frame,
+                    member,
+                    key,
+                    newValue: ChangeValueFormatter.Format(keyFrame[ValueKey], valueType),
+                    time: time,
+                    keyFrameId: id);
+                continue;
+            }
+
+            JsonObject oldKeyFrame = oldItems[oldPosition].Item;
+            if (!PersistedValues.TimesMatch(oldKeyFrame[KeyTimeKey], keyFrame[KeyTimeKey]))
+            {
+                Add(
+                    ProjectChangeKind.KeyFrameMoved,
+                    Strings.VersionChange_KeyFrameMoved,
+                    frame,
+                    member,
+                    key,
+                    ChangeValueFormatter.Time(oldOrigin + GetKeyTime(oldKeyFrame)),
+                    ChangeValueFormatter.Time(time),
+                    time,
+                    id);
+            }
+
+            if (!PersistedValues.Match(oldKeyFrame[ValueKey], keyFrame[ValueKey], valueType))
+            {
+                (ProjectChangeValue oldValue, ProjectChangeValue newValue)
+                    = ChangeValueFormatter.FormatChange(oldKeyFrame[ValueKey], keyFrame[ValueKey], valueType);
+                Add(
+                    ProjectChangeKind.KeyFrameValueChanged,
+                    Strings.VersionChange_KeyFrameValueChanged,
+                    frame,
+                    member,
+                    key,
+                    oldValue,
+                    newValue,
+                    time,
+                    id);
+            }
+
+            // An easing is saved as the name of its type, which a former name also gives.
+            if (!PersistedJson.TypeNamesEqual(oldKeyFrame[EasingKey], keyFrame[EasingKey]))
+            {
+                (ProjectChangeValue oldValue, ProjectChangeValue newValue)
+                    = ChangeValueFormatter.FormatEasingChange(oldKeyFrame[EasingKey], keyFrame[EasingKey]);
+                Add(
+                    ProjectChangeKind.KeyFrameEasingChanged,
+                    Strings.VersionChange_EasingChanged,
+                    frame,
+                    member,
+                    key,
+                    oldValue,
+                    newValue,
+                    time,
+                    id);
+            }
+        }
+    }
+
+    private void CompareExpressions(Frame frame, JsonObject? oldExpressions, JsonObject? newExpressions)
+    {
+        foreach ((string key, string? oldKey, string? newKey)
+                 in PersistedMembers.PairMembers(oldExpressions, newExpressions, frame.OwnerType))
+        {
+            JsonNode? oldExpression = WithoutPortExpression(PersistedJson.Get(oldExpressions, oldKey));
+            JsonNode? newExpression = WithoutPortExpression(PersistedJson.Get(newExpressions, newKey));
+            string display = PersistedMembers.DisplayName(frame.OwnerType, key);
+            if (oldExpression is null && newExpression is not null)
+            {
+                Add(
+                    ProjectChangeKind.ExpressionSet,
+                    Strings.VersionChange_ExpressionSet,
+                    frame,
+                    display,
+                    key,
+                    newValue: GetExpressionText(newExpression));
+            }
+            else if (oldExpression is not null && newExpression is null)
+            {
+                Add(
+                    ProjectChangeKind.ExpressionRemoved,
+                    Strings.VersionChange_ExpressionRemoved,
+                    frame,
+                    display,
+                    key,
+                    oldValue: GetExpressionText(oldExpression));
+            }
+            else if (oldExpression is not null && newExpression is not null
+                     && !PersistedJson.Equal(oldExpression, newExpression))
+            {
+                Add(
+                    ProjectChangeKind.ExpressionChanged,
+                    Strings.VersionChange_ExpressionChanged,
+                    frame,
+                    display,
+                    key,
+                    GetExpressionText(oldExpression),
+                    GetExpressionText(newExpression));
+            }
+        }
+    }
+
+    private void AddTiming(
+        ProjectChangeKind kind,
+        string title,
+        string propertyName,
+        ProjectChangeValue oldValue,
+        ProjectChangeValue newValue,
+        MediaTime time)
+    {
+        _items.Add(new ProjectChange(kind, title, null, oldValue, newValue, time, [], propertyName));
+    }
+
+    // A node's port or member changes as a whole: its path ends at it and its title names it.
+    private void AddValueChange(
+        Frame frame, string name, JsonNode? oldNode, JsonNode? newNode, ProjectChangeKind kind)
+    {
+        (ProjectChangeValue oldValue, ProjectChangeValue newValue)
+            = ChangeValueFormatter.FormatChange(oldNode, newNode, GetValueType(frame, name));
+        if (frame.IsNodeMember && frame.Crumbs.Count > 0)
+        {
+            Add(kind, Format(Strings.VersionChange_ChangedFormat, frame.Crumbs[^1]), frame, null, name, oldValue, newValue);
+            return;
+        }
+
+        string display = PersistedMembers.DisplayName(frame.OwnerType, name);
+        Add(kind, Format(Strings.VersionChange_ChangedFormat, display), frame, display, name, oldValue, newValue);
+    }
+
+    // A child is named in the title; the path ends at the object that holds the list.
+    private void AddChild(
+        ProjectChangeKind kind,
+        string format,
+        Frame frame,
+        string name,
+        JsonObject item,
+        Type? itemType,
+        ProjectChangeValue? oldValue = null,
+        ProjectChangeValue? newValue = null)
+    {
+        string title = Format(format, GetChildName(frame.OwnerType, item, PersistedType.Of(item, itemType)));
+        Add(kind, title, frame, null, name, oldValue, newValue);
+    }
+
+    private void Add(
+        ProjectChangeKind kind,
+        string title,
+        Frame frame,
+        string? member,
+        string propertyName,
+        ProjectChangeValue? oldValue = null,
+        ProjectChangeValue? newValue = null,
+        MediaTime? time = null,
+        Guid? keyFrameId = null)
+    {
+        _items.Add(new ProjectChange(
+            kind, title, frame.GetPath(member), oldValue, newValue, time, frame.ObjectPath, propertyName, keyFrameId));
+    }
+
+    internal static string Format(string format, string argument)
+        => string.Format(CultureInfo.CurrentCulture, format, argument);
+
+    internal static string Format(string format, string first, string second)
+        => string.Format(CultureInfo.CurrentCulture, format, first, second);
+
+    // The value type of a member: T of its property, or for a port's value, the port's T.
+    private static Type? GetValueType(Frame frame, string name)
+        => PersistedMembers.ValueType(frame.OwnerType, name)
+           ?? (frame.IsNodeMember && name == SetterKey ? GetNodeMemberValueType(frame.OwnerType) : null);
+
+    // Two types that show alike, such as two plugins' types of one name, show the names they are saved under.
+    private static (ProjectChangeValue Old, ProjectChangeValue New) DescribeTypes(PersistedType oldType, PersistedType newType)
+    {
+        string oldText = oldType.DisplayName;
+        string newText = newType.DisplayName;
+        if (oldText == newText)
+        {
+            oldText = oldType.Name ?? oldText;
+            newText = newType.Name ?? newText;
+        }
+
+        return ChangeValueFormatter.TextPair(oldText, newText);
+    }
+
+    // An object, as opposed to a value saved as an object, has an Id or a $type.
+    private static bool IsObject(JsonObject obj)
+        => obj.ContainsKey(PersistedJson.IdKey) || obj.ContainsKey(PersistedJson.TypeKey);
+
+    // An array of objects that each have an Id of their own is a list of children.
+    private static bool IsIdentityArray(JsonArray oldArray, JsonArray newArray)
+        => oldArray.Count + newArray.Count > 0 && HasUniqueIds(oldArray) && HasUniqueIds(newArray);
+
+    private static bool HasUniqueIds(JsonArray array)
+    {
+        var ids = new HashSet<Guid>();
+        foreach (JsonNode? item in array)
+        {
+            if (item is not JsonObject obj || !PersistedJson.TryGetId(obj, out Guid id) || !ids.Add(id))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // The children common to both sides that are not on a longest run whose order the new side keeps.
+    private static HashSet<Guid> FindMoved(List<(Guid Id, JsonObject Item)> oldItems, Dictionary<Guid, int> newPositions)
+    {
+        List<Guid> common = oldItems.Select(item => item.Id).Where(newPositions.ContainsKey).ToList();
+        int[] positions = common.Select(id => newPositions[id]).ToArray();
+        // Patience sorting: tails[k] is the last index of the run of length k + 1 that ends lowest.
+        var tails = new List<int>();
+        int[] previous = new int[positions.Length];
+        for (int i = 0; i < positions.Length; i++)
+        {
+            int low = 0;
+            int high = tails.Count;
+            while (low < high)
+            {
+                int middle = (low + high) / 2;
+                if (positions[tails[middle]] < positions[i])
+                {
+                    low = middle + 1;
+                }
+                else
+                {
+                    high = middle;
+                }
+            }
+
+            previous[i] = low > 0 ? tails[low - 1] : -1;
+            if (low == tails.Count)
+            {
+                tails.Add(i);
+            }
+            else
+            {
+                tails[low] = i;
+            }
+        }
+
+        var kept = new HashSet<Guid>();
+        for (int i = tails.Count > 0 ? tails[^1] : -1; i >= 0; i = previous[i])
+        {
+            kept.Add(common[i]);
+        }
+
+        return common.Where(id => !kept.Contains(id)).ToHashSet();
+    }
+
+    private static ProjectChangeValue GetPosition(int index)
+        => ChangeValueFormatter.Text((index + 1).ToString(CultureInfo.CurrentCulture));
+
+    // An object is shown by its name, or else by its type's.
+    private static string GetObjectName(JsonObject obj, PersistedType type)
+        => PersistedJson.GetString(obj, NameKey) is { Length: > 0 } name ? name : type.DisplayName;
+
+    // A node's ports are named as the node names the property they stand for.
+    private static string GetChildName(Type? ownerType, JsonObject item, PersistedType type)
+        => IsNodeMember(type.Type) ? GetPortName(item, ownerType) : GetObjectName(item, type);
+
+    // A time anchor persists the Start, Duration and ZIndex of its element (EngineObject.SerializeMembers).
+    private static bool IsTimeAnchor(JsonObject obj)
+        => obj.ContainsKey(StartKey) && obj.ContainsKey(DurationKey) && obj.ContainsKey(ZIndexKey);
+
+    // Key frame times count from the nearest time anchor. A transition is not one: it takes its element's range.
+    private static MediaTime GetAnchorStart(JsonObject obj, MediaTime inherited)
+        => IsTimeAnchor(obj) && PersistedJson.ReadTime(obj[StartKey]) is { } start ? start : inherited;
+
+    private static MediaTime GetTimeOrigin(JsonObject animation, MediaTime anchorStart)
+        => PersistedJson.GetBoolean(animation, UseGlobalClockKey) ? MediaTime.Zero : anchorStart;
+
+    private static MediaTime GetKeyTime(JsonObject keyFrame)
+        => PersistedJson.ReadTime(keyFrame[KeyTimeKey]) ?? MediaTime.Zero;
+
+    private static MediaTime? GetFirstKeyFrameTime(JsonObject animation, MediaTime anchorStart)
+    {
+        MediaTime? first = null;
+        if (animation[KeyFramesKey] is JsonArray keyFrames)
+        {
+            foreach (JsonNode? node in keyFrames)
+            {
+                if (node is JsonObject keyFrame && PersistedJson.ReadTime(keyFrame[KeyTimeKey]) is { } keyTime
+                                                && (first is null || keyTime < first.Value))
+                {
+                    first = keyTime;
+                }
+            }
+        }
+
+        return first is { } time ? GetTimeOrigin(animation, anchorStart) + time : null;
+    }
+
+    // T of the key frame's type, or else of the animated property.
+    private static Type? GetKeyFrameValueType(JsonObject keyFrame, Type? propertyType)
+        => PersistedMembers.ValueType(PersistedType.Of(keyFrame, null).Type, ValueKey) ?? propertyType;
+
+    private static ProjectChangeValue GetExpressionText(JsonNode expression)
+        => ChangeValueFormatter.Text(PersistedJson.ToText(expression));
+
+    // Where a comparison is: the Ids and crumbs of the objects above, the type of the object whose members are
+    // compared, and on each side the start of the time anchor that its key frame times count from.
+    private sealed record Frame(
+        IReadOnlyList<Guid> ObjectPath,
+        IReadOnlyList<string> Crumbs,
+        Type? OwnerType,
+        MediaTime OldAnchorStart,
+        MediaTime NewAnchorStart)
+    {
+        public bool IsNodeMember => ElementChangeClassifier.IsNodeMember(OwnerType);
+
+        // An object without an Id adds no Id to the path.
+        public Frame Enter(Guid? id, string crumb, Type? ownerType)
+            => this with
+            {
+                ObjectPath = id is { } value ? [.. ObjectPath, value] : ObjectPath,
+                Crumbs = [.. Crumbs, crumb],
+                OwnerType = ownerType,
+            };
+
+        public string? GetPath(string? member)
+        {
+            IEnumerable<string> crumbs = member is null ? Crumbs : Crumbs.Append(member);
+            string path = string.Join(PathSeparator, crumbs);
+            return path.Length == 0 ? null : path;
+        }
+    }
+}

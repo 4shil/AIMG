@@ -427,3 +427,433 @@ internal sealed class RepositoryWatcher : IDisposable
             {
                 return null;
             }
+        }
+
+        return commonDirectory;
+    }
+
+    internal void NotifyPathChanged(string path, RepositoryChangeKind kind = RepositoryChangeKind.Worktree)
+    {
+        if (ShouldExcludeWatchedPath(path))
+        {
+            return;
+        }
+
+        string name = Path.GetFileName(path);
+        ScheduleChanged(name.Equals(".gitattributes", StringComparison.OrdinalIgnoreCase)
+                        || name.Equals(".gitignore", StringComparison.OrdinalIgnoreCase)
+                        || Directory.Exists(path)
+            ? RepositoryChangeKind.All : kind);
+    }
+
+    internal void NotifyPathRenamed(string oldPath, string newPath)
+    {
+        if (ShouldExcludeWatchedPath(oldPath)
+            && ShouldExcludeWatchedPath(newPath))
+        {
+            return;
+        }
+
+        ScheduleChanged();
+    }
+
+    internal bool ShouldExcludeWatchedPath(string path)
+    {
+        return _canonicalProjectRoot is { } canonicalRoot
+            ? ShouldExcludeFromCanonicalRoot(canonicalRoot, CreateEventContext(), path, _projectRoot)
+            : ShouldExcludePath(_projectRoot, path);
+    }
+
+    public void Dispose()
+    {
+        FileSystemWatcher[] watchers;
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            watchers = [.. _watchers];
+            _watchers.Clear();
+            _debounceTimer.Dispose();
+        }
+
+        foreach (FileSystemWatcher watcher in watchers)
+        {
+            watcher.Dispose();
+        }
+    }
+
+    private void Start()
+    {
+        if (!Directory.Exists(_repoRoot))
+        {
+            throw new DirectoryNotFoundException($"Repository directory not found: {_repoRoot}");
+        }
+
+        if (!Directory.Exists(_projectRoot))
+        {
+            throw new DirectoryNotFoundException($"Project directory not found: {_projectRoot}");
+        }
+
+        AddWatcher(
+            _projectRoot,
+            watcher =>
+            {
+                watcher.IncludeSubdirectories = true;
+                watcher.NotifyFilter = NotifyFilters.FileName
+                                       | NotifyFilters.DirectoryName
+                                       | NotifyFilters.LastWrite
+                                       | NotifyFilters.Size;
+                watcher.Changed += OnFileSystemChanged;
+                watcher.Created += OnFileSystemChanged;
+                watcher.Deleted += OnFileSystemChanged;
+                watcher.Renamed += OnFileSystemChanged;
+                watcher.Error += OnWatcherError;
+            });
+
+        AddAncestorRuleWatchers();
+
+        (string GitDirectory, string CommonDirectory)? metadataDirectories
+            = ResolveGitMetadataDirectories(_repoRoot);
+        if (metadataDirectories is { } directories)
+        {
+            AddGitMetadataWatchers(directories.GitDirectory);
+            if (!FilePathComparison.AreSameCanonicalPath(
+                    directories.GitDirectory,
+                    directories.CommonDirectory))
+            {
+                AddGitMetadataWatchers(directories.CommonDirectory);
+            }
+        }
+    }
+
+    private void AddAncestorRuleWatchers()
+    {
+        string relativeProject = Path.GetRelativePath(_repoRoot, _projectRoot);
+        if (relativeProject == ".")
+        {
+            return;
+        }
+
+        string directory = _repoRoot;
+        foreach (string segment in relativeProject.Split(
+                     [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                     StringSplitOptions.RemoveEmptyEntries))
+        {
+            AddAncestorRuleWatcher(directory);
+            directory = Path.Combine(directory, segment);
+        }
+    }
+
+    private void AddAncestorRuleWatcher(string directory)
+    {
+        AddWatcher(
+            directory,
+            watcher =>
+            {
+                watcher.IncludeSubdirectories = false;
+                watcher.NotifyFilter = NotifyFilters.FileName
+                                       | NotifyFilters.LastWrite
+                                       | NotifyFilters.Size;
+                foreach (string fileName in AncestorRuleFileNames)
+                {
+                    watcher.Filters.Add(fileName);
+                }
+
+                watcher.Changed += OnAncestorRuleChanged;
+                watcher.Created += OnAncestorRuleChanged;
+                watcher.Deleted += OnAncestorRuleChanged;
+                watcher.Renamed += OnAncestorRuleChanged;
+                watcher.Error += OnWatcherError;
+            });
+    }
+
+    private void AddGitMetadataWatchers(string metadataRoot)
+    {
+        AddGitMetadataWatcher(metadataRoot, metadataRoot, includeSubdirectories: false);
+        foreach ((string name, bool includeSubdirectories) in s_metadataSubdirectories)
+        {
+            RefreshGitMetadataSubdirectoryWatcher(
+                metadataRoot,
+                name,
+                includeSubdirectories,
+                replaceExisting: false);
+        }
+    }
+
+    private void AddGitMetadataWatcher(
+        string watchedDirectory,
+        string metadataRoot,
+        bool includeSubdirectories,
+        bool rejectDuplicate = false)
+    {
+        AddWatcher(
+            watchedDirectory,
+            watcher =>
+            {
+                watcher.IncludeSubdirectories = includeSubdirectories;
+                watcher.NotifyFilter = NotifyFilters.FileName
+                                       | NotifyFilters.DirectoryName
+                                       | NotifyFilters.LastWrite
+                                       | NotifyFilters.Size;
+                FileSystemEventHandler changed = (_, e) => OnGitMetadataChanged(metadataRoot, e);
+                RenamedEventHandler renamed = (_, e) => OnGitMetadataChanged(metadataRoot, e);
+                watcher.Changed += changed;
+                watcher.Created += changed;
+                watcher.Deleted += changed;
+                watcher.Renamed += renamed;
+                watcher.Error += OnWatcherError;
+            },
+            rejectDuplicate
+                ? watchers => watchers.Any(watcher =>
+                    watcher.IncludeSubdirectories == includeSubdirectories
+                    && PathsEqual(watcher.Path, watchedDirectory))
+                : null);
+    }
+
+    private void AddWatcher(
+        string directory,
+        Action<FileSystemWatcher> configure,
+        Func<IReadOnlyList<FileSystemWatcher>, bool>? conflicts = null)
+    {
+        FileSystemWatcher watcher = _watcherFactory(directory)
+                                    ?? throw new InvalidOperationException(
+                                        "The watcher factory returned null.");
+        try
+        {
+            configure(watcher);
+            _watcherEnabler(watcher);
+            bool accepted;
+            lock (_sync)
+            {
+                accepted = !_disposed && conflicts?.Invoke(_watchers) != true;
+                if (accepted)
+                {
+                    _watchers.Add(watcher);
+                }
+            }
+
+            if (!accepted)
+            {
+                watcher.Dispose();
+            }
+        }
+        catch
+        {
+            watcher.Dispose();
+            throw;
+        }
+    }
+
+    private void RefreshGitMetadataSubdirectoryWatcher(
+        string metadataRoot,
+        string directoryName,
+        bool includeSubdirectories,
+        bool replaceExisting)
+    {
+        string directory = Path.Combine(metadataRoot, directoryName);
+        List<FileSystemWatcher> replacedWatchers = [];
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            for (int i = _watchers.Count - 1; i >= 0; i--)
+            {
+                FileSystemWatcher watcher = _watchers[i];
+                if (watcher.IncludeSubdirectories == includeSubdirectories
+                    && PathsEqual(watcher.Path, directory))
+                {
+                    if (!replaceExisting)
+                    {
+                        return;
+                    }
+
+                    _watchers.RemoveAt(i);
+                    replacedWatchers.Add(watcher);
+                }
+            }
+        }
+
+        foreach (FileSystemWatcher watcher in replacedWatchers)
+        {
+            watcher.Dispose();
+        }
+
+        if (!Directory.Exists(directory))
+        {
+            return;
+        }
+
+        try
+        {
+            bool shouldAttach;
+            lock (_sync)
+            {
+                shouldAttach = !_disposed
+                    && !_watchers.Any(watcher =>
+                        watcher.IncludeSubdirectories == includeSubdirectories
+                        && PathsEqual(watcher.Path, directory))
+                    && Directory.Exists(directory);
+            }
+
+            if (shouldAttach)
+            {
+                AddGitMetadataWatcher(
+                    directory,
+                    metadataRoot,
+                    includeSubdirectories,
+                    rejectDuplicate: true);
+            }
+        }
+        catch (Exception ex)
+            when (ex is IOException
+                  or UnauthorizedAccessException
+                  or ArgumentException)
+        {
+            // The metadata directory can disappear again between the root event and watcher setup.
+        }
+    }
+
+    private void OnFileSystemChanged(object sender, FileSystemEventArgs e)
+    {
+        if (e is RenamedEventArgs renamed)
+        {
+            NotifyPathRenamed(renamed.OldFullPath, renamed.FullPath);
+        }
+        else
+        {
+            NotifyPathChanged(e.FullPath, e.ChangeType == WatcherChangeTypes.Changed
+                ? RepositoryChangeKind.Worktree : RepositoryChangeKind.All);
+        }
+    }
+
+    private void OnWatcherError(object sender, ErrorEventArgs e)
+    {
+        ScheduleChanged();
+    }
+
+    private void OnAncestorRuleChanged(object sender, FileSystemEventArgs e)
+    {
+        ScheduleChanged();
+    }
+
+    private void OnGitMetadataChanged(string metadataRoot, FileSystemEventArgs e)
+    {
+        try
+        {
+            OnGitMetadataChangedCore(metadataRoot, e);
+        }
+        catch (Exception ex)
+            when (ex is IOException
+                  or UnauthorizedAccessException
+                  or NotSupportedException
+                  or ArgumentException)
+        {
+            // Metadata paths can be replaced between event delivery and canonical comparison.
+            // Uncertainty still means Git state may have changed, so refresh conservatively.
+            ScheduleChanged();
+        }
+    }
+
+    private void OnGitMetadataChangedCore(string metadataRoot, FileSystemEventArgs e)
+    {
+        bool metadataSubdirectoryChanged = false;
+        foreach ((string name, bool includeSubdirectories) in s_metadataSubdirectories)
+        {
+            string directory = Path.Combine(metadataRoot, name);
+            if (PathsEqual(e.FullPath, directory)
+                || e is RenamedEventArgs rename
+                && PathsEqual(rename.OldFullPath, directory))
+            {
+                RefreshGitMetadataSubdirectoryWatcher(
+                    metadataRoot,
+                    name,
+                    includeSubdirectories,
+                    replaceExisting: true);
+                metadataSubdirectoryChanged = true;
+            }
+        }
+
+        bool include = metadataSubdirectoryChanged
+                       || ShouldIncludeGitMetadataPath(metadataRoot, e.FullPath);
+        if (e is RenamedEventArgs renamed)
+        {
+            include |= ShouldIncludeGitMetadataPath(metadataRoot, renamed.OldFullPath);
+        }
+
+        if (include)
+        {
+            ScheduleChanged();
+        }
+    }
+
+    private static bool PathsEqual(string left, string right)
+    {
+        return FilePathComparison.AreSameCanonicalPath(left, right);
+    }
+
+    private void ScheduleChanged(RepositoryChangeKind kind = RepositoryChangeKind.All)
+    {
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            long now = _timeProvider.GetTimestamp();
+            _pendingKind |= kind;
+            _debounceWindowStartedTimestamp ??= now;
+            TimeSpan elapsed = _timeProvider.GetElapsedTime(
+                _debounceWindowStartedTimestamp.Value,
+                now);
+            TimeSpan maximumRemaining = MaximumDebounceDelay - elapsed;
+            TimeSpan dueTime = maximumRemaining <= TimeSpan.Zero
+                ? TimeSpan.Zero
+                : TimeSpan.FromTicks(Math.Min(
+                    DebounceInterval.Ticks,
+                    maximumRemaining.Ticks));
+            _debounceTimer.Change(dueTime, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private void QueueChanged()
+    {
+        RepositoryChangeKind kind;
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _debounceWindowStartedTimestamp = null;
+            kind = _pendingKind;
+            _pendingKind = 0;
+        }
+
+        ThreadPool.UnsafeQueueUserWorkItem(
+            static state => state.Watcher.RaiseChanged(state.Kind),
+            (Watcher: this, Kind: kind),
+            preferLocal: false);
+    }
+
+    private void RaiseChanged(RepositoryChangeKind kind)
+    {
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+        }
+
+        Changed?.Invoke(this, new RepositoryChangedEventArgs(kind));
+    }
+}

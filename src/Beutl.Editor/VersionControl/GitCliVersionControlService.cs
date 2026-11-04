@@ -392,3 +392,397 @@ internal sealed partial class GitCliVersionControlService :
         ArgumentOutOfRangeException.ThrowIfNegative(skip);
         ArgumentOutOfRangeException.ThrowIfLessThan(take, 1);
         return RunSerializedAsync(
+            () => GetHistoryCoreAsync(skip, take, cancellationToken),
+            cancellationToken);
+    }
+
+    public Task<IReadOnlyList<FileChange>> GetCommitFilesAsync(
+        string sha,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        GitRevisionValidator.ValidateCommitId(sha, nameof(sha));
+        return RunSerializedAsync(
+            () => GetCommitFilesCoreAsync(sha, cancellationToken),
+            cancellationToken);
+    }
+
+    public Task<string> GetDiffAsync(
+        string sha,
+        string? path,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        GitRevisionValidator.ValidateCommitId(sha, nameof(sha));
+        return RunSerializedAsync(
+            () => GetDiffCoreAsync(sha, path, cancellationToken),
+            cancellationToken);
+    }
+
+    public Task<IReadOnlyList<BranchInfo>> GetBranchesAsync(
+        CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        return RunSerializedAsync(
+            () => GetBranchesCoreAsync(cancellationToken),
+            cancellationToken);
+    }
+
+    public Task<IReadOnlyList<RemoteInfo>> GetRemotesAsync(
+        CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        return RunSerializedAsync(
+            () => GetRemotesCoreAsync(cancellationToken),
+            cancellationToken);
+    }
+
+    public Task SetRemoteAsync(
+        string url,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        ArgumentException.ThrowIfNullOrWhiteSpace(url);
+        GitRemoteUrl remote = GitRemoteUrl.Parse(url);
+        return RunSerializedAsync(
+            () => SetRemoteCoreAsync(remote, cancellationToken),
+            cancellationToken);
+    }
+
+    public Task SetRemoteAsync(
+        GitRemoteUrl remote, string? expectedOrigin, CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        return RunSerializedAsync(
+            () => SetRemoteCoreAsync(remote, cancellationToken, verifyOrigin: true, expectedOrigin),
+            cancellationToken);
+    }
+
+    public Task<RemoteOpResult> PushAsync(
+        IProgress<string>? progress,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        return RunSerializedAsync(
+            () => PushCoreAsync(progress, cancellationToken),
+            cancellationToken);
+    }
+
+    public Task SetLocalIdentityAsync(
+        GitIdentity identity,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(identity);
+        ArgumentException.ThrowIfNullOrWhiteSpace(identity.Name);
+        ArgumentException.ThrowIfNullOrWhiteSpace(identity.Email);
+        return RunSerializedAsync(
+            async () =>
+            {
+                RepositoryInfo repository = GetRepository();
+                await EnsureNotConflictedCoreAsync(cancellationToken).ConfigureAwait(false);
+                IGitCliRunner runner = await GetInstalledRunnerCoreAsync(cancellationToken).ConfigureAwait(false);
+                await SetLocalIdentityCoreAsync(
+                        repository,
+                        runner,
+                        identity,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            },
+            cancellationToken);
+    }
+
+    public void Dispose()
+    {
+        Task retirement = RetireAsync(finalSnapshot: null);
+        if (!retirement.IsCompletedSuccessfully)
+        {
+            _ = ObserveRetirementAsync(retirement);
+        }
+    }
+
+    Task<TResult> IProjectVersionControlBackend.ExecuteExclusiveAsync<TResult>(
+        Func<IProjectVersionControlTransaction, Task<TResult>> operation,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        ThrowIfDisposed();
+        return RunSerializedAsync(
+            () => operation(new Transaction(this)),
+            cancellationToken,
+            runOnThreadPool: false);
+    }
+
+    public Task<CommitResult?> RetireAsync(ProjectVersionControlFinalSnapshot? finalSnapshot)
+    {
+        lock (_lifetimeSync)
+        {
+            if (_retirementTask is not null)
+            {
+                return _retirementTask;
+            }
+
+            if ((ServiceLifetimeState)_lifetimeState == ServiceLifetimeState.Retired)
+            {
+                return Task.FromResult<CommitResult?>(null);
+            }
+
+            _lifetimeState = (int)ServiceLifetimeState.Retiring;
+            _retirementTask = RetireCoreAsync(finalSnapshot);
+            return _retirementTask;
+        }
+    }
+
+    private async Task<CommitResult?> RetireCoreAsync(
+        ProjectVersionControlFinalSnapshot? finalSnapshot)
+    {
+        await Task.Yield();
+        _retirementCancellation.Cancel();
+        await _operationGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (finalSnapshot is not null && Repository is not null)
+            {
+                return await CommitAllCoreAsync(
+                        finalSnapshot.Message,
+                        finalSnapshot.Kind,
+                        CancellationToken.None,
+                        presentMissingIdentityNotice: false)
+                    .ConfigureAwait(false);
+            }
+
+            return null;
+        }
+        catch (Exception ex)
+        {
+            CaptureRecoverableLock(ex);
+            throw;
+        }
+        finally
+        {
+            DisposeResources();
+            Volatile.Write(ref _lifetimeState, (int)ServiceLifetimeState.Retired);
+            _operationGate.Release();
+        }
+    }
+
+    private void DisposeResources()
+    {
+        if (Interlocked.Exchange(ref _resourcesDisposed, 1) != 0)
+        {
+            return;
+        }
+
+        RepositoryWatcher? watcher;
+        lock (_lifetimeSync)
+        {
+            watcher = _watcher;
+            _watcher = null;
+            if (watcher is not null)
+            {
+                watcher.Changed -= OnRepositoryChanged;
+            }
+        }
+
+        watcher?.Dispose();
+        _installationLocator.Config.ConfigurationChanged -= OnVersionControlConfigChanged;
+    }
+
+    private async Task ObserveRetirementAsync(Task retirement)
+    {
+        try
+        {
+            await retirement.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to retire the project version-control service.");
+        }
+    }
+
+    public Task<IReadOnlyList<string>> GetTrackedReservedPathsAsync(
+        CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        return RunSerializedAsync(
+            async () =>
+            {
+                RepositoryInfo repository = GetRepository();
+                IGitCliRunner runner = await GetInstalledRunnerCoreAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                return await GetTrackedReservedPathsCoreAsync(repository, runner, cancellationToken)
+                    .ConfigureAwait(false);
+            },
+            cancellationToken);
+    }
+
+    public Task UntrackReservedPathsAsync(
+        IReadOnlyList<string> reservedPaths,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(reservedPaths);
+        if (reservedPaths.Count == 0)
+        {
+            return Task.CompletedTask;
+        }
+
+        return RunSerializedAsync(
+            async () =>
+            {
+                RepositoryInfo repository = GetRepository();
+                IGitCliRunner runner = await GetInstalledRunnerCoreAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                await TryUntrackReservedPathsCoreAsync(
+                        repository,
+                        runner,
+                        reservedPaths,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                await TryQueueStatusChangedCoreAsync(cancellationToken).ConfigureAwait(false);
+                return true;
+            },
+            cancellationToken);
+    }
+
+    private static string NormalizeGitPath(string path)
+        => OperatingSystem.IsWindows() ? path.Replace('\\', '/') : path;
+
+    private void EnsureWorktreeMutationAllowed()
+    {
+        if (!_isWorktreeMutationAllowed())
+        {
+            throw new InvalidOperationException(
+                "The project must be closed before changing version-controlled project files.");
+        }
+    }
+
+    private async Task<IGitCliRunner> GetInstalledRunnerCoreAsync(CancellationToken cancellationToken)
+        => (await GetInstalledRuntimeCoreAsync(cancellationToken).ConfigureAwait(false)).Runner;
+
+    private async Task<(GitAvailability Availability, IGitCliRunner Runner)> GetInstalledRuntimeCoreAsync(
+        CancellationToken cancellationToken)
+    {
+        (GitAvailability availability, IGitCliRunner? runner)
+            = await GetGitRuntimeCoreAsync(cancellationToken).ConfigureAwait(false);
+        if (availability.State != GitAvailabilityState.Installed || runner is null)
+        {
+            throw new InvalidOperationException("Git is not available.");
+        }
+
+        return (availability, runner);
+    }
+
+    private RepositoryInfo GetRepository()
+    {
+        return Repository
+               ?? throw new InvalidOperationException(
+                   "The project is not associated with a Git repository.");
+    }
+
+    private async Task<(GitAvailability Availability, IGitCliRunner? Runner)> GetGitRuntimeCoreAsync(
+        CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            int revision;
+            lock (_runtimeSync)
+            {
+                if (_cachedAvailability is not null)
+                {
+                    return (_cachedAvailability, _runner);
+                }
+
+                revision = _configurationRevision;
+            }
+
+            GitAvailability availability = await _installationLocator
+                .LocateAsync(cancellationToken)
+                .ConfigureAwait(false);
+            IGitCliRunner? runner = availability.State == GitAvailabilityState.Installed
+                                    && availability.GitPath is not null
+                ? _runnerFactory(availability.GitPath)
+                : null;
+
+            lock (_runtimeSync)
+            {
+                if (revision != _configurationRevision)
+                {
+                    continue;
+                }
+
+                _cachedAvailability = availability;
+                _runner = runner;
+                return (availability, runner);
+            }
+        }
+    }
+
+    private async Task<T> RunSerializedAsync<T>(
+        Func<Task<T>> operation,
+        CancellationToken cancellationToken,
+        bool runOnThreadPool = true)
+    {
+        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ThrowIfDisposed();
+            // The lock probe reads files, so it runs where the operation does.
+            Func<Task<T>> probedOperation = () =>
+            {
+                ForgetRemovedRecoverableLock();
+                return operation();
+            };
+            return await (runOnThreadPool ? Task.Run(probedOperation, cancellationToken) : probedOperation())
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            CaptureRecoverableLock(ex);
+            throw;
+        }
+        finally
+        {
+            _operationGate.Release();
+        }
+    }
+
+    private Task RunSerializedAsync(
+        Func<Task> operation,
+        CancellationToken cancellationToken)
+    {
+        return RunSerializedAsync(
+            async () =>
+            {
+                await operation().ConfigureAwait(false);
+                return true;
+            },
+            cancellationToken);
+    }
+
+    private void LogWarningBestEffort(Exception exception, string message)
+    {
+        try
+        {
+            _logger.LogWarning(exception, message);
+        }
+        catch
+        {
+        }
+    }
+
+    private void ThrowIfDisposed()
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+    }
+
+    private bool IsDisposed
+        => (ServiceLifetimeState)Volatile.Read(ref _lifetimeState) != ServiceLifetimeState.Active;
+
+    private enum ServiceLifetimeState
+    {
+        Active,
+        Retiring,
+        Retired,
+    }
+}
