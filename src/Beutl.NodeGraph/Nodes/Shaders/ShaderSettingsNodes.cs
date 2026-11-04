@@ -338,3 +338,343 @@ public partial class ShaderLoadNode : GraphNode
         {
             AttachmentLoadOp load = Load;
             Output = new(_ => recorded => recorded.Load = load);
+        }
+    }
+}
+
+/// <summary>Lets a pass render only the part of its output something needs.</summary>
+public partial class ShaderPartialRenderingNode : GraphNode
+{
+    public ShaderPartialRenderingNode()
+    {
+        Output = AddOutput<ShaderPassConfiguration>("Output", ShaderPortDisplays.Get("Settings"));
+    }
+
+    public OutputPort<ShaderPassConfiguration> Output { get; }
+
+    public partial class Resource
+    {
+        public override void Update(GraphCompositionContext context)
+        {
+            Output = new(_ => static recorded => recorded.Pass.PartialRendering());
+        }
+    }
+}
+
+/// <summary>
+/// Lets the images a pass uses hold only the part of their bounds something needs, so that a picture far larger than the
+/// frame keeps its resolution. The pass also renders only that part of its output, as with partial rendering.
+/// </summary>
+/// <remarks>
+/// The pass has to find every pixel through the images' parameters, since their raster bounds then describe the part they
+/// hold and the UVs cover the part its target holds. A target that shares its source's frame, as a pass's own target does
+/// when it has no padding, reads its source at the UVs as before. An input region says what part of an input each output
+/// pixel reads; without one the input stays whole.
+/// </remarks>
+public partial class ShaderPartialImagesNode : GraphNode
+{
+    public ShaderPartialImagesNode()
+    {
+        Output = AddOutput<ShaderPassConfiguration>("Output", ShaderPortDisplays.Get("Settings"));
+    }
+
+    public OutputPort<ShaderPassConfiguration> Output { get; }
+
+    public partial class Resource
+    {
+        public override void Update(GraphCompositionContext context)
+        {
+            Output = new(_ => static recorded => recorded.Pass.PartialImages());
+        }
+    }
+}
+
+public enum ShaderDrawMode
+{
+    [Display(Name = nameof(NodeGraphStrings.ShaderDrawMode_Vertices), ResourceType = typeof(NodeGraphStrings))]
+    Vertices,
+
+    [Display(Name = nameof(NodeGraphStrings.ShaderDrawMode_Indexed), ResourceType = typeof(NodeGraphStrings))]
+    Indexed,
+
+    [Display(Name = nameof(NodeGraphStrings.ShaderDrawMode_Indirect), ResourceType = typeof(NodeGraphStrings))]
+    Indirect,
+
+    [Display(Name = nameof(NodeGraphStrings.ShaderDrawMode_IndexedIndirect), ResourceType = typeof(NodeGraphStrings))]
+    IndexedIndirect,
+}
+
+/// <summary>What a render pass draws. Without this node it draws three vertices.</summary>
+public partial class ShaderDrawNode : ShaderDynamicNode
+{
+    public ShaderDrawNode()
+    {
+        ScanProperties<ShaderDrawNode>();
+        Output = AddOutput<ShaderPassConfiguration>("Output", ShaderPortDisplays.Get("Settings"));
+        InputPort<ShaderDrawMode> mode = AddInput(this, Mode);
+        SealFixedPorts(mode);
+        Mode.ValueChanged += (_, _) => SyncPorts(CreatePortSpecs(Mode.Value));
+        SyncPorts(CreatePortSpecs(Mode.Value));
+    }
+
+    [Display(Name = nameof(NodeGraphStrings.ShaderPort_Mode), ResourceType = typeof(NodeGraphStrings))]
+    public IProperty<ShaderDrawMode> Mode { get; } = new ValueOnlyProperty<ShaderDrawMode>(ShaderDrawMode.Vertices);
+
+    public OutputPort<ShaderPassConfiguration> Output { get; }
+
+    private static IReadOnlyList<ShaderPortSpec> CreatePortSpecs(ShaderDrawMode mode) => mode switch
+    {
+        ShaderDrawMode.Vertices =>
+        [
+            Spec<int>("VertexCount", 3), Spec<int>("InstanceCount", 1), Spec<int>("FirstVertex"), Spec<int>("FirstInstance")
+        ],
+        ShaderDrawMode.Indexed =>
+        [
+            Spec<int>("IndexCount", 3), Spec<int>("InstanceCount", 1), Spec<int>("FirstIndex"),
+            Spec<int>("VertexOffset"), Spec<int>("FirstInstance")
+        ],
+        _ =>
+        [
+            Spec<ShaderGraphValue<ShaderBuffer>>("Commands"), Spec<int>("Offset"), Spec<int>("DrawCount", 1), Spec<int>("Stride")
+        ],
+    };
+
+    public partial class Resource
+    {
+        public override void Update(GraphCompositionContext context)
+        {
+            ShaderDrawMode mode = RequireOriginal().Mode.Value;
+            (int count, int instances, int first, int vertexOffset, int firstInstance, int offset, int draws, int stride)
+                = (Get<int>(mode == ShaderDrawMode.Indexed ? "IndexCount" : "VertexCount"), Get<int>("InstanceCount"),
+                    Get<int>(mode == ShaderDrawMode.Indexed ? "FirstIndex" : "FirstVertex"), Get<int>("VertexOffset"),
+                    Get<int>("FirstInstance"), Get<int>("Offset"), Get<int>("DrawCount"), Get<int>("Stride"));
+            ShaderGraphValue<ShaderBuffer>? commands = Get<ShaderGraphValue<ShaderBuffer>>("Commands");
+            Output = new(recording =>
+            {
+                ShaderBuffer? buffer = mode is ShaderDrawMode.Indirect or ShaderDrawMode.IndexedIndirect
+                    ? recording.Require(commands, NodeGraphStrings.ShaderPort_Commands) : null;
+                return recorded =>
+                {
+                    switch (mode)
+                    {
+                        case ShaderDrawMode.Vertices:
+                            recorded.Pass.Draw(count, instances, first, firstInstance);
+                            break;
+                        case ShaderDrawMode.Indexed:
+                            recorded.Pass.DrawIndexed(count, instances, first, vertexOffset, firstInstance);
+                            break;
+                        case ShaderDrawMode.Indirect:
+                            recorded.Pass.DrawIndirect(buffer!, offset, draws, stride > 0 ? stride : 16);
+                            break;
+                        case ShaderDrawMode.IndexedIndirect:
+                            recorded.Pass.DrawIndexedIndirect(buffer!, offset, draws, stride > 0 ? stride : 20);
+                            break;
+                    }
+
+                    recorded.HasWork = true;
+                };
+            });
+        }
+    }
+}
+
+public enum ShaderDispatchMode
+{
+    [Display(Name = nameof(NodeGraphStrings.ShaderDispatchMode_Image), ResourceType = typeof(NodeGraphStrings))]
+    Image,
+
+    [Display(Name = nameof(NodeGraphStrings.ShaderDispatchMode_Workgroups), ResourceType = typeof(NodeGraphStrings))]
+    Workgroups,
+
+    [Display(Name = nameof(NodeGraphStrings.ShaderDispatchMode_Invocations), ResourceType = typeof(NodeGraphStrings))]
+    Invocations,
+
+    [Display(Name = nameof(NodeGraphStrings.ShaderDispatchMode_Indirect), ResourceType = typeof(NodeGraphStrings))]
+    Indirect,
+}
+
+/// <summary>How many times a compute pass runs. Without this node it runs over the first image it writes.</summary>
+public partial class ShaderDispatchNode : ShaderDynamicNode
+{
+    public ShaderDispatchNode()
+    {
+        ScanProperties<ShaderDispatchNode>();
+        Output = AddOutput<ShaderPassConfiguration>("Output", ShaderPortDisplays.Get("Settings"));
+        InputPort<ShaderDispatchMode> mode = AddInput(this, Mode);
+        SealFixedPorts(mode);
+        Mode.ValueChanged += (_, _) => SyncPorts(CreatePortSpecs(Mode.Value));
+        SyncPorts(CreatePortSpecs(Mode.Value));
+    }
+
+    [Display(Name = nameof(NodeGraphStrings.ShaderPort_Mode), ResourceType = typeof(NodeGraphStrings))]
+    public IProperty<ShaderDispatchMode> Mode { get; } = new ValueOnlyProperty<ShaderDispatchMode>(ShaderDispatchMode.Image);
+
+    public OutputPort<ShaderPassConfiguration> Output { get; }
+
+    private static IReadOnlyList<ShaderPortSpec> CreatePortSpecs(ShaderDispatchMode mode) => mode switch
+    {
+        ShaderDispatchMode.Image => [Spec<ShaderGraphValue<ShaderImage>>("Image")],
+        ShaderDispatchMode.Indirect => [Spec<ShaderGraphValue<ShaderBuffer>>("Commands"), Spec<int>("Offset")],
+        _ => [Spec<int>("X", 1), Spec<int>("Y", 1), Spec<int>("Z", 1)],
+    };
+
+    public partial class Resource
+    {
+        public override void Update(GraphCompositionContext context)
+        {
+            ShaderDispatchMode mode = RequireOriginal().Mode.Value;
+            (int x, int y, int z, int offset) = (Get<int>("X"), Get<int>("Y"), Get<int>("Z"), Get<int>("Offset"));
+            ShaderGraphValue<ShaderImage>? image = Get<ShaderGraphValue<ShaderImage>>("Image");
+            ShaderGraphValue<ShaderBuffer>? commands = Get<ShaderGraphValue<ShaderBuffer>>("Commands");
+            Output = new(recording =>
+            {
+                ShaderImage? target = mode == ShaderDispatchMode.Image
+                    ? recording.Require(image, NodeGraphStrings.ShaderPort_Image) : null;
+                ShaderBuffer? buffer = mode == ShaderDispatchMode.Indirect
+                    ? recording.Require(commands, NodeGraphStrings.ShaderPort_Commands) : null;
+                return recorded =>
+                {
+                    switch (mode)
+                    {
+                        case ShaderDispatchMode.Image:
+                            recorded.Pass.DispatchImage(target!);
+                            break;
+                        case ShaderDispatchMode.Workgroups:
+                            recorded.Pass.Dispatch(x, y, z);
+                            break;
+                        case ShaderDispatchMode.Invocations:
+                            recorded.Pass.DispatchThreads(x, y, z);
+                            break;
+                        case ShaderDispatchMode.Indirect:
+                            recorded.Pass.DispatchIndirect(buffer!, offset);
+                            break;
+                    }
+
+                    recorded.HasWork = true;
+                };
+            });
+        }
+    }
+}
+
+/// <summary>How a pass filters and addresses the image coming through this wire.</summary>
+public partial class ShaderSamplerNode : ShaderImageProducerNode
+{
+    public ShaderSamplerNode()
+    {
+        Output = AddOutput<ShaderGraphValue<ShaderImage>>("Output", NodePortDisplays.Output);
+        Image = AddInput<ShaderGraphValue<ShaderImage>>("Image", ShaderPortDisplays.Get("Image"));
+        MinFilter = AddInput<SamplerFilter>("MinFilter", ShaderPortDisplays.Get("MinFilter"));
+        MinFilter.Property?.SetValue(SamplerFilter.Linear);
+        MagFilter = AddInput<SamplerFilter>("MagFilter", ShaderPortDisplays.Get("MagFilter"));
+        MagFilter.Property?.SetValue(SamplerFilter.Linear);
+        MipmapFilter = AddInput<SamplerFilter>("MipmapFilter", ShaderPortDisplays.Get("MipmapFilter"));
+        MipmapFilter.Property?.SetValue(SamplerFilter.Linear);
+        AddressU = AddInput<SamplerAddressMode>("AddressU", ShaderPortDisplays.Get("AddressU"));
+        AddressU.Property?.SetValue(SamplerAddressMode.ClampToBorder);
+        AddressV = AddInput<SamplerAddressMode>("AddressV", ShaderPortDisplays.Get("AddressV"));
+        AddressV.Property?.SetValue(SamplerAddressMode.ClampToBorder);
+        AddressW = AddInput<SamplerAddressMode>("AddressW", ShaderPortDisplays.Get("AddressW"));
+        AddressW.Property?.SetValue(SamplerAddressMode.ClampToBorder);
+        MinLod = AddInput<float>("MinLod", ShaderPortDisplays.Get("MinLod"));
+        MaxLod = AddInput<float>("MaxLod", ShaderPortDisplays.Get("MaxLod"));
+        MaxLod.Property?.SetValue(1000f);
+        UseCompare = AddInput<bool>("UseCompare", ShaderPortDisplays.Get("UseCompare"));
+        Compare = AddInput<CompareFunction>("Compare", ShaderPortDisplays.Get("Compare"));
+        AddErrorMonitor();
+    }
+
+    public OutputPort<ShaderGraphValue<ShaderImage>> Output { get; }
+
+    public InputPort<ShaderGraphValue<ShaderImage>> Image { get; }
+
+    public InputPort<SamplerFilter> MinFilter { get; }
+
+    public InputPort<SamplerFilter> MagFilter { get; }
+
+    public InputPort<SamplerFilter> MipmapFilter { get; }
+
+    public InputPort<SamplerAddressMode> AddressU { get; }
+
+    public InputPort<SamplerAddressMode> AddressV { get; }
+
+    public InputPort<SamplerAddressMode> AddressW { get; }
+
+    public InputPort<float> MinLod { get; }
+
+    public InputPort<float> MaxLod { get; }
+
+    public InputPort<bool> UseCompare { get; }
+
+    public InputPort<CompareFunction> Compare { get; }
+
+    public partial class Resource
+    {
+        public override void Update(GraphCompositionContext context)
+        {
+            var sampler = new SamplerState(MinFilter, MagFilter, AddressU, AddressV)
+            {
+                AddressW = AddressW,
+                MipmapFilter = MipmapFilter,
+                MinLod = MinLod,
+                MaxLod = MaxLod,
+                Compare = UseCompare ? Compare : null
+            };
+            ShaderGraphValue<ShaderImage> image = Image ?? ShaderGraphRecordingContext.SourceImage;
+            Output = new ShaderSampledImageValue(image, sampler, (image as ShaderSampledImageValue)?.Region);
+        }
+    }
+}
+
+/// <summary>Declares what part of the image coming through this wire each output pixel reads, so only that part is needed.</summary>
+public partial class ShaderInputRegionNode : ShaderImageProducerNode
+{
+    public ShaderInputRegionNode()
+    {
+        Output = AddOutput<ShaderGraphValue<ShaderImage>>("Output", NodePortDisplays.Output);
+        Image = AddInput<ShaderGraphValue<ShaderImage>>("Image", ShaderPortDisplays.Get("Image"));
+        Transform = AddInput<Matrix>("Transform", ShaderPortDisplays.Get("Transform"));
+        Transform.Property?.SetValue(Matrix.Identity);
+        Padding = AddInput<float>("Padding", ShaderPortDisplays.Get("Padding"));
+        AddErrorMonitor();
+    }
+
+    public OutputPort<ShaderGraphValue<ShaderImage>> Output { get; }
+
+    public InputPort<ShaderGraphValue<ShaderImage>> Image { get; }
+
+    public InputPort<Matrix> Transform { get; }
+
+    public InputPort<float> Padding { get; }
+
+    public partial class Resource
+    {
+        public override void Update(GraphCompositionContext context)
+        {
+            ShaderGraphValue<ShaderImage> image = Image ?? ShaderGraphRecordingContext.SourceImage;
+            Output = new ShaderSampledImageValue(image, (image as ShaderSampledImageValue)?.Sampler, new ShaderInputRegion(Transform, Padding));
+        }
+    }
+}
+
+/// <summary>Fills a uniform block with an image's bounds and pixel size: three vec4 values.</summary>
+public partial class ShaderImageParametersNode : GraphNode
+{
+    public ShaderImageParametersNode()
+    {
+        Output = AddOutput<ShaderGraphValue<ShaderBuffer>>("Output", NodePortDisplays.Output);
+        Image = AddInput<ShaderGraphValue<ShaderImage>>("Image", ShaderPortDisplays.Get("Image"));
+    }
+
+    public OutputPort<ShaderGraphValue<ShaderBuffer>> Output { get; }
+
+    public InputPort<ShaderGraphValue<ShaderImage>> Image { get; }
+
+    public partial class Resource
+    {
+        public override void Update(GraphCompositionContext context)
+        {
+            Output = new ShaderImageParametersValue(Image ?? ShaderGraphRecordingContext.SourceImage);
+        }
+    }
+}

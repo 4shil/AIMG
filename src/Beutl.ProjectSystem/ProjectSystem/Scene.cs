@@ -341,3 +341,347 @@ public partial class Scene : ProjectItem, INotifyEdited, IFrameRateSource, IMark
     }
 
     internal void UpdateElementFollowStart(Element element)
+    {
+        // History restores the recorded Start and FollowOffset, even if the anchor is restored later in the transaction.
+        if (HistoryReplay.IsReplaying || !TryGetFollowTime(element, out MediaTime time)) return;
+
+        var start = new MediaTime((long)Int128.Clamp((Int128)time.Flicks + element.FollowOffset.Value.Flicks, 0, long.MaxValue));
+        MediaTime delta = start - element.Start.Value;
+        if (delta == MediaTime.Zero) return;
+
+        // What is in a group goes along, but for what follows a marker or a beat itself, with all that is in that.
+        HashSet<Element> contents = IncludeGroupContents([element]);
+        contents.Remove(element);
+        contents.ExceptWith(IncludeGroupContents(
+            [.. contents.Where(item => item.FollowMarker.Value is not null || item.FollowBeat.Value is not null)]));
+        // The group stops where the first of it would start before zero.
+        foreach (Element item in contents)
+        {
+            if (delta < -item.Start.Value) delta = -item.Start.Value;
+        }
+
+        Element? previous = _updatingFollowStart;
+        _updatingFollowStart = element;
+        try
+        {
+            element.Start.Value += delta;
+        }
+        finally
+        {
+            _updatingFollowStart = previous;
+        }
+
+        foreach (Element item in contents)
+            item.Start.Value += delta;
+    }
+
+    internal void UpdateElementFollowOffset(Element element)
+    {
+        if (!ReferenceEquals(_updatingFollowStart, element) && !HistoryReplay.IsReplaying && TryGetFollowTime(element, out MediaTime time))
+        {
+            Int128 offset = (Int128)element.Start.Value.Flicks - time.Flicks;
+            element.FollowOffset.Value = new MediaTime((long)Int128.Clamp(offset, long.MinValue, long.MaxValue));
+        }
+    }
+
+    private bool TryGetFollowTime(Element element, out MediaTime time)
+    {
+        if (element.FollowMarker.Value is { } marker) return TryGetMarkerTime(marker, out time);
+        if (element.FollowBeat.Value is { } beat) return TryGetBeatTime(beat, out time);
+        time = default;
+        return false;
+    }
+
+    // The values the scene's properties can link to. Serialize writes them only when there are any, so other scenes' files
+    // stay as they were.
+    [NotAutoSerialized]
+    public IListProperty<SceneInput> Inputs { get; } = new ListProperty<SceneInput> { AffectsRender = false };
+
+    // Serialize and Deserialize write and read the elements, groups and markers themselves.
+    [NotAutoSerialized]
+    public IListProperty<Element> Children { get; } = new ListProperty<Element> { AffectsRender = false };
+
+    [Display(Name = nameof(Strings.StartTime), ResourceType = typeof(Strings))]
+    public IProperty<MediaTime> Start { get; } = new ValueOnlyProperty<MediaTime>(MediaTime.Zero) { Coerce = static (_, value) => NotNegative(value) };
+
+    [Display(Name = nameof(Strings.DurationTime), ResourceType = typeof(Strings))]
+    public IProperty<MediaTime> Duration { get; } = new ValueOnlyProperty<MediaTime>(MediaTime.Zero) { Coerce = static (_, value) => NotNegative(value) };
+
+    // The volume of everything in the scene together, in percent.
+    [Display(Name = nameof(Strings.MasterVolume), ResourceType = typeof(Strings))]
+    public IProperty<float> MasterVolume { get; } = new ValueOnlyProperty<float>(100f) { Coerce = static (_, value) => value > 0 ? value : 0 };
+
+    // What the mix is multiplied by.
+    internal float MasterGain => MasterVolume.Value / 100f;
+
+    // The elements linked with each other, which are selected, moved and deleted together. GroupElements are the groups
+    // that hold others.
+    [NotAutoSerialized]
+    public IListProperty<ImmutableHashSet<Guid>> Groups { get; } = new ListProperty<ImmutableHashSet<Guid>> { AffectsRender = false };
+
+    public IListProperty<TimelineLayer> Layers { get; } = new ListProperty<TimelineLayer> { AffectsRender = false };
+
+    [NotAutoSerialized]
+    public IListProperty<SceneMarker> Markers { get; } = new ListProperty<SceneMarker> { AffectsRender = false };
+
+    // Layers is saved before Id and Name, where its CoreProperty form was, and Deserialize reads it.
+    internal override bool IsBaseField(IProperty property) => ReferenceEquals(property, Layers) || base.IsBaseField(property);
+
+    private static MediaTime NotNegative(MediaTime value) => value < MediaTime.Zero ? MediaTime.Zero : value;
+
+    public MediaTime ToWindowTime(MediaTime sceneTime) => sceneTime - Start.Value;
+
+    public MediaTime FromWindowTime(MediaTime windowTime) => windowTime + Start.Value;
+
+    public bool IsLayerLocked(int zIndex)
+    {
+        foreach (TimelineLayer layer in Layers)
+        {
+            if (layer.ZIndex.Value == zIndex && layer.IsLocked.Value) return true;
+        }
+
+        return false;
+    }
+
+    // Editor-only lock: an element cannot be edited when it, its layer or a group that holds it is
+    // locked, or while recovery keeps its original file because part of it could not be loaded.
+    // Saving would not write such edits.
+    public bool IsElementLocked(Element element)
+    {
+        ArgumentNullException.ThrowIfNull(element);
+        return IsElementLockedByUser(element) || element.IsRecoveryProtected;
+    }
+
+    // The element's own lock, its layer's or a group's, without recovery protection. Removing an element
+    // checks only these, so an element whose file recovery keeps can still be deleted.
+    internal bool IsElementLockedByUser(Element element)
+    {
+        ArgumentNullException.ThrowIfNull(element);
+        return element.IsLocked.Value || IsLayerLocked(element.ZIndex.Value)
+               || IsInLockedGroup(element);
+    }
+
+    // Prunes ids from every group and disbands any group left with fewer than two
+    // members. Returns true if any group changed.
+    public bool RemoveElementsFromGroups(IReadOnlyCollection<Guid> ids)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+        return ElementGroups.RemoveIds(Groups, ids);
+    }
+
+    // The first group holding the element, as a scan from the start would find it, without scanning the groups
+    // for every element looked up.
+    internal ImmutableHashSet<Guid>? FindGroup(Guid elementId)
+    {
+        if (_groupByElement is null)
+        {
+            var index = new Dictionary<Guid, ImmutableHashSet<Guid>>();
+            foreach (ImmutableHashSet<Guid> group in Groups)
+            {
+                foreach (Guid id in group) index.TryAdd(id, group);
+            }
+
+            _groupByElement = index;
+        }
+
+        return _groupByElement.GetValueOrDefault(elementId);
+    }
+
+    private void OnGroupAttached(ImmutableHashSet<Guid> group)
+    {
+        if (_groupByElement is not { } index) return;
+
+        foreach (Guid id in group)
+        {
+            // Already in another group: rebuild, so that the first of its groups stays the one found.
+            if (!index.TryAdd(id, group))
+            {
+                _groupByElement = null;
+                return;
+            }
+        }
+    }
+
+    // Expects element.Uri to be set.
+    public void AddChild(Element element, ElementOverlapHandling overlapHandling, bool autoAdjustDuration)
+    {
+        ArgumentNullException.ThrowIfNull(element);
+
+        AddChildCore(element, overlapHandling, autoAdjustDuration);
+    }
+
+    public void RemoveChild(Element element)
+    {
+        ArgumentNullException.ThrowIfNull(element);
+
+        // The element keeps its ZIndex. The history does not see a write made after the element leaves
+        // Children, so undoing the removal would bring the element back on the written layer.
+        Children.Remove(element);
+    }
+
+    public void MoveChild(int zIndex, MediaTime start, MediaTime length, Element element, bool autoAdjustDuration)
+    {
+        ArgumentNullException.ThrowIfNull(element);
+
+        if (start < MediaTime.Zero)
+            throw new ArgumentOutOfRangeException(nameof(start));
+
+        if (length <= MediaTime.Zero)
+            throw new ArgumentOutOfRangeException(nameof(length));
+
+        MoveChildCore(zIndex, start, length, element, autoAdjustDuration);
+    }
+
+    public void MoveChildren(int deltaIndex, MediaTime deltaStart, Element[] elements, bool autoAdjustDuration)
+    {
+        if (elements.Length < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(elements));
+        }
+
+        MoveChildrenCore(elements, deltaIndex, deltaStart, fitAroundConflicts: true, autoAdjustDuration);
+    }
+
+    private void Children_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        ImmutableArray<TimeRange>.Builder affectedRange
+            = ImmutableArray.CreateBuilder<TimeRange>(Math.Max(e.OldItems?.Count ?? 0, e.NewItems?.Count ?? 0));
+
+        // Exclude patterns are relative to the scene's directory like Deserialize's, or a removed element comes back.
+        string? dirPath = Uri is { IsFile: true } sceneUri
+            ? Path.GetDirectoryName(sceneUri.LocalPath)
+            : null;
+        if (e.Action == NotifyCollectionChangedAction.Remove
+            && e.OldItems != null)
+        {
+            foreach (Element item in e.OldItems.OfType<Element>())
+            {
+                if (TryGetStoredElementPattern(dirPath, item, out string? rel))
+                {
+                    // A previous save may still be creating the file. Record the removal now;
+                    // saving prunes the exclusion once the file has actually been deleted.
+                    _excludeElements.Add(rel);
+                }
+
+                affectedRange.Add(item.Range);
+            }
+        }
+        else if (e.Action == NotifyCollectionChangedAction.Add
+                 && e.NewItems != null)
+        {
+            foreach (Element item in e.NewItems.OfType<Element>())
+            {
+                if (TryGetStoredElementPattern(dirPath, item, out string? rel))
+                {
+                    // Undo/Redo can reattach an element before auto-save recreates its file.
+                    RemoveExclusions(dirPath!, rel);
+                }
+
+                affectedRange.Add(item.Range);
+            }
+        }
+
+        // A transition draws the elements at a boundary past their own ranges, so a clip that arrives at or leaves a
+        // boundary changes the frames of the transition there too, as moving it does.
+        IList? changed = e.Action switch
+        {
+            NotifyCollectionChangedAction.Add => e.NewItems,
+            NotifyCollectionChangedAction.Remove => e.OldItems,
+            _ => null,
+        };
+        if (changed != null && HasTransitions)
+        {
+            var regions = new HashSet<TimeRange>(affectedRange);
+            foreach (Element item in changed.OfType<Element>())
+            {
+                foreach (TimeRange region in ElementTransitions.GetRegionsNear(this, item.Range, item.ZIndex.Value))
+                {
+                    if (regions.Add(region)) affectedRange.Add(region);
+                }
+            }
+        }
+
+        Edited?.Invoke(this, new ElementEditedEventArgs { AffectedRange = affectedRange.DrainToImmutable() });
+    }
+
+    // The file-backed element's path relative to the scene directory, even before it is written.
+    private static bool TryGetStoredElementPattern(
+        string? dirPath,
+        Element item,
+        [NotNullWhen(true)] out string? pattern)
+    {
+        if (dirPath is not null && item.Uri is { IsFile: true } itemUri)
+        {
+            pattern = NormalizeElementPattern(
+                Path.GetRelativePath(dirPath, itemUri.LocalPath));
+            return true;
+        }
+
+        pattern = null;
+        return false;
+    }
+
+    // Drops the exclusions that name the element file at path, in any spelling.
+    private void RemoveExclusions(string dirPath, string path)
+        => _excludeElements.RemoveAll(Path.GetFileName(path), pattern => AreSameElementPaths(dirPath, pattern, path));
+
+    private void Layers_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        // Only a layer that carries a compositional flag changes the rendered
+        // output when added/removed; a default or lock-only model (materialized
+        // or pruned by a lock toggle) is editor-only, mirroring OnLayerPropertyChanged.
+        if (AnyCompositionalLayer(e.NewItems) || AnyCompositionalLayer(e.OldItems))
+        {
+            Edited?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    private static bool AnyCompositionalLayer(System.Collections.IList? items)
+    {
+        if (items is null) return false;
+        foreach (object? item in items)
+        {
+            if (item is TimelineLayer { IsVideoMuted.Value: true } or TimelineLayer { IsAudioMuted.Value: true }
+                or TimelineLayer { IsSolo.Value: true })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void OnLayerAttached(TimelineLayer layer)
+    {
+        layer.IsVideoMuted.ValueChanged += OnLayerFlagChanged;
+        layer.IsAudioMuted.ValueChanged += OnLayerFlagChanged;
+        layer.IsSolo.ValueChanged += OnLayerFlagChanged;
+        layer.ZIndex.ValueChanged += OnLayerZIndexChanged;
+    }
+
+    private void OnLayerDetached(TimelineLayer layer)
+    {
+        layer.IsVideoMuted.ValueChanged -= OnLayerFlagChanged;
+        layer.IsAudioMuted.ValueChanged -= OnLayerFlagChanged;
+        layer.IsSolo.ValueChanged -= OnLayerFlagChanged;
+        layer.ZIndex.ValueChanged -= OnLayerZIndexChanged;
+    }
+
+    // Edited triggers a preview re-render; Name/Color/IsLocked are editor-only
+    // and must not. ZIndex retargets existing mute/solo flags, so it counts.
+    private void OnLayerFlagChanged(object? sender, PropertyValueChangedEventArgs<bool> e)
+        => Edited?.Invoke(e.Property.GetOwnerObject(), EventArgs.Empty);
+
+    private void OnLayerZIndexChanged(object? sender, PropertyValueChangedEventArgs<int> e)
+        => Edited?.Invoke(e.Property.GetOwnerObject(), EventArgs.Empty);
+
+    private void OnElementEdited(object? sender, EventArgs e)
+    {
+        Edited?.Invoke(sender, e);
+    }
+
+    private void OnInputEdited(object? sender, EventArgs e)
+    {
+        Edited?.Invoke(sender, e);
+    }
+}

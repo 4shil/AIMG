@@ -246,3 +246,251 @@ public partial class Scene
         }
         else
         {
+            Children.Clear();
+        }
+
+        if (context.Contains("Groups"))
+        {
+            string[]? groups = context.GetValue<string[]>("Groups");
+            // Guid.Empty joins no group here, even when an element has it as its id.
+            var elementIds = Children.Select(element => element.Id.Value).Where(id => id != Guid.Empty).ToHashSet();
+            Groups.Clear();
+            foreach (ImmutableHashSet<Guid> ids in ElementGroups.Read(groups, elementIds, Recovery.MapElementId))
+            {
+                Groups.Add(ids);
+            }
+        }
+
+    }
+
+    private static void WriteElementPatterns(JsonObject jobject, string jsonName, IReadOnlyCollection<string> list)
+    {
+        if (list.Count == 1)
+        {
+            jobject[jsonName] = JsonValue.Create(NormalizeElementPattern(list.First()));
+        }
+        else if (list.Count >= 2)
+        {
+            var jarray = new JsonArray();
+            foreach (string item in list)
+            {
+                jarray.Add(JsonValue.Create(NormalizeElementPattern(item)));
+            }
+
+            jobject[jsonName] = jarray;
+        }
+        else
+        {
+            jobject.Remove(jsonName);
+        }
+    }
+
+    private static IEnumerable<string> ReadElementPatterns(JsonNode node)
+    {
+        if (node is JsonValue jvalue &&
+            jvalue.TryGetValue(out string? pattern))
+        {
+            yield return NormalizeElementPattern(pattern);
+        }
+        else if (node is JsonArray array)
+        {
+            foreach (JsonValue item in array.OfType<JsonValue>())
+            {
+                if (item.TryGetValue(out pattern))
+                {
+                    yield return NormalizeElementPattern(pattern);
+                }
+            }
+        }
+    }
+
+    private void SyncronizeFiles(IEnumerable<string> pathToElement)
+    {
+        using Activity? activity = BeutlApplication.ActivitySource.StartActivity("Scene.SyncronizeFiles");
+
+        string sceneDirectory = Path.GetDirectoryName(Uri!.LocalPath)!;
+        var uriToElement = pathToElement.Select(path =>
+        {
+            string fullPath = Path.GetFullPath(Path.Combine(sceneDirectory, path));
+            if (!FilePathComparison.IsSameOrDescendant(sceneDirectory, fullPath))
+                throw new JsonException($"Element path escapes the scene directory: {path}");
+            return UriHelper.CreateFromPath(fullPath);
+        }).ToArray();
+
+        Element[] elementsRemove = Children.ExceptBy(uriToElement, x => x.Uri).ToArray();
+        Uri[] urisAdd = uriToElement.Except(Children.Select(x => x.Uri).Where(u => u != null)).ToArray()!;
+
+        foreach (Element item in elementsRemove)
+        {
+            Children.Remove(item);
+        }
+
+        Children.AddRange(urisAdd.AsParallel().Select(Recovery.RestoreElement));
+        Recovery.Reconcile();
+
+        activity?.SetTag("addCount", urisAdd.Length);
+        activity?.SetTag("removeCount", elementsRemove.Length);
+        activity?.SetTag("childrenCount", Children.Count);
+    }
+
+    private void UpdateInclude(IReadOnlySet<string>? pendingFiles = null)
+    {
+        string dirPath = Path.GetDirectoryName(Uri!.LocalPath)!;
+        var elementPaths = Children.Select(item => NormalizeElementPattern(
+            Path.GetRelativePath(dirPath, item.Uri!.LocalPath))).ToHashSet(StringComparer.Ordinal);
+
+        if (_excludeElements.Count > 0)
+        {
+            // Attached children must not retain exclusions left by an earlier removal.
+            foreach (string rel in elementPaths)
+            {
+                RemoveExclusions(dirPath, rel);
+            }
+
+            // A pending deletion can fail. Keep its exclusion in the live model and snapshot until
+            // the writer confirms success; a later save prunes the live entry once the file is gone.
+            _excludeElements.RemoveAll(pattern => GetLiteralElementPath(dirPath, pattern) is { } path
+                && pendingFiles?.Contains(path) != true && !File.Exists(path));
+        }
+
+        // The children's element files are what the next load must find, so they are matched in memory instead of
+        // listing the disk. A child needs an include of its own only where no include matches it; one would not
+        // override an exclusion.
+        var includes = _includeElements.ToHashSet(StringComparer.Ordinal);
+        string[] unmatched = [.. elementPaths.Where(rel => !includes.Contains(rel))];
+        if (unmatched.Length == 0) return;
+
+        var matcher = new Matcher();
+        matcher.AddIncludePatterns(_includeElements);
+        var matched = matcher.Match(dirPath, unmatched).Files.Select(file => file.Path).ToHashSet(StringComparer.Ordinal);
+        _includeElements.AddRange(unmatched.Where(rel => !matched.Contains(rel)));
+    }
+
+    // The element files a load of the scene would read now, by full path: its patterns matched in its folder, without
+    // entering the folders it excludes.
+    internal string[] FindElementFiles()
+    {
+        string directoryName = Path.GetDirectoryName(Uri!.LocalPath)!;
+        return [.. MatchElementFiles(directoryName, [.. _includeElements], [.. _excludeElements])
+            .Select(path => Path.GetFullPath(path, directoryName))];
+    }
+
+    private static string[] MatchElementFiles(
+        string directoryName, IEnumerable<string> includes, IEnumerable<string> excludes)
+    {
+        var matcher = new Matcher();
+        matcher.AddIncludePatterns(includes);
+        var literalExclusions = new List<string>();
+        var excludedDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string pattern in excludes)
+        {
+            if (!IsLiteralPattern(pattern))
+            {
+                matcher.AddExclude(pattern);
+            }
+            else
+            {
+                // A literal can also name a directory, using the matcher's case and path rules.
+                if (GetLiteralDirectoryPath(pattern) is { } directoryPath)
+                {
+                    excludedDirectories.Add(directoryPath);
+                }
+                else
+                {
+                    matcher.AddExclude(pattern + "/");
+                }
+
+                literalExclusions.Add(pattern);
+            }
+        }
+
+        // The glob matcher ignores case. Literal files instead follow their actual storage identity.
+        var directory = new FilteredDirectoryInfo(
+            new DirectoryInfoWrapper(new DirectoryInfo(directoryName)), excludedDirectories);
+        var exclusionsByName = literalExclusions.ToLookup(path => Path.GetFileName(path), StringComparer.OrdinalIgnoreCase);
+        var holdsScene = new Dictionary<string, bool>(StringComparer.Ordinal);
+        return matcher.Execute(directory).Files.Select(file => file.Path)
+            .Where(path => !exclusionsByName[Path.GetFileName(path)]
+                .Any(pattern => AreSameElementPaths(directoryName, pattern, path)))
+            .Where(path => !IsBelowAnotherScene(directoryName, path, holdsScene))
+            .ToArray();
+    }
+
+    // The editor opens a scene whatever the case of its extension, on any file system.
+    private static readonly EnumerationOptions s_sceneFileSearch = new() { MatchCasing = MatchCasing.CaseInsensitive, AttributesToSkip = 0 };
+
+    // The elements in and below a folder with a scene file of its own are that scene's.
+    private static bool IsBelowAnotherScene(string directoryName, string path, Dictionary<string, bool> holdsScene)
+    {
+        for (string? folder = Path.GetDirectoryName(path); !string.IsNullOrEmpty(folder); folder = Path.GetDirectoryName(folder))
+        {
+            if (!holdsScene.TryGetValue(folder, out bool holds))
+            {
+                try
+                {
+                    holds = Directory.EnumerateFiles(Path.Combine(directoryName, folder), "*.scene", s_sceneFileSearch).Any();
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    holds = false;
+                }
+
+                holdsScene[folder] = holds;
+            }
+
+            if (holds) return true;
+        }
+
+        return false;
+    }
+
+    // Runs on the writer's captured JSON, after element deletions. Never mutate the live exclusions:
+    // an edit or Undo may have changed them while this batch was being written.
+    internal static void RemoveDeletedElementExclusions(JsonObject snapshot, Uri sceneUri, IReadOnlySet<string> deletedFiles)
+    {
+        if (deletedFiles.Count == 0 || snapshot["Elements"] is not JsonObject elements
+            || elements["Exclude"] is not { } excluded) return;
+
+        List<string> patterns = [.. ReadElementPatterns(excluded)];
+        string directory = Path.GetDirectoryName(sceneUri.LocalPath)!;
+        patterns.RemoveAll(pattern => GetLiteralElementPath(directory, pattern) is { } path && deletedFiles.Contains(path));
+        WriteElementPatterns(elements, "Exclude", patterns);
+    }
+
+    private static string? GetLiteralElementPath(string directory, string pattern)
+        => IsLiteralPattern(pattern) && pattern.EndsWith(".belm", StringComparison.OrdinalIgnoreCase)
+            ? Path.GetFullPath(pattern.TrimStart('/'), directory) : null;
+
+    // The directory a literal names as the matcher reads it: from the scene folder, without a leading slash or dot
+    // segments. Null where only the matcher can read it: an empty segment matches any name and ".." has its own rules.
+    private static string? GetLiteralDirectoryPath(string pattern)
+    {
+        string[] segments = pattern.TrimStart('/').Split('/');
+        return segments.Any(segment => segment is "" or "..")
+            ? null
+            : string.Join('/', segments.Where(segment => segment != "."));
+    }
+
+    private static bool IsLiteralPattern(string pattern)
+        => !pattern.Contains('*') && !pattern.EndsWith('/') && Path.GetFileName(pattern) is not ("" or "." or "..");
+
+    private static bool AreSameElementPaths(string directoryName, string left, string right)
+    {
+        if (string.Equals(left, right, StringComparison.Ordinal)) return true;
+        if (!Path.GetFileName(left.AsSpan()).Equals(Path.GetFileName(right.AsSpan()), StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        // Matcher's leading slash is relative to the scene, and dot segments do not change a literal path.
+        string leftPath = Path.GetFullPath(left.TrimStart('/'), directoryName);
+        string rightPath = Path.GetFullPath(right.TrimStart('/'), directoryName);
+        return string.Equals(leftPath, rightPath, StringComparison.Ordinal)
+            || string.Equals(leftPath, rightPath, StringComparison.OrdinalIgnoreCase)
+            && FilePathComparison.AreSameCanonicalPath(
+                leftPath, rightPath);
+    }
+
+    private static string NormalizeElementPattern(string pattern)
+    {
+        return pattern.Replace('\\', '/');
+    }
+}

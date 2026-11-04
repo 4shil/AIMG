@@ -313,3 +313,318 @@ public abstract partial class ShaderPassNode : ShaderDynamicNode, IShaderPicture
                 _constants = constants;
             }
 
+            (TextureFormat format, IReadOnlyList<ShaderGraphValue<ShaderImage>?> targets) = ReadColorTargets(context);
+            return new(node.PassLabel, _program, _specialized!, inputs,
+                context.CollectListInputValues(node.Settings), targets, format, Padding, ResolutionScale);
+        }
+
+        private protected virtual (TextureFormat Format, IReadOnlyList<ShaderGraphValue<ShaderImage>?> Targets) ReadColorTargets(
+            GraphCompositionContext context) => (TextureFormat.RGBA16Float, []);
+
+        private static ImmutableArray<SpecializationConstant> ReadConstants(ShaderPassReflection reflection,
+            IReadOnlyDictionary<string, object?> inputs)
+        {
+            if (reflection.Specializations.IsEmpty) return [];
+            var constants = ImmutableArray.CreateBuilder<SpecializationConstant>(reflection.Specializations.Length);
+            foreach ((ShaderSpecializationLayout layout, ShaderStage stages) in reflection.Specializations)
+            {
+                object? value = inputs.GetValueOrDefault(InputPrefix + layout.Name) ?? ShaderParameterPacking.DefaultValue(layout);
+                SpecializationConstant? constant = value switch
+                {
+                    bool v => SpecializationConstant.Create(layout.ConstantId, v, stages),
+                    int v => SpecializationConstant.Create(layout.ConstantId, v, stages),
+                    uint v => SpecializationConstant.Create(layout.ConstantId, v, stages),
+                    float v => SpecializationConstant.Create(layout.ConstantId, v, stages),
+                    long v => SpecializationConstant.Create(layout.ConstantId, v, stages),
+                    ulong v => SpecializationConstant.Create(layout.ConstantId, v, stages),
+                    double v => SpecializationConstant.Create(layout.ConstantId, v, stages),
+                    _ => null
+                };
+                if (constant is { } known) constants.Add(known);
+            }
+
+            return constants.ToImmutable();
+        }
+
+        private static ShaderPassResult Record(ShaderPassNode node, ShaderGraphRecordingContext recording, ShaderPassCapture capture)
+        {
+            ShaderGraphBuilder builder = recording.Builder;
+            ShaderPassReflection reflection = capture.Reflection;
+            var bindings = new List<Action<ShaderPassBuilder>>();
+            var resources = new Dictionary<string, object>(StringComparer.Ordinal);
+            ShaderGraphValue<T>? Wire<T>(string name) => capture.Inputs.GetValueOrDefault(InputPrefix + name) as ShaderGraphValue<T>;
+
+            // What the pass reads comes first, so what it allocates can take its footprint.
+            ShaderImage? firstRead = null;
+            var samplers = new List<(ShaderDescriptorLayout Descriptor, ShaderImage Image, ShaderSampledImageValue? Options)>();
+            foreach (ShaderDescriptorLayout descriptor in reflection.Descriptors)
+            {
+                if (descriptor.Type == DescriptorType.CombinedImageSampler)
+                {
+                    ShaderGraphValue<ShaderImage>? wire = Wire<ShaderImage>(descriptor.Name);
+                    ShaderImage image = recording.Evaluate(wire ?? ShaderGraphRecordingContext.SourceImage);
+                    // A table of a set size says nothing about what the pass covers.
+                    if (!image.Description.HasValue) firstRead ??= image;
+                    samplers.Add((descriptor, image, wire as ShaderSampledImageValue));
+                }
+                else if (descriptor is { Type: DescriptorType.StorageImage, Access: ResourceAccess.Read })
+                {
+                    int binding = descriptor.Binding;
+                    ShaderGraphValue<ShaderImage>? wire = Wire<ShaderImage>(descriptor.Name);
+                    ShaderImage image = recording.Evaluate(wire ?? ShaderGraphRecordingContext.SourceImage);
+                    if (!image.Description.HasValue) firstRead ??= image;
+                    bindings.Add(pass => pass.StorageImage(binding, image, ResourceAccess.Read));
+                }
+            }
+
+            var targets = new List<ShaderImage>(capture.Targets.Count);
+            for (int i = 0; i < capture.Targets.Count; i++)
+            {
+                if (capture.Targets[i] is { } target) targets.Add(recording.Evaluate(target));
+            }
+
+            ShaderImage like = targets.FirstOrDefault() ?? firstRead ?? builder.Source;
+            ShaderImage? firstWritten = null;
+            foreach (ShaderDescriptorLayout descriptor in reflection.Descriptors)
+            {
+                int binding = descriptor.Binding;
+                switch (descriptor.Type)
+                {
+                    case DescriptorType.StorageImage when descriptor.Access != ResourceAccess.Read:
+                        {
+                            ShaderGraphValue<ShaderImage>? wire = Wire<ShaderImage>(descriptor.Name);
+                            ShaderImage image;
+                            if (wire != null)
+                            {
+                                image = recording.Evaluate(wire);
+                            }
+                            else if (descriptor.ImageKind == ImageKind.Image2D && descriptor.ImageFormat is { } format)
+                            {
+                                image = Allocate(recording, capture, descriptor.Name, like, format);
+                                // GLSL images read and write unless told otherwise, so what they read has to be known.
+                                if ((descriptor.Access & ResourceAccess.Read) != 0) ShaderImageContents.Clear(recording, image);
+                            }
+                            else
+                            {
+                                throw new InvalidOperationException(string.Format(NodeGraphStrings.ShaderError_NotConnected, descriptor.Name));
+                            }
+
+                            firstWritten ??= image;
+                            resources[OutputPrefix + descriptor.Name] = image;
+                            bindings.Add(pass => pass.StorageImage(binding, image, descriptor.Access));
+                            break;
+                        }
+                    case DescriptorType.StorageBuffer:
+                        {
+                            ShaderGraphValue<ShaderBuffer>? wire = Wire<ShaderBuffer>(descriptor.Name);
+                            ShaderBuffer buffer;
+                            if (wire != null)
+                            {
+                                buffer = recording.Evaluate(wire);
+                            }
+                            else if ((descriptor.Access & ResourceAccess.Write) != 0 && !descriptor.IsRuntimeSized)
+                            {
+                                string name = recording.UniqueName($"{capture.Label}.{descriptor.Name}");
+                                // A block that is one array is checked against its element stride.
+                                int stride = descriptor.ArrayStride > 0 ? descriptor.ArrayStride : descriptor.MinimumSize;
+                                buffer = builder.Buffer(name, descriptor.MinimumSize / stride, stride);
+                                if ((descriptor.Access & ResourceAccess.Read) != 0) builder.Clear(recording.UniqueName($"{name}.clear"), buffer);
+                            }
+                            else
+                            {
+                                throw new InvalidOperationException(string.Format(NodeGraphStrings.ShaderError_NotConnected, descriptor.Name));
+                            }
+
+                            if ((descriptor.Access & ResourceAccess.Write) != 0) resources[OutputPrefix + descriptor.Name] = buffer;
+                            bindings.Add(pass => pass.StorageBuffer(binding, buffer, descriptor.Access));
+                            break;
+                        }
+                    case DescriptorType.UniformBuffer:
+                        {
+                            switch (capture.Inputs.GetValueOrDefault(InputPrefix + descriptor.Name))
+                            {
+                                case ShaderImageParametersValue parameters:
+                                    {
+                                        ShaderImage image = recording.Evaluate(parameters.Image);
+                                        bindings.Add(pass => pass.ImageParameters(binding, image));
+                                        break;
+                                    }
+                                case ShaderGraphValue<ShaderBuffer> wire:
+                                    {
+                                        ShaderBuffer buffer = recording.Evaluate(wire);
+                                        bindings.Add(pass => pass.UniformBuffer(binding, buffer));
+                                        break;
+                                    }
+                                default:
+                                    {
+                                        byte[] bytes = ShaderParameterPacking.Pack(descriptor.Members, descriptor.MinimumSize,
+                                            member => capture.Inputs.GetValueOrDefault(MemberName(descriptor.Name, member)));
+                                        ShaderBuffer buffer = builder.Buffer(recording.UniqueName($"{capture.Label}.{descriptor.Name}"), bytes, 1);
+                                        bindings.Add(pass => pass.UniformBuffer(binding, buffer));
+                                        break;
+                                    }
+                            }
+
+                            break;
+                        }
+                }
+            }
+
+            if (reflection.PushConstantSize > 0)
+            {
+                byte[] constants = ShaderParameterPacking.Pack(reflection.PushConstants, reflection.PushConstantSize,
+                    member => capture.Inputs.GetValueOrDefault(MemberName(reflection.PushConstantName ?? "", member)));
+                bindings.Add(pass => pass.PushConstants(constants));
+            }
+
+            var colors = new List<(int Location, ShaderImage Image)>();
+            foreach (ShaderColorOutputLayout color in reflection.ColorOutputs)
+            {
+                ShaderImage image;
+                if (color.Location < targets.Count)
+                {
+                    image = targets[color.Location];
+                }
+                else
+                {
+                    image = Allocate(recording, capture, color.Name, like, FormatFor(color, capture.Format));
+                    // A pass that draws onto a target keeps what is there, and all its outputs load alike.
+                    if (targets.Count > 0) ShaderImageContents.Clear(recording, image);
+                }
+
+                resources[OutputPrefix + color.Name] = image;
+                colors.Add((color.Location, image));
+            }
+
+            // A pass told where its images lie does its own arithmetic, which a copy elsewhere would throw off.
+            bool aligns = node.ReadsAcrossItsOutput && !capture.Inputs.Values.Any(static input => input is ShaderImageParametersValue);
+            ShaderImage? frame = !aligns ? null : colors.Count > 0 ? colors[0].Image : firstWritten;
+            foreach ((ShaderDescriptorLayout descriptor, ShaderImage image, ShaderSampledImageValue? options) in samplers)
+            {
+                int binding = descriptor.Binding;
+                ShaderImage read = frame != null && ShaderImageAlignment.IsNeeded(image, frame)
+                    ? ShaderImageAlignment.Align(recording, $"{capture.Label}.{descriptor.Name}", image, frame, options?.Sampler)
+                    : image;
+                bindings.Add(pass =>
+                {
+                    pass.SampledImage(binding, read, options?.Sampler);
+                    if (options?.Region is { } region) pass.InputRegion(binding, region);
+                });
+            }
+
+            var settings = new List<Action<ShaderPassRecording>>(capture.Settings.Count);
+            for (int i = 0; i < capture.Settings.Count; i++)
+            {
+                if (capture.Settings[i] is { } setting) settings.Add(setting.Prepare(recording));
+            }
+
+            ShaderImage? depth = null;
+            node.RecordPass(builder, recording.UniqueName(capture.Label), capture.Program, pass =>
+            {
+                foreach (Action<ShaderPassBuilder> bind in bindings) bind(pass);
+                var recorded = new ShaderPassRecording(pass);
+                foreach (Action<ShaderPassRecording> apply in settings) apply(recorded);
+                AttachmentLoadOp load = recorded.Load ?? (targets.Count > 0 ? AttachmentLoadOp.Load : AttachmentLoadOp.Clear);
+                foreach ((int location, ShaderImage image) in colors) pass.ColorAttachment(location, image, load);
+                if (recorded.VertexBindings.Count > 0 || recorded.VertexAttributes.Count > 0)
+                {
+                    pass.VertexInput(new VertexInputDescription
+                    {
+                        Bindings = [.. recorded.VertexBindings],
+                        Attributes = [.. recorded.VertexAttributes]
+                    });
+                }
+
+                if (!recorded.HasWork) node.RecordDefaultWork(pass, firstWritten ?? like);
+                depth = recorded.DepthAttachment;
+            });
+            return new(resources, depth);
+        }
+
+        private static ShaderImage Allocate(ShaderGraphRecordingContext recording, ShaderPassCapture capture, string name,
+            ShaderImage like, TextureFormat format)
+        {
+            return ShaderImageContents.Declare(recording, $"{capture.Label}.{name}", like, format, capture.Padding, capture.ResolutionScale);
+        }
+
+        private static TextureFormat FormatFor(ShaderColorOutputLayout output, TextureFormat format) => output.ScalarKind switch
+        {
+            ShaderScalarKind.SignedInteger => TextureFormat.RGBA32SInt,
+            ShaderScalarKind.UnsignedInteger => TextureFormat.RGBA32UInt,
+            _ => format
+        };
+    }
+}
+
+/// <summary>Keeps <c>uv</c> reading every input at the same place, when an input does not cover what the output does.</summary>
+/// <remarks>A graph's coordinates run from zero to one across each image separately, so padding an output would shrink
+/// an input read with the output's coordinates. A copy that covers the output is one pass, where the alternative is
+/// arithmetic in every shader and a wire from each image to each pass that reads it. A fixed-size image has no
+/// position to keep, and its coordinates stay its own.</remarks>
+internal static class ShaderImageAlignment
+{
+    private static readonly ShaderProgram s_align = ShaderProgram.Fullscreen(new ShaderSource("""
+        #version 450
+        layout(location = 0) in vec2 uv;
+        layout(location = 0) out vec4 color;
+        layout(set = 0, binding = 0) uniform sampler2D image;
+        layout(set = 0, binding = 1) uniform To { vec4 bounds; vec4 raster; vec4 size; } to;
+        layout(set = 0, binding = 2) uniform From { vec4 bounds; vec4 raster; vec4 size; } from_;
+
+        void main() {
+            color = texture(image, (to.raster.xy - from_.raster.xy + uv * to.raster.zw) / from_.raster.zw);
+        }
+        """));
+
+    private static readonly Rect s_firstProbe = new(0, 0, 1000, 1000);
+    private static readonly Rect s_secondProbe = new(123, 456, 2000, 700);
+
+    // Bounds follow the source's, which a recording does not know; two sizes tell any padding apart.
+    public static bool IsNeeded(ShaderImage image, ShaderImage frame)
+        => !image.Description.HasValue && !frame.Description.HasValue
+           && !image.Format.IsDepthFormat() && image.Format.GetNumericType() == NumericType.Float
+           && (image.ResolveBounds(s_firstProbe) != frame.ResolveBounds(s_firstProbe)
+               || image.ResolveBounds(s_secondProbe) != frame.ResolveBounds(s_secondProbe));
+
+    public static ShaderImage Align(ShaderGraphRecordingContext recording, string name, ShaderImage image, ShaderImage frame, SamplerState? sampler)
+    {
+        ShaderImage aligned = recording.Builder.Image2D(recording.UniqueName($"{name}.aligned"), frame, image.Format,
+            resolutionScale: frame.ResolutionScale);
+        // The copy lines up with the output texel for texel, whatever density the output has.
+        aligned.RasterSource = frame;
+        recording.Builder.Fullscreen(recording.UniqueName($"{name}.align"), s_align, pass =>
+        {
+            pass.SampledImage(0, image, sampler);
+            pass.ImageParameters(1, aligned);
+            pass.ImageParameters(2, image);
+            pass.ColorAttachment(0, aligned);
+        });
+        return aligned;
+    }
+}
+
+/// <summary>A pass that draws into color outputs.</summary>
+public abstract partial class ShaderGraphicsPassNode : ShaderPassNode
+{
+    protected ShaderGraphicsPassNode()
+    {
+        Format = CreateInput<TextureFormat>("Format", ShaderPortDisplays.Get("Format"));
+        Format.Property?.SetValue(TextureFormat.RGBA16Float);
+        Targets = new ListInputPort<ShaderGraphValue<ShaderImage>>
+        {
+            Name = { Value = "Targets" },
+            Display = { Value = ShaderPortDisplays.Get("Targets") }
+        };
+    }
+
+    public InputPort<TextureFormat> Format { get; }
+
+    public ListInputPort<ShaderGraphValue<ShaderImage>> Targets { get; }
+
+    public partial class Resource
+    {
+        private protected override (TextureFormat Format, IReadOnlyList<ShaderGraphValue<ShaderImage>?> Targets) ReadColorTargets(
+            GraphCompositionContext context)
+            => (Format, context.CollectListInputValues(RequireOriginal().Targets));
+    }
+}

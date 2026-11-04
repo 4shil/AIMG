@@ -589,3 +589,594 @@ public sealed partial class SceneCompositor : ICompositor
         using var held = new PooledList<Element>();
         using var atSideTime = new PooledList<Element>();
         SortLayers(sideTime, atSideTime, CompositionTarget.Graphics);
+        foreach (Element element in atSideTime)
+        {
+            int z = element.ZIndex.Value;
+            if (z >= layer || element.CoversGraphicsTime(frameTime)) continue;
+            if (RunsTransitionInto(element, sideTime, frameTime, participants)) continue;
+            if (context.GraphicsState?.Evaluated?.Contains(element) == true) continue;
+            if (portalled.Exists(span => z >= span.Start && z <= span.End)) continue;
+
+            held.Add(element);
+        }
+
+        using var heldResources = new PooledList<EngineObject.Resource>();
+        var heldEntries = new Dictionary<Element, (int Start, int Count)>(ReferenceEqualityComparer.Instance);
+        IList<EngineObject.Resource>? flow = context.Flow;
+        IList<Element> elements = context.CurrentElements;
+        MediaTime? outerFrameTime = context.FrameTime;
+        MediaTime? outerSideTime = context.SideTime;
+        using var sideFlow = new PooledList<EngineObject.Resource>();
+        try
+        {
+            context.Time = sideTime;
+            context.FrameTime = frameTime;
+            context.SideTime = sideTime;
+            context.CurrentElements = held;
+            for (int i = 0; i < held.Count; i++)
+            {
+                Element element = held[i];
+                sideFlow.Clear();
+                context.Flow = sideFlow;
+                CollectResourcesFromElement(element, context, tmpObjects);
+                heldEntries[element] = (heldResources.Count, sideFlow.Count);
+                heldResources.AddRange(sideFlow.Span);
+            }
+        }
+        finally
+        {
+            context.Flow = flow;
+            context.CurrentElements = elements;
+            context.FrameTime = outerFrameTime;
+            context.SideTime = outerSideTime;
+            context.Time = frameTime;
+        }
+
+        using var order = new PooledList<Element>(entries.Count + heldEntries.Count);
+        order.AddRange(entries.Keys);
+        order.AddRange(heldEntries.Keys);
+        Scene.ElementIndex.Sort(order);
+        foreach (Element element in order)
+        {
+            if (entries.TryGetValue(element, out (int Start, int Count) shared))
+            {
+                result.AddRange(beneath.Resources.Span.Slice(shared.Start, shared.Count));
+            }
+            else
+            {
+                (int start, int length) = heldEntries[element];
+                result.AddRange(heldResources.Span.Slice(start, length));
+            }
+        }
+
+        return result;
+    }
+
+    // The layers element's enabled portals draw at time, as PortalObject takes them. An element hidden from the
+    // output is not evaluated, so its portals take nothing.
+    private static void AddPortalSpans(Element element, MediaTime time, CompositorContext context, List<(int Start, int End)> spans)
+    {
+        if (!element.IsVisibleInOutput.Value) return;
+
+        MediaTime previous = context.Time;
+        context.Time = time;
+        try
+        {
+            foreach (EngineObject obj in element.Objects)
+            {
+                if (obj is PortalObject { IsEnabled.Value: true } portal)
+                {
+                    spans.Add(portal.GetInputLayerSpan(context.Get(portal.Count)));
+                }
+            }
+        }
+        finally
+        {
+            context.Time = previous;
+        }
+    }
+
+    // What one top-level element added to the frame: Count resources from Start in the frame's list.
+    private readonly record struct FrameRange(Element Element, int Start, int Count)
+    {
+        public int End => Start + Count;
+    }
+
+    // The frame's resources and what each top-level element added to them, while the main loop collects them.
+    private sealed class FrameBeneath(PooledList<EngineObject.Resource> resources, IList<EngineObject.Resource> topFlow)
+    {
+        public PooledList<EngineObject.Resource> Resources { get; } = resources;
+
+        // The list the main loop collects each element into, which tells a transition collected at the top.
+        public IList<EngineObject.Resource> TopFlow { get; } = topFlow;
+
+        public List<FrameRange> Ranges { get; } = [];
+    }
+
+    // Evaluates one side of a transition at its own time into flow. Its portals reach what the frame shares
+    // with this time, played at the frame's time: the frame's elements this time also covers, and the
+    // frame's transitions still running at this time. They also reach what the frame does not draw but this
+    // time covers, held at this time, such as the next shot before the cut or the previous shot past it.
+    // Each side so draws its own shot, and nothing is evaluated at two times in one frame, where both
+    // results would share one resource. A side whose portals reach a shared flow operator keeps the frame's
+    // elements instead, as before. The frame's elements the side took are removed from elements.
+    private void CollectTransitionSide(
+        Element side, MediaTime sideTime, MediaTime frameTime, Element[] inputs, IList<Element> elements,
+        PooledList<EngineObject.Resource> flow, CompositorContext context, PooledList<EngineObject> tmpObjects)
+    {
+        using var sideInputs = new PooledList<Element>(inputs.Length);
+        HashSet<Element> participants = GetTransitionParticipants();
+        if (sideTime == frameTime || !HasPortal(side)
+            || ReachesSharedFlowOperator(side, sideTime, frameTime, inputs, participants, context))
+        {
+            sideInputs.AddRange(inputs);
+        }
+        else
+        {
+            using var atSideTime = new PooledList<Element>();
+            SortLayers(sideTime, atSideTime, CompositionTarget.Graphics, ignoreSolo: context.IsMatteSource);
+            CollectHeldSideInputs(Scene.ElementIndex, sideTime, frameTime, inputs, atSideTime, participants, sideInputs);
+        }
+
+        using var offered = new PooledList<Element>(sideInputs.Count);
+        offered.AddRange(sideInputs.Span);
+        context.Flow = flow;
+        context.Time = sideTime;
+        context.CurrentElements = sideInputs;
+        MediaTime? outerSideTime = context.SideTime;
+        context.SideTime = sideTime;
+        try
+        {
+            CollectElementObjects(side, context, tmpObjects);
+        }
+        finally
+        {
+            context.CurrentElements = elements;
+            context.SideTime = outerSideTime;
+        }
+
+        RemoveConsumedSideInputs(elements, sideInputs, offered.Span);
+    }
+
+    internal static MediaTime GetPortalInputTime(Element element, MediaTime time, MediaTime? frameTime, MediaTime? sideTime)
+        => frameTime is { } frame ? element.CoversGraphicsTime(frame) ? frame : sideTime ?? time : time;
+
+    internal static void CollectHeldSideInputs(SceneElementIndex index, MediaTime sideTime, MediaTime frameTime,
+        ReadOnlySpan<Element> inputs, PooledList<Element> atSideTime, HashSet<Element> participants, PooledList<Element> sideInputs)
+    {
+        foreach (Element input in inputs)
+        {
+            if (IsShared(input, sideTime, frameTime, participants)) sideInputs.Add(input);
+        }
+
+        foreach (Element element in atSideTime)
+        {
+            // A transition the frame runs into this time reaches the side through its frame element.
+            if (!element.CoversGraphicsTime(frameTime)
+                && !RunsTransitionInto(element, sideTime, frameTime, participants))
+            {
+                sideInputs.Add(element);
+            }
+        }
+
+        index.Sort(sideInputs);
+    }
+
+    internal static void RemoveConsumedSideInputs(IList<Element> elements, PooledList<Element> sideInputs,
+        ReadOnlySpan<Element> offered)
+    {
+        if (sideInputs.Count == offered.Length) return;
+
+        var remaining = new HashSet<Element>(sideInputs, ReferenceEqualityComparer.Instance);
+        foreach (Element element in offered)
+        {
+            if (!remaining.Contains(element)) elements.Remove(element);
+        }
+    }
+
+    // Whether the side's portals at sideTime reach an input the side shares with the frame that feeds a flow
+    // operator, such as a group, through a portal of its own. Both sides evaluate that input into one
+    // shared resource, so its portal must see the same inputs on both, and the side keeps the frame's.
+    private static bool ReachesSharedFlowOperator(
+        Element side, MediaTime sideTime, MediaTime frameTime, Element[] inputs, HashSet<Element> participants,
+        CompositorContext context)
+    {
+        MediaTime time = context.Time;
+        context.Time = sideTime;
+        try
+        {
+            foreach (EngineObject obj in side.Objects)
+            {
+                if (obj is not PortalObject { IsEnabled.Value: true } portal) continue;
+
+                if (ReachesSharedFlowOperator(portal.GetInputLayerSpan(context.Get(portal.Count)), inputs,
+                        sideTime, frameTime, participants)) return true;
+            }
+
+            return false;
+        }
+        finally
+        {
+            context.Time = time;
+        }
+    }
+
+    internal static bool ReachesSharedFlowOperator((int First, int Last) span, ReadOnlySpan<Element> inputs,
+        MediaTime sideTime, MediaTime frameTime, HashSet<Element> participants)
+    {
+        foreach (Element input in inputs)
+        {
+            if (input.ZIndex.Value >= span.First && input.ZIndex.Value <= span.Last
+                && HasPortal(input) && FeedsGraphicsFlowOperator(input)
+                && IsShared(input, sideTime, frameTime, participants))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Whether a side at sideTime shares the frame's input with the frame, which plays it at the frame's
+    // time: sideTime covers it too, or a transition it runs at the frame's time reaches sideTime.
+    private static bool IsShared(Element input, MediaTime sideTime, MediaTime frameTime, HashSet<Element> participants)
+    {
+        return input.CoversGraphicsTime(sideTime) || RunsTransitionInto(input, sideTime, frameTime, participants);
+    }
+
+    // Whether a transition that element runs at frameTime reaches sideTime.
+    private static bool RunsTransitionInto(Element element, MediaTime sideTime, MediaTime frameTime, HashSet<Element> participants)
+    {
+        return participants.Contains(element)
+               && ElementTransitions.TryGetActive(element, frameTime, out TransitionBoundary running)
+               && running.Region.Contains(sideTime);
+    }
+
+    // Whether element draws through a flow operator in the graphics pass, selected as Element.CollectObjects
+    // selects it.
+    private static bool FeedsGraphicsFlowOperator(Element element)
+    {
+        foreach (EngineObject obj in element.Objects)
+        {
+            if (obj is IFlowOperator && obj.IsEnabled.Value
+                && obj.GetCompositionTarget() is CompositionTarget.Unknown or CompositionTarget.Graphics)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool HasPortal(Element element)
+    {
+        foreach (EngineObject obj in element.Objects)
+        {
+            if (obj is PortalObject { IsEnabled.Value: true }) return true;
+        }
+
+        return false;
+    }
+
+    private void CollectElementObjects(
+        Element element, CompositorContext context, PooledList<EngineObject> tmpObjects)
+    {
+        // Check at the element, including transition sides and portal inputs. A matte evaluates the
+        // same layer independently of its output visibility.
+        if (context.Target == CompositionTarget.Graphics && !context.IsMatteSource
+            && !element.IsVisibleInOutput.Value) return;
+        // Cyclic matte references have no source contribution at the repeated element.
+        if (context.GraphicsState is { } state && !state.Evaluating.Add(element)) return;
+        context.GraphicsState?.Evaluated?.Add(element);
+        using var flow = new PooledList<EngineObject.Resource>();
+        var oldFlow = context.Flow;
+        context.Flow = flow;
+        try
+        {
+            tmpObjects.Clear();
+            element.CollectObjects(context.Target, tmpObjects);
+            foreach (EngineObject obj in tmpObjects.Span)
+            {
+                flow.Add(GetOrCreateResource(obj, context));
+            }
+
+            ElementEvaluated?.Invoke(element, flow);
+
+            if (context.GraphicsState is { } frame && element.HasTrackMatte)
+            {
+                ApplyTrackMatte(element, element.GetMatteSourceZIndex(Scene, frame.Time), context, flow);
+            }
+
+            foreach (EngineObject.Resource resource in flow)
+            {
+                oldFlow?.Add(resource);
+            }
+        }
+        finally
+        {
+            context.Flow = oldFlow;
+            context.GraphicsState?.Evaluating.Remove(element);
+        }
+    }
+
+    private sealed class ResourceEntry(EngineObject.Resource resource, EventHandler<HierarchyAttachmentEventArgs> detached)
+    {
+        public EngineObject.Resource Resource { get; set; } = resource;
+        public EventHandler<HierarchyAttachmentEventArgs> Detached { get; } = detached;
+    }
+
+    private EngineObject.Resource GetOrCreateResource(EngineObject obj, CompositionContext context)
+    {
+        EngineObject? previousOwner = context.FlowOwner;
+        context.FlowOwner = obj;
+        try
+        {
+            EngineObject.Resource resource = GetOrCreateResourceCore(obj, context);
+            _usedSampleResources?.Add(resource);
+            return resource;
+        }
+        finally
+        {
+            context.FlowOwner = previousOwner;
+        }
+    }
+
+    private EngineObject.Resource GetOrCreateResourceCore(EngineObject obj, CompositionContext context)
+    {
+        bool matte = context is CompositorContext { IsMatteSource: true };
+        var cache = matte ? _matteResourceCache : _resourceCache;
+        if (!cache.TryGetValue(obj, out var entry))
+        {
+            var resource = obj.ToResource(context);
+            entry = new ResourceEntry(resource, AddDetachedHandler(obj, matte));
+            cache.Add(obj, entry);
+        }
+        else if (entry.Resource.IsDisposed)
+        {
+            entry.Resource = obj.ToResource(context);
+        }
+        else
+        {
+            bool _ = false;
+            entry.Resource.Reconcile(obj, context, ref _);
+        }
+
+        return entry.Resource;
+    }
+
+    private EventHandler<HierarchyAttachmentEventArgs> AddDetachedHandler(EngineObject obj, bool matte)
+    {
+        var weakRef = new WeakReference<SceneCompositor>(this);
+
+        void Handler(object? sender, HierarchyAttachmentEventArgs e)
+        {
+            if (sender is not EngineObject senderObj) return;
+
+            if (weakRef.TryGetTarget(out SceneCompositor? compositor))
+            {
+                lock (compositor._resourceCacheLock)
+                {
+                    var cache = matte ? compositor._matteResourceCache : compositor._resourceCache;
+                    if (cache.TryGetValue(senderObj, out var entry))
+                    {
+                        cache.Remove(senderObj);
+                        // Detachment runs on the editing thread while the current frame may still use this
+                        // resource's native handles. Transfer ownership before teardown can drain the queue.
+                        compositor._detachedResources.Enqueue(entry.Resource);
+                    }
+                }
+            }
+
+            senderObj.DetachedFromHierarchy -= Handler;
+        }
+
+        obj.DetachedFromHierarchy += Handler;
+        return Handler;
+    }
+
+    private void DisposeDetachedResources()
+    {
+        while (_detachedResources.TryDequeue(out var resource))
+        {
+            resource.Dispose();
+        }
+    }
+
+    private void ReleaseCachedResources(HashSet<EngineObject.Resource>? retained = null)
+    {
+        lock (_resourceCacheLock)
+        {
+            foreach (var cache in new[] { _resourceCache, _matteResourceCache })
+            {
+                foreach (var pair in cache)
+                {
+                    if (retained?.Contains(pair.Value.Resource) == true) continue;
+                    pair.Key.DetachedFromHierarchy -= pair.Value.Detached;
+                    cache.Remove(pair.Key);
+                    _detachedResources.Enqueue(pair.Value.Resource);
+                }
+            }
+        }
+
+        // Release outside the lock because disposal can itself trigger hierarchy callbacks.
+        DisposeDetachedResources();
+    }
+
+    // timeに掛かるElementを、solo/muteでフィルタしつつZIndex順に振り分ける
+    private void SortLayers(MediaTime time, PooledList<Element> currentElements, CompositionTarget target, bool ignoreSolo = false)
+        => CollectFrameElements(Scene, time, currentElements, target,
+            target == CompositionTarget.Graphics ? GetTransitionParticipants() : null, GetLayerSnapshot(), ignoreSolo);
+
+    internal static void CollectFrameElements(Scene scene, MediaTime time, PooledList<Element> currentElements,
+        CompositionTarget target, HashSet<Element>? participants, SceneLayerSnapshot? layers = null, bool ignoreSolo = false)
+    {
+        bool graphics = target == CompositionTarget.Graphics;
+        SceneElementIndex index = scene.ElementIndex;
+        using var candidates = new PooledList<Element>();
+        MediaTime tolerance = graphics ? ElementTransitions.AdjacencyTolerance : MediaTime.Zero;
+        index.Query(time - tolerance, time + tolerance, candidates);
+        foreach (Element item in candidates)
+        {
+            if (!item.IsEnabled.Value || !(graphics ? item.CoversGraphicsTime(time) : item.Range.Contains(time))) continue;
+            if (layers?.ShouldSkip(item.ZIndex.Value, target, ignoreSolo) == true) continue;
+            currentElements.Add(item);
+        }
+        index.Sort(currentElements);
+
+        if (participants != null)
+        {
+            KeepOneElementPerTransition(time, currentElements, participants);
+        }
+    }
+
+    // Both elements of a boundary are drawn by its transition, so when both fall on this frame (they
+    // overlap, or touch within the tolerance) only the first stays in the list to collect it. Past the
+    // transition the incoming element has taken over, so an outgoing element that runs on beyond it (the
+    // two overlap and the span stops at the incoming element's middle) stays hidden.
+    private static void KeepOneElementPerTransition(MediaTime time, PooledList<Element> currentElements, HashSet<Element> participants)
+    {
+        if (participants.Count == 0) return;
+
+        for (int i = currentElements.Count - 1; i >= 0; i--)
+        {
+            Element element = currentElements[i];
+            if (participants.Contains(element)
+                && ElementTransitions.GetBoundaryAtEnd(element) is { Incoming: { } next } end
+                && time >= end.Region.End
+                && currentElements.Contains(next))
+            {
+                currentElements.RemoveAt(i);
+            }
+        }
+
+        for (int i = 0; i < currentElements.Count; i++)
+        {
+            if (participants.Contains(currentElements[i])
+                && ElementTransitions.TryGetActive(currentElements[i], time, out TransitionBoundary boundary)
+                && boundary is { Outgoing: { } outgoing, Incoming: { } incoming })
+            {
+                Element partner = ReferenceEquals(currentElements[i], outgoing) ? incoming : outgoing;
+                int index = currentElements.IndexOf(partner);
+                if (index > i)
+                {
+                    currentElements.RemoveAt(index);
+                }
+            }
+        }
+    }
+
+    // timeRangeに掛かるElementを、solo/muteでフィルタしつつZIndex順に振り分ける
+    private void SortLayers(TimeRange timeRange, PooledList<Element> currentElements, CompositionTarget target)
+    {
+        SceneLayerSnapshot snapshot = GetLayerSnapshot();
+        SceneElementIndex index = Scene.ElementIndex;
+        using var candidates = new PooledList<Element>();
+        index.Query(timeRange.Start, timeRange.End, candidates);
+        foreach (Element item in candidates)
+        {
+            if (!item.IsEnabled.Value || !item.Range.Intersects(timeRange)) continue;
+            if (snapshot.ShouldSkip(item.ZIndex.Value, target)) continue;
+            currentElements.Add(item);
+        }
+        index.Sort(currentElements);
+    }
+
+    // Concurrent rebuilds after an invalidation are benign: each produces an
+    // equivalent snapshot and the last write wins.
+    private SceneLayerSnapshot GetLayerSnapshot() => _layerSnapshot ??= SceneLayerSnapshot.Build(Scene);
+
+    private void OnLayersCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        _layerSnapshot = null;
+        Interlocked.Increment(ref _audioEligibilityVersion);
+    }
+
+    private HashSet<Element> GetTransitionParticipants()
+    {
+        int version = Volatile.Read(ref _participantsVersion);
+        if (_participants is { } snapshot && snapshot.Version == version) return snapshot.Elements;
+
+        HashSet<Element> elements = ElementTransitions.GetParticipants(Scene);
+        _participants = new ParticipantSnapshot(version, elements);
+        return elements;
+    }
+
+    private void OnSceneEdited(object? sender, EventArgs e)
+    {
+        ResetElementSnapshots();
+        NotifyOuter();
+    }
+
+    // The scene raises Edited for this change as well.
+    private void OnChildrenCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+        => ResetElementSnapshots();
+
+    private void ResetElementSnapshots()
+    {
+        Interlocked.Increment(ref _participantsVersion);
+        Interlocked.Increment(ref _audioEligibilityVersion);
+        _audioEligibility = null;
+    }
+
+    private sealed record ParticipantSnapshot(int Version, HashSet<Element> Elements);
+
+    private void OnLayerAttached(TimelineLayer layer)
+    {
+        ObserveLayer(layer);
+        _layerSnapshot = null;
+    }
+
+    private void OnLayerDetached(TimelineLayer layer)
+    {
+        ForgetLayer(layer);
+        _layerSnapshot = null;
+    }
+
+    private void ObserveLayer(TimelineLayer layer)
+    {
+        layer.ZIndex.ValueChanged += OnLayerZIndexChanged;
+        layer.IsSolo.ValueChanged += OnLayerSoloChanged;
+        layer.IsAudioMuted.ValueChanged += OnLayerAudioMutedChanged;
+    }
+
+    private void ForgetLayer(TimelineLayer layer)
+    {
+        layer.ZIndex.ValueChanged -= OnLayerZIndexChanged;
+        layer.IsSolo.ValueChanged -= OnLayerSoloChanged;
+        layer.IsAudioMuted.ValueChanged -= OnLayerAudioMutedChanged;
+    }
+
+    private void OnLayerZIndexChanged(object? sender, PropertyValueChangedEventArgs<int> e)
+    {
+        _layerSnapshot = null;
+        Interlocked.Increment(ref _audioEligibilityVersion);
+    }
+
+    private void OnLayerSoloChanged(object? sender, PropertyValueChangedEventArgs<bool> e)
+    {
+        _layerSnapshot = null;
+        Interlocked.Increment(ref _audioEligibilityVersion);
+    }
+
+    private void OnLayerAudioMutedChanged(object? sender, PropertyValueChangedEventArgs<bool> e)
+        => Interlocked.Increment(ref _audioEligibilityVersion);
+
+    public void Dispose()
+    {
+        DisposeQueryPools();
+        Scene.Layers.CollectionChanged -= OnLayersCollectionChanged;
+        Scene.Edited -= OnSceneEdited;
+        Scene.Start.Edited -= OnSceneEdited;
+        Scene.FrameSize.Edited -= OnSceneEdited;
+        Scene.Children.CollectionChanged -= OnChildrenCollectionChanged;
+        Scene.Layers.Attached -= OnLayerAttached;
+        Scene.Layers.Detached -= OnLayerDetached;
+        foreach (TimelineLayer layer in Scene.Layers)
+        {
+            ForgetLayer(layer);
+        }
+
+        ReleaseCachedResources();
+        _matteSources.Clear();
+    }
+}

@@ -337,3 +337,343 @@ public sealed class RemoteSession
                 }
             }
         }
+        catch (Exception)
+        {
+            // A broken frame ends this link only. The session resumes on the next one.
+        }
+        finally
+        {
+            await OnLinkEndedAsync(link).ConfigureAwait(false);
+        }
+    }
+
+    private void Acknowledge(long ack)
+    {
+        if (ack > _sent) throw new RemoteProtocolException("The peer acknowledged messages that were never sent.");
+        DropAcknowledged(ack);
+    }
+
+    private void ScheduleAck()
+    {
+        if (++_unackedReceived >= RemoteSessionOptions.AckEvery)
+        {
+            _link?.Post(new RemoteAckMessage(_received));
+            _unackedReceived = 0;
+            return;
+        }
+        if (_ackScheduled) return;
+        _ackScheduled = true;
+        _ = FlushAckAsync();
+    }
+
+    private async Task FlushAckAsync()
+    {
+        await Task.Delay(_options.AckDelay).ConfigureAwait(false);
+        lock (_gate)
+        {
+            _ackScheduled = false;
+            if (_unackedReceived == 0 || _link is null) return;
+            _link.Post(new RemoteAckMessage(_received));
+            _unackedReceived = 0;
+        }
+    }
+
+    private async Task OnLinkEndedAsync(RemoteLink link)
+    {
+        bool lost;
+        CancellationTokenSource? expiry = null;
+        lock (_gate)
+        {
+            lost = _link == link;
+            if (lost)
+            {
+                _link = null;
+                if (_isHost && !_closed)
+                    _expiry = expiry = new CancellationTokenSource();
+            }
+        }
+        if (expiry is not null) _ = ExpireAsync(expiry);
+        try { await link.DisposeAsync().ConfigureAwait(false); }
+        catch (Exception)
+        {
+            // The link is gone either way.
+        }
+        if (lost) RaiseDisconnected();
+    }
+
+    // Tells the application the session has no link, unless one was attached again meanwhile.
+    internal void RaiseDisconnected()
+    {
+        lock (_gate)
+        {
+            if (_link is not null || _closed) return;
+        }
+        try { Disconnected?.Invoke(this, EventArgs.Empty); }
+        catch (Exception)
+        {
+            // A subscriber's failure must not stop the session from waiting for a resume.
+        }
+    }
+
+    private async Task ExpireAsync(CancellationTokenSource expiry)
+    {
+        try { await Task.Delay(_options.ResumeWindow, expiry.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { return; }
+        await CloseCoreAsync("The client did not come back.", notifyPeer: false, expiry).ConfigureAwait(false);
+    }
+
+    private async Task DispatchAsync()
+    {
+        // A request handler runs until its first await before the next message.
+        await foreach (JsonElement body in _dispatch.Reader.ReadAllAsync().ConfigureAwait(false))
+        {
+            Interlocked.Decrement(ref _queued);
+            // What was queued before a close, such as a revocation, never reaches the handlers; it is only drained.
+            if (IsClosed) continue;
+            try { Dispatch(body); }
+            catch (Exception)
+            {
+                // Handlers report their own failures; one message must not stop the rest.
+            }
+        }
+    }
+
+    private void Dispatch(JsonElement body)
+    {
+        if (body.ValueKind != JsonValueKind.Object
+            || !body.TryGetProperty("jsonrpc", out var version) || version.ValueKind != JsonValueKind.String || version.GetString() != "2.0")
+        {
+            Send(JsonRpc.Error(null, RemoteErrorCodes.InvalidRequest, "Not a JSON-RPC 2.0 object."));
+            return;
+        }
+
+        bool hasId = body.TryGetProperty("id", out var id);
+        if (body.TryGetProperty("method", out var methodElement))
+        {
+            if (methodElement.ValueKind != JsonValueKind.String)
+            {
+                if (hasId) Send(JsonRpc.Error(id, RemoteErrorCodes.InvalidRequest, "The method is not a string."));
+                return;
+            }
+            string method = methodElement.GetString()!;
+            JsonElement? parameters = body.TryGetProperty("params", out var p) ? p : null;
+            if (hasId)
+            {
+                if (id.ValueKind is not (JsonValueKind.Number or JsonValueKind.String))
+                {
+                    Send(JsonRpc.Error(null, RemoteErrorCodes.InvalidRequest, "The id is not a number or a string."));
+                    return;
+                }
+                _ = HandleRequestAsync(id, method, parameters);
+            }
+            else
+            {
+                HandleNotification(method, parameters);
+            }
+            return;
+        }
+
+        if (hasId && id.ValueKind == JsonValueKind.Number && id.TryGetInt64(out long responseId))
+        {
+            TaskCompletionSource<JsonElement>? completion;
+            lock (_gate) _pending.Remove(responseId, out completion);
+            if (completion is null) return;
+            if (body.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object)
+            {
+                RemoteRpcError? parsed = null;
+                try { parsed = error.Deserialize<RemoteRpcError>(RemoteJson.Options); }
+                catch (JsonException) { }
+                completion.TrySetException(parsed is null
+                    ? new RemoteRpcException(RemoteErrorCodes.InternalError, "The peer sent a malformed error.")
+                    : new RemoteRpcException(parsed.Code, parsed.Message, parsed.Data));
+            }
+            else if (body.TryGetProperty("result", out var result))
+            {
+                completion.TrySetResult(result);
+            }
+            else
+            {
+                completion.TrySetException(new RemoteRpcException(RemoteErrorCodes.InternalError, "The peer sent a response with neither result nor error."));
+            }
+        }
+    }
+
+    // A request can finish and dispose its source between the lookup and the cancel.
+    private static void Cancel(CancellationTokenSource? cancellation)
+    {
+        try { cancellation?.Cancel(); }
+        catch (Exception)
+        {
+            // Disposed meanwhile, or a callback threw; neither may stop the other cancellations.
+        }
+    }
+
+    private void HandleNotification(string method, JsonElement? parameters)
+    {
+        if (method == RemoteProtocol.CancelRequestMethod)
+        {
+            if (parameters is { ValueKind: JsonValueKind.Object } value && value.TryGetProperty("id", out var id))
+            {
+                CancellationTokenSource? cancellation;
+                lock (_gate) _incoming.TryGetValue(id.GetRawText(), out cancellation);
+                Cancel(cancellation);
+            }
+            return;
+        }
+        // Before initialize, the host does not know which features the client may use.
+        if (_isHost && !IsInitialized) return;
+        try { NotificationHandler?.Invoke(this, method, parameters); }
+        catch (Exception)
+        {
+            // A notification has no response to carry the failure; the handler logs its own errors.
+        }
+    }
+
+    private async Task HandleRequestAsync(JsonElement id, string method, JsonElement? parameters)
+    {
+        if (_isHost && method == RemoteProtocol.InitializeMethod)
+        {
+            Send(HandleInitialize(id, parameters));
+            return;
+        }
+        if (_isHost && !IsInitialized)
+        {
+            Send(JsonRpc.Error(id, RemoteErrorCodes.NotInitialized, "Call initialize first."));
+            return;
+        }
+        RemoteRequestHandler? handler = RequestHandler;
+        if (handler is null)
+        {
+            Send(JsonRpc.Error(id, RemoteErrorCodes.MethodNotFound, $"Unknown method: {method}"));
+            return;
+        }
+
+        string key = id.GetRawText();
+        using var cancellation = new CancellationTokenSource();
+        bool duplicate;
+        lock (_gate)
+        {
+            if (_closed) return;
+            duplicate = !_incoming.TryAdd(key, cancellation);
+        }
+        if (duplicate)
+        {
+            Send(JsonRpc.Error(id, RemoteErrorCodes.InvalidRequest, "A request with this id is still running."));
+            return;
+        }
+        JsonElement response;
+        try
+        {
+            JsonElement? result = await handler(this, method, parameters, cancellation.Token).ConfigureAwait(false);
+            response = JsonRpc.Result(id, result);
+        }
+        catch (RemoteRpcException ex)
+        {
+            response = JsonRpc.Error(id, ex.Code, ex.Message, ex.ErrorData);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            response = JsonRpc.Error(id, RemoteErrorCodes.RequestCancelled, "The request was cancelled.");
+        }
+        catch (Exception)
+        {
+            // Exception text can name local paths, so the peer gets only the code. The handler logs the details.
+            response = JsonRpc.Error(id, RemoteErrorCodes.InternalError, "The request failed.");
+        }
+        finally
+        {
+            lock (_gate)
+                if (_incoming.TryGetValue(key, out var current) && current == cancellation) _incoming.Remove(key);
+        }
+        // A result, or an error's message and data, can be too large to send; the caller then gets a small error.
+        if (RemoteJson.Utf8Length(response) > RemoteProtocol.MaxMessageBytes)
+            response = JsonRpc.Error(id, RemoteErrorCodes.InternalError, "The response is too large.");
+        Send(response);
+    }
+
+    private JsonElement HandleInitialize(JsonElement id, JsonElement? parameters)
+    {
+        if (IsInitialized)
+            return JsonRpc.Error(id, RemoteErrorCodes.InvalidRequest, "The session is already initialized.");
+        RemoteInitializeParams? request;
+        try { request = RemoteJson.FromElement<RemoteInitializeParams>(parameters); }
+        catch (JsonException) { request = null; }
+        if (request is null)
+            return JsonRpc.Error(id, RemoteErrorCodes.InvalidParams, "initialize needs RemoteInitializeParams.");
+        if (Initialize is not { } initialize)
+            return JsonRpc.Error(id, RemoteErrorCodes.InternalError, "The host cannot initialize sessions.");
+
+        try
+        {
+            return JsonRpc.Result(id, RemoteJson.ToElement(initialize(this, request)));
+        }
+        catch (RemoteRpcException ex)
+        {
+            return JsonRpc.Error(id, ex.Code, ex.Message, ex.ErrorData);
+        }
+    }
+
+    // Builds JSON-RPC 2.0 objects. A result is written even when it is null, which the specification requires.
+    private static class JsonRpc
+    {
+        internal static JsonElement Request(long id, string method, JsonElement? parameters) => Write(writer =>
+        {
+            writer.WriteNumber("id", id);
+            writer.WriteString("method", method);
+            if (parameters is { } value)
+            {
+                writer.WritePropertyName("params");
+                value.WriteTo(writer);
+            }
+        });
+
+        internal static JsonElement Notification(string method, JsonElement? parameters) => Write(writer =>
+        {
+            writer.WriteString("method", method);
+            if (parameters is { } value)
+            {
+                writer.WritePropertyName("params");
+                value.WriteTo(writer);
+            }
+        });
+
+        internal static JsonElement Result(JsonElement id, JsonElement? result) => Write(writer =>
+        {
+            writer.WritePropertyName("id");
+            id.WriteTo(writer);
+            writer.WritePropertyName("result");
+            if (result is { } value) value.WriteTo(writer);
+            else writer.WriteNullValue();
+        });
+
+        internal static JsonElement Error(JsonElement? id, int code, string message, JsonElement? data = null) => Write(writer =>
+        {
+            writer.WritePropertyName("id");
+            if (id is { } value) value.WriteTo(writer);
+            else writer.WriteNullValue();
+            writer.WriteStartObject("error");
+            writer.WriteNumber("code", code);
+            writer.WriteString("message", message);
+            if (data is { } extra)
+            {
+                writer.WritePropertyName("data");
+                extra.WriteTo(writer);
+            }
+            writer.WriteEndObject();
+        });
+
+        private static JsonElement Write(Action<Utf8JsonWriter> members)
+        {
+            var buffer = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                writer.WriteStartObject();
+                writer.WriteString("jsonrpc", "2.0");
+                members(writer);
+                writer.WriteEndObject();
+            }
+            using var document = JsonDocument.Parse(buffer.WrittenMemory);
+            return document.RootElement.Clone();
+        }
+    }
+}

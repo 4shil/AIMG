@@ -331,3 +331,337 @@ public sealed class AgentHostEndpoint : IAsyncDisposable
             catch
             {
                 await app.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+    }
+
+    public void StartInBackground()
+    {
+        _ = ObserveBackgroundStartAsync(StartAsync());
+    }
+
+    private async Task ObserveBackgroundStartAsync(Task startup)
+    {
+        try
+        {
+            await startup.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_startupCancellation.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            s_logger.LogError(
+                ex,
+                "The agent host endpoint failed to start; the live MCP endpoint is unavailable.");
+        }
+    }
+
+    // The installed server only watches the registry, so a package that adds or removes tools in
+    // this editor is announced to its clients by republishing the registration.
+    private void OnExtensionToolsChanged(object? sender, EventArgs e)
+    {
+        lock (_lifecycleLock)
+        {
+            _toolsVersion++;
+            try { _instanceRegistration?.UpdateTools(_toolsVersion); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                s_logger.LogWarning(ex, "Could not announce the changed MCP tools for discovery.");
+            }
+        }
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken = default)
+    {
+        Task stop;
+        lock (_lifecycleLock)
+        {
+            _stopRequested = true;
+            _endpointUri = null;
+            _instanceRegistration?.Dispose();
+            _instanceRegistration = null;
+            WebApplication? application = _application;
+            _application = null;
+            stop = _stopTask ??= StopCoreAsync(application);
+        }
+
+        _extensionTools.ToolsChanged -= OnExtensionToolsChanged;
+        _extensionTools.Dispose();
+        try
+        {
+            _startupCancellation.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        return cancellationToken.CanBeCanceled
+            ? stop.WaitAsync(cancellationToken)
+            : stop;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync().ConfigureAwait(false);
+        _startupCancellation.Dispose();
+    }
+
+    private async Task StopCoreAsync(WebApplication? app)
+    {
+        Task? startup;
+        lock (_lifecycleLock)
+            startup = _startupTask;
+
+        if (startup is not null)
+        {
+            try
+            {
+                await startup.WaitAsync(s_shutdownTimeout).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (_startupCancellation.IsCancellationRequested)
+            {
+            }
+            catch (TimeoutException)
+            {
+                s_logger.LogWarning(
+                    "Timed out waiting for the agent host startup path during shutdown.");
+            }
+            catch (Exception ex)
+            {
+                // StartAsync exposes the startup failure to its caller. Shutdown still has to
+                // continue and dispose any partially-created host.
+                s_logger.LogWarning(ex, "The agent host startup failed before shutdown completed.");
+            }
+        }
+
+        if (app is not null)
+            await StopAndDisposeWithTimeoutAsync(app).ConfigureAwait(false);
+    }
+
+    private WebApplication CreateApplication(int port)
+    {
+        WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        {
+            Args = [],
+            ApplicationName = typeof(AgentHostEndpoint).Assembly.FullName
+        });
+
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, port));
+        if (_createBoundListenSocket is { } createBoundListenSocket)
+            builder.Services.Configure<SocketTransportOptions>(options => options.CreateBoundListenSocket = createBoundListenSocket);
+
+        builder.Services
+            .AddSingleton(_editorService.AppServices.GetRequiredService<LibraryService>())
+            .AddSingleton(_editorService.AppServices.GetRequiredService<ObjectTemplateService>())
+            .AddSingleton<Beutl.AgentToolkit.Schema.SchemaGenerator>()
+            .AddSingleton(_projectService.Fonts)
+            .AddSingleton<Beutl.AgentToolkit.Sessions.IOpenProjectFonts>(new OpenProjectFonts(_projectService))
+            .AddSingleton(_editorService.AppServices.GetRequiredService<DecoderRegistry>())
+            .AddSingleton(_editorService.AppServices.GetRequiredService<GlobalConfiguration>())
+            .AddSingleton(_projectService)
+            .AddSingleton(_editorService)
+            .AddSingleton(InstanceRouter)
+            .AddSingleton(_editFollower)
+            .AddSingleton<IExtensionCapabilitySource>(_extensionTools)
+            .AddSingleton<EditorProjectSessionGateway>()
+            .AddSingleton<IProjectSessionGateway>(services => services.GetRequiredService<EditorProjectSessionGateway>())
+            .AddSingleton<CompositionPlanStore>()
+            .AddSingleton(_ => FeedbackClient.CreateDefault(traceId: _feedbackTraceId))
+            .AddScoped<AgentSessionManager>()
+            .AddScoped(services => new AgentOutputHost(_editorService, services.GetRequiredService<AgentSessionManager>()))
+            .AddScoped<IOutputOperationLeaseProvider>(services => services.GetRequiredService<AgentOutputHost>())
+            .AddScoped<IExportObserver>(services => services.GetRequiredService<AgentOutputHost>())
+            .AddAgentToolkitRendering()
+            .AddSingleton<ProxyTools.JobHistory>()
+            .AddSingleton<Beutl.AgentToolkit.Browser.IBrowserDriver>(new EditorBrowserDriver(_editorService));
+        if (Encoders is { } encoders)
+            builder.Services.AddSingleton(encoders);
+
+        JsonSerializerOptions toolSerializerOptions = ToolResultExtensions.CreateToolSerializerOptions();
+        builder.Services
+            .AddMcpServer()
+            .WithHttpTransport(options =>
+            {
+                options.Stateless = true;
+                options.ConfigureSessionOptions = (_, serverOptions, _) =>
+                {
+                    _extensionTools.AddTo(serverOptions);
+                    return Task.CompletedTask;
+                };
+            })
+            .WithRequestFilters(filters =>
+            {
+                // Fill in the name the MCP client gave at initialization, which the raw identity
+                // headers may lack, before any tool runs or forwards to another instance.
+                filters.AddCallToolFilter(next => async (context, cancellationToken) =>
+                {
+                    // The name comes from the peer, so it gets the same header hygiene as the raw
+                    // identity headers before it becomes part of a history origin.
+                    string? clientName = AgentHostPeerClient.SanitizeHeaderValue(context.Server.ClientInfo?.Name);
+                    if (clientName is not null
+                        && HistoryOriginScope.Current is { Kind: HistoryOriginKind.ExternalMcp, ClientName: null } origin)
+                    {
+                        using (HistoryOriginScope.Enter(
+                                   HistoryOrigin.ForExternalMcp(origin.ClientId, clientName)))
+                        {
+                            return await next(context, cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+
+                    return await next(context, cancellationToken).ConfigureAwait(false);
+                });
+                AgentHostInstanceRouter.AddFilters(filters);
+                AgentEditFollower.AddFilters(filters);
+                AgentHostSceneRouter.AddFilters(filters);
+                filters.AddCallToolFilter(next => (context, cancellationToken) =>
+                    _extensionTools.TryCreateRemovedToolResult(context, out var removed)
+                        ? ValueTask.FromResult(removed)
+                        : next(context, cancellationToken));
+                filters.AddFontRefreshFilter();
+                filters.AddToolkitCallToolErrorFilter();
+            })
+            .WithTools<AgentHostInstanceTools>(toolSerializerOptions)
+            .WithTools<AgentHostTools>(toolSerializerOptions)
+            .WithTools<AgentHostUiTools>(toolSerializerOptions)
+            .WithTools<AgentHostExtensionTools>(toolSerializerOptions)
+            .WithTools<AgentHostStoreTools>(toolSerializerOptions)
+            .WithTools<ProxyTools>(toolSerializerOptions)
+            .WithTools<Beutl.AgentToolkit.Browser.BrowserTools>(toolSerializerOptions)
+            .WithSharedAgentToolkitTools(toolSerializerOptions)
+            .WithAgentToolkitSkills();
+
+        WebApplication app = builder.Build();
+        app.Use(RequireToken);
+        app.MapGet("/agent-host/identity", (string? challenge) =>
+            AgentHostInstanceAuthentication.IsValidChallenge(challenge)
+                ? Results.Json(InstanceRouter.CreateIdentityProof(challenge!))
+                : Results.BadRequest());
+        app.MapGet("/agent-host", (CancellationToken cancellationToken) => InstanceRouter.GetInfoAsync(cancellationToken));
+        app.MapMcp("/mcp");
+        return app;
+    }
+
+    private static async Task StopAndDisposeWithTimeoutAsync(WebApplication app)
+    {
+        using var cts = new CancellationTokenSource(s_shutdownTimeout);
+
+        try
+        {
+            await StopAndDisposeAsync(app, cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (Exception ex)
+        {
+            s_logger.LogWarning(ex, "The agent host endpoint failed to stop cleanly.");
+        }
+    }
+
+    private static async Task StopAndDisposeAsync(WebApplication app, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await app.StopAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            await app.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private static bool IsPortUnavailable(Exception exception)
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is AddressInUseException)
+            {
+                return true;
+            }
+
+            if (current is SocketException { SocketErrorCode: SocketError.AddressAlreadyInUse or SocketError.AccessDenied })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // The token travels only in the standard Authorization header — never in
+    // the URL, where it would leak into client configs, logs, and history.
+    private async Task RequireToken(HttpContext context, RequestDelegate next)
+    {
+        const string scheme = "Bearer ";
+        string? authorization = context.Request.Headers.Authorization;
+
+        if (HttpMethods.IsGet(context.Request.Method) && context.Request.Path == "/agent-host/identity")
+        {
+            if (context.Request.Headers.TryGetValue(AgentHostInstanceRouter.InstanceHeader, out var expectedId)
+                && !string.Equals(expectedId, InstanceId, StringComparison.Ordinal))
+                context.Response.StatusCode = StatusCodes.Status409Conflict;
+            else
+                await next(context).ConfigureAwait(false);
+            return;
+        }
+
+        if (authorization is null
+            || !authorization.StartsWith(scheme, StringComparison.Ordinal)
+            || !(FixedTimeTokenEquals(authorization[scheme.Length..], Token)
+                 || InstanceRouter.IsForwardToken(authorization[scheme.Length..])))
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+
+        if (context.Request.Headers.TryGetValue(AgentHostInstanceRouter.InstanceHeader, out var instanceId)
+            && !string.Equals(instanceId, InstanceId, StringComparison.Ordinal))
+        {
+            context.Response.StatusCode = StatusCodes.Status409Conflict;
+            return;
+        }
+
+        if (Guid.TryParse(context.Request.Headers[AgentHostPeerClient.AgentThreadHeader].ToString(), out Guid threadId))
+        {
+            // The request's turn, not only its thread, so the stamp names the agent turn that made
+            // the edit. Agents that send only the thread header still count as that thread's actor.
+            await TurnHistory.RunRequestAsync(threadId, async () =>
+            {
+                using (HistoryOriginScope.Enter(
+                           HistoryOrigin.ForAgentTurn(threadId, AgentTurnHistoryTracker.RequestTurn?.Id)))
+                {
+                    await next(context).ConfigureAwait(false);
+                }
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        string? clientId = ReadOptionalHeader(context, AgentHostPeerClient.AgentClientIdHeader);
+        string? clientName = ReadOptionalHeader(context, AgentHostPeerClient.AgentClientNameHeader);
+        using (HistoryOriginScope.Enter(HistoryOrigin.ForExternalMcp(clientId, clientName)))
+        {
+            await next(context).ConfigureAwait(false);
+        }
+    }
+
+    private static string? ReadOptionalHeader(HttpContext context, string name)
+        => AgentHostPeerClient.SanitizeHeaderValue(context.Request.Headers[name].ToString());
+
+    // Constant-time compare: the token drives the editing surface even on loopback.
+    private static bool FixedTimeTokenEquals(string provided, string expected)
+    {
+        if (provided.Length != expected.Length)
+        {
+            return false;
+        }
+
+        return CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(provided),
+            Encoding.UTF8.GetBytes(expected));
+    }
+}

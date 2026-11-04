@@ -261,3 +261,266 @@ public abstract partial class ShaderLoopNode : GroupNode, IShaderPictureOwner
 
                         stepContext.Time = StepTime(node, context, step);
                         stepContext.LoopStep = step;
+                        current.Evaluate(stepContext);
+                        for (int i = 0; i < Math.Min(inputCount, outputCount); i++)
+                        {
+                            // A state nothing writes keeps its value.
+                            if (current.HasInputConnection(outputSlot, i)
+                                && current.GetItemValue(outputSlot, i) is { } next)
+                                states[i].PropagateFrom(next);
+                        }
+
+                        for (int i = 0; i < states.Length; i++)
+                        {
+                            // A state that reads the last one only through a picture records nothing of the iterations
+                            // before it. Recording it early would draw its pictures once more and let the first one,
+                            // not the last, decide what the result covers.
+                            if (ownGraphs && (i >= chained.Length || !chained[i])) continue;
+                            if (states[i].GetBoxed() is IShaderGraphValue value and not ShaderPictureValue)
+                                ordered.Add(value);
+                        }
+                    }
+
+                    for (int i = Math.Min(inputCount, outputCount); i < outputCount; i++)
+                    {
+                        if (current.GetItemValue(outputSlot, i) is { } last)
+                            ItemValues[i].PropagateFrom(last);
+                    }
+                }
+
+                // Recording state by state, in iteration order, keeps the depth of the call
+                // stack to one iteration; a long replay would otherwise overflow it.
+                for (int i = 0; i < Math.Min(inputCount, outputCount); i++)
+                {
+                    ItemValues[i].PropagateFrom(states[i].GetBoxed() is IShaderGraphValue value && ordered.Count > 0
+                        ? (IItemValue)new ItemValue<object?> { Value = value.After(ordered) }
+                        : states[i]);
+                }
+            }
+            finally
+            {
+                foreach (IItemValue state in states)
+                    state.Dispose();
+            }
+        }
+
+        private protected virtual MediaTime StepTime(ShaderLoopNode node, GraphCompositionContext context, ShaderLoopStep step)
+            => context.Time;
+    }
+}
+
+/// <summary>Records its contents the given number of times.</summary>
+public partial class ShaderRepeatNode : ShaderLoopNode
+{
+    public ShaderRepeatNode()
+    {
+        Count = AddInput<int>("Count", ShaderPortDisplays.Get("Count"));
+        Count.Property?.SetValue(1);
+        Error = AddTextMonitor("Error", NodePortDisplays.Error);
+    }
+
+    public InputPort<int> Count { get; }
+
+    private protected override int FixedPortCount => 2;
+
+    public partial class Resource
+    {
+        private protected override ShaderLoopStep[]? GetSteps(GraphCompositionContext context, out string? error)
+        {
+            int count = Math.Max(Count, 0);
+            if (IsTooMany(count))
+            {
+                error = TooManySteps(count);
+                return null;
+            }
+
+            error = null;
+            var steps = new ShaderLoopStep[count];
+            double time = (context.Time - RequireOriginal().Start).ToSeconds();
+            for (int i = 0; i < count; i++)
+                steps[i] = new(i, count, time, 0);
+            return steps;
+        }
+    }
+}
+
+/// <summary>Rebuilds a simulation from its start for the requested time, in fixed steps, so a seek gives the same picture as playing.</summary>
+public partial class ShaderReplayNode : ShaderLoopNode
+{
+    public ShaderReplayNode()
+    {
+        Time = AddInput<object?>("Time", NodePortDisplays.Time);
+        StepsPerSecond = AddInput<double>("StepsPerSecond", ShaderPortDisplays.Get("StepsPerSecond"));
+        StepsPerSecond.Property?.SetValue(60d);
+        ResetTime = AddInput<double>("ResetTime", ShaderPortDisplays.Get("ResetTime"));
+        Error = AddTextMonitor("Error", NodePortDisplays.Error);
+    }
+
+    /// <summary>The time to reach, in seconds. It takes a connection only: left alone, it is the time being rendered.</summary>
+    public InputPort<object?> Time { get; }
+
+    public InputPort<double> StepsPerSecond { get; }
+
+    public InputPort<double> ResetTime { get; }
+
+    private protected override int FixedPortCount => 4;
+
+    public partial class Resource
+    {
+        // Past this a TimeSpan runs out of range, well before any loop could finish.
+        private const double MaximumSeconds = 100_000_000;
+
+        private protected override ShaderLoopStep[]? GetSteps(GraphCompositionContext context, out string? error)
+        {
+            double target;
+            try
+            {
+                target = Time is IConvertible connected
+                    ? connected.ToDouble(CultureInfo.InvariantCulture)
+                    : (context.Time - RequireOriginal().Start).ToSeconds();
+            }
+            catch (Exception ex) when (ex is FormatException or InvalidCastException or OverflowException)
+            {
+                error = NodeGraphStrings.ShaderError_InvalidReplayTime;
+                return null;
+            }
+
+            if (!(StepsPerSecond > 0) || !double.IsFinite(StepsPerSecond) || !double.IsFinite(target) || !double.IsFinite(ResetTime)
+                || Math.Abs(target) > MaximumSeconds || Math.Abs(ResetTime) > MaximumSeconds || 1 / StepsPerSecond > MaximumSeconds)
+            {
+                error = NodeGraphStrings.ShaderError_InvalidReplayTime;
+                return null;
+            }
+
+            TimeSpan time = TimeSpan.FromSeconds(target);
+            TimeSpan step = TimeSpan.FromSeconds(1 / StepsPerSecond);
+            TimeSpan reset = TimeSpan.FromSeconds(ResetTime);
+            if (step.Ticks <= 0)
+            {
+                error = NodeGraphStrings.ShaderError_InvalidReplayTime;
+                return null;
+            }
+
+            long count = ShaderGraphBuilder.CountReplaySteps(time, step, reset, out _);
+            if (IsTooMany(count))
+            {
+                error = TooManySteps(count);
+                return null;
+            }
+
+            error = null;
+            var steps = new ShaderLoopStep[count];
+            foreach (ShaderTimeStep s in ShaderGraphBuilder.ReplaySteps(time, step, reset))
+                steps[s.Index] = new(s.Index, steps.Length, s.Time.TotalSeconds, s.Delta.TotalSeconds);
+            return steps;
+        }
+
+        // Inner animations read the time the step stands for, not the frame being rendered.
+        private protected override MediaTime StepTime(ShaderLoopNode node, GraphCompositionContext context, ShaderLoopStep step)
+            => node.Start + MediaTime.FromSeconds(step.Time);
+    }
+}
+
+/// <summary>Where a loop's state comes in. A new state also gets its way out, and keeps its value until that is connected.</summary>
+public partial class ShaderLoopInput : GroupInput
+{
+    public ShaderLoopInput()
+    {
+        Items.CollectionChanged += OnItemsChanged;
+    }
+
+    public override bool AddNodePort(INodePort port, [NotNullWhen(true)] out Connection? connection)
+    {
+        if (!base.AddNodePort(port, out connection)) return false;
+        if (this.FindHierarchicalParent<GraphGroup>()?.Output.Value is ShaderLoopOutput output
+            && Items[^1] is IOutputPort state)
+            ShaderLoopBoundary.AddPartner(output, state, typeof(GroupOutput.GroupOutputPort<>));
+        return true;
+    }
+
+    private void OnItemsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (e.Action == NotifyCollectionChangedAction.Remove && !HistoryReplay.IsActive
+            && this.FindHierarchicalParent<GraphGroup>() is { Output.Value: ShaderLoopOutput output } group)
+            ShaderLoopBoundary.RemovePartner(group, output, Items.Count, e.OldStartingIndex);
+    }
+}
+
+/// <summary>Where a loop's state goes out, to the next iteration and finally to the loop's outputs.</summary>
+public partial class ShaderLoopOutput : GroupOutput
+{
+    public ShaderLoopOutput()
+    {
+        Items.CollectionChanged += OnItemsChanged;
+    }
+
+    public override bool AddNodePort(INodePort port, [NotNullWhen(true)] out Connection? connection)
+    {
+        if (!base.AddNodePort(port, out connection)) return false;
+        if (this.FindHierarchicalParent<GraphGroup>()?.Input.Value is ShaderLoopInput input
+            && Items[^1] is IInputPort next)
+            ShaderLoopBoundary.AddPartner(input, next, typeof(GroupInput.GroupInputPort<>));
+        return true;
+    }
+
+    private void OnItemsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (e.Action == NotifyCollectionChangedAction.Remove && !HistoryReplay.IsActive
+            && this.FindHierarchicalParent<GraphGroup>() is { Input.Value: ShaderLoopInput input } group)
+            ShaderLoopBoundary.RemovePartner(group, input, Items.Count, e.OldStartingIndex);
+    }
+}
+
+internal static class ShaderLoopBoundary
+{
+    // Adds to one boundary node the port that pairs with source on the other: the state a way out writes, or the way out
+    // of a state.
+    public static void AddPartner(GraphNode partner, INodeMember source, Type openPortType)
+    {
+        var port = (INodeMember)Activator.CreateInstance(openPortType.MakeGenericType(source.AssociatedType!))!;
+        port.Name.Value = source.Name.Value;
+        port.Display.Value = source.Display.Value;
+        partner.Items.Add(port);
+    }
+
+    // The partner holds one more port than the node that lost one, unless it is the partner following.
+    public static void RemovePartner(GraphGroup group, GraphNode partner, int remaining, int index)
+    {
+        if (partner.Items.Count != remaining + 1 || index >= partner.Items.Count) return;
+        INodeMember port = partner.Items[index];
+        group.DisconnectPort(port);
+        partner.Items.Remove(port);
+    }
+}
+
+/// <summary>The iteration being evaluated: its number and, in a replay, the time it stands for.</summary>
+public partial class ShaderLoopInfoNode : GraphNode
+{
+    public ShaderLoopInfoNode()
+    {
+        Index = AddOutput<int>("Index", ShaderPortDisplays.Get("Index"));
+        Count = AddOutput<int>("Count", ShaderPortDisplays.Get("Count"));
+        Time = AddOutput<float>("Time", NodePortDisplays.Time);
+        Delta = AddOutput<float>("Delta", ShaderPortDisplays.Get("Delta"));
+    }
+
+    public OutputPort<int> Index { get; }
+
+    public OutputPort<int> Count { get; }
+
+    public OutputPort<float> Time { get; }
+
+    public OutputPort<float> Delta { get; }
+
+    public partial class Resource
+    {
+        public override void Update(GraphCompositionContext context)
+        {
+            ShaderLoopStep step = context.LoopStep ?? default;
+            Index = step.Index;
+            Count = step.Count;
+            Time = (float)step.Time;
+            Delta = (float)step.Delta;
+        }
+    }
+}
