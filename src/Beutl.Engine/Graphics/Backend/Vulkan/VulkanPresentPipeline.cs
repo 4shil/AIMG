@@ -318,3 +318,324 @@ internal sealed unsafe class VulkanPresentPipeline : IDisposable
         {
             SrcSubpass = Vk.SubpassExternal,
             DstSubpass = 0,
+            SrcStageMask = PipelineStageFlags.ColorAttachmentOutputBit,
+            SrcAccessMask = 0,
+            DstStageMask = PipelineStageFlags.ColorAttachmentOutputBit,
+            DstAccessMask = AccessFlags.ColorAttachmentWriteBit
+        };
+
+        var renderPassInfo = new RenderPassCreateInfo
+        {
+            SType = StructureType.RenderPassCreateInfo,
+            AttachmentCount = 1,
+            PAttachments = &colorAttachment,
+            SubpassCount = 1,
+            PSubpasses = &subpass,
+            DependencyCount = 1,
+            PDependencies = &dependency
+        };
+
+        RenderPass renderPass;
+        var result = _vk.CreateRenderPass(_device, &renderPassInfo, null, &renderPass);
+        if (result != Result.Success)
+            throw new InvalidOperationException($"Failed to create render pass: {result}");
+
+        _renderPass = renderPass;
+    }
+
+    private void CreateDescriptorSetLayout()
+    {
+        var bindings = stackalloc DescriptorSetLayoutBinding[2];
+        for (uint i = 0; i < 2; i++)
+        {
+            bindings[i] = new DescriptorSetLayoutBinding
+            {
+                Binding = i == 0 ? SourceBinding : OverlayBinding,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                DescriptorCount = 1,
+                StageFlags = ShaderStageFlags.FragmentBit
+            };
+        }
+
+        var layoutInfo = new DescriptorSetLayoutCreateInfo
+        {
+            SType = StructureType.DescriptorSetLayoutCreateInfo,
+            BindingCount = 2,
+            PBindings = bindings
+        };
+
+        DescriptorSetLayout layout;
+        var result = _vk.CreateDescriptorSetLayout(_device, &layoutInfo, null, &layout);
+        if (result != Result.Success)
+            throw new InvalidOperationException($"Failed to create descriptor set layout: {result}");
+
+        _descriptorSetLayout = layout;
+    }
+
+    private void CreatePipelineLayout()
+    {
+        var pushConstantRange = new PushConstantRange
+        {
+            StageFlags = ShaderStageFlags.FragmentBit,
+            Offset = 0,
+            Size = (uint)sizeof(PresentPushConstants)
+        };
+
+        fixed (DescriptorSetLayout* pLayout = &_descriptorSetLayout)
+        {
+            var layoutInfo = new PipelineLayoutCreateInfo
+            {
+                SType = StructureType.PipelineLayoutCreateInfo,
+                SetLayoutCount = 1,
+                PSetLayouts = pLayout,
+                PushConstantRangeCount = 1,
+                PPushConstantRanges = &pushConstantRange
+            };
+
+            PipelineLayout pipelineLayout;
+            var result = _vk.CreatePipelineLayout(_device, &layoutInfo, null, &pipelineLayout);
+            if (result != Result.Success)
+                throw new InvalidOperationException($"Failed to create pipeline layout: {result}");
+
+            _pipelineLayout = pipelineLayout;
+        }
+    }
+
+    private void CreatePipeline()
+    {
+        using var compiler = new VulkanShaderCompiler();
+        var vertSpirv = compiler.CompileToSpirv(VertexShaderSource, ShaderStage.Vertex);
+        var fragSpirv = compiler.CompileToSpirv(FragmentShaderSource, ShaderStage.Fragment);
+
+        ShaderModule vertModule = default;
+        ShaderModule fragModule = default;
+        try
+        {
+            vertModule = VulkanPipeline3D.CreateShaderModule(_vk, _device, vertSpirv);
+            fragModule = VulkanPipeline3D.CreateShaderModule(_vk, _device, fragSpirv);
+
+            fixed (byte* entryPoint = "main\0"u8)
+            {
+                var shaderStages = stackalloc PipelineShaderStageCreateInfo[2];
+                shaderStages[0] = new PipelineShaderStageCreateInfo
+                {
+                    SType = StructureType.PipelineShaderStageCreateInfo,
+                    Stage = ShaderStageFlags.VertexBit,
+                    Module = vertModule,
+                    PName = entryPoint
+                };
+                shaderStages[1] = new PipelineShaderStageCreateInfo
+                {
+                    SType = StructureType.PipelineShaderStageCreateInfo,
+                    Stage = ShaderStageFlags.FragmentBit,
+                    Module = fragModule,
+                    PName = entryPoint
+                };
+
+                var vertexInputInfo = new PipelineVertexInputStateCreateInfo
+                {
+                    SType = StructureType.PipelineVertexInputStateCreateInfo
+                };
+
+                var inputAssembly = new PipelineInputAssemblyStateCreateInfo
+                {
+                    SType = StructureType.PipelineInputAssemblyStateCreateInfo,
+                    Topology = Silk.NET.Vulkan.PrimitiveTopology.TriangleList
+                };
+
+                var viewportState = new PipelineViewportStateCreateInfo
+                {
+                    SType = StructureType.PipelineViewportStateCreateInfo,
+                    ViewportCount = 1,
+                    ScissorCount = 1
+                };
+
+                var rasterizer = new PipelineRasterizationStateCreateInfo
+                {
+                    SType = StructureType.PipelineRasterizationStateCreateInfo,
+                    PolygonMode = PolygonMode.Fill,
+                    LineWidth = 1.0f,
+                    CullMode = CullModeFlags.None,
+                    FrontFace = VkFrontFace.CounterClockwise
+                };
+
+                var multisampling = new PipelineMultisampleStateCreateInfo
+                {
+                    SType = StructureType.PipelineMultisampleStateCreateInfo,
+                    RasterizationSamples = SampleCountFlags.Count1Bit
+                };
+
+                var colorBlendAttachment = new PipelineColorBlendAttachmentState
+                {
+                    ColorWriteMask = ColorComponentFlags.RBit | ColorComponentFlags.GBit |
+                                     ColorComponentFlags.BBit | ColorComponentFlags.ABit,
+                    BlendEnable = Vk.False
+                };
+
+                var colorBlending = new PipelineColorBlendStateCreateInfo
+                {
+                    SType = StructureType.PipelineColorBlendStateCreateInfo,
+                    AttachmentCount = 1,
+                    PAttachments = &colorBlendAttachment
+                };
+
+                var dynamicStates = stackalloc DynamicState[] { DynamicState.Viewport, DynamicState.Scissor };
+                var dynamicState = new PipelineDynamicStateCreateInfo
+                {
+                    SType = StructureType.PipelineDynamicStateCreateInfo,
+                    DynamicStateCount = 2,
+                    PDynamicStates = dynamicStates
+                };
+
+                var pipelineInfo = new GraphicsPipelineCreateInfo
+                {
+                    SType = StructureType.GraphicsPipelineCreateInfo,
+                    StageCount = 2,
+                    PStages = shaderStages,
+                    PVertexInputState = &vertexInputInfo,
+                    PInputAssemblyState = &inputAssembly,
+                    PViewportState = &viewportState,
+                    PRasterizationState = &rasterizer,
+                    PMultisampleState = &multisampling,
+                    PColorBlendState = &colorBlending,
+                    PDynamicState = &dynamicState,
+                    Layout = _pipelineLayout,
+                    RenderPass = _renderPass,
+                    Subpass = 0
+                };
+
+                Pipeline pipeline;
+                var result = _vk.CreateGraphicsPipelines(_device, default, 1, &pipelineInfo, null, &pipeline);
+                if (result != Result.Success)
+                    throw new InvalidOperationException($"Failed to create graphics pipeline: {result}");
+
+                _pipeline = pipeline;
+            }
+        }
+        finally
+        {
+            if (fragModule.Handle != 0)
+                _vk.DestroyShaderModule(_device, fragModule, null);
+            if (vertModule.Handle != 0)
+                _vk.DestroyShaderModule(_device, vertModule, null);
+        }
+
+        s_logger.LogDebug("Created present pipeline with tone mapping shaders");
+    }
+
+    private void CreateSampler()
+    {
+        var samplerInfo = new SamplerCreateInfo
+        {
+            SType = StructureType.SamplerCreateInfo,
+            MagFilter = Filter.Linear,
+            MinFilter = Filter.Linear,
+            AddressModeU = VkSamplerAddressMode.ClampToEdge,
+            AddressModeV = VkSamplerAddressMode.ClampToEdge,
+            AddressModeW = VkSamplerAddressMode.ClampToEdge,
+            MipmapMode = SamplerMipmapMode.Linear,
+            MaxLod = 1.0f
+        };
+
+        Silk.NET.Vulkan.Sampler sampler;
+        var result = _vk.CreateSampler(_device, &samplerInfo, null, &sampler);
+        if (result != Result.Success)
+            throw new InvalidOperationException($"Failed to create sampler: {result}");
+
+        _sampler = sampler;
+    }
+
+    private void CreateDescriptorPool()
+    {
+        // Two images, the frame and the overlay, for each set.
+        var poolSize = new VkDescriptorPoolSize
+        {
+            Type = VkDescriptorType.CombinedImageSampler,
+            DescriptorCount = 8
+        };
+
+        var poolInfo = new DescriptorPoolCreateInfo
+        {
+            SType = StructureType.DescriptorPoolCreateInfo,
+            PoolSizeCount = 1,
+            PPoolSizes = &poolSize,
+            MaxSets = 4,
+            Flags = DescriptorPoolCreateFlags.FreeDescriptorSetBit
+        };
+
+        DescriptorPool pool;
+        var result = _vk.CreateDescriptorPool(_device, &poolInfo, null, &pool);
+        if (result != Result.Success)
+            throw new InvalidOperationException($"Failed to create descriptor pool: {result}");
+
+        _descriptorPool = pool;
+    }
+
+    private void CreateFramebuffers(ImageView[] swapchainImageViews, Extent2D extent)
+    {
+        _framebuffers = new Framebuffer[swapchainImageViews.Length];
+
+        for (int i = 0; i < swapchainImageViews.Length; i++)
+        {
+            var attachment = swapchainImageViews[i];
+
+            var framebufferInfo = new FramebufferCreateInfo
+            {
+                SType = StructureType.FramebufferCreateInfo,
+                RenderPass = _renderPass,
+                AttachmentCount = 1,
+                PAttachments = &attachment,
+                Width = extent.Width,
+                Height = extent.Height,
+                Layers = 1
+            };
+
+            Framebuffer framebuffer;
+            var result = _vk.CreateFramebuffer(_device, &framebufferInfo, null, &framebuffer);
+            if (result != Result.Success)
+                throw new InvalidOperationException($"Failed to create framebuffer: {result}");
+
+            _framebuffers[i] = framebuffer;
+        }
+    }
+
+    private void DestroyFramebuffers()
+    {
+        foreach (var fb in _framebuffers)
+        {
+            if (fb.Handle != 0)
+                _vk.DestroyFramebuffer(_device, fb, null);
+        }
+
+        _framebuffers = [];
+    }
+
+    /// <remarks>Also releases a partially built pipeline, whose later handles are still unset.</remarks>
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+
+        DestroyFramebuffers();
+
+        if (_sampler.Handle != 0)
+            _vk.DestroySampler(_device, _sampler, null);
+
+        if (_descriptorPool.Handle != 0)
+            _vk.DestroyDescriptorPool(_device, _descriptorPool, null);
+
+        if (_pipeline.Handle != 0)
+            _vk.DestroyPipeline(_device, _pipeline, null);
+
+        if (_pipelineLayout.Handle != 0)
+            _vk.DestroyPipelineLayout(_device, _pipelineLayout, null);
+
+        if (_descriptorSetLayout.Handle != 0)
+            _vk.DestroyDescriptorSetLayout(_device, _descriptorSetLayout, null);
+
+        if (_renderPass.Handle != 0)
+            _vk.DestroyRenderPass(_device, _renderPass, null);
+    }
+}

@@ -266,3 +266,272 @@ internal sealed unsafe partial class VulkanContext
             vertexShaderSpirv,
             fragmentShaderSpirv,
             vulkanVertexInput,
+            vulkanBindings,
+            specializationConstants,
+            VulkanPipelineFixedFunctionState.From(pipelineOptions));
+    }
+
+    /// <summary>
+    /// Rejects a 64-bit specialization constant this device cannot specialize with.
+    /// </summary>
+    /// <remarks>
+    /// Reported here rather than left to <c>vkCreateGraphicsPipelines</c>, whose failure names neither the
+    /// constant nor the missing feature.
+    /// </remarks>
+    private void ValidateSpecializationConstantPrecision(
+        ImmutableArray<SpecializationConstant> constants,
+        string parameterName)
+    {
+        foreach (SpecializationConstant constant in constants)
+        {
+            if (constant.RequiresShaderInt64 && !SupportsShaderInt64)
+            {
+                throw new ArgumentException(
+                    $"Specialization constant {constant.ConstantId} is a 64-bit integer, which this Vulkan "
+                    + "device does not support (shaderInt64).",
+                    parameterName);
+            }
+
+            if (constant.RequiresShaderFloat64 && !SupportsShaderFloat64)
+            {
+                throw new ArgumentException(
+                    $"Specialization constant {constant.ConstantId} is a 64-bit float, which this Vulkan "
+                    + "device does not support (shaderFloat64).",
+                    parameterName);
+            }
+        }
+    }
+
+    public IDescriptorSet CreateDescriptorSet(IPipeline3D pipeline, DescriptorPoolSize[] poolSizes)
+    {
+        var vulkanPipeline = RequireOwned<VulkanPipeline3D>(pipeline, nameof(pipeline));
+        var vulkanPoolSizes = poolSizes
+            .Select(VulkanFlagConverter.ToVulkan)
+            .ToArray();
+        return new VulkanDescriptorSet(
+            this,
+            vulkanPipeline.DescriptorSetLayoutHandle,
+            vulkanPipeline.DescriptorBindings,
+            vulkanPoolSizes);
+    }
+
+    public ISampler CreateSampler(
+        SamplerFilter minFilter = SamplerFilter.Linear,
+        SamplerFilter magFilter = SamplerFilter.Linear,
+        SamplerAddressMode addressModeU = SamplerAddressMode.ClampToEdge,
+        SamplerAddressMode addressModeV = SamplerAddressMode.ClampToEdge)
+    {
+        return new VulkanSampler(this, minFilter, magFilter, addressModeU, addressModeV);
+    }
+
+    /// <summary>
+    /// Finds a suitable memory type for the given requirements.
+    /// </summary>
+    public uint FindMemoryType(uint typeFilter, MemoryPropertyFlags properties)
+        => VulkanPhysicalDeviceQueries.FindMemoryType(Vk, PhysicalDevice, typeFilter, properties);
+
+    /// <summary>
+    /// Creates the image behind a texture: 2D and one mip level unless stated otherwise, optimal tiling and
+    /// exclusive sharing, starting in <see cref="ImageLayout.Undefined"/>.
+    /// </summary>
+    /// <param name="resourceName">
+    /// Names the image in the thrown message, e.g. <c>"cube map image"</c>.
+    /// </param>
+    internal unsafe Image CreateTextureImage(
+        TextureFormat format,
+        int width,
+        int height,
+        uint arrayLayers,
+        ImageUsageFlags usage,
+        ImageCreateFlags flags,
+        void* pNext,
+        string resourceName,
+        ImageType imageType = ImageType.Type2D,
+        uint depth = 1,
+        uint mipLevels = 1,
+        SampleCountFlags samples = SampleCountFlags.Count1Bit)
+    {
+        var imageInfo = new ImageCreateInfo
+        {
+            SType = StructureType.ImageCreateInfo,
+            PNext = pNext,
+            Flags = flags,
+            ImageType = imageType,
+            Format = format.ToVulkanFormat(),
+            Extent = new Extent3D((uint)width, (uint)height, depth),
+            MipLevels = mipLevels,
+            ArrayLayers = arrayLayers,
+            Samples = samples,
+            Tiling = ImageTiling.Optimal,
+            Usage = usage,
+            SharingMode = SharingMode.Exclusive,
+            InitialLayout = ImageLayout.Undefined
+        };
+
+        Image image;
+        Result result = Vk.CreateImage(Device, &imageInfo, null, &image);
+        if (result != Result.Success)
+        {
+            throw new InvalidOperationException($"Failed to create Vulkan {resourceName}: {result}");
+        }
+
+        return image;
+    }
+
+    /// <summary>
+    /// Allocates memory sized for <paramref name="image"/> and binds it, preferring device-local memory.
+    /// On failure the image is destroyed, so the caller never has to unwind a partial binding.
+    /// </summary>
+    /// <param name="resourceName">
+    /// Names the image in the thrown message, e.g. <c>"cube map image"</c>.
+    /// </param>
+    internal unsafe DeviceMemory AllocateAndBindImageMemory(
+        Image image,
+        string resourceName,
+        out ulong allocationSize)
+    {
+        var vk = Vk;
+        var device = Device;
+
+        MemoryRequirements memReqs;
+        vk.GetImageMemoryRequirements(device, image, &memReqs);
+        allocationSize = memReqs.Size;
+
+        uint memoryTypeIndex;
+        try
+        {
+            PhysicalDeviceMemoryProperties memProps;
+            vk.GetPhysicalDeviceMemoryProperties(PhysicalDevice, &memProps);
+            memoryTypeIndex = VulkanPhysicalDeviceQueries.FindImageMemoryType(in memProps, memReqs);
+        }
+        catch
+        {
+            vk.DestroyImage(device, image, null);
+            throw;
+        }
+
+        var allocInfo = new MemoryAllocateInfo
+        {
+            SType = StructureType.MemoryAllocateInfo,
+            AllocationSize = memReqs.Size,
+            MemoryTypeIndex = memoryTypeIndex
+        };
+
+        DeviceMemory memory;
+        Result result = vk.AllocateMemory(device, &allocInfo, null, &memory);
+        if (result != Result.Success)
+        {
+            vk.DestroyImage(device, image, null);
+            throw new InvalidOperationException($"Failed to allocate Vulkan {resourceName} memory: {result}");
+        }
+
+        result = vk.BindImageMemory(device, image, memory, 0);
+        if (result != Result.Success)
+        {
+            vk.DestroyImage(device, image, null);
+            vk.FreeMemory(device, memory, null);
+            throw new InvalidOperationException($"Failed to bind {resourceName} memory: {result}");
+        }
+
+        return memory;
+    }
+
+    /// <summary>
+    /// Creates a view of exactly one array layer as a plain 2D image - the whole of a single-layer
+    /// texture, and the shape a framebuffer attachment needs onto an array slice or a cube face.
+    /// </summary>
+    internal Result TryCreateSingleLayerView(
+        Image image,
+        TextureFormat format,
+        uint arrayLayer,
+        out ImageView view)
+        => TryCreateImageView(image, format, ImageViewType.Type2D, arrayLayer, 1, out view);
+
+    /// <summary>
+    /// Creates a view of <paramref name="layerCount"/> array layers of <paramref name="image"/>, starting at
+    /// <paramref name="baseArrayLayer"/>; by default its first mip level and every aspect of its format.
+    /// </summary>
+    /// <remarks>
+    /// Returns the result instead of throwing because every caller has its own partially built views to
+    /// release before it can report the failure.
+    /// </remarks>
+    internal unsafe Result TryCreateImageView(
+        Image image,
+        TextureFormat format,
+        ImageViewType viewType,
+        uint baseArrayLayer,
+        uint layerCount,
+        out ImageView view,
+        uint baseMipLevel = 0,
+        uint levelCount = 1,
+        ImageAspectFlags? aspectMask = null)
+    {
+        var viewInfo = new ImageViewCreateInfo
+        {
+            SType = StructureType.ImageViewCreateInfo,
+            Image = image,
+            ViewType = viewType,
+            Format = format.ToVulkanFormat(),
+            SubresourceRange = new ImageSubresourceRange
+            {
+                AspectMask = aspectMask ?? format.GetAspectMask(),
+                BaseMipLevel = baseMipLevel,
+                LevelCount = levelCount,
+                BaseArrayLayer = baseArrayLayer,
+                LayerCount = layerCount
+            }
+        };
+
+        ImageView created;
+        Result result = Vk.CreateImageView(Device, &viewInfo, null, &created);
+        view = created;
+        return result;
+    }
+
+    /// <summary>
+    /// Stages <paramref name="data"/> and records its copy into one array layer of the destination.
+    /// </summary>
+    /// <remarks>
+    /// The caller owns the transitions: the layer must be in <see cref="ImageLayout.TransferDstOptimal"/>
+    /// when the recorded batch runs.
+    /// </remarks>
+    internal unsafe void UploadToImageLayer(
+        ReadOnlySpan<byte> data,
+        Image destinationImage,
+        ImageAspectFlags aspectMask,
+        uint destinationArrayLayer,
+        uint width,
+        uint height)
+    {
+        using var stagingBuffer = new VulkanBuffer(
+            this,
+            (ulong)data.Length,
+            BufferUsage.TransferSource,
+            MemoryProperty.HostVisible | MemoryProperty.HostCoherent);
+
+        stagingBuffer.Upload(data);
+
+        RecordCommands(cmd =>
+        {
+            var region = new BufferImageCopy
+            {
+                BufferOffset = 0,
+                BufferRowLength = 0,
+                BufferImageHeight = 0,
+                ImageSubresource = new ImageSubresourceLayers
+                {
+                    AspectMask = aspectMask,
+                    MipLevel = 0,
+                    BaseArrayLayer = destinationArrayLayer,
+                    LayerCount = 1
+                },
+                ImageOffset = new Offset3D(0, 0, 0),
+                ImageExtent = new Extent3D(width, height, 1)
+            };
+
+            // ReSharper disable once AccessToDisposedClosure
+            Vk.CmdCopyBufferToImage(
+                cmd, stagingBuffer.Handle, destinationImage, ImageLayout.TransferDstOptimal, 1, &region);
+        });
+    }
+}

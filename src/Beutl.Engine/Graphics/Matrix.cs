@@ -308,3 +308,314 @@ public readonly struct Matrix(
             );
 
             var vector = new Vector3(p.X, p.Y, 1);
+            var transformedVector = Vector3.Transform(vector, m44);
+            float z = 1 / transformedVector.Z;
+
+            transformedResult = new Point(transformedVector.X * z, transformedVector.Y * z);
+        }
+        else
+        {
+            return new Point(
+                (p.X * M11) + (p.Y * M21) + M31,
+                (p.X * M12) + (p.Y * M22) + M32);
+        }
+
+        return transformedResult;
+    }
+
+    /// <summary>
+    /// Returns a boolean indicating whether the matrix is equal to the other given matrix.
+    /// </summary>
+    /// <param name="other">The other matrix to test equality against.</param>
+    /// <returns>True if this matrix is equal to other; False otherwise.</returns>
+    public bool Equals(Matrix other)
+    {
+        return M11 == other.M11 &&
+               M12 == other.M12 &&
+               M13 == other.M13 &&
+               M21 == other.M21 &&
+               M22 == other.M22 &&
+               M23 == other.M23 &&
+               M31 == other.M31 &&
+               M32 == other.M32 &&
+               M33 == other.M33;
+    }
+
+    /// <summary>
+    /// Returns a boolean indicating whether the given Object is equal to this matrix instance.
+    /// </summary>
+    /// <param name="obj">The Object to compare against.</param>
+    /// <returns>True if the Object is equal to this matrix; False otherwise.</returns>
+    public override bool Equals(object? obj)
+    {
+        return obj is Matrix other && Equals(other);
+    }
+
+    /// <summary>
+    /// Returns the hash code for this instance.
+    /// </summary>
+    /// <returns>The hash code.</returns>
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(M11);
+        hash.Add(M12);
+        hash.Add(M13);
+        hash.Add(M21);
+        hash.Add(M22);
+        hash.Add(M23);
+        hash.Add(M31);
+        hash.Add(M32);
+        hash.Add(M33);
+        return hash.ToHashCode();
+    }
+
+    /// <summary>
+    ///  Determines if the current matrix contains perspective (non-affine) transforms (true) or only (affine) transforms that could be mapped into an 2x3 matrix (false).
+    /// </summary>
+    public bool ContainsPerspective()
+    {
+        return M13 != 0 || M23 != 0 || M33 != 1;
+    }
+
+    internal bool IsFinite()
+        => float.IsFinite(M11) && float.IsFinite(M12) && float.IsFinite(M13)
+            && float.IsFinite(M21) && float.IsFinite(M22) && float.IsFinite(M23)
+            && float.IsFinite(M31) && float.IsFinite(M32) && float.IsFinite(M33);
+
+    /// <summary>
+    ///  Returns the homogeneous divisor <paramref name="p"/> is divided by when it is transformed by this
+    ///  matrix. It is affine in <paramref name="p"/>, so its extrema over a rectangle are at the corners.
+    ///  A point whose divisor is zero lies on the camera plane and has no finite image.
+    /// </summary>
+    public float GetTransformDivisor(Point p) => (p.X * M13) + (p.Y * M23) + M33;
+
+    /// <summary>
+    /// Returns a String representing this matrix instance.
+    /// </summary>
+    /// <returns>The string representation.</returns>
+    public override string ToString()
+    {
+        if (ContainsPerspective())
+        {
+            return FormattableString.Invariant($"matrix({M11}, {M12}, {M13}, {M21}, {M22}, {M23}, {M31}, {M32}, {M33})");
+        }
+        else
+        {
+            return FormattableString.Invariant($"matrix({M11}, {M12}, {M21}, {M22}, {M31}, {M32})");
+        }
+    }
+
+    /// <summary>
+    /// Attempts to invert the Matrix.
+    /// </summary>
+    /// <returns><see langword="false"/> when the matrix is not invertible.</returns>
+    public bool TryInvert(out Matrix inverted)
+    {
+        float d = GetDeterminant();
+
+        if (MathUtilities.IsZero(d))
+        {
+            inverted = default;
+
+            return false;
+        }
+
+        float invdet = 1 / d;
+
+        inverted = new Matrix(
+            (M22 * M33 - M32 * M23) * invdet,
+            (M13 * M32 - M12 * M33) * invdet,
+            (M12 * M23 - M13 * M22) * invdet,
+            (M23 * M31 - M21 * M33) * invdet,
+            (M11 * M33 - M13 * M31) * invdet,
+            (M21 * M13 - M11 * M23) * invdet,
+            (M21 * M32 - M31 * M22) * invdet,
+            (M31 * M12 - M11 * M32) * invdet,
+            (M11 * M22 - M21 * M12) * invdet);
+
+        return true;
+    }
+
+    /// <summary>
+    /// Inverts the Matrix.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">Matrix is not invertible.</exception>
+    /// <returns>The inverted matrix.</returns>
+    public Matrix Invert()
+    {
+        if (!TryInvert(out Matrix inverted))
+        {
+            throw new InvalidOperationException("Transform is not invertible.");
+        }
+
+        return inverted;
+    }
+
+    /// <summary>
+    /// Parses a <see cref="Matrix"/> string.
+    /// </summary>
+    /// <param name="s">The string.</param>
+    /// <param name="result">The <see cref="Matrix"/>.</param>
+    /// <returns>The status of the operation.</returns>
+    public static bool TryParse(string s, out Matrix result)
+    {
+        return TryParse(s.AsSpan(), out result);
+    }
+
+    /// <summary>
+    /// Parses a <see cref="Matrix"/> string.
+    /// </summary>
+    /// <param name="s">The string.</param>
+    /// <param name="result">The <see cref="Matrix"/>.</param>
+    /// <returns>The status of the operation.</returns>
+    public static bool TryParse(ReadOnlySpan<char> s, out Matrix result)
+    {
+        try
+        {
+            result = Parse(s);
+            return true;
+        }
+        catch
+        {
+            result = default;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Parses a <see cref="Matrix"/> string.
+    /// </summary>
+    /// <param name="s">Six or nine comma-delimited float values (m11, m12, m21, m22, offsetX, offsetY[, persX, persY, persZ]) that describe the new <see cref="Matrix"/></param>
+    /// <returns>The <see cref="Matrix"/>.</returns>
+    public static Matrix Parse(string s)
+    {
+        return Parse(s.AsSpan());
+    }
+
+    /// <summary>
+    /// Parses a <see cref="Matrix"/> string.
+    /// </summary>
+    /// <param name="s">Six or nine comma-delimited float values (m11, m12, m21, m22, offsetX, offsetY[, persX, persY, persZ]) that describe the new <see cref="Matrix"/></param>
+    /// <returns>The <see cref="Matrix"/>.</returns>
+    public static Matrix Parse(ReadOnlySpan<char> s)
+    {
+        return TransformParser.ParseMatrix(s);
+    }
+
+    static Matrix IParsable<Matrix>.Parse(string s, IFormatProvider? provider)
+    {
+        return Parse(s);
+    }
+
+    static bool IParsable<Matrix>.TryParse([NotNullWhen(true)] string? s, IFormatProvider? provider, [MaybeNullWhen(false)] out Matrix result)
+    {
+        result = default;
+        return s != null && TryParse(s, out result);
+    }
+
+    static Matrix ISpanParsable<Matrix>.Parse(ReadOnlySpan<char> s, IFormatProvider? provider)
+    {
+        return Parse(s);
+    }
+
+    static bool ISpanParsable<Matrix>.TryParse([NotNullWhen(true)] ReadOnlySpan<char> s, IFormatProvider? provider, [MaybeNullWhen(false)] out Matrix result)
+    {
+        return TryParse(s, out result);
+    }
+
+    /// <summary>
+    /// Decomposes given matrix into transform operations.
+    /// </summary>
+    /// <returns>The status of the operation.</returns>        
+    public bool TryDecomposeTransform(out Vector translate, out Vector scale, out Vector skew, out float angle)
+    {
+        float determinant = GetDeterminant();
+
+        if (MathUtilities.IsZero(determinant) || ContainsPerspective())
+        {
+            translate = default;
+            scale = default;
+            skew = default;
+            angle = 0;
+            return false;
+        }
+
+        float m11 = M11;
+        float m21 = M21;
+        float m12 = M12;
+        float m22 = M22;
+
+        // Translation.
+        translate = new Vector(M31, M32);
+
+        // Scale sign.
+        float scaleX = 1f;
+        float scaleY = 1f;
+
+        if (determinant < 0)
+        {
+            if (m11 < m22)
+            {
+                scaleX *= -1f;
+            }
+            else
+            {
+                scaleY *= -1f;
+            }
+        }
+
+        // X Scale.
+        scaleX *= MathF.Sqrt(m11 * m11 + m12 * m12);
+
+        m11 /= scaleX;
+        m12 /= scaleX;
+
+        // XY Shear.
+        float scaledShear = m11 * m21 + m12 * m22;
+
+        m21 -= m11 * scaledShear;
+        m22 -= m12 * scaledShear;
+
+        // Y Scale.
+        scaleY *= MathF.Sqrt(m21 * m21 + m22 * m22);
+
+        scale = new Vector(scaleX, scaleY);
+        skew = new Vector(scaledShear / scaleY, 0f);
+        angle = MathF.Atan2(m12, m11);
+
+        return true;
+    }
+
+    public static Matrix ComposeTransform(Vector translate, Vector scale, Vector skew, float angle)
+    {
+        return Identity
+            .Prepend(CreateTranslation(translate))
+            .Prepend(CreateRotation(angle))
+            .Prepend(CreateSkew(skew.X, skew.Y))
+            .Prepend(CreateScale(scale));
+    }
+
+    static void ITupleConvertible<Matrix, float>.ConvertTo(Matrix self, Span<float> tuple)
+    {
+        tuple[0] = self.M11;
+        tuple[1] = self.M12;
+        tuple[2] = self.M13;
+        tuple[3] = self.M21;
+        tuple[4] = self.M22;
+        tuple[5] = self.M23;
+        tuple[6] = self.M31;
+        tuple[7] = self.M32;
+        tuple[8] = self.M33;
+    }
+
+    static void ITupleConvertible<Matrix, float>.ConvertFrom(Span<float> tuple, out Matrix self)
+    {
+        self = new Matrix
+        (
+            tuple[0], tuple[1], tuple[2],
+            tuple[3], tuple[4], tuple[5],
+            tuple[6], tuple[7], tuple[8]
+        );
+    }
+}

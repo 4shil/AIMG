@@ -432,3 +432,438 @@ internal sealed unsafe class VulkanCommandPool : IDisposable
         _recordingCommandBuffer = default;
         _recordingReleases.Clear();
         _isRecording = false;
+
+        Fence fence = default;
+        Semaphore signalSemaphore = default;
+        Semaphore waitSemaphore = _submissionSemaphore;
+        InFlightSubmission? submission = null;
+        try
+        {
+            Result result = _vk.EndCommandBuffer(commandBuffer);
+            if (result != Result.Success)
+            {
+                throw new InvalidOperationException($"Failed to end command buffer: {result}");
+            }
+
+            fence = CreateFence();
+            signalSemaphore = CreateSemaphore();
+
+            // The binary semaphore chains this batch to the previous one; a timeline signal orders it against
+            // another API's queue. Binary entries ignore their value in the timeline submit info.
+            PipelineStageFlags waitDstStageMask = PipelineStageFlags.AllCommandsBit;
+            ulong waitValue = 0;
+            uint waitCount = _hasPendingSemaphoreSignal ? 1u : 0u;
+
+            Semaphore* signalSemaphores = stackalloc Semaphore[2];
+            ulong* signalValues = stackalloc ulong[2];
+            uint signalCount = 0;
+            signalSemaphores[signalCount] = signalSemaphore;
+            signalValues[signalCount++] = 0;
+            if (timelineSignal is { } signal)
+            {
+                signalSemaphores[signalCount] = signal.Semaphore;
+                signalValues[signalCount++] = signal.Value;
+            }
+
+            var timelineInfo = new TimelineSemaphoreSubmitInfo
+            {
+                SType = StructureType.TimelineSemaphoreSubmitInfo,
+                WaitSemaphoreValueCount = waitCount,
+                PWaitSemaphoreValues = &waitValue,
+                SignalSemaphoreValueCount = signalCount,
+                PSignalSemaphoreValues = signalValues,
+            };
+            var submitInfo = new SubmitInfo
+            {
+                SType = StructureType.SubmitInfo,
+                PNext = timelineSignal is not null ? &timelineInfo : null,
+                CommandBufferCount = 1,
+                PCommandBuffers = &commandBuffer,
+                WaitSemaphoreCount = waitCount,
+                PWaitSemaphores = &waitSemaphore,
+                PWaitDstStageMask = &waitDstStageMask,
+                SignalSemaphoreCount = signalCount,
+                PSignalSemaphores = signalSemaphores,
+            };
+
+            submission = new InFlightSubmission(commandBuffer, fence);
+            if (_hasPendingSemaphoreSignal)
+            {
+                submission.WaitSemaphores.Add(waitSemaphore);
+            }
+            submission.Releases.AddRange(releases);
+            _inFlightSubmissions.EnsureCapacity(_inFlightSubmissions.Count + 1);
+
+            result = _vk.QueueSubmit(_graphicsQueue, 1, &submitInfo, fence);
+            if (result != Result.Success)
+            {
+                throw new InvalidOperationException($"Failed to submit command buffer: {result}");
+            }
+        }
+        catch (Exception submitException)
+        {
+            if (signalSemaphore.Handle != 0)
+            {
+                _vk.DestroySemaphore(_device, signalSemaphore, null);
+            }
+            if (fence.Handle != 0)
+            {
+                _vk.DestroyFence(_device, fence, null);
+            }
+            _vk.FreeCommandBuffers(_device, _commandPool, 1, &commandBuffer);
+
+            try
+            {
+                RetireUnsubmittedReleases(releases);
+            }
+            catch (Exception releaseException)
+            {
+                throw new AggregateException(
+                    "Vulkan submission and deferred-resource retirement both failed.",
+                    submitException,
+                    releaseException);
+            }
+
+            throw;
+        }
+
+        submission!.Serial = ++_submittedSerial;
+        _inFlightSubmissions.Add(submission);
+        _submissionSemaphore = signalSemaphore;
+        _hasPendingSemaphoreSignal = true;
+        RecordEvent(VulkanCommandPoolEvent.Submission);
+    }
+
+    private void RetireUnsubmittedReleases(Action[] releases)
+    {
+        // A resource referenced by the failed recording may also be referenced by an older
+        // submission. Keep its release behind that submission instead of freeing it immediately.
+        if (_inFlightSubmissions.Count > 0)
+        {
+            _inFlightSubmissions[^1].Releases.AddRange(releases);
+        }
+        else
+        {
+            InvokeReleases(releases);
+        }
+    }
+
+    private void WaitForInFlightSubmissions()
+    {
+        if (_inFlightSubmissions.Count == 0)
+        {
+            AdoptForeignReleases();
+            return;
+        }
+
+        var fences = new Fence[_inFlightSubmissions.Count];
+        for (int i = 0; i < fences.Length; i++)
+        {
+            fences[i] = _inFlightSubmissions[i].Fence;
+        }
+
+        fixed (Fence* pFences = fences)
+        {
+            Result result = _vk.WaitForFences(_device, (uint)fences.Length, pFences, Vk.True, ulong.MaxValue);
+            if (result != Result.Success)
+            {
+                throw new InvalidOperationException($"Failed to wait for Vulkan submissions: {result}");
+            }
+        }
+
+        RecordEvent(VulkanCommandPoolEvent.FenceWait);
+        while (_inFlightSubmissions.Count > 0)
+        {
+            CompleteSubmission();
+        }
+        ResetSubmissionSemaphore();
+        AdoptForeignReleases();
+    }
+
+    private void CollectCompletedSubmissions()
+    {
+        if (_isCompletingSubmissions)
+            return;
+
+        while (_inFlightSubmissions.Count > 0
+               && _vk.GetFenceStatus(_device, _inFlightSubmissions[0].Fence) == Result.Success)
+        {
+            CompleteSubmission();
+        }
+
+        if (_inFlightSubmissions.Count == 0)
+        {
+            ResetSubmissionSemaphore();
+        }
+
+        AdoptForeignReleases();
+    }
+
+    private void CompleteSubmission()
+    {
+        InFlightSubmission submission = _inFlightSubmissions[0];
+        _inFlightSubmissions.RemoveAt(0);
+        _completedSerial = submission.Serial;
+        Action[] releases = [.. submission.Releases];
+        submission.Releases.Clear();
+
+        CommandBuffer commandBuffer = submission.CommandBuffer;
+        _vk.FreeCommandBuffers(_device, _commandPool, 1, &commandBuffer);
+        _vk.DestroyFence(_device, submission.Fence, null);
+        foreach (Semaphore semaphore in submission.WaitSemaphores)
+        {
+            _vk.DestroySemaphore(_device, semaphore, null);
+        }
+
+        bool wasCompletingSubmissions = _isCompletingSubmissions;
+        _isCompletingSubmissions = true;
+        try
+        {
+            InvokeReleases(releases);
+        }
+        finally
+        {
+            _isCompletingSubmissions = wasCompletingSubmissions;
+        }
+    }
+
+    private static void InvokeReleases(IEnumerable<Action> releases)
+    {
+        List<Exception>? exceptions = null;
+        foreach (Action release in releases)
+        {
+            try
+            {
+                release();
+            }
+            catch (Exception exception)
+            {
+                (exceptions ??= []).Add(exception);
+            }
+        }
+
+        if (exceptions is not null)
+        {
+            throw new AggregateException("One or more deferred Vulkan resource releases failed.", exceptions);
+        }
+    }
+
+    private void ResetSubmissionSemaphore()
+    {
+        if (_hasPendingSemaphoreSignal)
+        {
+            _vk.DestroySemaphore(_device, _submissionSemaphore, null);
+            _submissionSemaphore = default;
+            _hasPendingSemaphoreSignal = false;
+        }
+    }
+
+    /// <summary>
+    /// Takes <paramref name="image"/>, whose memory another API wrote, over from outside this device (an acquire from
+    /// <c>VK_QUEUE_FAMILY_EXTERNAL</c>) into <paramref name="newLayout"/> on <paramref name="queueFamilyIndex"/>. The other API's
+    /// work is finished, so the barrier waits on nothing of this device, and <paramref name="oldLayout"/> is the layout that keeps the
+    /// contents: a transition from <see cref="ImageLayout.Undefined"/> lets the driver drop them.
+    /// </summary>
+    public void AcquireExternalImage(
+        Image image,
+        ImageLayout oldLayout,
+        ImageLayout newLayout,
+        uint queueFamilyIndex,
+        ImageAspectFlags aspectMask)
+    {
+        RecordCommands(commandBuffer =>
+        {
+            GetPipelineStages(oldLayout, newLayout, out _, out PipelineStageFlags dstStage, out _, out AccessFlags dstAccess);
+            ImageMemoryBarrier barrier = new()
+            {
+                SType = StructureType.ImageMemoryBarrier,
+                SrcAccessMask = 0,
+                DstAccessMask = dstAccess,
+                OldLayout = oldLayout,
+                NewLayout = newLayout,
+                SrcQueueFamilyIndex = Vk.QueueFamilyExternal,
+                DstQueueFamilyIndex = queueFamilyIndex,
+                Image = image,
+                SubresourceRange = new ImageSubresourceRange
+                {
+                    AspectMask = aspectMask,
+                    BaseMipLevel = 0,
+                    LevelCount = 1,
+                    BaseArrayLayer = 0,
+                    LayerCount = 1
+                }
+            };
+
+            _vk.CmdPipelineBarrier(commandBuffer, PipelineStageFlags.TopOfPipeBit, dstStage, 0, 0, null, 0, null, 1, &barrier);
+        });
+    }
+
+    public void TransitionImageLayout(
+        Image image,
+        ImageLayout oldLayout,
+        ImageLayout newLayout,
+        ImageAspectFlags aspectMask,
+        uint baseArrayLayer,
+        uint layerCount)
+    {
+        RecordCommands(commandBuffer =>
+        {
+            ImageMemoryBarrier barrier = new()
+            {
+                SType = StructureType.ImageMemoryBarrier,
+                OldLayout = oldLayout,
+                NewLayout = newLayout,
+                SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
+                DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
+                Image = image,
+                SubresourceRange = new ImageSubresourceRange
+                {
+                    AspectMask = aspectMask,
+                    BaseMipLevel = 0,
+                    LevelCount = 1,
+                    BaseArrayLayer = baseArrayLayer,
+                    LayerCount = layerCount
+                }
+            };
+
+            GetPipelineStages(oldLayout, newLayout, out PipelineStageFlags srcStage, out PipelineStageFlags dstStage,
+                out AccessFlags srcAccess, out AccessFlags dstAccess);
+
+            barrier.SrcAccessMask = srcAccess;
+            barrier.DstAccessMask = dstAccess;
+
+            _vk.CmdPipelineBarrier(commandBuffer, srcStage, dstStage, 0, 0, null, 0, null, 1, &barrier);
+        });
+    }
+
+    private static void GetPipelineStages(
+        ImageLayout oldLayout,
+        ImageLayout newLayout,
+        out PipelineStageFlags srcStage,
+        out PipelineStageFlags dstStage,
+        out AccessFlags srcAccess,
+        out AccessFlags dstAccess)
+    {
+        (srcStage, srcAccess) = oldLayout switch
+        {
+            ImageLayout.Undefined => (PipelineStageFlags.TopOfPipeBit, (AccessFlags)0),
+            ImageLayout.ColorAttachmentOptimal => (
+                PipelineStageFlags.ColorAttachmentOutputBit,
+                AccessFlags.ColorAttachmentReadBit | AccessFlags.ColorAttachmentWriteBit),
+            ImageLayout.DepthStencilAttachmentOptimal => (
+                PipelineStageFlags.EarlyFragmentTestsBit | PipelineStageFlags.LateFragmentTestsBit,
+                AccessFlags.DepthStencilAttachmentReadBit | AccessFlags.DepthStencilAttachmentWriteBit),
+            ImageLayout.ShaderReadOnlyOptimal => (
+                PipelineStageFlags.VertexShaderBit | PipelineStageFlags.FragmentShaderBit | PipelineStageFlags.ComputeShaderBit,
+                AccessFlags.ShaderReadBit),
+            ImageLayout.TransferSrcOptimal => (PipelineStageFlags.TransferBit, AccessFlags.TransferReadBit),
+            ImageLayout.TransferDstOptimal => (PipelineStageFlags.TransferBit, AccessFlags.TransferWriteBit),
+            _ => (PipelineStageFlags.AllCommandsBit, AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit),
+        };
+
+        (dstStage, dstAccess) = newLayout switch
+        {
+            ImageLayout.ColorAttachmentOptimal => (
+                PipelineStageFlags.ColorAttachmentOutputBit,
+                AccessFlags.ColorAttachmentReadBit | AccessFlags.ColorAttachmentWriteBit),
+            ImageLayout.DepthStencilAttachmentOptimal => (
+                PipelineStageFlags.EarlyFragmentTestsBit | PipelineStageFlags.LateFragmentTestsBit,
+                AccessFlags.DepthStencilAttachmentReadBit | AccessFlags.DepthStencilAttachmentWriteBit),
+            ImageLayout.ShaderReadOnlyOptimal => (
+                PipelineStageFlags.VertexShaderBit | PipelineStageFlags.FragmentShaderBit | PipelineStageFlags.ComputeShaderBit,
+                AccessFlags.ShaderReadBit),
+            ImageLayout.TransferSrcOptimal => (PipelineStageFlags.TransferBit, AccessFlags.TransferReadBit),
+            ImageLayout.TransferDstOptimal => (PipelineStageFlags.TransferBit, AccessFlags.TransferWriteBit),
+            _ => (PipelineStageFlags.AllCommandsBit, AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit),
+        };
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        try
+        {
+            Flush(waitForCompletion: true);
+        }
+        catch (Exception flushException)
+        {
+            try
+            {
+                // Submission failure leaves the recording detached, but older submissions may
+                // still own resources retired from it. Complete those before destroying the pool.
+                WaitForInFlightSubmissions();
+            }
+            catch (Exception cleanupException)
+            {
+                throw new AggregateException(
+                    "Vulkan command-pool flush and cleanup both failed.",
+                    flushException,
+                    cleanupException);
+            }
+
+            throw;
+        }
+        finally
+        {
+            _disposed = true;
+            try
+            {
+                // A batch left recording means a render pass never ended, so the flush above withheld it.
+                // The pool is going away, so reclaim the buffer and retire the releases a submission
+                // would have run rather than dropping them.
+                ReclaimUnsubmittedRecording();
+                AdoptForeignReleases();
+            }
+            finally
+            {
+                try
+                {
+                    if (_inFlightSubmissions.Count == 0)
+                    {
+                        ResetSubmissionSemaphore();
+                    }
+                }
+                finally
+                {
+                    _vk.DestroyCommandPool(_device, _commandPool, null);
+                }
+            }
+        }
+    }
+
+    private void ReclaimUnsubmittedRecording()
+    {
+        if (!_isRecording)
+            return;
+
+        CommandBuffer commandBuffer = _recordingCommandBuffer;
+        Action[] releases = [.. _recordingReleases];
+        _recordingCommandBuffer = default;
+        _recordingReleases.Clear();
+        _isRecording = false;
+        _activeRenderPassOwner = null;
+
+        _vk.FreeCommandBuffers(_device, _commandPool, 1, &commandBuffer);
+        InvokeReleases(releases);
+    }
+
+    private static void RecordEvent(VulkanCommandPoolEvent eventType)
+        => s_observers.Record(eventType);
+
+    private readonly record struct TimelineSignal(Semaphore Semaphore, ulong Value);
+
+    private sealed class InFlightSubmission(CommandBuffer commandBuffer, Fence fence)
+    {
+        public CommandBuffer CommandBuffer = commandBuffer;
+
+        public Fence Fence { get; } = fence;
+
+        public ulong Serial { get; set; }
+
+        public List<Semaphore> WaitSemaphores { get; } = [];
+
+        public List<Action> Releases { get; } = [];
+    }
+}

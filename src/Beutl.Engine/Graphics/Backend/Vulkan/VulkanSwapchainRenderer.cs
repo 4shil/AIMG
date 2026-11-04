@@ -490,3 +490,495 @@ internal sealed unsafe partial class VulkanSwapchainRenderer : IDisposable
     }
 
     /// <summary>
+    /// Whether the swapchain has to be rebuilt before drawing: the surface reports a size other than the swapchain's.
+    /// A suboptimal present has already rebuilt it, though the frame it showed was drawn at the old size.
+    /// </summary>
+    internal static bool ShouldRebuild(Extent2D? surface, Extent2D swapchain)
+    {
+        return surface is { } size && !SameSize(size, swapchain);
+    }
+
+    private static bool SameSize(Extent2D a, Extent2D b) => a.Width == b.Width && a.Height == b.Height;
+
+    // Recreates the swapchain at the surface's size when the two differ. A faulted renderer makes no more Vulkan calls,
+    // the surface query included.
+    private void FollowSurfaceSize()
+    {
+        if (_faulted || _calls == null)
+            return;
+
+        if (_calls.GetSurfaceExtent() is { } surface && ShouldRebuild(surface, _calls.SwapchainExtent))
+            ExecuteResize(surface.Width, surface.Height);
+    }
+
+    // Reads the display again for an HDR swapchain on Windows, and returns whether it changed. A peak override in nit
+    // stands in for the one the display reports.
+    private bool RefreshDisplay(float peakLuminanceOverride)
+    {
+        if (!OperatingSystem.IsWindows() || _windowsDisplay == null || _swapchain?.IsHdr != true
+            || !_windowsDisplay.Refresh(peakLuminanceOverride))
+        {
+            return false;
+        }
+
+        _logger.LogInformation(
+            "Fitting the preview to its display: reference white {ReferenceWhite}, headroom {Headroom}, gamut {Gamut}",
+            _windowsDisplay.Current.ReferenceWhite, _windowsDisplay.Current.Headroom,
+            _windowsDisplay.Gamut.IsEnabled ? "display" : "none");
+        return true;
+    }
+
+    private static void Check(Result result, string operation)
+    {
+        if (result != Result.Success)
+            throw new VulkanPresentException(operation, result);
+    }
+
+    private sealed class VulkanPresentException(string operation, Result result)
+        : Exception($"{operation} failed with {result}.");
+
+    private void UploadBitmap(Bitmap bitmap)
+    {
+        int width = bitmap.Width;
+        int height = bitmap.Height;
+        var vkFormat = BitmapColorTypeToVkFormat(bitmap.ColorType);
+
+        if (width != _sourceWidth || height != _sourceHeight || vkFormat != _sourceFormat)
+        {
+            // Another frame-in-flight slot may still be sampling the old source image; wait before replacing it.
+            Check(_vk.DeviceWaitIdle(_device), "vkDeviceWaitIdle");
+            DestroySourceImage();
+            CreateSourceImage(width, height, vkFormat);
+            _sourceWidth = width;
+            _sourceHeight = height;
+            _sourceFormat = vkFormat;
+        }
+
+        ulong dataSize = (ulong)(bitmap.RowBytes * height);
+        ref FrameSlot slot = ref _frameSlots[_currentFrame];
+        EnsureStagingBuffer(ref slot.Staging, dataSize);
+
+        System.Buffer.MemoryCopy((void*)bitmap.Data, slot.Staging.Mapped, (long)dataSize, (long)dataSize);
+        _pendingSourceUpload = new PendingImageUpload(
+            slot.Staging.Buffer,
+            (uint)(bitmap.RowBytes / bitmap.BytesPerPixel),
+            width,
+            height);
+    }
+
+    // Draws the overlay picture at the swapchain's size directly into the slot's persistently mapped staging buffer.
+    private void UploadOverlay()
+    {
+        _overlayDirty = false;
+        Extent2D extent = _swapchain!.Extent;
+        _overlayExtent = extent;
+        _overlayShown = false;
+        _pendingOverlayUpload = null;
+
+        OverlayContent? content = _overlay;
+        if (content?.Picture is not { } picture || !(content.Width > 0 && content.Height > 0)
+            || extent.Width == 0 || extent.Height == 0)
+        {
+            return;
+        }
+
+        int width = (int)extent.Width;
+        int height = (int)extent.Height;
+        int rowBytes = width * 4;
+        ulong size = (ulong)rowBytes * (ulong)height;
+
+        if (_overlayImage.Handle == 0 || width != _overlayWidth || height != _overlayHeight)
+        {
+            Check(_vk.DeviceWaitIdle(_device), "vkDeviceWaitIdle");
+            DestroyOverlayImage();
+            CreateOverlayImage(width, height);
+        }
+
+        ref FrameSlot slot = ref _frameSlots[_currentFrame];
+        EnsureStagingBuffer(ref slot.OverlayStaging, size);
+
+        var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul);
+        using (SKSurface? surface = SKSurface.Create(info, (IntPtr)slot.OverlayStaging.Mapped, rowBytes))
+        {
+            if (surface == null)
+                return;
+
+            SKCanvas canvas = surface.Canvas;
+            canvas.Clear(SKColors.Transparent);
+            canvas.Scale(width / content.Width, height / content.Height);
+            canvas.DrawPicture(picture);
+        }
+
+        _pendingOverlayUpload = new PendingImageUpload(slot.OverlayStaging.Buffer, 0, width, height);
+        _overlayShown = true;
+    }
+
+    private void RecordUploadCommands(
+        CommandBuffer cmdBuf,
+        PendingImageUpload upload,
+        Image image,
+        ref ImageLayout layout)
+    {
+        TransitionImageLayout(cmdBuf, image, layout, ImageLayout.TransferDstOptimal);
+        layout = ImageLayout.TransferDstOptimal;
+
+        var region = new BufferImageCopy
+        {
+            BufferOffset = 0,
+            BufferRowLength = upload.RowLength,
+            BufferImageHeight = 0,
+            ImageSubresource = new ImageSubresourceLayers
+            {
+                AspectMask = ImageAspectFlags.ColorBit,
+                MipLevel = 0,
+                BaseArrayLayer = 0,
+                LayerCount = 1
+            },
+            ImageOffset = new Offset3D(0, 0, 0),
+            ImageExtent = new Extent3D((uint)upload.Width, (uint)upload.Height, 1)
+        };
+
+        _vk.CmdCopyBufferToImage(cmdBuf, upload.StagingBuffer, image, ImageLayout.TransferDstOptimal, 1, &region);
+
+        TransitionImageLayout(cmdBuf, image, ImageLayout.TransferDstOptimal, ImageLayout.ShaderReadOnlyOptimal);
+        layout = ImageLayout.ShaderReadOnlyOptimal;
+    }
+
+    private void RecordRenderCommands(uint imageIndex, RenderParams renderParams)
+    {
+        var cmdBuf = _frameSlots[_currentFrame].CommandBuffer;
+        Check(_vk.ResetCommandBuffer(cmdBuf, 0), "vkResetCommandBuffer");
+        BeginCommandBuffer(cmdBuf);
+
+        // Merge any pending frame/overlay uploads with the present render pass into one vkQueueSubmit.
+        if (_pendingSourceUpload is { } srcUpload && _sourceImage.Handle != 0)
+        {
+            RecordUploadCommands(cmdBuf, srcUpload, _sourceImage, ref _sourceImageLayout);
+        }
+
+        if (_pendingOverlayUpload is { } ovlUpload && _overlayImage.Handle != 0)
+        {
+            RecordUploadCommands(cmdBuf, ovlUpload, _overlayImage, ref _overlayImageLayout);
+        }
+
+        var extent = _swapchain!.Extent;
+
+        ComputeStretchRects(renderParams, extent, out var pushConstants);
+
+        // Srgbフォーマットなら変換は不要。Unorm系は必要
+        pushConstants.LinearToSrgb = !_swapchain.SrgbFormat ? 1 : 0;
+        pushConstants.IsSourceLinear = renderParams.IsSourceLinear ? 1 : 0;
+        pushConstants.OutputBt2020 = _swapchain.IsBt2020 ? 1 : 0;
+
+        // An SDR format holds nothing above 1.0, so FitToDisplay rolls values off into that. A Windows HDR display
+        // shows an HDR swapchain's 1.0 at 80 nit, so reference white is written as the SDR white the UI is shown at,
+        // and FitToDisplay rolls values off into the display's peak, or the one the editor settings give in its place
+        // (RenderParams.DisplayPeakLuminance). Elsewhere an HDR swapchain gets values as they are: on macOS the
+        // layer's EDR metadata has Core Animation tone map them (HdrBitmapView), and on Linux the display's headroom
+        // is not known.
+        PresentLuminance luminance = !_swapchain.IsHdr ? PresentLuminance.Sdr
+            : OperatingSystem.IsWindows() ? _windowsDisplay!.Current
+            : PresentLuminance.Unknown;
+        pushConstants.ReferenceWhite = luminance.ReferenceWhite;
+
+        // Auto fits the frame to a display that shows HDR and clips it on one that does not, as the SDR preview does.
+        // HdrBitmapView settles it on macOS, where only the view knows its screen.
+        pushConstants.TmOperator = (int)renderParams.ToneMapping.Resolve(luminance.ShowsHdr);
+
+        pushConstants.SetDisplayMapping(PreviewDisplayMapping.For(luminance.Headroom));
+
+        // Colors outside the gamut go the same way: an SDR format holds sRGB, and an HDR swapchain hands colors to a
+        // display whose gamut Windows reports (WindowsDisplayLuminance) and HdrBitmapView looks up elsewhere.
+        var gamut = !_swapchain.IsHdr ? PreviewGamutMapping.Srgb
+            : OperatingSystem.IsWindows() ? _windowsDisplay!.Gamut
+            : renderParams.DisplayGamut;
+        pushConstants.SetGamut(gamut);
+
+        pushConstants.Overlay = _overlayShown ? 1 : 0;
+        pushConstants.ComposeInGamma = _swapchain.IsHdr ? 0 : 1;
+
+        // Transparent around the frame, where a layer that is not opaque shows the UI under it.
+        var clearValue = new ClearValue { Color = new ClearColorValue(0f, 0f, 0f, 0f) };
+        var renderPassInfo = new RenderPassBeginInfo
+        {
+            SType = StructureType.RenderPassBeginInfo,
+            RenderPass = _pipeline!.RenderPassHandle,
+            Framebuffer = _pipeline.Framebuffers[imageIndex],
+            RenderArea = new Rect2D { Offset = new Offset2D(0, 0), Extent = extent },
+            ClearValueCount = 1,
+            PClearValues = &clearValue
+        };
+
+        _vk.CmdBeginRenderPass(cmdBuf, &renderPassInfo, SubpassContents.Inline);
+        _vk.CmdBindPipeline(cmdBuf, PipelineBindPoint.Graphics, _pipeline.PipelineHandle);
+
+        var viewport = new Viewport { X = 0, Y = 0, Width = extent.Width, Height = extent.Height, MinDepth = 0, MaxDepth = 1 };
+        var scissor = new Rect2D { Offset = new Offset2D(0, 0), Extent = extent };
+        _vk.CmdSetViewport(cmdBuf, 0, 1, &viewport);
+        _vk.CmdSetScissor(cmdBuf, 0, 1, &scissor);
+
+        fixed (DescriptorSet* pSet = &_descriptorSet)
+        {
+            _vk.CmdBindDescriptorSets(cmdBuf, PipelineBindPoint.Graphics, _pipeline.PipelineLayoutHandle, 0, 1, pSet, 0, null);
+        }
+
+        _vk.CmdPushConstants(cmdBuf, _pipeline.PipelineLayoutHandle, ShaderStageFlags.FragmentBit, 0, (uint)sizeof(PresentPushConstants), &pushConstants);
+
+        _vk.CmdDraw(cmdBuf, 3, 1, 0, 0);
+
+        _vk.CmdEndRenderPass(cmdBuf);
+        Check(_vk.EndCommandBuffer(cmdBuf), "vkEndCommandBuffer");
+    }
+
+    private Result SubmitRenderCommands()
+    {
+        ref FrameSlot slot = ref _frameSlots[_currentFrame];
+        var cmdBuf = slot.CommandBuffer;
+        var waitSemaphore = slot.ImageAvailableSemaphore;
+        var signalSemaphore = new VkSemaphore { Handle = _presentHistory.RenderFinished(_lastAcquiredImageIndex) };
+        PipelineStageFlags waitStage = PipelineStageFlags.ColorAttachmentOutputBit;
+
+        var submitInfo = new SubmitInfo
+        {
+            SType = StructureType.SubmitInfo,
+            WaitSemaphoreCount = 1,
+            PWaitSemaphores = &waitSemaphore,
+            PWaitDstStageMask = &waitStage,
+            CommandBufferCount = 1,
+            PCommandBuffers = &cmdBuf,
+            SignalSemaphoreCount = 1,
+            PSignalSemaphores = &signalSemaphore
+        };
+
+        Result result = _vk.QueueSubmit(_graphicsQueue, 1, &submitInfo, slot.InFlightFence);
+        if (result == Result.Success)
+        {
+            _pendingSourceUpload = null;
+            _pendingOverlayUpload = null;
+            _currentFrame = (_currentFrame + 1) % MaxFramesInFlight;
+        }
+
+        return result;
+    }
+
+    internal static void ComputeStretchRects(RenderParams p, Extent2D extent, out PresentPushConstants pc)
+    {
+        pc = default;
+        pc.Exposure = p.Exposure;
+        pc.SampleNearest = p.SampleNearest ? 1 : 0;
+        if (p.Checkerboard is { } square)
+        {
+            pc.CheckerWidth = square.Width;
+            pc.CheckerHeight = square.Height;
+        }
+
+        if (p.Destination is { } destination)
+        {
+            pc.DstX = destination.X;
+            pc.DstY = destination.Y;
+            pc.DstW = destination.Width;
+            pc.DstH = destination.Height;
+            return;
+        }
+
+        float destW = extent.Width;
+        float destH = extent.Height;
+        float srcW = p.SourceWidth;
+        float srcH = p.SourceHeight;
+
+        if (srcW <= 0 || srcH <= 0 || destW <= 0 || destH <= 0)
+        {
+            pc.DstX = 0; pc.DstY = 0; pc.DstW = 1; pc.DstH = 1;
+            return;
+        }
+
+        float scaleX, scaleY;
+        switch (p.Stretch)
+        {
+            case Stretch.None:
+                scaleX = srcW / destW;
+                scaleY = srcH / destH;
+                break;
+            case Stretch.Fill:
+                scaleX = 1;
+                scaleY = 1;
+                break;
+            case Stretch.Uniform:
+                float scale = Math.Min(destW / srcW, destH / srcH);
+                scaleX = srcW * scale / destW;
+                scaleY = srcH * scale / destH;
+                break;
+            case Stretch.UniformToFill:
+                float scaleFill = Math.Max(destW / srcW, destH / srcH);
+                scaleX = srcW * scaleFill / destW;
+                scaleY = srcH * scaleFill / destH;
+                break;
+            default:
+                scaleX = 1; scaleY = 1;
+                break;
+        }
+
+        pc.DstX = (1 - scaleX) / 2;
+        pc.DstY = (1 - scaleY) / 2;
+        pc.DstW = scaleX;
+        pc.DstH = scaleY;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+
+        _running = false;
+        _commandQueue.CompleteAdding();
+        // A thread that has still not stopped keeps what it uses: leaking it beats freeing it under the thread.
+        if (_presentThread is { } presentThread && !presentThread.Join(PresentThreadStopTimeoutMilliseconds))
+        {
+            _logger.LogWarning(
+                "The presentation thread did not stop within {Timeout} ms, so the preview's resources are left to it",
+                PresentThreadStopTimeoutMilliseconds);
+            return;
+        }
+
+        while (_commandQueue.TryTake(out var cmd))
+        {
+            if (cmd is RenderCommand.DrawCommand draw)
+                draw.BitmapRef.Dispose();
+        }
+
+        _commandQueue.Dispose();
+
+        lock (_pendingLock)
+        {
+            _pendingOverlay?.Dispose();
+            _pendingOverlay = null;
+        }
+
+        _overlay?.Dispose();
+        _overlay = null;
+
+        if (OperatingSystem.IsWindows())
+            _windowsDisplay?.Dispose();
+
+        if (_device.Handle != 0)
+        {
+            _vk.DeviceWaitIdle(_device);
+            // vkDeviceWaitIdle does not wait for the presentation engine. An acquire's fence signals once it has handed
+            // the image over, so this lets it finish with the images acquired last before what they used goes.
+            WaitForAcquireFences();
+
+            DestroySourceImage();
+            DestroyOverlayImage();
+            for (int i = 0; i < MaxFramesInFlight; i++)
+            {
+                ref FrameSlot slot = ref _frameSlots[i];
+                DestroyStagingBuffer(ref slot.Staging);
+                DestroyStagingBuffer(ref slot.OverlayStaging);
+                if (slot.ImageAvailableSemaphore.Handle != 0)
+                {
+                    _vk.DestroySemaphore(_device, slot.ImageAvailableSemaphore, null);
+                    slot.ImageAvailableSemaphore = default;
+                }
+                if (slot.InFlightFence.Handle != 0)
+                {
+                    _vk.DestroyFence(_device, slot.InFlightFence, null);
+                    slot.InFlightFence = default;
+                }
+            }
+
+            _pipeline?.Dispose();
+            _swapchain?.Dispose();
+
+            // No acquire follows the last presents to prove them done, so their semaphores go only after the swapchain
+            // they were presented to, as late as they can.
+            _presentHistory.Release();
+
+            if (_surfaceInfo.Surface.Handle != 0)
+                VulkanSurfaceHelper.DestroySurface(_vk, _instance, _surfaceInfo);
+
+            if (_commandPool.Handle != 0)
+                _vk.DestroyCommandPool(_device, _commandPool, null);
+
+            _vk.DestroyDevice(_device, null);
+        }
+    }
+
+    private abstract record RenderCommand
+    {
+        public sealed record DrawCommand(Ref<Bitmap> BitmapRef, RenderParams Params, long Stamp) : RenderCommand;
+        public sealed record ResizeCommand(uint Width, uint Height) : RenderCommand;
+
+        // Only wakes the thread, which takes what is pending (TakePending).
+        public sealed record WakeCommand : RenderCommand
+        {
+            public static readonly WakeCommand Instance = new();
+        }
+    }
+
+    /// <summary>What the presentation thread does for the commands it took at once.</summary>
+    private struct CommandBatch
+    {
+        // The newest frame to upload, which the batch owns.
+        public Ref<Bitmap>? Bitmap;
+
+        // The newest parameters, and the stamp of the request that gave them.
+        public NewestRenderParams Newest;
+
+        public (uint Width, uint Height)? Resize;
+
+        // Draw the last frame again, with Newest's parameters when the batch has them.
+        public bool Redraw;
+
+        public readonly bool IsEmpty => Bitmap == null && Resize == null && !Redraw;
+
+        public void Add(RenderCommand command)
+        {
+            switch (command)
+            {
+                case RenderCommand.DrawCommand draw:
+                    Bitmap?.Dispose();
+                    Bitmap = draw.BitmapRef;
+                    Newest.Take(draw.Params, draw.Stamp);
+                    break;
+
+                case RenderCommand.ResizeCommand resize:
+                    Resize = (resize.Width, resize.Height);
+                    break;
+            }
+        }
+    }
+
+    /// <summary>The newest render parameters taken, by the order in which the view requested them.</summary>
+    internal struct NewestRenderParams
+    {
+        public RenderParams? Params { readonly get; private set; }
+
+        public long Stamp { readonly get; private set; }
+
+        /// <summary>
+        /// Takes <paramref name="renderParams"/> unless a later request's parameters were taken before, which then stay.
+        /// </summary>
+        public void Take(RenderParams renderParams, long stamp)
+        {
+            if (Params == null || stamp >= Stamp)
+            {
+                Params = renderParams;
+                Stamp = stamp;
+            }
+        }
+    }
+
+    // A picture of the UI's overlay and the size of the view it was recorded in.
+    private sealed class OverlayContent(SKPicture? picture, float width, float height) : IDisposable
+    {
+        public SKPicture? Picture { get; } = picture;
+
+        public float Width { get; } = width;
+
+        public float Height { get; } = height;
+
+        public void Dispose() => Picture?.Dispose();
+    }
+}
