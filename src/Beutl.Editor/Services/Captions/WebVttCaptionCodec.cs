@@ -278,3 +278,283 @@ public sealed class WebVttCaptionCodec : ICaptionDecoder, ICaptionEncoder
             else
             {
                 break;
+            }
+
+            position = close + 1;
+        }
+    }
+
+    private static string EncodeText(CaptionCue cue)
+    {
+        string? classes = cue.Metadata.GetValueOrDefault(CaptionMetadataKeys.WebVttClasses);
+        var builder = new StringBuilder();
+        if (cue.Speaker is not null)
+            builder.Append("<v ").Append(WebUtility.HtmlEncode(cue.Speaker)).Append('>');
+        if (cue.Language is not null)
+            builder.Append("<lang ").Append(cue.Language).Append('>');
+        if (classes is not null)
+            builder.Append("<c.").Append(classes).Append('>');
+
+        builder.Append(WebUtility.HtmlEncode(CaptionTextUtilities.NormalizeLineEndings(cue.Text)));
+
+        if (classes is not null)
+            builder.Append("</c>");
+        if (cue.Language is not null)
+            builder.Append("</lang>");
+        if (cue.Speaker is not null)
+            builder.Append("</v>");
+        return builder.ToString();
+    }
+
+    private static void ValidateMetadata(CaptionCue cue, int cueIndex)
+    {
+        string? classes = cue.Metadata.GetValueOrDefault(CaptionMetadataKeys.WebVttClasses);
+        if (cue.Speaker is { } speaker)
+        {
+            string canonical = CanonicalizeVoiceAnnotation(speaker);
+            if (canonical.Length == 0
+                || !string.Equals(speaker, canonical, StringComparison.Ordinal))
+            {
+                throw new CaptionExportException(
+                    cueIndex,
+                    "A WebVTT voice annotation must use canonical single-space separation without surrounding whitespace.");
+            }
+        }
+
+        if (cue.Language is not null && !cue.Language.All(IsLanguageCharacter))
+        {
+            throw new CaptionExportException(
+                cueIndex,
+                "A WebVTT language annotation may contain only ASCII letters, digits, and hyphens.");
+        }
+
+        if (classes is not null && !classes.All(IsClassCharacter))
+        {
+            throw new CaptionExportException(
+                cueIndex,
+                "A WebVTT class annotation may contain only letters, digits, periods, underscores, and hyphens.");
+        }
+    }
+
+    private static bool TryParseTiming(
+        string line,
+        List<CaptionDiagnostic> errors,
+        out TimeSpan start,
+        out TimeSpan end)
+    {
+        start = default;
+        end = default;
+        if (!CaptionCodecUtilities.TrySplitTimingLine(line, out string startText, out string endText)
+            || !CaptionCodecUtilities.TryParseWebVttTime(startText, out start)
+            || !CaptionCodecUtilities.TryParseWebVttTime(endText, out end)
+            || end <= start)
+        {
+            errors.Add(new CaptionDiagnostic(
+                CaptionDiagnosticKinds.InvalidTiming,
+                "The WebVTT timing is malformed or does not end after it starts."));
+            return false;
+        }
+
+        if (HasCueSettings(line))
+        {
+            errors.Add(new CaptionDiagnostic(
+                CaptionDiagnosticKinds.UnsupportedMarkup,
+                "WebVTT cue settings cannot be represented and were removed."));
+        }
+
+        return true;
+    }
+
+    private static bool HasCueSettings(string line)
+    {
+        int separator = line.IndexOf("-->", StringComparison.Ordinal);
+        if (separator < 0)
+            return false;
+
+        ReadOnlySpan<char> right = line.AsSpan(separator + 3).Trim();
+        int whitespace = right.IndexOfAny(' ', '\t');
+        return whitespace >= 0 && !right[(whitespace + 1)..].Trim().IsEmpty;
+    }
+
+    private static bool IsHeader(string value)
+        => value.Equals("WEBVTT", StringComparison.Ordinal)
+           || (value.StartsWith("WEBVTT", StringComparison.Ordinal)
+               && value.Length > 6
+               && char.IsWhiteSpace(value[6]));
+
+    private static bool IsBlock(string value, string name)
+        => value.Equals(name, StringComparison.Ordinal)
+           || (value.StartsWith(name, StringComparison.Ordinal)
+               && value.Length > name.Length
+               && char.IsWhiteSpace(value[name.Length]));
+
+    private static void SkipBlock(string[] lines, ref int index)
+    {
+        while (index < lines.Length && lines[index].Length > 0)
+            index++;
+    }
+
+    private static bool IsRecognizedCueTag(ReadOnlySpan<char> rawTag)
+    {
+        ReadOnlySpan<char> tag = StripClosingSlash(rawTag);
+        ReadOnlySpan<char> name = GetTagName(tag);
+        if (IsInlineFormattingTagName(name)
+            || name.Equals("v", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("lang", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("c", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return CaptionCodecUtilities.TryParseWebVttTime(tag.ToString(), out _);
+    }
+
+    private static bool IsUnsupportedInlineCueTag(ReadOnlySpan<char> rawTag)
+    {
+        ReadOnlySpan<char> tag = StripClosingSlash(rawTag);
+        return IsInlineFormattingTagName(GetTagName(tag))
+            || HasTagClasses(tag, "lang")
+            || HasTagClasses(tag, "v")
+            || CaptionCodecUtilities.TryParseWebVttTime(tag.ToString(), out _);
+    }
+
+    private static ReadOnlySpan<char> StripClosingSlash(ReadOnlySpan<char> rawTag)
+    {
+        ReadOnlySpan<char> tag = rawTag.Trim();
+        if (!tag.IsEmpty && tag[0] == '/')
+            tag = tag[1..].TrimStart();
+        return tag;
+    }
+
+    private static ReadOnlySpan<char> GetTagName(ReadOnlySpan<char> tag)
+    {
+        int annotation = IndexOfAnnotationSeparator(tag);
+        return annotation >= 0 ? tag[..annotation] : tag;
+    }
+
+    private static bool IsInlineFormattingTagName(ReadOnlySpan<char> name)
+        => name.Equals("b", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("i", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("u", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("ruby", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("rt", StringComparison.OrdinalIgnoreCase);
+
+    private static bool HasTagClasses(ReadOnlySpan<char> tag, string name)
+        => tag.Length > name.Length
+            && tag.StartsWith(name, StringComparison.OrdinalIgnoreCase)
+            && tag[name.Length] == '.';
+
+    private static bool IsLanguageCharacter(char value)
+        => value is >= 'a' and <= 'z'
+           or >= 'A' and <= 'Z'
+           or >= '0' and <= '9'
+           or '-';
+
+    private static bool IsClassCharacter(char value)
+        => char.IsLetterOrDigit(value) || value is '.' or '_' or '-';
+
+    private static int IndexOfAnnotationSeparator(ReadOnlySpan<char> value)
+    {
+        for (int index = 0; index < value.Length; index++)
+        {
+            if (value[index] == '.' || IsWebVttWhitespace(value[index]))
+                return index;
+        }
+
+        return -1;
+    }
+
+    private static string CanonicalizeVoiceAnnotation(string value)
+    {
+        var builder = new StringBuilder(value.Length);
+        bool pendingSpace = false;
+        foreach (char character in value)
+        {
+            if (IsWebVttWhitespace(character))
+            {
+                pendingSpace = builder.Length > 0;
+                continue;
+            }
+
+            if (pendingSpace)
+            {
+                builder.Append(' ');
+                pendingSpace = false;
+            }
+            builder.Append(character);
+        }
+
+        return builder.ToString();
+    }
+
+    private static string TrimWebVttWhitespace(string value)
+    {
+        int start = 0;
+        while (start < value.Length && IsWebVttWhitespace(value[start]))
+            start++;
+        int end = value.Length;
+        while (end > start && IsWebVttWhitespace(value[end - 1]))
+            end--;
+        return value[start..end];
+    }
+
+    private static bool TryGetAnnotation(
+        string tag,
+        string name,
+        out string annotation)
+    {
+        if (tag.Length <= name.Length
+            || !tag.StartsWith(name, StringComparison.OrdinalIgnoreCase))
+        {
+            annotation = string.Empty;
+            return false;
+        }
+
+        int annotationStart;
+        if (IsWebVttWhitespace(tag[name.Length]))
+        {
+            annotationStart = name.Length + 1;
+        }
+        else if (tag[name.Length] == '.')
+        {
+            int whitespace = tag.AsSpan(name.Length + 1).IndexOfAny("\t\n\f\r ".AsSpan());
+            if (whitespace < 0)
+            {
+                annotation = string.Empty;
+                return false;
+            }
+            annotationStart = name.Length + 1 + whitespace + 1;
+        }
+        else
+        {
+            annotation = string.Empty;
+            return false;
+        }
+
+        annotation = tag[annotationStart..];
+        return true;
+    }
+
+    private static bool IsClosingTag(string tag, string name)
+        => tag.Length > 1
+           && tag[0] == '/'
+           && TrimWebVttWhitespace(tag[1..]).Equals(
+               name,
+               StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsWebVttWhitespace(char value)
+        => value is '\t' or '\n' or '\f' or '\r' or ' ';
+
+    private static string? EmptyToNull(string? value) => string.IsNullOrEmpty(value) ? null : value;
+
+    private sealed record ParsedWebVttText(
+        string Text,
+        string? Speaker,
+        string? Language,
+        string? Classes,
+        bool HasMultipleVoiceSpans,
+        bool HasPartialVoiceSpan,
+        bool HasMultipleLanguageSpans,
+        bool HasPartialLanguageSpan,
+        bool HasUnsupportedInlineMarkup);
+}

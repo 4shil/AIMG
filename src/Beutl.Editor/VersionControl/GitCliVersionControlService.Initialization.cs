@@ -309,3 +309,315 @@ internal sealed partial class GitCliVersionControlService
                 cancellationToken)
             .ConfigureAwait(false);
         _lastLfsRequested = options.UseLfsWhenAvailable;
+    }
+
+    private async Task CommitInitialSnapshotAsync(
+        RepositoryInfo repository,
+        IGitCliRunner runner,
+        CancellationToken cancellationToken)
+    {
+        await GetAttachedBranchRefCoreAsync(repository, runner, cancellationToken)
+            .ConfigureAwait(false);
+        await CommitProjectSnapshotAsync(
+                repository,
+                runner,
+                "beutl: initialize version control",
+                SnapshotKind.Init,
+                cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task EnsureInitializationPreflightCoreAsync(
+        RepositoryInfo repository,
+        IGitCliRunner runner,
+        CancellationToken cancellationToken)
+    {
+        await GetAttachedBranchRefCoreAsync(repository, runner, cancellationToken)
+            .ConfigureAwait(false);
+        await EnsureRepositoryStatusPreflightCoreAsync(
+                repository,
+                runner,
+                cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task EnsureRepositoryHygienePreflightCoreAsync(
+        RepositoryInfo repository,
+        IGitCliRunner runner,
+        CancellationToken cancellationToken)
+    {
+        EnsureHygienePathsAreSafe(repository);
+        await GetCheckedOutBranchTipCoreAsync(repository, runner, cancellationToken)
+            .ConfigureAwait(false);
+        await EnsureRepositoryStatusPreflightCoreAsync(
+                repository,
+                runner,
+                cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task EnsureRepositoryStatusPreflightCoreAsync(
+        RepositoryInfo repository,
+        IGitCliRunner runner,
+        CancellationToken cancellationToken)
+    {
+        WorkspaceStatus status = await GetStatusCoreAsync(
+                repository,
+                runner,
+                cancellationToken)
+            .ConfigureAwait(false);
+        ThrowIfConflicted(status);
+        await EnsureNoNestedRepositoryWouldBeStagedAsync(
+                repository,
+                runner,
+                cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task EnsureRepositoryHygieneCoreAsync(
+        RepositoryInfo repository,
+        IGitCliRunner runner,
+        bool useLfs,
+        bool removeManagedLfs,
+        CancellationToken cancellationToken)
+    {
+        string ignorePath = Path.Combine(repository.ProjectRoot, ".gitignore");
+        string attributesPath = Path.Combine(repository.ProjectRoot, ".gitattributes");
+        await ReadHygieneFileSnapshotAsync(ignorePath, cancellationToken).ConfigureAwait(false);
+        await ReadHygieneFileSnapshotAsync(attributesPath, cancellationToken).ConfigureAwait(false);
+        if (useLfs)
+        {
+            useLfs = await TryInstallLfsLocallyAsync(
+                    repository,
+                    runner,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            // Git LFS is installed but could not be enabled here, so its filters would commit
+            // pointers that no hook pushes.
+            removeManagedLfs |= !useLfs;
+        }
+
+        await EnsureLinesAsync(
+            ignorePath,
+            ProjectPathRules.GitIgnoreLines,
+            cancellationToken).ConfigureAwait(false);
+        await EnsureAttributesAsync(
+            attributesPath,
+            useLfs,
+            removeManagedLfs,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<string?> GetConfiguredInitialBranchAsync(
+        RepositoryInfo repository,
+        IGitCliRunner runner,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            GitCommandResult result = await runner.RunAsync(
+                repository,
+                ["config", "--get", "init.defaultBranch"],
+                GitCommandOptions.Local,
+                cancellationToken).ConfigureAwait(false);
+            string name = result.Stdout.TrimEnd('\r', '\n');
+            return name.Length == 0 ? null : name;
+        }
+        catch (GitOperationException ex) when (ex.ExitCode == 1)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<bool> IsValidInitialBranchNameAsync(
+        RepositoryInfo repository,
+        IGitCliRunner runner,
+        string name,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            GitCommandResult result = await runner.RunAsync(
+                repository,
+                ["check-ref-format", "--branch", name],
+                GitCommandOptions.Local,
+                cancellationToken).ConfigureAwait(false);
+            return string.Equals(result.Stdout.TrimEnd('\r', '\n'), name, StringComparison.Ordinal);
+        }
+        catch (GitOperationException)
+        {
+            return false;
+        }
+    }
+
+    private static async Task<RepositoryInfo?> DiscoverRepositoryCoreAsync(
+        string projectRoot,
+        IGitCliRunner runner,
+        CancellationToken cancellationToken)
+    {
+        string normalizedProjectRoot = Path.TrimEndingDirectorySeparator(
+            Path.GetFullPath(projectRoot));
+        if (normalizedProjectRoot.Any(char.IsControl))
+        {
+            throw new ArgumentException(
+                "Repository discovery does not support control characters in project paths.",
+                nameof(projectRoot));
+        }
+
+        var discoveryContext = new RepositoryInfo(normalizedProjectRoot, normalizedProjectRoot);
+        try
+        {
+            GitCommandResult rootResult = await runner.RunAsync(
+                discoveryContext,
+                ["rev-parse", "--show-toplevel"],
+                GitCommandOptions.Local,
+                cancellationToken).ConfigureAwait(false);
+            GitCommandResult prefixResult = await runner.RunAsync(
+                discoveryContext,
+                ["rev-parse", "--show-prefix"],
+                GitCommandOptions.Local,
+                cancellationToken).ConfigureAwait(false);
+            string root = ParseRepositoryDiscoveryPath(
+                rootResult.Stdout,
+                allowEmpty: false,
+                description: "repository root");
+            string prefix = ParseRepositoryDiscoveryPath(
+                prefixResult.Stdout,
+                allowEmpty: true,
+                description: "project prefix");
+            string repoRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+            string resolvedProjectRoot = GetDiscoveredProjectRoot(
+                repoRoot,
+                prefix);
+            if (!RepositoryInfo.AreSamePath(
+                    resolvedProjectRoot,
+                    normalizedProjectRoot))
+            {
+                throw new InvalidOperationException(
+                    "Git repository discovery returned a project root that does not match the requested path.");
+            }
+
+            return new RepositoryInfo(repoRoot, resolvedProjectRoot);
+        }
+        catch (GitOperationException ex) when (IsNotRepositoryFailure(ex))
+        {
+            return null;
+        }
+    }
+
+    private static string ParseRepositoryDiscoveryPath(
+        string stdout,
+        bool allowEmpty,
+        string description)
+    {
+        if (stdout.Length == 0)
+        {
+            if (allowEmpty)
+            {
+                return string.Empty;
+            }
+
+            throw new InvalidOperationException(
+                $"Git repository discovery returned an empty {description}.");
+        }
+
+        if (!stdout.EndsWith('\n'))
+        {
+            throw new InvalidOperationException(
+                $"Git repository discovery returned an invalid {description} record.");
+        }
+
+        string value = stdout[..^1];
+        if (value.EndsWith('\r'))
+        {
+            value = value[..^1];
+        }
+
+        if ((!allowEmpty && value.Length == 0) || value.Any(char.IsControl))
+        {
+            throw new InvalidOperationException(
+                $"Git repository discovery returned an invalid {description}.");
+        }
+
+        return value;
+    }
+
+    private static string GetDiscoveredProjectRoot(string repoRoot, string prefix)
+    {
+        string normalizedPrefix = NormalizeGitPath(prefix);
+        if (Path.IsPathFullyQualified(normalizedPrefix)
+            || normalizedPrefix
+                .Split('/', StringSplitOptions.RemoveEmptyEntries)
+                .Contains("..", StringComparer.Ordinal))
+        {
+            throw new InvalidOperationException(
+                "Git repository discovery returned an invalid project prefix.");
+        }
+
+        string platformPrefix = normalizedPrefix.Replace('/', Path.DirectorySeparatorChar);
+        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(
+            Path.Combine(repoRoot, platformPrefix)));
+    }
+
+    private async Task<bool> HasVersionTrackingOptInCoreAsync(
+        RepositoryInfo repository,
+        CancellationToken cancellationToken)
+    {
+        if (await IsRepositoryHygieneAppliedCoreAsync(repository.ProjectRoot, cancellationToken)
+                .ConfigureAwait(false))
+        {
+            return true;
+        }
+
+        // The hygiene files can be deleted or checked out away, so the durable record of an
+        // earlier opt-in is a snapshot Beutl itself committed for this project. A repository with
+        // no readable history has none, and asking again is the safe answer.
+        IGitCliRunner runner = await GetInstalledRunnerCoreAsync(cancellationToken)
+            .ConfigureAwait(false);
+        try
+        {
+            GitCommandResult result = await runner.RunAsync(
+                repository,
+                [
+                    "log",
+                    "--no-show-signature",
+                    "--max-count=1",
+                    "--format=%H",
+                    "--grep=^Beutl-Snapshot: ",
+                    "HEAD",
+                    "--",
+                    repository.Pathspec,
+                ],
+                GitCommandOptions.Local,
+                cancellationToken).ConfigureAwait(false);
+            return !string.IsNullOrWhiteSpace(result.Stdout);
+        }
+        catch (GitOperationException)
+        {
+            return false;
+        }
+    }
+
+    private async Task<bool> HasCheckedOutCommitCoreAsync(
+        RepositoryInfo repository,
+        CancellationToken cancellationToken)
+    {
+        IGitCliRunner runner = await GetInstalledRunnerCoreAsync(cancellationToken)
+            .ConfigureAwait(false);
+        try
+        {
+            await runner.RunAsync(
+                repository,
+                ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                GitCommandOptions.Local,
+                cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (GitOperationException ex) when (ex.ExitCode == 1)
+        {
+            // --quiet reports a revision that does not resolve, such as an unborn branch, as exit
+            // code 1 without output. Any other failure still surfaces to the caller.
+            return false;
+        }
+    }
+}

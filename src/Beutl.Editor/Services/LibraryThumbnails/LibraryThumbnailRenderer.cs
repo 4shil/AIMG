@@ -247,3 +247,252 @@ internal static class LibraryThumbnailRenderer
             frame = FrameAround(from.Size);
             createFirst = () => CreateImage(from);
             createOther = () => CreateImage(to);
+        }
+        else
+        {
+            frame = LibraryThumbnailSamples.FrameSize;
+            createFirst = () => LibraryThumbnailSamples.CreateClip(incoming: false);
+            createOther = () => LibraryThumbnailSamples.CreateClip(incoming: true);
+        }
+
+        Element outgoing = CreateElement(createFirst(), MediaTime.Zero, TransitionHold + TransitionLength, 1);
+        outgoing.ExitTransition.Value = CreateTransition(type, loop, frame, createInstance);
+        Element returning = CreateElement(createFirst(), loop - TransitionLength, TransitionLength, 1);
+        returning.EnterTransition.Value = CreateTransition(type, loop, frame, createInstance);
+        Scene scene = CreateScene(
+            frame,
+            loop,
+            CreateElement(LibraryThumbnailSamples.CreateBackdrop(frame), MediaTime.Zero, loop, 0),
+            outgoing,
+            CreateElement(createOther(), TransitionHold + TransitionLength, TransitionHold, 1),
+            returning);
+        return (scene, null);
+    }
+
+    // A side alone is drawn going the one way it does in the project, in from nothing at an element's start or out to
+    // nothing at its end, and that is played backwards for the other way. Going out to nothing by a slide, which moves
+    // the incoming side over a still outgoing one, the side would otherwise only vanish.
+    private static (Scene Scene, Func<int, MediaTime>? TimeOf) CreateOneSideScene(
+        Type type, LibraryThumbnailSubject subject, MediaTime loop, Func<object>? createInstance)
+    {
+        bool entering = subject.TransitionFrom == null;
+        LibraryThumbnailSubject.Picture side = (subject.TransitionFrom ?? subject.TransitionTo)!;
+        PixelSize frame = FrameAround(side.Size);
+        // The side goes its way over [start, start + length): before it, nothing or the side shows, and after it the
+        // other of the two.
+        MediaTime start = TransitionHold;
+        MediaTime after = start + TransitionLength;
+        MediaTime duration = after + TransitionHold;
+        Element element = entering
+            ? CreateElement(CreateImage(side), start, duration - start, 1)
+            : CreateElement(CreateImage(side), MediaTime.Zero, after, 1);
+        if (entering)
+            element.EnterTransition.Value = CreateTransition(type, loop, frame, createInstance);
+        else
+            element.ExitTransition.Value = CreateTransition(type, loop, frame, createInstance);
+
+        Scene scene = CreateScene(
+            frame,
+            duration,
+            CreateElement(LibraryThumbnailSamples.CreateBackdrop(frame), MediaTime.Zero, duration, 0),
+            element);
+
+        int hold = s_transitionHoldFrames;
+        int length = s_transitionLengthFrames;
+        MediaTime shown = entering ? after : MediaTime.Zero;
+        MediaTime gone = entering ? MediaTime.Zero : after;
+        MediaTime Way(int step) => start + MediaTime.FromFrames(step, LibraryThumbnailLayout.FrameRate);
+        MediaTime TimeOf(int index)
+        {
+            if (index < hold)
+                return shown;
+            if (index < hold + length)
+                return Way(entering ? length - 1 - (index - hold) : index - hold);
+            if (index < hold + length + hold)
+                return gone;
+
+            int step = index - (hold + length + hold);
+            return Way(entering ? step : length - 1 - step);
+        }
+
+        return (scene, TimeOf);
+    }
+
+    // One of a thumbnail's two transitions; an element holds only its own.
+    private static ClipTransition CreateTransition(
+        Type type, MediaTime loop, PixelSize frame, Func<object>? createInstance)
+    {
+        object created = createInstance?.Invoke()
+                         ?? Activator.CreateInstance(type)
+                         ?? throw new InvalidOperationException($"Could not create an instance of {type}.");
+        var transition = (ClipTransition)created;
+        if (createInstance == null)
+            LibraryThumbnailRecipes.Find(type)?.Apply(transition, new LibraryThumbnailContext(null, loop, frame.ToSize(1)));
+        // The frames are laid out for this length, whatever a recipe set.
+        transition.Duration.Value = TransitionLength;
+        return transition;
+    }
+
+    // An image of picture at the size it covers in the project, centred.
+    private static SourceImage CreateImage(LibraryThumbnailSubject.Picture picture)
+    {
+        return CreateImage(
+            picture.Source,
+            100 * picture.Size.Width / picture.Pixels.Width,
+            100 * picture.Size.Height / picture.Pixels.Height);
+    }
+
+    // An image of source scaled by scaleX and scaleY percent, centred. The source comes through an expression, which
+    // does not make it a child of the scene, so every thumbnail drawn from it shares it.
+    internal static SourceImage CreateImage(ImageSource source, float scaleX, float scaleY)
+    {
+        return new SourceImage
+        {
+            Source = { Expression = new SharedValueExpression<ImageSource?>(source) },
+            Transform =
+            {
+                Value = new ScaleTransform
+                {
+                    ScaleX = { Value = scaleX },
+                    ScaleY = { Value = scaleY },
+                }
+            },
+        };
+    }
+
+    private static Element CreateElement(Drawable drawable, MediaTime start, MediaTime length, int zIndex)
+    {
+        var element = new Element
+        {
+            Start = { Value = start },
+            Length = { Value = length },
+            ZIndex = { Value = zIndex },
+        };
+        element.AddObject(drawable);
+        return element;
+    }
+
+    internal static Scene CreateScene(PixelSize frameSize, MediaTime duration, params ReadOnlySpan<Element> elements)
+        => DetachedScene.Create("beutl-library-thumbnail", "thumbnail.scene", frameSize, duration, elements);
+
+    // Thumbnails and the content they show are drawn at preview quality, sharing resources, without a render cache.
+    internal static SceneRenderer CreateRenderer(Scene scene, SceneRenderServices services, float scale)
+    {
+        var renderer = new SceneRenderer(
+            scene, services,
+            RenderIntent.Preview,
+            scale,
+            disableResourceShare: false,
+            maxWorkingScale: WorkingScaleCeiling.Preview(scale));
+        try
+        {
+            renderer.CacheOptions = RenderCacheOptions.Disabled;
+        }
+        catch
+        {
+            renderer.Dispose();
+            throw;
+        }
+
+        return renderer;
+    }
+
+    // One thumbnail being drawn. It lives on the render thread from its creation to its disposal.
+    private sealed class Session : IDisposable
+    {
+        private readonly Type _type;
+        private readonly Func<int, MediaTime>? _timeOf;
+        private readonly SceneRenderer _renderer;
+        private Bitmap? _snapshot;
+        private Bitmap? _sheet;
+
+        // The scene is drawn at the scale that makes its frame a thumbnail's width. Resources are shared, so the
+        // captured pictures, which stay decoded, are not decoded again, and a sample picture is decoded once for the
+        // thumbnails drawing it; nothing else in the scene is shared.
+        private Session(SceneRenderServices services, Type type, Scene scene, Func<int, MediaTime>? timeOf, PixelSize sheetSize)
+        {
+            _type = type;
+            _timeOf = timeOf;
+            float scale = LibraryThumbnailLayout.FrameSize.Width / (float)scene.FrameSize.Value.Width;
+            _renderer = CreateRenderer(scene, services, scale);
+            try
+            {
+                _sheet = new Bitmap(
+                    sheetSize.Width, sheetSize.Height, BitmapColorType.Bgra8888, BitmapAlphaType.Premul, BitmapColorSpace.Srgb);
+            }
+            catch
+            {
+                _renderer.Dispose();
+                throw;
+            }
+        }
+
+        public static Session? TryCreate(
+            SceneRenderServices services,
+            Type type,
+            LibraryThumbnailLayout layout,
+            LibraryThumbnailSubject? subject,
+            bool stillOnly,
+            Action<FilterEffect>? configureEffect,
+            Func<object>? createInstance)
+        {
+            try
+            {
+                (Scene scene, Func<int, MediaTime>? timeOf) = type.IsAssignableTo(typeof(ClipTransition))
+                    ? CreateTransitionScene(type, subject, createInstance)
+                    : (CreateEffectScene(type, subject, configureEffect, createInstance), null);
+                return new Session(services, type, scene, timeOf, stillOnly ? LibraryThumbnailLayout.FrameSize : layout.SheetSize);
+            }
+            catch (Exception ex)
+            {
+                // A type from an extension can throw while it is created or set up; the library then shows its name
+                // without a picture.
+                s_logger.LogDebug(ex, "Could not set up the library thumbnail of {Type}.", type);
+                return null;
+            }
+        }
+
+        // Draws frame `index` of the thumbnail into `cell` of the sheet.
+        public bool TryRenderFrame(int index, PixelRect cell)
+        {
+            if (_sheet == null)
+                return false;
+
+            try
+            {
+                MediaTime time = _timeOf?.Invoke(index) ?? MediaTime.FromFrames(index, LibraryThumbnailLayout.FrameRate);
+                CompositionFrame frame = _renderer.Compositor.EvaluateGraphics(time, LibraryThumbnailLayout.FrameRate);
+                _renderer.Render(frame);
+                // Every frame is read into the same bitmap.
+                _snapshot ??= _renderer.CreateSnapshotBitmap();
+                _renderer.SnapshotInto(_snapshot);
+                using Bitmap converted = _snapshot.Convert(
+                    BitmapColorType.Bgra8888, BitmapAlphaType.Premul, BitmapColorSpace.Srgb);
+                _sheet.CopyFrom(converted, cell);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                // Such as a shader effect on a machine without the GPU features it needs.
+                s_logger.LogDebug(ex, "Could not draw frame {Index} of the library thumbnail of {Type}.", index, _type);
+                return false;
+            }
+        }
+
+        public Bitmap? TakeSheet()
+        {
+            Bitmap? sheet = _sheet;
+            _sheet = null;
+            return sheet;
+        }
+
+        public void Dispose()
+        {
+            _renderer.Dispose();
+            _snapshot?.Dispose();
+            _snapshot = null;
+            _sheet?.Dispose();
+            _sheet = null;
+        }
+    }
+}

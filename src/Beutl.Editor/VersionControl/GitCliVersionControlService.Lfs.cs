@@ -388,3 +388,394 @@ internal sealed partial class GitCliVersionControlService
     private static async Task<LfsPrefetchTarget> GetLfsPrefetchTargetAsync(
         RepositoryInfo repository,
         IGitCliRunner runner,
+        string reference,
+        LfsPrefetchScope scope,
+        CancellationToken cancellationToken)
+    {
+        if (scope == LfsPrefetchScope.RepositoryWide
+            || (scope == LfsPrefetchScope.ProjectPathspec && repository.Pathspec == "."))
+        {
+            return new LfsPrefetchTarget(reference, []);
+        }
+
+        if (scope != LfsPrefetchScope.ProjectPathspec)
+        {
+            throw new ArgumentOutOfRangeException(nameof(scope));
+        }
+
+        // Git LFS parses --include as a comma-separated list of gitignore globs, not as a
+        // literal Git pathspec. Use it only when every character is literal in that grammar.
+        // For any other legal repository path, resolve the exact subtree with Git's literal
+        // pathspec handling and let LFS scan that tree object without a path filter.
+        if (repository.Pathspec.All(static character =>
+                character is >= 'a' and <= 'z'
+                    or >= 'A' and <= 'Z'
+                    or >= '0' and <= '9'
+                    or '/' or '.' or '_' or '-'))
+        {
+            return new LfsPrefetchTarget(
+                reference,
+                [
+                    $"--include={repository.Pathspec}/**",
+                    "--exclude=",
+                ]);
+        }
+
+        GitCommandResult tree = await runner.RunAsync(
+                repository,
+                [
+                    "ls-tree",
+                    "-d",
+                    "-z",
+                    "--format=%(objectname)",
+                    reference,
+                    "--",
+                    repository.Pathspec,
+                ],
+                GitCommandOptions.Local with
+                {
+                    MaxStdoutBytes = 128,
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
+        string[] objectIds = GitCliRunner.SplitNullSeparated(tree.Stdout).ToArray();
+        if (tree.StdoutTruncated || objectIds.Length != 1)
+        {
+            throw new InvalidOperationException(
+                "The target revision does not contain exactly one project subtree for Git LFS prefetch.");
+        }
+
+        string treeId = objectIds[0];
+        GitRevisionValidator.ValidateCommitId(treeId, nameof(treeId));
+        return new LfsPrefetchTarget(treeId, []);
+    }
+
+    private static async Task<string> GetLfsObjectStorageAsync(
+        RepositoryInfo repository,
+        IGitCliRunner runner,
+        CancellationToken cancellationToken)
+    {
+        GitCommandResult gitDirectory = await runner.RunAsync(
+                repository,
+                ["rev-parse", "--git-common-dir"],
+                GitCommandOptions.Local,
+                cancellationToken).ConfigureAwait(false);
+        string commonDirectory = gitDirectory.Stdout.Trim();
+        if (commonDirectory.Length == 0)
+        {
+            throw new InvalidOperationException("Git returned an empty common directory.");
+        }
+
+        string root = Path.GetFullPath(
+            Path.IsPathFullyQualified(commonDirectory)
+                ? commonDirectory
+                : Path.Combine(repository.RepoRoot, commonDirectory));
+        GitCommandResult configured = await runner.RunAsync(
+            repository,
+            ["config", "--get", "--default", "", "lfs.storage"],
+            GitCommandOptions.Local,
+            cancellationToken).ConfigureAwait(false);
+        string storage = configured.Stdout.Trim();
+        if (storage.Length == 0)
+        {
+            return Path.Combine(root, "lfs", "objects");
+        }
+
+        string storageRoot = Path.IsPathFullyQualified(storage)
+            ? storage
+            : Path.Combine(root, storage);
+        return Path.Combine(storageRoot, "objects");
+    }
+
+    private async Task<bool> TryInstallLfsLocallyAsync(
+        RepositoryInfo repository,
+        IGitCliRunner runner,
+        CancellationToken cancellationToken)
+    {
+        // A repository whose LFS filters and hooks are already in place, from its own setup or a
+        // machine-wide git lfs install, needs nothing written to it.
+        if (await IsLfsInstalledForRepositoryAsync(repository, runner, cancellationToken)
+                .ConfigureAwait(false))
+        {
+            return true;
+        }
+
+        try
+        {
+            await runner.RunAsync(
+                repository,
+                ["lfs", "install", "--local"],
+                GitCommandOptions.Local,
+                cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (GitOperationException ex)
+        {
+            LogWarningBestEffort(
+                ex,
+                "Git LFS could not be enabled locally; continuing without Beutl-managed LFS rules.");
+            await RaiseLfsInstallFailedNoticeIfNeededAsync(
+                    repository,
+                    runner,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            return false;
+        }
+    }
+
+    private static async Task<bool> IsLfsInstalledForRepositoryAsync(
+        RepositoryInfo repository,
+        IGitCliRunner runner,
+        CancellationToken cancellationToken)
+    {
+        GitCommandResult filters;
+        try
+        {
+            filters = await runner.RunAsync(
+                repository,
+                ["config", "--get-regexp", "^filter\\.lfs\\."],
+                GitCommandOptions.Local,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (GitOperationException ex) when (ex.ExitCode == 1)
+        {
+            return false;
+        }
+
+        // A key alone does not run Git LFS: an empty or unrelated command leaves content unfiltered.
+        // Git uses the last value listed for a key.
+        var configuredFilters = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string line in filters.Stdout.Split(
+                     '\n',
+                     StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string[] fields = line.Split(' ', 2);
+            configuredFilters[fields[0]] = fields.Length > 1 ? fields[1] : string.Empty;
+        }
+
+        if (!RunsLfsCommand(configuredFilters, "filter.lfs.clean", "git-lfs clean")
+            || !RunsLfsCommand(configuredFilters, "filter.lfs.smudge", "git-lfs smudge")
+            || !RunsLfsCommand(configuredFilters, "filter.lfs.process", "git-lfs filter-process"))
+        {
+            return false;
+        }
+
+        GitCommandResult hooksRecord = await runner.RunAsync(
+            repository,
+            ["rev-parse", "--git-path", "hooks"],
+            GitCommandOptions.Local,
+            cancellationToken).ConfigureAwait(false);
+        string hooksPath = hooksRecord.Stdout.TrimEnd('\r', '\n');
+        string hooksDirectory = Path.GetFullPath(
+            Path.IsPathFullyQualified(hooksPath)
+                ? hooksPath
+                : Path.Combine(repository.RepoRoot, hooksPath));
+        foreach (string hook in s_lfsHookNames)
+        {
+            string hookPath = Path.Combine(hooksDirectory, hook);
+            string contents;
+            try
+            {
+                // Git skips a hook it cannot execute, so the text of one proves nothing.
+                if (!OperatingSystem.IsWindows()
+                    && (File.GetUnixFileMode(hookPath) & UnixFileMode.UserExecute) == 0)
+                {
+                    return false;
+                }
+
+                contents = await File.ReadAllTextAsync(hookPath, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+
+            // Only a command runs; the same text in a comment does nothing.
+            string command = $"git lfs {hook}";
+            if (!contents.Split('\n').Any(line =>
+                    !line.TrimStart().StartsWith('#')
+                    && line.Contains(command, StringComparison.Ordinal)))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool RunsLfsCommand(
+        IReadOnlyDictionary<string, string> configuredFilters,
+        string key,
+        string command)
+    {
+        return configuredFilters.TryGetValue(key, out string? value)
+               && value.Contains(command, StringComparison.Ordinal);
+    }
+
+    internal static async Task<HashSet<string>> GetEffectiveLfsPathsAsync(
+        RepositoryInfo repository,
+        IGitCliRunner runner,
+        IReadOnlyList<string> repoRelativePaths,
+        CancellationToken cancellationToken)
+    {
+        var coveredPaths = new HashSet<string>(StringComparer.Ordinal);
+        var chunk = new List<string>();
+        int expectedOutputBytes = 0;
+        foreach (string path in repoRelativePaths)
+        {
+            int pathOutputBytes = Encoding.UTF8.GetByteCount(path) + 20;
+            if (chunk.Count > 0
+                && pathOutputBytes > MaxLfsAttributeOutputBytes - expectedOutputBytes)
+            {
+                LfsAttributeQueryResult result = await QueryEffectiveLfsPathsAsync(
+                        repository,
+                        runner,
+                        chunk,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                coveredPaths.UnionWith(result.CoveredPaths);
+                if (!result.IsComplete)
+                {
+                    return coveredPaths;
+                }
+
+                chunk.Clear();
+                expectedOutputBytes = 0;
+            }
+
+            chunk.Add(path);
+            expectedOutputBytes = pathOutputBytes > MaxLfsAttributeOutputBytes - expectedOutputBytes
+                ? MaxLfsAttributeOutputBytes
+                : expectedOutputBytes + pathOutputBytes;
+        }
+
+        if (chunk.Count > 0)
+        {
+            LfsAttributeQueryResult result = await QueryEffectiveLfsPathsAsync(
+                    repository,
+                    runner,
+                    chunk,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            coveredPaths.UnionWith(result.CoveredPaths);
+        }
+
+        return coveredPaths;
+    }
+
+    private static async Task<LfsAttributeQueryResult> QueryEffectiveLfsPathsAsync(
+        RepositoryInfo repository,
+        IGitCliRunner runner,
+        IReadOnlyList<string> repoRelativePaths,
+        CancellationToken cancellationToken)
+    {
+        var standardInput = new StringBuilder();
+        foreach (string path in repoRelativePaths)
+        {
+            standardInput.Append(path).Append('\0');
+        }
+
+        GitCommandResult result;
+        try
+        {
+            result = await runner.RunAsync(
+                repository,
+                ["check-attr", "--stdin", "-z", "filter"],
+                new GitCommandOptions(
+                    GitCommandExecutionKind.Local,
+                    MaxStdoutBytes: MaxLfsAttributeOutputBytes,
+                    StandardInput: standardInput.ToString()),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (GitOperationException)
+        {
+            return new([], false);
+        }
+        catch (TimeoutException)
+        {
+            return new([], false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new([], false);
+        }
+
+        if (result.Stderr.Length != 0)
+        {
+            return new([], false);
+        }
+
+        var coveredPaths = new HashSet<string>(StringComparer.Ordinal);
+        int position = 0;
+        for (int i = 0; i < repoRelativePaths.Count; i++)
+        {
+            if (!TryReadNullTerminatedField(result.Stdout, ref position, out string path)
+                || !TryReadNullTerminatedField(result.Stdout, ref position, out string attribute)
+                || !TryReadNullTerminatedField(result.Stdout, ref position, out string value))
+            {
+                return new(coveredPaths, false);
+            }
+
+            if (!string.Equals(path, repoRelativePaths[i], StringComparison.Ordinal)
+                || !string.Equals(attribute, "filter", StringComparison.Ordinal))
+            {
+                return new(coveredPaths, false);
+            }
+
+            if (string.Equals(value, "lfs", StringComparison.Ordinal))
+            {
+                coveredPaths.Add(repoRelativePaths[i]);
+            }
+        }
+
+        bool isComplete = !result.StdoutTruncated && position == result.Stdout.Length;
+        return isComplete
+            ? new(coveredPaths, true)
+            : new([], false);
+    }
+
+    private static bool TryReadNullTerminatedField(
+        string value,
+        ref int position,
+        out string field)
+    {
+        int end = value.IndexOf('\0', position);
+        if (end < 0)
+        {
+            field = string.Empty;
+            return false;
+        }
+
+        field = value[position..end];
+        position = end + 1;
+        return true;
+    }
+
+    private async Task<bool> IsLfsActiveAsync(
+        RepositoryInfo repository,
+        IGitCliRunner runner,
+        CancellationToken cancellationToken)
+    {
+        (GitAvailability availability, _) = await GetGitRuntimeCoreAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (!availability.LfsInstalled)
+        {
+            return false;
+        }
+
+        string prefix = GetProjectPathPrefix(repository);
+        // A placeholder per media type in the folder Beutl imports media into shows whether media
+        // would go through LFS.
+        string[] mediaPaths = s_mediaExtensions
+            .Select(extension => $"{prefix}resources/beutl-required-media{extension}")
+            .ToArray();
+        HashSet<string> coveredPaths = await GetEffectiveLfsPathsAsync(
+                repository,
+                runner,
+                mediaPaths,
+                cancellationToken)
+            .ConfigureAwait(false);
+        return coveredPaths.Count > 0;
+    }
+}

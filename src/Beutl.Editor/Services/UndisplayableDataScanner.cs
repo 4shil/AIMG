@@ -252,3 +252,258 @@ internal static class UndisplayableDataScanner
         CoreSerializationVisit elementVisit = locations[element];
         HashSet<CoreObject>? saved = null;
 
+        foreach (var (owner, member) in SceneRecovery.GetUnresolvedDroppedValues(element, IsInGraph))
+        {
+            CoreSerializationVisit visit = locations.GetValueOrDefault(owner, elementVisit);
+            var matches = incidentsByOwner[owner]
+                .Where(incident => incident.IsDroppedValue && (member is null || incident.Member == member))
+                .ToArray();
+            if (matches.Length == 0)
+            {
+                report(visit, new(UndisplayableDataKind.DroppedValue, Target: owner, Member: member));
+            }
+
+            foreach (var incident in matches)
+            {
+                report(visit, RecoveryIssue(incident, owner, member));
+            }
+        }
+
+        // Some values are written through a custom converter, outside the visit. Check their identity
+        // against the live serialization so a repaired keyframe or removed owner stops appearing.
+        foreach (SuppressedRecoveryIncident incident in source.RecoveryIncidents ?? [])
+        {
+            if (incident.IsDroppedValue || incident.CoveredByFallback) continue;
+            if (incident.Owner is null)
+            {
+                report(elementVisit, RecoveryIssue(incident));
+            }
+            else if (incident.Owner.TryGetTarget(out var owner) && !locations.ContainsKey(owner))
+            {
+                if (owner is KeyFrame { HasLossyEasing: true } keyFrame && IsInGraph(owner))
+                    report(elementVisit, EasingIssue(keyFrame) with { Target = owner });
+                else if (owner is IFallback fallback && IsInGraph(owner))
+                    report(elementVisit, FallbackIssue(fallback) with { Target = owner });
+            }
+        }
+
+        bool IsInGraph(CoreObject owner)
+        {
+            if (locations.ContainsKey(owner)) return true;
+            if (saved is null)
+            {
+                using var capture = new SerializedObjectCapture();
+                CoreSerializer.SerializeToJsonObject(element, new CoreSerializerOptions
+                {
+                    BaseUri = element.Uri,
+                    Mode = CoreSerializationMode.Write | CoreSerializationMode.EmbedReferencedObjects,
+                });
+                saved = new HashSet<CoreObject>(capture.Objects, ReferenceEqualityComparer.Instance);
+            }
+
+            return saved.Contains(owner);
+        }
+    }
+
+    private static Issue RecoveryIssue(SuppressedRecoveryIncident incident, CoreObject? owner = null, string? member = null)
+    {
+        return new(UndisplayableDataKind.DroppedValue, incident.TypeName, incident.Message, incident.Json,
+            Target: owner, Member: member);
+    }
+
+    private static Issue FallbackIssue(IFallback fallback)
+    {
+        if (fallback is FallbackEngineObject engine && SceneRecovery.GetUnreadableElementData(engine) is { } unreadable)
+            return new(UndisplayableDataKind.DeserializationFailed, unreadable.TypeName, unreadable.ErrorMessage,
+                IsUnreadable: true);
+
+        fallback.TryGetTypeName(out string? typeName);
+        if (fallback is FallbackEngineObject legacy && ElementMigration.IsUnmigratedContent(legacy))
+        {
+            JsonObject? original = ElementMigration.GetUnmigratedOperatorJson(legacy);
+            if (original?["$type"] is JsonValue serializedType && serializedType.TryGetValue(out string? operatorType))
+                typeName = operatorType;
+
+            return new(UndisplayableDataKind.UnmigratedLegacyContent, typeName, fallback.ErrorMessage,
+                original ?? fallback.Json, IsLegacyNodeTree: ElementMigration.IsUnmigratedNodeTree(legacy));
+        }
+
+        var kind = fallback.Reason == FallbackReason.TypeNotFound
+            ? UndisplayableDataKind.TypeNotFound
+            : UndisplayableDataKind.DeserializationFailed;
+        return new(kind, typeName, fallback.ErrorMessage, fallback.Json);
+    }
+
+    private static Issue EasingIssue(KeyFrame keyFrame)
+    {
+        var failure = keyFrame.LossyEasingFailure;
+        return new(UndisplayableDataKind.LossyEasing, failure?.TypeName, failure?.Message, keyFrame.LossyEasingJson);
+    }
+
+    private static UndisplayableDataEntry CreateEntry(CoreSerializationVisit visit, Issue issue, Project? project, Scene? scene)
+    {
+        var element = FindAncestor<Element>(visit);
+        scene ??= FindAncestor<Scene>(visit);
+        var layer = FindAncestor<TimelineLayer>(visit)
+            ?? (element is null ? null : scene?.Layers.FirstOrDefault(item => item.ZIndex.Value == element.ZIndex.Value));
+        var marker = FindAncestor<SceneMarker>(visit);
+        var target = issue.Target ?? FindAncestor<CoreObject>(visit);
+        var keyFrame = target as KeyFrame ?? FindAncestor<KeyFrame>(visit);
+        var graphNode = visit.Value is GraphModel ? null : FindAncestor<GraphNode>(visit);
+        GraphModel? containingGraph = null;
+        GraphModel? rootGraph = null;
+        ElementEdge? edge = null;
+        CoreObject? propertyOwner = null;
+        string? propertyName = issue.Member;
+        IKeyFrameAnimation? animation = null;
+        Uri? uri = target?.Uri;
+        for (CoreSerializationVisit? item = visit; item is not null; item = item.Parent)
+        {
+            if (item.Value is GraphModel graph)
+            {
+                containingGraph ??= graph;
+                rootGraph = graph;
+            }
+
+            uri ??= (item.Value as CoreObject)?.Uri;
+            if (item.Value is IKeyFrameAnimation keyAnimation && animation is null)
+            {
+                animation = keyAnimation;
+                if (item.Parent is { MemberName: "Animations", Parent.Value: EngineObject animationOwner })
+                {
+                    propertyOwner = animationOwner;
+                    propertyName = item.DictionaryKey;
+                }
+                else if (FindAncestor<NodeMember>(item) is { } port)
+                {
+                    propertyOwner = port;
+                    propertyName = port.Name.Value;
+                }
+            }
+            else if (item.MemberName is { } member && item.Parent?.Value is CoreObject owner)
+            {
+                if (owner is Element)
+                {
+                    edge = member switch
+                    {
+                        nameof(Element.EnterTransition) => ElementEdge.Start,
+                        nameof(Element.ExitTransition) => ElementEdge.End,
+                        _ => edge,
+                    };
+                }
+                else if (propertyOwner is null && issue.Member is null && visit.Value is IFallback)
+                {
+                    propertyOwner = owner;
+                    propertyName = owner is NodeMember ? owner.Name.Value : member;
+                }
+            }
+        }
+
+        uri ??= element?.SuppressedStorageSource?.SourceUri ?? scene?.Uri ?? project?.Uri;
+        bool unknown = issue.Kind is UndisplayableDataKind.UnknownMembers
+            or UndisplayableDataKind.UnknownAnimations or UndisplayableDataKind.UnknownExpressions;
+        string[] keys = unknown && issue.Json is JsonObject json ? [.. json.Select(member => member.Key)] : [];
+        propertyName ??= keys.Length == 1 ? keys[0] : null;
+        return new UndisplayableDataEntry
+        {
+            Scene = scene,
+            Element = element,
+            TargetObject = target,
+            PropertyOwner = propertyOwner,
+            PropertyName = propertyName,
+            TransitionEdge = edge,
+            RootGraph = rootGraph,
+            ContainingGraph = containingGraph,
+            GraphNode = graphNode,
+            Animation = animation,
+            KeyFrame = keyFrame,
+            Layer = layer,
+            Marker = marker,
+            Breadcrumb = MakeBreadcrumb(visit, project, scene, element, layer, marker, target, keyFrame, issue.Member),
+            Kind = issue.Kind,
+            TypeName = issue.TypeName,
+            UnknownKeys = keys,
+            ErrorMessage = issue.ErrorMessage,
+            SourceFilePath = uri is { IsAbsoluteUri: true, IsFile: true } file ? file.LocalPath : null,
+            IsRecoveryProtected = element?.IsRecoveryProtected == true,
+            IsUnreadableElement = issue.IsUnreadable,
+            IsLegacyNodeTree = issue.IsLegacyNodeTree,
+            Json = issue.Json,
+            OriginalFile = issue.IsUnreadable ? element?.SuppressedStorageSource?.RawBytes : null,
+        };
+    }
+
+    private static string MakeBreadcrumb(
+        CoreSerializationVisit visit, Project? project, Scene? scene, Element? element, TimelineLayer? layer,
+        SceneMarker? marker, CoreObject? target, KeyFrame? keyFrame, string? member)
+    {
+        var parts = new List<string>
+        {
+            scene is null ? (project is null ? UndisplayableDataStrings.WholeProject : Name(project, UndisplayableDataStrings.WholeProject))
+                : Name(scene, Strings.Scene),
+        };
+        if (element is not null)
+        {
+            int index = element.ZIndex.Value;
+            parts.Add(string.Format(CultureInfo.CurrentCulture, UndisplayableDataStrings.ClipLocation,
+                Name(element, Strings.Element), LayerName(layer, index), FormatTime(element.Range.Start), FormatTime(element.Range.End)));
+        }
+        else if (layer is not null)
+        {
+            parts.Add(LayerName(layer, layer.ZIndex.Value));
+        }
+        else if (marker is not null)
+        {
+            parts.Add(string.Format(CultureInfo.CurrentCulture, UndisplayableDataStrings.MarkerLocation,
+                Name(marker, UndisplayableDataStrings.Marker), FormatTime(marker.Time.Value)));
+        }
+
+        var path = new Stack<string>();
+        for (CoreSerializationVisit? item = visit; item is not null; item = item.Parent)
+        {
+            if (item.Value is Element or Scene or Project or TimelineLayer or SceneMarker) break;
+            string? segment = item.Index is { } index ? $"[{index + 1}]" : item.MemberName ?? item.DictionaryKey;
+            if (item.Value is CoreObject obj && item.Value is not KeyFrame)
+            {
+                string name = Name(obj, obj is IFallback ? Strings.Unknown : TypeDisplayHelpers.GetLocalizedName(obj.GetType()));
+                segment = segment is null ? name : $"{segment} ({name})";
+            }
+
+            if (segment is not null) path.Push(segment);
+        }
+        parts.AddRange(path);
+        if (visit.Value is Element && target is not null && target != element)
+            parts.Add(Name(target, TypeDisplayHelpers.GetLocalizedName(target.GetType())));
+        if (keyFrame is not null)
+            parts.Add(string.Format(CultureInfo.CurrentCulture, UndisplayableDataStrings.KeyframeLocation, FormatTime(keyFrame.KeyTime.Value)));
+        if (member is not null) parts.Add(member);
+        return string.Join(" › ", parts);
+    }
+
+    private static string Name(CoreObject obj, string fallback)
+        => !string.IsNullOrWhiteSpace(obj.Name.Value) ? obj.Name.Value
+            : obj.Uri is { IsAbsoluteUri: true, IsFile: true } uri ? Path.GetFileNameWithoutExtension(uri.LocalPath) : fallback;
+
+    private static string LayerName(TimelineLayer? layer, int index)
+        => !string.IsNullOrWhiteSpace(layer?.Name.Value) ? layer.Name.Value
+            : string.Format(CultureInfo.CurrentCulture, UndisplayableDataStrings.LayerLocation, index);
+
+    private static string FormatTime(MediaTime time) => time.ToTimeSpan().ToString("c", CultureInfo.CurrentCulture);
+
+    private static T? FindAncestor<T>(CoreSerializationVisit visit) where T : class
+    {
+        for (CoreSerializationVisit? item = visit; item is not null; item = item.Parent)
+            if (item.Value is T result) return result;
+        return null;
+    }
+
+    private readonly record struct Issue(
+        UndisplayableDataKind Kind,
+        string? TypeName = null,
+        string? ErrorMessage = null,
+        JsonNode? Json = null,
+        bool IsUnreadable = false,
+        bool IsLegacyNodeTree = false,
+        CoreObject? Target = null,
+        string? Member = null);
+}
