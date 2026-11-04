@@ -208,3 +208,214 @@ public static class AnimationEditTutorial
                             editorClock.Seek(element.Start.Value + MediaTime.FromSeconds(2));
                             step4Subscription.Current = TutorialHelpers.SubscribeToKeyFrameAdded(
                                 animation,
+                                2,
+                                () => tutorials.AdvanceStep());
+                        }
+                    },
+                    OnDismissed = step4Subscription.Release,
+                },
+
+                // Step 5: Drag and drop easing
+                new TutorialStep
+                {
+                    Id = "animation-drag-easing",
+                    Title = TutorialStrings.Tutorial_AnimationEdit_Step5_Title,
+                    Content = TutorialStrings.Tutorial_AnimationEdit_Step5_Content,
+                    TargetElements =
+                    [
+                        new TargetElementDefinition { ToolTabType = typeof(GraphEditorTabExtension), IsPrimary = true },
+                        new TargetElementDefinition { ToolTabType = typeof(LibraryTabExtension) },
+                    ],
+                    PreferredPlacement = TutorialStepPlacement.Top,
+                    IsActionRequired = true,
+                    OnShown = () =>
+                    {
+                        EditViewModel? editVm = window.Editor;
+                        if (editVm == null) return;
+
+                        // Set LibraryTab to Easings tab via View's TabStrip
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            var tabStrip = window.TopLevel?.GetVisualDescendants()
+                                .OfType<LibraryTabView>()
+                                .FirstOrDefault()?.tabStrip;
+
+                            tabStrip?.SelectedIndex = 1; // 0:Search, 1:Easings, 2:Library, 3:Nodes
+                        }, DispatcherPriority.Loaded);
+
+                        // Monitor easing change
+                        TranslateTransform? translateTransform = TutorialHelpers.GetTranslateTransform(
+                            TutorialHelpers.GetDrawable(editVm));
+                        if (translateTransform?.X.GetKeyFrameAnimation() is not KeyFrameAnimation<float> animation) return;
+
+                        step5Subscription.Current = TutorialHelpers.SubscribeToEasingChanged(
+                            animation,
+                            () => tutorials.AdvanceStep());
+                    },
+                    OnDismissed = step5Subscription.Release,
+                },
+
+                // Step 6: Graph editor overview
+                new TutorialStep
+                {
+                    Id = "animation-graph-intro",
+                    Title = TutorialStrings.Tutorial_AnimationEdit_Step6_Title,
+                    Content = TutorialStrings.Tutorial_AnimationEdit_Step6_Content,
+                    TargetElements =
+                    [
+                        new TargetElementDefinition { ToolTabType = typeof(GraphEditorTabExtension), IsPrimary = true }
+                    ],
+                    PreferredPlacement = TutorialStepPlacement.Top,
+                },
+
+                // Step 7: Move keyframe intro
+                new TutorialStep
+                {
+                    Id = "animation-move-keyframe",
+                    Title = TutorialStrings.Tutorial_AnimationEdit_Step7_Title,
+                    Content = TutorialStrings.Tutorial_AnimationEdit_Step7_Content,
+                    TargetElements =
+                    [
+                        new TargetElementDefinition { ToolTabType = typeof(GraphEditorTabExtension), IsPrimary = true }
+                    ],
+                    PreferredPlacement = TutorialStepPlacement.Top,
+                },
+
+                // Step 8: Preview animation
+                new TutorialStep
+                {
+                    Id = "animation-play-preview",
+                    Title = TutorialStrings.Tutorial_AnimationEdit_Step8_Title,
+                    Content = TutorialStrings.Tutorial_AnimationEdit_Step8_Content,
+                    TargetElements = [new TargetElementDefinition { ElementName = "Player", IsPrimary = true }],
+                    PreferredPlacement = TutorialStepPlacement.Bottom,
+                    OnShown = () =>
+                    {
+                        EditViewModel? editVm = window.Editor;
+                        Element? element = TutorialHelpers.FindElementWithObject<EllipseShape>(editVm?.Scene);
+                        TutorialHelpers.PrepareForPlayback(editVm, element);
+                    },
+                },
+
+                // Step 9: Copy all keyframes intro
+                new TutorialStep
+                {
+                    Id = "animation-copy-all",
+                    Title = TutorialStrings.Tutorial_AnimationEdit_Step9_Title,
+                    Content = TutorialStrings.Tutorial_AnimationEdit_Step9_Content,
+                    TargetElements =
+                    [
+                        new TargetElementDefinition { ToolTabType = typeof(GraphEditorTabExtension), IsPrimary = true }
+                    ],
+                    PreferredPlacement = TutorialStepPlacement.Top,
+                },
+
+                // Step 10: Enable animation for Y property
+                new TutorialStep
+                {
+                    Id = "animation-enable-y",
+                    Title = TutorialStrings.Tutorial_AnimationEdit_Step10_Title,
+                    Content = TutorialStrings.Tutorial_AnimationEdit_Step10_Content,
+                    TargetElements =
+                    [
+                        new TargetElementDefinition
+                        {
+                            ElementResolver = () => FindTranslateTransformYPropertyEditor(window), IsPrimary = true
+                        }
+                    ],
+                    PreferredPlacement = TutorialStepPlacement.Bottom,
+                    IsActionRequired = true,
+                    OnShown = () =>
+                    {
+                        EditViewModel? editVm = window.Editor;
+                        if (editVm == null) return;
+
+                        TranslateTransform? translateTransform = TutorialHelpers.GetTranslateTransform(
+                            TutorialHelpers.GetDrawable(editVm));
+                        if (translateTransform == null) return;
+
+                        step10Subscription.Current = TutorialHelpers.SubscribeToAnimationEnabled(
+                            translateTransform.Y,
+                            () => tutorials.AdvanceStep());
+                    },
+                    OnDismissed = step10Subscription.Release,
+                },
+
+                // Step 11: Paste animation
+                new TutorialStep
+                {
+                    Id = "animation-paste",
+                    Title = TutorialStrings.Tutorial_AnimationEdit_Step11_Title,
+                    Content = TutorialStrings.Tutorial_AnimationEdit_Step11_Content,
+                    TargetElements =
+                    [
+                        new TargetElementDefinition { ToolTabType = typeof(GraphEditorTabExtension), IsPrimary = true }
+                    ],
+                    PreferredPlacement = TutorialStepPlacement.Top,
+                    IsActionRequired = true,
+                    OnShown = () =>
+                    {
+                        EditViewModel? editVm = window.Editor;
+                        if (editVm == null) return;
+
+                        TranslateTransform? translateTransform = TutorialHelpers.GetTranslateTransform(
+                            TutorialHelpers.GetDrawable(editVm));
+                        if (translateTransform?.Y.GetKeyFrameAnimation() is KeyFrameAnimation<float> animation)
+                        {
+                            step11Subscription.Current = TutorialHelpers.SubscribeToKeyFrameAdded(
+                                animation,
+                                2,
+                                () => tutorials.AdvanceStep());
+                        }
+                    },
+                    OnDismissed = step11Subscription.Release,
+                },
+
+                // Step 12: Final preview
+                new TutorialStep
+                {
+                    Id = "animation-final-play",
+                    Title = TutorialStrings.Tutorial_AnimationEdit_Step12_Title,
+                    Content = TutorialStrings.Tutorial_AnimationEdit_Step12_Content,
+                    TargetElements = [new TargetElementDefinition { ElementName = "Player", IsPrimary = true }],
+                    PreferredPlacement = TutorialStepPlacement.Bottom,
+                    OnShown = () =>
+                    {
+                        EditViewModel? editVm = window.Editor;
+                        Element? element = TutorialHelpers.FindElementWithObject<EllipseShape>(editVm?.Scene);
+                        var clock = editVm?.GetService<IEditorClock>();
+                        if (editVm != null && element != null && clock != null)
+                        {
+                            clock.Seek(element.Start.Value);
+                        }
+                    },
+                },
+
+                // Step 13: Complete
+                new TutorialStep
+                {
+                    Id = "animation-complete",
+                    Title = TutorialStrings.Tutorial_AnimationEdit_Step13_Title,
+                    Content = TutorialStrings.Tutorial_AnimationEdit_Step13_Content,
+                    PreferredPlacement = TutorialStepPlacement.Center,
+                },
+            ]
+        };
+    }
+
+    private static Control? FindTransformEditor(TutorialWindow window)
+    {
+        return window.TopLevel?.GetVisualDescendants()
+            .OfType<TransformEditor>()
+            .FirstOrDefault(c =>
+                c.DataContext is TransformEditorViewModel vm &&
+                (vm.GetService(typeof(Element)) as Element)?.Objects.OfType<EllipseShape>().Any() ==
+                true);
+    }
+
+    private static Control? FindTranslateTransformXPropertyEditor(TutorialWindow window)
+        => TutorialHelpers.FindFloatEditor<TranslateTransform>(window, nameof(TranslateTransform.X));
+
+    private static Control? FindTranslateTransformYPropertyEditor(TutorialWindow window)
+        => TutorialHelpers.FindFloatEditor<TranslateTransform>(window, nameof(TranslateTransform.Y));
+}

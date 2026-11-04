@@ -228,3 +228,233 @@ internal sealed class RemoteTimelineWatch : IAsyncDisposable
         Scene.Children.Attached -= OnElementAttached;
         Scene.Children.Detached -= OnElementDetached;
         foreach (Element element in Scene.Children) Unwatch(element);
+        Scene.Layers.Attached -= OnLayerAttached;
+        Scene.Layers.Detached -= OnLayerDetached;
+        foreach (TimelineLayer layer in Scene.Layers) layer.Name.ValueChanged -= OnNameChanged;
+    }
+
+    private void Watch(Element element)
+    {
+        element.Name.ValueChanged += OnNameChanged;
+        element.AccentColor.ValueChanged += OnColorChanged;
+    }
+
+    private void Unwatch(Element element)
+    {
+        element.Name.ValueChanged -= OnNameChanged;
+        element.AccentColor.ValueChanged -= OnColorChanged;
+    }
+
+    private void OnElementAttached(Element element)
+    {
+        Watch(element);
+        Signal();
+    }
+
+    private void OnElementDetached(Element element)
+    {
+        Unwatch(element);
+        Signal();
+    }
+
+    private void OnLayerAttached(TimelineLayer layer)
+    {
+        layer.Name.ValueChanged += OnNameChanged;
+        Signal();
+    }
+
+    private void OnLayerDetached(TimelineLayer layer)
+    {
+        layer.Name.ValueChanged -= OnNameChanged;
+        Signal();
+    }
+
+    private void OnSceneEdited(object? sender, EventArgs e) => Signal();
+
+    private void OnSceneTimeChanged(object? sender, PropertyValueChangedEventArgs<MediaTime> e) => Signal();
+
+    private void OnFrameRateChanged(object? sender, PropertyValueChangedEventArgs<Rational> e) => Signal();
+
+    private void OnNameChanged(object? sender, PropertyValueChangedEventArgs<string> e) => Signal();
+
+    private void OnColorChanged(object? sender, PropertyValueChangedEventArgs<Color> e) => Signal();
+
+    // Marks the overview out of date. The first edit after a quiet spell starts the settle time; the ones after it
+    // ride along, so a steady stream of edits, such as a drag or an agent's turn, still sends once per settle time.
+    private void Signal()
+    {
+        lock (_gate)
+        {
+            _changes++;
+            if (_disposed || !_started || _queued) return;
+            _queued = true;
+        }
+        _ = FlushAsync();
+    }
+
+    private async Task FlushAsync()
+    {
+        CancellationToken token = _stop.Token;
+        try
+        {
+            await Task.Delay(_settle, token).ConfigureAwait(false);
+            await _build.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                lock (_gate) _queued = false;
+                var (overview, bytes) = await BuildAsync(token).ConfigureAwait(false);
+                bool changed;
+                lock (_gate)
+                {
+                    changed = !_disposed && !bytes.AsSpan().SequenceEqual(_sent);
+                    if (changed) _sent = bytes;
+                }
+                if (changed) _changed(overview);
+            }
+            finally { _build.Release(); }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            s_logger.LogWarning(ex, "Could not send a phone the timeline of a scene.");
+        }
+    }
+
+    private async Task<(RemoteTimelineOverview Overview, byte[] Bytes)> BuildAsync(CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref _builds);
+        RemoteTimelineSnapshot snapshot = await OnUIThreadAsync(() => RemoteTimelineSnapshot.Take(Scene, ScenePath)).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        return await Task.Run(() => Compose(ProjectId, snapshot, MaxOverviewBytes), cancellationToken).ConfigureAwait(false);
+    }
+
+    // The overview of a scene, its elements by start time until the next would not fit in budget bytes.
+    internal static (RemoteTimelineOverview Overview, byte[] Bytes) Compose(string projectId, RemoteTimelineSnapshot scene, int budget)
+    {
+        RemoteTimelineElementSnapshot[] order = [.. scene.Elements];
+        Array.Sort(order, static (a, b) =>
+        {
+            int start = a.Start.CompareTo(b.Start);
+            return start != 0 ? start : a.Track.CompareTo(b.Track);
+        });
+
+        Rational rate = scene.FrameRate;
+        var header = new RemoteTimelineOverview(projectId, scene.Path, scene.Duration.ToSeconds(),
+            RemoteProjectCatalog.RateText(rate), [], order.Length, IsTruncated: true);
+        int used = Size(header);
+        var tracks = new SortedDictionary<int, List<RemoteTimelineElement>>();
+        bool truncated = false;
+        foreach (RemoteTimelineElementSnapshot element in order)
+        {
+            var item = new RemoteTimelineElement(element.Id.ToString(), element.Name, (element.Start - scene.Start).ToSeconds(),
+                element.Length.ToSeconds(), element.Kind, $"#{element.Color.R:X2}{element.Color.G:X2}{element.Color.B:X2}", element.IsEnabled);
+            // Each member is followed by a comma, at most.
+            int size = Size(item) + 1;
+            bool newTrack = !tracks.TryGetValue(element.Track, out var elements);
+            if (newTrack)
+                size += Size(new RemoteTimelineTrack(element.Track, scene.LayerName(element.Track), [])) + 1;
+            if (used + size > budget)
+            {
+                truncated = true;
+                break;
+            }
+            used += size;
+            if (newTrack) tracks[element.Track] = elements = [];
+            elements!.Add(item);
+        }
+
+        var overview = header with
+        {
+            Tracks = [.. tracks.Select(pair => new RemoteTimelineTrack(pair.Key, scene.LayerName(pair.Key), pair.Value))],
+            IsTruncated = truncated,
+        };
+        return (overview, JsonSerializer.SerializeToUtf8Bytes(overview, RemoteJson.Options));
+    }
+
+    private static int Size<T>(T value) => JsonSerializer.SerializeToUtf8Bytes(value, RemoteJson.Options).Length;
+
+    internal static RemoteTimelineElementKind KindOf(Element element)
+    {
+        // The first object that draws or plays something says what the element is.
+        foreach (Beutl.Engine.EngineObject obj in element.Objects)
+        {
+            switch (obj)
+            {
+                case SourceVideo: return RemoteTimelineElementKind.Video;
+                case SourceImage: return RemoteTimelineElementKind.Image;
+                case TextBlock: return RemoteTimelineElementKind.Text;
+                case Shape: return RemoteTimelineElementKind.Shape;
+                case DrawableGroup: return RemoteTimelineElementKind.Group;
+                case SceneDrawable: return RemoteTimelineElementKind.Scene;
+                case Sound: return RemoteTimelineElementKind.Audio;
+                case Drawable: return RemoteTimelineElementKind.Other;
+            }
+        }
+        return RemoteTimelineElementKind.Other;
+    }
+
+    private static Task OnUIThreadAsync(Action action)
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            action();
+            return Task.CompletedTask;
+        }
+        return Dispatcher.UIThread.InvokeAsync(action).GetTask();
+    }
+
+    private static Task<T> OnUIThreadAsync<T>(Func<T> read)
+        => Dispatcher.UIThread.CheckAccess() ? Task.FromResult(read()) : Dispatcher.UIThread.InvokeAsync(read).GetTask();
+
+    public async ValueTask DisposeAsync()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
+        _stop.Cancel();
+        await OnUIThreadAsync(Detach).ConfigureAwait(false);
+    }
+}
+
+// What the overview needs of an element, read on the UI thread.
+internal readonly record struct RemoteTimelineElementSnapshot(
+    Guid Id, string Name, MediaTime Start, MediaTime Length, int Track, RemoteTimelineElementKind Kind, Color Color, bool IsEnabled);
+
+// What the overview needs of a scene, read on the UI thread in one pass over its elements.
+internal sealed record RemoteTimelineSnapshot(
+    string Path, MediaTime Start, MediaTime Duration, Rational FrameRate, IReadOnlyList<RemoteTimelineElementSnapshot> Elements,
+    IReadOnlyDictionary<int, string> LayerNames)
+{
+    public string LayerName(int track) => LayerNames.GetValueOrDefault(track, "");
+
+    public static RemoteTimelineSnapshot Take(Scene scene, string path)
+    {
+        var elements = new RemoteTimelineElementSnapshot[scene.Children.Count];
+        int index = 0;
+        foreach (Element element in scene.Children)
+        {
+            elements[index++] = new RemoteTimelineElementSnapshot(element.Id.Value, Shorten(element.Name.Value ?? ""), element.Start.Value,
+                element.Length.Value, element.ZIndex.Value, RemoteTimelineWatch.KindOf(element), element.AccentColor.Value,
+                element.IsEnabled.Value);
+        }
+        var names = new Dictionary<int, string>();
+        foreach (TimelineLayer layer in scene.Layers)
+        {
+            if (!string.IsNullOrEmpty(layer.Name.Value))
+                names[layer.ZIndex.Value] = Shorten(layer.Name.Value);
+        }
+        return new RemoteTimelineSnapshot(path, scene.Start.Value, scene.Duration.Value, scene.FrameRate.Value, elements, names);
+    }
+
+    private static string Shorten(string name)
+    {
+        if (name.Length <= RemoteTimelineWatch.MaxNameLength) return name;
+        int length = RemoteTimelineWatch.MaxNameLength;
+        // Never split a surrogate pair.
+        if (char.IsHighSurrogate(name[length - 1])) length--;
+        return name[..length];
+    }
+}

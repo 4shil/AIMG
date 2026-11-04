@@ -317,3 +317,322 @@ public class DockHostViewModel : IDisposable, IJsonSerializable, IToolDockHost
         Factory.InitLayout(layout);
         ShowLayout(layout);
         _builtInLayout = builtIn;
+        _layoutInitialized = true;
+    }
+
+    // The floating windows of the layout before go with it, as its tools do.
+    private void ShowLayout(IRootDock layout)
+    {
+        IRootDock previous = Layout.Value;
+        Layout.Value = layout;
+        previous.ExitWindows.Execute(null);
+    }
+
+    /// <summary>
+    /// Replaces the current layout with <paramref name="layout"/> and the tools it opens, and opens or closes the
+    /// project list as the layout has it.
+    /// </summary>
+    public void ApplyBuiltInLayout(BuiltInDockLayout layout)
+    {
+        _logger.LogInformation("Applying the built-in dock layout {Layout} ({SceneId})", layout, _sceneId);
+
+        // Dispose after the swap, and directly — CloseDockable would walk the old tree.
+        var previousTools = Factory.EnumerateTools().ToList();
+
+        var root = Factory.CreateLayout(layout);
+        Factory.InitLayout(root);
+        ShowLayout(root);
+        _builtInLayout = layout;
+        _layoutInitialized = true;
+
+        DisposeAll(previousTools, "replaced");
+
+        OpenDefaultTabs();
+        _editViewModel.OpenSelectionInPropertyTabs();
+
+        IsProjectListExpanded = BuiltInDockLayouts.ShowsProjectList(layout);
+    }
+
+    // The project list is the window's, not the dock's, but a layout keeps whether it is open with it. An editor without a
+    // window has the setting, as a window that opens now would have it. A scene in a window of its own has no project list, and
+    // leaves that of the main window as it is.
+    private bool IsProjectListExpanded
+    {
+        get => _editViewModel.EditorService.IsProjectListExpanded?.Value ?? ProjectListSetting.Value;
+        set
+        {
+            if (IsInWindowOfItsOwn)
+                return;
+
+            if (_editViewModel.EditorService.IsProjectListExpanded is { } list)
+                list.Value = value;
+            else
+                ProjectListSetting.Value = value;
+        }
+    }
+
+    private bool IsInWindowOfItsOwn => _editViewModel.EditorService.FindDetached(_editViewModel) is not null;
+
+    private IProperty<bool> ProjectListSetting
+        => _editViewModel.GetRequiredService<GlobalConfiguration>().ViewConfig.IsProjectListExpanded;
+
+    public void Dispose()
+    {
+        _logger.LogInformation("Disposing DockHostViewModel ({SceneId})", _sceneId);
+        foreach (var dockable in Factory.EnumerateTools().ToList())
+        {
+            Factory.CloseDockable(dockable);
+        }
+
+        // One with the preview is still open.
+        Layout.Value.ExitWindows.Execute(null);
+    }
+
+    public void WriteToJson(JsonObject json)
+    {
+        _logger.LogInformation("Writing DockHostViewModel to JSON ({SceneId})", _sceneId);
+        json["_dockVersion"] = DockVersion;
+        json["DockLayout"] = DockLayoutJsonWriter.SaveNode(Layout.Value);
+    }
+
+    public void ReadFromJson(JsonObject json)
+    {
+        _logger.LogInformation("Reading DockHostViewModel from JSON ({SceneId})", _sceneId);
+
+        if (IsCurrentVersion(json) &&
+            json.TryGetPropertyValue("DockLayout", out var layoutNode) &&
+            layoutNode is JsonObject layoutObj)
+        {
+            try
+            {
+                var reader = new DockLayoutJsonReader(
+                    Factory, _editViewModel, _logger, _sceneId, restoredTools: null, restoringArrangementOnly: false);
+                var restored = reader.RestoreNode(layoutObj);
+                if (restored is IRootDock rootDock)
+                {
+                    Factory.SetRootDock(rootDock);
+                    Factory.InitLayout(rootDock);
+                    ShowLayout(rootDock);
+                    _builtInLayout = null;
+                    _layoutInitialized = true;
+                }
+                else
+                {
+                    ResetToDefaultLayout("restored root dock was not an IRootDock");
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to restore dock layout, using defaults ({SceneId})", _sceneId);
+                ResetToDefaultLayout("restore threw an exception");
+            }
+        }
+        else if (BuiltInDockLayouts.TryRead(json, out BuiltInDockLayout? builtIn))
+        {
+            // A scene that was made to open in a built-in layout and has not been laid out since. The default tabs
+            // below lay it out.
+            _logger.LogInformation("Opening in the built-in dock layout {Layout} ({SceneId})", builtIn, _sceneId);
+            _builtInLayout = builtIn;
+        }
+        else
+        {
+            _logger.LogInformation(
+                "Dock layout version missing or mismatched, initializing defaults ({SceneId})",
+                _sceneId);
+        }
+
+        if (!HasOpenTabs())
+        {
+            OpenDefaultTabs();
+        }
+    }
+
+    public void ResetLayout()
+    {
+        ResetToDefaultLayout("user requested");
+        OpenDefaultTabs();
+        _editViewModel.OpenSelectionInPropertyTabs();
+    }
+
+    public bool OpenBehind(IToolContext tool)
+    {
+        if (!OpenToolTab(tool, target: null, activate: false)) return false;
+        if (FindDockable(tool) is { Owner: IDock { ActiveDockable: null } } alone)
+            Factory.SetActiveDockable(alone);
+        return true;
+    }
+
+    IDisposable IToolDockHost.KeepOpen(IToolContext tool)
+    {
+        if (FindDockable(tool) is not { } kept)
+            return Disposable.Empty;
+
+        kept.CanClose = false;
+        return Disposable.Create(() => kept.CanClose = true);
+    }
+
+    /// <summary>
+    /// Captures the current layout in the same shape <see cref="WriteToJson"/> writes, and whether the project list
+    /// is open with it, for <see cref="ApplyLayout"/> to restore later.
+    /// </summary>
+    /// <remarks>
+    /// Per-tool state (selected element ids, search text, ...) is dropped; it belongs to the scene
+    /// it was captured from. Only what a tool has of the layout itself stays, such as the width of the
+    /// timeline's layer headers.
+    /// </remarks>
+    public JsonObject CaptureLayout()
+    {
+        EnsureDefaultLayout();
+        var layout = new JsonObject
+        {
+            ["_dockVersion"] = DockVersion,
+            ["DockLayout"] = DockLayoutJsonWriter.SaveNode(Layout.Value, includeToolState: false),
+        };
+        // A layout taken in a window of its own does not say, and leaves the project list as it is where it is applied.
+        if (!IsInWindowOfItsOwn)
+            layout[DockLayoutProjectList.Key] = IsProjectListExpanded;
+
+        return layout;
+    }
+
+    /// <summary>
+    /// Replaces the current layout with a previously captured one, and opens or closes the project list as it was
+    /// captured. A layout that does not say leaves the project list as it is.
+    /// </summary>
+    /// <remarks>
+    /// The outgoing tool contexts are disposed and the incoming layout builds fresh ones against
+    /// this editor, so a layout captured elsewhere restores the arrangement only.
+    /// </remarks>
+    public bool ApplyLayout(JsonObject layout)
+    {
+        if (!ApplyLayout(layout, openDefaultTabs: true))
+            return false;
+
+        if (DockLayoutProjectList.Find(layout) is { } expanded)
+            IsProjectListExpanded = expanded;
+
+        return true;
+    }
+
+    // The project list stays as it is: the other scene's editor is in the same window.
+    internal void InheritLayout(DockHostViewModel source)
+        => ApplyLayout(source.CaptureLayout(), openDefaultTabs: source.HasOpenTabs());
+
+    private bool ApplyLayout(JsonObject layout, bool openDefaultTabs)
+    {
+        _logger.LogInformation("Applying a saved dock layout ({SceneId})", _sceneId);
+
+        // Restore first: a malformed preset must not leave the editor without a layout.
+        IRootDock restored;
+        // Collects every tool built during the walk, so a mid-walk failure can dispose them.
+        var built = new List<BeutlToolDockable>();
+        // A saved layout carries only the layout's part of a tool's state (see CaptureLayout), so the readers must
+        // be skipped.
+        var reader = new DockLayoutJsonReader(
+            Factory, _editViewModel, _logger, _sceneId, built, restoringArrangementOnly: true);
+        try
+        {
+            if (!IsCurrentVersion(layout))
+            {
+                _logger.LogWarning(
+                    "Saved dock layout was written by an incompatible version ({SceneId})", _sceneId);
+                return false;
+            }
+
+            if (!layout.TryGetPropertyValue("DockLayout", out JsonNode? layoutNode)
+                || layoutNode is not JsonObject layoutObj)
+            {
+                _logger.LogWarning("Saved dock layout has no DockLayout node ({SceneId})", _sceneId);
+                return false;
+            }
+
+            if (reader.RestoreNode(layoutObj) is not IRootDock rootDock)
+            {
+                _logger.LogWarning("Saved dock layout did not restore to an IRootDock ({SceneId})", _sceneId);
+                DisposeAll(built, "partially restored");
+                return false;
+            }
+
+            restored = rootDock;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to restore a saved dock layout ({SceneId})", _sceneId);
+            DisposeAll(built, "partially restored");
+            return false;
+        }
+
+        // Dispose after the swap, and directly — CloseDockable would walk the old tree.
+        var previousTools = Factory.EnumerateTools().ToList();
+
+        Factory.SetRootDock(restored);
+        Factory.InitLayout(restored);
+        ShowLayout(restored);
+        _builtInLayout = null;
+        _layoutInitialized = true;
+
+        DisposeAll(previousTools, "replaced");
+
+        if (openDefaultTabs && !HasOpenTabs())
+        {
+            OpenDefaultTabs();
+        }
+
+        _editViewModel.OpenSelectionInPropertyTabs();
+        return true;
+    }
+
+    // An empty tab left open is part of the layout too, so restoring it must not add the default tools.
+    private bool HasOpenTabs()
+    {
+        return Factory.EnumerateTools().Any()
+               || BeutlDockFactory.Traverse(Layout.Value).OfType<NewToolTabDockable>().Any();
+    }
+
+    private void DisposeAll(IEnumerable<BeutlToolDockable> tools, string what)
+    {
+        foreach (BeutlToolDockable tool in tools)
+        {
+            try
+            {
+                tool.Dispose();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to dispose a {What} tool tab ({SceneId})", what, _sceneId);
+            }
+        }
+    }
+
+    private static bool IsCurrentVersion(JsonObject json)
+    {
+        return json.TryGetPropertyValue("_dockVersion", out JsonNode? node)
+               && node is JsonValue value
+               && value.TryGetValue(out int version)
+               && version == DockVersion;
+    }
+
+    private void ResetToDefaultLayout(string reason)
+    {
+        _logger.LogWarning("Resetting dock layout to defaults ({Reason}, {SceneId})", reason, _sceneId);
+        foreach (var tool in Factory.EnumerateTools().ToList())
+        {
+            try
+            {
+                Factory.CloseDockable(tool);
+            }
+            catch
+            {
+            }
+        }
+
+        _layoutInitialized = false;
+        _builtInLayout = null;
+        EnsureDefaultLayout();
+    }
+}
+
+// A tool released while its extension reloads. ExtensionType is the persisted name of its ToolTabExtension; Place is
+// the empty tab that holds its place, or null when it had none, and Dock the dock it was in.
+internal sealed record HeldToolTab(
+    string ExtensionType, string Name, string Id, JsonObject? State, NewToolTabDockable? Place, IToolDock? Dock);

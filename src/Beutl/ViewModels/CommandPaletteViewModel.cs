@@ -266,3 +266,272 @@ public sealed class CommandPaletteViewModel : IDisposable
         {
             if (ReferenceEquals(_interaction, interaction))
             {
+                _interaction = null;
+                SetPrompt(null);
+                Hide();
+            }
+
+            interaction.Dispose();
+        }
+    }
+
+    internal async Task<object?> RequestPromptAsync(
+        CommandPaletteInteractionSession interaction,
+        Func<CommandPalettePromptViewModel> createPrompt, string value, CancellationToken cancellationToken)
+    {
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            return await Dispatcher.UIThread.InvokeAsync(() =>
+                RequestPromptAsync(interaction, createPrompt, value, cancellationToken));
+        }
+
+        if (_disposed || !ReferenceEquals(_interaction, interaction)
+            || interaction.CancellationToken.IsCancellationRequested || cancellationToken.IsCancellationRequested)
+            return null;
+
+        if (Prompt.Value is { IsCompleted: false })
+            throw new InvalidOperationException("Await the current command prompt before requesting another one.");
+
+        CommandPalettePromptViewModel prompt = createPrompt();
+        SetPrompt(prompt);
+        ReleaseCommands();
+        Query.Value = value;
+        if (!ReferenceEquals(_interaction, interaction) || !ReferenceEquals(Prompt.Value, prompt)
+            || !TryUpdatePrompt(prompt, value))
+            return null;
+        IsOpen.Value = true;
+
+        using CancellationTokenRegistration registration = cancellationToken.Register(() =>
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (ReferenceEquals(_interaction, interaction) && ReferenceEquals(Prompt.Value, prompt)
+                    && !prompt.IsCompleted)
+                    Close();
+            }));
+        object? answer = await prompt.Completion;
+        HideAfterAnsweredPrompt(prompt);
+        return answer;
+    }
+
+    // Posted as the handler resumes from the answer, so a next step it requests straight away keeps the
+    // palette open. Posted with the answer instead, it would race that resumption, which runtime async
+    // delivers through the thread pool (dotnet/runtime#137351). A handler that goes on to other work (opening
+    // a project, committing) must not leave the answered prompt on screen; a later request reopens it.
+    private void HideAfterAnsweredPrompt(CommandPalettePromptViewModel prompt)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (ReferenceEquals(Prompt.Value, prompt) && IsOpen.Value)
+                Hide();
+        }, DispatcherPriority.Background);
+    }
+
+    private bool TryUpdatePrompt(CommandPalettePromptViewModel prompt, string value)
+    {
+        try
+        {
+            prompt.Update(value);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Close();
+            ReportInteractionFailure(ex, "A command palette validator failed.");
+            return false;
+        }
+    }
+
+    private void ReportInteractionFailure(Exception exception, string message)
+    {
+        _logger.LogError(exception, "{Message}", message);
+        Notifications.ShowError(MessageStrings.UnexpectedError, MessageStrings.OperationFailed);
+    }
+
+    private void SetPrompt(CommandPalettePromptViewModel? prompt)
+    {
+        CommandPalettePromptViewModel? previous = Prompt.Value;
+        Prompt.Value = prompt;
+        IsPrompting.Value = prompt is not null;
+        Placeholder.Value = prompt?.Placeholder ?? Strings.CommandPalette_Placeholder;
+        previous?.Dispose();
+    }
+
+    public void MoveSelection(int delta)
+    {
+        if (Prompt.Value is { IsPick: true } prompt)
+        {
+            prompt.MoveSelection(delta);
+            return;
+        }
+        if (_filteredCommands.Count == 0)
+        {
+            SelectedCommand.Value = null;
+            return;
+        }
+
+        int currentIndex = SelectedCommand.Value is { } current
+            ? _filteredCommands.IndexOf(current)
+            : -1;
+        int next = currentIndex + delta;
+        if (next < 0) next = 0;
+        if (next >= _filteredCommands.Count) next = _filteredCommands.Count - 1;
+        SelectedCommand.Value = _filteredCommands[next];
+    }
+
+    public void SelectFirst()
+    {
+        if (Prompt.Value is { IsPick: true } prompt)
+        {
+            prompt.SelectedChoice.Value = prompt.FilteredChoices.FirstOrDefault();
+            return;
+        }
+        SelectedCommand.Value = _filteredCommands.FirstOrDefault();
+    }
+
+    public void SelectLast()
+    {
+        if (Prompt.Value is { IsPick: true } prompt)
+        {
+            prompt.SelectedChoice.Value = prompt.FilteredChoices.LastOrDefault();
+            return;
+        }
+        SelectedCommand.Value = _filteredCommands.LastOrDefault();
+    }
+
+    // CanExecute はパレットを開いた時点とクエリ変更時に評価するほか、
+    // RebuildSnapshot で購読した StateChanged 通知 (s_stateChangeThrottle 経由) でも再評価される。
+    private void RefreshFiltered()
+    {
+        if (_interaction is not null) return;
+        string query = Query.Value?.Trim() ?? string.Empty;
+
+        var matches = new List<CommandPaletteItemViewModel>();
+        foreach (PaletteCommand command in _snapshot)
+        {
+            int relevance = ScoreMatch(command, query);
+            if (relevance < 0)
+            {
+                continue;
+            }
+
+            bool isEnabled;
+            try
+            {
+                isEnabled = command.CanExecute();
+            }
+            catch
+            {
+                isEnabled = false;
+            }
+
+            matches.Add(new CommandPaletteItemViewModel(command, isEnabled, relevance));
+        }
+
+        matches.Sort((a, b) =>
+        {
+            int byRelevance = b.Relevance.CompareTo(a.Relevance);
+            if (byRelevance != 0) return byRelevance;
+            int byEnabled = b.IsEnabled.CompareTo(a.IsEnabled);
+            if (byEnabled != 0) return byEnabled;
+            return string.Compare(a.DisplayName, b.DisplayName, StringComparison.CurrentCultureIgnoreCase);
+        });
+
+        ApplyFilteredCommands(matches);
+        HasNoResults.Value = _filteredCommands.Count == 0 && !string.IsNullOrEmpty(query);
+    }
+
+    // Clear+Add せず、同じ PaletteCommand インスタンスかつ IsEnabled が同一の項目は再利用して
+    // リスト更新時のチラつきを抑える。RebuildSnapshot 後は Id が同じでも別インスタンスの
+    // デリゲートを保持する PaletteCommand に差し替わるため、参照同一性で比較して必ず置換する。
+    private void ApplyFilteredCommands(List<CommandPaletteItemViewModel> next)
+    {
+        string? previousSelectedId = SelectedCommand.Value?.Command.Id;
+
+        int common = Math.Min(_filteredCommands.Count, next.Count);
+        for (int i = 0; i < common; i++)
+        {
+            CommandPaletteItemViewModel existing = _filteredCommands[i];
+            CommandPaletteItemViewModel candidate = next[i];
+            if (!ReferenceEquals(existing.Command, candidate.Command)
+                || existing.IsEnabled != candidate.IsEnabled)
+            {
+                _filteredCommands[i] = candidate;
+            }
+        }
+
+        while (_filteredCommands.Count > next.Count)
+        {
+            _filteredCommands.RemoveAt(_filteredCommands.Count - 1);
+        }
+
+        for (int i = _filteredCommands.Count; i < next.Count; i++)
+        {
+            _filteredCommands.Add(next[i]);
+        }
+
+        CommandPaletteItemViewModel? preserved = previousSelectedId is null
+            ? null
+            : _filteredCommands.FirstOrDefault(i => i.Command.Id == previousSelectedId);
+        SelectedCommand.Value = preserved ?? _filteredCommands.FirstOrDefault();
+    }
+
+    private static int ScoreMatch(PaletteCommand command, string query)
+    {
+        if (string.IsNullOrEmpty(query))
+        {
+            return 0;
+        }
+
+        PaletteSearchText english = command.EnglishSearchText;
+        (string Text, int BaseScore)[] texts =
+        [
+            (SearchWords.Fold(command.DisplayName), 100), (SearchWords.Fold(english.DisplayName), 100),
+            (SearchWords.Fold(command.Description), 60), (SearchWords.Fold(english.Description), 60),
+            (SearchWords.Fold(command.CategoryName), 40), (SearchWords.Fold(english.CategoryName), 40),
+        ];
+        int Best(string needle) => texts.Max(text => ScoreText(text.Text, needle, text.BaseScore));
+
+        int phrase = Best(SearchWords.Fold(query));
+        string[] words = SearchWords.Parse(query).Words;
+        if (phrase >= 0 || words.Length < 2) return phrase;
+
+        // The words apart rank below the typed phrase anywhere, and by their weakest.
+        int weakest = words.Min(Best);
+        return weakest < 0 ? -1 : weakest / 4;
+    }
+
+    private static int ScoreText(string haystack, string needle, int baseScore)
+    {
+        int idx = haystack.IndexOf(needle, StringComparison.Ordinal);
+        if (idx < 0 || haystack.Length == 0) return -1;
+
+        int score = baseScore;
+        if (idx == 0)
+        {
+            score += 30;
+        }
+        else if (!char.IsLetterOrDigit(haystack[idx - 1]))
+        {
+            score += 15;
+        }
+
+        return score;
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        Close();
+        _promptQuerySubscription.Dispose();
+        _querySubscription.Dispose();
+        _activeTabSubscription.Dispose();
+        _stateChangeSubscriptions.Dispose();
+        IsOpen.Dispose();
+        Query.Dispose();
+        SelectedCommand.Dispose();
+        HasNoResults.Dispose();
+        Prompt.Dispose();
+        IsPrompting.Dispose();
+        Placeholder.Dispose();
+    }
+}
