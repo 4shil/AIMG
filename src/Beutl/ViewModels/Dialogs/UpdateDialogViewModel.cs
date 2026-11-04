@@ -492,3 +492,498 @@ public class UpdateDialogViewModel
     {
         UpdateDownloadCache? cache = null;
         string? bundle = null;
+        try
+        {
+            FlatpakUpdater flatpak = _flatpak ?? FlatpakUpdater.Create();
+            flatpak.RemoveEarlierDownloads();
+            // A bundle still waiting for Install when Beutl quit is reused by its digest, and the others are removed.
+            cache = UpdateDownloadCache.Open(flatpak.DownloadDirectory);
+            bundle = _downloadFile = await DownloadFile(cache);
+            if (bundle == null) return AppUpdatePhase.Failed;
+            await PrepareExtensionUpdatesAsync();
+            _cts.Token.ThrowIfCancellationRequested();
+            // Keep the bundle until the user chooses Install. Retrying an explicitly requested
+            // installation already has that choice, including when the host asks for authorization again.
+            Task installRequested = _flatpakInstallRequested!.Task;
+            if (!installRequested.IsCompleted)
+            {
+                IsPrimaryButtonEnabled.Value = true;
+                SecondaryButtonText.Value = MessageStrings.UpdateAction_Later;
+                Phase.Value = AppUpdatePhase.Ready;
+                await installRequested.WaitAsync(_cts.Token);
+            }
+
+            _cts.Token.ThrowIfCancellationRequested();
+            IsPrimaryButtonEnabled.Value = false;
+            SecondaryButtonText.Value = MessageStrings.UpdateAction_RunInBackground;
+            ProgressText.Value = ExtensionsStrings.Installing;
+            IsIndeterminate.Value = true;
+            Phase.Value = AppUpdatePhase.Installing;
+            await flatpak.InstallAsync(bundle, _cts.Token);
+            ProgressText.Value = MessageStrings.FlatpakUpdateCompleted;
+            return AppUpdatePhase.Completed;
+        }
+        catch (OperationCanceledException) { ProgressText.Value = MessageStrings.Canceled; return AppUpdatePhase.Canceled; }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to install update");
+            ProgressText.Value = ex.Message;
+            ProgressValue.Value = 0;
+            return AppUpdatePhase.Failed;
+        }
+        finally
+        {
+            IsPrimaryButtonEnabled.Value = false;
+            IsIndeterminate.Value = false;
+            CloseButtonText.Value = Strings.Close;
+            try { if (bundle != null) File.Delete(bundle); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            { _logger.LogWarning(ex, "Failed to remove update download"); }
+            cache?.Dispose();
+        }
+    }
+
+    internal static string FormatDownloadProgress(long downloaded, long total)
+        => $"{MessageStrings.Downloading} {downloaded * 100 / total}% "
+           + $"({StringFormats.ToHumanReadableSize(downloaded)} / {StringFormats.ToHumanReadableSize(total)})";
+
+    // Names the step that failed, then the cause when it adds something.
+    internal static string DescribeFailure(string step, Exception exception)
+        => exception.Message == step ? step : $"{step}\n{exception.Message}";
+
+    // Only the Linux zip and the macOS app install from an unpacked update. Windows and macOS zips
+    // are no longer published and have no update path.
+    private static bool Unpacks(AssetMetadataJson metadata)
+        => (metadata.Type == "zip" && OperatingSystem.IsLinux()) || metadata.Type == "app";
+
+    // Unpacks a zip or app update into an empty staging folder and offers the restart.
+    private async Task<bool> StageExtractedUpdateAsync(AssetMetadataJson metadata, string file)
+    {
+        var destination = metadata.Type == "zip" ? UpdateFolders.ZipStagingDirectory : UpdateFolders.UpdateStagingRoot;
+
+        try
+        {
+            UpdateFolders.PrepareStagingDirectory(destination);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogError(ex, "Failed to prepare the update folder {Destination}", destination);
+            ProgressText.Value = DescribeFailure(MessageStrings.OperationFailed, ex);
+            return false;
+        }
+
+        var result = await ExtractIfNeeded(metadata, file, destination);
+        if (!result) return false;
+
+        ProgressText.Value = MessageStrings.ApplicationRestartRequired;
+        return true;
+    }
+
+    // Writes the update script resource to the home directory's tmp folder. A script that
+    // cannot be loaded is reported and gives no path.
+    private async Task<string?> WriteUpdateScriptAsync(string fileName, string resourceName)
+    {
+        string scriptPath = UpdateFolders.GetScriptPath(fileName);
+        await using (var fs = File.Create(scriptPath))
+        {
+            if (!await LoadScript(resourceName, fs))
+            {
+                ProgressText.Value = MessageStrings.FailedToLoadScript;
+                return null;
+            }
+        }
+
+        return scriptPath;
+    }
+
+    // The file the update downloads to: a sanitized name the server or the URL gives it, in the cache's folder,
+    // which is created when missing.
+    private string ResolveDownloadTarget(HttpResponseMessage response, string directory)
+    {
+        if (!Directory.Exists(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        string name = UpdateDownloadCache.NormalizeFileName(response.Content.Headers.ContentDisposition?.FileName)
+            ?? UpdateDownloadCache.NormalizeFileName(Uri.TryCreate(Update.DownloadUrl, UriKind.Absolute, out Uri? uri)
+                ? Uri.UnescapeDataString(uri.AbsolutePath)
+                : null)
+            ?? "update";
+
+        string file = Path.GetFullPath(Path.Combine(directory, name));
+        if (!FilePathComparison.IsSameOrDescendant(directory, file))
+            throw new InvalidDataException(MessageStrings.DownloadFailed);
+
+        _logger.LogInformation("Resolved download file name: {FileName}", name);
+        return file;
+    }
+
+    // The digest is hex, optionally written the way GitHub release assets spell it.
+    private static string? NormalizeSha256(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+
+        string hash = value.Trim();
+        if (hash.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+            hash = hash["sha256:".Length..];
+        if (hash.Length != 64 || !hash.All(Uri.IsHexDigit))
+            throw new InvalidDataException(MessageStrings.DownloadFailed);
+
+        return hash;
+    }
+
+    // Test seam: only tests pass maximumBytes.
+    internal async Task<string?> DownloadFile(UpdateDownloadCache cache, long? maximumBytes = null)
+    {
+        string? temporaryPath = null;
+        try
+        {
+            ProgressValue.Value = 0;
+            ProgressMax.Value = 1;
+            IsIndeterminate.Value = false;
+            ProgressText.Value = MessageStrings.Downloading;
+            var ct = _cts.Token;
+            if (!Uri.TryCreate(Update.DownloadUrl, UriKind.Absolute, out Uri? uri)
+                || uri.Scheme != Uri.UriSchemeHttps)
+                throw new InvalidDataException(MessageStrings.DownloadFailed);
+
+            string? expectedHash = NormalizeSha256(Update.Sha256);
+            long limit = maximumBytes ?? (IsFlatpak ? FlatpakUpdater.MaximumBundleBytes : long.MaxValue);
+            if (expectedHash != null && await cache.FindVerifiedAsync(expectedHash, limit, ct) is { } cachedFile)
+            {
+                _logger.LogInformation("Reusing verified update {FilePath}", cachedFile);
+                return CompleteDownload(cachedFile, cache);
+            }
+
+            _logger.LogInformation("Downloading update from {DownloadUrl}", Update.DownloadUrl);
+            // A client that was passed in outlives this attempt, so a retry can use it again.
+            using var ownedClient = _httpClient == null ? new HttpClient() : null;
+            HttpClient client = _httpClient ?? ownedClient!;
+            using var response =
+                await client.GetAsync(Update.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct);
+            response.EnsureSuccessStatusCode();
+            // A redirect may leave HTTPS, so check where the response actually came from.
+            if (response.RequestMessage?.RequestUri is { } finalUri
+                && !string.Equals(finalUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException(MessageStrings.DownloadFailed);
+
+            long? contentLength = response.Content.Headers.ContentLength;
+            if (contentLength > limit) throw new InvalidDataException(MessageStrings.DownloadFailed);
+            var file = ResolveDownloadTarget(response, cache.DirectoryPath);
+
+            if (expectedHash == null)
+            {
+                // Older responses have no digest; verify every download that carries one.
+                _logger.LogWarning(
+                    "The update response has no SHA-256 hash; the downloaded file cannot be verified.");
+            }
+
+            using IncrementalHash? hash = expectedHash != null
+                ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
+                : null;
+
+            // Download beside the target and publish only a complete, verified file.
+            const int bufferSize = 81920;
+            temporaryPath = Path.Combine(Path.GetDirectoryName(file)!, $".{Guid.NewGuid():N}.part");
+            await using (var destination = new FileStream(
+                             temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                             bufferSize, FileOptions.Asynchronous))
+            {
+                await using Stream download = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+
+                IsIndeterminate.Value = !contentLength.HasValue;
+                byte[] buffer = new byte[bufferSize];
+                long totalBytesRead = 0;
+                long shownPercent = -1;
+                int bytesRead;
+                while ((bytesRead = await download.ReadAsync(buffer, ct).ConfigureAwait(false)) != 0)
+                {
+                    totalBytesRead += bytesRead;
+                    if (totalBytesRead > limit || (contentLength.HasValue && totalBytesRead > contentLength.Value))
+                        throw new InvalidDataException(MessageStrings.DownloadFailed);
+                    hash?.AppendData(buffer, 0, bytesRead);
+                    await destination.WriteAsync(buffer.AsMemory(0, bytesRead), ct).ConfigureAwait(false);
+                    if (contentLength > 0)
+                    {
+                        ProgressValue.Value = totalBytesRead / (double)contentLength.Value;
+                        long percent = totalBytesRead * 100 / contentLength.Value;
+                        if (percent != shownPercent)
+                        {
+                            shownPercent = percent;
+                            DownloadProgress.Value = percent / 100.0;
+                            ProgressText.Value = FormatDownloadProgress(totalBytesRead, contentLength.Value);
+                        }
+                    }
+                }
+
+                if (totalBytesRead == 0 || (contentLength.HasValue && totalBytesRead != contentLength.Value))
+                    throw new InvalidDataException(MessageStrings.DownloadFailed);
+            }
+
+            if (hash != null)
+            {
+                string actualHash = Convert.ToHexString(hash.GetHashAndReset());
+                if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    _logger.LogError(
+                        "The update file does not match its advertised SHA-256. Expected {Expected}, got {Actual}.",
+                        expectedHash, actualHash);
+                    throw new InvalidDataException(MessageStrings.DownloadFailed);
+                }
+            }
+
+            ct.ThrowIfCancellationRequested();
+            File.Move(temporaryPath, file, overwrite: true);
+            temporaryPath = null;
+
+            _logger.LogInformation("Downloaded update to {FilePath}", file);
+            return CompleteDownload(file, cache);
+        }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        {
+            _logger.LogWarning("Download canceled");
+            ProgressText.Value = MessageStrings.Canceled;
+            return null;
+        }
+        catch (Exception e)
+        {
+            // Includes the HTTP client's own timeout, which is a failure the user did not ask for.
+            _logger.LogError(e, "Failed to download update");
+            ProgressText.Value = DescribeFailure(MessageStrings.DownloadFailed, e);
+            return null;
+        }
+        finally
+        {
+            DownloadProgress.Value = null;
+            if (temporaryPath != null)
+            {
+                try { File.Delete(temporaryPath); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                { _logger.LogWarning(ex, "Failed to remove the incomplete update download"); }
+            }
+        }
+    }
+
+    private string CompleteDownload(string file, UpdateDownloadCache cache)
+    {
+        cache.RemoveOtherDownloads(file);
+        ProgressText.Value = MessageStrings.DownloadComplete;
+        ProgressValue.Value = 1;
+        IsIndeterminate.Value = false;
+        return file;
+    }
+
+    private async Task<bool> ExtractIfNeeded(AssetMetadataJson metadata, string file, string destination)
+    {
+        var ct = _cts.Token;
+        bool extracted = false;
+        _logger.LogInformation("Extracting update to {Destination}", destination);
+        try
+        {
+            if (metadata.Type is "zip")
+            {
+                // Not back on the caller's context: like the extractor's own awaits, the rest of
+                // this method runs wherever the extraction finished.
+                await ExtractZipAsync(metadata, file, destination, ct).ConfigureAwait(false);
+            }
+            else if (metadata.Type is "app")
+            {
+                await ExtractAppBundleAsync(metadata, file, destination, ct);
+            }
+
+            if (string.IsNullOrWhiteSpace(Update.Sha256)) File.Delete(file);
+            _logger.LogInformation("Extraction complete");
+            ProgressText.Value = MessageStrings.ExtractionComplete;
+            ProgressValue.Value = ProgressMax.Value;
+            IsIndeterminate.Value = false;
+            extracted = true;
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogWarning("Extraction canceled");
+            ProgressText.Value = MessageStrings.Canceled;
+            return false;
+        }
+        catch (Exception e)
+        {
+            _logger.LogError(e, "Failed to extract update");
+            ProgressText.Value = DescribeFailure(MessageStrings.OperationFailed, e);
+            return false;
+        }
+        finally
+        {
+            if (!extracted)
+            {
+                try
+                {
+                    if (Directory.Exists(destination))
+                        Directory.Delete(destination, recursive: true);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to remove incomplete update files from {Destination}.", destination);
+                }
+            }
+        }
+    }
+
+    private async Task ExtractZipAsync(
+        AssetMetadataJson metadata,
+        string file,
+        string destination,
+        CancellationToken ct)
+    {
+        using var source = ZipFile.Open(file, ZipArchiveMode.Read);
+        string extractionRoot = Path.GetFullPath(destination);
+        if (!Path.EndsInDirectorySeparator(extractionRoot))
+            extractionRoot += Path.DirectorySeparatorChar;
+
+        ProgressMax.Value = source.Entries.Count;
+        ProgressText.Value = MessageStrings.Extracting;
+        foreach (var entry in source.Entries)
+        {
+            if (entry.Length != 0)
+            {
+                string dst = Path.GetFullPath(Path.Combine(extractionRoot, entry.FullName));
+                if (!dst.StartsWith(extractionRoot, StringComparison.Ordinal))
+                {
+                    _logger.LogError("Entry is outside of the target directory: {Entry}", entry.FullName);
+                    throw new InvalidOperationException("Entry is outside of the target directory.");
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+                // The framework extractor restores Unix permissions from the ZIP, including
+                // the executable bits required by the FFmpeg worker and other helper apps.
+                await entry.ExtractToFileAsync(dst, overwrite: true, ct).ConfigureAwait(false);
+            }
+
+            ProgressValue.Value++;
+        }
+
+        ValidateApplicationPayload(metadata, destination);
+    }
+
+    private async Task ExtractAppBundleAsync(
+        AssetMetadataJson metadata,
+        string file,
+        string destination,
+        CancellationToken ct)
+    {
+        IsIndeterminate.Value = true;
+        var psi = new ProcessStartInfo("/usr/bin/ditto")
+        {
+            ArgumentList =
+            {
+                "-xk",
+                file,
+                destination
+            }
+        };
+        using var process = Process.Start(psi);
+        if (process == null)
+        {
+            _logger.LogError("Failed to start ditto");
+            throw new InvalidOperationException("Failed to start ditto");
+        }
+
+        try
+        {
+            await process.WaitForExitAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            // Join the extractor before removing its partial output.
+            if (!process.HasExited)
+                process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync(CancellationToken.None);
+            throw;
+        }
+
+        string contents = Path.Combine(destination, "Beutl.app", "Contents");
+        string executable = Path.Combine(contents, "MacOS", "Beutl");
+        if (process.ExitCode != 0
+            || !File.Exists(Path.Combine(contents, "Info.plist"))
+            || !File.Exists(executable)
+            || new FileInfo(executable).Length == 0)
+        {
+            _logger.LogError("The update bundle was not completely extracted. Exit code: {ExitCode}",
+                process.ExitCode);
+            throw new InvalidDataException(MessageStrings.OperationFailed);
+        }
+
+        ValidateApplicationPayload(metadata, Path.Combine(contents, "MacOS"));
+    }
+
+    private void ValidateApplicationPayload(AssetMetadataJson metadata, string directory)
+    {
+        // Windows updates through its installer, so only Linux zips and the macOS app get here.
+        string executable = metadata.OS switch
+        {
+            "linux" or "osx" => "Beutl",
+            _ => throw new InvalidDataException(MessageStrings.OperationFailed),
+        };
+        List<string> requiredFiles = [executable, "Beutl.dll", "Beutl.deps.json", "Beutl.runtimeconfig.json"];
+        if (string.Equals(metadata.Standalone, "true", StringComparison.OrdinalIgnoreCase))
+        {
+            requiredFiles.Add("System.Private.CoreLib.dll");
+            foreach (string library in new[] { "coreclr", "hostfxr", "hostpolicy" })
+            {
+                requiredFiles.Add(metadata.OS switch
+                {
+                    "linux" => "lib" + library + ".so",
+                    _ => "lib" + library + ".dylib",
+                });
+            }
+        }
+
+        // A valid ZIP is not necessarily an application. Reject incomplete payloads before
+        // enabling installation: the updater removes its backup after a successful copy.
+        foreach (string required in requiredFiles)
+        {
+            string path = Path.Combine(directory, required);
+            if (!File.Exists(path) || new FileInfo(path).Length == 0)
+            {
+                _logger.LogError("The update is missing a required nonempty file: {File}", required);
+                throw new InvalidDataException(MessageStrings.OperationFailed);
+            }
+        }
+    }
+
+    // Whether the ready update installs when Beutl quits; closing the dialog then keeps it so.
+    internal bool IsInstallScheduledOnQuit => _installOnQuit;
+
+    public void Cancel()
+    {
+        if (_cts.IsCancellationRequested) return;
+        _logger.LogInformation("Canceling update process");
+        _cts.Cancel();
+
+        if (Phase.Value is AppUpdatePhase.Preparing or AppUpdatePhase.Ready or AppUpdatePhase.Installing or AppUpdatePhase.Failed)
+        {
+            Phase.Value = AppUpdatePhase.Canceled;
+        }
+    }
+
+    private async Task<bool> LoadScript(string name, Stream stream)
+    {
+        _logger.LogInformation("Loading script {Name}", name);
+        var source = typeof(UpdateDialogViewModel).Assembly.GetManifestResourceStream(name);
+        if (source == null)
+        {
+            _logger.LogError("Failed to load script {Name}", name);
+            return false;
+        }
+
+        using var reader = new StreamReader(source);
+        await using var writer = new StreamWriter(stream);
+
+        var renderer = new SimpleTemplateRenderer(
+            await reader.ReadToEndAsync(), [typeof(Strings), typeof(MessageStrings)]);
+        var script = renderer.Render();
+        await writer.WriteAsync(script);
+        return true;
+    }
+}

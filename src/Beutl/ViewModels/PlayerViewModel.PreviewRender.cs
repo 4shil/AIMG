@@ -321,3 +321,326 @@ public partial class PlayerViewModel
                 && !IsPlaying.Value
                 && (effectivePrevCount > 0 || effectiveNextCount > 0);
 
+            IReadOnlyList<OnionSkinSample> onionSamples = [];
+            if (useOnionSkin)
+            {
+                onionSamples = OnionSkinHelper.EnumerateOnionSkinTimes(
+                    frame, drawingScene.Start.Value, drawingScene.Duration.Value, rate,
+                    effectivePrevCount, effectiveNextCount,
+                    onionPrevOpacity, onionNextOpacity);
+                onionSampleCount = onionSamples.Count;
+                if (onionSamples.Count == 0)
+                {
+                    // Range clamp emptied everything — fall back to the cache-aware path
+                    // instead of taking the heavier (cache-less) onion branch for nothing.
+                    _logger.LogDebug(
+                        "Onion skin enabled but no samples in range at frame {Frame}; using normal preview.",
+                        frame);
+                    useOnionSkin = false;
+                }
+            }
+
+            using EffectComparisonFrame? comparisonFrame = renderScene is null ? null : RenderComparisonBefore(renderScene, time);
+            // The clean output is for watching, so it keeps the effects that the editing stage hides.
+            using Ref<Bitmap>? wholeChainClean = disabledEffects is null
+                ? null
+                : RenderWholeChainCleanFrame(drawingRenderer, cacheManager, time, frame, _isOnScreen.Value);
+            using Ref<Bitmap> bitmapRef = GetPreviewFrame(drawingRenderer, cacheManager, time, frame, disabledEffects, stage as FilterEffect,
+                useCache: _isOnScreen.Value && !useOnionSkin && disabledEffects is null && comparison is null,
+                out GraphEditingFrame? graphEditingFrame, out PreviewRenderDiagnostics diagnostics);
+            Bitmap bitmap = bitmapRef.Value;
+            using Ref<Bitmap>? cleanFrame = wholeChainClean is not null ? null
+                : useOnionSkin ? CopyCleanFrame(drawingRenderer, bitmap)
+                : CreatePlaybackCleanFrame(drawingRenderer, bitmapRef);
+            if (useOnionSkin)
+            {
+                using var canvas = new SKCanvas(bitmap.SKBitmap);
+                DrawOnionSkin(drawingRenderer, canvas, time, frame, onionSamples, disabledEffects, token);
+            }
+
+            if (token.IsCancellationRequested)
+                return;
+
+            if (comparisonFrame is not null && !IsCurrentComparisonRender(token, comparisonFrame.Target))
+                return;
+
+            // The tool handles query the live drawables' geometry. Prepare it before UpdateImage raises
+            // PreviewInvalidated so the UI thread can apply precomputed overlay geometry without blocking.
+            if (comparisonFrame is not null && (IsMoveMode.Value || IsCameraMode.Value))
+                renderer.UpdateFrame(renderer.Compositor.EvaluateGraphics(time));
+
+            if (overlayTarget is { } target)
+            {
+                (Rect LocalBounds, Matrix UserMatrix, Point PivotLocal)? geometry = ComputeOverlayGeometryOnRenderThread(
+                    renderer, target.Target, scene.FrameSize.Value.ToSize(1.0f), time, target.AllowLayoutFallback);
+                Volatile.Write(
+                    ref _precomputedOverlayGeometry,
+                    new PrecomputedOverlayGeometry(target.Target, time, target.AllowLayoutFallback, geometry));
+            }
+            else
+            {
+                Volatile.Write(ref _precomputedOverlayGeometry, null);
+            }
+
+            UpdateImage(bitmapRef, wholeChainClean ?? cleanFrame, time, editingStage: disabledEffects is null ? null : stage,
+                graphEditingFrame: graphEditingFrame, comparison: comparisonFrame);
+
+            // Dispose と並走した場合に AfterRendered が破棄されている可能性があるためトークンを確認する
+            if (!token.IsCancellationRequested)
+            {
+                AfterRendered.OnNext(Unit.Default);
+                UpdatePreviewRenderStatus(error: null, diagnostics, () => !token.IsCancellationRequested);
+            }
+        }
+        catch (ObjectDisposedException) when (token.IsCancellationRequested)
+        {
+            // Dispose 中のレースで AfterRendered などが破棄された場合のみ無視する。
+            // 通常再生中の予期しない ObjectDisposedException は下の catch で表面化させる。
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex,
+                "An exception occurred while drawing the frame. onionSkin={UseOnionSkin}, sampleCount={Count}, frame={Frame}.",
+                useOnionSkin, onionSampleCount, frame);
+            UpdatePreviewRenderStatus(MessageStrings.FrameDrawingException, default,
+                () => !token.IsCancellationRequested);
+        }
+        finally
+        {
+            CompletePreviewRender(token);
+        }
+    }
+
+    private (Rect LocalBounds, Matrix UserMatrix, Point PivotLocal)? ComputeOverlayGeometryOnRenderThread(
+        SceneRenderer renderer,
+        Drawable target,
+        Size availableSize,
+        MediaTime ctxTime,
+        bool allowLayoutFallback)
+    {
+        try
+        {
+            if (!TryGetOverlayBounds(renderer, target, allowLayoutFallback, out Rect? bounds))
+                return null;
+
+            Drawable.Resource? renderedResource = renderer.Time == ctxTime
+                ? renderer.TryGetRenderedDrawableResource(target)
+                : null;
+            Drawable.Resource? ownedResource = null;
+            try
+            {
+                Drawable.Resource resource = renderedResource
+                    ?? (ownedResource = target.ToResource(new CompositionContext(ctxTime)
+                    {
+                        Fonts = renderer.Compositor.Fonts,
+                        Decoders = renderer.Compositor.Decoders,
+                    }));
+
+                return MeasureOverlayGeometry(renderer, target, resource, bounds, availableSize, allowLayoutFallback);
+            }
+            finally
+            {
+                ownedResource?.Dispose();
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+        {
+            _logger.LogDebug(ex, "Failed to precompute overlay geometry for {DrawableType}.", target.GetType().Name);
+            return null;
+        }
+    }
+
+    internal static bool TryGetOverlayBounds(SceneRenderer renderer, Drawable target, bool allowLayoutFallback, out Rect? bounds)
+    {
+        bounds = renderer.GetBoundary(target, out bool unknownEffectBounds);
+        // An effect with draw-time bounds still has a drawable in this frame. GetLocalBoundary
+        // can place its handles using the drawable's layout box and the transform it drew under.
+        return allowLayoutFallback || unknownEffectBounds || bounds is { Width: > 0, Height: > 0 };
+    }
+
+    // The overlay box of target from its evaluated resource and the renderer's boundary of it. Render thread only.
+    internal static (Rect LocalBounds, Matrix UserMatrix, Point PivotLocal)? MeasureOverlayGeometry(
+        SceneRenderer renderer,
+        Drawable target,
+        Drawable.Resource resource,
+        Rect? bounds,
+        Size availableSize,
+        bool allowLayoutFallback)
+    {
+        Size localSize = resource.Measure(availableSize);
+        if (localSize.Width <= 0 || localSize.Height <= 0)
+            return null;
+
+        Point pivot = resource.TransformOrigin.ToPixels(localSize);
+
+        // The box is what the drawable draws (glyph extents, effects, offset geometry), measured inside its
+        // transform: it turns with the drawable, and its axis-aligned extent is the boundary drawn in the frame.
+        if (renderer.GetLocalBoundary(target, allowDirectContent: allowLayoutFallback, precomputedLocalSize: localSize) is { } drawn)
+        {
+            return (drawn.Bounds, drawn.Transform, pivot);
+        }
+
+        // A drawable that does not draw under a transform of its own gets its layout box instead. userMatrix
+        // omits FilterEffect-induced offsets; align against rendered bounds.
+        Matrix userMatrix = resource.GetTransformMatrix(availableSize, localSize);
+        if (bounds is not { Width: > 0, Height: > 0 } renderedBounds)
+            return (new Rect(localSize), userMatrix, pivot);
+
+        Matrix adjusted = TransformHandleMath.AlignUserMatrixToRenderedBounds(
+            userMatrix, localSize, renderedBounds, new Rect(availableSize));
+        return (new Rect(localSize), adjusted, pivot);
+    }
+
+    private static CompositionFrame EvaluatePreviewFrame(
+        SceneRenderer renderer, MediaTime time, IReadOnlySet<EngineObject>? disabledEffects)
+    {
+        SceneCompositor compositor = renderer.Compositor;
+        if (disabledEffects is null)
+            return compositor.EvaluateGraphics(time);
+
+        IReadOnlySet<EngineObject>? previous = compositor.DisabledObjects;
+        try
+        {
+            compositor.DisabledObjects = disabledEffects;
+            return compositor.EvaluateGraphics(time);
+        }
+        finally
+        {
+            compositor.DisabledObjects = previous;
+        }
+    }
+
+    private bool IsCurrentComparisonRender(CancellationToken token, EffectComparisonTarget target)
+    {
+        lock (_renderRequestLock)
+            return _cts?.Token == token && ReferenceEquals(target, ComparisonTarget);
+    }
+
+    // Drawn before the stage, so the renderer is left on the stage's geometry for the handles.
+    private Ref<Bitmap>? RenderWholeChainCleanFrame(
+        SceneRenderer renderer, FrameCacheManager cacheManager, MediaTime time, int frame, bool useCache)
+    {
+        if (!_cleanPreviewEnabled)
+            return null;
+
+        using Ref<Bitmap> wholeChain = GetPreviewFrame(renderer, cacheManager, time, frame, null, null, useCache: useCache,
+            out _, out _);
+        return CreatePlaybackCleanFrame(renderer, wholeChain);
+    }
+
+    private static Ref<Bitmap> GetPreviewFrame(
+        SceneRenderer renderer, FrameCacheManager cacheManager, MediaTime time, int frame,
+        IReadOnlySet<EngineObject>? disabledEffects, FilterEffect? stage, bool useCache,
+        out GraphEditingFrame? graphEditingFrame, out PreviewRenderDiagnostics diagnostics)
+    {
+        graphEditingFrame = null;
+        using var placement = stage is not null && FindEditingGraph(stage) is { } graph
+            ? EffectEditingPlacement.Begin(stage, graph)
+            : null;
+        useCache &= placement is null;
+        int invalidations = cacheManager.Invalidations;
+        CompositionFrame compositionFrame = EvaluatePreviewFrame(renderer, time, disabledEffects);
+        if (useCache && cacheManager.TryGetWithDiagnostics(frame, out var cache, out diagnostics))
+        {
+            try
+            {
+                renderer.UpdateFrame(compositionFrame);
+            }
+            catch
+            {
+                cache.Dispose();
+                throw;
+            }
+
+            return cache;
+        }
+
+        diagnostics = renderer.RenderWithDiagnostics(compositionFrame);
+        if (placement is not null)
+            graphEditingFrame = new GraphEditingFrame(stage!, time, placement.GetTransform());
+        using var bitmap = Ref<Bitmap>.Create(renderer.Snapshot());
+        // Onion skin, comparison and an editing stage bypass the normal frame cache.
+        if (useCache && cacheManager.IsEnabled)
+        {
+            // An edit during the render asks for another one, which must not find this frame.
+            cacheManager.Add(frame, bitmap, diagnostics, invalidations);
+            cacheManager.UpdateBlocks();
+        }
+        return bitmap.Clone();
+    }
+
+    private void DrawOnionSkin(
+        SceneRenderer renderer,
+        SKCanvas canvas,
+        MediaTime time,
+        int frame,
+        IReadOnlyList<OnionSkinSample> onionSamples,
+        IReadOnlySet<EngineObject>? disabledEffects,
+        CancellationToken token)
+    {
+        Bitmap? onionScratch = null;
+
+        try
+        {
+            foreach (var sample in onionSamples)
+            {
+                // Superseded by a newer render: stop sampling, but still restore the playhead.
+                if (token.IsCancellationRequested)
+                    break;
+
+                var compFrame = EvaluatePreviewFrame(renderer, sample.Time, disabledEffects);
+                renderer.Render(compFrame);
+
+                // Reuse one scratch bitmap across all onion samples (up to 20).
+                onionScratch ??= renderer.CreateSnapshotBitmap();
+                renderer.SnapshotInto(onionScratch);
+
+                using var paint = new SKPaint
+                {
+                    Color = new SKColor(255, 255, 255, (byte)Math.Round(sample.Alpha * 255)),
+                    BlendMode = SKBlendMode.SrcOver,
+                };
+
+                // This CPU canvas blends synchronously, so the next sample can reuse the scratch.
+                canvas.DrawBitmap(onionScratch.SKBitmap, 0, 0, SKSamplingOptions.Default, paint);
+            }
+
+            // Selection bounds and subsequent queries must use the current frame's geometry.
+            renderer.UpdateFrame(EvaluatePreviewFrame(renderer, time, disabledEffects));
+        }
+        catch
+        {
+            // Best-effort: restore the playhead even on failure so later
+            // HitTest / GetBoundary use the current frame, not a leftover onion
+            // sample. Guard the restore so it can't mask the original exception.
+            try
+            {
+                renderer.UpdateFrame(EvaluatePreviewFrame(renderer, time, disabledEffects));
+            }
+            catch (Exception restoreEx)
+            {
+                _logger.LogError(restoreEx,
+                    "Failed to restore playhead after onion-skin render failure at frame {Frame}.",
+                    frame);
+            }
+
+            throw;
+        }
+        finally
+        {
+            onionScratch?.Dispose();
+        }
+    }
+
+    private void UpdateCurrentFrame(MediaTime timeSpan)
+    {
+        QueueRender();
+
+        if (Scene == null) return;
+
+        if (_editorClock.CurrentTime.Value != timeSpan)
+        {
+            _editorClock.Seek(timeSpan);
+        }
+    }
+}

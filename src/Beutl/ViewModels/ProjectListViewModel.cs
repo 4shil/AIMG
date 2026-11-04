@@ -326,3 +326,332 @@ public sealed class ProjectListViewModel : IDisposable
             : owner.ProjectDiskDeletion.DeleteAsync(item.FullName);
     }
 
+    // The session is looked up again after the confirmation: the project may have been closed meanwhile.
+    private async Task<bool> CloseForDeletionAsync(RecentProjectItem item)
+        => _projectService.Sessions.Find(item.FullName) is null
+           || (await CloseAsync(item, ProjectService.ProjectCloseIntent.DiscardChanges)
+               && _projectService.Sessions.Find(item.FullName) is null);
+
+    // Unloads the project of the entry and keeps the entry. Returns false when the close is vetoed or fails, or the
+    // project is not loaded.
+    internal Task<bool> CloseAsync(RecentProjectItem item) => CloseAsync(item, ProjectService.ProjectCloseIntent.SaveChanges);
+
+    private async Task<bool> CloseAsync(RecentProjectItem item, ProjectService.ProjectCloseIntent closeIntent)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        if (_disposed || item.IsRemoteOnly || _projectService.Sessions.Find(item.FullName) is not { } session)
+            return false;
+
+        try
+        {
+            return await _projectService.TryCloseProjectAsync(session.Project, closeIntent);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to close a project from the project list. File: {File}", item.FullName);
+            _projectService.Notifications.ShowError(string.Empty, MessageStrings.OperationFailed);
+            return false;
+        }
+    }
+
+    // Whether the menu of the entry offers Open in New Window: not for a hosted repository that is not cloned yet, and not
+    // where no window can open.
+    internal bool CanOpenInNewWindow(RecentProjectItem item) => !item.IsRemoteOnly && _owner is { CanOpenWindowBeside: true };
+
+    // Shows the project of the entry in a new window beside this one, and returns that window. A project that this window has
+    // is closed here first, saved as any close saves it; a close that is refused or fails keeps it here and opens nothing. One
+    // that another window has is shown there instead, as when the entry is selected. While Beutl exits, nothing opens and the
+    // project stays here. Null when no window opened.
+    internal async Task<MainViewModel?> OpenInNewWindowAsync(RecentProjectItem item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        string file = item.FullName;
+        if (_disposed || item.IsRemoteOnly || _owner is not { } owner)
+            return null;
+
+        if (_projectService.Sessions.FindElsewhere(file) is not null)
+        {
+            _projectService.Sessions.Ledger.RequestElsewhere(file, _projectService.Sessions);
+            return null;
+        }
+
+        // Asked before the close, which would otherwise leave the project open nowhere.
+        if (!owner.CanOpenWindowBeside)
+            return null;
+
+        // Looked up now, not when the menu opened: the project may have been loaded or unloaded since. Still loaded after the
+        // close means the project was opened again meanwhile.
+        if (_projectService.Sessions.Find(file) is not null
+            && (!await CloseAsync(item) || _projectService.Sessions.Find(file) is not null))
+        {
+            return null;
+        }
+
+        if (owner.OpenWindowBeside() is not { } window)
+        {
+            _logger.LogInformation("No window opened for a project that was to move to one. File: {File}", file);
+            return null;
+        }
+
+        try
+        {
+            await window.ProjectService.EnsureSessionAsync(file);
+        }
+        catch (Exception ex)
+        {
+            // The new window shows its start screen, and tells why in its notifications.
+            _logger.LogError(ex, "Failed to open a project in a new window. File: {File}", file);
+            window.ProjectService.Notifications.ShowError(string.Empty, MessageStrings.OperationFailed);
+        }
+
+        return window;
+    }
+
+    // Removes the entry from the recent projects, and unloads its project when it is loaded. A close that is vetoed
+    // or fails keeps both. Returns whether the entry was removed.
+    internal async Task<bool> RemoveAsync(RecentProjectItem item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        string file = item.FullName;
+        if (_disposed || item.IsRemoteOnly || !_removing.Add(file))
+            return false;
+
+        try
+        {
+            // The project of another window is not this one's to close, and a loaded project keeps its entry, which is
+            // what brings it back in the window that has it. That window shows itself instead, as when the entry is
+            // selected.
+            if (_projectService.Sessions.FindElsewhere(file) is not null)
+            {
+                _projectService.Sessions.Ledger.RequestElsewhere(file, _projectService.Sessions);
+                return false;
+            }
+
+            // Looked up now, not when the entry was drawn: the project may have been loaded or unloaded since.
+            if (_projectService.Sessions.Find(file) is { } session)
+            {
+                await _projectService.TryCloseProjectAsync(session.Project, ProjectService.ProjectCloseIntent.SaveChanges);
+                // Still loaded means the close was vetoed or failed, or the project was opened again meanwhile.
+                if (_projectService.Sessions.Find(file) is not null)
+                    return false;
+            }
+
+            _viewConfig.RecentProjects.Remove(file);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to remove a project from the project list. File: {File}", file);
+            _projectService.Notifications.ShowError(string.Empty, MessageStrings.OperationFailed);
+            return false;
+        }
+        finally
+        {
+            _removing.Remove(file);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+        _subscriptions.Dispose();
+        _feed.Dispose();
+    }
+
+    private void OnSelectedItemChanged(RecentProjectItem? item)
+    {
+        if (_syncingSelection || _disposed)
+            return;
+
+        if (item is null || item.IsRemoteOnly)
+        {
+            // The list cannot show "nothing" on its own while a project is active, and a hosted repository becomes
+            // a project only once it is cloned. The list drops its selection when the selected entry leaves it, as when
+            // the project is renamed, and takes the selection back only once it has finished that change.
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!_latestRequestPending)
+                    SyncSelection();
+            });
+            if (item is not null)
+                HostedRepositorySelected?.Invoke(item);
+            return;
+        }
+
+        _ = ShowAsync(item.FullName);
+    }
+
+    // Puts the pane as the project that became active had it. Opened from the list, the pane is open by definition
+    // and stays so. Opened from anywhere else, it is as the project last left it, or as last used when the project
+    // has no record yet. The start screen and a narrow window may still keep it out of sight.
+    private void RestorePane(ProjectSession? active)
+    {
+        if (ReferenceEquals(active, _paneSession))
+            return;
+
+        _paneSession = active;
+        if (_disposed || active?.FilePath is not { } file)
+            return;
+
+        bool fromList = _requestedFile is { } requested && active.IsAt(requested);
+        if ((fromList ? true : ProjectViewState.FindProjectListExpanded(file)) is not { } expanded)
+            return;
+
+        _restoringPane = true;
+        try
+        {
+            IsExpanded.Value = expanded;
+        }
+        finally
+        {
+            _restoringPane = false;
+        }
+
+        if (fromList)
+            ProjectViewState.SaveProjectListExpanded(file, true);
+    }
+
+    // Shows the project at file. The service serializes the request with every other project change and lets the newest
+    // request win, so clicking several entries quickly activates only the last one. The project of another window is
+    // shown over there, and a project whose file is gone is reported; either way the selection goes back to the one
+    // this window shows.
+    private async Task ShowAsync(string file)
+    {
+        long request = ++_latestRequest;
+        _latestRequestPending = true;
+        _requestedFile = file;
+        bool showedProject = false;
+        try
+        {
+            if (await _projectService.EnsureSessionAsync(file) is not null)
+                showedProject = true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to show a project selected in the project list. File: {File}", file);
+            _projectService.Notifications.ShowError(string.Empty, MessageStrings.OperationFailed);
+        }
+        finally
+        {
+            if (request == _latestRequest)
+            {
+                // A request that showed nothing ended at once, while the list may still be applying the click. It
+                // takes the selection back only after the list has finished, including when the open threw. Another
+                // selection can start during that pause, so the request stays pending and is checked again after it.
+                if (!showedProject)
+                    await Dispatcher.Yield(DispatcherPriority.Normal);
+
+                if (request == _latestRequest)
+                {
+                    _latestRequestPending = false;
+                    _requestedFile = null;
+                    // What is active now, which is not the selected project when opening it failed or was overtaken.
+                    SyncSelection();
+                }
+            }
+        }
+    }
+
+    private void OnLoadedProjectsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+            UpdateLoaded();
+        else
+            Dispatcher.UIThread.Post(UpdateLoaded);
+    }
+
+    // Only the entries that came or went are looked at; moving one changes nothing about it.
+    private void OnItemsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (e.Action == NotifyCollectionChangedAction.Move)
+            return;
+
+        bool reset = e.Action == NotifyCollectionChangedAction.Reset;
+        foreach (RecentProjectItem item in reset ? [.. _watchedItems.Keys] : e.OldItems?.Cast<RecentProjectItem>().ToArray() ?? [])
+        {
+            if (_watchedItems.Remove(item, out IDisposable? watched))
+                watched.Dispose();
+        }
+
+        foreach (RecentProjectItem item in reset ? _items : e.NewItems?.Cast<RecentProjectItem>() ?? [])
+        {
+            ShowLoaded(item);
+            _watchedItems[item] = item.CanonicalFile.Skip(1).Subscribe(_ =>
+            {
+                ShowLoaded(item);
+                if (!_latestRequestPending)
+                    SyncSelection();
+            });
+        }
+    }
+
+    private void ShowLoaded(RecentProjectItem item)
+        => item.IsLoaded.Value = !item.IsRemoteOnly
+                                 && (_loadedFiles.Contains(item.FullName)
+                                     || item.CanonicalFile.Value is { } canonical && _loadedCanonicalFiles.Contains(canonical));
+
+    private void UpdateLoaded()
+    {
+        if (_disposed)
+            return;
+
+        _loadedFiles.Clear();
+        _loadedCanonicalFiles.Clear();
+        foreach (ProjectSession session in _projectService.Sessions.Sessions)
+        {
+            _loadedFiles.Add(session.FilePath);
+            _loadedCanonicalFiles.Add(session.CanonicalFile);
+        }
+
+        foreach (RecentProjectItem item in _items)
+            ShowLoaded(item);
+    }
+
+    private void SyncSelection()
+    {
+        if (_disposed)
+            return;
+
+        // Another entry can reach the same project by another path, and may come before the project's own.
+        ProjectSession? active = _projectService.Sessions.ActiveSession.Value;
+        RecentProjectItem? item = active is null
+            ? null
+            : _items.FirstOrDefault(i => !i.IsRemoteOnly && i.FullName == active.FilePath)
+              ?? _items.FirstOrDefault(i => !i.IsRemoteOnly && i.CanonicalFile.Value == active.CanonicalFile);
+        if (ReferenceEquals(SelectedItem.Value, item))
+            return;
+
+        _syncingSelection = true;
+        try
+        {
+            SelectedItem.Value = item;
+        }
+        finally
+        {
+            _syncingSelection = false;
+        }
+    }
+
+    // Saving a recent project removes and inserts it again, so the changes of one update are taken together. The removal
+    // on its own would take the entry out, and it would come back at the top.
+    private void OnRecentProjectsChanged(object? sender, EventArgs e)
+    {
+        if (_reconcileQueued)
+            return;
+
+        _reconcileQueued = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            _reconcileQueued = false;
+            if (_disposed)
+                return;
+
+            _feed.Refresh();
+            if (!_latestRequestPending)
+                SyncSelection();
+        });
+    }
+}

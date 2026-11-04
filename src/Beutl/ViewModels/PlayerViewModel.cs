@@ -569,3 +569,575 @@ public sealed partial class PlayerViewModel : IAsyncDisposable, IPreviewPlayer, 
 
     public PathEditorViewModel PathEditor { get; }
 
+    public MediaTime? GetPlaybackTime()
+    {
+        if (!IsPlaying.Value) return null;
+
+        return Volatile.Read(ref _activeTicker)?.CurrentTime ?? _editorClock.CurrentTime.Value;
+    }
+
+    public void Play() => Play(part: null);
+
+    async Task<bool> IPreviewPlayer.PlayUntilAsync(MediaTime end)
+    {
+        var part = new PartPlayback(end);
+        Play(part);
+        if (_part != part) return false;
+
+        await IsPlaying.Where(static playing => !playing).Take(1).DefaultIfEmpty();
+        return part.IsPlayed;
+    }
+
+    private void Play(PartPlayback? part)
+    {
+        if (_isDisposing || _isPausing || IsPlaying.Value) return;
+        if (!_isEnabled.Value || Scene == null) return;
+
+        UpdatePreviewSurfaceSize();
+        UsageTelemetry.Current?.Record("playback.started", feature: "normal");
+        PlaybackSpeed.Value = 1.0f;
+        PlaybackDirection.Value = ViewModels.PlaybackDirection.Forward;
+        // Mark playing before publishing _playbackTask so a Pause() in the startup window
+        // (before PlayInternal runs) signals the loop to stop instead of awaiting forever.
+        int generation = _sessionGuard.Claim(() =>
+        {
+            _stopRequested = false;
+            _part = part;
+            IsPlaying.Value = true;
+        });
+
+        _playbackTask = Task.Run(async () =>
+        {
+            // ループ再生時は一度の Play() タスク内で再開する。
+            // Post で Play() を再帰呼び出しすると _playbackTask が新しいタスクで上書きされ、
+            // Pause() の `await _playbackTask;` が想定外のタスクを待ってしまうため避ける。
+            bool restart = false;
+            do
+            {
+                using var playbackCts = new CancellationTokenSource();
+                using IDisposable cancelPlayback = IsPlaying
+                    .Where(static value => !value)
+                    .Take(1)
+                    .Subscribe(value => _ = CancelPlaybackAsync(playbackCts));
+                restart = await PlayInternal(generation, playbackCts.Token, restart);
+                // Stop restarting on a boundary-window pause (_stopRequested set without flipping
+                // IsPlaying), or when a Pause() timeout disowned this task and a newer session took
+                // over — a stale task must not re-arm and stomp the session that replaced it.
+                if (restart && (_isPausing || _stopRequested || !_sessionGuard.Owns(generation)))
+                {
+                    restart = false;
+                }
+
+                if (restart && !await TryApplyOnUIThreadAsync(generation, () => IsPlaying.Value = true))
+                {
+                    restart = false;
+                }
+            } while (restart);
+        });
+        AnnounceStart(generation);
+    }
+
+    // Changes the playback state on the UI thread, where the editor's subscribers run, after whatever the
+    // playback already posted there. False when the session no longer owns the state or a subscriber threw.
+    private async Task<bool> TryApplyOnUIThreadAsync(int generation, Action update)
+    {
+        return await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(
+            () => TryApplyLogged(generation, update),
+            Avalonia.Threading.DispatcherPriority.Normal);
+    }
+
+    // On the UI thread an exception that escapes a dispatcher job ends the process, so a subscriber that throws
+    // is logged instead, and playback stops: a failed loop restart would otherwise leave IsPlaying set with
+    // nothing playing, and Play() would refuse to start again.
+    private bool TryApplyLogged(int generation, Action update)
+    {
+        try
+        {
+            return _sessionGuard.TryApply(generation, update);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "An exception occurred while changing the playback state. ({SceneId})",
+                _editViewModel.SceneId);
+            try
+            {
+                _sessionGuard.TryApply(generation, () => IsPlaying.Value = false);
+            }
+            catch (Exception stopEx)
+            {
+                _logger.LogError(stopEx, "An exception occurred while stopping the playback. ({SceneId})",
+                    _editViewModel.SceneId);
+            }
+
+            return false;
+        }
+    }
+
+    private PlaybackRange? GetSelectedLoopRange(Scene scene, Rational rate)
+    {
+        if (EditViewModel.FindToolTab<TimelineTabViewModel>()?.FrameSelection.Value is not FrameSelectionRange selection)
+            return null;
+
+        PlaybackRange sceneRange = PlaybackRange.From(scene.Start.Value, scene.Start.Value, scene.Duration.Value, rate);
+        int first = Math.Max(sceneRange.StartFrame, (int)selection.Start.ToFrame(rate, MidpointRounding.AwayFromZero));
+        int end = Math.Min(sceneRange.EndFrame, (int)selection.End.ToFrame(rate, MidpointRounding.AwayFromZero));
+        return first < end ? new PlaybackRange(first, end) : null;
+    }
+
+    private async Task<bool> PlayInternal(int generation, CancellationToken playbackToken, bool restarting)
+    {
+        // Pause closes admission before its UI drain runs. A queued playback worker must be
+        // able to stop at that point without waiting for the UI to capture the selection.
+        bool canStart = false;
+        if (!TryApplyLogged(generation, () =>
+        {
+            canStart = !IsPlaybackStartupCanceled(playbackToken);
+            if (!canStart) IsPlaying.Value = false;
+        }) || !canStart)
+        {
+            return false;
+        }
+
+        Scene scene = null!;
+        FrameCacheManager frameCacheManager = null!;
+        Rational rate = default;
+        int sampleRate = 0;
+        PlaybackRange range = default;
+        LoopPlayback? loop = null;
+        MediaTime startTime = default;
+        bool ready = false;
+        // Startup can resume after a timeout or disposal. Capture editor state while the session
+        // still owns it; no native calls or composition run inside this short ownership lock.
+        if (!await TryApplyOnUIThreadAsync(generation, () =>
+        {
+            if (IsPlaybackStartupCanceled(playbackToken) || !_isEnabled.Value || Scene is not { } currentScene)
+            {
+                IsPlaying.Value = false;
+                return;
+            }
+
+            scene = currentScene;
+            BufferStatusViewModel bufferStatus = EditViewModel.BufferStatus;
+            frameCacheManager = EditViewModel.FrameCacheManager.Value;
+            sampleRate = EditViewModel.Composer.Value.SampleRate;
+            rate = GetFrameRate();
+            startTime = _editorClock.CurrentTime.Value;
+            // Computed once for the producer and the ticker, rounded as the paused preview rounds the playhead.
+            range = PlaybackRange.From(startTime, scene.Start.Value, GetPlaybackEnd(scene) - scene.Start.Value, rate);
+            if (Loops)
+            {
+                PlaybackRange? selected = GetSelectedLoopRange(scene, rate);
+                if (selected is { } selection)
+                {
+                    MediaTime firstTime = MediaTime.FromFrames(selection.StartFrame, rate);
+                    MediaTime endTime = MediaTime.FromFrames(selection.EndFrame, rate);
+                    if (restarting || startTime < firstTime || startTime >= endTime)
+                        startTime = firstTime;
+                    int first = (int)startTime.ToFrame(rate, MidpointRounding.AwayFromZero);
+                    range = new PlaybackRange(Math.Clamp(first, selection.StartFrame, selection.EndFrame - 1), selection.EndFrame);
+                }
+
+                if (range.StartFrame < range.EndFrame)
+                    loop = CreateLoopPlayback(scene, range, rate, sampleRate, startTime, selected.HasValue, generation);
+            }
+            DetachSceneEdited(scene);
+            _currentFrameSubscription?.Dispose();
+            _currentFrameSubscription = null;
+            bufferStatus.StartTime.Value = startTime;
+            bufferStatus.EndTime.Value = startTime;
+            frameCacheManager.Options = frameCacheManager.Options with
+            {
+                DeletionStrategy = FrameCacheDeletionStrategy.BackwardBlock
+            };
+            frameCacheManager.CurrentFrame = range.StartFrame;
+            Interlocked.Increment(ref _previewPlaybackId);
+            ready = true;
+        }) || !ready)
+        {
+            return false;
+        }
+
+        TimeSpan tick = TimeSpan.FromSeconds(1d / rate.ToDouble());
+        PlaybackTicker? ticker = null;
+        try
+        {
+            BufferedPlayer playerImpl = null!;
+            if (!_sessionGuard.TryApply(generation, () =>
+                    playerImpl = new BufferedPlayer(
+                        EditViewModel, IsPlaying, rate, playbackToken, loop,
+                        // A part behind the end of the scene has no frame to wait for.
+                        signalsFirstFrame: _part != null && range.StartFrame < range.EndFrame)))
+                return false;
+            using var playerLifetime = playerImpl;
+            if (!_sessionGuard.TryApply(generation, () => playerImpl.Start(range)))
+                return false;
+            _logger.LogInformation("Start the playback. ({SceneId}, {Rate}, {StartFrame}, {EndFrame})",
+                _editViewModel.SceneId, rate, range.StartFrame, range.EndFrame);
+
+            bool firstFrameShown = false;
+            if (loop != null || _part != null)
+            {
+                // A cold render may take longer than a frame. Show the initial frame before the
+                // audio clock starts so the selected range begins with its picture and sound together,
+                // and a part is not over before anything of it is seen.
+                try
+                {
+                    await playerImpl.FirstFrameReady.WaitAsync(playbackToken);
+                }
+                catch (OperationCanceledException) when (playbackToken.IsCancellationRequested)
+                {
+                    return false;
+                }
+
+                if (loop != null && playerImpl.TryDequeue(0, out BufferedPlayer.Frame first))
+                {
+                    using (first)
+                    {
+                        firstFrameShown = await TryApplyOnUIThreadAsync(generation, () =>
+                            PresentPlaybackFrame(first, startTime, rate, generation));
+                    }
+
+                    if (!firstFrameShown) return false;
+                }
+            }
+
+            var clock = new AudioPlaybackClock();
+            Task audioTask = PlayAudio(scene, clock, startTime, sampleRate, generation, playbackToken, loop);
+
+            // 音声バッファの準備に1フレーム以上かかると、映像だけが先に進んでしまい、
+            // その後音声がアンカーされた瞬間に「映像が先行した状態」で止まってしまう。
+            // 音声側が再生を開始（または音声なしと判明して終了）するまで待ってから
+            // ウォールクロックの基準点を取得する。
+            await clock.StartedTask;
+
+            ticker = new PlaybackTicker(
+                this, generation, playerImpl, clock, rate, range.StartFrame, range.EndFrame, startTime,
+                DateTime.UtcNow, loop, firstFrameShown);
+            // A session a Pause() timeout abandoned during startup must not replace the clock of the one after it.
+            _sessionGuard.TryApply(generation, () => Volatile.Write(ref _activeTicker, ticker));
+
+            TimeSpan interval = loop == null ? tick : TimeSpan.FromTicks(Math.Max(1, tick.Ticks / 2));
+            await using var timer = new Timer(ticker.OnTick, null, loop == null ? tick : TimeSpan.Zero, interval);
+
+            await Task.WhenAll(ticker.Completion, audioTask);
+
+            // Committing the recorded cache blocks is a shared write, so gate it on ownership like the
+            // finally/rewind paths below: a task disowned by a Pause() timeout that unblocks after a
+            // newer session started must not stomp that session's frame-cache bookkeeping.
+            _sessionGuard.TryApply(generation, frameCacheManager.UpdateBlocks);
+        }
+        finally
+        {
+            // A session that took over after a Pause() timeout has its own ticker.
+            if (ticker != null)
+                Interlocked.CompareExchange(ref _activeTicker, null, ticker);
+
+            // Restore the stopped state only while this task owns the session; otherwise the new owner or
+            // Pause()'s timeout path does. On the UI thread, after retiring the ticker, so nothing it posted
+            // lands after the stopped state, the rewind or a restart.
+            PlaybackTicker? finishedTicker = ticker;
+            await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                finishedTicker?.Retire();
+                TryApplyLogged(generation, RestoreStoppedPreviewState);
+            }, Avalonia.Threading.DispatcherPriority.Normal);
+
+            _logger.LogInformation("End the playback. ({SceneId})", _editViewModel.SceneId);
+        }
+
+        // ループ再生が自然に終端へ達したら先頭に戻して再開を要求する。Pause() のタイムアウトで所有を
+        // 失ったタスクは、停止したエディタや後のセッションの再生位置を戻さない。
+        if (_sessionGuard.Owns(generation) && Loops && ticker is { ReachedNaturalEnd: true }
+            && Scene is { } loopScene)
+        {
+            return await TryApplyOnUIThreadAsync(generation, () =>
+            {
+                MediaTime rewind = GetSelectedLoopRange(loopScene, rate) is { } selection
+                    ? MediaTime.FromFrames(selection.StartFrame, rate)
+                    : loopScene.Start.Value;
+                _editorClock.Seek(rewind);
+            });
+        }
+
+        return false;
+    }
+
+    // Where the playback that runs ends: with the scene, or with the part.
+    private MediaTime GetPlaybackEnd(Scene scene)
+    {
+        MediaTime end = scene.Start.Value + scene.Duration.Value;
+        return _part is { } part && part.End < end ? part.End : end;
+    }
+
+    private bool IsPlaybackStartupCanceled(CancellationToken playbackToken)
+        => playbackToken.IsCancellationRequested || _isPausing || _stopRequested || _isDisposing;
+
+    private void PresentPlaybackFrame(BufferedPlayer.Frame frame, MediaTime outputTime, Rational rate, int generation)
+    {
+        UpdateImage(frame.Bitmap, frame.CleanBitmap, outputTime, _previewPlaybackId, comparison: frame.Comparison);
+        UpdatePreviewRenderStatus(error: null, frame.Diagnostics, () => _sessionGuard.Owns(generation));
+
+        if (Scene != null)
+        {
+            _editorClock.Seek(MediaTime.FromFrames(frame.Time, rate));
+            EditViewModel.FrameCacheManager.Value.CurrentFrame = frame.Time;
+        }
+    }
+
+    // A run that ends before the scene does.
+    private sealed class PartPlayback(MediaTime end)
+    {
+        private volatile bool _isPlayed;
+
+        public MediaTime End { get; } = end;
+
+        // Whether it was played to its end.
+        public bool IsPlayed => _isPlayed;
+
+        public void MarkPlayed() => _isPlayed = true;
+    }
+
+    private LoopPlayback CreateLoopPlayback(Scene scene, PlaybackRange first, Rational rate, int sampleRate,
+        MediaTime startTime, bool selectedPass, int generation)
+    {
+        return new LoopPlayback(first, rate, sampleRate, () => Dispatcher.UIThread.Invoke(() =>
+        {
+            if (!Loops || _stopRequested || !_sessionGuard.Owns(generation))
+                return (PlaybackRange?)null;
+
+            PlaybackRange? selection = GetSelectedLoopRange(scene, rate);
+            // Without a selection on either side, use the existing whole-scene restart.
+            // Joining either side of a selected wrap keeps the audio device running.
+            if (!selectedPass && !selection.HasValue) return null;
+            selectedPass = selection.HasValue;
+            PlaybackRange next = selection ?? PlaybackRange.From(scene.Start.Value, scene.Start.Value, scene.Duration.Value, rate);
+            return next.StartFrame < next.EndFrame ? next : null;
+        }), startTime);
+    }
+
+    private void RefreshPreviewAfterPlayback(Task completed)
+    {
+        if (_isDisposing || IsPlaybackActive || !ReferenceEquals(completed, Volatile.Read(ref _playbackTask)))
+            return;
+
+        UpdatePreviewSurfaceSize();
+        // IsPlaying changes before the playback task ends, while editing stage renders are still suppressed.
+        if (_editingStageEffect.Value is not null)
+            QueueRender();
+    }
+
+    // Return the editor to a consistent stopped state: clear IsPlaying, reset the playback-only
+    // buffer/frame-cache state, and re-attach the preview subscriptions a playback task detached on
+    // entry. Idempotent (dispose-then-resubscribe, remove-then-add) so it stays correct even when
+    // PlayInternal's finally and Pause()'s timeout path both run it around an abandoned task.
+    private void RestoreStoppedPreviewState()
+    {
+        lock (_restoreLock)
+        {
+            try
+            {
+                IsPlaying.Value = false;
+            }
+            finally
+            {
+                // Runs even when an IsPlaying subscriber throws, so the preview follows the playhead and edits again.
+                BufferStatusViewModel bufferStatus = EditViewModel.BufferStatus;
+                bufferStatus.StartTime.Value = MediaTime.Zero;
+                bufferStatus.EndTime.Value = MediaTime.Zero;
+                FrameCacheManager frameCacheManager = EditViewModel.FrameCacheManager.Value;
+                frameCacheManager.Options = frameCacheManager.Options with
+                {
+                    DeletionStrategy = FrameCacheDeletionStrategy.Old
+                };
+
+                _currentFrameSubscription?.Dispose();
+                _currentFrameSubscription = CurrentFrame.Subscribe(UpdateCurrentFrame);
+                ReattachSceneEdited();
+            }
+        }
+    }
+
+    // Remove-then-add so the handler stays subscribed exactly once.
+    private void ReattachSceneEdited()
+    {
+        if (Scene != null)
+        {
+            DetachSceneEdited(Scene);
+            Scene.Edited += OnSceneEdited;
+            _editViewModel.NestedSceneEdited += OnSceneEdited;
+        }
+    }
+
+    private void DetachSceneEdited(Scene scene)
+    {
+        scene.Edited -= OnSceneEdited;
+        _editViewModel.NestedSceneEdited -= OnSceneEdited;
+    }
+
+    public Rational GetFrameRate() => Scene.GetFrameRate();
+
+    // Writes a time as the player writes the current time.
+    public string FormatTime(MediaTime time) => TimeDisplayFormatter.Format(time, FrameRate.Value, TimeDisplayFormat.Value);
+
+    // The scene's first and last frames, where a start or end within a tick of a frame counts as that frame.
+    private (MediaTime First, MediaTime Last) GetFirstAndLastFrames()
+    {
+        Rational rate = GetFrameRate();
+        Scene scene = Scene!;
+        MediaTime end = MediaTimeJsonConverter.SnapToFrame(scene.Start.Value + scene.Duration.Value, rate);
+        return (MediaTimeJsonConverter.SnapToFrame(scene.Start.Value, rate), end - MediaTime.FromFrames(1, rate));
+    }
+
+    public void ToggleLoop()
+    {
+        IsLoopEnabled.Value = !IsLoopEnabled.Value;
+    }
+
+    public Task Pause()
+    {
+        lock (_renderRequestLock)
+        {
+            // Publish one complete drain before it can start, even for concurrent or reentrant
+            // callers. UI dispatch also keeps its completion serialized with history mutations.
+            if (!_pauseTask.IsCompleted)
+                return _pauseTask;
+            _isPausing = true;
+            return _pauseTask = Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(
+                PauseCore, Avalonia.Threading.DispatcherPriority.Normal);
+        }
+    }
+
+    private async Task PauseCore()
+    {
+        CancellationTokenSource? renderCts;
+        lock (_renderRequestLock)
+        {
+            renderCts = _cts;
+            _cts = null;
+        }
+
+        try
+        {
+            _stopRequested = true;
+            _isShuttling = false;
+            // Retire before waiting, so late/queued callbacks cannot enter behind a drain barrier.
+            _sessionGuard.Disown();
+            // A playback task this abandons on a timeout would otherwise answer for whatever plays next.
+            Volatile.Write(ref _activeTicker, null);
+            renderCts?.Cancel();
+            if (IsPlaying.Value)
+                _logger.LogInformation("Pause the playback. ({SceneId})", _editViewModel.SceneId);
+            IsPlaying.Value = false;
+            PlaybackSpeed.Value = 1.0f;
+            PlaybackDirection.Value = ViewModels.PlaybackDirection.Stopped;
+
+            Task playbackTask = _playbackTask;
+            try
+            {
+                await WaitForPlaybackStopAsync(playbackTask, s_pauseTimeout, _logger, _editViewModel.SceneId);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Playback task faulted before pause. ({SceneId})", _editViewModel.SceneId);
+            }
+            _playbackTask = Task.CompletedTask;
+
+            // Native device work runs outside these dispatchers and may be abandoned. Scene work
+            // cannot: a slow Compose/EvaluateGraphics must finish before history or disposal can
+            // mutate its inputs. Awaiting these barriers keeps the UI dispatcher responsive.
+            await Task.WhenAll(
+                ComposeThread.Dispatcher.InvokeAsync(static () => { }),
+                RenderThread.Dispatcher.InvokeAsync(static () => { }));
+            RestoreStoppedPreviewState();
+        }
+        finally
+        {
+            renderCts?.Dispose();
+            lock (_renderRequestLock)
+            {
+                _isPausing = false;
+            }
+
+            // The playback task and the compose and render threads have drained, or the pause failed.
+            EndPlaybackActivityIfStopped();
+        }
+
+        // Run after the caller's synchronous history mutation. During the drain, preview handoffs
+        // were suppressed so they could not enqueue scene work behind the barriers.
+        if (!_isDisposing)
+            Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                UpdatePreviewSurfaceSize();
+                QueueRender();
+            }, Avalonia.Threading.DispatcherPriority.Background);
+    }
+
+    // Waits at most timeout: true when the playback task finished (its fault is rethrown), false when a task
+    // blocked in a native audio call is left running, logged and observed, so it cannot hold the history gate.
+    internal static async Task<bool> WaitForPlaybackStopAsync(
+        Task playbackTask, TimeSpan timeout, ILogger logger, string sceneId)
+    {
+        Task finished = await Task.WhenAny(playbackTask, Task.Delay(timeout)).ConfigureAwait(false);
+        if (finished == playbackTask)
+        {
+            // Completed within the timeout — propagate any fault so the caller can observe it.
+            await playbackTask.ConfigureAwait(false);
+            return true;
+        }
+
+        logger.LogError(
+            "Playback task did not stop within {Timeout} on pause; abandoning native playback and draining scene work. ({SceneId})",
+            timeout, sceneId);
+        // Observe a late fault so abandoning the task does not raise an unobserved-exception event.
+        _ = playbackTask.ContinueWith(
+            static (t, s) => ((ILogger)s!).LogError(
+                t.Exception, "Abandoned playback task faulted after a pause timeout."),
+            logger,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        return false;
+    }
+
+    internal event EventHandler? Disposing;
+
+    public async ValueTask DisposeAsync()
+    {
+        _logger.LogInformation("Disposing PlayerViewModel. ({SceneId})", _editViewModel.SceneId);
+        CancellationTokenSource? renderCts;
+        lock (_renderRequestLock)
+        {
+            _isDisposing = true;
+            renderCts = _cts;
+            _cts = null;
+        }
+
+        // Cancel preview renders before Pause() can yield, under the lock QueueRender takes, so a new source is
+        // never disposed under the request holding its token. Pause then drains the compose and render
+        // dispatchers, so the render thread cannot call OnNext on the subjects disposed below.
+        renderCts?.Cancel();
+        EndEffectComparison();
+        StopPuppetPinPlacement();
+        SetSelectedPuppetPin(null);
+        Disposing?.Invoke(this, EventArgs.Empty);
+        UpdateCleanPreviewConsumers(0);
+        await Pause();
+        EndPlaybackActivity();
+        renderCts?.Dispose();
+        DetachSceneEdited(Scene!);
+        Scene!.Edited -= CountComparisonEdit;
+        _editViewModel.NestedSceneEdited -= CountComparisonEdit;
+        _disposables.Dispose();
+        _currentFrameSubscription?.Dispose();
+        AfterRendered.Dispose();
+        // Complete so an abandoned audio task can finish without throwing.
+        _audioFramePushed.OnCompleted();
+        BeginEditTimecodeRequested.Dispose();
+        PreviewZoomRequested.Dispose();
+        PreviewInvalidated = null;
+        Scene = null!;
+        PreviewImage.Value?.Dispose();
+        PreviewImage.Value = null!;
+        _logger.LogInformation("Disposed PlayerViewModel. ({SceneId})", _editViewModel.SceneId);
+    }
+}

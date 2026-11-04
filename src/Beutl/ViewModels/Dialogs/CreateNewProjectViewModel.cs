@@ -286,3 +286,291 @@ public sealed class CreateNewProjectViewModel : NewDocumentViewModel, IDisposabl
     }
 
     private void OnTemplateSelectedInList(ProjectTemplateItem? template)
+    {
+        // A list that clears its selection, as the other list took it or the search hid the item, changes nothing.
+        if (template is null || ReferenceEquals(template, SelectedTemplate.Value))
+            return;
+
+        if (template.IsUserTemplate)
+            SelectedBuiltInTemplate.Value = null;
+        else
+            SelectedUserTemplate.Value = null;
+
+        SelectedTemplate.Value = template;
+        ApplyTemplate(template);
+    }
+
+    private void ApplyTemplate(ProjectTemplateItem template)
+    {
+        if (_templateLayout is not null)
+        {
+            // The template's layout goes with it; a layout picked over it stays picked.
+            if (ReferenceEquals(SelectedLayout.Value, _templateLayout))
+                _layoutChosen = false;
+
+            LayoutOptions.Remove(_templateLayout);
+            _templateLayout = null;
+        }
+
+        _templateBuiltIn = null;
+        if (template.DockLayout is { } layout)
+        {
+            // A scene opens in the built-in layout its view state names only when it keeps no arrangement.
+            if (layout["DockLayout"] is null && BuiltInDockLayouts.TryRead(layout, out BuiltInDockLayout? builtIn))
+            {
+                _templateBuiltIn = builtIn;
+            }
+            else
+            {
+                _templateLayout = DockLayoutOption.ForTemplate(layout);
+                LayoutOptions.Insert(BuiltInDockLayouts.All.Count, _templateLayout);
+            }
+
+            _layoutChosen = false;
+        }
+
+        // The layout follows the size below unless it was picked.
+        Width.Value = template.Width;
+        Height.Value = template.Height;
+        FrameRate.Value = template.FrameRate;
+        SampleRate.Value = template.SampleRate;
+        ChannelLayout.Value = template.ChannelLayout;
+        if (!_layoutChosen)
+            SelectLayoutAutomatically();
+    }
+
+    // The template's layout when it keeps one, otherwise the built-in layout for the size.
+    private void SelectLayoutAutomatically()
+    {
+        if (LayoutOptions is null)
+            return;
+
+        BuiltInDockLayout builtIn = _templateBuiltIn ?? BuiltInDockLayouts.DefaultFor(Width.Value, Height.Value);
+        DockLayoutOption? option = _templateLayout ?? LayoutOptions.FirstOrDefault(o => o.BuiltIn == builtIn);
+        _selectingLayout = true;
+        try
+        {
+            SelectedLayout.Value = option;
+        }
+        finally
+        {
+            _selectingLayout = false;
+        }
+    }
+
+    private void UpdateVisibleTemplates()
+    {
+        string[] words = FontFamilySearchQuery.Normalize(SearchText.Value ?? string.Empty)
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        Sync(VisibleUserTemplates, _userTemplates.Where(t => t.Matches(words)));
+        Sync(VisibleBuiltInTemplates, BuiltInTemplates.Where(t => t.Matches(words)));
+
+        HasUserTemplates.Value = _userTemplates.Count > 0;
+        ShowsUserTemplates.Value = VisibleUserTemplates.Count > 0;
+        // A deletion that can be undone shows in place of the hint, which would say there was never a template.
+        ShowsUserTemplatesHint.Value = _userTemplates.Count == 0 && words.Length == 0 && _pendingDeletion is null;
+        ShowsUserSection.Value = ShowsUserTemplates.Value || ShowsUserTemplatesHint.Value || _pendingDeletion is not null;
+        ShowsBuiltInTemplates.Value = VisibleBuiltInTemplates.Count > 0;
+        ShowsNoMatch.Value = VisibleUserTemplates.Count == 0 && VisibleBuiltInTemplates.Count == 0;
+
+        // A list that showed the selection again selects it again.
+        if (SelectedTemplate.Value is { } selected)
+        {
+            if (selected.IsUserTemplate && VisibleUserTemplates.Contains(selected))
+                SelectedUserTemplate.Value = selected;
+            else if (!selected.IsUserTemplate && VisibleBuiltInTemplates.Contains(selected))
+                SelectedBuiltInTemplate.Value = selected;
+        }
+    }
+
+    // Makes target hold items, in order, removing and inserting only what changed, so a list keeps the selection
+    // of an item it still shows.
+    private static void Sync(ObservableCollection<ProjectTemplateItem> target, IEnumerable<ProjectTemplateItem> items)
+    {
+        ProjectTemplateItem[] wanted = [.. items];
+        for (int i = target.Count - 1; i >= 0; i--)
+        {
+            if (!wanted.Contains(target[i]))
+                target.RemoveAt(i);
+        }
+
+        for (int i = 0; i < wanted.Length; i++)
+        {
+            if (i < target.Count && ReferenceEquals(target[i], wanted[i]))
+                continue;
+
+            int existing = target.IndexOf(wanted[i]);
+            if (existing >= 0)
+                target.Move(existing, i);
+            else
+                target.Insert(i, wanted[i]);
+        }
+    }
+
+    private async Task LoadUserTemplatesAsync(ProjectTemplateLibrary library, string? remembered)
+    {
+        // The remembered template is selected only while the dialog shows what it opened with: a template, format or
+        // layout the user chose while the templates were read stays.
+        ProjectTemplateItem? selectedAtStart = SelectedTemplate.Value;
+        var formatAtStart = (Size.Value, FrameRate.Value, SampleRate.Value, ChannelLayout.Value);
+        try
+        {
+            IReadOnlyList<ProjectTemplateItem> templates = await library.LoadAsync(CancellationToken.None);
+            _userTemplates.AddRange(templates);
+            UpdateVisibleTemplates();
+            if (templates.FirstOrDefault(t => t.Id == remembered) is { } last
+                && ReferenceEquals(SelectedTemplate.Value, selectedAtStart)
+                && formatAtStart == (Size.Value, FrameRate.Value, SampleRate.Value, ChannelLayout.Value)
+                && !_layoutChosen)
+            {
+                SelectedUserTemplate.Value = last;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to list the project templates.");
+        }
+    }
+
+    private async Task CreateAsync()
+    {
+        ProjectTemplateItem? template = SelectedTemplate.Value;
+        DockLayoutOption? layout = SelectedLayout.Value;
+        string name = Name.Value;
+        string location = Location.Value;
+
+        // Capture only an option that was visible before creation started. Git detection can
+        // finish while the project is being written, but that must not silently opt the user in.
+        bool initializeVersionControl = IsGitAvailable.Value && TrackHistory.Value;
+
+        // The first version is recorded before the project opens, so the editor never appears while
+        // it still has to wait for Git.
+        INewProjectVersionControlSetup? versionControl =
+            initializeVersionControl
+                ? _versionControlInitializer.BeginNewProject()
+                : null;
+        try
+        {
+            async Task BeforeOpening(Project project, CancellationToken cancellationToken)
+            {
+                if (layout is not null)
+                    WriteLayout(project, layout);
+                if (versionControl is not null)
+                    await InitializeVersionControlAsync(versionControl, project, cancellationToken);
+            }
+
+            // Creating surfaces failures to the user itself, so no fallback notification here.
+            Project? created = template is { PackagePath: { } packagePath }
+                ? await _projectService.CreateProjectFromTemplate(packagePath, name, location, BeforeOpening)
+                : await _projectService.CreateProject(
+                    Width.Value, Height.Value,
+                    FrameRateText.Parse(FrameRate.Value)!.Value, SampleRate.Value,
+                    name,
+                    location,
+                    BeforeOpening,
+                    ChannelLayout.Value);
+
+            if (created is not null && template is not null)
+                _configuration.ViewConfig.LastProjectTemplate.Value = template.Id;
+        }
+        finally
+        {
+            if (versionControl is not null)
+            {
+                await versionControl.DisposeAsync();
+            }
+        }
+    }
+
+    // Opens the project's first scene in layout, with the project list open or closed as the layout has it. The
+    // scene's view state is where the editor finds its layout; a layout that cannot be written leaves the default.
+    private void WriteLayout(Project project, DockLayoutOption layout)
+    {
+        try
+        {
+            if (project.Items.OfType<Scene>().FirstOrDefault() is { Uri: { IsFile: true } sceneUri } scene)
+            {
+                bool isDefault = layout.BuiltIn is { } builtIn
+                                 && builtIn == BuiltInDockLayouts.DefaultFor(scene.FrameSize.Value.Width, scene.FrameSize.Value.Height);
+                string file = Path.Combine(
+                    Path.GetDirectoryName(sceneUri.LocalPath)!,
+                    EditorConstants.BeutlFolder,
+                    EditorConstants.ViewStateFolder,
+                    Path.GetFileNameWithoutExtension(sceneUri.LocalPath) + ".config");
+                // A scene opens in the layout for its size without a view state, but one a template brought would
+                // open the template's layout instead of the one picked.
+                if (!isDefault || File.Exists(file))
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                    layout.CreateSceneViewState().JsonSave(file);
+                }
+            }
+
+            // A layout that does not say leaves the project list as it was last used.
+            if (layout.ShowsProjectList is { } expanded && project.Uri is { IsFile: true } projectUri)
+                ProjectViewState.SaveProjectListExpanded(projectUri.LocalPath, expanded);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning(ex, "Failed to write the dock layout of the new project.");
+        }
+    }
+
+    // A failed or canceled initialization still opens the project, untracked, so the user keeps what they
+    // created.
+    private async Task InitializeVersionControlAsync(
+        INewProjectVersionControlSetup versionControl,
+        Project project,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await versionControl.InitializeAsync(project, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            await ex.Handle(_projectService.Notifications);
+        }
+    }
+
+    private async Task DetectGitAsync()
+    {
+        try
+        {
+            GitAvailability availability = await _versionControlInitializer.GetAvailabilityAsync(
+                CancellationToken.None);
+            bool isAvailable = availability.State == GitAvailabilityState.Installed;
+            TrackHistory.Value = isAvailable
+                                 && _configuration.VersionControlConfig.EnableForNewProjects.Value;
+            IsGitAvailable.Value = isAvailable;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            TrackHistory.Value = false;
+            IsGitAvailable.Value = false;
+            _logger.LogWarning(ex, "Failed to detect Git while creating a project.");
+        }
+    }
+
+    // The folder chosen in the settings, otherwise the one that holds the project used last. The chosen one stays the
+    // default while it is missing, such as on a drive that is not connected: creating a project there then fails with the
+    // reason, instead of putting the project in a folder nobody chose.
+    internal static string GetDefaultLocation(GlobalConfiguration configuration)
+    {
+        if (configuration.EditorConfig.DefaultProjectDirectory.Value is { } chosen && Path.IsPathFullyQualified(chosen))
+            return chosen;
+
+        if (configuration.ViewConfig.RecentProjects.FirstOrDefault() is { } last
+            && Path.GetDirectoryName(last) is { } projectFolder
+            && Path.GetDirectoryName(projectFolder) is { Length: > 0 } directory)
+        {
+            return directory;
+        }
+
+        return Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+    }
+}

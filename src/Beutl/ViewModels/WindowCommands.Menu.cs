@@ -237,3 +237,243 @@ internal sealed partial class WindowCommands
                 IconSource = ExtensionGuard.Call(extension, Services.GetService<INotificationService>(), extension.GetIcon)
             })
             .ToCollection()
+            .Subscribe(toolWindows =>
+            {
+                MainMenuItem[] section = toolWindows.Count == 0 ? [] : [toolWindowSeparator, .. toolWindows];
+                // Update this section in place. The editors, tool tabs and layout controls keep their items.
+                for (int i = items.IndexOf(layoutSeparator) - 1; i >= leading.Length; i--)
+                {
+                    if (!section.Contains(items[i]))
+                        items.RemoveAt(i);
+                }
+
+                for (int i = 0; i < section.Length; i++)
+                {
+                    int target = leading.Length + i;
+                    int current = items.IndexOf(section[i]);
+                    if (current < 0)
+                        items.Insert(target, section[i]);
+                    else if (current != target)
+                        items.Move(current, target);
+                }
+            }));
+        return new ReadOnlyObservableCollection<MainMenuItem>(items);
+    }
+
+    private ReadOnlyObservableCollection<MainMenuItem> CreateApplyDockLayoutMenuItems()
+    {
+        // Built-in layouts come first and are always there, so the submenu is never empty.
+        MainMenuItem[] builtIns =
+        [
+            .. BuiltInDockLayouts.All.Select(layout => new MainMenuItem(BuiltInDockLayouts.GetDisplayName(layout))
+            {
+                Command = MenuBar.ApplyBuiltInDockLayout,
+                CommandParameter = new BuiltInDockLayoutItem(layout, BuiltInDockLayouts.GetDisplayName(layout)),
+                // The native menu stays usable while a dialog is open, and the editor behind it is still selected.
+                BlockNativeCommandWhileDialogOpen = true
+            })
+        ];
+        // Saved layouts follow under a separator. A rename replaces the entry.
+        var presetSeparator = new MainMenuItem(null);
+        var items = new ObservableCollection<MainMenuItem>(builtIns);
+        _menuSubscriptions.Add(MenuBar.DockLayoutPresets
+            .ToObservableChangeSet<ICoreReadOnlyList<DockLayoutPresetItem>, DockLayoutPresetItem>()
+            .AutoRefreshOnObservable(preset => preset.Name.Skip(1))
+            .ObserveOnUIDispatcher()
+            .Transform(preset => new MainMenuItem(preset.Name.Value)
+            {
+                Command = MenuBar.ApplyDockLayout,
+                CommandParameter = preset,
+                BlockNativeCommandWhileDialogOpen = true
+            }, transformOnRefresh: true)
+            .ToCollection()
+            .Subscribe(presets =>
+            {
+                MainMenuItem[] section = presets.Count == 0 ? [] : [presetSeparator, .. presets];
+                for (int i = items.Count - 1; i >= builtIns.Length; i--)
+                {
+                    if (!section.Contains(items[i]))
+                        items.RemoveAt(i);
+                }
+
+                for (int i = 0; i < section.Length; i++)
+                {
+                    int target = builtIns.Length + i;
+                    int current = items.IndexOf(section[i]);
+                    if (current < 0)
+                        items.Insert(target, section[i]);
+                    else if (current != target)
+                        items.Move(current, target);
+                }
+            }));
+        return new ReadOnlyObservableCollection<MainMenuItem>(items);
+    }
+
+    private MainMenuItem[] CreateSceneMarkerAndPlaybackMenus()
+    {
+        var definitions = SceneEditorExtension.Instance.ContextCommands.ToDictionary(command => command.Id);
+        IObservable<EditViewModel?> selectedEditor = ObserveSelectedEditor().Select(editor => editor as EditViewModel);
+        return
+        [
+            new(Strings.Markers)
+            {
+                Items = [CreateItem("editor.toggleMarker"), CreateItem("editor.previousMarker"), CreateItem("editor.nextMarker")]
+            },
+            new(Strings.Playback)
+            {
+                Items =
+                [
+                    CreateItem("editor.playPause"),
+                    CreateItem("editor.toggleLoop"),
+                    MainMenuItem.Separator,
+                    CreateItem("editor.seekStart"),
+                    CreateItem("editor.previous"),
+                    CreateItem("editor.next"),
+                    CreateItem("editor.seekEnd"),
+                    MainMenuItem.Separator,
+                    CreateItem("editor.shuttleBackward"),
+                    CreateItem("editor.shuttleBackwardFine"),
+                    CreateItem("editor.shuttleStop"),
+                    CreateItem("editor.shuttleForward"),
+                    CreateItem("editor.shuttleForwardFine"),
+                ]
+            },
+        ];
+
+        MainMenuItem CreateItem(string id)
+        {
+            ContextCommandDefinition definition = definitions[id];
+            IObservable<bool> canExecute = selectedEditor
+                .Select(editor => editor is null
+                    ? Observable.Return(false)
+                    : editor.IsEnabled.CombineLatest(editor.CanExecuteChanged.StartWith(Unit.Default),
+                        (enabled, _) => enabled && definition.CanRun(editor, new ContextCommandExecution(id) { EditorContext = editor })))
+                .Switch()
+                .DistinctUntilChanged()
+                .ObserveOnUIDispatcher();
+            var command = new AsyncReactiveCommand(canExecute).WithSubscribe(Execute);
+            _menuSubscriptions.Add(command);
+            return new MainMenuItem(definition.DisplayName ?? id)
+            {
+                Command = command,
+                GestureCommand = id,
+                InWindowGestureExtensionType = typeof(SceneEditorExtension),
+                BlockNativeCommandWhileDialogOpen = true
+            };
+
+            Task Execute()
+            {
+                if (EnabledSceneEditor is not { } editor)
+                    return Task.CompletedTask;
+
+                var execution = new ContextCommandExecution(id) { EditorContext = editor };
+                return definition.CanRun(editor, execution) ? definition.RunAsync(editor, execution) : Task.CompletedTask;
+            }
+        }
+    }
+
+    // Shown only while the selected tab's file is one the editor can open.
+    private MainMenuItem CreateEditorItem(EditorExtension extension) => new(extension.DisplayName)
+    {
+        Command = MenuBar.SwitchEditor,
+        CommandParameter = extension,
+        IconSource = ExtensionGuard.Call(extension, Services.GetService<INotificationService>(), extension.GetIcon),
+        IsVisible = ShownTab
+            .Select(tab => tab?.FilePath.Select(path => extension.IsSupported(path)) ?? Observable.Return(false))
+            .Switch()
+    };
+
+    private ReadOnlyObservableCollection<MainMenuItem> CreateRecentItems(CoreList<string> paths, ICommand open)
+        => ToMenuItems(
+            paths.ToObservableChangeSet<CoreList<string>, string>(),
+            path => new MainMenuItem(path) { Command = open, CommandParameter = path });
+
+    private ReadOnlyObservableCollection<MainMenuItem> ToMenuItems<T>(
+        IObservable<IChangeSet<T>> source, Func<T, MainMenuItem> create, bool transformOnRefresh = false)
+        where T : notnull
+    {
+        _menuSubscriptions.Add(source.Transform(create, transformOnRefresh)
+            .Bind(out ReadOnlyObservableCollection<MainMenuItem> items)
+            .Subscribe());
+        return items;
+    }
+
+    // The counterpart of Ctrl+T. A scene editor closes its tool tab with the focus, unless that tab cannot close, as the
+    // preview cannot. Another editor closes its file, and with no editor open the window is what is left to close.
+    internal void CloseTab(Action closeWindow)
+    {
+        if (ShownTab.Value is not { } selected)
+        {
+            closeWindow();
+        }
+        else if (TabSwitcher.CanOpen)
+        {
+            if (selected.Context.Value is EditViewModel editor)
+            {
+                BeutlDockFactory factory = editor.DockHost.Factory;
+                IDockable? focused = factory.CurrentDockable ?? editor.DockHost.Layout.Value.FocusedDockable;
+                if (focused is BeutlToolDockable or NewToolTabDockable && focused.CanClose)
+                    factory.CloseDockable(focused);
+            }
+            else
+            {
+                MenuBar.CloseFile.Execute();
+            }
+        }
+    }
+
+    private void OpenToolTab(ToolTabExtension extension)
+    {
+        if (ShownTab.Value?.Context.Value is IEditorContext editorContext
+            && ExtensionGuard.Call(extension, Services.GetService<INotificationService>(),
+                () => extension.TryCreateContext(editorContext, out IToolContext? created) ? created : null)
+                is { } toolContext
+            && !editorContext.OpenToolTab(toolContext))
+        {
+            toolContext.Dispose();
+        }
+    }
+
+    private async void SwitchEditor(EditorExtension extension)
+    {
+        if (ShownTab.Value is { } selectedTab)
+            await SwitchEditorAsync(selectedTab, extension);
+    }
+
+    internal async Task SwitchEditorAsync(EditorTabItem selectedTab, EditorExtension editorExtension)
+    {
+        using var write = await _editorService.BeginProjectFileWriteAsync(CancellationToken.None);
+        if (!_editorService.TabItems.Contains(selectedTab)) return;
+        IEditorContext original = selectedTab.Context.Value;
+        using var suspension = _editorService.SuspendEditor(original);
+        if (original is EditViewModel sceneEditor)
+            await sceneEditor.FlushMediaFingerprintsAsync();
+        if (original is ISavableEditorContext editor
+            && !await Beutl.Services.EditorService.SaveEditorInReservedWorkspaceAsync(editor))
+        {
+            Notifications.ShowError(MessageStrings.UnableToSaveFile, selectedTab.FileName.Value);
+            return;
+        }
+
+        if (!ReferenceEquals(selectedTab.Context.Value, original)) return;
+
+        if (ExtensionGuard.Call(editorExtension, Services.GetService<INotificationService>(), () => editorExtension.TryCreateContext(
+                selectedTab.Context.Value.Object,
+                new EditorContextServices(_editorService, ExtensionProvider),
+                out IEditorContext? created) ? created : null, out bool declined)
+            is { } context)
+        {
+            selectedTab.Context.Value.Dispose();
+            selectedTab.Context.Value = context;
+        }
+        else if (declined)
+        {
+            Notifications.ShowInformation(
+                title: MessageStrings.ContextNotCreated,
+                message: string.Format(
+                    format: MessageStrings.FailedToOpenFileWithExtension,
+                    arg0: editorExtension.DisplayName,
+                    arg1: selectedTab.FileName.Value));
+        }
+    }
+}
