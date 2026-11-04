@@ -220,3 +220,225 @@ public sealed partial class EditorService
     internal IProjectVersionControlSession? ProjectVersionControlSession
         => ProjectVersionControlCoordinator as IProjectVersionControlSession;
 
+    internal static ValueTask<bool> SaveEditorInReservedWorkspaceAsync(ISavableEditorContext editor)
+        => editor is EditViewModel sceneEditor ? sceneEditor.SaveInReservedWorkspaceAsync() : editor.SaveAsync();
+
+    // Lifecycle callers reserve the workspace before saving the project and its editors.
+    internal async Task<bool> SaveProjectFilesAsync(
+        Project project,
+        CancellationToken cancellationToken)
+    {
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            return await Dispatcher.UIThread.InvokeAsync(
+                () => SaveProjectFilesCoreAsync(project, cancellationToken));
+        }
+
+        return await SaveProjectFilesCoreAsync(project, cancellationToken);
+    }
+
+    private async Task<bool> SaveProjectFilesCoreAsync(
+        Project project,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        cancellationToken.ThrowIfCancellationRequested();
+        Uri projectUri = project.Uri
+                         ?? throw new InvalidOperationException(
+                             "The project must have a file URI before it can be saved.");
+        if (project.FileGuard?.Check() == false) return false;
+
+        // The project need not be the active one: its editors are those of its own workspace.
+        EditorWorkspace workspace = WorkspaceFor(project);
+        EditorTabItem[] tabItems = workspace.TabItems;
+        using IDisposable suspension = workspace.SuspendEditors();
+        await Task.Run(
+            () => _serializeProject(project, projectUri),
+            cancellationToken);
+
+        foreach (EditorTabItem item in tabItems)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (item.Context.Value is EditViewModel sceneEditor)
+            {
+                // An unedited copy writes nothing: another loaded project can have saved a scene both contain since.
+                if (!sceneEditor.IsDisposingOrDisposed && !sceneEditor.HasUnsavedSceneChanges)
+                    continue;
+
+                await sceneEditor.FlushMediaFingerprintsAsync();
+            }
+
+            if (item.Context.Value is ISavableEditorContext editor && !await SaveEditorInReservedWorkspaceAsync(editor))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public bool TryGetTabItem(CoreObject obj, [NotNullWhen(true)] out EditorTabItem? result)
+    {
+        result = TabItems.FirstOrDefault(i => i.Context.Value?.Object == obj);
+
+        return result != null;
+    }
+
+    internal async ValueTask<SceneRemovalResult> RemoveSceneFromProjectAsync(
+        ProjectService projects, Project project, Scene scene, CancellationToken cancellationToken)
+    {
+        Dispatcher.UIThread.VerifyAccess();
+        using var write = await WorkspaceFor(project).BeginProjectFileWriteAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        // The project need not be the active one, but it must still be loaded and not in a transition that affects it.
+        if (projects.IsTransitionAffecting(project) || projects.Sessions.Find(project) is null)
+            return SceneRemovalResult.SceneNotFound;
+
+        bool dirty = WorkspaceFor(project).TabItems.FirstOrDefault(item => ReferenceEquals(item.Context.Value?.Object, scene)) is { } tab
+                     && tab.Context.Value is EditViewModel editor
+                     && (editor.IsDisposingOrDisposed || editor.HasUnsavedSceneChanges);
+        return ProjectPersistence.RemoveScene(project, scene, dirty, persist: true);
+    }
+
+    public void ActivateTabItem(CoreObject obj) => ActivateTabItem(obj, inheritDockLayout: false);
+
+    internal void ActivateNewScene(Scene scene) => ActivateTabItem(scene, inheritDockLayout: true);
+
+    // Makes a loaded project the active one, false when it could not; the shell sets it.
+    internal Func<Project, Task<bool>>? ActivateLoadedProject { get; set; }
+
+    // Selects obj's tab in its own project, which becomes the active one first when it is in the background.
+    internal async Task<bool> ShowTabItemAsync(CoreObject obj)
+    {
+        Dispatcher.UIThread.VerifyAccess();
+        if (FindBackgroundSession(obj) is { } session
+            && (ActivateLoadedProject is not { } activate
+                || !await activate(session.Project)
+                || !ReferenceEquals(_sessions.ActiveSession.Value, session)
+                || !ReferenceEquals((obj as IHierarchical)?.FindHierarchicalParent<Project>(), session.Project)))
+        {
+            return false;
+        }
+
+        ActivateTabItem(obj);
+        return true;
+    }
+
+    // The loaded session that holds obj while the editor shows another one.
+    private ProjectSession? FindBackgroundSession(CoreObject obj)
+        => (obj as IHierarchical)?.FindHierarchicalParent<Project>() is { } project
+           && _sessions.Find(project) is { } session
+           && !ReferenceEquals(_sessions.ActiveSession.Value, session)
+            ? session
+            : null;
+
+    private bool IsOfAnotherWindow(CoreObject obj)
+        => (obj as IHierarchical)?.FindHierarchicalParent<Project>() is { } project
+           && _sessions.Find(project) is null
+           && _sessions.Ledger.GetProjectsOfOthers(_sessions).Contains(project);
+
+    private void ActivateTabItem(CoreObject obj, bool inheritDockLayout)
+    {
+        // Its project keeps its tabs aside; a second editor among another project's tabs would edit it beside them.
+        if (FindBackgroundSession(obj) is not null)
+        {
+            _logger.LogInformation("Did not open a tab for {File}, whose project is in the background.", obj.Uri?.LocalPath);
+            return;
+        }
+
+        // So would one in another window.
+        if (IsOfAnotherWindow(obj))
+        {
+            _logger.LogInformation("Did not open a tab for {File}, whose project another window has.", obj.Uri?.LocalPath);
+            return;
+        }
+
+        ViewConfig viewConfig = AppServices.GetRequiredService<GlobalConfiguration>().ViewConfig;
+        string path = obj.Uri!.LocalPath;
+        viewConfig.UpdateRecentFile(path);
+
+        // A scene in a window of its own stays there, and the main window goes on showing what it shows. Only what the user
+        // picks brings that window to the front (ShowTabItem).
+        if (TryGetTabItem(obj, out EditorTabItem? tabItem))
+        {
+            tabItem.IsSelected.Value = true;
+            if (!IsDetached(tabItem))
+                SelectedTabItem.Value = tabItem;
+        }
+        else
+        {
+            if (CreateTabItem(obj, isSelected: true, inheritDockLayout) is { } tabItem2 && !IsDetached(tabItem2))
+            {
+                SelectedTabItem.Value = tabItem2;
+            }
+        }
+    }
+
+    // Background editing shares the normal context, history, save admission and tab lifecycle,
+    // without changing either the selected tab or the recent-file navigation state. An object of a loaded project the
+    // editor does not show gets its editor among the tabs put aside for that project, which come back with the project.
+    internal EditorTabItem? GetOrCreateBackgroundTabItem(CoreObject obj, bool inheritDockLayout = false)
+    {
+        Dispatcher.UIThread.VerifyAccess();
+        if ((obj as IHierarchical)?.FindHierarchicalParent<Project>() is { } project
+            && _sessions.Find(project) is { } session
+            && !ReferenceEquals(session, _sessions.ActiveSession.Value))
+        {
+            return GetOrCreateTabItemAside(obj, project);
+        }
+
+        using IDisposable? open = TryBeginEditorFileOpen();
+        if (open is null)
+            return null;
+
+        return TryGetTabItem(obj, out EditorTabItem? existing)
+            ? existing
+            : CreateTabItem(obj, isSelected: false, inheritDockLayout);
+    }
+
+    private IEditorContext? CreateContext(CoreObject obj)
+    {
+        EditorExtension? ext = _extensionProvider.MatchEditorExtension(obj.Uri!.LocalPath);
+        return ext is null
+            ? null
+            : ExtensionGuard.Call(ext, AppServices.GetService<INotificationService>(),
+                () => ext.TryCreateContext(obj, new EditorContextServices(this, _extensionProvider), out IEditorContext? created) ? created : null);
+    }
+
+    private EditorTabItem? CreateTabItem(CoreObject obj, bool isSelected, bool inheritDockLayout)
+    {
+        if (CreateContext(obj) is not { } context)
+            return null;
+
+        if (inheritDockLayout && context is EditViewModel editor
+            && SelectedTabItem.Value?.Context.Value is EditViewModel { IsDisposingOrDisposed: false } currentEditor
+            && BeutlDockFactory.IsPortraitScene(currentEditor.Scene) == BeutlDockFactory.IsPortraitScene(editor.Scene))
+        {
+            editor.DockHost.InheritLayout(currentEditor.DockHost);
+        }
+
+        var item = new EditorTabItem(context) { IsSelected = { Value = isSelected } };
+        TabItems.Add(item);
+        return item;
+    }
+
+    public async ValueTask CloseTabItem(CoreObject obj)
+    {
+        if (TryGetTabItem(obj, out EditorTabItem? item))
+        {
+            await CloseTabItem(item);
+        }
+    }
+
+    public ValueTask CloseTabItem(EditorTabItem item) => CloseTabItem(item, saveChanges: true);
+
+    // Test seam: the app always saves before closing; only tests pass saveChanges: false.
+    internal async ValueTask CloseTabItem(EditorTabItem item, bool saveChanges)
+    {
+        if (saveChanges && !await SaveSceneEditorsBeforeCloseAsync([item]))
+            return;
+
+        if (TabItems.Remove(item))
+            await item.DisposeAsync();
+    }
+}
