@@ -494,3 +494,499 @@ internal sealed class ExtrusionRoof
             return rings;
         }
 
+        private static (double X, double Y) At(in Corner corner, double time)
+        {
+            double elapsed = time - corner.Time;
+            return (corner.X + (corner.VelocityX * elapsed), corner.Y + (corner.VelocityY * elapsed));
+        }
+
+        private End AddNode(double x, double y, double time)
+        {
+            Nodes.Add(new Node(new Vector2((float)x, (float)y), time));
+            return new End(EndKind.Node, Nodes.Count - 1);
+        }
+
+        private void AddArc(End from, End to)
+        {
+            if (from != to)
+                Arcs.Add(new Arc(from, to));
+        }
+
+        private int AddCorner(double x, double y, double time, int incoming, int outgoing, int previous, int next, End origin)
+        {
+            // A corner lies on the pieces of its two edges: after the corner before it along the one, and before the
+            // corner after it along the other. Offsets that run back along each other within rounding can meet
+            // past those, and a corner put there would turn a piece round, which every corner along it would then
+            // take for an edge that is gone already. Such a corner stays where the event was.
+            (double mx, double my) = Meet(incoming, outgoing, time, x, y);
+            (double px, double py) = At(_corners[previous], time);
+            (double qx, double qy) = At(_corners[next], time);
+            if ((((mx - px) * _directionX[incoming]) + ((my - py) * _directionY[incoming]) >= -_closeEnough)
+                && (((qx - mx) * _directionX[outgoing]) + ((qy - my) * _directionY[outgoing]) >= -_closeEnough))
+            {
+                (x, y) = (mx, my);
+            }
+
+            int index = _corners.Count;
+            _corners.Add(new Corner
+            {
+                X = x,
+                Y = y,
+                Time = time,
+                Incoming = incoming,
+                Outgoing = outgoing,
+                Previous = previous,
+                Next = next,
+                Alive = true,
+                Origin = origin,
+            });
+            Link(previous, index);
+            Link(index, next);
+            return index;
+        }
+
+        // Where the offsets of two edges meet. A corner is that point by definition, and the events are told from
+        // it: where two edges run back along each other, the point an event happened at can lie a long way along
+        // them from where their offsets meet, and a corner put there would miss what comes next.
+        private (double X, double Y) Meet(int incoming, int outgoing, double time, double x, double y)
+        {
+            double ax = _normalX[incoming], ay = _normalY[incoming], bx = _normalX[outgoing], by = _normalY[outgoing];
+            // Edges that go on in much the same direction meet all along themselves; the point given is as good.
+            if ((ax * bx) + (ay * by) > 0)
+                return (x, y);
+
+            // Nor do offsets that run back along each other within rounding meet anywhere that means something.
+            double determinant = (ax * by) - (ay * bx);
+            if (Math.Abs(determinant) < 1e-3)
+                return (x, y);
+
+            double first = (_points[incoming].X * ax) + (_points[incoming].Y * ay) + time;
+            double second = (_points[outgoing].X * bx) + (_points[outgoing].Y * by) + time;
+            double mx = ((first * by) - (second * ay)) / determinant;
+            double my = ((ax * second) - (bx * first)) / determinant;
+            return Distance(mx, my, x, y) <= _size * 2 ? (mx, my) : (x, y);
+        }
+
+        // How far in front of an edge's offset a point lies.
+        private double Ahead(int edge, double x, double y, double time)
+        {
+            return ((x - _points[edge].X) * _normalX[edge]) + ((y - _points[edge].Y) * _normalY[edge]) - time;
+        }
+
+        private void Link(int from, int to)
+        {
+            Corner a = _corners[from];
+            a.Next = to;
+            _corners[from] = a;
+            Corner b = _corners[to];
+            b.Previous = from;
+            _corners[to] = b;
+        }
+
+        private void Kill(int index)
+        {
+            Corner corner = _corners[index];
+            corner.Alive = false;
+            _corners[index] = corner;
+        }
+
+        private void AddPiece(int edge, int start)
+        {
+            int current = _piece[edge];
+            if (current < 0 || !_corners[current].Alive || _corners[current].Outgoing != edge)
+            {
+                _piece[edge] = start;
+                return;
+            }
+
+            _morePieces ??= [];
+            if (!_morePieces.TryGetValue(edge, out List<int>? pieces))
+                _morePieces.Add(edge, pieces = []);
+            pieces.Add(start);
+        }
+
+        // Gives a corner that has just been linked into the front its motion and its events. Where its two edges
+        // run against each other along one line, their offsets have met along that line: the front closes up to
+        // the nearer of the corners beside it, which leaves a level arc, and goes on from there.
+        private void Settle(int index, double time)
+        {
+            while (true)
+            {
+                Corner corner = _corners[index];
+                int previous = corner.Previous;
+                int next = corner.Next;
+                if (previous == index)
+                {
+                    Kill(index);
+                    return;
+                }
+
+                double nx = _normalX[corner.Incoming] + _normalX[corner.Outgoing];
+                double ny = _normalY[corner.Incoming] + _normalY[corner.Outgoing];
+                double cosine = (_normalX[corner.Incoming] * _normalX[corner.Outgoing])
+                    + (_normalY[corner.Incoming] * _normalY[corner.Outgoing]);
+                double dx = _directionX[corner.Outgoing];
+                double dy = _directionY[corner.Outgoing];
+
+                // Two edges that run back along each other leave a wedge between their offsets, which is closed
+                // where it is narrower than what counts as nothing: up to the nearer of the two neighbours when
+                // that one, which lies on the offset of its own edge, is that near the other's.
+                (double px, double py) = At(_corners[previous], time);
+                (double qx, double qy) = At(_corners[next], time);
+                double toPrevious = Distance(px, py, corner.X, corner.Y);
+                double toNext = Distance(qx, qy, corner.X, corner.Y);
+                double reach = Math.Min(toPrevious, toNext);
+                bool pair = previous == next;
+                double gap = toPrevious <= toNext
+                    ? Math.Abs(Ahead(corner.Outgoing, px, py, time))
+                    : Math.Abs(Ahead(corner.Incoming, qx, qy, time));
+                // Offsets of edges that run straight back along each other never meet in a point, so they can only
+                // have met along themselves.
+                bool facing = cosine < -0.5 && (gap <= _closeEnough || 1 + cosine < 1e-9);
+                if (!pair && !facing)
+                {
+                    corner.VelocityX = nx / (1 + cosine);
+                    corner.VelocityY = ny / (1 + cosine);
+                    corner.Moving = true;
+                    _corners[index] = corner;
+                    ScheduleCollapse(previous, time);
+                    ScheduleCollapse(index, time);
+                    // The area turns away from the incoming edge at a concave corner.
+                    if ((dx * _normalX[corner.Incoming]) + (dy * _normalY[corner.Incoming]) < -1e-9)
+                        ScheduleSplits(index, time);
+                    return;
+                }
+
+                if (++_performed > _budget)
+                    return;
+
+                Kill(index);
+                if (pair)
+                {
+                    // Two corners with the same two edges between them: the front has closed.
+                    End end = Distance(px, py, corner.X, corner.Y) <= _closeEnough && corner.Origin.Kind == EndKind.Node
+                        ? corner.Origin
+                        : AddNode(px, py, time);
+                    AddArc(corner.Origin, end);
+                    AddArc(_corners[previous].Origin, end);
+                    Kill(previous);
+                    return;
+                }
+
+                bool previousEnds = !(toPrevious > toNext + _closeEnough);
+                bool nextEnds = !(toNext > toPrevious + _closeEnough);
+                double mx = previousEnds && nextEnds ? (px + qx) / 2 : previousEnds ? px : qx;
+                double my = previousEnds && nextEnds ? (py + qy) / 2 : previousEnds ? py : qy;
+                // The corner's own node stands for the meeting when the front closes there. A corner is put where the
+                // offsets of its edges meet, which can lie well away from the event that made it.
+                End meeting = reach <= _closeEnough && IsNear(corner.Origin, mx, my)
+                    ? corner.Origin
+                    : AddNode(mx, my, time);
+                AddArc(corner.Origin, meeting);
+
+                int before = previousEnds ? _corners[previous].Previous : previous;
+                int after = nextEnds ? _corners[next].Next : next;
+                int incoming = previousEnds ? _corners[previous].Incoming : corner.Incoming;
+                int outgoing = nextEnds ? _corners[next].Outgoing : corner.Outgoing;
+                if (previousEnds)
+                {
+                    AddArc(_corners[previous].Origin, meeting);
+                    Kill(previous);
+                }
+
+                if (nextEnds)
+                {
+                    AddArc(_corners[next].Origin, meeting);
+                    Kill(next);
+                }
+
+                // Both ended and they were each other's neighbours: nothing of the front is left here.
+                if (previousEnds && nextEnds && before == next)
+                    return;
+
+                index = AddCorner(mx, my, time, incoming, outgoing, before, after, meeting);
+                AddPiece(outgoing, index);
+            }
+        }
+
+        private bool IsNear(End end, double x, double y)
+        {
+            if (end.Kind != EndKind.Node)
+                return false;
+
+            Vector2 node = Nodes[end.Index].Position;
+            return Distance(node.X, node.Y, x, y) <= _closeEnough;
+        }
+
+        private static double Distance(double ax, double ay, double bx, double by)
+        {
+            double dx = ax - bx;
+            double dy = ay - by;
+            return Math.Sqrt((dx * dx) + (dy * dy));
+        }
+
+        // The offset at which the edge from the corner to the next one is gone, if the two close in on each other.
+        private void ScheduleCollapse(int index, double now)
+        {
+            Corner a = _corners[index];
+            int other = a.Next;
+            if (other == index)
+                return;
+
+            Corner b = _corners[other];
+            // The corner that gets its motion later schedules this, with both motions known.
+            if (!a.Moving || !b.Moving)
+                return;
+
+            double dx = _directionX[a.Outgoing];
+            double dy = _directionY[a.Outgoing];
+            (double ax, double ay) = At(a, now);
+            (double bx, double by) = At(b, now);
+            double gap = ((bx - ax) * dx) + ((by - ay) * dy);
+            double closing = ((a.VelocityX - b.VelocityX) * dx) + ((a.VelocityY - b.VelocityY) * dy);
+            double time;
+            if (gap <= 0)
+                time = now;
+            else if (closing > 1e-12)
+                time = now + (gap / closing);
+            else
+                return;
+
+            if (time < _limit)
+                _events.Enqueue(new Event(EventKind.Collapse, index, other), time);
+        }
+
+        private void Collapse(int first, int second, double time)
+        {
+            Corner a = _corners[first];
+            Corner b = _corners[second];
+            if (!a.Alive || !b.Alive || a.Next != second)
+                return;
+
+            _performed++;
+            (double ax, double ay) = At(a, time);
+            (double bx, double by) = At(b, time);
+            double x = (ax + bx) / 2;
+            double y = (ay + by) / 2;
+            End node = AddNode(x, y, time);
+            AddArc(a.Origin, node);
+            AddArc(b.Origin, node);
+            Kill(first);
+            Kill(second);
+            // Only these two were left: the front has closed.
+            if (a.Previous == second)
+                return;
+
+            int merged = AddCorner(x, y, time, a.Incoming, b.Outgoing, a.Previous, b.Next, node);
+            AddPiece(b.Outgoing, merged);
+            Settle(merged, time);
+        }
+
+        // Every edge whose offset the corner can run into, with the offset at which it reaches that offset's line.
+        // Whether the line still holds a piece of the front there is known only when the event comes up.
+        // Most corners are gone long before the full size, and the edges within reach grow with the square of the
+        // offset looked ahead to. So the search goes a step ahead, and a corner that is still there at the end of
+        // it searches again from there, twice as far each time.
+        private void ScheduleSplits(int index, double from)
+        {
+            Corner corner = _corners[index];
+            double now = corner.Time;
+            bool first = from <= now;
+            double until = Math.Min(_size, Math.Max(from + _searchStep, from * 2));
+            bool last = until >= _size;
+            double end = last ? _limit : until;
+            if (!last)
+                _events.Enqueue(new Event(EventKind.Search, index, 0), until);
+
+            (double sx, double sy) = At(corner, from);
+            (double ex, double ey) = At(corner, until);
+            double reach = until * 4;
+            double left = Math.Min(sx, ex) - reach, right = Math.Max(sx, ex) + reach;
+            double top = Math.Min(sy, ey) - reach, bottom = Math.Max(sy, ey) + reach;
+            int firstColumn = Column(left), lastColumn = Column(right);
+            int firstRow = Row(top), lastRow = Row(bottom);
+            int query = ++_query;
+            for (int row = firstRow; row <= lastRow; row++)
+            {
+                for (int column = firstColumn; column <= lastColumn; column++)
+                {
+                    int cell = (row * _columns) + column;
+                    for (int k = _cellStarts[cell]; k < _cellStarts[cell + 1]; k++)
+                    {
+                        int edge = _cellEdges[k];
+                        if (_seen[edge] == query)
+                            continue;
+
+                        _seen[edge] = query;
+                        if (edge == corner.Incoming || edge == corner.Outgoing)
+                            continue;
+
+                        // How far the corner is in front of the edge's offset now, and how fast that shrinks.
+                        Vector2 on = _points[edge];
+                        double ahead = ((corner.X - on.X) * _normalX[edge]) + ((corner.Y - on.Y) * _normalY[edge]) - now;
+                        double closing = 1 - ((corner.VelocityX * _normalX[edge]) + (corner.VelocityY * _normalY[edge]));
+                        if (ahead < -_closeEnough || closing <= 1e-9)
+                            continue;
+
+                        // An earlier search has what comes before this one's start.
+                        double time = now + (Math.Max(ahead, 0) / closing);
+                        if (time >= end || (!first && time < from))
+                            continue;
+
+                        // An offset reaches past its edge's ends by no more than a mitre lets it.
+                        double along = ((corner.X + (corner.VelocityX * (time - now)) - on.X) * _directionX[edge])
+                            + ((corner.Y + (corner.VelocityY * (time - now)) - on.Y) * _directionY[edge]);
+                        double margin = (time * 8) + _closeEnough;
+                        if (along >= -margin && along <= _lengths[edge] + margin)
+                            _events.Enqueue(new Event(EventKind.Split, index, edge), time);
+                    }
+                }
+            }
+        }
+
+        private void Split(int index, int edge, double time)
+        {
+            Corner corner = _corners[index];
+            if (!corner.Alive)
+                return;
+
+            (double x, double y) = At(corner, time);
+            int start = FindPiece(index, edge, x, y, time);
+            if (start < 0)
+                return;
+
+            _performed++;
+            int end = _corners[start].Next;
+            End node = AddNode(x, y, time);
+            AddArc(corner.Origin, node);
+            Kill(index);
+
+            // The front parts in two here: one part keeps the corner's incoming edge and runs on along the edge it
+            // met, the other comes along that edge and leaves by the corner's outgoing one.
+            int before = corner.Previous;
+            int after = corner.Next;
+            int first = AddCorner(x, y, time, corner.Incoming, edge, before, end, node);
+            int second = AddCorner(x, y, time, edge, corner.Outgoing, start, after, node);
+            AddPiece(edge, first);
+            AddPiece(corner.Outgoing, second);
+            Settle(first, time);
+            if (_corners[second].Alive)
+                Settle(second, time);
+        }
+
+        // The corner that starts the piece of the edge's offset which holds the point, or -1.
+        private int FindPiece(int corner, int edge, double x, double y, double time)
+        {
+            int found = Holds(_piece[edge], corner, edge, x, y, time) ? _piece[edge] : -1;
+            if (found < 0 && _morePieces != null && _morePieces.TryGetValue(edge, out List<int>? pieces))
+            {
+                foreach (int piece in pieces)
+                {
+                    if (Holds(piece, corner, edge, x, y, time))
+                        return piece;
+                }
+            }
+
+            return found;
+        }
+
+        private bool Holds(int start, int corner, int edge, double x, double y, double time)
+        {
+            if (start < 0)
+                return false;
+
+            Corner a = _corners[start];
+            if (!a.Alive || a.Outgoing != edge)
+                return false;
+
+            // A piece beside the corner ends where the corner is, which is their shared edge closing up.
+            int end = a.Next;
+            if (start == _corners[corner].Next || end == _corners[corner].Previous || start == corner || end == corner)
+                return false;
+
+            double dx = _directionX[edge];
+            double dy = _directionY[edge];
+            (double ax, double ay) = At(a, time);
+            (double bx, double by) = At(_corners[end], time);
+            double from = ((ax - x) * dx) + ((ay - y) * dy);
+            double to = ((bx - x) * dx) + ((by - y) * dy);
+            if (from > _closeEnough || to < -_closeEnough)
+                return false;
+
+            // The corner runs along the offsets of its own two edges. Where one of them meets this edge's offset
+            // is the piece's end, so reaching the line there is no more than a piece of that edge closing up,
+            // which is an event of its own.
+            // A corner that starts out where a piece ends came from the event that left that end there: two
+            // corners that met head on part again as two others, and those do not meet a second time. No event left
+            // the outline's own corners where they are, so two of them across a neck that is nearly closed do meet.
+            Corner moving = _corners[corner];
+            Corner b = _corners[end];
+            bool startedHere = moving.Origin.Kind == EndKind.Node && time - moving.Time <= _closeEnough;
+            if (from >= -_closeEnough
+                && (startedHere || a.Incoming == moving.Incoming || a.Incoming == moving.Outgoing))
+            {
+                return false;
+            }
+
+            if (to <= _closeEnough
+                && (startedHere || b.Outgoing == moving.Incoming || b.Outgoing == moving.Outgoing))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        // Whether no edge comes nearer the point than the distance.
+        private bool IsClear(double x, double y, double distance)
+        {
+            if (!(distance > 0))
+                return true;
+
+            int firstColumn = Column(x - distance), lastColumn = Column(x + distance);
+            int firstRow = Row(y - distance), lastRow = Row(y + distance);
+            double limit = distance * distance;
+            int query = ++_query;
+            for (int row = firstRow; row <= lastRow; row++)
+            {
+                for (int column = firstColumn; column <= lastColumn; column++)
+                {
+                    int cell = (row * _columns) + column;
+                    for (int k = _cellStarts[cell]; k < _cellStarts[cell + 1]; k++)
+                    {
+                        int edge = _cellEdges[k];
+                        if (_seen[edge] == query)
+                            continue;
+
+                        _seen[edge] = query;
+                        Vector2 a = _points[edge], b = _points[_ends[edge]];
+                        double ex = (double)b.X - a.X, ey = (double)b.Y - a.Y;
+                        double along = Math.Clamp((((x - a.X) * ex) + ((y - a.Y) * ey)) / ((ex * ex) + (ey * ey)), 0, 1);
+                        double dx = x - (a.X + (ex * along)), dy = y - (a.Y + (ey * along));
+                        if ((dx * dx) + (dy * dy) < limit)
+                            return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        private int Column(double x) => Math.Clamp((int)Math.Floor((x - _gridLeft) / _cellSize), 0, _columns - 1);
+
+        private int Row(double y) => Math.Clamp((int)Math.Floor((y - _gridTop) / _cellSize), 0, _rows - 1);
+
+        private void ForEachCellOf(int edge, Action<int> action)
+        {
+            Vector2 from = _points[edge];
+            Vector2 to = _points[_ends[edge]];
+            int firstColumn = Column(Math.Min(from.X, to.X)), lastColumn = Column(Math.Max(from.X, to.X));
+            int firstRow = Row(Math.Min(from.Y, to.Y)), lastRow = Row(Math.Max(from.Y, to.Y));
+            for (int row = firstRow; row <= lastRow; row++)
+            {
+                for (int column = firstColumn; column <= lastColumn; column++)
+                    action((row * _columns) + column);
+            }
+        }
+    }
+}

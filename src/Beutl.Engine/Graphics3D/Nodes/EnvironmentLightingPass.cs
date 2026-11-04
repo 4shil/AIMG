@@ -275,3 +275,280 @@ internal sealed class EnvironmentLightingPass : GraphicsNode3D
     private void RenderFace(
         IFramebuffer3D framebuffer, IPipeline3D pipeline, IDescriptorSet descriptors, int face, float roughness)
     {
+        Span<Color> clearColors = [];
+        RenderPass!.Begin(framebuffer, clearColors);
+        try
+        {
+            RenderPass.BindPipeline(pipeline);
+            RenderPass.BindDescriptorSet(pipeline, descriptors);
+            RenderPass.SetPushConstants(new FilterPushConstants { FaceMatrix = GetFaceMatrix(face), Roughness = roughness });
+            RenderPass.Draw(3);
+        }
+        finally
+        {
+            RenderPass.End();
+        }
+    }
+
+    /// <summary>
+    /// Gets the matrix mapping face coordinates (s right, t down) to world directions for a cube face.
+    /// </summary>
+    internal static Matrix4x4 GetFaceMatrix(int faceIndex)
+    {
+        return faceIndex switch
+        {
+            // Row 1 is the derivative by s, row 2 by t, row 3 the constant part and row 4 is zero,
+            // so (s, t, 1, 1) * M is the homogeneous direction.
+            0 => new Matrix4x4(
+                0, 0, -1, 0,
+                0, -1, 0, 0,
+                1, 0, 0, 0,
+                0, 0, 0, 0),
+            1 => new Matrix4x4(
+                0, 0, 1, 0,
+                0, -1, 0, 0,
+                -1, 0, 0, 0,
+                0, 0, 0, 0),
+            2 => new Matrix4x4(
+                1, 0, 0, 0,
+                0, 0, 1, 0,
+                0, 1, 0, 0,
+                0, 0, 0, 0),
+            3 => new Matrix4x4(
+                1, 0, 0, 0,
+                0, 0, -1, 0,
+                0, -1, 0, 0,
+                0, 0, 0, 0),
+            4 => new Matrix4x4(
+                1, 0, 0, 0,
+                0, -1, 0, 0,
+                0, 0, 1, 0,
+                0, 0, 0, 0),
+            5 => new Matrix4x4(
+                -1, 0, 0, 0,
+                0, -1, 0, 0,
+                0, 0, -1, 0,
+                0, 0, 0, 0),
+            _ => throw new ArgumentOutOfRangeException(nameof(faceIndex)),
+        };
+    }
+
+    protected override void OnDispose() => DisposeAll();
+
+    private void DisposeAll()
+    {
+        IDisposable?[] resources =
+        [
+            .. _captureFramebuffers ?? [],
+            .. _reducedFramebuffers ?? [],
+            .. _irradianceFramebuffers ?? [],
+            .. _prefilterFramebuffers ?? [],
+            _reduceDescriptors,
+            _wideFilterDescriptors,
+            _prefilterDescriptors,
+            _enlargeDescriptors,
+            _reducePipeline,
+            _wideFilterPipeline,
+            _prefilterPipeline,
+            _sampler,
+            _prefilteredCubeArray,
+            _irradianceCube,
+            _wideCube,
+            _reducedCube,
+            _captureCube,
+            .. _captureFaces ?? [],
+            .. _reducedFaces ?? [],
+            .. _irradianceFaces ?? [],
+            .. _prefilterFaces ?? [],
+            RenderPass,
+        ];
+        _captureFramebuffers = _reducedFramebuffers = _irradianceFramebuffers = _prefilterFramebuffers = null;
+        _reduceDescriptors = _wideFilterDescriptors = _prefilterDescriptors = _enlargeDescriptors = null;
+        _reducePipeline = _wideFilterPipeline = _prefilterPipeline = null;
+        _sampler = null;
+        _prefilteredCubeArray = null;
+        _irradianceCube = _wideCube = _reducedCube = _captureCube = null;
+        _captureFaces = _reducedFaces = _irradianceFaces = _prefilterFaces = null;
+        RenderPass = null;
+        DisposeResources(resources);
+    }
+
+    // A recorded drawable can reuse the same pooled texture with new pixels in the next nested request.
+    private readonly record struct TextureInput(
+        TextureSource.Resource Source, int Version, ITexture2D? Texture, NestedRenderTargetBinding? Binding);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FilterPushConstants
+    {
+        public Matrix4x4 FaceMatrix;
+        public float Roughness;
+        private float _pad1;
+        private float _pad2;
+        private float _pad3;
+    }
+
+    private const string FullscreenVertexShader = """
+        #version 450
+        layout(location = 0) out vec2 ndc;
+
+        void main() {
+            vec2 positions[3] = vec2[](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+            ndc = positions[gl_VertexIndex];
+            gl_Position = vec4(ndc, 0.0, 1.0);
+        }
+        """;
+
+    private static string ReduceFragmentShader => $$"""
+        #version 450
+        layout(location = 0) in vec2 ndc;
+        layout(location = 0) out vec4 outColor;
+
+        layout(binding = 0) uniform samplerCube capturedEnvironment;
+
+        layout(push_constant) uniform PushConstants {
+            mat4 faceMatrix;
+            float roughness;
+            float pad1;
+            float pad2;
+            float pad3;
+        } pc;
+
+        vec4 tap(float x, float y) {
+            return textureLod(capturedEnvironment, (pc.faceMatrix * vec4(ndc + vec2(x, y), 1.0, 1.0)).xyz, 0.0);
+        }
+
+        void main() {
+            // Each tap sits on a corner between four source texels, so four taps average the 4x4 block.
+            const float d = 2.0 / {{CaptureSize}}.0;
+            outColor = 0.25 * (tap(-d, -d) + tap(d, -d) + tap(-d, d) + tap(d, d));
+        }
+        """;
+
+    // Diffuse light (roughness 0) and reflections off rough surfaces, which differ only in the weight of a direction.
+    private static string WideFilterFragmentShader => $$"""
+        #version 450
+        layout(location = 0) in vec2 ndc;
+        layout(location = 0) out vec4 outColor;
+
+        layout(binding = 0) uniform samplerCube capturedEnvironment;
+
+        layout(push_constant) uniform PushConstants {
+            mat4 faceMatrix;
+            float roughness;
+            float pad1;
+            float pad2;
+            float pad3;
+        } pc;
+
+        vec3 faceDirection(int face, float s, float t) {
+            if (face == 0) return vec3(1.0, -t, -s);
+            if (face == 1) return vec3(-1.0, -t, s);
+            if (face == 2) return vec3(s, 1.0, t);
+            if (face == 3) return vec3(s, -1.0, -t);
+            if (face == 4) return vec3(s, -t, 1.0);
+            return vec3(-s, -t, -1.0);
+        }
+
+        void main() {
+            const int GRID = {{ReducedSize / 2}};
+            const float STEP = 2.0 / float(GRID);
+
+            vec3 N = normalize((pc.faceMatrix * vec4(ndc, 1.0, 1.0)).xyz);
+            vec4 sum = vec4(0.0);
+            float weightSum = 0.0;
+
+            for (int face = 0; face < 6; face++) {
+                for (int y = 0; y < GRID; y++) {
+                    float t = -1.0 + (float(y) + 0.5) * STEP;
+                    for (int x = 0; x < GRID; x++) {
+                        float s = -1.0 + (float(x) + 0.5) * STEP;
+                        // Midpoints between texel pairs so bilinear filtering averages four texels and covers all.
+                        float invLength = inversesqrt(1.0 + s * s + t * t);
+                        vec3 dir = faceDirection(face, s, t) * invLength;
+                        float weight = max(dot(N, dir), 0.0) * invLength * invLength * invLength;
+                        if (pc.roughness > 0.0) {
+                            float a = pc.roughness * pc.roughness;
+                            float NdotH = dot(N, normalize(N + dir));
+                            float d = NdotH * NdotH * (a * a - 1.0) + 1.0;
+                            weight *= 1.0 / (d * d);
+                        }
+                        if (weight > 0.0) {
+                            sum += textureLod(capturedEnvironment, dir, 0.0) * weight;
+                            weightSum += weight;
+                        }
+                    }
+                }
+            }
+
+            outColor = weightSum > 0.0 ? sum / weightSum : vec4(0.0);
+        }
+        """;
+
+    private const string PrefilterFragmentShader = """
+        #version 450
+        layout(location = 0) in vec2 ndc;
+        layout(location = 0) out vec4 outColor;
+
+        layout(binding = 0) uniform samplerCube capturedEnvironment;
+
+        layout(push_constant) uniform PushConstants {
+            mat4 faceMatrix;
+            float roughness;
+            float pad1;
+            float pad2;
+            float pad3;
+        } pc;
+
+        const float PI = 3.14159265359;
+        const uint SAMPLE_COUNT = 128u;
+
+        float radicalInverseVdC(uint bits) {
+            bits = (bits << 16u) | (bits >> 16u);
+            bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+            bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+            bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+            bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+            return float(bits) * 2.3283064365386963e-10;
+        }
+
+        vec2 hammersley(uint i, uint n) {
+            return vec2(float(i) / float(n), radicalInverseVdC(i));
+        }
+
+        vec3 importanceSampleGGX(vec2 xi, vec3 N, float roughness) {
+            float a = roughness * roughness;
+            float phi = 2.0 * PI * xi.x;
+            float cosTheta = sqrt((1.0 - xi.y) / (1.0 + (a * a - 1.0) * xi.y));
+            float sinTheta = sqrt(1.0 - cosTheta * cosTheta);
+            vec3 H = vec3(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta);
+            vec3 up = abs(N.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+            vec3 tangent = normalize(cross(up, N));
+            vec3 bitangent = cross(N, tangent);
+            return normalize(tangent * H.x + bitangent * H.y + N * H.z);
+        }
+
+        void main() {
+            vec3 R = normalize((pc.faceMatrix * vec4(ndc, 1.0, 1.0)).xyz);
+            if (pc.roughness <= 0.0) {
+                outColor = textureLod(capturedEnvironment, R, 0.0);
+                return;
+            }
+
+            vec3 N = R;
+            vec3 V = R;
+            vec4 sum = vec4(0.0);
+            float totalWeight = 0.0;
+            for (uint i = 0u; i < SAMPLE_COUNT; i++) {
+                vec3 H = importanceSampleGGX(hammersley(i, SAMPLE_COUNT), N, pc.roughness);
+                vec3 L = normalize(2.0 * dot(V, H) * H - V);
+                float NdotL = max(dot(N, L), 0.0);
+                if (NdotL > 0.0) {
+                    sum += textureLod(capturedEnvironment, L, 0.0) * NdotL;
+                    totalWeight += NdotL;
+                }
+            }
+
+            outColor = totalWeight > 0.0 ? sum / totalWeight : textureLod(capturedEnvironment, R, 0.0);
+        }
+        """;
+}

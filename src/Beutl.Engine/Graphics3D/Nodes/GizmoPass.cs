@@ -295,3 +295,301 @@ public sealed class GizmoPass : GraphicsNode3D
         int indexCount = 0;
 
         if (hasGizmo)
+        {
+            switch (gizmoMode)
+            {
+                case GizmoMode.Translate:
+                    vertexBuffer = _translateVertexBuffer;
+                    indexBuffer = _translateIndexBuffer;
+                    indexCount = _translateIndexCount;
+                    break;
+                case GizmoMode.Rotate:
+                    vertexBuffer = _rotateVertexBuffer;
+                    indexBuffer = _rotateIndexBuffer;
+                    indexCount = LightGizmo.HasRollRing(hasSelectedLight, gizmoMode, gizmoSpace)
+                        ? _rotateIndexCount
+                        : _rotateIndexCount / 3 * 2; // The Z ring is the last of the three.
+                    break;
+                case GizmoMode.Scale:
+                    vertexBuffer = _scaleVertexBuffer;
+                    indexBuffer = _scaleIndexBuffer;
+                    indexCount = _scaleIndexCount;
+                    break;
+            }
+        }
+
+        bool drawGizmo = hasGizmo && vertexBuffer != null && indexBuffer != null && indexCount > 0;
+        if (!drawGizmo && !hasMarkers)
+            return;
+
+        var scaleMatrix = Matrix4x4.CreateScale(GizmoHitTester.GetWorldScale(camera, position, aspectRatio));
+        Matrix4x4 modelMatrix = Matrix4x4.Identity;
+        if (drawGizmo)
+        {
+            if (GizmoHitTester.ShouldUseLocalOrientation(gizmoMode, gizmoSpace))
+            {
+                var rotationMatrix = Matrix4x4.CreateFromQuaternion(orientation);
+                modelMatrix = scaleMatrix * rotationMatrix * Matrix4x4.CreateTranslation(position);
+            }
+            else
+            {
+                modelMatrix = scaleMatrix * Matrix4x4.CreateTranslation(position);
+            }
+        }
+
+        var ubo = new GizmoUBO
+        {
+            View = camera.GetViewMatrix(),
+            Projection = camera.GetProjectionMatrix(aspectRatio)
+        };
+        _uniformBuffer!.Upload(new ReadOnlySpan<GizmoUBO>(ref ubo));
+
+        Span<Color> clearColors = [Colors.Transparent];
+        if (clearColor)
+        {
+            EnsureClearPass();
+            _clearRenderPass!.Begin(_clearFramebuffer!, clearColors, 1.0f);
+            try
+            {
+                DrawGizmoGeometry(
+                    _clearRenderPass,
+                    _clearPipeline!,
+                    _clearDescriptorSet!,
+                    camera,
+                    aspectRatio,
+                    drawGizmo ? vertexBuffer : null,
+                    drawGizmo ? indexBuffer : null,
+                    drawGizmo ? indexCount : 0,
+                    modelMatrix,
+                    secondaryMarkerPositions,
+                    lightMarkers,
+                    selectedLightId);
+            }
+            finally
+            {
+                _clearRenderPass.End();
+            }
+            return;
+        }
+
+        // Begin pass (loadOp is set to Load in CreateGizmoResources, so content is preserved)
+        using (UsePass(clearColors, 1.0f))
+        {
+            DrawGizmoGeometry(
+                RenderPass,
+                _pipeline,
+                _descriptorSet,
+                camera,
+                aspectRatio,
+                drawGizmo ? vertexBuffer : null,
+                drawGizmo ? indexBuffer : null,
+                drawGizmo ? indexCount : 0,
+                modelMatrix,
+                secondaryMarkerPositions,
+                lightMarkers,
+                selectedLightId);
+        }
+    }
+
+    private void DrawGizmoGeometry(
+        IRenderPass3D pass,
+        IPipeline3D pipeline,
+        IDescriptorSet descriptorSet,
+        Camera.Camera3D.Resource camera,
+        float aspectRatio,
+        IBuffer? vertexBuffer,
+        IBuffer? indexBuffer,
+        int indexCount,
+        Matrix4x4 mainModelMatrix,
+        IReadOnlyList<Vector3>? secondaryMarkerPositions,
+        IReadOnlyList<LightMarker>? lightMarkers,
+        Guid? selectedLightId)
+    {
+        pass.BindPipeline(pipeline);
+        pass.BindDescriptorSet(pipeline, descriptorSet);
+
+        if (lightMarkers is { Count: > 0 })
+            DrawLightMarkers(pass, camera, aspectRatio, lightMarkers, selectedLightId);
+
+        if (secondaryMarkerPositions is { Count: > 0 }
+            && _markerVertexBuffer is not null
+            && _markerIndexBuffer is not null
+            && _markerIndexCount > 0)
+        {
+            pass.BindVertexBuffer(_markerVertexBuffer);
+            pass.BindIndexBuffer(_markerIndexBuffer);
+            for (int i = 0; i < secondaryMarkerPositions.Count; i++)
+            {
+                Vector3 markerPos = secondaryMarkerPositions[i];
+                float markerScale = GizmoHitTester.GetWorldScale(camera, markerPos, aspectRatio);
+                var markerPush = new GizmoPushConstants
+                {
+                    Model = Matrix4x4.CreateScale(markerScale) * Matrix4x4.CreateTranslation(markerPos),
+                    Tint = Vector4.One,
+                };
+                pass.SetPushConstants(markerPush);
+                pass.DrawIndexed((uint)_markerIndexCount);
+            }
+        }
+
+        if (vertexBuffer == null || indexBuffer == null || indexCount <= 0)
+            return;
+
+        var mainPush = new GizmoPushConstants { Model = mainModelMatrix, Tint = Vector4.One };
+        pass.SetPushConstants(mainPush);
+        pass.BindVertexBuffer(vertexBuffer);
+        pass.BindIndexBuffer(indexBuffer);
+        pass.DrawIndexed((uint)indexCount);
+    }
+
+    private void DrawLightMarkers(
+        IRenderPass3D pass,
+        Camera.Camera3D.Resource camera,
+        float aspectRatio,
+        IReadOnlyList<LightMarker> markers,
+        Guid? selectedLightId)
+    {
+        foreach (LightMarker marker in markers)
+        {
+            IBuffer? vertexBuffer;
+            IBuffer? indexBuffer;
+            int indexCount;
+            switch (marker.Shape)
+            {
+                case LightMarkerShape.Point:
+                    vertexBuffer = _pointLightVertexBuffer;
+                    indexBuffer = _pointLightIndexBuffer;
+                    indexCount = _pointLightIndexCount;
+                    break;
+                case LightMarkerShape.Spot:
+                    vertexBuffer = _spotLightVertexBuffer;
+                    indexBuffer = _spotLightIndexBuffer;
+                    indexCount = _spotLightIndexCount;
+                    break;
+                case LightMarkerShape.Directional:
+                    vertexBuffer = _directionalLightVertexBuffer;
+                    indexBuffer = _directionalLightIndexBuffer;
+                    indexCount = _directionalLightIndexCount;
+                    break;
+                default:
+                    continue;
+            }
+
+            if (vertexBuffer == null || indexBuffer == null || indexCount <= 0)
+                continue;
+
+            bool selected = selectedLightId is { } id && marker.Light.GetOriginal()?.Id.Value == id;
+            float scale = marker.Scale * (selected ? 1.25f : 1f);
+            var model = Matrix4x4.CreateScale(scale)
+                * Matrix4x4.CreateFromQuaternion(marker.Orientation)
+                * Matrix4x4.CreateTranslation(marker.Position);
+            Vector3 tint = selected ? GizmoMesh.SelectionMarkerColor : marker.Color;
+            var push = new GizmoPushConstants
+            {
+                Model = model,
+                Tint = new Vector4(tint, 1f),
+            };
+            pass.SetPushConstants(push);
+            pass.BindVertexBuffer(vertexBuffer);
+            pass.BindIndexBuffer(indexBuffer);
+            pass.DrawIndexed((uint)indexCount);
+        }
+    }
+
+    private void EnsureClearPass()
+    {
+        if (_clearRenderPass != null && _clearFramebuffer != null && _clearPipeline != null && _clearDescriptorSet != null)
+            return;
+
+        _clearRenderPass ??= CreateAttachmentPass(
+            [TextureFormat.RGBA16Float],
+            TextureFormat.Depth32Float,
+            _depthTexture.SampleCount,
+            AttachmentLoadOp.Clear,
+            AttachmentLoadOp.Clear);
+        _clearFramebuffer ??= Context.CreateFramebuffer3D(_clearRenderPass, [_colorTexture!], _depthTexture);
+        if (_clearPipeline == null)
+        {
+            var vertexSpirv = ShaderCompiler.CompileToSpirv(GizmoVertexShader, ShaderStage.Vertex);
+            var fragmentSpirv = ShaderCompiler.CompileToSpirv(GizmoFragmentShader, ShaderStage.Fragment);
+            var descriptorBindings = new DescriptorBinding[]
+            {
+                new(0, DescriptorType.UniformBuffer, 1, ShaderStage.Vertex)
+            };
+            _clearPipeline = Context.CreatePipeline3D(
+                _clearRenderPass,
+                vertexSpirv,
+                fragmentSpirv,
+                descriptorBindings,
+                GizmoVertex.GetVertexInputDescription());
+        }
+        if (_clearDescriptorSet == null)
+        {
+            var poolSizes = new DescriptorPoolSize[]
+            {
+                new(DescriptorType.UniformBuffer, 1)
+            };
+            _clearDescriptorSet = Context.CreateDescriptorSet(_clearPipeline, poolSizes);
+            _clearDescriptorSet.UpdateBuffer(0, _uniformBuffer!);
+        }
+    }
+
+    protected override void OnDispose()
+    {
+        DisposeResources([_descriptorSet, _pipeline, _clearDescriptorSet, _clearPipeline, _uniformBuffer,
+            _translateVertexBuffer, _translateIndexBuffer, _rotateVertexBuffer, _rotateIndexBuffer,
+            _scaleVertexBuffer, _scaleIndexBuffer, _markerVertexBuffer, _markerIndexBuffer,
+            _pointLightVertexBuffer, _pointLightIndexBuffer, _spotLightVertexBuffer, _spotLightIndexBuffer,
+            _directionalLightVertexBuffer, _directionalLightIndexBuffer,
+            _clearFramebuffer, _clearRenderPass, Framebuffer, RenderPass]);
+    }
+
+    private static string GizmoVertexShader => """
+        #version 450
+
+        layout(location = 0) in vec3 inPosition;
+        layout(location = 1) in vec3 inColor;
+
+        layout(binding = 0) uniform GizmoUBO {
+            mat4 view;
+            mat4 projection;
+        } ubo;
+
+        layout(push_constant) uniform GizmoPush {
+            mat4 model;
+            vec4 tint;
+        } pc;
+
+        layout(location = 0) out vec3 fragColor;
+
+        void main() {
+            gl_Position = ubo.projection * ubo.view * pc.model * vec4(inPosition, 1.0);
+            fragColor = inColor * pc.tint.rgb;
+        }
+        """;
+
+    private static string GizmoFragmentShader => """
+        #version 450
+
+        layout(location = 0) in vec3 fragColor;
+        layout(location = 0) out vec4 outColor;
+
+        void main() {
+            outColor = vec4(fragColor, 1.0);
+        }
+        """;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GizmoUBO
+    {
+        public Matrix4x4 View;
+        public Matrix4x4 Projection;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GizmoPushConstants
+    {
+        public Matrix4x4 Model;
+        public Vector4 Tint;
+    }
+}
