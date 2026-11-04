@@ -307,3 +307,313 @@ internal static class TriangleWarpRenderer
         public Vector2 Normals;
         public int Edges;
         public Sides Sides;
+        public Matrix3x2 ToOutput;
+        public int Maps;
+    }
+
+    // The mesh with its outline moved out: its vertices followed by the moved corners, its triangles in draw order with
+    // the strips among them, the sides of the source the outline runs along, and how far inside those sides, in source
+    // pixels, a fade can reach.
+    private sealed record Extension(SKPoint[] Texs, SKPoint[] Positions, int[] Indices, Sides Fading, float Reach);
+
+    // Vertices and the triangles to draw, in order. The alpha of a vertex's color is how much of a pixel there the
+    // source covers.
+    private sealed record Mesh(SKPoint[] Texs, SKPoint[] Positions, SKColor[]? Colors, int[] Indices)
+    {
+        public void Draw(SKCanvas canvas, SKPaint paint)
+        {
+            if (Positions.Length <= ushort.MaxValue + 1)
+            {
+                using SKVertices all = SKVertices.CreateCopy(SKVertexMode.Triangles, Positions, Texs, Colors,
+                    Array.ConvertAll(Indices, static index => (ushort)index));
+                canvas.DrawVertices(all, SKBlendMode.Modulate, paint);
+                return;
+            }
+
+            // Draws the triangles in order in parts whose vertices fit 16-bit indices.
+            var local = new Dictionary<int, ushort>();
+            var positions = new List<SKPoint>();
+            var texs = new List<SKPoint>();
+            List<SKColor>? colors = Colors is null ? null : [];
+            var indices = new List<ushort>();
+            for (int i = 0; i + 2 < Indices.Length; i += 3)
+            {
+                if (positions.Count + 3 > ushort.MaxValue + 1)
+                    Flush();
+
+                for (int corner = 0; corner < 3; corner++)
+                {
+                    int vertex = Indices[i + corner];
+                    if (!local.TryGetValue(vertex, out ushort index))
+                    {
+                        index = (ushort)positions.Count;
+                        local.Add(vertex, index);
+                        positions.Add(Positions[vertex]);
+                        texs.Add(Texs[vertex]);
+                        colors?.Add(Colors![vertex]);
+                    }
+
+                    indices.Add(index);
+                }
+            }
+
+            Flush();
+
+            void Flush()
+            {
+                if (indices.Count > 0)
+                {
+                    using SKVertices part = SKVertices.CreateCopy(SKVertexMode.Triangles, positions.ToArray(),
+                        texs.ToArray(), colors?.ToArray(), indices.ToArray());
+                    canvas.DrawVertices(part, SKBlendMode.Modulate, paint);
+                }
+
+                local.Clear();
+                positions.Clear();
+                texs.Clear();
+                colors?.Clear();
+                indices.Clear();
+            }
+        }
+    }
+
+    // Puts the coverage of the sides that fade into the colors of each triangle's own vertices, so that source-over
+    // still shows whatever a triangle lies over where it fades. A color only changes linearly across a triangle, so a
+    // triangle is cut first where its coverage starts and stops changing. Each vertex has one distance to each side,
+    // and an edge two triangles share is cut once, so both keep the same vertices along it.
+    private sealed class Fader
+    {
+        private readonly Extension _mesh;
+        private readonly List<SKPoint> _texs;
+        private readonly List<SKPoint> _positions;
+        // How far a vertex lies outside the left, top, right and bottom side, in output pixels.
+        private readonly List<Vector4> _outside;
+        private readonly List<SKColor> _colors;
+        private readonly List<int> _indices = [];
+        private readonly Dictionary<(int, int), int[]> _cuts = [];
+
+        public Fader(Extension mesh, SKSizeI size)
+        {
+            _mesh = mesh;
+            int count = mesh.Texs.Length;
+            _texs = new List<SKPoint>(mesh.Texs);
+            _positions = new List<SKPoint>(mesh.Positions);
+            _outside = new List<Vector4>(count);
+            _colors = new List<SKColor>(count);
+
+            // Each vertex near a side that fades measures the distance to it at the average scale of its triangles.
+            Vector3[] scales = ArrayPool<Vector3>.Shared.Rent(count);
+            try
+            {
+                Array.Clear(scales, 0, count);
+                int[] indices = mesh.Indices;
+                for (int i = 0; i + 2 < indices.Length; i += 3)
+                {
+                    int a = indices[i];
+                    int b = indices[i + 1];
+                    int c = indices[i + 2];
+                    if (!Reaches(a) && !Reaches(b) && !Reaches(c)) continue;
+                    if (!TryMap(mesh.Positions, mesh.Texs, a, b, c, out Matrix3x2 toSource)) continue;
+
+                    (float columns, float rows) = Across(toSource);
+                    if (!(columns > 0) || !(rows > 0) || !float.IsFinite(columns) || !float.IsFinite(rows)) continue;
+
+                    var scale = new Vector3(columns, rows, 1);
+                    scales[a] += scale;
+                    scales[b] += scale;
+                    scales[c] += scale;
+                }
+
+                for (int vertex = 0; vertex < count; vertex++)
+                {
+                    var outside = new Vector4(FarInside);
+                    Vector3 scale = scales[vertex];
+                    if (scale.Z > 0)
+                    {
+                        float columns = scale.X / scale.Z;
+                        float rows = scale.Y / scale.Z;
+                        SKPoint tex = mesh.Texs[vertex];
+                        if (mesh.Fading.HasFlag(Sides.Left)) outside.X = -tex.X / columns;
+                        if (mesh.Fading.HasFlag(Sides.Top)) outside.Y = -tex.Y / rows;
+                        if (mesh.Fading.HasFlag(Sides.Right)) outside.Z = (tex.X - size.Width) / columns;
+                        if (mesh.Fading.HasFlag(Sides.Bottom)) outside.W = (tex.Y - size.Height) / rows;
+                    }
+
+                    _outside.Add(outside);
+                    _colors.Add(ColorOf(outside));
+                }
+            }
+            finally
+            {
+                ArrayPool<Vector3>.Shared.Return(scales);
+            }
+
+            bool Reaches(int vertex)
+            {
+                SKPoint tex = mesh.Texs[vertex];
+                float reach = mesh.Reach;
+                return (mesh.Fading.HasFlag(Sides.Left) && tex.X < reach)
+                       || (mesh.Fading.HasFlag(Sides.Top) && tex.Y < reach)
+                       || (mesh.Fading.HasFlag(Sides.Right) && tex.X > size.Width - reach)
+                       || (mesh.Fading.HasFlag(Sides.Bottom) && tex.Y > size.Height - reach);
+            }
+        }
+
+        public Mesh Build()
+        {
+            int[] indices = _mesh.Indices;
+            for (int i = 0; i + 2 < indices.Length; i += 3)
+                Add(indices[i], indices[i + 1], indices[i + 2]);
+
+            return new Mesh(_texs.ToArray(), _positions.ToArray(), _colors.ToArray(), _indices.ToArray());
+        }
+
+        private void Add(int a, int b, int c)
+        {
+            // Away from the sides the source covers the whole triangle, which is affine in the distances.
+            if (Farthest(_outside[a]) <= -HalfPixel && Farthest(_outside[b]) <= -HalfPixel
+                && Farthest(_outside[c]) <= -HalfPixel)
+            {
+                _indices.Add(a);
+                _indices.Add(b);
+                _indices.Add(c);
+                return;
+            }
+
+            List<List<int>> pieces = [[a, .. Cuts(a, b), b, .. Cuts(b, c), c, .. Cuts(c, a)]];
+            for (int side = 0; side < 4; side++)
+            {
+                if (!_mesh.Fading.HasFlag(SideAt(side))) continue;
+
+                foreach (float level in s_fadeEnds)
+                    pieces = Cut(pieces, side, level);
+            }
+
+            foreach (List<int> piece in pieces)
+            {
+                if (IsBeyond(piece)) continue;
+
+                for (int k = 1; k + 1 < piece.Count; k++)
+                {
+                    _indices.Add(piece[0]);
+                    _indices.Add(piece[k]);
+                    _indices.Add(piece[k + 1]);
+                }
+            }
+        }
+
+        // Where an edge starts and stops fading, from its lower vertex up. Made once for both triangles that share it.
+        private int[] Cuts(int a, int b)
+        {
+            (int low, int high) = a < b ? (a, b) : (b, a);
+            if (!_cuts.TryGetValue((low, high), out int[]? points))
+            {
+                var crossings = new List<(float T, int Side, float Level)>();
+                for (int side = 0; side < 4; side++)
+                {
+                    if (!_mesh.Fading.HasFlag(SideAt(side))) continue;
+
+                    foreach (float level in s_fadeEnds)
+                    {
+                        float from = _outside[low][side] - level;
+                        float to = _outside[high][side] - level;
+                        if ((from < 0 && to > 0) || (from > 0 && to < 0))
+                            crossings.Add((from / (from - to), side, level));
+                    }
+                }
+
+                crossings.Sort(static (x, y) => x.T.CompareTo(y.T));
+                points = new int[crossings.Count];
+                for (int i = 0; i < points.Length; i++)
+                    points[i] = Between(low, high, crossings[i].T, crossings[i].Side, crossings[i].Level);
+                _cuts.Add((low, high), points);
+            }
+
+            if (a == low) return points;
+
+            var reversed = new int[points.Length];
+            for (int i = 0; i < points.Length; i++)
+                reversed[i] = points[points.Length - 1 - i];
+            return reversed;
+        }
+
+        // Splits each piece where its distance to one side passes a level. Only the inside of a triangle is crossed
+        // here: its edges already have a vertex at every such point.
+        private List<List<int>> Cut(List<List<int>> pieces, int side, float level)
+        {
+            var result = new List<List<int>>(pieces.Count + 1);
+            foreach (List<int> piece in pieces)
+            {
+                var below = new List<int>(piece.Count + 1);
+                var above = new List<int>(piece.Count + 1);
+                bool hasBelow = false;
+                bool hasAbove = false;
+                for (int i = 0; i < piece.Count; i++)
+                {
+                    int p = piece[i];
+                    int q = piece[(i + 1) % piece.Count];
+                    float fp = _outside[p][side] - level;
+                    float fq = _outside[q][side] - level;
+                    if (fp <= 0) below.Add(p);
+                    if (fp >= 0) above.Add(p);
+                    hasBelow |= fp < 0;
+                    hasAbove |= fp > 0;
+                    if ((fp < 0 && fq > 0) || (fp > 0 && fq < 0))
+                    {
+                        int point = Between(p, q, fp / (fp - fq), side, level);
+                        below.Add(point);
+                        above.Add(point);
+                    }
+                }
+
+                if (hasBelow && below.Count >= 3) result.Add(below);
+                if (hasAbove && above.Count >= 3) result.Add(above);
+            }
+
+            return result;
+        }
+
+        // A piece entirely a half pixel or more outside a side has no coverage.
+        private bool IsBeyond(List<int> piece)
+        {
+            for (int side = 0; side < 4; side++)
+            {
+                if (!_mesh.Fading.HasFlag(SideAt(side))) continue;
+
+                bool beyond = true;
+                foreach (int vertex in piece)
+                    beyond &= _outside[vertex][side] >= HalfPixel;
+                if (beyond) return true;
+            }
+
+            return false;
+        }
+
+        private int Between(int p, int q, float t, int side, float level)
+        {
+            Vector4 outside = Vector4.Lerp(_outside[p], _outside[q], t);
+            outside[side] = level;
+            _texs.Add(Lerp(_texs[p], _texs[q], t));
+            _positions.Add(Lerp(_positions[p], _positions[q], t));
+            _outside.Add(outside);
+            _colors.Add(ColorOf(outside));
+            return _texs.Count - 1;
+        }
+
+        private static SKPoint Lerp(SKPoint from, SKPoint to, float t)
+            => new(from.X + (to.X - from.X) * t, from.Y + (to.Y - from.Y) * t);
+
+        // How much of a pixel centered this far outside the sides the source covers, as the alpha of white.
+        private static SKColor ColorOf(Vector4 outside)
+        {
+            Vector4 covered = Vector4.Clamp(new Vector4(HalfPixel) - outside, Vector4.Zero, Vector4.One);
+            float coverage = covered.X * covered.Y * covered.Z * covered.W;
+            return new SKColor(255, 255, 255, (byte)MathF.Round(coverage * 255));
+        }
+
+        private static float Farthest(Vector4 outside)
+            => MathF.Max(MathF.Max(outside.X, outside.Y), MathF.Max(outside.Z, outside.W));
+
+        private static Sides SideAt(int side) => (Sides)(1 << side);
+    }
+}

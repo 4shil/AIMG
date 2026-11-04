@@ -217,3 +217,223 @@ public sealed partial class MeshWarp
                 return null;
             }
 
+            int globalRows = grid.Rows * subdivisions;
+            int globalColumns = grid.Columns * subdivisions;
+            return (MergeWithGlobal(uniqueBoundaryXs, globalColumns), MergeWithGlobal(uniqueBoundaryYs, globalRows));
+        }
+
+        public Tessellation? CreateSubMesh(Rect normalizedSubRect, float[] sharedXs, float[] sharedYs)
+        {
+            if (!HasArea(normalizedSubRect)) return null;
+
+            float[] tileXs = SliceRange(sharedXs, normalizedSubRect.X, normalizedSubRect.Right);
+            float[] tileYs = SliceRange(sharedYs, normalizedSubRect.Y, normalizedSubRect.Bottom);
+            if ((long)tileXs.Length * tileYs.Length > ushort.MaxValue)
+                return CreateGlobalSubMesh(normalizedSubRect);
+
+            return CreateFromSamples(grid, strength, interpolation, tileXs, tileYs, normalizedSubRect);
+        }
+
+        public Tessellation? CreateGlobalSubMesh(Rect normalizedSubRect)
+        {
+            if (!HasArea(normalizedSubRect)) return null;
+
+            int subdivisions = FitSubdivisions(grid, 3, 3);
+            float[] tileXs = SliceRange(
+                MergeWithGlobal(SortAndDeduplicate([normalizedSubRect.X, normalizedSubRect.Right]), grid.Columns * subdivisions),
+                normalizedSubRect.X, normalizedSubRect.Right);
+            float[] tileYs = SliceRange(
+                MergeWithGlobal(SortAndDeduplicate([normalizedSubRect.Y, normalizedSubRect.Bottom]), grid.Rows * subdivisions),
+                normalizedSubRect.Y, normalizedSubRect.Bottom);
+            return CreateFromSamples(grid, strength, interpolation, tileXs, tileYs, normalizedSubRect);
+        }
+
+        public static Tessellation? Create(
+            MeshWarpGrid grid,
+            float strength,
+            MeshWarpInterpolation interpolation)
+        {
+            int subdivisions = FitSubdivisions(grid, 1, 1);
+            int rows = grid.Rows * subdivisions;
+            int columns = grid.Columns * subdivisions;
+            var xs = new float[columns + 1];
+            for (int c = 0; c <= columns; c++)
+                xs[c] = c / (float)columns;
+            var ys = new float[rows + 1];
+            for (int r = 0; r <= rows; r++)
+                ys[r] = r / (float)rows;
+
+            return CreateFromSamples(grid, strength, interpolation, xs, ys, normalizedSubRect: null);
+        }
+
+        private static Tessellation? CreateFromSamples(
+            MeshWarpGrid grid,
+            float strength,
+            MeshWarpInterpolation interpolation,
+            float[] xs,
+            float[] ys,
+            Rect? normalizedSubRect)
+        {
+            if (xs.Length < 2 || ys.Length < 2 || (long)xs.Length * ys.Length > ushort.MaxValue)
+                return null;
+
+            int rows = ys.Length - 1;
+            int columns = xs.Length - 1;
+            int stride = columns + 1;
+            var result = new Tessellation(grid, strength, interpolation, rows, columns);
+            float left = float.PositiveInfinity, top = float.PositiveInfinity;
+            float right = float.NegativeInfinity, bottom = float.NegativeInfinity;
+            int nextIndex = 0;
+
+            for (int row = 0; row <= rows; row++)
+            {
+                float sharedY = ys[row];
+                float tileRestY = normalizedSubRect is { } subForY
+                    ? row == 0 ? 0f : row == rows ? 1f : Math.Clamp(Normalize(sharedY, subForY.Y, subForY.Height), 0f, 1f)
+                    : sharedY;
+
+                for (int column = 0; column <= columns; column++)
+                {
+                    int vertex = row * stride + column;
+                    float sharedX = xs[column];
+                    float tileRestX = normalizedSubRect is { } subForX
+                        ? column == 0 ? 0f : column == columns ? 1f : Math.Clamp(Normalize(sharedX, subForX.X, subForX.Width), 0f, 1f)
+                        : sharedX;
+
+                    var sharedRest = new Point(sharedX, sharedY);
+                    Point warped = MeshWarpGrid.Lerp(sharedRest, grid.Evaluate(sharedRest, interpolation), strength);
+                    if (!MeshWarpGrid.IsFinite(warped)) return null;
+
+                    result.Rest[vertex] = new Point(tileRestX, tileRestY);
+                    result.Warped[vertex] = warped;
+                    left = MathF.Min(left, warped.X);
+                    top = MathF.Min(top, warped.Y);
+                    right = MathF.Max(right, warped.X);
+                    bottom = MathF.Max(bottom, warped.Y);
+
+                    if (row < rows && column < columns)
+                    {
+                        result.Indices[nextIndex++] = (ushort)vertex;
+                        result.Indices[nextIndex++] = (ushort)(vertex + 1);
+                        result.Indices[nextIndex++] = (ushort)(vertex + stride);
+                        result.Indices[nextIndex++] = (ushort)(vertex + 1);
+                        result.Indices[nextIndex++] = (ushort)(vertex + stride + 1);
+                        result.Indices[nextIndex++] = (ushort)(vertex + stride);
+                    }
+                }
+            }
+
+            result.Minimum = new Point(left, top);
+            result.Maximum = new Point(right, bottom);
+            return result;
+        }
+
+        // The finest subdivision per cell, at most 8, whose lattice plus the extra sample lines fits ushort indices.
+        private static int FitSubdivisions(MeshWarpGrid grid, int extraRows, int extraColumns)
+        {
+            int subdivisions = 8;
+            while (subdivisions > 1 && !FitsIndices(grid, subdivisions, extraRows, extraColumns))
+                subdivisions--;
+
+            return subdivisions;
+        }
+
+        private static bool FitsIndices(MeshWarpGrid grid, int subdivisions, int extraRows, int extraColumns)
+            => (long)(grid.Rows * subdivisions + extraRows) * (grid.Columns * subdivisions + extraColumns) <= ushort.MaxValue;
+
+        private static float[] SortAndDeduplicate(List<float> values)
+        {
+            if (values.Count == 0) return [];
+            values.Sort();
+            var result = new List<float>(values.Count) { values[0] };
+            for (int i = 1; i < values.Count; i++)
+            {
+                if (values[i] - result[^1] > SampleMergeEpsilon)
+                    result.Add(values[i]);
+            }
+
+            return result.ToArray();
+        }
+
+        private static float[] MergeWithGlobal(float[] boundaries, int globalCells)
+        {
+            var merged = new List<float>(boundaries.Length + globalCells + 1);
+            merged.AddRange(boundaries);
+            for (int i = 0; i <= globalCells; i++)
+            {
+                float sample = i / (float)globalCells;
+                if (!ContainsNear(boundaries, sample))
+                    merged.Add(sample);
+            }
+
+            merged.Sort();
+            return merged.ToArray();
+        }
+
+        private static bool ContainsNear(float[] sorted, float value)
+        {
+            int idx = Array.BinarySearch(sorted, value);
+            if (idx >= 0) return true;
+            int next = ~idx;
+            if (next < sorted.Length && MathF.Abs(sorted[next] - value) <= SampleMergeEpsilon) return true;
+            if (next > 0 && MathF.Abs(sorted[next - 1] - value) <= SampleMergeEpsilon) return true;
+            return false;
+        }
+
+        private static float[] SliceRange(float[] shared, float start, float end)
+        {
+            if (end - start <= SampleMergeEpsilon || shared.Length < 2)
+                return [start, end];
+
+            int startIdx = FindNearestIndex(shared, start);
+            int endIdx = FindNearestIndex(shared, end);
+            if (endIdx <= startIdx)
+                return [start, end];
+
+            return shared[startIdx..(endIdx + 1)];
+        }
+
+        private static int FindNearestIndex(float[] sorted, float value)
+        {
+            int idx = Array.BinarySearch(sorted, value);
+            if (idx >= 0) return idx;
+            int next = ~idx;
+            if (next == 0) return 0;
+            if (next >= sorted.Length) return sorted.Length - 1;
+            return MathF.Abs(sorted[next] - value) < MathF.Abs(value - sorted[next - 1]) ? next : next - 1;
+        }
+    }
+
+    public new partial class Resource
+    {
+        private Tessellation? _tessellation;
+        private int _tessellationVersion = -1;
+
+        protected override void ApplyTo(FilterEffectContext context)
+        {
+            EffectEditingFrames.Pending? capture = context.IsPreviewFrame && GetOriginal() is MeshWarp owner
+                ? owner._editingFrames.CaptureOrDefer(EvaluationContext, context.Bounds)
+                : null;
+
+            if (float.IsFinite(Strength) && Strength != 0 && Mesh is not null && !Mesh.IsIdentity())
+            {
+                if (_tessellationVersion != Version)
+                {
+                    MeshWarpGrid grid = Mesh.Resample(Rows, Columns, Interpolation);
+                    _tessellation = grid.IsIdentity() ? null : Tessellation.Create(grid, Strength / 100f, Interpolation);
+                    _tessellationVersion = Version;
+                }
+
+                if (_tessellation is { } mesh)
+                {
+                    context.CustomEffect((mesh, capture), Apply, TransformBounds);
+                    return;
+                }
+            }
+
+            if (capture is { } pendingCapture)
+                context.CustomEffect(pendingCapture, EffectEditingFrames.CaptureOnly, static (_, r) => r,
+                    CustomFilterEffectOptions.KeepsPlacement | CustomFilterEffectOptions.AcceptsMaterializedTargets);
+        }
+    }
+}

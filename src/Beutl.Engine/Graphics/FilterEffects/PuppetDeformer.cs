@@ -304,3 +304,310 @@ internal sealed class PuppetDeformer
     {
         private const int Depth = 5;
         private readonly int _length;
+        // Depth changes of the residual, Depth changes of the solved displacement, then the last residual and solve.
+        private readonly Vector2[] _history;
+        private readonly double[] _gram = new double[Depth * Depth];
+        private readonly double[] _factor = new double[Depth * Depth];
+        private readonly double[] _weights = new double[Depth];
+        private int _count;
+        private int _next;
+        private bool _started;
+
+        public AndersonMixer(int length)
+        {
+            _length = length;
+            _history = ArrayPool<Vector2>.Shared.Rent(length * (2 * Depth + 2));
+        }
+
+        // Records that the global step took the free vertices from displacement to solved, then replaces their
+        // displacement with the extrapolated one. Returns false, leaving it alone, while there is nothing to
+        // extrapolate from.
+        public bool Mix(int[] free, Vector2[] displacement, Vector2[] solved)
+        {
+            Vector2[] history = _history;
+            int length = _length;
+            int lastResidual = 2 * Depth * length;
+            int lastSolved = lastResidual + length;
+            if (!_started)
+            {
+                for (int i = 0; i < free.Length; i++)
+                {
+                    int vertex = free[i];
+                    history[lastResidual + i] = solved[vertex] - displacement[vertex];
+                    history[lastSolved + i] = solved[vertex];
+                }
+                _started = true;
+                return false;
+            }
+
+            int residualChange = _next * length;
+            int solvedChange = (Depth + _next) * length;
+            for (int i = 0; i < free.Length; i++)
+            {
+                int vertex = free[i];
+                Vector2 residual = solved[vertex] - displacement[vertex];
+                history[residualChange + i] = residual - history[lastResidual + i];
+                history[solvedChange + i] = solved[vertex] - history[lastSolved + i];
+                history[lastResidual + i] = residual;
+                history[lastSolved + i] = solved[vertex];
+            }
+            _count = Math.Min(_count + 1, Depth);
+
+            Span<double> products = stackalloc double[Depth];
+            Span<double> right = stackalloc double[Depth];
+            for (int i = 0; i < free.Length; i++)
+            {
+                Vector2 change = history[residualChange + i];
+                Vector2 residual = history[lastResidual + i];
+                for (int slot = 0; slot < _count; slot++)
+                {
+                    Vector2 other = history[slot * length + i];
+                    products[slot] += (double)change.X * other.X + (double)change.Y * other.Y;
+                    right[slot] += (double)other.X * residual.X + (double)other.Y * residual.Y;
+                }
+            }
+            for (int slot = 0; slot < _count; slot++)
+            {
+                _gram[_next * Depth + slot] = products[slot];
+                _gram[slot * Depth + _next] = products[slot];
+            }
+            _next = (_next + 1) % Depth;
+            if (!SolveWeights(right[.._count])) return false;
+
+            for (int i = 0; i < free.Length; i++)
+            {
+                int vertex = free[i];
+                double x = solved[vertex].X;
+                double y = solved[vertex].Y;
+                for (int slot = 0; slot < _count; slot++)
+                {
+                    Vector2 change = history[(Depth + slot) * length + i];
+                    x -= _weights[slot] * change.X;
+                    y -= _weights[slot] * change.Y;
+                }
+                displacement[vertex] = new Vector2((float)x, (float)y);
+            }
+            return true;
+        }
+
+        // The weights of the recorded residual changes that best cancel the last residual, by least squares.
+        private bool SolveWeights(ReadOnlySpan<double> right)
+        {
+            int count = right.Length;
+            double scale = 0;
+            for (int slot = 0; slot < count; slot++)
+                scale = Math.Max(scale, _gram[slot * Depth + slot]);
+            if (!(scale > 0)) return false;
+
+            // Cholesky with a small ridge, which keeps nearly parallel changes from blowing the weights up.
+            for (int row = 0; row < count; row++)
+            {
+                for (int column = 0; column <= row; column++)
+                {
+                    double sum = _gram[row * Depth + column];
+                    for (int k = 0; k < column; k++)
+                        sum -= _factor[row * Depth + k] * _factor[column * Depth + k];
+                    if (row != column)
+                    {
+                        _factor[row * Depth + column] = sum / _factor[column * Depth + column];
+                    }
+                    else
+                    {
+                        sum += scale * 1e-10;
+                        if (!(sum > 0)) return false;
+                        _factor[row * Depth + row] = Math.Sqrt(sum);
+                    }
+                }
+            }
+
+            for (int row = 0; row < count; row++)
+            {
+                double sum = right[row];
+                for (int k = 0; k < row; k++)
+                    sum -= _factor[row * Depth + k] * _weights[k];
+                _weights[row] = sum / _factor[row * Depth + row];
+            }
+            for (int row = count - 1; row >= 0; row--)
+            {
+                double sum = _weights[row];
+                for (int k = row + 1; k < count; k++)
+                    sum -= _factor[k * Depth + row] * _weights[k];
+                _weights[row] = sum / _factor[row * Depth + row];
+            }
+            return true;
+        }
+
+        public void Dispose() => ArrayPool<Vector2>.Shared.Return(_history);
+    }
+
+    private readonly record struct Vector2D(double X, double Y)
+    {
+        public static explicit operator Vector2D(Vector2 value) => new(value.X, value.Y);
+
+        public static Vector2D operator +(Vector2D left, Vector2D right) => new(left.X + right.X, left.Y + right.Y);
+
+        public static Vector2D operator -(Vector2D left, Vector2D right) => new(left.X - right.X, left.Y - right.Y);
+
+        public static Vector2D operator /(Vector2D value, double divisor) => new(value.X / divisor, value.Y / divisor);
+    }
+
+    // The anchored Laplacian is positive definite and stays fixed while pins move. Factor it once in double
+    // precision. Eliminating low-degree vertices first keeps the new nonzero entries sparse.
+    private sealed class LaplacianFactor
+    {
+        private readonly Column[] _columns;
+
+        public LaplacianFactor(Neighbor[][] neighbors, int[] free, int[] pinAtVertex)
+        {
+            _columns = new Column[free.Length];
+            if (free.Length == 0) return;
+
+            var right = new Dictionary<int, double>?[neighbors.Length];
+            var diagonal = new double[neighbors.Length];
+            var queue = new PriorityQueue<(int Degree, int Vertex), (int Degree, int Vertex)>();
+            foreach (int vertex in free)
+            {
+                var entries = new Dictionary<int, double>();
+                foreach (var (other, weight) in neighbors[vertex])
+                {
+                    if (pinAtVertex[other] < 0)
+                        entries.Add(other, -weight);
+                    diagonal[vertex] += weight;
+                }
+                right[vertex] = entries;
+                Enqueue(vertex, entries.Count);
+            }
+
+            for (int columnIndex = 0; columnIndex < _columns.Length; columnIndex++)
+            {
+                int vertex;
+                int degree;
+                Dictionary<int, double>? entries;
+                do
+                {
+                    (degree, vertex) = queue.Dequeue();
+                    entries = right[vertex];
+                } while (entries is null || entries.Count != degree);
+
+                double inverse = 1 / Math.Sqrt(diagonal[vertex]);
+                int[] rows = entries.Keys.Order().ToArray();
+                var weights = new double[rows.Length];
+                for (int i = 0; i < rows.Length; i++)
+                    weights[i] = entries[rows[i]] * inverse;
+
+                for (int i = 0; i < rows.Length; i++)
+                {
+                    int row = rows[i];
+                    Dictionary<int, double> rowEntries = right[row]!;
+                    rowEntries.Remove(vertex);
+                    diagonal[row] -= weights[i] * weights[i];
+                    for (int j = i + 1; j < rows.Length; j++)
+                    {
+                        int other = rows[j];
+                        double next = rowEntries.GetValueOrDefault(other) - weights[i] * weights[j];
+                        rowEntries[other] = next;
+                        right[other]![row] = next;
+                    }
+                    Enqueue(row, rowEntries.Count);
+                }
+
+                right[vertex] = null;
+                _columns[columnIndex] = new Column(vertex, (float)inverse, rows,
+                    Array.ConvertAll(weights, static value => (float)value));
+            }
+
+            void Enqueue(int vertex, int degree)
+            {
+                var entry = (degree, vertex);
+                queue.Enqueue(entry, entry);
+            }
+        }
+
+        public void Solve(Vector2[] right, Vector2[] result)
+        {
+            foreach (Column column in _columns)
+            {
+                Vector2 value = right[column.Vertex] * column.InverseDiagonal;
+                right[column.Vertex] = value;
+                for (int i = 0; i < column.Rows.Length; i++)
+                    right[column.Rows[i]] -= value * column.Weights[i];
+            }
+
+            for (int index = _columns.Length - 1; index >= 0; index--)
+            {
+                Column column = _columns[index];
+                Vector2 value = right[column.Vertex];
+                for (int i = 0; i < column.Rows.Length; i++)
+                    value -= result[column.Rows[i]] * column.Weights[i];
+                result[column.Vertex] = value * column.InverseDiagonal;
+            }
+        }
+
+        private readonly record struct Column(int Vertex, float InverseDiagonal, int[] Rows, float[] Weights);
+    }
+
+    private readonly record struct Neighbor(int Vertex, float Weight);
+
+    private static Neighbor[][] BuildNeighbors(PuppetMesh mesh)
+    {
+        Vector2[] rest = mesh.Rest;
+        var neighbors = new Dictionary<int, double>[rest.Length];
+        for (int vertex = 0; vertex < neighbors.Length; vertex++)
+            neighbors[vertex] = [];
+        ushort[] indices = mesh.Indices;
+        for (int index = 0; index < indices.Length; index += 3)
+        {
+            int a = indices[index];
+            int b = indices[index + 1];
+            int c = indices[index + 2];
+            AddEdge(a, b, c);
+            AddEdge(b, c, a);
+            AddEdge(c, a, b);
+        }
+
+        // The opposite angles can contribute with different signs, so clamp their sum.
+        return neighbors.Select(list => list.OrderBy(edge => edge.Key)
+            .Select(edge => new Neighbor(edge.Key, (float)Math.Clamp(edge.Value, MinEdgeWeight, MaxEdgeWeight)))
+            .ToArray()).ToArray();
+
+        void AddEdge(int a, int b, int opposite)
+        {
+            double ax = rest[a].X - (double)rest[opposite].X;
+            double ay = rest[a].Y - (double)rest[opposite].Y;
+            double bx = rest[b].X - (double)rest[opposite].X;
+            double by = rest[b].Y - (double)rest[opposite].Y;
+            double twiceArea = Math.Abs(ax * by - ay * bx);
+            double contribution = twiceArea > 0 ? 0.5 * (ax * bx + ay * by) / twiceArea : 0;
+            double weight = neighbors[a].GetValueOrDefault(b) + contribution;
+            neighbors[a][b] = weight;
+            neighbors[b][a] = weight;
+        }
+    }
+
+    private static int[] FindComponents(Neighbor[][] neighbors, out int count)
+    {
+        var components = new int[neighbors.Length];
+        Array.Fill(components, -1);
+        var pending = new Stack<int>();
+        count = 0;
+        for (int start = 0; start < components.Length; start++)
+        {
+            if (components[start] >= 0) continue;
+
+            components[start] = count;
+            pending.Push(start);
+            while (pending.TryPop(out int vertex))
+            {
+                foreach (var (other, _) in neighbors[vertex])
+                {
+                    if (components[other] >= 0) continue;
+
+                    components[other] = count;
+                    pending.Push(other);
+                }
+            }
+            count++;
+        }
+        return components;
+    }
+}
