@@ -257,3 +257,263 @@ internal sealed class MainWindows : IDisposable
                 minimized.WindowState = WindowState.Normal;
         }
 
+        window.Activate();
+    }
+
+    // Shows window through show without taking the keyboard from the window the user is in.
+    public static void ShowWithoutActivating(Window window, Action show)
+    {
+        bool showActivated = window.ShowActivated;
+        window.SetCurrentValue(Window.ShowActivatedProperty, false);
+        try
+        {
+            show();
+        }
+        finally
+        {
+            window.SetCurrentValue(Window.ShowActivatedProperty, showActivated);
+        }
+    }
+
+    // Closes Beutl. With a single window it does what the close button of that window does, and otherwise what Exit does, as
+    // closing one would leave the others.
+    public void CloseAll()
+    {
+        if (_windows is [MainWindowEntry only])
+            only.Window.Close();
+        else if (_lifetime is not null)
+            _runtime.RequestExit(_lifetime);
+    }
+
+    private void OnAnyWindowOpening(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not Window window)
+            return;
+
+        // A floating tool window opens again whenever its scene is shown.
+        window.Activated -= OnAnyWindowActivated;
+        window.Activated += OnAnyWindowActivated;
+    }
+
+    private void OnAnyWindowActivated(object? sender, EventArgs e)
+    {
+        if (sender is Window window && FindMainWindow(window) is { } entry)
+            _runtime.MarkUsed(entry.ViewModel);
+    }
+
+    // The main window that window is, or belongs to: tool windows, the settings and the extensions are owned by it. The
+    // presentation window and the window of a scene have no owner, and know the window they belong to. Null for any other
+    // window.
+    private MainWindowEntry? FindMainWindow(Window window)
+    {
+        WindowBase? current = window;
+        while (current is not null)
+        {
+            if (_windows.Find(entry => ReferenceEquals(entry.Window, current)) is { } main)
+                return main;
+
+            current = current switch
+            {
+                PresentationWindow presentation => presentation.EditorWindow,
+                SceneWindow scene => scene.MainWindow,
+                _ => current.Owner,
+            };
+        }
+
+        return null;
+    }
+
+    private void OnLastUsedWindowChanged(MainViewModel viewModel)
+    {
+        if (_lifetime is not null && Find(viewModel) is { } window)
+            _lifetime.MainWindow = window;
+    }
+
+    // An exit closes the view models, and the lifetime then closes the last window. Those before it go as soon as they have
+    // drained: a window after them can still refuse, and they would stay on the screen with nothing behind them.
+    private async void OnWindowClosed(MainViewModel viewModel, Task disposal)
+    {
+        // What its editors would show or ask from here on would go with it. Find still has it.
+        viewModel.EditorService.Window = null;
+        await disposal.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+        // For a window that is closing itself, this is one more request to do so.
+        Find(viewModel)?.Close();
+    }
+
+    // A window was asked for a project that another one has, perhaps in the background or still opening. The user is shown
+    // the project where it is.
+    private async void OnProjectRequestedElsewhere(ProjectSessionRegistry holder, string file)
+    {
+        if (BringHolderToFront(holder) is not { } entry)
+            return;
+
+        try
+        {
+            await entry.ViewModel.ProjectService.EnsureSessionAsync(file);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to show a project in the window that has it. File: {File}", file);
+            await ex.Handle(entry.ViewModel.Services.GetRequiredService<INotificationService>());
+        }
+    }
+
+    // The same for a scene, or another file that a window shows. Its project is shown first, and the file is looked up in it
+    // then, as a transition can have opened the project again.
+    private async void OnItemRequestedElsewhere(ProjectSessionRegistry holder, string? project, string file)
+    {
+        if (BringHolderToFront(holder) is not { } entry)
+            return;
+
+        try
+        {
+            EditorService editors = entry.ViewModel.EditorService;
+            IEnumerable<CoreObject?> items = editors.TabItems.Select(static tab => tab.Context.Value?.Object);
+            if (project is not null)
+            {
+                // Without a session it could not be opened, as its window has said, or another request took its place.
+                if (await entry.ViewModel.ProjectService.EnsureSessionAsync(project) is not { } session)
+                    return;
+
+                items = session.Project.Items;
+            }
+
+            if (items.FirstOrDefault(item => item?.Uri is { IsFile: true } uri
+                                             && FilePathComparison.AreSameCanonicalPath(uri.LocalPath, file)) is { } found)
+            {
+                // A scene in a window of its own brings that one to the front.
+                editors.ShowTabItem(found);
+            }
+            else
+            {
+                _logger.LogInformation("The window no longer has the file that it was asked to show. File: {File}", file);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to show a file in the window that has it. File: {File}", file);
+            await ex.Handle(entry.ViewModel.Services.GetRequiredService<INotificationService>());
+        }
+    }
+
+    // Null for a window that cannot show anything else any more. Its close goes on with the projects it has now, and one that
+    // it opened meanwhile would only be closed again.
+    private MainWindowEntry? BringHolderToFront(ProjectSessionRegistry holder)
+    {
+        if (_windows.Find(entry => ReferenceEquals(entry.ViewModel.ProjectService.Sessions, holder)) is not { } entry
+            || !_runtime.IsOpen(entry.ViewModel))
+        {
+            return null;
+        }
+
+        BringToFront(entry.Window);
+        return entry.ViewModel.IsClosing ? null : entry;
+    }
+
+    // Shows the project at file for a start of Beutl that was given it (#5308): in the window that has it, or else in the window
+    // used last when it shows the start screen, or else in another one that does, or else in a new window, which comes to the
+    // front as the others do. A file that is missing or cannot be read is reported there, as Open Project reports it.
+    public async Task OpenProjectAsync(string file)
+    {
+        Dispatcher.UIThread.VerifyAccess();
+        MainWindowEntry? entry = FindWindowFor(file);
+        if (entry is null)
+        {
+            if (!TryOpen(out MainViewModel? opened))
+                return;
+
+            entry = FindEntry(opened)!;
+        }
+
+        BringToFront(entry.Window);
+        try
+        {
+            await entry.ViewModel.ProjectService.OpenProject(file);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to open a project that Beutl was started with. File: {File}", file);
+            await ex.Handle(entry.ViewModel.Services.GetRequiredService<INotificationService>());
+        }
+    }
+
+    // A window that is still opening the project is not found here. It shows the project all the same, as the window found
+    // asks it to (LoadedProjects.RequestedElsewhere).
+    private MainWindowEntry? FindWindowFor(string file)
+    {
+        MainWindowEntry[] open = [.. _windows.Where(entry => _runtime.IsOpen(entry.ViewModel) && !entry.ViewModel.IsClosing)];
+        return Array.Find(open, entry => entry.ViewModel.ProjectService.Sessions.Find(file) is not null)
+               ?? Array.Find(open, entry => ReferenceEquals(entry.ViewModel, _runtime.LastUsedWindow) && ShowsStartScreen(entry))
+               ?? Array.Find(open, ShowsStartScreen);
+
+        static bool ShowsStartScreen(MainWindowEntry entry) => entry.ViewModel.ProjectList.ShowsStartScreen.Value;
+    }
+
+    // Opens what a beutl:// link asks for, in the window used last.
+    public async Task OpenLinkAsync(BeutlLinkRequest request, BeutlApiApplication clients, CancellationToken cancellationToken)
+    {
+        if (_runtime.LastUsedWindow is not { } viewModel
+            || FindEntry(viewModel) is not { } entry)
+        {
+            return;
+        }
+
+        BringToFront(entry.Window);
+        using var untilClosed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, entry.Closed);
+        try
+        {
+            Task opening = request switch
+            {
+                RepositoryOpenRequest repository
+                    => viewModel.RepositoryClone.OpenAsync(entry.Window, repository, untilClosed.Token),
+                PackageInstallRequest package
+                    => App.OpenPackageAsync(package, WindowsOf(entry), entry.Window, viewModel, clients, untilClosed.Token),
+                _ => Task.CompletedTask,
+            };
+            // Nobody can answer a question in a window that has closed, and the links after this one wait for it.
+            await opening.WaitAsync(untilClosed.Token);
+        }
+        catch (OperationCanceledException) when (entry.Closed.IsCancellationRequested)
+        {
+            _logger.LogInformation("The window closed before it had opened a Beutl protocol link.");
+        }
+    }
+
+    // Those that belong to main whenever they are looked at, as the user can open one meanwhile.
+    private IEnumerable<Window> WindowsOf(MainWindowEntry main)
+        => _lifetime?.Windows.Where(window => ReferenceEquals(FindMainWindow(window), main)) ?? [];
+
+    public void Dispose()
+    {
+        _runtime.LastUsedWindowChanged -= OnLastUsedWindowChanged;
+        _runtime.WindowClosed -= OnWindowClosed;
+        _runtime.LoadedProjects.RequestedElsewhere -= OnProjectRequestedElsewhere;
+        _runtime.LoadedProjects.ItemRequestedElsewhere -= OnItemRequestedElsewhere;
+        if (ReferenceEquals(_runtime.WindowOpener?.Target, this))
+            _runtime.WindowOpener = null;
+        _openings.Dispose();
+        foreach (MainWindowEntry entry in _windows.ToArray())
+            Remove(entry);
+    }
+
+    // What a main window has until it closes.
+    private sealed class MainWindowEntry(Window window, MainViewModel viewModel, IDisposable sleepBlocker) : IDisposable
+    {
+        private readonly CancellationTokenSource _closed = new();
+
+        public Window Window { get; } = window;
+
+        public MainViewModel ViewModel { get; } = viewModel;
+
+        public CancellationToken Closed => _closed.Token;
+
+        // The windows of its scenes that it shows apart.
+        public List<SceneWindow> SceneWindows { get; } = [];
+
+        public void Dispose()
+        {
+            _closed.Cancel();
+            sleepBlocker.Dispose();
+        }
+    }
+}

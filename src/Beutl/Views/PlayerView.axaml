@@ -363,3 +363,368 @@
                               Click="OnEffectComparisonToggleClick"
                               Theme="{StaticResource TransparentToggleButton}"
                               AutomationProperties.Name="{x:Static lang:Strings.CompareFilterEffect}"
+                              ToolTip.Tip="{x:Static lang:Strings.CompareFilterEffect}">
+                    <icons:FluentIcon Icon="SplitVertical" />
+                </ToggleButton>
+            </StackPanel>
+        </Player.InnerRightContent>
+        <Player.FooterRightContent>
+            <!--  The boxes' height keeps the row as low as the buttons: their arrow asks for 32 px, and stays centered in less.  -->
+            <StackPanel Orientation="Horizontal" Spacing="4">
+                <ComboBox Name="zoomComboBox"
+                          Height="28"
+                          MinHeight="0"
+                          Padding="0,3"
+                          VerticalAlignment="Center"
+                          DropDownOpened="OnZoomDropDownOpened"
+                          PlaceholderForeground="{DynamicResource TextFillColorPrimaryBrush}"
+                          PlaceholderText="{Binding $parent[local:PlayerView].ZoomLabel}"
+                          SelectionChanged="OnZoomSelectionChanged"
+                          Theme="{StaticResource LiteComboBoxStyle}"
+                          AutomationProperties.Name="{x:Static lang:Strings.PreviewZoom}"
+                          ToolTip.Tip="{x:Static lang:Strings.PreviewZoom}">
+                    <ComboBox.ItemTemplate>
+                        <DataTemplate x:DataType="local:PreviewZoomOption">
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
+                                <TextBlock Text="{Binding Label}" />
+                                <TextBlock Grid.Column="1"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           Text="{Binding Shortcut}" />
+                            </Grid>
+                        </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                    <!--  The zoom in use, for the option that fits the frame as for the others.  -->
+                    <ComboBox.SelectionBoxItemTemplate>
+                        <DataTemplate x:DataType="local:PreviewZoomOption">
+                            <TextBlock Text="{Binding $parent[local:PlayerView].ZoomLabel}" />
+                        </DataTemplate>
+                    </ComboBox.SelectionBoxItemTemplate>
+                </ComboBox>
+                <!--  The margin takes back most of the empty 17 px a box keeps right of its arrow.  -->
+                <ComboBox Name="resolutionComboBox"
+                          Height="28"
+                          MinHeight="0"
+                          Margin="0,0,-12,0"
+                          Padding="0,3"
+                          VerticalAlignment="Center"
+                          ItemsSource="{Binding EditViewModel.PreviewScaleOptions}"
+                          SelectionChanged="OnResolutionSelectionChanged"
+                          Theme="{StaticResource LiteComboBoxStyle}"
+                          AutomationProperties.Name="{x:Static lang:Strings.PreviewRenderQuality}"
+                          ToolTip.Tip="{x:Static lang:Strings.PreviewRenderQuality}">
+                    <ComboBox.ItemTemplate>
+                        <DataTemplate x:DataType="models:RenderScale">
+                            <TextBlock Text="{Binding Converter={x:Static scaleConverters:RenderScaleNameConverter.Instance}}" />
+                        </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                    <ComboBox.SelectionBoxItemTemplate>
+                        <DataTemplate x:DataType="models:RenderScale">
+                            <TextBlock Text="{Binding Converter={x:Static local:PlayerView.ResolutionLabelConverter}}" />
+                        </DataTemplate>
+                    </ComboBox.SelectionBoxItemTemplate>
+                </ComboBox>
+                <!--  Enters and leaves the frame-only view, at the end of the bar as a video player has it. PlayerView sets
+                      its icon and name for the view it would go to.  -->
+                <Button Name="frameOnlyButton"
+                        Padding="{DynamicResource ToolTabBarIconButtonPadding}"
+                        VerticalAlignment="Center"
+                        usage:UsageTracking.Feature="Preview.FrameOnly"
+                        Theme="{StaticResource TransparentButton}">
+                    <icons:FluentIcon Name="frameOnlyIcon"
+                                      FontSize="16"
+                                      Icon="FullScreenMaximize" />
+                </Button>
+            </StackPanel>
+        </Player.FooterRightContent>
+        <Player.Content>
+            <!--  An HDR preview's native view covers this whole grid, under the transformed frame panel. See SwapImageControl.  -->
+            <Grid Name="previewViewport">
+                <Grid.Styles>
+                    <Style Selector="Border#previewWorkingScaleIndicator">
+                        <Setter Property="VerticalAlignment" Value="Top" />
+                    </Style>
+                    <!-- Keep the comparison labels clear when the frame fills the viewport. -->
+                    <Style Selector="Border#previewWorkingScaleIndicator.comparingEffect">
+                        <Setter Property="VerticalAlignment" Value="Bottom" />
+                    </Style>
+                </Grid.Styles>
+                <!--  Under the frame panel and outside its transform, so its squares keep their size at any zoom.  -->
+                <local:PreviewCheckerboardBackground Name="checkerboardBackground" IsVisible="False" />
+
+                <Panel Name="framePanel"
+                       Margin="0"
+                       Background="Transparent">
+                    <!--  Its box shadow, which PlayerView sets, is the outline that shows where the frame ends against the panel.  -->
+                    <!--  Black, or transparent over checkerboardBackground.  -->
+                    <Border Name="imageBackground" Background="Black" />
+
+                    <!-- A BitmapView, or for an HDR preview the PreviewFrameSlot that holds the frame's place, is created in code-behind -->
+
+                    <!--  What only editing needs, which the frame-only view hides as one.  -->
+                    <Panel Name="editingOverlays">
+                        <local:PreviewGuideOverlay Name="guideOverlay" />
+
+                        <pathEditor:PathEditorView Name="pathEditorView"
+                                                   DataContext="{Binding PathEditor}" />
+
+                        <local:TransformHandlesOverlay Name="transformHandlesOverlay"
+                                                       IsVisible="False" />
+
+                        <!--  Markers pinned to points of the frame, over the handles: a press on a pin edits or moves it.  -->
+                        <local:PreviewMarkerOverlay Name="markerOverlay" />
+
+                        <!--  What waits to be sent to the agent, and the mark that is being made.  -->
+                        <local:ReviewNoteOverlay Name="noteOverlay" />
+                    </Panel>
+                </Panel>
+
+                <Panel Name="pathToolsHost" />
+
+                <Canvas Name="effectComparisonOverlay" ClipToBounds="True" IsVisible="False">
+                    <Canvas.Styles>
+                        <Style Selector="Button.effectComparisonLabel">
+                            <Setter Property="Padding" Value="8,4" />
+                            <Setter Property="FontSize" Value="12" />
+                            <Setter Property="Cursor" Value="Hand" />
+                            <Setter Property="ToolTip.Tip" Value="{x:Static lang:Strings.CompareFilterEffect}" />
+                        </Style>
+                    </Canvas.Styles>
+                    <Panel Name="effectComparisonDivider"
+                           Width="24"
+                           Background="Transparent"
+                           Cursor="SizeWestEast"
+                           AutomationProperties.Name="{x:Static lang:Strings.EffectComparisonDivider}"
+                           PointerPressed="OnEffectComparisonDividerPressed"
+                           PointerMoved="OnEffectComparisonDividerMoved"
+                           PointerReleased="OnEffectComparisonDividerReleased">
+                        <Border Width="3" HorizontalAlignment="Center" Background="#C0000000" IsHitTestVisible="False">
+                            <Border Width="1" HorizontalAlignment="Center" Background="White" />
+                        </Border>
+                        <Border Width="20"
+                                Height="28"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center"
+                                Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
+                                BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                CornerRadius="{DynamicResource ControlCornerRadius}"
+                                IsHitTestVisible="False">
+                            <icons:FluentIcon Width="12" Height="12" Icon="ReOrderDotsVertical" />
+                        </Border>
+                    </Panel>
+                    <Grid Name="effectComparisonLabels" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                        <Button Name="beforeEffectComparisonLabel"
+                                Classes="effectComparisonLabel"
+                                HorizontalAlignment="Left"
+                                Click="OnEffectComparisonLabelClick">
+                            <TextBlock Name="beforeEffectComparisonText" TextTrimming="CharacterEllipsis" />
+                        </Button>
+                        <Button Name="afterEffectComparisonLabel"
+                                Grid.Column="1"
+                                Classes="effectComparisonLabel"
+                                Click="OnEffectComparisonLabelClick"
+                                Content="{x:Static lang:Strings.EffectComparisonAfter}" />
+                    </Grid>
+                </Canvas>
+
+                <!--  The cards come in from the edge they belong to and leave the same way, and keep their text until they have.  -->
+                <Border Name="effectComparisonPrompt"
+                        Margin="12"
+                        Padding="10,7"
+                        MaxWidth="420"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Top"
+                        Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
+                        BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        CornerRadius="{DynamicResource ControlCornerRadius}"
+                        IsHitTestVisible="False"
+                        controls:RevealMotion.IsShown="{Binding IsSelectingEffectForComparison.Value}"
+                        controls:RevealMotion.From="0,-12"
+                        controls:RevealMotion.Mode="Slide">
+                    <live:SafeLiveRegionTextBlock AutomationProperties.LiveSetting="Polite"
+                                                  Text="{x:Static lang:Strings.ChooseFilterEffectToCompare}"
+                                                  TextWrapping="Wrap" />
+                </Border>
+
+                <Border Name="puppetPlacementHint"
+                        Padding="10,6"
+                        Margin="12"
+                        MaxWidth="420"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Bottom"
+                        Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
+                        BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        CornerRadius="{DynamicResource ControlCornerRadius}"
+                        IsHitTestVisible="False"
+                        controls:RevealMotion.IsShown="False"
+                        controls:RevealMotion.From="0,12"
+                        controls:RevealMotion.Mode="Slide">
+                    <live:SafeLiveRegionTextBlock Name="puppetPlacementMessage"
+                               AutomationProperties.LiveSetting="Polite"
+                               TextWrapping="Wrap" />
+                </Border>
+
+                <Border Name="previewRenderWarning"
+                        Margin="12"
+                        Padding="10,7"
+                        MaxWidth="420"
+                        HorizontalAlignment="Left"
+                        VerticalAlignment="Top"
+                        Background="{DynamicResource SystemFillColorCautionBackgroundBrush}"
+                        BorderBrush="{DynamicResource SystemFillColorCautionBrush}"
+                        BorderThickness="1"
+                        CornerRadius="{DynamicResource ControlCornerRadius}"
+                        IsHitTestVisible="False"
+                        controls:RevealMotion.IsShown="{Binding PreviewRenderWarning.Value, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                        controls:RevealMotion.From="0,-12"
+                        controls:RevealMotion.Mode="Slide">
+                    <live:SafeLiveRegionTextBlock Name="previewRenderWarningMessage"
+                               AutomationProperties.LiveSetting="Polite"
+                               AutomationProperties.Name="{Binding PreviewRenderWarning.Value}"
+                               Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                               Text="{Binding PreviewRenderWarning.Value, Converter={x:Static controlsConverters:KeepLastConverter.Instance}}"
+                               TextWrapping="Wrap" />
+                </Border>
+
+                <Border Name="viewport3DProjectionBadge"
+                        Margin="12"
+                        Padding="8,4"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Top"
+                        Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
+                        BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        CornerRadius="{DynamicResource ControlCornerRadius}"
+                        controls:RevealMotion.IsShown="{Binding ShowViewport3DProjectionBadge.Value, FallbackValue=False}"
+                        controls:RevealMotion.From="0,-12"
+                        controls:RevealMotion.Mode="Slide">
+                    <Button Padding="2,0"
+                            Click="OnToggleOrthographicPreviewClick"
+                            Focusable="False"
+                            Theme="{StaticResource TransparentButton}"
+                            ToolTip.Tip="{x:Static lang:Strings.Viewport3D_ToggleOrthographic}">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <icons:FluentIcon FontSize="13" Icon="Grid" />
+                            <TextBlock FontSize="12"
+                                       FontWeight="SemiBold"
+                                       Text="{Binding Viewport3DProjectionLabel.Value}" />
+                        </StackPanel>
+                    </Button>
+                </Border>
+
+                <Border Name="gizmoTransformHud"
+                        Margin="12"
+                        Padding="10,6"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Bottom"
+                        Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
+                        BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        CornerRadius="{DynamicResource ControlCornerRadius}"
+                        AutomationProperties.Name="{x:Static lang:Strings.Viewport3D_TransformHud}"
+                        controls:RevealMotion.IsShown="{Binding ShowGizmoTransformHud.Value, FallbackValue=False}"
+                        controls:RevealMotion.From="0,12"
+                        controls:RevealMotion.Mode="Slide">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBlock MaxWidth="130"
+                                   VerticalAlignment="Center"
+                                   FontSize="12"
+                                   FontWeight="SemiBold"
+                                   Text="{Binding Selected3DObjectLabel.Value}"
+                                   TextTrimming="CharacterEllipsis" />
+                        <Button Name="gizmoHudSpaceButton"
+                                Padding="6,2"
+                                VerticalAlignment="Center"
+                                Click="OnGizmoSpaceToggleClick"
+                                Focusable="False"
+                                FontSize="11"
+                                Theme="{StaticResource TransparentButton}"
+                                ToolTip.Tip="{x:Static lang:Strings.Gizmo_ToggleSpace}"
+                                Content="{Binding GizmoSpaceLabel.Value}" />
+                        <Border Width="1"
+                                Margin="0,2"
+                                Background="{DynamicResource DividerStrokeColorDefaultBrush}" />
+                        <pe:Vector3Editor x:Name="gizmoHudEditor"
+                                          x:TypeArguments="x:Single"
+                                          Width="270"
+                                          VerticalAlignment="Center"
+                                          FirstHeader="X"
+                                          LargeChange="10"
+                                          NumberFormat="0.###"
+                                          SecondHeader="Y"
+                                          SmallChange="1"
+                                          Theme="{StaticResource HeaderlessVector3EditorTheme}"
+                                          ThirdHeader="Z"
+                                          ValueChanged="OnGizmoHudValueChanged"
+                                          ValueConfirmed="OnGizmoHudValueConfirmed" />
+                        <TextBlock VerticalAlignment="Center"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   IsVisible="{Binding GizmoHudUnit.Value, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                   Text="{Binding GizmoHudUnit.Value}" />
+                    </StackPanel>
+                </Border>
+
+                <Border Name="previewWorkingScaleIndicator"
+                        Width="28"
+                        Height="28"
+                        Margin="12"
+                        HorizontalAlignment="Right"
+                        AutomationProperties.Name="{x:Static lang:MessageStrings.PreviewWorkingScaleClamped}"
+                        Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
+                        BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        Classes.comparingEffect="{Binding #effectComparisonOverlay.IsVisible}"
+                        CornerRadius="{DynamicResource ControlCornerRadius}"
+                        controls:RevealMotion.IsShown="{Binding IsPreviewWorkingScaleClamped.Value, FallbackValue=False}"
+                        controls:RevealMotion.Mode="Pop">
+                    <ToolTip.Tip>
+                        <TextBlock MaxWidth="260"
+                                   Text="{x:Static lang:MessageStrings.PreviewWorkingScaleClamped}"
+                                   TextWrapping="Wrap" />
+                    </ToolTip.Tip>
+                    <icons:FluentIcon HorizontalAlignment="Center"
+                                      VerticalAlignment="Center"
+                                      FontSize="16"
+                                      Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                      Icon="Info" />
+                </Border>
+
+                <!-- Keep the error outside framePanel so preview pan/zoom does not transform it. -->
+                <Border Name="previewRenderErrorOverlay"
+                        Padding="24"
+                        Background="{DynamicResource SmokeFillColorDefaultBrush}"
+                        IsHitTestVisible="False"
+                        controls:RevealMotion.IsShown="{Binding PreviewRenderError.Value, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                        controls:RevealMotion.Mode="Fade">
+                    <Border MaxWidth="480"
+                            Padding="16"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Background="{DynamicResource SystemFillColorCriticalBackgroundBrush}"
+                            BorderBrush="{DynamicResource SystemFillColorCriticalBrush}"
+                            BorderThickness="1"
+                            CornerRadius="{DynamicResource ControlCornerRadius}">
+                        <StackPanel Spacing="8">
+                            <TextBlock HorizontalAlignment="Center"
+                                       FontSize="18"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource SystemFillColorCriticalBrush}"
+                                       Text="{x:Static lang:MessageStrings.UnexpectedError}" />
+                            <live:SafeLiveRegionTextBlock Name="previewRenderErrorMessage"
+                                       HorizontalAlignment="Center"
+                                       AutomationProperties.LiveSetting="Assertive"
+                                       AutomationProperties.Name="{Binding PreviewRenderError.Value}"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                       Text="{Binding PreviewRenderError.Value, Converter={x:Static controlsConverters:KeepLastConverter.Instance}}"
+                                       TextAlignment="Center"
+                                       TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Border>
+                </Border>
+            </Grid>
+        </Player.Content>
+    </Player>
+</UserControl>

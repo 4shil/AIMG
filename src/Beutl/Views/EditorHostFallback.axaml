@@ -241,3 +241,247 @@
         <!-- A removal near the end clamps the offset: the list comes down with the rows. -->
         <Style Selector="ListBox#recentList /template/ ScrollViewer">
             <Setter Property="controls:ImplicitMotion.AnimatesClamps" Value="True" />
+        </Style>
+        <!-- Lines the rows' content up with the header above them. -->
+        <Style Selector="ListBox#recentList:not(.grid) ListBoxItem">
+            <Setter Property="Padding" Value="22,0" />
+        </Style>
+        <Style Selector="ListBox#recentList.grid">
+            <Setter Property="ItemTemplate" Value="{StaticResource RecentGridItemTemplate}" />
+            <Setter Property="ItemContainerTheme" Value="{StaticResource RecentGridItemTheme}" />
+            <Setter Property="ItemsPanel">
+                <ItemsPanelTemplate>
+                    <WrapPanel Margin="16,0,16,16" ItemWidth="{Binding $parent[ListBox].Bounds.Width, Converter={x:Static local:EditorHostFallback.ToGridCellWidth}}" />
+                </ItemsPanelTemplate>
+            </Setter>
+        </Style>
+
+        <Style Selector="Button.action">
+            <Setter Property="Width" Value="224" />
+            <Setter Property="Padding" Value="10,8" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        </Style>
+
+        <Style Selector="Button.social">
+            <Setter Property="Width" Value="28" />
+            <Setter Property="Height" Value="28" />
+            <Setter Property="Padding" Value="5" />
+        </Style>
+
+        <!-- Beside the sheet while the window is wide enough for both; above it otherwise. -->
+        <Style Selector="DockPanel#rail">
+            <Setter Property="Width" Value="256" />
+            <Setter Property="Grid.RowSpan" Value="2" />
+        </Style>
+        <Style Selector="Border#railDivider">
+            <Setter Property="Width" Value="1" />
+            <Setter Property="HorizontalAlignment" Value="Right" />
+            <Setter Property="Grid.RowSpan" Value="2" />
+        </Style>
+        <Style Selector="Grid#sheet">
+            <Setter Property="Grid.Column" Value="1" />
+            <Setter Property="Grid.RowSpan" Value="2" />
+        </Style>
+        <Style Selector="WrapPanel#actions">
+            <Setter Property="Orientation" Value="Vertical" />
+        </Style>
+    </UserControl.Styles>
+
+    <Border Container.Name="StartScreen" Container.Sizing="Width">
+        <Border.Styles>
+            <ContainerQuery Name="StartScreen" Query="max-width:719">
+                <Style Selector="DockPanel#rail">
+                    <Setter Property="Width" Value="NaN" />
+                    <Setter Property="Grid.RowSpan" Value="1" />
+                    <Setter Property="Grid.ColumnSpan" Value="2" />
+                </Style>
+                <Style Selector="Border#railDivider">
+                    <Setter Property="Width" Value="NaN" />
+                    <Setter Property="Height" Value="1" />
+                    <Setter Property="HorizontalAlignment" Value="Stretch" />
+                    <Setter Property="VerticalAlignment" Value="Bottom" />
+                    <Setter Property="Grid.RowSpan" Value="1" />
+                    <Setter Property="Grid.ColumnSpan" Value="2" />
+                </Style>
+                <Style Selector="Grid#sheet">
+                    <Setter Property="Grid.Row" Value="1" />
+                    <Setter Property="Grid.Column" Value="0" />
+                    <Setter Property="Grid.RowSpan" Value="1" />
+                    <Setter Property="Grid.ColumnSpan" Value="2" />
+                </Style>
+                <Style Selector="WrapPanel#actions">
+                    <Setter Property="Orientation" Value="Horizontal" />
+                </Style>
+                <Style Selector="Button.action">
+                    <Setter Property="Width" Value="NaN" />
+                </Style>
+                <Style Selector="Grid#railFooter">
+                    <Setter Property="IsVisible" Value="False" />
+                </Style>
+            </ContainerQuery>
+        </Border.Styles>
+
+        <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,*">
+            <DockPanel x:Name="rail">
+                <Grid x:Name="railFooter"
+                      Margin="26,0,16,16"
+                      ColumnDefinitions="*,Auto"
+                      DockPanel.Dock="Bottom">
+                    <TextBlock VerticalAlignment="Center"
+                               FontSize="12"
+                               Foreground="{DynamicResource TextFillColorTertiaryBrush}"
+                               Text="{x:Static beutl:BeutlApplication.Version}"
+                               TextTrimming="CharacterEllipsis" />
+                    <StackPanel Grid.Column="1"
+                                Margin="8,0,0,0"
+                                Orientation="Horizontal"
+                                Spacing="2">
+                        <Button Classes="social"
+                                AutomationProperties.Name="GitHub"
+                                Click="SocialClick"
+                                Tag="https://github.com/b-editor/beutl"
+                                Theme="{StaticResource TransparentButton}"
+                                ToolTip.Tip="GitHub">
+                            <Image x:Name="githubLogo" RenderOptions.BitmapInterpolationMode="HighQuality" />
+                        </Button>
+                        <Button Classes="social"
+                                AutomationProperties.Name="X"
+                                Click="SocialClick"
+                                Tag="https://x.com/yuto_daisensei"
+                                Theme="{StaticResource TransparentButton}"
+                                ToolTip.Tip="X">
+                            <Image x:Name="xLogo"
+                                   Margin="1"
+                                   RenderOptions.BitmapInterpolationMode="HighQuality" />
+                        </Button>
+                        <Button Classes="social"
+                                AutomationProperties.Name="{x:Static lang:Strings.Website}"
+                                Click="SocialClick"
+                                Tag="https://github.com/b-editor"
+                                Theme="{StaticResource TransparentButton}"
+                                ToolTip.Tip="{x:Static lang:Strings.Website}">
+                            <icons:FluentIcon FontSize="16" Icon="Link" />
+                        </Button>
+                    </StackPanel>
+                </Grid>
+
+                <ScrollViewer>
+                    <WrapPanel x:Name="actions"
+                               Margin="16,22,16,16"
+                               ItemSpacing="4"
+                               LineSpacing="4">
+                        <Button x:Name="createNewButton"
+                                Classes="accent action"
+                                Click="CreateNewProject_Click">
+                            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                                <icons:FluentIcon Icon="Add" />
+                                <TextBlock Grid.Column="1"
+                                           Text="{x:Static lang:Strings.CreateNewProject}"
+                                           TextTrimming="CharacterEllipsis" />
+                            </Grid>
+                        </Button>
+                        <Button Classes="action"
+                                Click="OpenProject_Click"
+                                Theme="{StaticResource TransparentButton}">
+                            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                                <icons:FluentIcon Icon="FolderOpen" />
+                                <TextBlock Grid.Column="1"
+                                           Text="{x:Static lang:Strings.OpenProject}"
+                                           TextTrimming="CharacterEllipsis" />
+                            </Grid>
+                        </Button>
+                        <Button Classes="action"
+                                Click="CloneRepository_Click"
+                                Theme="{StaticResource TransparentButton}">
+                            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                                <icons:FluentIcon Icon="ArrowDownload" />
+                                <TextBlock Grid.Column="1"
+                                           Text="{x:Static lang:Strings.HostedGit_CloneRepository}"
+                                           TextTrimming="CharacterEllipsis" />
+                            </Grid>
+                        </Button>
+                        <Button Classes="action"
+                                Click="StartTutorial_Click"
+                                Theme="{StaticResource TransparentButton}">
+                            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                                <icons:FluentIcon Icon="QuestionCircle" />
+                                <TextBlock Grid.Column="1"
+                                           Text="{x:Static lang:Strings.Tutorials}"
+                                           TextTrimming="CharacterEllipsis" />
+                            </Grid>
+                        </Button>
+                    </WrapPanel>
+                </ScrollViewer>
+            </DockPanel>
+            <Border x:Name="railDivider" Background="{DynamicResource DividerStrokeColorDefaultBrush}" />
+
+            <Grid x:Name="sheet" RowDefinitions="Auto,*">
+                <Grid Margin="24,22,24,12" ColumnDefinitions="*,Auto">
+                    <TextBlock VerticalAlignment="Center"
+                               Text="{x:Static lang:Strings.StartupProjects}"
+                               TextTrimming="CharacterEllipsis"
+                               Theme="{StaticResource SubtitleTextBlockStyle}" />
+                    <TabStrip x:Name="layoutTabs"
+                              Grid.Column="1"
+                              Margin="12,0,0,0"
+                              Theme="{DynamicResource SegmentedTabStrip}">
+                        <TabStripItem AutomationProperties.Name="{x:Static lang:Strings.GridView}" ToolTip.Tip="{x:Static lang:Strings.GridView}">
+                            <icons:FluentIcon FontSize="16" Icon="Grid" />
+                        </TabStripItem>
+                        <TabStripItem AutomationProperties.Name="{x:Static lang:Strings.ListView}" ToolTip.Tip="{x:Static lang:Strings.ListView}">
+                            <icons:FluentIcon FontSize="16" Icon="TextBulletList" />
+                        </TabStripItem>
+                    </TabStrip>
+                </Grid>
+
+                <ListBox x:Name="recentList" Grid.Row="1" controls:UiMotion.Slides="False">
+                    <ListBox.Styles>
+                        <!-- The rows and tiles after a project that goes move up to close the gap instead of jumping. -->
+                        <Style Selector="ListBoxItem">
+                            <Setter Property="AutomationProperties.Name" Value="{ReflectionBinding Name}" />
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            <Setter Property="controls:ImplicitMotion.AnimatesOffset" Value="True" />
+                            <Setter Property="ContextFlyout">
+                                <ui:FAMenuFlyout x:DataType="vm:RecentProjectItem">
+                                    <ui:FAMenuFlyoutItem Click="OpenRecentItem_Click" Text="{CompiledBinding OpenLabel}" />
+                                    <ui:FAMenuFlyoutItem Click="RenameRecentProject_Click"
+                                                         IsVisible="{CompiledBinding !IsRemoteOnly}"
+                                                         Text="{x:Static lang:Strings.RenameMenu}" />
+                                    <ui:FAMenuFlyoutItem Click="ShowRecentItemInFileManager_Click"
+                                                         IsVisible="{CompiledBinding !IsRemoteOnly}"
+                                                         Text="{x:Static local:EditorHostFallback.FileManagerMenuHeader}" />
+                                    <ui:FAMenuFlyoutItem Click="DeleteRecentItem_Click" IsVisible="{CompiledBinding !IsRemoteOnly}"
+                                                         Text="{x:Static lang:Strings.Remove}" />
+                                    <ui:FAMenuFlyoutSeparator />
+                                    <ui:FAMenuFlyoutItem Click="DeleteRecentProjectFromDisk_Click"
+                                                         IsVisible="{CompiledBinding !IsRemoteOnly}" Text="{x:Static lang:Strings.DeleteFromDiskMenu}" />
+                                    <ui:FAMenuFlyoutItem Click="DeleteHostedRepository_Click"
+                                                         IsVisible="{CompiledBinding RepositoryLabel.Value, Converter={x:Static ObjectConverters.IsNotNull}}"
+                                                         Text="{x:Static lang:Strings.HostedGit_DeleteRepositoryMenu}" />
+                                </ui:FAMenuFlyout>
+                            </Setter>
+                        </Style>
+                    </ListBox.Styles>
+                </ListBox>
+
+                <!-- Stands where the first frame will go. -->
+                <local:WideFramePanel x:Name="emptyState"
+                                      Grid.Row="1"
+                                      MaxWidth="360"
+                                      Margin="24,8,24,24"
+                                      HorizontalAlignment="Left"
+                                      VerticalAlignment="Top"
+                                      controls:RevealMotion.Mode="Fade"
+                                      IsVisible="{Binding !#recentList.ItemCount}">
+                    <ContentControl CornerRadius="{DynamicResource ControlCornerRadius}" Theme="{StaticResource ViewfinderTheme}">
+                        <TextBlock Margin="32,0"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Text="{x:Static lang:Strings.RecentProjectsEmpty}"
+                                   TextAlignment="Center"
+                                   TextWrapping="Wrap" />
+                    </ContentControl>
+                </local:WideFramePanel>
+            </Grid>
+        </Grid>
+    </Border>
+</UserControl>

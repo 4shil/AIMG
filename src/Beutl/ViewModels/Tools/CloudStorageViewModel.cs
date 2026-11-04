@@ -264,3 +264,269 @@ internal sealed partial class CloudStorageViewModel : IFileBrowserStorageBrowser
             _folders = response.Path.Concat(response.Entries.Where(x => x.Kind == "folder")
                 .Select(x => new StorageFolderResponse { Id = x.Id, Name = x.Name, ParentId = x.ParentId }))
                 .DistinctBy(x => x.Id).ToArray();
+            UpdateBreadcrumbs();
+        }
+        foreach (var entry in response.Entries)
+        {
+            if (!_fileIds.Add($"{entry.Kind}:{entry.Id}")) continue;
+            bool folder = entry.Kind == "folder";
+            string visibility = VisibilityLabel(entry.Visibility);
+            string details = folder ? Strings.CloudStorageFolder
+                : $"{FormatBytes(entry.Size)} · {entry.CreatedAt.ToLocalTime():d} · {visibility}";
+            Icon icon = folder ? Icon.Folder
+                : entry.MimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase) ? Icon.Image
+                : entry.MimeType.StartsWith("video/", StringComparison.OrdinalIgnoreCase) ? Icon.Video
+                : entry.MimeType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) ? Icon.MusicNote1 : Icon.Document;
+            Items.Add(new(entry.Id, entry.Name, folder, details, icon, entry, string.Join(" / ", Breadcrumbs.Select(x => x.Name))));
+            if (folder && _folders.All(x => x.Id != entry.Id))
+                _folders = [.. _folders, new StorageFolderResponse { Id = entry.Id, Name = entry.Name, ParentId = entry.ParentId }];
+        }
+        _nextCursor = response.NextCursor;
+        HasMore.Value = !string.IsNullOrEmpty(_nextCursor) && _nextCursor != requestedCursor;
+        IsEmpty.Value = Items.Count == 0 && !HasMore.Value;
+        HasListing.Value = true;
+        if (!append && cache) CacheFolder(response);
+    }
+
+    internal static string VisibilityLabel(string visibility) => visibility switch
+    {
+        "PUBLIC" => Strings.CloudStoragePublic,
+        "PRIVATE" => Strings.CloudStoragePrivate,
+        "DEDICATED" => Strings.CloudStorageDedicated,
+        _ => visibility,
+    };
+
+    private async Task<StorageResponse> FetchPageAsync(AuthenticatedUser user, string? folder, string? cursor, CancellationToken token)
+    {
+        var result = await _clients.SendAuthenticatedAsync(
+            (authorization, cancellation) => _clients.Storage.GetEntries(authorization, cancellation, folder, cursor), token, user);
+        return result.Value;
+    }
+
+    internal async Task LoadUsageAsync()
+    {
+        if (_disposed || _owner is not { } user || !ReferenceEquals(_clients.AuthenticatedUser.Value, user)) return;
+        _usageLoad?.Cancel();
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _usageLoad = operation;
+        try
+        {
+            var result = await _clients.SendAuthenticatedAsync((authorization, token) => _clients.Storage.GetUsage(authorization, token), operation.Token, user);
+            _clients.CommitForAuthenticatedUser(user, () =>
+            {
+                if (_disposed || !ReferenceEquals(_usageLoad, operation)) return;
+                var usage = result.Value;
+                string plan = usage.Plan?.ToUpperInvariant() ?? Strings.CloudStorageFree;
+                UsageText.Value = string.Format(Strings.CloudStorageUsage, FormatBytes(usage.UsedBytes), FormatBytes(usage.QuotaBytes), usage.FileCount, usage.FileCountLimit, plan);
+                UsagePercent.Value = usage.QuotaBytes > 0 ? Math.Clamp(100.0 * usage.UsedBytes / usage.QuotaBytes, 0, 100) : 0;
+                HasUsage.Value = true;
+            }, operation.Token);
+        }
+        catch (OperationCanceledException) when (operation.IsCancellationRequested) { }
+        catch (Exception ex) { if (!_disposed) _logger.LogDebug(ex, "Could not update storage usage."); }
+        finally { if (ReferenceEquals(_usageLoad, operation)) _usageLoad = null; }
+    }
+
+    private bool TryGetCachedFolder(string? folder, out StorageResponse response)
+    {
+        string key = folder ?? "";
+        if (_folderCache.Remove(key, out var cached) && cached.Expires > _utcNow())
+        {
+            _folderCache.Add(key, (cached.Response, cached.Expires, ++_cacheAccess));
+            response = cached.Response;
+            return true;
+        }
+        response = null!;
+        return false;
+    }
+
+    private void CacheFolder(StorageResponse response)
+    {
+        string key = response.ParentId ?? "";
+        _folderCache.Remove(key);
+        _folderCache.Add(key, (response, _utcNow().AddSeconds(30), ++_cacheAccess));
+        while (_folderCache.Count > 8) _folderCache.Remove(_folderCache.MinBy(x => x.Value.Access).Key);
+    }
+
+    internal async Task PrefetchFolderAsync(CloudStorageItem item)
+    {
+        if (_disposed || IsBusy.Value || IsLoading.Value || !item.IsFolder || !Items.Contains(item)
+            || _owner is not { } user || !ReferenceEquals(_clients.AuthenticatedUser.Value, user)
+            || TryGetCachedFolder(item.Id, out _) || _prefetch?.FolderId == item.Id) return;
+        _prefetch?.Cancel();
+        var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        var prefetch = new FolderPrefetch(item.Id, user, cancellation,
+            FetchPageAsync(user, item.Id, null, cancellation.Token));
+        _prefetch = prefetch;
+        await ObservePrefetchAsync(prefetch);
+    }
+
+    private async Task ObservePrefetchAsync(FolderPrefetch prefetch)
+    {
+        try
+        {
+            var response = await prefetch.Request;
+            if (!_disposed && ReferenceEquals(_prefetch, prefetch) && !prefetch.Cancellation.IsCancellationRequested
+                && ReferenceEquals(_clients.AuthenticatedUser.Value, prefetch.User)
+                && response.ParentId == prefetch.FolderId)
+                CacheFolder(response);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { _logger.LogDebug(ex, "Storage folder prefetch failed."); }
+        finally
+        {
+            if (ReferenceEquals(_prefetch, prefetch)) _prefetch = null;
+            prefetch.Cancellation.Dispose();
+        }
+    }
+
+    private void ClearFolderCache()
+    {
+        _prefetch?.Cancel();
+        _prefetch = null;
+        _folderCache.Clear();
+    }
+
+    private sealed record FolderPrefetch(string FolderId, AuthenticatedUser User,
+        CancellationTokenSource Cancellation, Task<StorageResponse> Request)
+    {
+        // The observer disposes the CTS only after Request has completed. A promoted request's
+        // cancellation registration may outlive that observer, so completed requests need no cancel.
+        public void Cancel() { if (!Request.IsCompleted) Cancellation.Cancel(); }
+    }
+
+    private void UpdateBreadcrumbs()
+    {
+        _breadcrumbs.Clear();
+        var path = new List<FileBrowserStorageBreadcrumb>();
+        var visited = new HashSet<string>();
+        string? id = _folderId;
+        while (id != null && visited.Add(id) && _folders.FirstOrDefault(x => x.Id == id) is { } folder)
+        {
+            path.Add(new(folder.Name, folder.Id));
+            id = folder.ParentId;
+        }
+        path.Add(new(Strings.CloudStorage, null));
+        path.Reverse();
+        foreach (var item in path) _breadcrumbs.Add(item);
+    }
+
+    internal async Task OpenFolderAsync(CloudStorageItem? item)
+    {
+        if (item is not { IsFolder: true } || !Items.Contains(item)) return;
+        using var activity = item.Activity.Begin();
+        await NavigateAsync(item.Id);
+    }
+
+    public Task NavigateToAsync(FileBrowserStorageBreadcrumb breadcrumb) => Breadcrumbs.Contains(breadcrumb)
+        ? NavigateAsync(breadcrumb.FolderId) : Task.CompletedTask;
+
+    private Task NavigateAsync(string? folder)
+    {
+        if (_disposed || IsBusy.Value || _owner is not { } user || !ReferenceEquals(_clients.AuthenticatedUser.Value, user))
+            return Task.CompletedTask;
+        if (_folderId == folder) return LoadAsync();
+        _load?.Cancel();
+        _load = null;
+        ++_version;
+        ClearLoadingFlags();
+        Error.Value = null;
+        ResetFolder(folder);
+        if (TryGetCachedFolder(folder, out var cached))
+        {
+            try
+            {
+                _clients.CommitForAuthenticatedUser(user, () => Apply(cached, false, null, cache: false), _lifetime.Token);
+            }
+            catch (AuthenticationRequiredException)
+            {
+                // Account notifications from another thread may still be queued on the UI thread.
+                ClearFolderCache();
+            }
+            return Task.CompletedTask;
+        }
+        return LoadAsync();
+    }
+
+    private void ResetFolder(string? folder)
+    {
+        _folderId = folder;
+        ClearListing();
+        UpdateBreadcrumbs();
+    }
+
+    internal async Task OpenAccountSettingsAsync(Window owner)
+        => await SettingsDialog.ShowAsync(owner, _createSettings, static settings => settings.GoToAccountSettingsPage());
+
+    private void ClearLoadingFlags()
+    {
+        IsLoading.Value = false;
+        IsLoadingMore.Value = false;
+        IsLoadingVisible.Value = false;
+        IsLoadingMoreVisible.Value = false;
+    }
+
+    private void ClearListing(bool clearUsage = false)
+    {
+        Items.Clear();
+        IsEmpty.Value = false;
+        HasListing.Value = false;
+        if (clearUsage)
+        {
+            HasUsage.Value = false;
+            UsageText.Value = "";
+            UsagePercent.Value = 0;
+        }
+        _nextCursor = null;
+        _fileIds.Clear();
+        HasMore.Value = false;
+        LoadMoreError.Value = null;
+    }
+
+    internal static string FormatBytes(long bytes)
+    {
+        string[] units = ["B", "KiB", "MiB", "GiB", "TiB"];
+        double size = Math.Max(0, bytes);
+        int unit = 0;
+        while (size >= 1024 && unit < units.Length - 1) { size /= 1024; unit++; }
+        return $"{size:0.##} {units[unit]}";
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        CancelActions();
+        ClearFolderCache();
+        _owner = null;
+        ++_version;
+        _lifetime.Cancel();
+        _disposables.Dispose();
+        _lifetime.Dispose();
+        Items.Clear();
+        SignedIn.Dispose();
+        IsLoading.Dispose();
+        IsLoadingVisible.Dispose();
+        IsLoadingMoreVisible.Dispose();
+        IsEmpty.Dispose();
+        HasListing.Dispose();
+        HasUsage.Dispose();
+        IsLoadingMore.Dispose();
+        HasMore.Dispose();
+        LoadMoreError.Dispose();
+        ViewMode.Dispose();
+        _breadcrumbs.Clear();
+        _fileIds.Clear();
+        UsageText.Dispose();
+        UsagePercent.Dispose();
+        Error.Dispose();
+        IsBusy.Dispose();
+        ShowBackgroundProgress.Dispose();
+        HasItemProgress.Dispose();
+        ActionError.Dispose();
+        DetailsItem.Dispose();
+        IsTransferring.Dispose();
+        TransferProgress.Dispose();
+        TransferIndeterminate.Dispose();
+    }
+}
