@@ -212,3 +212,217 @@ public sealed partial class RenderNodeContext
         region.ThrowIfUninitialized(nameof(region));
         NodeRecordingTransaction transaction = GetTransaction();
         ImmutableArray<RenderFragmentReference> references =
+            transaction.GetReferences(inputs, nameof(inputs));
+        return transaction.CreateFragment(
+            RenderFragmentKind.TargetLayerScope,
+            CalculateReferenceBounds(references),
+            EffectiveScale.Unbounded,
+            AggregateCardinality(references),
+            contributesValuesToTarget: false,
+            canBeUsedAsValueInput: false,
+            hasTargetEffects: true,
+            hasOpaqueExternalWork: references.Any(static item => item.HasOpaqueExternalWork),
+            references,
+            new TargetLayerScopeRenderFragmentPayload(region, contributesToBackdrop, preservesTargetClear),
+            CreateTargetLayerScopeHitTest(region),
+            hasDirectSymbolicBoundsDependency: region.Kind == TargetRegionKind.Full);
+    }
+
+    // A finite region bounds what the scope can put on its target the same way it bounds rasterization, so a
+    // point outside it names content this scope cannot render however far an input's geometry reaches. A Full
+    // region has no recording-time extent to test against and defers to its inputs, and an Empty one renders
+    // nothing at all.
+    private static RenderFragmentHitTest CreateTargetLayerScopeHitTest(TargetRegion region)
+        => region.Kind switch
+        {
+            TargetRegionKind.Empty => RenderFragmentHitTest.None,
+            TargetRegionKind.Region => RenderFragmentHitTest.RegionAndInputs(region.Value),
+            _ => RenderFragmentHitTest.Inputs,
+        };
+
+    /// <summary>Records a guarded target scope around one input.</summary>
+    /// <param name="input">A non-null fragment borrowed from the active transaction and replayed inside the scope.</param>
+    /// <param name="description">
+    /// The non-null caller-owned guarded scope contract. Every declared resource must belong to this request family.
+    /// </param>
+    /// <returns>A new transaction-scoped target scope. The result is not published automatically.</returns>
+    public RenderFragmentHandle TargetScope(
+        RenderFragmentHandle input,
+        TargetScopeDescription description)
+    {
+        ArgumentNullException.ThrowIfNull(description);
+        return RecordTargetScope(input, description, raw: false);
+    }
+
+    /// <summary>Records an opaque external target scope around one input.</summary>
+    /// <param name="input">A non-null fragment borrowed from the active transaction and replayed inside the scope.</param>
+    /// <param name="description">
+    /// The non-null caller-owned raw scope contract. Every declared resource must belong to this request family.
+    /// </param>
+    /// <returns>A new transaction-scoped external-work boundary. The result is not published automatically.</returns>
+    public RenderFragmentHandle RawTargetScope(
+        RenderFragmentHandle input,
+        RawTargetScopeDescription description)
+    {
+        ArgumentNullException.ThrowIfNull(description);
+        return RecordTargetScope(input, description, raw: true);
+    }
+
+    /// <summary>Records an opaque external command against the active target.</summary>
+    /// <param name="description">
+    /// The non-null caller-owned raw command contract. Every declared resource must belong to this request family.
+    /// </param>
+    /// <returns>A new transaction-scoped external-work boundary. The result is not published automatically.</returns>
+    public RenderFragmentHandle RawTargetCommand(RawTargetCommandDescription description)
+    {
+        ArgumentNullException.ThrowIfNull(description);
+        ValidateDescriptionResources(description.Resources, nameof(description));
+        return GetTransaction().CreateFragment(
+            RenderFragmentKind.RawTargetCommand,
+            description.QueryBounds,
+            EffectiveScale.Unbounded,
+            RenderValueCardinality.None,
+            contributesValuesToTarget: false,
+            canBeUsedAsValueInput: false,
+            hasTargetEffects: true,
+            hasOpaqueExternalWork: true,
+            inputs: [],
+            new RawTargetCommandRenderFragmentPayload(description),
+            RenderFragmentHitTest.FromContract(description.HitTest, description.Resources));
+    }
+
+    /// <summary>Records a guarded command that consumes declared values and accesses the active target.</summary>
+    /// <param name="inputs">
+    /// A non-null ordered list of non-null value-eligible fragments borrowed from the active transaction and made
+    /// available to the command.
+    /// </param>
+    /// <param name="description">
+    /// The non-null caller-owned guarded command contract. Every declared resource must belong to this request
+    /// family.
+    /// </param>
+    /// <returns>A new transaction-scoped target command. The result is not published automatically.</returns>
+    public RenderFragmentHandle TargetCommand(
+        IReadOnlyList<RenderFragmentHandle> inputs,
+        TargetCommandDescription description)
+        => TargetCommand(inputs, description, clearsTarget: false);
+
+    internal RenderFragmentHandle TargetCommand(
+        IReadOnlyList<RenderFragmentHandle> inputs,
+        TargetCommandDescription description,
+        bool clearsTarget)
+    {
+        ArgumentNullException.ThrowIfNull(description);
+        NodeRecordingTransaction transaction = GetTransaction();
+        ImmutableArray<RenderFragmentReference> references =
+            transaction.GetReferences(inputs, nameof(inputs));
+        foreach (RenderFragmentReference reference in references)
+            EnsureValueInput(reference, nameof(inputs));
+        IReadOnlyList<RenderInputReadback> inputReadbacks = description.ResolveInputReadbacks(
+            references.Length,
+            nameof(description));
+        ValidateDescriptionResources(description.Resources, nameof(description));
+
+        return transaction.CreateFragment(
+            RenderFragmentKind.TargetCommand,
+            description.QueryBounds,
+            EffectiveScale.Unbounded,
+            RenderValueCardinality.None,
+            contributesValuesToTarget: false,
+            canBeUsedAsValueInput: false,
+            hasTargetEffects: true,
+            hasOpaqueExternalWork: false,
+            references,
+            new TargetCommandRenderFragmentPayload(description, inputReadbacks, clearsTarget),
+            RenderFragmentHitTest.FromContract(description.HitTest, description.Resources));
+    }
+
+    private RenderFragmentHandle RecordTargetScope(
+        RenderFragmentHandle input,
+        object description,
+        bool raw)
+    {
+        NodeRecordingTransaction transaction = GetTransaction();
+        RenderFragmentReference reference = transaction.GetReference(input);
+        RenderBoundsContract boundsContract;
+        RenderHitTestContract hitTestContract;
+        RenderScaleContract scaleContract;
+        IReadOnlyList<RenderResourceBinding> resourceBindings;
+        if (description is TargetScopeDescription typed)
+        {
+            boundsContract = typed.Bounds;
+            hitTestContract = typed.HitTest;
+            scaleContract = typed.Scale;
+            resourceBindings = typed.Resources;
+        }
+        else if (description is RawTargetScopeDescription rawDescription)
+        {
+            boundsContract = rawDescription.Bounds;
+            hitTestContract = rawDescription.HitTest;
+            scaleContract = rawDescription.Scale;
+            resourceBindings = rawDescription.Resources;
+        }
+        else
+        {
+            throw new ArgumentException("The target scope description type is invalid.", nameof(description));
+        }
+
+        ValidateDescriptionResources(resourceBindings, nameof(description));
+        Rect bounds = boundsContract.TransformBounds(reference.Bounds);
+        EffectiveScale scale = scaleContract.Resolve(
+            [reference.EffectiveScale],
+            bounds,
+            OutputScale,
+            MaxWorkingScale);
+        bool isValueReplayMap = !raw
+            && ((TargetScopeDescription)description).IsValueReplayMap;
+        return transaction.CreateFragment(
+            raw ? RenderFragmentKind.RawTargetScope : RenderFragmentKind.TargetScope,
+            bounds,
+            scale,
+            reference.ValueCardinality,
+            reference.ContributesValuesToTarget,
+            canBeUsedAsValueInput: isValueReplayMap
+                && reference.CanBeUsedAsValueInput
+                && reference.ContributesValuesToTarget
+                && !RenderFragmentTargetDependency.HasExternalTargetDependency(reference),
+            hasTargetEffects: isValueReplayMap ? reference.HasTargetEffects : true,
+            hasOpaqueExternalWork: raw || reference.HasOpaqueExternalWork,
+            [reference],
+            raw
+                ? new RawTargetScopeRenderFragmentPayload((RawTargetScopeDescription)description)
+                : new TargetScopeRenderFragmentPayload((TargetScopeDescription)description),
+            RenderFragmentHitTest.FromContract(hitTestContract, resourceBindings),
+            // A scope whose transform composes against the ambient is recorded over the matrix as declared and
+            // rewritten once the graph exists, so the bounds recorded here are provisional by construction.
+            hasDirectSymbolicBoundsDependency:
+                description is TargetScopeDescription { AmbientTransform.DependsOnAmbient: true });
+    }
+
+    private static Rect CalculateReferenceBounds(
+        IEnumerable<RenderFragmentReference> references)
+    {
+        Rect result = default;
+        foreach (RenderFragmentReference reference in references)
+        {
+            result = result.Union(reference.Bounds);
+        }
+
+        return result;
+    }
+
+    private static RenderValueCardinality AggregateCardinality(
+        IEnumerable<RenderFragmentReference> references)
+    {
+        int minimum = 0;
+        int? maximum = 0;
+        foreach (RenderFragmentReference reference in references)
+        {
+            minimum = checked(minimum + reference.ValueCardinality.Minimum);
+            maximum = maximum is null || reference.ValueCardinality.Maximum is null
+                ? null
+                : checked(maximum.Value + reference.ValueCardinality.Maximum.Value);
+        }
+
+        return RenderValueCardinality.Range(minimum, maximum);
+    }
+}

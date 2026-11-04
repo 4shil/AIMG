@@ -338,3 +338,343 @@ public partial class RenderTarget : IDisposable
     /// This is a synchronous CPU readback and waits for submitted rendering to complete.
     /// </remarks>
     public Bitmap SnapshotAlpha()
+    {
+        VerifyAccess();
+        PrepareForSampling(RenderTargetSamplingIntent.CpuReadback);
+        var result = Bitmap.CreateUninitialized(
+            Width,
+            Height,
+            BitmapColorType.Alpha8,
+            BitmapAlphaType.Premul,
+            BitmapColorSpace.LinearSrgb);
+        return ReadInto(result);
+    }
+
+    /// <summary>
+    /// Fills a bitmap this method owns, releasing it if the readback fails.
+    /// </summary>
+    /// <remarks>
+    /// A failed readback is a device-loss symptom retried per frame, so the bitmap is released rather than left to a
+    /// finalizer. <see cref="SnapshotInto(Bitmap)"/> does not go through here: its destination is the caller's.
+    /// </remarks>
+    private Bitmap ReadInto(Bitmap result)
+    {
+        try
+        {
+            ReadPixelsInto(result);
+        }
+        catch
+        {
+            result.Dispose();
+            throw;
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Allocates a bitmap in the exact format <see cref="Snapshot()"/> produces
+    /// (RgbaF16/Premul/LinearSrgb at the render target size). The single source of truth for that
+    /// format — callers pre-allocating a destination for <see cref="SnapshotInto(Bitmap)"/> should use
+    /// this instead of hardcoding it, so the destination cannot drift out of sync with the surface.
+    /// </summary>
+    public Bitmap CreateSnapshotBitmap() =>
+        new(Width, Height, BitmapColorType.RgbaF16, BitmapAlphaType.Premul, BitmapColorSpace.LinearSrgb);
+
+    private Bitmap CreateUninitializedSnapshotBitmap() =>
+        Bitmap.CreateUninitialized(Width, Height, BitmapColorType.RgbaF16, BitmapAlphaType.Premul, BitmapColorSpace.LinearSrgb);
+
+    /// <summary>
+    /// Reads the current surface into an existing <paramref name="destination"/> bitmap so
+    /// repeat-snapshot callers (e.g. onion-skin compositing) can reuse one scratch bitmap and avoid
+    /// Large Object Heap churn. The destination must match the render target size and be in the same
+    /// RgbaF16/Premul/LinearSrgb format produced by <see cref="Snapshot()"/>.
+    /// </summary>
+    public void SnapshotInto(Bitmap destination)
+    {
+        VerifyAccess();
+        ArgumentNullException.ThrowIfNull(destination);
+        if (destination.Width != Width || destination.Height != Height)
+        {
+            throw new ArgumentException(
+                $"Destination bitmap size ({destination.Width}x{destination.Height}) must match the render target size ({Width}x{Height}).",
+                nameof(destination));
+        }
+
+        // Keep the reusable full-color snapshot contract exact even though Skia can convert during
+        // ReadPixels; alpha-only callers use SnapshotAlpha instead.
+        if (destination.ColorType != BitmapColorType.RgbaF16
+            || destination.AlphaType != BitmapAlphaType.Premul
+            || !destination.ColorSpace.Equals(BitmapColorSpace.LinearSrgb))
+        {
+            throw new ArgumentException(
+                "Destination bitmap must be RgbaF16/Premul/LinearSrgb to match the render target surface format.",
+                nameof(destination));
+        }
+
+        PrepareForSampling(RenderTargetSamplingIntent.CpuReadback);
+        ReadPixelsInto(destination);
+    }
+
+    /// <summary>
+    /// Reads the current surface back without making the calling thread wait for the GPU.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the pixels <see cref="Snapshot()"/> would have returned when this was called, in the
+    /// same RgbaF16/Premul/LinearSrgb format.
+    /// </returns>
+    /// <remarks>
+    /// The read is queued behind the rendering submitted so far, so drawing into this target afterwards does not change
+    /// what it returns. A GPU context reports a finished read only when it is polled, so until the read completes the
+    /// dispatcher that owns this target polls it between its other work; if that dispatcher shuts down first, the task
+    /// fails with <see cref="OperationCanceledException"/>. Where Skia cannot transfer asynchronously, as for a surface
+    /// rastered on the CPU, or no dispatcher owns this target to poll on, the task has already completed when this
+    /// returns. Nothing checks the thread a target no dispatcher owns is used on, so as with <see cref="Snapshot()"/>
+    /// the caller has to be on the thread that owns its context.
+    /// </remarks>
+    public Task<Bitmap> SnapshotAsync()
+        => SnapshotAsync(drainReclaimOnCompletion: false);
+
+    internal Task<Bitmap> SnapshotAsync(bool drainReclaimOnCompletion)
+    {
+        VerifyAccess();
+        PrepareForSampling(RenderTargetSamplingIntent.AsyncCpuReadback);
+        return ReadSurfaceAsync(_surface.Value!, CreateUninitializedSnapshotBitmap(), _dispatcher, drainReclaimOnCompletion);
+    }
+
+    internal static Task<Bitmap> ReadSurfaceAsync(
+        SKSurface surface,
+        Bitmap destination,
+        Dispatcher? dispatcher,
+        bool drainReclaimOnCompletion = false)
+    {
+        var readback = new SurfaceReadback(destination);
+        try
+        {
+            surface.RequestReadPixels(
+                readback.Info,
+                new SKRectI(0, 0, destination.Width, destination.Height),
+                readback.Complete);
+            if (readback.Completion.IsCompleted)
+                return readback.Completion;
+
+            if (surface.Context is GRContext context && dispatcher is not null)
+            {
+                // Complete any previously submitted async readbacks that have already finished on the GPU
+                // before queuing the next submit, avoiding unnecessary timer polling latency during streams.
+                context.CheckAsyncWorkCompletion();
+                if (drainReclaimOnCompletion && ReferenceEquals(context, GraphicsContextFactory.SharedContext?.SkiaContext))
+                {
+                    readback.SetReclaimWatermark(GpuResourceReclaimQueue.CaptureWatermark());
+                }
+
+                // The read joined the work recorded for this surface; submitting starts the GPU on it.
+                context.Submit(synchronous: false);
+                readback.PollUntilComplete(
+                    dispatcher,
+                    context.CheckAsyncWorkCompletion,
+                    () => context.Handle == IntPtr.Zero);
+            }
+            else
+            {
+                // Without a direct context, or a dispatcher that owns this target to poll one on, a synchronous flush
+                // on the calling thread runs the finished callback instead. That thread has already flushed this
+                // surface and requested the read above, so it is the one known to own the context; the render thread
+                // need not be.
+                surface.Flush(true, true);
+                if (!readback.Completion.IsCompleted)
+                    readback.Fail(new InvalidOperationException("The render target surface read did not complete."));
+            }
+        }
+        catch (Exception ex)
+        {
+            // Until the task hands the destination out, nothing else disposes it.
+            readback.Fail(ex);
+            throw;
+        }
+
+        return readback.Completion;
+    }
+
+    private void ReadPixelsInto(Bitmap destination)
+    {
+        SKImageInfo readInfo = destination.SKBitmap.Info;
+        if (!_surface.Value!.ReadPixels(readInfo, destination.Data, destination.RowBytes, 0, 0))
+        {
+            // Readback failed; the destination still holds stale pixels. Throw rather than
+            // silently compositing them.
+            throw new InvalidOperationException(
+                "Failed to read the render target surface into the destination bitmap.");
+        }
+    }
+
+    public RenderTarget ShallowCopy()
+    {
+        _surface.AddRef();
+        _texture?.AddRef();
+        return new RenderTarget(_surface, Width, Height, _texture, KnownPixelFormat, _dispatcher)
+        {
+            _hasTransparentContents = _hasTransparentContents,
+        };
+    }
+
+    internal bool CheckAccess() => _dispatcher is null || _dispatcher.CheckAccess();
+
+    internal Bitmap SnapshotOnOwningDispatcher()
+        => _dispatcher is { } dispatcher && !dispatcher.CheckAccess()
+            ? dispatcher.Invoke(Snapshot)
+            : Snapshot();
+
+    public void VerifyAccess()
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        _dispatcher?.VerifyAccess();
+    }
+
+    public void Dispose()
+    {
+        Dispose(disposing: true);
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>
+    /// Releases the backing surface and texture. Subclasses (custom allocations / test doubles)
+    /// override this to customize disposal semantics; an override must call
+    /// <see langword="base"/>.<see cref="Dispose(bool)"/>, or the object stays finalizable and the
+    /// finalizer re-enters the override. When <paramref name="disposing"/> is <see langword="false"/>
+    /// (finalizer-driven), overrides must not throw and must not touch finalized managed state.
+    /// </summary>
+    protected virtual void Dispose(bool disposing)
+    {
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0) return;
+
+        // Skia's GPU context is thread-affine, so the surface and its shared texture have to be
+        // released on the dispatcher that allocated them — releasing from another thread corrupts
+        // the context and faults the render thread later.
+        SKSurfaceCounter<SKSurface> surface = _surface;
+        SKSurfaceCounter<ITexture2D>? texture = _texture;
+
+        if (!disposing)
+        {
+            GpuResourceRelease.DispatchFinalizer(_dispatcher, () => Release(surface, texture));
+            return;
+        }
+
+        GpuResourceRelease.Run(_dispatcher, () => Release(surface, texture));
+    }
+
+    private static void Release(SKSurfaceCounter<SKSurface> surface, SKSurfaceCounter<ITexture2D>? texture)
+    {
+        try
+        {
+            surface.Release();
+        }
+        finally
+        {
+            texture?.Release();
+        }
+    }
+
+    internal void BeginDraw()
+    {
+        VerifyAccess();
+
+        _hasTransparentContents = false;
+        _texture?.Value?.PrepareForSkiaRendering();
+    }
+
+    internal void PrepareBackendForSkiaSampling()
+    {
+        VerifyAccess();
+        _texture?.Value?.PrepareForSkiaSampling(requireCompletion: false);
+    }
+
+    internal bool HasTransparentContents
+        => _texture?.Value is ITransparentClearableTexture clearableTexture
+            ? clearableTexture.HasTransparentContents
+            : _hasTransparentContents;
+
+    internal void ClearToTransparent()
+    {
+        VerifyAccess();
+        BeginDraw();
+        _surface.Value!.Canvas.Clear(SKColors.Transparent);
+
+        // Leave the clear deferred in Skia's task graph so subsequent Skia draws coalesce it into
+        // LOAD_OP_CLEAR without an extra queue submit. Native Vulkan/Metal interop paths flush
+        // Skia automatically on texture transition (VulkanTexture2D.TransitionTo / MetalVulkanTexture2D.TransitionTo)
+        // and PrepareForSampling(BackendInterop).
+        _hasTransparentContents = true;
+
+        // HasTransparentContents prefers the backend's record when there is one, and the clear above went
+        // through Skia, which the backend cannot observe. Telling it here is what keeps a reused pooled
+        // target from being cleared a second time by the next caller that wants a blank one.
+        if (_texture?.Value is ITransparentClearableTexture clearableTexture)
+            clearableTexture.MarkContentsTransparent();
+    }
+
+    internal void PrepareForSampling(RenderTargetSamplingIntent intent)
+    {
+        VerifyAccess();
+
+        bool waitForCompletion = !intent.CanSubmitWithoutCompletion(_surface.Value!.Context);
+        ITexture2D? texture = _texture?.Value;
+
+        if (intent.RequiresBackendInterop
+            && texture is { RequiresSkiaFlushForBackendInterop: false })
+        {
+            // A backend-produced target can remain in the same recording batch. There is no Skia
+            // work to submit between consecutive native passes.
+            texture.PrepareForSampling();
+
+            if (texture is ITransparentClearableTexture { HasTransparentContents: true })
+            {
+                // A clear-only target can be exposed directly, with no following native pass to
+                // submit its initialization. Preserve the completion boundary for that exposure,
+                // then restore Vulkan ownership without consuming a second recording batch.
+                texture.PrepareForSkiaSampling(requireCompletion: true);
+                texture.PrepareForSampling();
+                ImmediateCanvas.RecordFlush(ImmediateCanvasFlushKind.PrepareForSampling);
+            }
+            return;
+        }
+
+        if (intent.RequiresBackendInterop && texture is VulkanTexture2D { OrdersSkiaWritesOnGpu: true } shared)
+        {
+            // Where Skia shares the backend's Vulkan queue, submitting its work ahead of the backend's next batch
+            // replaces the completion wait.
+            _surface.Value!.Flush(true, false);
+            ImmediateCanvas.RecordFlush(ImmediateCanvasFlushKind.PrepareForSamplingSubmit);
+            _hasTransparentContents = false;
+            shared.PrepareForSampling();
+            return;
+        }
+
+        if (!intent.RequiresBackendInterop)
+        {
+            // Submit backend writes before Skia records a dependent read. CPU readback waits here;
+            // same-context GPU sampling relies on queue order and does not stall the CPU.
+            texture?.PrepareForSkiaSampling(waitForCompletion);
+        }
+
+        // A context-wide flush is a superset of this surface's, so reclaiming deferred targets here
+        // replaces the surface flush instead of adding a second submit - but only when this sampling
+        // intent already requires CPU synchronization and flushed this surface's own context.
+        // Non-blocking intents leave the queue to the next synchronizing flush or budget cap.
+        if (!waitForCompletion || !GpuResourceReclaimQueue.FlushAndDrain(_surface.Value!.Context))
+        {
+            _surface.Value!.Flush(true, waitForCompletion);
+        }
+
+        ImmediateCanvas.RecordFlush(waitForCompletion
+            ? ImmediateCanvasFlushKind.PrepareForSampling
+            : ImmediateCanvasFlushKind.PrepareForSamplingSubmit);
+        if (intent.RequiresBackendInterop)
+        {
+            // The caller is about to touch the texture through the backend, which does not route
+            // through BeginDraw, so the transparency tracking cannot survive it.
+            _hasTransparentContents = false;
+            texture?.PrepareForSampling();
+        }
+    }
+}

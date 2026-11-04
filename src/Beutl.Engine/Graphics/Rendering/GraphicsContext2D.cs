@@ -304,3 +304,309 @@ public sealed class GraphicsContext2D(
             static (node, p) =>
             {
                 ThrowIfUnusable(p.Source, p.Fill, p.Pen, nameof(source));
+                return node.Update(p.Source, p.Frame, p.Fill, p.Pen, p.Interpretation);
+            });
+
+    public void DrawEllipse(Rect rect, Brush.Resource? fill, Pen.Resource? pen)
+        => DrawNode(
+            (Rect: rect, Fill: fill, Pen: pen),
+            static p =>
+            {
+                ThrowIfDisposed(p.Fill, p.Pen);
+                return new EllipseRenderNode(p.Rect, p.Fill, p.Pen);
+            },
+            static (node, p) =>
+            {
+                ThrowIfDisposed(p.Fill, p.Pen);
+                return node.Update(p.Rect, p.Fill, p.Pen);
+            });
+
+    public void DrawGeometry(Geometry.Resource geometry, Brush.Resource? fill, Pen.Resource? pen)
+        => DrawGeometry(geometry, fill, pen, null);
+
+    internal void DrawGeometry(Geometry.Resource geometry, Brush.Resource? fill, Pen.Resource? pen, TextPartTag? textPart)
+        => DrawNode(
+            (Geometry: geometry, Fill: fill, Pen: pen, TextPart: textPart),
+            static p =>
+            {
+                ThrowIfUnusable(p.Geometry, p.Fill, p.Pen, nameof(geometry));
+                return new GeometryRenderNode(p.Geometry, p.Fill, p.Pen, p.TextPart);
+            },
+            static (node, p) =>
+            {
+                ThrowIfUnusable(p.Geometry, p.Fill, p.Pen, nameof(geometry));
+                return node.Update(p.Geometry, p.Fill, p.Pen, p.TextPart);
+            });
+
+    public void DrawRectangle(Rect rect, Brush.Resource? fill, Pen.Resource? pen)
+        => DrawNode(
+            (Rect: rect, Fill: fill, Pen: pen),
+            static p =>
+            {
+                ThrowIfDisposed(p.Fill, p.Pen);
+                return new RectangleRenderNode(p.Rect, p.Fill, p.Pen);
+            },
+            static (node, p) =>
+            {
+                ThrowIfDisposed(p.Fill, p.Pen);
+                return node.Update(p.Rect, p.Fill, p.Pen);
+            });
+
+    public void DrawText(FormattedText text, Brush.Resource? fill, Pen.Resource? pen)
+        => DrawText(text, fill, pen, null);
+
+    internal void DrawText(FormattedText text, Brush.Resource? fill, Pen.Resource? pen, TextPartTag? textPart)
+        => DrawNode(
+            (Text: text, Fill: fill, Pen: pen, TextPart: textPart),
+            static p =>
+            {
+                ThrowIfDisposed(p.Fill, p.Pen);
+                ArgumentNullException.ThrowIfNull(p.Text, nameof(text));
+                return new TextRenderNode(p.Text, p.Fill, p.Pen, p.TextPart);
+            },
+            static (node, p) =>
+            {
+                ThrowIfDisposed(p.Fill, p.Pen);
+                ArgumentNullException.ThrowIfNull(p.Text, nameof(text));
+                return node.Update(p.Text, p.Fill, p.Pen, p.TextPart);
+            });
+
+    public void DrawDrawable(Drawable.Resource drawable)
+    {
+        bool wasFaulted = BeginRecordingOperation();
+        ArgumentNullException.ThrowIfNull(drawable);
+        ObjectDisposedException.ThrowIf(drawable.IsDisposed, drawable);
+
+        ContainerRenderNode parent = _container;
+        int operationIndex = _drawOperationindex;
+        DrawableRenderNode? next = Next<DrawableRenderNode>();
+
+        if (next == null)
+        {
+            AddAndPush(new DrawableRenderNode(drawable));
+        }
+        else
+        {
+            _hasChanges |= next.Update(drawable);
+            Push(next);
+        }
+
+        int count = _nodes.Count;
+        CompleteRecordingOperation(wasFaulted);
+        try
+        {
+            drawable.Render(this);
+        }
+        catch
+        {
+            _faulted = true;
+            TrimTrailingNodes(parent, operationIndex);
+            throw;
+        }
+        finally
+        {
+            Pop(count);
+        }
+    }
+
+    public void DrawNode(RenderNode node)
+    {
+        bool wasFaulted = BeginRecordingOperation();
+        ArgumentNullException.ThrowIfNull(node);
+        ObjectDisposedException.ThrowIf(node.IsDisposed, node);
+
+        RenderNode? next = Next();
+
+        if (next == null || !node.Equals(next))
+        {
+            Add(node);
+        }
+
+        ++_drawOperationindex;
+        CompleteRecordingOperation(wasFaulted);
+    }
+
+    public void DrawNode<TNode, TParams>(in TParams parameters, Func<TParams, TNode> createNode,
+        Func<TNode, TParams, bool> updateNode)
+        where TNode : RenderNode
+    {
+        bool wasFaulted = BeginRecordingOperation();
+        ArgumentNullException.ThrowIfNull(createNode);
+        ArgumentNullException.ThrowIfNull(updateNode);
+
+        TNode? next = Next<TNode>();
+
+        if (next == null)
+        {
+            TNode node = createNode(parameters);
+            Add(node);
+        }
+        else
+        {
+            _hasChanges |= updateNode(next, parameters);
+        }
+
+        ++_drawOperationindex;
+        CompleteRecordingOperation(wasFaulted);
+    }
+
+    public void DrawBackdrop(IBackdrop backdrop)
+        => DrawNode(
+            (Backdrop: backdrop, Bounds: new Rect(canvasSize)),
+            static p =>
+            {
+                ArgumentNullException.ThrowIfNull(p.Backdrop, nameof(backdrop));
+                return new DrawBackdropRenderNode(p.Backdrop, p.Bounds);
+            },
+            static (node, p) =>
+            {
+                ArgumentNullException.ThrowIfNull(p.Backdrop, nameof(backdrop));
+                return node.Update(p.Backdrop, p.Bounds);
+            });
+
+    public IBackdrop Snapshot()
+    {
+        bool wasFaulted = BeginRecordingOperation();
+        SnapshotBackdropRenderNode? next = Next<SnapshotBackdropRenderNode>();
+
+        if (next == null)
+        {
+            Add(next = new SnapshotBackdropRenderNode());
+        }
+
+        ++_drawOperationindex;
+        CompleteRecordingOperation(wasFaulted);
+        return next;
+    }
+
+    public void Pop(int count = -1)
+    {
+        if (count < 0)
+        {
+            while (count < 0
+                   && _nodes.TryPop(out (ContainerRenderNode, int, bool) state))
+            {
+                CloseScope(state);
+                count++;
+            }
+        }
+        else
+        {
+            while (_nodes.Count >= count
+                   && _nodes.TryPop(out (ContainerRenderNode, int, bool) state))
+            {
+                CloseScope(state);
+            }
+        }
+    }
+
+    public PushedState Push()
+        => PushNode(0, static _ => new PushRenderNode(), static (_, _) => false);
+
+    public PushedState PushLayer(Rect limit = default)
+        => PushNode(limit, static limit => new LayerRenderNode(limit), static (node, limit) => node.Update(limit));
+
+    public PushedState PushBlendMode(BlendMode blendMode)
+        => PushNode(
+            blendMode,
+            static blendMode => new BlendModeRenderNode(blendMode),
+            static (node, blendMode) => node.Update(blendMode));
+
+    public PushedState PushClip(Rect clip, ClipOperation operation = ClipOperation.Intersect)
+        => PushNode(
+            (Clip: clip, Operation: operation),
+            static p => new RectClipRenderNode(p.Clip, p.Operation),
+            static (node, p) => node.Update(p.Clip, p.Operation));
+
+    public PushedState PushClip(Geometry.Resource geometry, ClipOperation operation = ClipOperation.Intersect)
+        => PushNode(
+            (Geometry: geometry, Operation: operation),
+            static p =>
+            {
+                ThrowIfUnusable(p.Geometry, nameof(geometry));
+                return new GeometryClipRenderNode(p.Geometry, p.Operation);
+            },
+            static (node, p) =>
+            {
+                ThrowIfUnusable(p.Geometry, nameof(geometry));
+                return node.Update(p.Geometry, p.Operation);
+            });
+
+    public PushedState PushOpacity(float opacity)
+        => PushNode(
+            opacity,
+            static opacity => new OpacityRenderNode(opacity),
+            static (node, opacity) => node.Update(opacity));
+
+    public PushedState PushFilterEffect(FilterEffect.Resource effect)
+    {
+        bool wasFaulted = BeginRecordingOperation();
+        ArgumentNullException.ThrowIfNull(effect);
+        ObjectDisposedException.ThrowIf(effect.IsDisposed, effect);
+
+        PushedState result = effect.PushInto(this);
+        CompleteRecordingOperation(wasFaulted);
+        return result;
+    }
+
+    public PushedState PushOpacityMask(Brush.Resource mask, Rect bounds, bool invert = false)
+        => PushNode(
+            (Mask: mask, Bounds: bounds, Invert: invert),
+            static p =>
+            {
+                ThrowIfUnusable(p.Mask, nameof(mask));
+                return new OpacityMaskRenderNode(p.Mask, p.Bounds, p.Invert);
+            },
+            static (node, p) =>
+            {
+                ThrowIfUnusable(p.Mask, nameof(mask));
+                return node.Update(p.Mask, p.Bounds, p.Invert);
+            });
+
+    public PushedState PushTransform(Matrix matrix, TransformOperator transformOperator = TransformOperator.Prepend)
+        => PushNode(
+            (Matrix: matrix, Operator: transformOperator),
+            static p => new TransformRenderNode(p.Matrix, p.Operator),
+            static (node, p) => node.Update(p.Matrix, p.Operator));
+
+    public PushedState PushTransform(Transform.Resource transform,
+        TransformOperator transformOperator = TransformOperator.Prepend)
+        => PushNode(
+            (Transform: transform, Operator: transformOperator),
+            static p =>
+            {
+                ThrowIfUnusable(p.Transform, nameof(transform));
+                return new TransformRenderNode(p.Transform.Matrix, p.Operator);
+            },
+            static (node, p) =>
+            {
+                ThrowIfUnusable(p.Transform, nameof(transform));
+                return node.Update(p.Transform.Matrix, p.Operator);
+            });
+
+    public PushedState PushNode<TNode, TParams>(in TParams parameters, Func<TParams, TNode> createNode,
+        Func<TNode, TParams, bool> updateNode)
+        where TNode : ContainerRenderNode
+    {
+        bool wasFaulted = BeginRecordingOperation();
+        ArgumentNullException.ThrowIfNull(createNode);
+        ArgumentNullException.ThrowIfNull(updateNode);
+
+        TNode? next = Next<TNode>();
+
+        if (next == null)
+        {
+            TNode node = createNode(parameters);
+            AddAndPush(node);
+        }
+        else
+        {
+            _hasChanges |= updateNode(next, parameters);
+            Push(next);
+        }
+
+        var result = new PushedState(this, _nodes.Count);
+        CompleteRecordingOperation(wasFaulted);
+        return result;
+    }
+}

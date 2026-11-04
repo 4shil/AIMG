@@ -413,3 +413,418 @@ public sealed class RenderNodeRenderer : IDisposable
 
                 IDisposable? transform = canvas.PushTransform(
                     Matrix.CreateTranslation(-rasterBounds.X, -rasterBounds.Y));
+
+                IDisposable?[] TakeExternalResources()
+                {
+                    IDisposable? transformToDispose = transform;
+                    transform = null;
+                    ImmediateCanvas? canvasToDispose = canvas;
+                    canvas = null;
+                    RenderTargetLease? leaseToDispose = rootLease;
+                    rootLease = null;
+                    return [transformToDispose, canvasToDispose, leaseToDispose];
+                }
+
+                void FinalizeExternalResources()
+                    => DisposeExecutionResources(TakeExternalResources());
+
+                try
+                {
+                    var executor = new RenderRequestExecutor(targets, _programCaches);
+                    executor.Execute(
+                        request,
+                        canvas,
+                        () =>
+                        {
+                            IDisposable? transformToDispose = transform;
+                            transform = null;
+                            transformToDispose?.Dispose();
+                            var selectedSubset = new PixelRect(
+                                selectedDeviceBounds.X - deviceBounds.X,
+                                selectedDeviceBounds.Y - deviceBounds.Y,
+                                selectedDeviceBounds.Width,
+                                selectedDeviceBounds.Height);
+                            Bitmap complete = rootLease.Target.Snapshot();
+                            bitmap = TakeRasterizationBitmap(complete, selectedSubset);
+                        },
+                        request.ExecutionTargetBounds,
+                        FinalizeExternalResources);
+                    LastExecutionStatistics = executor.Statistics;
+                }
+                finally
+                {
+                    FinalizeExternalResources();
+                }
+            }
+            else
+            {
+                var executor = new RenderRequestExecutor(targets, _programCaches);
+                executor.CompleteEmptySelection(request);
+                LastExecutionStatistics = executor.Statistics;
+            }
+        }
+        catch (Exception ex)
+        {
+            owner?.RecordPrimaryFailure(ex);
+            cacheLifecycle?.Release();
+            bitmap?.Dispose();
+            throw;
+        }
+        finally
+        {
+            canvas?.Dispose();
+            rootLease?.Dispose();
+            request?.Dispose();
+            targets?.Dispose();
+        }
+
+        try
+        {
+            owner?.ThrowIfFailed();
+            targets?.ThrowIfCleanupFailed();
+            cacheLifecycle?.CompleteSuccessfully(
+                effectiveRequest.Purpose is RenderRequestPurpose.Frame or RenderRequestPurpose.CacheWarmup);
+
+            return new RenderNodeRasterization(selectedBounds, effectiveRequest.OutputScale, bitmap);
+        }
+        catch
+        {
+            cacheLifecycle?.Release();
+            bitmap?.Dispose();
+            throw;
+        }
+    }
+
+    private RenderNodeCacheLifecycle BeginCacheLifecycle()
+    {
+        // Calls on one renderer never overlap, so the lifecycle is free unless a request re-enters this renderer.
+        RenderNodeCacheLifecycle lifecycle = _cacheLifecycle ??= new RenderNodeCacheLifecycle();
+        if (lifecycle.IsActive)
+            lifecycle = new RenderNodeCacheLifecycle();
+
+        lifecycle.Begin(Root);
+        return lifecycle;
+    }
+
+    internal static Bitmap TakeRasterizationBitmap(Bitmap complete, PixelRect selectedSubset)
+    {
+        ArgumentNullException.ThrowIfNull(complete);
+        complete.ThrowIfDisposed();
+
+        if (selectedSubset == new PixelRect(0, 0, complete.Width, complete.Height))
+            return complete;
+
+        try
+        {
+            return complete.ExtractSubset(selectedSubset);
+        }
+        finally
+        {
+            complete.Dispose();
+        }
+    }
+
+    /// <summary>Resolves request-wide output and query metadata without executing deferred work.</summary>
+    /// <returns>The resolved measurement.</returns>
+    /// <remarks>This call performs no pixel callback, target allocation, readback, or cache publication.</remarks>
+    /// <param name="requestOptions">
+    /// A complete request, or <see langword="null"/> to use <see cref="DefaultRequest"/>.
+    /// </param>
+    /// <exception cref="ObjectDisposedException">This renderer is disposed.</exception>
+    public RenderNodeMeasurement Measure(RenderNodeRenderRequest? requestOptions = null)
+    {
+        RenderExecutionCallbackGuard.ThrowIfRendererLaunchForbidden();
+        ThrowIfDisposed();
+        RenderNodeRenderRequest effectiveRequest = ResolveRequest(requestOptions);
+        RenderRequest request = CreateRequest(
+            RenderRequestPurpose.Bounds,
+            effectiveRequest.OutputScale,
+            effectiveRequest.MaxWorkingScale,
+            effectiveRequest.TargetDomain,
+            effectiveRequest);
+        RenderRequestOwner owner = request.Options.Owner;
+        RenderNodeMeasurement measurement = default;
+        try
+        {
+            var recorder = new RenderRequestRecorder(request);
+            RecordedRenderGraph graph = recorder.Record(Root);
+            measurement = new RenderRequestCompiler().ResolveMetadata(request, graph);
+            request.CompleteMetadataOnly();
+        }
+        finally
+        {
+            request.Dispose();
+        }
+
+        owner.ThrowIfFailed();
+        return measurement;
+    }
+
+    /// <summary>Tests the root at a logical point using recorded CPU-only metadata.</summary>
+    /// <param name="point">The point in root request coordinates.</param>
+    /// <param name="requestOptions">
+    /// A complete request, or <see langword="null"/> to use <see cref="DefaultRequest"/>.
+    /// </param>
+    /// <returns><see langword="true"/> when a published fragment is hit.</returns>
+    /// <remarks>This call performs no pixel callback, target allocation, or readback.</remarks>
+    /// <exception cref="ObjectDisposedException">This renderer is disposed.</exception>
+    public bool HitTest(Point point, RenderNodeRenderRequest? requestOptions = null)
+    {
+        RenderExecutionCallbackGuard.ThrowIfRendererLaunchForbidden();
+        ThrowIfDisposed();
+        RenderNodeRenderRequest effectiveRequest = ResolveRequest(requestOptions);
+        // Both bound what the request can actually put on screen: a finite TargetDomain clips the resolved
+        // output the same way it clips rasterization, so a point outside either one names content this
+        // request cannot render.
+        bool pointIsRenderable = (effectiveRequest.RequestedRegion is not { } requested
+                                  || (requested.Width > 0
+                                      && requested.Height > 0
+                                      && requested.Contains(point)))
+                                 && (effectiveRequest.TargetDomain is not { } domain
+                                     || domain.Contains(point));
+
+        RenderRequest request = CreateRequest(
+            RenderRequestPurpose.HitTest,
+            effectiveRequest.OutputScale,
+            effectiveRequest.MaxWorkingScale,
+            effectiveRequest.TargetDomain,
+            effectiveRequest);
+        RenderRequestOwner owner = request.Options.Owner;
+        bool result = false;
+        try
+        {
+            var recorder = new RenderRequestRecorder(request);
+            RecordedRenderGraph graph = recorder.Record(Root);
+            var compiler = new RenderRequestCompiler();
+            _ = compiler.ResolveMetadata(request, graph);
+            if (pointIsRenderable)
+            {
+                var roots = RenderRequestCompiler.ResolveRoots(graph);
+                for (int index = roots.Length - 1; index >= 0; index--)
+                {
+                    if (roots[index].HitTest(point))
+                    {
+                        result = true;
+                        break;
+                    }
+                }
+            }
+
+            request.CompleteMetadataOnly();
+        }
+        finally
+        {
+            request.Dispose();
+        }
+
+        owner.ThrowIfFailed();
+        return result;
+    }
+
+    /// <summary>Releases renderer-owned plans, shader-graph images, and pooled targets.</summary>
+    /// <remarks>
+    /// Disposal is idempotent. It does not dispose the root, root cache, target factory, destinations,
+    /// or previously returned rasterizations.
+    /// </remarks>
+    public void Dispose()
+    {
+        if (IsDisposed)
+            return;
+
+        IsDisposed = true;
+        _cacheLifecycle = null;
+        _targetPool.Dispose();
+        _programCaches.Dispose();
+        _structuralPlanCache.Dispose();
+    }
+
+    private CompiledRenderRequest RecordAndCompile(
+        RenderRequestPurpose purpose,
+        float outputScale,
+        float maxWorkingScale,
+        Rect? targetDomain,
+        RenderTargetLeaseSession targets,
+        RenderNodeRenderRequest renderRequest,
+        Vector deviceGridOffset = default)
+    {
+        ArgumentNullException.ThrowIfNull(targets);
+        RenderRequest request = CreateRequest(
+            purpose,
+            outputScale,
+            maxWorkingScale,
+            targetDomain,
+            renderRequest);
+        try
+        {
+            SynchronizeProgramCacheContext(targets);
+            // Ages the graph images once per request, as the target pool behind targets ages its targets.
+            _programCaches.ShaderGraphImages?.BeginRequest();
+            var recorder = new RenderRequestRecorder(request);
+            RecordedRenderGraph graph = recorder.Record(Root);
+            bool allowPersistentLookup = renderRequest.CacheOptions.IsEnabled
+                                         && purpose is not (RenderRequestPurpose.Bounds or RenderRequestPurpose.HitTest);
+            bool allowCapturePublication = allowPersistentLookup
+                                           && purpose is RenderRequestPurpose.Frame or RenderRequestPurpose.CacheWarmup;
+            var cacheContext = new RenderCacheResolutionContext(
+                RenderCacheFormatIdentity.LinearPremultipliedRgba16Float,
+                targets.CacheDeviceContextIdentity,
+                allowPersistentLookup,
+                allowCapturePublication,
+                deviceGridOffset);
+            SkslBackendBudget shaderBudget = SkslBackendBudgetResolver.Resolve(
+                targets.ExternalTarget?.RawValue.Context?.Backend);
+            return new RenderRequestCompiler(
+                    _structuralPlanCache,
+                    cacheContext,
+                    allowPersistentLookup ? RenderNodeCacheLookup.Instance : null)
+                .Compile(request, graph, shaderBudget);
+        }
+        catch
+        {
+            request.Dispose();
+            throw;
+        }
+    }
+
+    private void SynchronizeProgramCacheContext(RenderTargetLeaseSession targets)
+    {
+        RenderCacheDeviceContextIdentity current = targets.ProgramCacheDeviceContextIdentity;
+        if (_programCacheContext is { } previous && previous != current)
+        {
+            _programCaches.EvictContext(previous.DeviceIdentity, previous.ContextIdentity);
+        }
+
+        _programCacheContext = current;
+    }
+
+    private RenderRequest CreateRequest(
+        RenderRequestPurpose purpose,
+        float outputScale,
+        float maxWorkingScale,
+        Rect? targetDomain,
+        RenderNodeRenderRequest renderRequest)
+        => new(new RenderRequestOptions(
+            renderRequest.Intent,
+            purpose,
+            targetDomain,
+            renderRequest.RequestedRegion,
+            outputScale,
+            maxWorkingScale,
+            renderRequest.CacheOptions,
+            renderRequest.FusionMode,
+            supports3DRendering: renderRequest.Supports3DRendering
+                                 ?? GraphicsContextFactory.Predict3DRenderingSupport(),
+            device3DExtentBudget: renderRequest.Device3DExtentBudget
+                                  ?? GraphicsContextFactory.Predict3DExtentBudget(),
+            suppressGizmos: renderRequest.SuppressGizmos)
+        {
+            RequireVideoAlpha = renderRequest.RequireVideoAlpha,
+        });
+
+    private RenderNodeRenderRequest ResolveRequest(RenderNodeRenderRequest? request)
+        => request is null
+            ? DefaultRequest
+            : CopyAndSanitizeRequest(request);
+
+    private static RenderNodeRenderRequest CopyAndSanitizeRequest(RenderNodeRenderRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(request.CacheOptions);
+        if (!Enum.IsDefined(request.Intent))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(request),
+                request.Intent,
+                "The render intent is not defined.");
+        }
+        if (!Enum.IsDefined(request.Purpose))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(request),
+                request.Purpose,
+                "The render request purpose is not defined.");
+        }
+
+        ValidateTargetDomain(request.TargetDomain);
+        ValidateRequestedRegion(request.RequestedRegion);
+        return request with
+        {
+            OutputScale = RenderScaleUtilities.SanitizeOutputScale(request.OutputScale),
+            MaxWorkingScale = RenderScaleUtilities.SanitizeMaxWorkingScale(request.MaxWorkingScale),
+        };
+    }
+
+    private static void ThrowIfInvalidExecutionPurpose(RenderRequestPurpose purpose)
+    {
+        if (purpose is not (RenderRequestPurpose.Frame
+            or RenderRequestPurpose.CacheWarmup
+            or RenderRequestPurpose.Auxiliary))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(purpose),
+                purpose,
+                "Render and Rasterize require Frame, CacheWarmup, or Auxiliary purpose.");
+        }
+    }
+
+    private static bool TryResolveDestinationTargetDomain(ImmediateCanvas destination, out Rect domain)
+    {
+        Matrix rootToViewport = destination.Transform.Append(
+            Matrix.CreateScale(1 / destination.Density, 1 / destination.Density));
+        if (!rootToViewport.TryInvert(out Matrix inverse))
+        {
+            domain = default;
+            return false;
+        }
+
+        Size viewportSize = destination.Density == 1f && destination.SurfaceDensity != 1f
+            ? destination.DeviceSize.ToSize(1)
+            : destination.LogicalSize;
+        domain = new Rect(default, viewportSize).TransformToAABB(inverse);
+        if (!RenderRectValidation.IsFiniteNonNegative(domain)
+            || domain.Width == 0
+            || domain.Height == 0)
+        {
+            throw new InvalidOperationException(
+                "The destination's active transform did not produce a finite non-empty root target domain.");
+        }
+
+        return true;
+    }
+
+    private static void DisposeExecutionResources(params IDisposable?[] resources)
+    {
+        foreach (IDisposable? resource in resources)
+            resource?.Dispose();
+    }
+
+    private static void ValidateTargetDomain(Rect? domain)
+    {
+        if (domain is not { } value)
+            return;
+
+        if (!RenderRectValidation.IsFiniteNonNegative(value)
+            || value.Width == 0
+            || value.Height == 0)
+        {
+            throw new ArgumentException(
+                "A target domain must be finite and non-empty.",
+                nameof(domain));
+        }
+    }
+
+    private static void ValidateRequestedRegion(Rect? region)
+    {
+        if (region is { } value && !RenderRectValidation.IsFiniteNonNegative(value))
+        {
+            throw new ArgumentException(
+                "A requested region must be finite and have non-negative dimensions.",
+                nameof(region));
+        }
+    }
+
+    private void ThrowIfDisposed()
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+    }
+}

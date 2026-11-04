@@ -311,3 +311,316 @@ public sealed partial class RenderNodeContext
     /// <returns>A non-null borrowed list of the child node's outputs remapped into this transaction.</returns>
     public IReadOnlyList<RenderFragmentHandle> RecordNode(
         RenderNode node,
+        IReadOnlyList<RenderFragmentHandle> inputs)
+        => GetTransaction().RecordNode(node, inputs, subtree: false);
+
+    internal RecordedNestedRenderTarget RecordNestedTargetAtScale(
+        RenderNode root,
+        Rect targetDomain,
+        float workingScale,
+        Rect? requestedRegion = null)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+        var binding = new NestedRenderTargetBinding();
+        RenderResource<NestedRenderTargetBinding>? bindingResource = null;
+        NodeRecordingTransaction transaction = GetTransaction();
+        try
+        {
+            bindingResource = transaction.Own(binding);
+            RenderRequestOptions nestedOptions = transaction.Request.Options.CreateNestedAtScale(
+                binding,
+                workingScale,
+                targetDomain,
+                requestedRegion ?? targetDomain);
+            RecordedNestedRenderRequest recording = transaction.RecordNestedRequest(
+                root,
+                nestedOptions);
+            return new RecordedNestedRenderTarget(recording, bindingResource, binding);
+        }
+        catch (Exception ex)
+        {
+            if (bindingResource is not null)
+            {
+                _ = transaction.RollbackResourcesAndCapture([bindingResource], ex);
+            }
+            else
+            {
+                transaction.Request.Options.Owner.RecordPrimaryFailure(ex);
+                try
+                {
+                    binding.Dispose();
+                }
+                catch (Exception cleanupFailure)
+                {
+                    transaction.Request.Options.Owner.RecordCleanupFailure(cleanupFailure);
+                }
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>Transfers a disposable resource to the current request family.</summary>
+    /// <typeparam name="T">The disposable resource type.</typeparam>
+    /// <param name="resource">The non-null resource whose ownership is transferred.</param>
+    /// <returns>A non-null declared resource handle owned by the request family.</returns>
+    /// <remarks>
+    /// Ownership transfers when this method succeeds. The family disposes the resource exactly once on rollback,
+    /// failure, or normal completion.
+    /// </remarks>
+    public RenderResource<T> Own<T>(T resource)
+        where T : class, IDisposable
+        => GetTransaction().Own(resource);
+
+    /// <summary>Registers a caller-owned resource that the current request may borrow.</summary>
+    /// <typeparam name="T">The resource type.</typeparam>
+    /// <param name="resource">The non-null caller-owned resource.</param>
+    /// <returns>A non-null declared resource handle that never transfers disposal ownership.</returns>
+    /// <remarks>
+    /// The request borrows the resource only for its active family and never disposes it. Resource registrations
+    /// do not provide persistent render-cache identity; cache eligibility follows the node's change reporting.
+    /// </remarks>
+    public RenderResource<T> Borrow<T>(T resource)
+        where T : class
+        => GetTransaction().Borrow(resource);
+
+    internal void RollbackResources(IReadOnlyList<RenderResource> resources)
+        => GetTransaction().RollbackResources(resources);
+
+    internal Exception? RollbackResourcesAndCapture(
+        IReadOnlyList<RenderResource> resources,
+        Exception primaryFailure)
+        => GetTransaction().RollbackResourcesAndCapture(resources, primaryFailure);
+
+    /// <summary>Reads the recording-time bounds and supply density already recorded for one fragment.</summary>
+    /// <param name="fragment">A non-null handle borrowed from the active transaction.</param>
+    /// <returns>The fragment's recorded bounds paired with the density at which it can supply values.</returns>
+    /// <remarks>
+    /// This is a hint, not a guarantee: it reports what recording knows so far and never forces
+    /// resolution, so a fragment whose metadata is still symbolic reports the conservative values recorded up to
+    /// this point rather than its final ones. Use it to size or order work while recording; use
+    /// <see cref="TryCalculateInputBounds"/> when the node must instead know whether concrete metadata exists at
+    /// all.
+    /// </remarks>
+    /// <summary>Gets whether any current input carries a linear scene depth channel from a 3D scene.</summary>
+    public bool HasInputDepth => TryGetInputDepthMetadata(out _);
+
+    /// <summary>Gets the depth metadata attached to the first depth-carrying input, if any.</summary>
+    public bool TryGetInputDepthMetadata(out SceneDepthMetadata metadata)
+    {
+        NodeRecordingTransaction transaction = GetTransaction();
+        for (int index = 0; index < _inputs.Length; index++)
+        {
+            if (transaction.GetReference(_inputs[index]).DepthMetadata is { } depth)
+            {
+                metadata = depth;
+                return true;
+            }
+        }
+
+        metadata = default;
+        return false;
+    }
+
+    /// <summary>Gets the depth metadata attached to <paramref name="fragment"/>, if any.</summary>
+    public bool TryGetDepthMetadata(RenderFragmentHandle fragment, out SceneDepthMetadata metadata)
+    {
+        if (GetTransaction().GetReference(fragment).DepthMetadata is { } depth)
+        {
+            metadata = depth;
+            return true;
+        }
+
+        metadata = default;
+        return false;
+    }
+
+    public RenderFragmentMetadata GetRecordedMetadataHint(RenderFragmentHandle fragment)
+    {
+        RenderFragmentReference reference = GetTransaction().GetReference(fragment);
+        return new RenderFragmentMetadata(reference.RecordedBounds, reference.RecordedEffectiveScale);
+    }
+
+    /// <summary>
+    /// Attempts to compute the finite region that a set of already-recorded fragments covers on the target.
+    /// </summary>
+    /// <param name="fragments">
+    /// A non-null list of handles borrowed from the active transaction. Unlike
+    /// <see cref="TryCalculateFiniteIsolationDomain(out Rect)"/>, which always measures the node's own inputs, this
+    /// measures whichever fragments the node names — typically ones it has just recorded itself.
+    /// </param>
+    /// <param name="extent">
+    /// When this method returns <see langword="true"/>, the union of every value-producing fragment's recorded
+    /// bounds with the resolved bounds of every target write those fragments perform; otherwise
+    /// <see cref="Rect.Empty"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when every value-producing fragment has concrete recording metadata and every target
+    /// write resolves to a finite region; <see langword="false"/> when any of them is still symbolic.
+    /// </returns>
+    /// <remarks>
+    /// A node that has recorded a sub-graph and now has to size something around it — a clip, a layer, a
+    /// backdrop read — uses this to learn whether that sub-graph's footprint is knowable at recording time. A
+    /// returned extent of zero width or height means the fragments cover nothing. A <see langword="false"/> result
+    /// is not an error: it says the footprint is only known once the enclosing target is resolved, so the node must
+    /// fall back on a target-resolved construct such as
+    /// <see cref="OwningTargetLayer(IReadOnlyList{RenderFragmentHandle})"/> instead of a finite rectangle.
+    /// </remarks>
+    public bool TryCalculateRecordedOutputExtent(
+        IReadOnlyList<RenderFragmentHandle> fragments,
+        out Rect extent)
+    {
+        ArgumentNullException.ThrowIfNull(fragments);
+        NodeRecordingTransaction transaction = GetTransaction();
+        Rect result = default;
+        foreach (RenderFragmentHandle fragment in fragments)
+        {
+            RenderFragmentReference reference = transaction.GetReference(fragment);
+            if (!TryUnionFiniteFootprint(reference, reference.ValueCardinality.Maximum != 0, ref result))
+            {
+                extent = default;
+                return false;
+            }
+        }
+
+        extent = result;
+        return true;
+    }
+
+    /// <summary>Unions the recorded bounds of every current input.</summary>
+    /// <returns>
+    /// The union of each input's recorded bounds, or <see cref="Rect.Empty"/> when the node has no inputs.
+    /// </returns>
+    /// <remarks>
+    /// This always returns a rectangle, where <see cref="TryCalculateInputBounds"/> reports failure for a
+    /// symbolic input, so the result is a best-effort hint: it describes only recorded <em>value</em> bounds and
+    /// therefore does not cover a full-target write. A node scoping its inputs by this rectangle must first ask
+    /// <see cref="HasSymbolicInputTargetWrite"/> whether such a write exists.
+    /// </remarks>
+    public Rect CalculateRecordedInputBoundsHint()
+    {
+        NodeRecordingTransaction transaction = GetTransaction();
+        Rect result = default;
+        foreach (RenderFragmentHandle input in _inputs)
+        {
+            result = result.Union(transaction.GetReference(input).RecordedBounds);
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Gets whether a recorded input writes target pixels that
+    /// <see cref="CalculateRecordedInputBoundsHint"/> does not describe.
+    /// </summary>
+    /// <returns>
+    /// <see langword="true"/> when at least one input performs a target write with no recording-time extent.
+    /// </returns>
+    /// <remarks>
+    /// This is the predicate that picks the region for
+    /// <see cref="TargetLayerScope(IReadOnlyList{RenderFragmentHandle}, TargetRegion)"/>. A node that scopes its
+    /// inputs by their recorded value bounds has to ask this first: a full-target write contributes no value
+    /// bounds, so scoping by them alone turns the whole scope empty and drops the write. Answer
+    /// <see langword="true"/> with <see cref="TargetRegion.Full"/> and <see langword="false"/> with
+    /// <see cref="TargetRegion.Region(Rect)"/> over <see cref="CalculateRecordedInputBoundsHint"/>. Passing
+    /// <see cref="TargetRegion.Full"/> unconditionally is not a safe shortcut — it makes bounds-dependent
+    /// downstream work measure against the whole target.
+    /// </remarks>
+    public bool HasSymbolicInputTargetWrite()
+    {
+        NodeRecordingTransaction transaction = GetTransaction();
+        foreach (RenderFragmentHandle input in _inputs)
+        {
+            if (transaction.GetReference(input).HasSymbolicTargetWrite)
+                return true;
+        }
+
+        return false;
+    }
+
+    internal bool HasInputTargetClear()
+    {
+        NodeRecordingTransaction transaction = GetTransaction();
+        return _inputs.Any(input => transaction.GetReference(input).ClearsTarget);
+    }
+
+    private NodeRecordingTransaction GetTransaction()
+    {
+        VerifyActive();
+        return _transaction;
+    }
+
+    private void VerifyActive() => _transaction.VerifyActive();
+
+    private static void EnsureValueInput(RenderFragmentReference reference, string parameterName)
+    {
+        if (!reference.CanBeUsedAsValueInput)
+        {
+            throw new ArgumentException(
+                "The fragment cannot be consumed as a materialized value input. Use a finite Layer explicitly.",
+                parameterName);
+        }
+    }
+
+    // Adds one fragment's recorded value bounds (when it produces values) and its resolved target write to a
+    // finite footprint; false when either is still symbolic, leaving the caller to discard the partial union.
+    private static bool TryUnionFiniteFootprint(
+        RenderFragmentReference reference,
+        bool producesValues,
+        ref Rect footprint)
+    {
+        if (producesValues)
+        {
+            if (!reference.HasConcreteRecordingMetadata)
+                return false;
+
+            footprint = footprint.Union(reference.RecordedBounds);
+        }
+
+        if (!TargetWriteMetadataResolver.TryResolveFinite(reference, out Rect? affectedBounds))
+            return false;
+
+        if (affectedBounds is { } affected)
+            footprint = footprint.Union(affected);
+        return true;
+    }
+
+    private void ValidateDescriptionResources(
+        IReadOnlyList<RenderResource> resources,
+        string parameterName)
+        => ValidateDeclaredResources(resources, static resource => resource, parameterName);
+
+    private void ValidateDescriptionResources(
+        IReadOnlyList<RenderResourceBinding> resources,
+        string parameterName)
+        => ValidateDeclaredResources(resources, static binding => binding.Resource, parameterName);
+
+    /// <remarks>Resources are declared as tokens or as slot bindings, so they are read through a selector.</remarks>
+    private void ValidateDeclaredResources<TDeclared>(
+        IReadOnlyList<TDeclared> declared,
+        Func<TDeclared, RenderResource> selectResource,
+        string parameterName)
+    {
+        NodeRecordingTransaction transaction = GetTransaction();
+        RenderRequestResourceRegistry registry = transaction.Request.Options.Owner.ResourceRegistry;
+        for (int index = 0; index < declared.Count; index++)
+        {
+            ValidateDeclaredResource(selectResource(declared[index]), registry, parameterName);
+        }
+    }
+
+    private static void ValidateDeclaredResource(
+        RenderResource resource,
+        RenderRequestResourceRegistry registry,
+        string parameterName)
+    {
+        if (!ReferenceEquals(resource.Registry, registry)
+            || resource.RegistrationState == RenderResourceRegistrationState.Released)
+        {
+            throw new ArgumentException(
+                "Every declared render resource must belong to the active request family.",
+                parameterName);
+        }
+    }
+
+}

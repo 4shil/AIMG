@@ -691,3 +691,697 @@ public class Renderer : IRenderer
                     }
 
                     bounds = bounds.Intersect(clip.Clip);
+                    break;
+                case TransformRenderNode { TransformOperator: TransformOperator.Prepend } transform:
+                    pending *= transform.Transform;
+                    hasPending = true;
+                    break;
+                case DrawableGroup.CustomTransformRenderNode group:
+                    pending *= group.Matrix;
+                    hasPending = true;
+                    break;
+            }
+        }
+
+        if (hasPending)
+        {
+            bounds = bounds.TransformToAABB(pending);
+        }
+
+        return bounds;
+    }
+
+    // The bounds of drawable as a group or decorator draws it: measured on its own and mapped out through the
+    // transforms above it. Null when no entry draws it inside itself.
+    private Rect? GetNestedBoundary(Drawable drawable, out bool unknown)
+    {
+        unknown = false;
+        if (FindMeasuredNestedNode(drawable) is not { } child) return null;
+
+        // Compose the drawable's own affine transform with enclosing group/decorator transforms before computing
+        // an axis-aligned bounding box so canceling rotations (e.g. +45° inside -45°) do not inflate the result.
+        if (child.Node.Children is [BlendModeRenderNode
+            {
+                Children: [TransformRenderNode { TransformOperator: TransformOperator.Prepend } localTransform],
+            }]
+            && !localTransform.Transform.ContainsPerspective())
+        {
+            Rect localBounds = default;
+            bool hasBounds = false;
+            foreach (RenderNode content in localTransform.Children)
+            {
+                using RenderNodeRenderer contentRenderer = CreateEntryRenderer(content);
+                RenderNodeMeasurement measurement = contentRenderer.Measure();
+                if (measurement.HasUnknownEffectBounds)
+                {
+                    unknown = true;
+                    return null;
+                }
+                if (!measurement.HasFragments) continue;
+                localBounds = hasBounds ? localBounds.Union(measurement.QueryBounds) : measurement.QueryBounds;
+                hasBounds = true;
+            }
+
+            if (hasBounds)
+            {
+                return MapOutOfDrawable(localBounds, child.Path, localTransform.Transform);
+            }
+        }
+
+        return MeasureOutOfDrawable(child.Node, child.Path, out unknown);
+    }
+
+    // FindNestedNode, after the owning entry has measured once when a group's CustomTransformRenderNode lies above:
+    // that node reads bounds recorded when its owning entry is measured or rendered.
+    private (DrawableRenderNode Node, RenderNode[] Path)? FindMeasuredNestedNode(Drawable drawable)
+    {
+        if (FindNestedNode(drawable) is not { } nested) return null;
+
+        if (Array.Exists(nested.Path, static node => node is DrawableGroup.CustomTransformRenderNode))
+        {
+            nested.Owner.GetBounds();
+        }
+
+        return (nested.Node, nested.Path);
+    }
+
+    private Rect? MeasureOutOfDrawable(DrawableRenderNode node, RenderNode[] path, out bool unknown)
+    {
+        using RenderNodeRenderer renderer = CreateEntryRenderer(node);
+        RenderNodeMeasurement measurement = renderer.Measure();
+        unknown = measurement.HasUnknownEffectBounds;
+        return unknown ? null : MapOutOfDrawable(measurement.QueryBounds, path);
+    }
+
+    // Maps a point into the space a drawable is drawn in through the transforms above it, or returns null
+    // when a clip or mask above it hides that point.
+    private static Point? MapIntoDrawable(Point point, RenderNode[] path)
+    {
+        foreach (RenderNode node in path)
+        {
+            switch (node)
+            {
+                case TransformRenderNode { TransformOperator: TransformOperator.Prepend } transform:
+                    if (!transform.Transform.TryInvert(out Matrix inverse)) return null;
+                    point = inverse.Transform(point);
+                    break;
+                case RectClipRenderNode clip
+                    when clip.Clip.Contains(point) != (clip.Operation == ClipOperation.Intersect):
+                    return null;
+                case GeometryClipRenderNode { Clip: { } geometry } clip
+                    when geometry.Resource.FillContains(point) != (clip.Operation == ClipOperation.Intersect):
+                    return null;
+                case OpacityMaskRenderNode mask when mask.HidesPoint(point):
+                    return null;
+            }
+        }
+
+        return point;
+    }
+
+    public Rect[] GetBoundaries(int zIndex) => GetBoundariesCore(zIndex, recalculate: false);
+
+    /// <summary>Gets the drawable's bounds, or null when it is absent or an effect needs to draw to determine them.</summary>
+    public Rect? GetBoundary(Drawable drawable) => GetBoundary(drawable, out _);
+
+    internal Rect? GetBoundary(Drawable drawable, out bool unknown)
+    {
+        _dispatcher.VerifyAccess();
+        // A drawable inside an active transition is drawn by the transition's presenter, so it has no entry
+        // of its own in this frame.
+        if (FindTransitionedNode(drawable) is { } transitioned)
+        {
+            return MeasureOutOfDrawable(transitioned.Node, transitioned.Path, out unknown);
+        }
+
+        bool staleEntry = false;
+        if (_nodeCache.TryGetValue(drawable, out Entry? entry))
+        {
+            if (_allCurrentEntries.Contains(entry))
+            {
+                Rect bounds = entry.GetBounds();
+                unknown = entry.HasUnknownEffectBounds;
+                return unknown ? null : bounds;
+            }
+
+            staleEntry = true;
+        }
+
+        // A group or decorator draws its children inside its own entry. This still resolves a drawable whose
+        // cached entry is stale because it moved into a group after it was last drawn on its own.
+        Rect? nested = GetNestedBoundary(drawable, out unknown);
+        if (unknown || nested.HasValue)
+        {
+            return nested;
+        }
+
+        if (staleEntry)
+        {
+            // An entry exists but is not included in the current frame (stale). Suggests a draw-lifecycle mismatch.
+            if (s_logger.IsEnabled(LogLevel.Debug))
+            {
+                s_logger.LogDebug(
+                    "GetBoundary: stale entry for {DrawableType}#{DrawableHash:X} (cached but not in current frame).",
+                    drawable.GetType().Name, RuntimeHelpers.GetHashCode(drawable));
+            }
+        }
+        // Cache miss that also occurs in normal operation (not yet drawn or already evicted).
+        else if (s_logger.IsEnabled(LogLevel.Trace))
+        {
+            s_logger.LogTrace(
+                "GetBoundary: drawable {DrawableType}#{DrawableHash:X} not in render-node cache.",
+                drawable.GetType().Name, RuntimeHelpers.GetHashCode(drawable));
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Gets the current-frame bounds of a drawable in its own space, inside the transform it is drawn under, with
+    /// the matrix that places that space in the frame.
+    /// </summary>
+    /// <returns>
+    /// <see langword="null"/> when the drawable is not in the current frame, draws nothing, does not draw its
+    /// content under a transform of its own the way <see cref="Drawable.Resource.RenderCore"/> does, or is drawn under a
+    /// perspective transform that takes part of the box past its camera plane.
+    /// </returns>
+    /// <remarks>
+    /// The bounds are what <see cref="GetBoundary"/> measures before the transform maps them, so the box they make
+    /// turns with a rotated drawable and its axis-aligned extent is that boundary. Content sized by the frame it
+    /// draws into rather than by itself, such as an effect without bounds of its own, has no such box: its boundary
+    /// is the frame however the drawable is transformed, so the drawable's layout box is returned for it instead. A
+    /// drawable an active transition or a group draws is placed through their transforms too; the transition's clips
+    /// are not applied.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">The caller does not have render-thread access.</exception>
+    internal (Rect Bounds, Matrix Transform)? GetLocalBoundary(Drawable drawable)
+        => GetLocalBoundary(drawable, allowDirectContent: false);
+
+    internal Drawable.Resource? TryGetRenderedDrawableResource(Drawable drawable)
+    {
+        _dispatcher.VerifyAccess();
+        if (_nodeCache.TryGetValue(drawable, out Entry? entry)
+            && _allCurrentEntries.Contains(entry)
+            && entry.Node.Drawable?.Resource is { IsDisposed: false } resource)
+        {
+            return resource;
+        }
+
+        if (FindTransitionedNode(drawable) is { Node.Drawable.Resource: { IsDisposed: false } transitioned })
+        {
+            return transitioned;
+        }
+
+        if (FindNestedNode(drawable) is { Node.Drawable.Resource: { IsDisposed: false } nested })
+        {
+            return nested;
+        }
+
+        return null;
+    }
+
+    internal (Rect Bounds, Matrix Transform)? GetLocalBoundary(
+        Drawable drawable,
+        bool allowDirectContent,
+        Size? precomputedLocalSize = null)
+    {
+        _dispatcher.VerifyAccess();
+        (DrawableRenderNode Node, RenderNode[] Path)? found = FindTransitionedNode(drawable);
+        if (found is null
+            && _nodeCache.TryGetValue(drawable, out Entry? entry)
+            && _allCurrentEntries.Contains(entry))
+        {
+            found = (entry.Node, []);
+        }
+
+        found ??= FindMeasuredNestedNode(drawable);
+
+        if (found is not { } drawn) return null;
+
+        IReadOnlyList<RenderNode> contents;
+        Matrix localMatrix;
+        // Drawable.Resource.RenderCore pushes the blend mode, then the transform its content is drawn under.
+        if (drawn.Node.Children is [BlendModeRenderNode
+            {
+                Children: [TransformRenderNode { TransformOperator: TransformOperator.Prepend } transform],
+            }])
+        {
+            contents = transform.Children;
+            localMatrix = transform.Transform;
+        }
+        else if (allowDirectContent && drawn.Node.Drawable?.Resource is { RecordsContentInParentSpace: true })
+        {
+            contents = drawn.Node.Children;
+            localMatrix = Matrix.Identity;
+        }
+        else
+        {
+            return null;
+        }
+
+        Rect frame = new(default, FrameSize.ToSize(1));
+        (Rect bounds, Rect shiftedBounds) = MeasureContentPair(frame.Translate(new Vector(frame.Width, frame.Height)));
+        if (!HasArea(bounds)) return null;
+
+        // Content sized by the frame answers any frame with that frame. Measured against a frame moved off its own,
+        // it gives other bounds, and its box would snap back to the frame after every scale.
+        if (shiftedBounds != bounds)
+        {
+            if (precomputedLocalSize is { } localSize)
+            {
+                bounds = new Rect(localSize);
+            }
+            else
+            {
+                if (drawn.Node.Drawable?.Resource is not { } resource) return null;
+                bounds = new Rect(resource.Measure(frame.Size));
+            }
+            if (!HasArea(bounds)) return null;
+        }
+
+        Matrix outerMatrix = Matrix.Identity;
+        foreach (RenderNode node in drawn.Path)
+        {
+            if (node is TransformRenderNode { TransformOperator: TransformOperator.Prepend } outer)
+            {
+                outerMatrix = outer.Transform * outerMatrix;
+            }
+            else if (node is DrawableGroup.CustomTransformRenderNode group)
+            {
+                outerMatrix = group.Matrix * outerMatrix;
+            }
+        }
+
+        // A perspective transform maps the corners onto the quad drawn between them only while all of them stay in
+        // front of its camera plane. A corner past it is reflected through the origin, where GetBoundary clips.
+        Matrix matrix = localMatrix * outerMatrix;
+        if (matrix.ContainsPerspective())
+        {
+            foreach (Point corner in (ReadOnlySpan<Point>)[bounds.TopLeft, bounds.TopRight, bounds.BottomRight, bounds.BottomLeft])
+            {
+                if (!(matrix.GetTransformDivisor(corner) >= Rect.DefaultNearPlane)) return null;
+            }
+        }
+
+        return (bounds, matrix);
+
+        // Reuse one RenderNodeRenderer per child across both domains instead of creating and disposing two.
+        (Rect Bounds, Rect ShiftedBounds) MeasureContentPair(Rect shiftedDomain)
+        {
+            Rect measured = default;
+            Rect shifted = default;
+            foreach (RenderNode content in contents)
+            {
+                using RenderNodeRenderer renderer = CreateEntryRenderer(content, targetDomain: null);
+                measured = measured.Union(renderer.Measure().QueryBounds);
+                shifted = shifted.Union(renderer.Measure(renderer.DefaultRequest with { TargetDomain = shiftedDomain }).QueryBounds);
+            }
+
+            return (measured, shifted);
+        }
+
+        static bool HasArea(Rect rect)
+            => RenderRectValidation.IsFiniteNonNegative(rect) && rect.Width > 0 && rect.Height > 0;
+    }
+
+    /// <summary>Recalculates and caches current-frame bounds for drawables at the specified z-index.</summary>
+    /// <remarks>This method must be called on the render thread.</remarks>
+    /// <exception cref="InvalidOperationException">The caller does not have render-thread access.</exception>
+    public Rect[] RecalculateBoundaries(int zIndex) => GetBoundariesCore(zIndex, recalculate: true);
+
+    private Rect[] GetBoundariesCore(int zIndex, bool recalculate)
+    {
+        _dispatcher.VerifyAccess();
+        return [.. _allCurrentEntries
+            .Where(e => e.Node.Drawable?.Resource.RequireOriginal().ZIndex.Value == zIndex)
+            .Select(e => recalculate ? e.RecalculateBounds() : e.GetBounds())];
+    }
+
+    public DrawableRenderNode? FindRenderNode(Drawable drawable)
+    {
+        _dispatcher.VerifyAccess();
+        if (_nodeCache.TryGetValue(drawable, out Entry? entry))
+        {
+            return entry.Node;
+        }
+
+        foreach (var item in _nodeCache)
+        {
+            if (item.Value.Node is not ContainerRenderNode container) continue;
+
+            var result = FindChildRenderNode(container, drawable);
+            if (result != null)
+                return result;
+        }
+
+        return null;
+    }
+
+    private static DrawableRenderNode? FindChildRenderNode(ContainerRenderNode container, Drawable drawable)
+    {
+        foreach (var child in container.Children)
+        {
+            // A drawable node is a container too, so it is compared before the nodes it holds are searched.
+            if (child is DrawableRenderNode childDrawable &&
+                childDrawable.Drawable?.Resource.GetOriginal() == drawable)
+            {
+                return childDrawable;
+            }
+
+            if (child is ContainerRenderNode childContainer)
+            {
+                var result = FindChildRenderNode(childContainer, drawable);
+                if (result != null)
+                    return result;
+            }
+        }
+
+        return null;
+    }
+
+    public Bitmap Snapshot()
+    {
+        _dispatcher.VerifyAccess();
+        return _surface.Snapshot();
+    }
+
+    // A cached 3D preview may contain a handle even after its selection changed. Replay 3D frames
+    // without gizmos, preserving both the editor surface and preview allocation-failure behavior.
+    internal Bitmap? SnapshotWithoutGizmos()
+    {
+        _dispatcher.VerifyAccess();
+        if (!_frameContainsScene3D && !_allCurrentEntries.Any(entry => ContainsScene3DNode(entry.Node)))
+            return null;
+
+        _completeTarget.UpdateRoots(_allCurrentEntries.Select(static entry => (RenderNode)entry.Node));
+        using var raster = _frameRenderer.Rasterize(_frameRenderer.DefaultRequest with
+        {
+            SuppressGizmos = true,
+            // Editor output caches may contain handles; do not read or replace them for this replay.
+            CacheOptions = RenderCacheOptions.Disabled,
+            ManageCacheLifecycle = false,
+            Purpose = RenderRequestPurpose.Auxiliary,
+            RequestedRegion = new Rect(default, FrameSize.ToSize(1)),
+        });
+        return raster.Bitmap!.Clone();
+
+        static bool ContainsScene3DNode(RenderNode node)
+        {
+            // Also support render nodes supplied directly, outside composition reconciliation.
+            if (node is Graphics3D.Scene3DRenderNode)
+                return true;
+
+            foreach (RenderNode child in node.ChildNodes)
+                if (ContainsScene3DNode(child))
+                    return true;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Reads the current surface into an existing <paramref name="destination"/> bitmap, reusing it
+    /// instead of allocating a fresh snapshot. See <see cref="RenderTarget.SnapshotInto(Bitmap)"/>.
+    /// </summary>
+    public void SnapshotInto(Bitmap destination)
+    {
+        _dispatcher.VerifyAccess();
+        _surface.SnapshotInto(destination);
+    }
+
+    /// <summary>
+    /// Reads the current surface back without waiting for the GPU. See <see cref="RenderTarget.SnapshotAsync()"/>.
+    /// </summary>
+    public Task<Bitmap> SnapshotAsync()
+    {
+        _dispatcher.VerifyAccess();
+        return _surface.SnapshotAsync();
+    }
+
+    // As SnapshotAsync(), and with drainReclaimOnCompletion the render targets that drawing the frame deferred are
+    // released as soon as the read completes. A caller that reads frame after frame wants that, so that they do not
+    // pile up until the queue's next full flush.
+    internal Task<Bitmap> SnapshotAsync(bool drainReclaimOnCompletion)
+    {
+        _dispatcher.VerifyAccess();
+        return _surface.SnapshotAsync(drainReclaimOnCompletion);
+    }
+
+    /// <summary>
+    /// Reads the rendered frame back at <see cref="FrameSize"/>, performing supersample downscaling and optional
+    /// linear-F16 to SDR <see cref="BitmapColorType.Bgra8888"/> conversion with dithering on the GPU prior to
+    /// async readback whenever backed by a GPU context.
+    /// </summary>
+    internal Task<Bitmap> SnapshotExportFrameAsync(BitmapColorSpace? sdrTargetColorSpace)
+    {
+        _dispatcher.VerifyAccess();
+        bool needsDownscale = DeviceSize != FrameSize;
+        if (!needsDownscale && sdrTargetColorSpace is null)
+            return _surface.SnapshotAsync(drainReclaimOnCompletion: true);
+
+        if (_surface.RawValue.Context is GRContext grContext)
+        {
+            SKSurface? exportSurface = GetOrCreateExportOutputSurface(grContext, sdrTargetColorSpace);
+            if (exportSurface is not null)
+            {
+                _surface.PrepareBackendForSkiaSampling();
+                using SKImage? srcImage = _surface.Value.Snapshot();
+                if (srcImage is not null)
+                {
+                    SKSamplingOptions sampling = needsDownscale
+                        ? SupersampleDownscaler.SamplingFor(OutputScale)
+                        : SKSamplingOptions.Default;
+                    using var paint = new SKPaint
+                    {
+                        BlendMode = SKBlendMode.Src,
+                        IsDither = sdrTargetColorSpace is not null,
+                    };
+                    exportSurface.Canvas.DrawImage(
+                        srcImage,
+                        new SKRect(0, 0, FrameSize.Width, FrameSize.Height),
+                        sampling,
+                        paint);
+
+                    Bitmap destination = sdrTargetColorSpace is not null
+                        ? Bitmap.CreateUninitialized(
+                            FrameSize.Width,
+                            FrameSize.Height,
+                            BitmapColorType.Bgra8888,
+                            BitmapAlphaType.Premul,
+                            sdrTargetColorSpace)
+                        : Bitmap.CreateUninitialized(
+                            FrameSize.Width,
+                            FrameSize.Height,
+                            BitmapColorType.RgbaF16,
+                            BitmapAlphaType.Premul,
+                            BitmapColorSpace.LinearSrgb);
+
+                    return RenderTarget.ReadSurfaceAsync(
+                        exportSurface,
+                        destination,
+                        _dispatcher,
+                        drainReclaimOnCompletion: true);
+                }
+            }
+        }
+
+        // CPU fallback (or GPU surface allocation failure): downscale / convert off-GPU.
+        Task<Bitmap> rawTask = _surface.SnapshotAsync(drainReclaimOnCompletion: true);
+        return FinalizeExportFrameOnCpuAsync(rawTask, FrameSize, OutputScale, sdrTargetColorSpace);
+    }
+
+    private SKSurface? GetOrCreateExportOutputSurface(GRContext grContext, BitmapColorSpace? sdrTargetColorSpace)
+    {
+        if (_exportOutputSurface is not null && Equals(_exportOutputColorSpace, sdrTargetColorSpace))
+            return _exportOutputSurface;
+
+        _exportOutputSurface?.Dispose();
+        _exportOutputSurface = null;
+        _exportOutputColorSpace = null;
+
+        SKImageInfo info = sdrTargetColorSpace is not null
+            ? new SKImageInfo(
+                FrameSize.Width,
+                FrameSize.Height,
+                SKColorType.Bgra8888,
+                SKAlphaType.Premul,
+                sdrTargetColorSpace.SKColorSpace)
+            : new SKImageInfo(
+                FrameSize.Width,
+                FrameSize.Height,
+                SKColorType.RgbaF16,
+                SKAlphaType.Premul,
+                SKColorSpace.CreateSrgbLinear());
+
+        _exportOutputSurface = SKSurface.Create(grContext, budgeted: false, info);
+        if (_exportOutputSurface is not null)
+        {
+            GpuResourceRelease.FreedByOwner(_exportOutputSurface);
+            _exportOutputColorSpace = sdrTargetColorSpace;
+        }
+        return _exportOutputSurface;
+    }
+
+    private static async Task<Bitmap> FinalizeExportFrameOnCpuAsync(
+        Task<Bitmap> rawTask,
+        PixelSize frameSize,
+        float outputScale,
+        BitmapColorSpace? sdrTargetColorSpace)
+    {
+        Bitmap snapshot = await rawTask.ConfigureAwait(false);
+        Bitmap current = snapshot;
+        try
+        {
+            Bitmap downscaled = SupersampleDownscaler.ToFrameSize(current, frameSize, outputScale);
+            if (!ReferenceEquals(downscaled, current))
+            {
+                current.Dispose();
+                current = downscaled;
+            }
+
+            if (sdrTargetColorSpace is not null)
+            {
+                Bitmap converted = current.Convert(BitmapColorType.Bgra8888, BitmapAlphaType.Premul, sdrTargetColorSpace);
+                current.Dispose();
+                current = converted;
+            }
+
+            return current;
+        }
+        catch
+        {
+            current.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Allocates a bitmap in the format <see cref="Snapshot()"/> produces, suitable as a reusable
+    /// destination for <see cref="SnapshotInto(Bitmap)"/>. See <see cref="RenderTarget.CreateSnapshotBitmap()"/>.
+    /// </summary>
+    public Bitmap CreateSnapshotBitmap() => _surface.CreateSnapshotBitmap();
+
+    /// <summary>
+    /// Releases reusable intermediate render targets retained by this renderer.
+    /// </summary>
+    /// <returns>The number of pooled target bytes released.</returns>
+    /// <remarks>
+    /// Call this between frames on long-running delivery renders to bound backend memory. The current
+    /// output surface and compiled render plans remain intact, so the next frame only recreates the
+    /// intermediate targets it needs.
+    /// </remarks>
+    public long ReleaseRetainedRenderTargets()
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        return GpuResourceRelease.RunRequired(_dispatcher, ReleaseRetainedRenderTargetsCore);
+    }
+
+    private long ReleaseRetainedRenderTargetsCore()
+    {
+        _dispatcher.VerifyAccess();
+        // Flush and drain deferred GPU lease returns first so targets deferred across async-readback
+        // frames return to their pools before eviction rather than repopulating the pool afterwards.
+        if (GraphicsContextFactory.SharedContext is { } syncContext)
+        {
+            syncContext.SkiaContext.Flush(submit: true, synchronous: true);
+            GpuResourceReclaimQueue.DrainAfterContextSync();
+        }
+
+        long released = _frameRenderer.ReleaseRetainedTargets();
+        foreach (KeyValuePair<Drawable, Entry> pair in _nodeCache)
+        {
+            released = checked(released + pair.Value.Renderer.ReleaseRetainedTargets());
+        }
+
+        if (released > 0 && GraphicsContextFactory.SharedContext is { } context)
+        {
+            // Pool slots wrap textures Beutl owns. Finish queued work before destroying them.
+            // The released byte count says nothing about the scratch resources in Skia's shared
+            // cache, so let Skia manage that cache within its own budget.
+            context.SkiaContext.Flush(submit: true, synchronous: true);
+            GpuResourceReclaimQueue.DrainAfterContextSync();
+        }
+
+        return released;
+    }
+
+    /// <summary>Clears this renderer's owned caches. Shared compiled programs remain available to other renderers.</summary>
+    public void ClearAllCaches()
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        GpuResourceRelease.RunRequired(_dispatcher, ClearAllCachesCore);
+    }
+
+    private void SetCacheOptionsCore(RenderCacheOptions value)
+    {
+        ResetAllCachesCore(value, updateCacheOptions: true);
+    }
+
+    private void ClearAllCachesCore()
+    {
+        ResetAllCachesCore(_cacheOptions, updateCacheOptions: false);
+    }
+
+    private void ResetAllCachesCore(RenderCacheOptions cacheOptions, bool updateCacheOptions)
+    {
+        _dispatcher.VerifyAccess();
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        _completeTarget.UpdateRoots([]);
+        RenderNodeRenderer replacement = CreateEntryRenderer(
+            _completeTarget,
+            RenderRequestPurpose.Frame,
+            cacheOptions);
+        RenderNodeRenderer previous = _frameRenderer;
+        _frameRenderer = replacement;
+        if (updateCacheOptions)
+            _cacheOptions = cacheOptions;
+        previous.Dispose();
+        ClearEntryCachesCore();
+    }
+
+    private void ClearEntryCachesCore()
+    {
+        VerifyCleanupAccess(_dispatcher);
+        var entries = _nodeCache.ToArray();
+        _nodeCache.Clear();
+        _allCurrentEntries.Clear();
+        DisposeEntries(entries);
+    }
+
+    private void DisposeAllEntriesCore()
+    {
+        VerifyCleanupAccess(_dispatcher);
+        var entries = _nodeCache.ToArray();
+        _nodeCache.Clear();
+        DisposeEntries(entries);
+    }
+
+    private static void DisposeEntries(KeyValuePair<Drawable, Entry>[] entries)
+    {
+        foreach (var item in entries)
+        {
+            item.Value.Dispose();
+        }
+    }
+
+    private void DispatchFinalizerRenderResourceCleanup()
+    {
+        GpuResourceRelease.DispatchFinalizer(_dispatcher, () =>
+        {
+            try
+            {
+                DisposeRenderResourcesCore();
+            }
+            catch (Exception ex)
+            {
+                s_logger.LogDebug(
+                    ex,
+                    "Renderer finalizer: render resource cleanup threw during last-resort disposal");
+            }
+        });
+    }
+
+    public static ImmediateCanvas GetInternalCanvas(Renderer renderer)
+    {
+        return renderer._immediateCanvas;
+    }
+}

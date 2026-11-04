@@ -294,3 +294,300 @@ public sealed partial class RenderNodeContext
     private static bool ContainsDrawableBrush(Brush.Resource? brush)
     {
         // A presenter chain is normally absent and never long, so the cycle guard is built only once one
+        // is actually being walked - this runs once per fill and once per pen on every recording.
+        HashSet<Brush.Resource>? visited = null;
+        while (brush is BrushPresenter.Resource presenter)
+        {
+            visited ??= new HashSet<Brush.Resource>(ReferenceEqualityComparer.Instance);
+            if (!visited.Add(brush))
+                return true;
+
+            brush = presenter.Target;
+        }
+
+        return brush is DrawableBrush.Resource;
+    }
+
+    /// <summary>Records an opaque value source whose callback runs only during execution.</summary>
+    /// <param name="description">
+    /// A non-null caller-owned source-topology description whose declared resources belong to this request family.
+    /// </param>
+    /// <returns>A new transaction-scoped source fragment. The result is not published automatically.</returns>
+    public RenderFragmentHandle OpaqueSource(OpaqueRenderDescription description)
+        => OpaqueSource(description, null);
+
+    private RenderFragmentHandle OpaqueSource(OpaqueRenderDescription description, TextPartTag? textPart)
+    {
+        ArgumentNullException.ThrowIfNull(description);
+        description.ThrowIfIncompatible(OpaqueRenderTopology.Source, nameof(description));
+        IReadOnlyList<RenderInputReadback> inputReadbacks = description.ResolveInputReadbacks(
+            inputCount: 0,
+            parameterName: nameof(description));
+        ValidateDescriptionResources(description.Resources, nameof(description));
+
+        Rect bounds = description.Bounds.TransformBounds([]);
+        EffectiveScale scale = description.Scale.Resolve([], bounds, OutputScale, MaxWorkingScale);
+        return GetTransaction().CreateFragment(
+            RenderFragmentKind.OpaqueSource,
+            bounds,
+            scale,
+            description.ValueCardinality,
+            contributesValuesToTarget: true,
+            canBeUsedAsValueInput: true,
+            hasTargetEffects: false,
+            hasOpaqueExternalWork: !description.HasDirectReplayMaterializationContract,
+            inputs: [],
+            new OpaqueRenderFragmentPayload(OpaqueRenderTopology.Source, description, inputReadbacks, textPart),
+            RenderFragmentHitTest.FromContract(description.HitTest, description.Resources));
+    }
+
+    /// <summary>Records an opaque one-input value transformation.</summary>
+    /// <param name="input">A non-null value-eligible fragment borrowed from the active transaction.</param>
+    /// <param name="description">
+    /// A non-null caller-owned map-topology description whose declared resources belong to this request family.
+    /// </param>
+    /// <returns>A new transaction-scoped opaque fragment. The result is not published automatically.</returns>
+    public RenderFragmentHandle OpaqueMap(
+        RenderFragmentHandle input,
+        OpaqueRenderDescription description)
+    {
+        ArgumentNullException.ThrowIfNull(description);
+        NodeRecordingTransaction transaction = GetTransaction();
+        RenderFragmentReference reference = transaction.GetReference(input);
+        EnsureValueInput(reference, nameof(input));
+        description.ThrowIfIncompatible(OpaqueRenderTopology.Map, nameof(description));
+        IReadOnlyList<RenderInputReadback> inputReadbacks = description.ResolveInputReadbacks(
+            inputCount: 1,
+            parameterName: nameof(description));
+        ValidateDescriptionResources(description.Resources, nameof(description));
+
+        Rect bounds = description.Bounds.TransformBounds([reference.Bounds]);
+        EffectiveScale scale = description.Scale.Resolve(
+            [reference.EffectiveScale],
+            bounds,
+            OutputScale,
+            MaxWorkingScale);
+        RenderValueCardinality cardinality = description.ValueCardinality.Equals(RenderValueCardinality.Single)
+            ? reference.ValueCardinality
+            : RenderValueCardinality.Range(0, reference.ValueCardinality.Maximum);
+        return transaction.CreateFragment(
+            RenderFragmentKind.OpaqueMap,
+            bounds,
+            scale,
+            cardinality,
+            reference.ContributesValuesToTarget,
+            canBeUsedAsValueInput: true,
+            hasTargetEffects: reference.HasTargetEffects,
+            hasOpaqueExternalWork: true,
+            [reference],
+            new OpaqueRenderFragmentPayload(OpaqueRenderTopology.Map, description, inputReadbacks),
+            RenderFragmentHitTest.FromContract(description.HitTest, description.Resources));
+    }
+
+    /// <summary>Records an opaque many-input combination.</summary>
+    /// <param name="inputs">
+    /// A non-null ordered list of non-null value-eligible fragments borrowed from the active transaction.
+    /// </param>
+    /// <param name="description">
+    /// A non-null caller-owned combine-topology description whose declared resources belong to this request family.
+    /// </param>
+    /// <returns>A new transaction-scoped opaque fragment. The result is not published automatically.</returns>
+    public RenderFragmentHandle OpaqueCombine(
+        IReadOnlyList<RenderFragmentHandle> inputs,
+        OpaqueRenderDescription description)
+        => RecordOpaqueMany(inputs, description, OpaqueRenderTopology.Combine);
+
+    /// <summary>Records an opaque many-input fragment that may expand value cardinality.</summary>
+    /// <param name="inputs">
+    /// A non-null ordered list of non-null value-eligible fragments borrowed from the active transaction.
+    /// </param>
+    /// <param name="description">
+    /// A non-null caller-owned expand-topology description whose declared resources belong to this request family.
+    /// </param>
+    /// <returns>A new transaction-scoped opaque fragment. The result is not published automatically.</returns>
+    public RenderFragmentHandle OpaqueExpand(
+        IReadOnlyList<RenderFragmentHandle> inputs,
+        OpaqueRenderDescription description)
+        => RecordOpaqueMany(inputs, description, OpaqueRenderTopology.Expand);
+
+    internal RenderFragmentHandle FilterEffectSegment(
+        IReadOnlyList<RenderFragmentHandle> inputs,
+        RenderResource<FilterEffectContext> effectContext,
+        Rect outputBounds,
+        bool requiresOwningTargetDomain,
+        IReadOnlyList<IFEItem> boundsItems,
+        FilterEffectWorkingScalePolicy? workingScalePolicy)
+    {
+        ArgumentNullException.ThrowIfNull(effectContext);
+        NodeRecordingTransaction transaction = GetTransaction();
+        ImmutableArray<RenderFragmentReference> references =
+            transaction.GetReferences(inputs, nameof(inputs));
+        foreach (RenderFragmentReference reference in references)
+            EnsureValueInput(reference, nameof(inputs));
+        ValidateDescriptionResources([effectContext], nameof(effectContext));
+
+        RenderRectValidation.ThrowIfInvalidInput(outputBounds, nameof(effectContext));
+        Rect[] bufferBounds = FilterEffectWorkingScalePolicy.CalculateEffectItemBufferBounds(
+            references.SelectToArray(static item => item.Bounds),
+            boundsItems,
+            outputBounds);
+        EffectiveScale scale;
+        if (workingScalePolicy is { } policy)
+        {
+            scale = policy.Resolve(
+                references.SelectToArray(static item => item.EffectiveScale),
+                references.SelectToArray(static item => item.Bounds),
+                bufferBounds,
+                OutputScale,
+                MaxWorkingScale);
+        }
+        else
+        {
+            scale = FilterEffectWorkingScalePolicy.ResolveMaterialized(
+                references.SelectToArray(static item => item.EffectiveScale),
+                bufferBounds,
+                OutputScale,
+                MaxWorkingScale);
+        }
+
+        RenderValueCardinality cardinality = ResolveFilterEffectSegmentCardinality(
+            references,
+            boundsItems,
+            outputBounds,
+            requiresOwningTargetDomain);
+
+        return transaction.CreateFragment(
+            RenderFragmentKind.FilterEffectSegment,
+            outputBounds,
+            scale,
+            cardinality,
+            references.Any(static item => item.ContributesValuesToTarget),
+            canBeUsedAsValueInput: true,
+            references.Any(static item => item.HasTargetEffects),
+            hasOpaqueExternalWork: true,
+            references,
+            new FilterEffectSegmentRenderFragmentPayload(
+                effectContext,
+                [.. boundsItems],
+                workingScalePolicy,
+                references.Length),
+            RenderFragmentHitTest.Bounds,
+            requiresOwningTargetDomain
+                ? RenderFragmentBoundsRequirement.OwningTargetDomain
+                : RenderFragmentBoundsRequirement.Finite);
+    }
+
+    /// <summary>Records a declared render target as an existing materialized value without copying it.</summary>
+    /// <param name="description">
+    /// The non-null immutable target, bounds, concrete density, and hit-test contract. The target resource must
+    /// belong to this request family; its resource registration determines disposal ownership.
+    /// </param>
+    /// <returns>A new transaction-scoped materialized input. The result is not published automatically.</returns>
+    public RenderFragmentHandle MaterializedInput(MaterializedInputDescription description)
+    {
+        ArgumentNullException.ThrowIfNull(description);
+        ValidateDescriptionResources([description.Target], nameof(description));
+        ValidateDescriptionResources(description.Resources, nameof(description));
+        return GetTransaction().CreateFragment(
+            RenderFragmentKind.MaterializedInput,
+            description.Placement.LogicalBounds,
+            description.Placement.Scale,
+            RenderValueCardinality.Single,
+            contributesValuesToTarget: true,
+            canBeUsedAsValueInput: true,
+            hasTargetEffects: false,
+            hasOpaqueExternalWork: false,
+            inputs: [],
+            new MaterializedInputRenderFragmentPayload(description),
+            RenderFragmentHitTest.FromContract(description.HitTest, description.Resources));
+    }
+
+    private RenderFragmentHandle RecordOpaqueMany(
+        IReadOnlyList<RenderFragmentHandle> inputs,
+        OpaqueRenderDescription description,
+        OpaqueRenderTopology topology)
+    {
+        ArgumentNullException.ThrowIfNull(description);
+        NodeRecordingTransaction transaction = GetTransaction();
+        ImmutableArray<RenderFragmentReference> references =
+            transaction.GetReferences(inputs, nameof(inputs));
+        foreach (RenderFragmentReference reference in references)
+            EnsureValueInput(reference, nameof(inputs));
+
+        description.ThrowIfIncompatible(topology, nameof(description));
+        IReadOnlyList<RenderInputReadback> inputReadbacks = description.ResolveInputReadbacks(
+            references.Length,
+            nameof(description));
+        ValidateDescriptionResources(description.Resources, nameof(description));
+        Rect bounds = description.Bounds.TransformBounds(
+            references.SelectToArray(static item => item.Bounds));
+        EffectiveScale scale = description.Scale.Resolve(
+            references.SelectToArray(static item => item.EffectiveScale),
+            bounds,
+            OutputScale,
+            MaxWorkingScale);
+        return transaction.CreateFragment(
+            topology == OpaqueRenderTopology.Combine
+                ? RenderFragmentKind.OpaqueCombine
+                : RenderFragmentKind.OpaqueExpand,
+            bounds,
+            scale,
+            description.ValueCardinality,
+            references.Any(static item => item.ContributesValuesToTarget),
+            canBeUsedAsValueInput: true,
+            hasTargetEffects: references.Any(static item => item.HasTargetEffects),
+            hasOpaqueExternalWork: true,
+            references,
+            new OpaqueRenderFragmentPayload(topology, description, inputReadbacks),
+            RenderFragmentHitTest.FromContract(description.HitTest, description.Resources));
+    }
+
+    private static RenderValueCardinality ResolveFilterEffectSegmentCardinality(
+        IReadOnlyList<RenderFragmentReference> inputs,
+        IReadOnlyList<IFEItem> items,
+        Rect outputBounds,
+        bool requiresOwningTargetDomain)
+    {
+        if (items.Count == 0 || items.Any(static item => item is not IFEItem_Skia))
+            return RenderValueCardinality.Dynamic;
+
+        RenderValueCardinality inputCardinality = AggregateCardinality(inputs);
+        if (inputCardinality.Equals(RenderValueCardinality.Single))
+        {
+            bool outputMayBeEmpty = requiresOwningTargetDomain
+                                    || outputBounds.Width == 0
+                                    || outputBounds.Height == 0
+                                    || items.Any(static item => item is IFEItem_DeferredBounds);
+            return outputMayBeEmpty
+                ? RenderValueCardinality.ZeroOrOne
+                : RenderValueCardinality.Single;
+        }
+
+        return inputCardinality.Equals(RenderValueCardinality.ZeroOrOne)
+            ? RenderValueCardinality.ZeroOrOne
+            : RenderValueCardinality.Dynamic;
+    }
+
+    private sealed class PlainPaintedSource<TState>(
+        TState state,
+        PaintedSourceDraw<TState> draw,
+        Brush.Resource? fill,
+        Pen.Resource? pen,
+        IReadOnlyList<RenderResource> declaredResources)
+    {
+        public void Execute(OpaqueRenderSession session)
+        {
+            using OpaqueRenderOutput output = session.CreateOutput(session.OutputPlacement.LogicalBounds);
+            output.Canvas.Use(canvas => Draw(session.Token, canvas));
+            session.Publish(output);
+        }
+
+        public void ExecuteDirect(EngineDirectRenderSession session)
+            => Draw(session.Token, session.Canvas);
+
+        private void Draw(RenderExecutionSessionToken token, ImmediateCanvas canvas)
+            => token.UseResources(
+                declaredResources,
+                () => draw(canvas, fill, pen, state));
+    }
+}
