@@ -362,3 +362,368 @@ public class CustomFilterEffectContext
     /// An unmaterialized or unbounded <paramref name="source"/> is a legitimate skip and returns an
     /// empty target for either intent. If the replacement allocation itself fails,
     /// <see cref="RenderIntent.Preview"/> logs the failure and returns an empty target so the caller
+    /// can keep the source, while <see cref="RenderIntent.Delivery"/> throws.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">
+    /// The replacement allocation failed during a <see cref="RenderIntent.Delivery"/> render.
+    /// </exception>
+    public EffectTarget CreateTargetLike(EffectTarget source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (!source.IsMaterialized)
+            return new EffectTarget();
+
+        EffectTarget? replacement = AllocateReplacement(source);
+        if (replacement != null)
+        {
+            return replacement;
+        }
+
+        EffectTargetAllocation.FailDeliveryOrDrop(
+            Intent,
+            RenderTargetLeaseSession,
+            $"Custom-effect replacement target allocation failed ({source.Placement.DeviceBounds.Width}x{source.Placement.DeviceBounds.Height} px, "
+            + $"target density {source.Placement.Scale.Value}, bounds {source.Bounds}); "
+            + "the delivery render fails instead of shipping an unprocessed frame.");
+        s_logger.LogWarning(
+            "Custom-effect replacement target allocation failed ({Width}x{Height} px, target density {TargetDensity}, bounds {Bounds}); returning an empty target so the preview can keep the source pixels.",
+            source.Placement.DeviceBounds.Width,
+            source.Placement.DeviceBounds.Height,
+            source.Placement.Scale.Value,
+            source.Bounds);
+        return new EffectTarget();
+    }
+
+    /// <remarks>
+    /// A declined allocation leaves the caller holding the unfiltered source, and the request is told it
+    /// dropped content. Without that, an executor can publish the unfiltered frame into a persistent
+    /// render-node cache or a backdrop snapshot, and a later hit keeps bypassing the effect long after the
+    /// factory recovered. This reaches only a preview: a lease session declines by throwing under
+    /// <see cref="RenderIntent.Delivery"/>, so a delivery render fails before it gets here.
+    /// </remarks>
+    internal EffectTarget CreateNativeTargetLike(EffectTarget source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (RenderTargetLeaseSession is null)
+            return CreateTargetLike(source);
+        if (!source.IsMaterialized)
+            return new EffectTarget();
+
+        // Every consumer of this target is a full-frame shader pass: its load op either clears the
+        // attachment or the shader provably writes every pixel, so the pool's own clear - and the two
+        // layout transitions around it - would be undone before anything read them.
+        EffectTarget? replacement = AllocateReplacement(source, native: true);
+        if (replacement != null)
+            return replacement;
+
+        s_logger.LogWarning(
+            "Native custom-effect replacement target allocation failed ({Width}x{Height} px, target density {TargetDensity}, bounds {Bounds}); returning an empty target so the preview can keep the source pixels.",
+            source.Placement.DeviceBounds.Width,
+            source.Placement.DeviceBounds.Height,
+            source.Placement.Scale.Value,
+            source.Bounds);
+        RenderTargetLeaseSession.MarkContentDropped();
+        return new EffectTarget();
+    }
+
+    /// <summary>
+    /// Allocates a same-footprint replacement for <paramref name="source"/> and reports a declined allocation
+    /// as <see langword="null"/>.
+    /// </summary>
+    private EffectTarget? AllocateReplacement(EffectTarget source, bool native = false)
+    {
+        PixelSize size = source.Placement.DeviceBounds.Size;
+        RenderTargetLeaseSession? leaseSession = RenderTargetLeaseSession;
+        if (leaseSession is not null)
+        {
+            RenderTargetLease? lease = leaseSession.TryAcquire(size, clearContents: !native);
+            if (lease is null)
+                return null;
+
+            try
+            {
+                return source.CreateReplacement(lease);
+            }
+            catch
+            {
+                lease.Dispose();
+                throw;
+            }
+        }
+
+        using RenderTarget? renderTarget = RenderTarget.CreateUnpooled(size, leaseSession);
+        return renderTarget is null ? null : source.CreateReplacement(renderTarget);
+    }
+
+    internal NativeFilterTextureLease? TryAcquireNativeScratchTexture(
+        IGraphicsContext graphicsContext,
+        int width,
+        int height)
+    {
+        ArgumentNullException.ThrowIfNull(graphicsContext);
+        NativeFilterTextureLease lease;
+        if (RenderTargetLeaseSession is null)
+        {
+            lease = NativeFilterTextureLease.Own(
+                graphicsContext.CreateTexture2D(width, height, TextureFormat.RGBA16Float));
+        }
+        else
+        {
+            var size = new PixelSize(width, height);
+            RenderTargetLease? renderTargetLease = RenderTargetLeaseSession.TryAcquire(size);
+            if (renderTargetLease is null)
+            {
+                RenderTargetLeaseSession.MarkContentDropped();
+                return null;
+            }
+
+            ITexture2D? texture = renderTargetLease.Target.Texture;
+            if (texture is null
+                || texture.Width != width
+                || texture.Height != height
+                || texture.Format != TextureFormat.RGBA16Float)
+            {
+                renderTargetLease.Dispose();
+                throw new InvalidOperationException(
+                    "A native filter scratch lease requires an exact-size RGBA16F GPU texture.");
+            }
+
+            lease = NativeFilterTextureLease.Lease(texture, renderTargetLease);
+        }
+
+        try
+        {
+            if (lease.Texture is not ITransparentClearableTexture clearableTexture)
+            {
+                throw new InvalidOperationException(
+                    "A native filter scratch texture must support an ordered transparent clear.");
+            }
+
+            clearableTexture.ClearToTransparent();
+            return lease;
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Wraps a caller-created target as a replacement with the source's logical placement,
+    /// density, physical footprint, device-grid alignment, and effect-item placement mode.
+    /// </summary>
+    /// <remarks>
+    /// The returned effect target owns a shallow copy; the caller retains ownership of
+    /// <paramref name="renderTarget"/>.
+    /// </remarks>
+    public EffectTarget CreateReplacement(
+        EffectTarget source,
+        RenderTarget renderTarget)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(renderTarget);
+        RequireMaterialized(source, nameof(source));
+        if (renderTarget.Width != source.Placement.DeviceBounds.Width
+            || renderTarget.Height != source.Placement.DeviceBounds.Height)
+        {
+            throw new ArgumentException(
+                $"The replacement render target must match the source device footprint "
+                + $"{source.Placement.DeviceBounds.Width}x{source.Placement.DeviceBounds.Height}.",
+                nameof(renderTarget));
+        }
+
+        return source.CreateReplacement(renderTarget);
+    }
+
+    /// <summary>
+    /// Creates a child shader that maps destination backing-buffer coordinates to the source
+    /// target's current physical raster placement.
+    /// </summary>
+    /// <remarks>The caller owns and must dispose the returned shader.</remarks>
+    public SKShader CreateMappedInputShader(
+        EffectTarget source,
+        EffectTarget destination,
+        SKShader sourceShader)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(destination);
+        ArgumentNullException.ThrowIfNull(sourceShader);
+        RequireMaterialized(source, nameof(source));
+        RequireMaterialized(destination, nameof(destination));
+
+        return sourceShader.WithLocalMatrix(
+            RasterShaderMapping.CreateLocalMatrix(
+                destination.Placement.Scale.Value,
+                source.Placement.Scale.Value,
+                destination.Placement.RasterBounds,
+                source.Placement.RasterBounds));
+    }
+
+    /// <summary>
+    /// Supplies a borrowed GPU-backed snapshot shader for a materialized source, mapped into the
+    /// destination's backing-buffer coordinates.
+    /// </summary>
+    /// <returns>
+    /// <see langword="true"/> when <paramref name="use"/> ran. <see langword="false"/> when the source
+    /// could not be read back under <see cref="RenderIntent.Preview"/>: the callback never ran, so the
+    /// caller must keep its source target instead of committing a destination it never painted.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// The source could not be read back under <see cref="RenderIntent.Delivery"/>.
+    /// </exception>
+    /// <remarks>
+    /// The shader and its backing image are valid only during <paramref name="use"/>. The callback must
+    /// complete every draw that references the shader and must not retain or dispose it.
+    /// </remarks>
+    public bool UseMappedInputShader<TState>(
+        EffectTarget source,
+        EffectTarget destination,
+        TState state,
+        Action<TState, SKShader> use,
+        SKShaderTileMode x = SKShaderTileMode.Decal,
+        SKShaderTileMode y = SKShaderTileMode.Decal)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(destination);
+        ArgumentNullException.ThrowIfNull(use);
+        if (!Enum.IsDefined(x))
+            throw new ArgumentOutOfRangeException(nameof(x), x, "The shader tile mode is invalid.");
+        if (!Enum.IsDefined(y))
+            throw new ArgumentOutOfRangeException(nameof(y), y, "The shader tile mode is invalid.");
+        RenderTarget sourceTarget = RequireMaterialized(source, nameof(source));
+        if (sourceTarget.RawValue is null)
+            throw new ArgumentException("The source target has no backing surface to sample.", nameof(source));
+        RenderTarget destinationTarget = RequireMaterialized(destination, nameof(destination));
+
+        sourceTarget.PrepareForSampling(
+            RenderTargetSamplingIntent.SameContextTextureSampling(destinationTarget.RawValue.Context));
+        using SurfaceSnapshot.Lease? sourceSnapshot = SurfaceSnapshot.TryTake(sourceTarget.Value);
+        if (sourceSnapshot is null)
+            return ReportSamplingFailure(source.Placement.DeviceBounds, s_logger);
+
+        using SKShader sourceShader = sourceSnapshot.Image.ToShader(x, y);
+        using SKShader mappedShader = CreateMappedInputShader(source, destination, sourceShader);
+        use(state, mappedShader);
+        return true;
+    }
+
+    /// <summary>Returns the backing target of <paramref name="target"/>, which must also have a concrete scale.</summary>
+    /// <exception cref="ArgumentException">The target has no backing target or an unbounded scale.</exception>
+    private static RenderTarget RequireMaterialized(EffectTarget target, string parameterName)
+    {
+        if (target.RenderTarget is not { } renderTarget || target.Placement.Scale.IsUnbounded)
+        {
+            throw new ArgumentException(
+                $"The {parameterName} must have a materialized target and concrete scale.",
+                parameterName);
+        }
+
+        return renderTarget;
+    }
+
+    // The intent alone decides degrade-vs-fail, independently of the working-scale ceiling:
+    // a delivery render must not ship a frame the effect was never applied to.
+    internal static void ThrowIfDeliveryReadbackFailure(RenderIntent intent, PixelRect footprint)
+    {
+        if (intent == RenderIntent.Delivery)
+        {
+            throw new InvalidOperationException(
+                $"The source surface could not be snapshotted for sampling ({footprint.Width}x{footprint.Height} px); "
+                + "the delivery render fails instead of shipping an unfiltered frame.");
+        }
+    }
+
+    // A warp that could not sample its source keeps the source pixels in a preview and drops the frame from caches.
+    internal bool ReportSamplingFailure(PixelRect footprint, ILogger logger)
+    {
+        ThrowIfDeliveryReadbackFailure(Intent, footprint);
+        RenderTargetLeaseSession?.MarkContentDropped();
+        logger.LogWarning("Could not sample the source surface; the preview keeps the source pixels.");
+        return false;
+    }
+
+    private EffectTarget AllocateTarget(
+        Rect bounds,
+        float density,
+        PixelRect deviceBounds,
+        bool native = false,
+        bool coverEdgePixels = false)
+    {
+        Vector effectItemGridOffset = coverEdgePixels
+            ? DeviceGridOffset
+            : deviceBounds.ToRect(density).Position - bounds.Position;
+        EffectTarget? allocated = EffectTargetAllocation.Allocate(
+            RenderTargetLeaseSession,
+            bounds,
+            density,
+            deviceBounds,
+            effectItemGridOffset,
+            preserveImperativeRasterPlacement: !coverEdgePixels,
+            clearContents: !native);
+        if (allocated != null)
+        {
+            allocated.KeepDeviceFootprintOnFlush = coverEdgePixels;
+            return allocated;
+        }
+        else
+        {
+            s_logger.LogWarning(
+                "Custom-effect target allocation failed ({Width}x{Height} px, w {WorkingScale}, bounds {Bounds}); preview returns an empty target, delivery render fails fast.",
+                deviceBounds.Width, deviceBounds.Height, density, bounds);
+
+            EffectTargetAllocation.FailDeliveryOrDrop(
+                Intent,
+                RenderTargetLeaseSession,
+                $"Custom-effect target allocation failed ({deviceBounds.Width}x{deviceBounds.Height} px, "
+                + $"w {density}, bounds {bounds}); the delivery render fails instead of shipping an incomplete frame.");
+            return new EffectTarget();
+        }
+    }
+
+    /// <summary>
+    /// Opens an <see cref="ImmediateCanvas"/> over <paramref name="target"/>'s buffer.
+    /// Throws if the target is empty. <see cref="CreateTarget"/> can return an empty target after a
+    /// Preview allocation failure; Delivery allocation failures are thrown by <see cref="CreateTarget"/>.
+    /// </summary>
+    public ImmediateCanvas Open(EffectTarget target)
+    {
+        if (target.RenderTarget == null)
+        {
+            throw new InvalidOperationException(
+                "Cannot Open an empty EffectTarget — its buffer allocation failed (see the preceding " +
+                "CreateTarget warning for the size/cause). The effect fails visibly rather than rendering partially.");
+        }
+
+        // Prefer the target's concrete Scale (may be clamped below WorkingScale by CreateTarget).
+        float density = target.Placement.Scale.IsUnbounded ? WorkingScale : target.Placement.Scale.Value;
+        return _settings.CreateCanvas(target.RenderTarget, density, target.Bounds.Size);
+    }
+
+    /// <summary>
+    /// Creates a <see cref="FilterEffectExecutor"/> that belongs to the render this callback is running
+    /// inside, so a nested filter pipeline allocates its intermediates from the same place
+    /// <see cref="Targets"/> came from.
+    /// </summary>
+    /// <remarks>
+    /// The executor takes over the running render's lease session and this context's settings. The caller
+    /// disposes it, and <paramref name="targets"/> and <paramref name="builder"/> stay the caller's.
+    /// </remarks>
+    /// <param name="targets">The targets the nested pipeline reads and replaces.</param>
+    /// <param name="builder">The Skia filter builder the nested pipeline accumulates into.</param>
+    public FilterEffectExecutor CreateExecutor(EffectTargets targets, SKImageFilterBuilder builder)
+        => CreateExecutor(targets, builder, Instance);
+
+    // A continuation executes for the individual input it was handed, which need not be this context's.
+    internal FilterEffectExecutor CreateExecutor(
+        EffectTargets targets,
+        SKImageFilterBuilder builder,
+        FilterEffectInstance? instance)
+    {
+        ThrowIfCallbackEnded();
+        ArgumentNullException.ThrowIfNull(targets);
+        ArgumentNullException.ThrowIfNull(builder);
+
+        return new FilterEffectExecutor(targets, builder, _settings with { Instance = instance });
+    }
+}

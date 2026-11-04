@@ -261,3 +261,267 @@ public sealed partial class FilterEffectExecutor : IDisposable
                     if (source is not null && first && context.InputStamp is { } inputStamp)
                         source = source with { Stamp = inputStamp };
                     RunCustomEffectItem(
+                        custom,
+                        controlsContinuation ? items.Skip(index + 1).ToArray() : null,
+                        placement,
+                        source);
+                    if (controlsContinuation) return;
+                    // What any other callback leaves need not follow from the recording.
+                    if (!reusesWork)
+                        inputSource = null;
+                    break;
+                case FEItem_ShaderGraph graph:
+                    Flush(false);
+                    if (CurrentTargets.Count == 0) return;
+                    FilterEffectStageFallbackExecutor.ApplyShaderGraph(CurrentTargets, graph.Description, _settings,
+                        requiredOutput is { } output
+                        && EffectItemSamplingSupport.TryResolveStageOutput(items, index, output, out Rect stageOutput)
+                            ? stageOutput
+                            : null);
+                    break;
+                case FEItem_Shader shader:
+                    Flush(false);
+                    if (CurrentTargets.Count == 0) return;
+                    FilterEffectStageFallbackExecutor.ApplyShader(CurrentTargets, shader.Description, _settings);
+                    break;
+                case FEItem_Geometry geometry:
+                    Flush(false);
+                    if (CurrentTargets.Count == 0) return;
+                    FilterEffectStageFallbackExecutor.ApplyGeometry(CurrentTargets, geometry.Description, _settings);
+                    break;
+            }
+        }
+
+    }
+
+    /// <summary>Adds one Skia item to the pending chain and maps every target's bounds through it.</summary>
+    private void AccumulateSkiaItem(IFEItem_Skia skia)
+    {
+        // A deferred-bound Skia item's origin depends on input bounds a preceding custom
+        // effect may only re-target at execution time, so this activation resolves its own
+        // matrix from the combined execution-time target bounds before the filter is built.
+        // Both the built filter and every bounds mapping below then use that one matrix.
+        IFEItem_Skia effectiveItem = skia is IFEItem_DeferredBounds deferred
+            ? deferred.ResolveForActivation(CurrentTargets.CalculateBounds())
+            : skia;
+
+        BeginSkiaChain();
+        effectiveItem.Accepts(this, Builder);
+        _pendingChainNeedsBoundsCoordinates |= effectiveItem.NeedsBoundsCoordinates;
+
+        foreach (EffectTarget t in CurrentTargets)
+        {
+            PendingSkiaTarget pending = _pendingSkiaTargets![t];
+            // PhysicalBounds shares OriginalBounds' frame, and AnchorFrame has its own. An item that reads positions in
+            // the coordinates of the bounds maps each in those coordinates: these offsets take a frame there.
+            Vector original = effectiveItem.NeedsBoundsCoordinates
+                ? t.Bounds.Position - t.OriginalBounds.Position
+                : default;
+            Vector anchor = effectiveItem.NeedsBoundsCoordinates
+                ? t.Bounds.Position - pending.AnchorFrame.Position
+                : default;
+            pending.PhysicalBounds = TransformBoundsFrom(effectiveItem, pending.PhysicalBounds, original);
+            pending.AnchorFrame = TransformBoundsFrom(effectiveItem, pending.AnchorFrame, anchor);
+            t.Bounds = effectiveItem.TransformBounds(t.Bounds);
+            if (t.CompleteBounds is { } complete)
+                t.CompleteBounds = effectiveItem.TransformBounds(complete);
+            t.OriginalBounds = TransformBoundsFrom(effectiveItem, t.OriginalBounds, original);
+            // The chain's execution frame is anchored at InputBounds.Position, which
+            // must stay equal to the displacement this item's accumulated mapping
+            // gives the chain-start Bounds.Position. A translation-invariant item
+            // preserves that displacement, so this is a no-op there; a matrix item
+            // moves Bounds relative to the anchor frame and has to re-anchor with it.
+            pending.InputBounds = new Rect(
+                t.Bounds.Position - pending.AnchorFrame.Position,
+                pending.InputBounds.Size);
+        }
+    }
+
+    // Maps bounds held in a frame that offset takes into the coordinates of the bounds.
+    private static Rect TransformBoundsFrom(IFEItem item, Rect bounds, Vector offset)
+        => offset == default
+            ? item.TransformBounds(bounds)
+            : item.TransformBounds(bounds.Translate(offset)).Translate(-offset);
+
+    /// <summary>Hands the materialized targets to author code, and re-anchors what it left behind.</summary>
+    private void RunCustomEffectItem(
+        IFEItem_Custom custom,
+        IFEItem[]? continuation,
+        AlignedPlacement? placement,
+        CustomEffectInputSource? inputSource)
+    {
+        _customEffectBoundaryMaterialized = true;
+        PartBounds[]? parts = CapturePartBounds();
+
+        RenderExecutionContext? execution = ExecutionContext?.CreateCallbackScope(WorkingScale, custom);
+        var customContext = new CustomFilterEffectContext(CurrentTargets, _settings with { ExecutionContext = execution });
+        // A target that lost content for want of a buffer holds less than its recording describes.
+        if (_settings.RenderTargetLeaseSession?.ContentDropObserved != true)
+            customContext.InputSource = inputSource;
+        if (continuation is not null)
+            customContext.Continuation = new FilterEffectContinuation(customContext, continuation);
+        if (execution is { CanAccessTarget: true })
+            customContext.TargetAccess = new CompositionTargetAccess(execution);
+        using RenderExecutionCallbackGuard.Scope guard = ExecutionContext is null
+            ? default : RenderExecutionCallbackGuard.Enter();
+        try { custom.Accepts(customContext); }
+        finally
+        {
+            customContext.EndCallback();
+            execution?.End();
+        }
+
+        if (placement is { } aligned)
+            RestoreContentEdges(aligned);
+
+        if (parts is not null)
+            MoveCompleteBounds(parts);
+
+        for (int i = CurrentTargets.Count - 1; i >= 0; i--)
+        {
+            EffectTarget t = CurrentTargets[i];
+            if (t.HoldsNoPixel)
+            {
+                CurrentTargets.RemoveAt(i);
+                continue;
+            }
+
+            t.ContentBounds = null;
+            t.OriginalBounds = t.Bounds.WithX(0).WithY(0);
+        }
+    }
+
+    /// <summary>A target that holds part of a value, with its bounds before a callback.</summary>
+    private readonly record struct PartBounds(EffectTarget Target, Rect Bounds, Rect CompleteBounds);
+
+    private PartBounds[]? CapturePartBounds()
+    {
+        PartBounds[]? parts = null;
+        for (int i = 0; i < CurrentTargets.Count; i++)
+        {
+            EffectTarget target = CurrentTargets[i];
+            if (target.CompleteBounds is not { } complete)
+                continue;
+
+            parts ??= new PartBounds[CurrentTargets.Count];
+            parts[i] = new PartBounds(target, target.Bounds, complete);
+        }
+
+        return parts;
+    }
+
+    /// <summary>
+    /// Moves the complete bounds of each part the way the callback moved the part: every edge as far as the part's own
+    /// edge moved, as a translation, a shake or a margin moves it.
+    /// </summary>
+    /// <remarks>
+    /// Only a callback that declares where it reads is given a part, and it keeps or replaces its targets one for one.
+    /// A target it made otherwise is taken to hold all of its value.
+    /// </remarks>
+    private void MoveCompleteBounds(PartBounds[] parts)
+    {
+        bool oneForOne = parts.Length == CurrentTargets.Count;
+        for (int i = 0; i < CurrentTargets.Count; i++)
+        {
+            EffectTarget target = CurrentTargets[i];
+            PartBounds part = i < parts.Length ? parts[i] : default;
+            if (part.Target is null || !(oneForOne || ReferenceEquals(target, part.Target)))
+            {
+                target.CompleteBounds = null;
+                continue;
+            }
+
+            Rect start = part.Bounds;
+            Rect end = target.Bounds;
+            Rect complete = part.CompleteBounds;
+            target.CompleteBounds = new Rect(
+                new Point(complete.Left + end.Left - start.Left, complete.Top + end.Top - start.Top),
+                new Point(complete.Right + end.Right - start.Right, complete.Bottom + end.Bottom - start.Bottom));
+        }
+    }
+
+    // A callback that keeps its content in place worked on the content laid on whole pixels. The target goes on with
+    // the bounds the callback gave its content, or else, where it left an edge of that layout, with the content's own
+    // edge, so what follows, such as a transform about the content's centre, sees the bounds it sees without the
+    // effect. The rasters stay where they are.
+    private void RestoreContentEdges(AlignedPlacement placement)
+    {
+        for (int i = 0; i < CurrentTargets.Count; i++)
+        {
+            EffectTarget target = CurrentTargets[i];
+            if (!target.PreserveImperativeRasterPlacement
+                || !target.IsMaterialized
+                || target.Placement.RasterBounds != target.Placement.DeviceBounds
+                    .ToRect(target.Placement.Scale.Value)
+                    .Translate(-target.Allocation.DeviceGridOffset))
+            {
+                continue;
+            }
+
+            Rect bounds = target.ContentBounds ?? placement.Restore(target.Bounds);
+            // A target that knows where its content lies is described by its raster even where its bounds are already
+            // the content's, so the next flush ahead of a callback that keeps placement lays it out again and goes on
+            // tracking its content.
+            if (target.ContentBounds is not null || bounds != target.Bounds)
+                CurrentTargets[i] = target.TakeRasterWithBounds(bounds);
+        }
+    }
+
+    // Skia factories must not re-enter their executor.
+    public SKImageFilter? Activate(FilterEffectContext context)
+    {
+        Flush(false);
+
+        using EffectTargets cloned = CurrentTargets.Clone();
+        using var builder = new SKImageFilterBuilder();
+        using var executor = new FilterEffectExecutor(
+            cloned,
+            builder,
+            _settings.WithDeviceGridOffsetFrom(cloned));
+
+        executor.Apply(context);
+        executor.Flush(false);
+
+        SKImageFilter? filter = builder.GetFilter();
+        if (filter != null) return filter;
+
+        foreach (EffectTarget t in executor.CurrentTargets)
+        {
+            if (t.RenderTarget == null) continue;
+
+            SKSurface innerSurface = t.RenderTarget.Value;
+            using var snapshot = SurfaceSnapshot.Take(innerSurface);
+            SKImage skImage = snapshot.Image;
+
+            Rect rasterBounds = t.Placement.RasterBounds;
+            SKImageFilter image = SKImageFilter.CreateImage(
+                skImage,
+                new SKRect(0, 0, skImage.Width, skImage.Height),
+                rasterBounds.ToSKRect(),
+                SKSamplingOptions.Default);
+
+            filter = filter == null ? image : SKImageFilter.CreateCompose(filter, image);
+        }
+
+        return filter;
+    }
+
+    private sealed class PendingSkiaTarget(
+        Rect inputBounds,
+        Rect physicalBounds,
+        Rect anchorFrame)
+    {
+        public Rect InputBounds { get; set; } = inputBounds;
+
+        /// <summary>Where the coordinates of the bounds put the input's origin when the chain began.</summary>
+        public Point ChainOrigin { get; } = inputBounds.Position;
+
+        public Rect PhysicalBounds { get; set; } = physicalBounds;
+
+        /// <summary>
+        /// The chain-start frame, mapped alongside Bounds, whose position anchors the flush frame. It keeps the
+        /// chain-start Bounds size because a bounds map displaces two rects equally only while their sizes agree.
+        /// </summary>
+        public Rect AnchorFrame { get; set; } = anchorFrame;
+    }
+}

@@ -230,3 +230,235 @@ public sealed partial class FilterEffectContext
 
     /// <summary>
     /// Keeps the part of the output inside <paramref name="rect"/> and fills the rest according to
+    /// <paramref name="spreadMethod"/>.
+    /// </summary>
+    /// <param name="rect">The area to keep, in the coordinates of <see cref="Bounds"/>.</param>
+    /// <param name="spreadMethod">
+    /// <see cref="GradientSpreadMethod.Decal"/> leaves everything outside <paramref name="rect"/> transparent and
+    /// shrinks <see cref="Bounds"/> to the crop. <see cref="GradientSpreadMethod.Pad"/> extends the crop's edge
+    /// pixels, <see cref="GradientSpreadMethod.Repeat"/> tiles the crop and <see cref="GradientSpreadMethod.Reflect"/>
+    /// mirrors it, across the bounds the output already had.
+    /// </param>
+    public void Crop(Rect rect, GradientSpreadMethod spreadMethod = GradientSpreadMethod.Decal)
+    {
+        rect = rect.Normalize();
+        AppendDirectSkiaFilter(
+            data: (rect, spreadMethod),
+            factory: static (data, input) => data.rect.Width > 0 && data.rect.Height > 0
+                ? SKImageFilter.CreateCrop(data.rect.ToSKRect(), data.spreadMethod.ToSKShaderTileMode(), input)
+                // A factory that returns null passes its input through, so a crop to nothing needs a filter
+                // that draws nothing.
+                : SKImageFilter.CreateEmpty(),
+            transformBounds: static (data, bounds) =>
+            {
+                if (data.rect.Width <= 0 || data.rect.Height <= 0)
+                    return Rect.Empty;
+
+                // Every mode but decal fills the whole plane, so only the area the output already covered bounds it.
+                return data.spreadMethod == GradientSpreadMethod.Decal ? bounds.Intersect(data.rect) : bounds;
+            },
+            // Outside the crop, a tile anywhere in the output reads from anywhere in the crop.
+            transformSamplingBounds: static (data, region) =>
+                data.spreadMethod == GradientSpreadMethod.Decal ? region.Intersect(data.rect) : data.rect,
+            // The rectangle stays where it is when the input moves.
+            needsBoundsCoordinates: true,
+            // Tiles repeat what the crop keeps of all the inputs together, across all of them.
+            needsOneTarget: spreadMethod != GradientSpreadMethod.Decal,
+            keepsPlacement: spreadMethod == GradientSpreadMethod.Decal);
+    }
+
+    public void ColorMatrix(in ColorMatrix matrix)
+    {
+        if (matrix.IsIdentity)
+            return;
+
+        AppendSKColorFilter(matrix, (m, _) =>
+        {
+            using var lease = PooledColorMatrix.Rent(out float[] array);
+            m.ToArrayForSkia(array);
+            return SKColorFilter.CreateColorMatrix(array);
+        });
+    }
+
+    public void ColorMatrix<T>(T data, Func<T, ColorMatrix> factory)
+        where T : IEquatable<T>
+    {
+        ArgumentNullException.ThrowIfNull(factory);
+        ColorMatrix(factory(data));
+    }
+
+    public void Saturate(float amount)
+    {
+        using var lease = PooledColorMatrix.Rent(out float[] array);
+        Graphics.ColorMatrix.CreateSaturateMatrix(amount, array);
+
+        ShaderColorMatrix(array);
+    }
+
+    public void HueRotate(float degrees)
+    {
+        using var lease = PooledColorMatrix.Rent(out float[] array);
+        Graphics.ColorMatrix.CreateHueRotateMatrix(degrees, array);
+
+        ShaderColorMatrix(array);
+    }
+
+    public void LuminanceToAlpha()
+    {
+        AppendSKColorFilter(Unit.Default, (_, _) =>
+        {
+            using var lease = PooledColorMatrix.Rent(out float[] array);
+            Graphics.ColorMatrix.CreateLuminanceToAlphaMatrix(array);
+
+            return SKColorFilter.CreateColorMatrix(array);
+        });
+    }
+
+    public void Brightness(float amount)
+    {
+        // Recorded as a CurrentPixel shader stage rather than a Skia color filter so that an adjacent shader
+        // stage can fuse with it instead of splitting the chain at an effect-item segment.
+        using var lease = PooledColorMatrix.Rent(out float[] array);
+        Graphics.ColorMatrix.CreateBrightness(amount, array);
+
+        ShaderColorMatrix(array);
+    }
+
+    // Scaling every premultiplied channel scales the alpha and keeps the straight color. A color-matrix stage would
+    // clamp the straight color to [0, 1] and lose what an HDR source or an exposure effect leaves past 1.
+    private static readonly SkslSource s_opacitySource = new(
+        """
+        uniform float opacity;
+
+        half4 apply(half4 color) {
+            return half4(float4(color) * opacity);
+        }
+        """,
+        ShaderDescriptionKind.CurrentPixel);
+
+    /// <summary>Multiplies the alpha of every pixel by <paramref name="opacity"/>, from 0 (transparent) to 1 (unchanged).</summary>
+    /// <remarks>The straight color is kept as it is, including values outside [0, 1].</remarks>
+    public void Opacity(float opacity)
+    {
+        if (float.IsNaN(opacity) || opacity >= 1)
+            return;
+
+        float value = Math.Max(opacity, 0);
+        Shader(ShaderDescription.CurrentPixel(s_opacitySource, bindings => bindings.Uniform("opacity", value)));
+    }
+
+    public void HighContrast(bool grayscale, HighContrastInvertStyle invertStyle, float contrast)
+    {
+        // A configuration Skia's HighContrast returns null for stays a no-op.
+        if (!Enum.IsDefined(invertStyle) || float.IsNaN(contrast) || contrast is < -1f or > 1f)
+            return;
+
+        Shader(BuiltInColorFilterShader.HighContrast(grayscale, invertStyle, contrast));
+    }
+
+    public void Lighting(Color multiply, Color add)
+    {
+        // CreateLightingはsRGBガンマ値でマトリックスを作成するため、
+        // リニア色空間では不正確。リニアに変換したカラーマトリックスを使用する。
+        var mulLinear = multiply.ToLinear();
+        var addLinear = add.ToLinear();
+
+        using var lease = PooledColorMatrix.Rent(out float[] array);
+        array.AsSpan().Clear();
+        array[0] = mulLinear.X;
+        array[6] = mulLinear.Y;
+        array[12] = mulLinear.Z;
+        array[18] = 1;
+        array[4] = addLinear.X;
+        array[9] = addLinear.Y;
+        array[14] = addLinear.Z;
+        ShaderColorMatrix(array);
+    }
+
+    public void LumaColor()
+    {
+        Shader(BuiltInColorFilterShader.LumaColor());
+    }
+
+    private void ShaderColorMatrix(ReadOnlySpan<float> matrix)
+    {
+        if (!Graphics.ColorMatrix.CreateFromSpan(matrix).IsIdentity)
+            Shader(ColorMatrixShader.CurrentPixel(matrix));
+    }
+
+    public void BlendMode(Color color, BlendMode blendMode)
+    {
+        AppendSKColorFilter(
+            (color, blendMode),
+            (data, _) => SKColorFilter.CreateBlendMode(data.color.ToSKColor(), (SKBlendMode)data.blendMode));
+    }
+
+    public void BlendMode(Brush.Resource? brush, BlendMode blendMode)
+    {
+        static void ApplyCore((Brush.Resource? Brush, BlendMode BlendMode) data, CustomFilterEffectContext context)
+        {
+            for (int i = 0; i < context.Targets.Count; i++)
+            {
+                var target = context.Targets[i];
+                if (target.RenderTarget is not null)
+                {
+                    Size size = target.Bounds.Size;
+                    EffectTarget newTarget = context.CreateTarget(target.Bounds, target);
+                    if (newTarget.IsEmpty)
+                    {
+                        newTarget.Dispose();
+                        continue;
+                    }
+
+                    // Read density from the target (may be clamped), not context.WorkingScale.
+                    float w = newTarget.Placement.Scale.Value;
+                    using var brushPaint = new SKPaint();
+                    // The brush lies over the content, which the target may hold inside the whole pixels it touches. It
+                    // is laid out from the content's origin, by moving the canvas there, as a shape lays out its fill:
+                    // not every brush places itself at the position of the bounds it is given.
+                    Rect content = (target.ContentBounds ?? target.Bounds)
+                        .Translate(new Vector(-target.Bounds.X, -target.Bounds.Y));
+                    context.CreateBrushConstructor(
+                        new Rect(content.Size),
+                        data.Brush,
+                        data.BlendMode,
+                        w).ConfigurePaint(brushPaint);
+
+                    using (ImmediateCanvas newCanvas = context.Open(newTarget))
+                    {
+                        newCanvas.Clear();
+                        // Source is a device-px point-blit; enter device space.
+                        using (newCanvas.PushDeviceSpace())
+                        {
+                            newCanvas.DrawRenderTarget(target.RenderTarget, default);
+                        }
+
+                        // A mode that shows only where the content is fills the whole buffer, so the content's partly
+                        // covered pixels take all of the brush. Any other paints the content's rectangle, which moves
+                        // with the content rather than with the whole pixels it touches.
+                        Rect fill = ShowsOnlyOverDestination(data.BlendMode) ? new Rect(size) : content;
+                        using (newCanvas.PushTransform(Matrix.CreateTranslation(content.X, content.Y)))
+                        {
+                            newCanvas.Canvas.DrawRect(
+                                fill.Translate(new Vector(-content.X, -content.Y)).ToSKRect(),
+                                brushPaint);
+                        }
+                    }
+
+                    newTarget.ContentBounds = target.ContentBounds;
+                    context.Targets[i] = newTarget;
+                }
+            }
+        }
+
+        // The content is copied pixel for pixel and the brush blended over it, so it stays where it is.
+        CustomEffect((brush, blendMode), ApplyCore, (_, r) => r, CustomFilterEffectOptions.KeepsPlacement);
+    }
+
+    // Whether a blend mode leaves a transparent destination pixel transparent, so the source shows only where the
+    // destination is.
+    private static bool ShowsOnlyOverDestination(BlendMode mode)
+        => mode is Graphics.BlendMode.Clear or Graphics.BlendMode.Dst or Graphics.BlendMode.SrcIn
+            or Graphics.BlendMode.DstIn or Graphics.BlendMode.DstOut or Graphics.BlendMode.SrcATop
+            or Graphics.BlendMode.Modulate;
+}

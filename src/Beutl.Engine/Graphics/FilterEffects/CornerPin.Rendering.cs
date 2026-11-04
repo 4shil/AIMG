@@ -213,3 +213,218 @@ public sealed partial class CornerPin
             return;
         }
 
+        float toleranceX = MathF.Min(shared.Width * 1e-6f, bounds.Width * 0.01f);
+        float toleranceY = MathF.Min(shared.Height * 1e-6f, bounds.Height * 0.01f);
+        Rect margin = shared.Inflate(new Thickness(shared.Width, shared.Height));
+        List<(Rect Draw, Rect Clip)>? partialEdges = null;
+        bool left = FindSharedEdge(ordered.ByTop, bounds.Left, bounds.Right, bounds.Top, bounds.Bottom,
+            shared.Left, margin.Left, vertical: true, leading: true);
+        bool right = FindSharedEdge(ordered.ByTop, bounds.Right, bounds.Left, bounds.Top, bounds.Bottom,
+            shared.Right, margin.Right, vertical: true, leading: false);
+        bool top = FindSharedEdge(ordered.ByLeft, bounds.Top, bounds.Bottom, bounds.Left, bounds.Right,
+            shared.Top, margin.Top, vertical: false, leading: true);
+        bool bottom = FindSharedEdge(ordered.ByLeft, bounds.Bottom, bounds.Top, bounds.Left, bounds.Right,
+            shared.Bottom, margin.Bottom, vertical: false, leading: false);
+
+        // Extend the clamped shader over shared edges and clip at those edges without antialiasing, so a
+        // pixel center belongs to exactly one tile. The draw keeps antialiasing where the edges are exposed.
+        Rect draw = bounds;
+        if (left || right || top || bottom)
+        {
+            draw = new Rect(new Point(left ? shared.Left : bounds.Left, top ? shared.Top : bounds.Top),
+                new Point(right ? shared.Right : bounds.Right, bottom ? shared.Bottom : bounds.Bottom));
+            Rect clip = new(
+                new Point(left ? OffsetSeam(bounds.Left, vertical: true) : margin.Left,
+                    top ? OffsetSeam(bounds.Top, vertical: false) : margin.Top),
+                new Point(right ? OffsetSeam(bounds.Right, vertical: true) : margin.Right,
+                    bottom ? OffsetSeam(bounds.Bottom, vertical: false) : margin.Bottom));
+            canvas.ClipRect(clip.ToSKRect(), SKClipOperation.Intersect, antialias: false);
+        }
+        if (partialEdges is null)
+        {
+            canvas.DrawRect(draw.ToSKRect(), paint);
+            return;
+        }
+
+        using var builder = new SKPathBuilder();
+        builder.AddRect(draw.ToSKRect());
+        foreach (var (extension, clip) in partialEdges)
+        {
+            builder.AddRect(extension.ToSKRect());
+            canvas.ClipRect(clip.ToSKRect(), SKClipOperation.Difference, antialias: false);
+        }
+        using SKPath path = builder.Detach();
+        canvas.DrawPath(path, paint);
+
+        bool FindSharedEdge(Rect[] neighbors, float edge, float opposite, float start, float end,
+            float extensionEnd, float clipEnd, bool vertical, bool leading)
+        {
+            float edgeTolerance = vertical ? toleranceX : toleranceY;
+            float spanTolerance = vertical ? toleranceY : toleranceX;
+            float spanStart = start;
+            float spanEnd = start;
+            foreach (Rect neighbor in neighbors)
+            {
+                float neighborStart = vertical ? neighbor.Top : neighbor.Left;
+                if (neighborStart >= end) break;
+
+                float neighborEdge = vertical
+                    ? (leading ? neighbor.Right : neighbor.Left)
+                    : (leading ? neighbor.Bottom : neighbor.Top);
+                if (MathF.Abs(neighborEdge - edge) > edgeTolerance) continue;
+
+                float neighborEnd = MathF.Min(end, vertical ? neighbor.Bottom : neighbor.Right);
+                if (neighborEnd <= start) continue;
+
+                // Merge adjoining spans while keeping the gaps between disjoint neighbors exposed.
+                if (neighborStart > spanEnd + spanTolerance)
+                {
+                    AddPartialSpan();
+                    spanStart = neighborStart;
+                }
+                spanEnd = MathF.Max(spanEnd, neighborEnd);
+                if (spanStart == start && spanEnd >= end - spanTolerance) return true;
+            }
+
+            AddPartialSpan();
+            return false;
+
+            void AddPartialSpan()
+            {
+                if (spanEnd <= spanStart) return;
+                Rect extension = Strip(opposite, extensionEnd);
+                Rect clip = Strip(OffsetSeam(edge, vertical), clipEnd);
+                (partialEdges ??= []).Add((extension, clip));
+            }
+
+            Rect Strip(float from, float to)
+            {
+                float min = MathF.Min(from, to);
+                float max = MathF.Max(from, to);
+                return vertical
+                    ? new Rect(new Point(min, spanStart), new Point(max, spanEnd))
+                    : new Rect(new Point(spanStart, min), new Point(spanEnd, max));
+            }
+        }
+
+        float OffsetSeam(float edge, bool vertical)
+        {
+            // GPU clips can include the pixel center on both sides of a tie. Move both copies of
+            // the edge a small fraction of a pixel toward the positive input axis to break the tie.
+            Point point = vertical ? new Point(edge, shared.Center.Y) : new Point(shared.Center.X, edge);
+            Point projected = homography.Transform(point);
+            Vector dx = new(homography.M11 - projected.X * homography.M13, homography.M12 - projected.Y * homography.M13);
+            Vector dy = new(homography.M21 - projected.X * homography.M23, homography.M22 - projected.Y * homography.M23);
+            float tangent = vertical ? dy.Length : dx.Length;
+            float cross = MathF.Abs(dx.X * dy.Y - dx.Y * dy.X);
+            float shift = tangent * homography.GetTransformDivisor(point) / (64 * cross * density);
+            float maxShift = (vertical ? shared.Width : shared.Height) * 0.01f;
+            return float.IsFinite(shift) ? edge + MathF.Min(shift, maxShift) : edge;
+        }
+    }
+
+    private static bool Draw(CustomFilterEffectContext context, EffectTarget target, EffectTarget output, Matrix homography,
+        Rect shared, (Rect[] ByTop, Rect[] ByLeft)? tiles)
+    {
+        RenderTarget source = target.RenderTarget!;
+        source.PrepareForSampling(RenderTargetSamplingIntent.SameContextTextureSampling(output.RenderTarget!.RawValue.Context));
+        using SurfaceSnapshot.Lease? snapshot = SurfaceSnapshot.TryTake(source.Value);
+        if (snapshot is null) return context.ReportSamplingFailure(target.Placement.DeviceBounds, s_logger);
+        SKImage image = snapshot.Image;
+
+        RenderPlacement src = target.Placement;
+        RenderPlacement dst = output.Placement;
+        float srcScale = src.Scale.Value;
+        float dstScale = dst.Scale.Value;
+        var imageBounds = new PixelRect(new PixelSize(image.Width, image.Height));
+        (_, PixelRect semanticSubset, Rect semanticRasterBounds) = RasterShaderMapping.ResolveSemanticSubset(
+            target.Bounds, srcScale, src.DeviceBounds, src.RasterBounds);
+        PixelRect subset = semanticSubset.Intersect(imageBounds);
+        if (subset.Width == 0 || subset.Height == 0) return context.ReportSamplingFailure(target.Placement.DeviceBounds, s_logger);
+
+        using SKImage? cropped = subset == imageBounds ? null : RasterShaderMapping.SubsetImage(image, source.RawValue.Context, subset);
+        if (subset != imageBounds && cropped is null) return context.ReportSamplingFailure(target.Placement.DeviceBounds, s_logger);
+
+        Point srcOrigin = semanticRasterBounds.Position
+            + new Point((subset.X - semanticSubset.X) / srcScale, (subset.Y - semanticSubset.Y) / srcScale);
+        Point dstOrigin = dst.LogicalOrigin;
+        Matrix logicalToDevice = homography
+            * Matrix.CreateTranslation(-dstOrigin.X, -dstOrigin.Y) * Matrix.CreateScale(dstScale, dstScale);
+
+        // Clamp the sampler to the semantic subset and draw only the exact input rectangle, so neither the source
+        // apron nor the rounding to whole output pixels becomes part of the image.
+        SKImage sourceImage = cropped ?? image;
+        using SKImage? prefiltered = PrefilterPerspective(sourceImage, target.Bounds, homography, dstScale / srcScale);
+        SKImage sampled = prefiltered ?? sourceImage;
+        var shaderMatrix = SKMatrix.CreateScaleTranslation(
+            sourceImage.Width / (sampled.Width * srcScale), sourceImage.Height / (sampled.Height * srcScale),
+            srcOrigin.X, srcOrigin.Y);
+        using SKShader shader = sampled.ToShader(SKShaderTileMode.Clamp, SKShaderTileMode.Clamp, s_sampling, shaderMatrix);
+        using var paint = new SKPaint { Shader = shader, IsAntialias = true };
+        using ImmediateCanvas canvas = context.Open(output);
+        using (canvas.PushDeviceSpace())
+        {
+            canvas.Clear();
+            using (canvas.PushTransform(logicalToDevice))
+            {
+                DrawTile(canvas.Canvas, paint, target.Bounds, shared, tiles, homography, dstScale);
+            }
+        }
+        return true;
+    }
+
+    private static SKImage? PrefilterPerspective(SKImage image, Rect bounds, Matrix homography, float densityRatio)
+    {
+        // The raster backend only selects mipmaps when it can decompose the transform into affine scales.
+        if (image.IsTextureBacked || !homography.ContainsPerspective()) return null;
+
+        float minWeight = float.PositiveInfinity;
+        float maxDerivativeSquared = 0;
+        ReadOnlySpan<Point> corners = [bounds.TopLeft, bounds.TopRight, bounds.BottomRight, bounds.BottomLeft];
+        foreach (Point corner in corners)
+        {
+            Point projected = homography.Transform(corner);
+            minWeight = MathF.Min(minWeight, homography.GetTransformDivisor(corner));
+            // Each derivative numerator is affine in the projected point, so its length is bounded by
+            // the largest length at a corner. Divide by the smallest homogeneous weight for a scale bound.
+            Vector dx = new(homography.M11 - projected.X * homography.M13, homography.M12 - projected.Y * homography.M13);
+            Vector dy = new(homography.M21 - projected.X * homography.M23, homography.M22 - projected.Y * homography.M23);
+            maxDerivativeSquared = MathF.Max(maxDerivativeSquared, MathF.Max(dx.SquaredLength, dy.SquaredLength));
+        }
+
+        float scale = MathF.Sqrt(maxDerivativeSquared) * densityRatio / minWeight;
+        if (!(scale > 0 && scale <= 0.5f)) return null;
+
+        // Prefilter only when the entire tile shrinks. Sampling regions that magnify still use the original texels.
+        int width = Math.Max(1, (int)MathF.Ceiling(image.Width * scale));
+        int height = Math.Max(1, (int)MathF.Ceiling(image.Height * scale));
+        if (width >= image.Width && height >= image.Height) return null;
+        using var bitmap = new SKBitmap();
+        if (!bitmap.TryAllocPixels(image.Info.WithSize(width, height))) return null;
+        using SKPixmap pixels = bitmap.PeekPixels();
+        if (!image.ScalePixels(pixels, s_sampling)) return null;
+        bitmap.SetImmutable();
+        return SKImage.FromBitmap(bitmap);
+    }
+
+    public new partial class Resource
+    {
+        protected override void ApplyTo(FilterEffectContext context)
+        {
+            EffectEditingFrames.Pending? capture = context.IsPreviewFrame && GetOriginal() is CornerPin owner
+                ? owner._editingFrames.CaptureOrDefer(EvaluationContext, context.Bounds)
+                : null;
+
+            var corners = new Corners<RelativePoint>(TopLeft, TopRight, BottomRight, BottomLeft);
+            if (corners == s_defaultCorners)
+            {
+                if (capture is { } pendingCapture)
+                    context.CustomEffect(pendingCapture, EffectEditingFrames.CaptureOnly, static (_, bounds) => bounds,
+                        CustomFilterEffectOptions.KeepsPlacement | CustomFilterEffectOptions.AcceptsMaterializedTargets);
+                return;
+            }
+
+            context.CustomEffect((corners, capture), Apply, TransformBounds, CustomFilterEffectOptions.AcceptsMaterializedTargets);
+        }
+    }
+}

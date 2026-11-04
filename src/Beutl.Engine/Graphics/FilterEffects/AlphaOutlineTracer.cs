@@ -388,3 +388,394 @@ public static class AlphaOutlineTracer
 
         return result;
     }
+
+    private static float SegmentDistanceSquared(Vector2 point, Vector2 a, Vector2 b)
+    {
+        Vector2 ab = b - a;
+        float lengthSquared = ab.LengthSquared();
+        if (lengthSquared == 0)
+            return Vector2.DistanceSquared(point, a);
+
+        float t = Math.Clamp(Vector2.Dot(point - a, ab) / lengthSquared, 0, 1);
+        return Vector2.DistanceSquared(point, a + t * ab);
+    }
+
+    // Moves each corner half coverage cut back to where its sides meet, removing the points around it, and records
+    // the corners' indices in order for the simplification to keep.
+    private static void RestoreCorners(List<Vector2> points, ContourBuffers buffers)
+    {
+        int count = points.Count;
+        var anchors = buffers.Anchors;
+        anchors.Clear();
+        PooledList<int> coarse = Simplify(points, CornerTolerance, [], buffers);
+        int sides = coarse.Count;
+        if (sides < 3)
+            return;
+
+        bool IsSide(int k) =>
+            Vector2.Distance(points[coarse[k % sides]], points[coarse[(k + 1) % sides]]) >= CornerSideLength;
+
+        int start = -1;
+        for (int k = 0; k < sides; k++)
+        {
+            if (IsSide(k))
+            {
+                start = k;
+                break;
+            }
+        }
+
+        if (start < 0)
+            return;
+
+        // Each pair of consecutive sides, with whatever short segments lie between them, may meet at a corner.
+        var corners = buffers.Corners;
+        corners.Clear();
+        Span<PointMark> marks = buffers.ResetMarks(count);
+        int inSide = start;
+        do
+        {
+            int outSide = inSide + 1;
+            while (!IsSide(outSide))
+                outSide++;
+
+            if (TryCorner(points, coarse, inSide, outSide, marks) is { } corner)
+                corners.Add(corner);
+
+            inSide = outSide;
+        } while (inSide < start + sides);
+
+        if (corners.Count == 0)
+            return;
+
+        // All sides have been fitted against the original points. Replace each claimed run at its first point,
+        // then compact in index order so a run wrapping past the end keeps its corner in the same place.
+        foreach ((int first, Vector2 point) in corners)
+        {
+            points[first] = point;
+            marks[first] = PointMark.Keep;
+        }
+
+        int written = 0;
+        for (int k = 0; k < count; k++)
+        {
+            if (marks[k] == PointMark.Remove)
+                continue;
+
+            if (marks[k] == PointMark.Keep)
+                anchors.Add(written);
+            points[written++] = points[k];
+        }
+
+        points.RemoveRange(written, count - written);
+    }
+
+    // The corner between two sides of the coarse outline, given as its segment indices, which may run past its end.
+    private static (int First, Vector2 Point)? TryCorner(
+        List<Vector2> points, PooledList<int> coarse, int inSide, int outSide, Span<PointMark> marks)
+    {
+        int count = points.Count;
+        int sides = coarse.Count;
+        int inStart = coarse[inSide % sides];
+        int inEnd = coarse[(inSide + 1) % sides];
+        int outStart = coarse[outSide % sides];
+        int outEnd = coarse[(outSide + 1) % sides];
+        (Vector2 inPoint, Vector2 inDirection) = FitSide(points, inStart, inEnd, cornerAtEnd: true);
+        (Vector2 outPoint, Vector2 outDirection) = FitSide(points, outStart, outEnd, cornerAtEnd: false);
+        float turnCos = Vector2.Dot(inDirection, outDirection);
+        if (turnCos > s_cornerMinTurnCos || turnCos < s_cornerMaxTurnCos)
+            return null;
+
+        float sine = Cross(inDirection, outDirection);
+        Vector2 corner = inPoint + Cross(outPoint - inPoint, outDirection) / sine * inDirection;
+        // The sides must meet ahead of where the in-side ends and behind where the out-side starts.
+        if (Vector2.Dot(corner - points[inEnd], inDirection) < -CornerOvershoot
+            || Vector2.Dot(points[outStart] - corner, outDirection) < -CornerOvershoot)
+        {
+            return null;
+        }
+
+        // Half the inside angle is half of 180 degrees less the turn; its tangent is (1 + cos turn) / sin turn.
+        float halfAngleTan = (1 + turnCos) / MathF.Abs(sine);
+        float reach = MathF.Min(CornerRadius / halfAngleTan, CornerMaxReach);
+
+        // The corner takes every point from the in-side's end to the out-side's start, and as far along each side
+        // as stays within reach, without taking either side whole. Each of them must keep to a side or stay within
+        // reach.
+        int Wrap(int index) => (index % count + count) % count;
+        int span = Wrap(outStart - inEnd);
+        int first = 0;
+        int inLength = Wrap(inEnd - inStart);
+        while (first > -inLength + 1 && Vector2.Distance(points[Wrap(inEnd + first - 1)], corner) <= reach)
+            first--;
+
+        int last = span;
+        int outLength = Wrap(outEnd - outStart);
+        while (last < span + outLength - 1 && Vector2.Distance(points[Wrap(inEnd + last + 1)], corner) <= reach)
+            last++;
+
+        for (int k = first; k <= last; k++)
+        {
+            int index = Wrap(inEnd + k);
+            Vector2 offset = points[index] - corner;
+            bool fits = offset.Length() <= reach
+                        || (MathF.Abs(Cross(offset, inDirection)) <= CornerSideTolerance
+                            && Vector2.Dot(offset, inDirection) <= CornerOvershoot)
+                        || (MathF.Abs(Cross(offset, outDirection)) <= CornerSideTolerance
+                            && Vector2.Dot(offset, outDirection) >= -CornerOvershoot);
+            if (marks[index] == PointMark.Remove || !fits)
+                return null;
+        }
+
+        // A rounded corner keeps its distance from where its sides meet.
+        float closest = Vector2.Distance(points[Wrap(inEnd + first)], corner);
+        for (int k = first; k < last; k++)
+        {
+            float distance = MathF.Sqrt(
+                SegmentDistanceSquared(corner, points[Wrap(inEnd + k)], points[Wrap(inEnd + k + 1)]));
+            closest = MathF.Min(closest, distance);
+        }
+
+        if (closest > CornerCut / halfAngleTan)
+            return null;
+
+        for (int k = first; k <= last; k++)
+            marks[Wrap(inEnd + k)] = PointMark.Remove;
+
+        return (Wrap(inEnd + first), corner);
+    }
+
+    // The line of a side, fitted to the traced points along it. Its ends may already bend into the corners, so only
+    // its middle counts, unless the outline runs straight on past the far end, where the coarse outline split one
+    // side in two: then the side is fitted whole from a fifth of the way in from the corner, since a sharp corner's
+    // position rests on its sides' directions, the more so the sharper it is. Returns a point on the line and its
+    // direction from start to end.
+    private static (Vector2 Point, Vector2 Direction) FitSide(List<Vector2> points, int start, int end, bool cornerAtEnd)
+    {
+        int count = points.Count;
+        int length = ((end - start) % count + count) % count;
+        Vector2 from = points[start];
+        Vector2 chord = points[end] - from;
+        float lengthSquared = chord.LengthSquared();
+        Vector2 chordDirection = Vector2.Normalize(chord);
+        float Along(Vector2 point) => Vector2.Dot(point - from, chord) / lengthSquared;
+
+        var middle = new LineFit();
+        for (int k = 0; k <= length; k++)
+        {
+            Vector2 point = points[(start + k) % count];
+            if (Along(point) is >= 0.2f and <= 0.8f)
+                middle.Add(point);
+        }
+
+        if (middle.Count < 2)
+            return (from, chordDirection);
+
+        (Vector2 centre, Vector2 direction) = middle.Line(chordDirection);
+        bool OnLine(Vector2 point) => MathF.Abs(Cross(point - centre, direction)) <= CornerTolerance;
+
+        LineFit whole = middle;
+        for (int k = 0; k <= length; k++)
+        {
+            Vector2 point = points[(start + k) % count];
+            float t = Along(point);
+            if ((cornerAtEnd ? t < 0.2f : t > 0.8f) && OnLine(point))
+                whole.Add(point);
+        }
+
+        int far = cornerAtEnd ? start : end;
+        int step = cornerAtEnd ? -1 : 1;
+        Vector2 previous = points[far];
+        float run = 0;
+        for (int k = 1; k < count - length; k++)
+        {
+            Vector2 point = points[((far + step * k) % count + count) % count];
+            if (!OnLine(point))
+                break;
+
+            run += Vector2.Distance(point, previous);
+            previous = point;
+            whole.Add(point);
+        }
+
+        return run >= CornerSideLength / 2 ? whole.Line(chordDirection) : (centre, direction);
+    }
+
+    // Total least squares for a line through points, summed in double so the spread across a long side does not
+    // cancel away.
+    private struct LineFit
+    {
+        private double _x, _y, _xx, _xy, _yy;
+
+        public int Count { get; private set; }
+
+        public void Add(Vector2 point)
+        {
+            _x += point.X;
+            _y += point.Y;
+            _xx += (double)point.X * point.X;
+            _xy += (double)point.X * point.Y;
+            _yy += (double)point.Y * point.Y;
+            Count++;
+        }
+
+        // The line's centre and its direction, pointing along the given one.
+        public readonly (Vector2 Centre, Vector2 Direction) Line(Vector2 along)
+        {
+            double x = _x / Count;
+            double y = _y / Count;
+            double xx = _xx / Count - x * x;
+            double xy = _xy / Count - x * y;
+            double yy = _yy / Count - y * y;
+            double angle = Math.Atan2(2 * xy, xx - yy) / 2;
+            var direction = new Vector2((float)Math.Cos(angle), (float)Math.Sin(angle));
+            return (new Vector2((float)x, (float)y), Vector2.Dot(direction, along) < 0 ? -direction : direction);
+        }
+    }
+
+    private static float Cross(Vector2 a, Vector2 b) => a.X * b.Y - a.Y * b.X;
+
+    private enum PointMark : byte { None, Keep, Remove }
+
+    // The coarse and final simplifications and the corner pass run in sequence on each contour.
+    private sealed class ContourBuffers : IDisposable
+    {
+        private readonly PooledList<PointMark> _marks = [];
+        public readonly PooledList<int> Kept = [];
+        public readonly PooledList<int> Anchors = [];
+        public readonly PooledList<(int First, Vector2 Point)> Corners = [];
+        public readonly Stack<(int Start, int End)> Pending = new();
+
+        public Span<PointMark> ResetMarks(int count)
+        {
+            _marks.Clear();
+            Span<PointMark> marks = _marks.AddSpan(count);
+            marks.Clear();
+            return marks;
+        }
+
+        public void Dispose()
+        {
+            _marks.Dispose();
+            Kept.Dispose();
+            Anchors.Dispose();
+            Corners.Dispose();
+        }
+    }
+
+    // The samples and the crossed edges of one trace. Sample (i, j) is the centre of pixel (i - 1, j - 1); cell
+    // (i, j) has samples (i, j) and (i + 1, j + 1) at its corners. Edges are numbered horizontal first, row by row.
+    private readonly struct Field(byte[] levels, int columns, int horizontalEdges, ulong[] visited)
+    {
+        public int Case(int i, int j)
+        {
+            int k = j * columns + i;
+            return (levels[k] > Level ? 8 : 0)
+                   | (levels[k + 1] > Level ? 4 : 0)
+                   | (levels[k + columns + 1] > Level ? 2 : 0)
+                   | (levels[k + columns] > Level ? 1 : 0);
+        }
+
+        public int Edge(int i, int j, int side)
+        {
+            return side switch
+            {
+                Top => j * (columns - 1) + i,
+                Bottom => (j + 1) * (columns - 1) + i,
+                Left => horizontalEdges + j * columns + i,
+                _ => horizontalEdges + j * columns + i + 1,
+            };
+        }
+
+        public bool IsVisited(int edge) => (visited[edge >> 6] & (1UL << (edge & 63))) != 0;
+
+        // Walks one contour from the given cell and side until it is back where it started, keeping the inside on
+        // the right. Every step marks a new edge, so the walk ends.
+        public void Follow(int i, int j, int entry, List<Vector2> points)
+        {
+            int edge = Edge(i, j, entry);
+            while (!IsVisited(edge))
+            {
+                visited[edge >> 6] |= 1UL << (edge & 63);
+                points.Add(Crossing(edge));
+                int exit = Exit(Case(i, j), entry, IsSaddleJoined(i, j));
+                switch (exit)
+                {
+                    case Top:
+                        j--;
+                        entry = Bottom;
+                        break;
+                    case Right:
+                        i++;
+                        entry = Left;
+                        break;
+                    case Bottom:
+                        j++;
+                        entry = Top;
+                        break;
+                    case Left:
+                        i--;
+                        entry = Right;
+                        break;
+                    default:
+                        return;
+                }
+
+                edge = Edge(i, j, entry);
+            }
+        }
+
+        // Whether the two inside corners of a saddle cell connect, decided by the cell's mean. A tie connects them,
+        // so pixels that touch only at a corner stay one shape.
+        private bool IsSaddleJoined(int i, int j)
+        {
+            int k = j * columns + i;
+            return levels[k] + levels[k + 1] + levels[k + columns] + levels[k + columns + 1] >= 4 * Level;
+        }
+
+        private Vector2 Crossing(int edge)
+        {
+            if (edge < horizontalEdges)
+            {
+                int j = edge / (columns - 1);
+                int i = edge - j * (columns - 1);
+                int k = j * columns + i;
+                float t = (Level - levels[k]) / (levels[k + 1] - levels[k]);
+                return new Vector2(i + t - 0.5f, j - 0.5f);
+            }
+            else
+            {
+                int index = edge - horizontalEdges;
+                int j = index / columns;
+                int i = index - j * columns;
+                int k = j * columns + i;
+                float t = (Level - levels[k]) / (levels[k + columns] - levels[k]);
+                return new Vector2(i - 0.5f, j + t - 0.5f);
+            }
+        }
+
+        private static int Exit(int shape, int entry, bool joined)
+        {
+            return (shape, entry) switch
+            {
+                (1, Left) => Bottom,
+                (2, Bottom) => Right,
+                (3, Left) => Right,
+                (4, Right) => Top,
+                (5, Left) => joined ? Top : Bottom,
+                (5, Right) => joined ? Bottom : Top,
+                (6, Bottom) => Top,
+                (7, Left) => Top,
+                (8, Top) => Left,
+                (9, Top) => Bottom,
+                (10, Top) => joined ? Right : Left,
+                (10, Bottom) => joined ? Left : Right,
+                (11, Top) => Right,
+                (12, Right) => Left,
+                (13, Right) => Bottom,
+                (14, Bottom) => Left,
+                _ => -1,
+            };
+        }
+    }
+}
