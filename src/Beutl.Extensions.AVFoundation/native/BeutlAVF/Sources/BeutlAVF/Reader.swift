@@ -248,3 +248,254 @@ final class VideoReaderContext {
         return sample
     }
 
+    private static func makeReaderAndOutput(
+        asset: AVURLAsset,
+        track: AVAssetTrack,
+        start: CMTime?,
+        pixelFormat: OSType
+    ) throws -> (AVAssetReader, AVAssetReaderTrackOutput) {
+        let reader: AVAssetReader
+        do {
+            reader = try AVAssetReader(asset: asset)
+        } catch {
+            throw BeutlAVFError.readerFailed(error.localizedDescription)
+        }
+
+        if let start = start {
+            reader.timeRange = CMTimeRange(start: start, duration: .positiveInfinity)
+        }
+
+        let settings: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        output.alwaysCopiesSampleData = false
+
+        guard reader.canAdd(output) else {
+            throw BeutlAVFError.readerFailed("Cannot add video output to AVAssetReader.")
+        }
+        reader.add(output)
+
+        if !reader.startReading() {
+            throw BeutlAVFError.readerFailed(reader.error?.localizedDescription ?? "startReading failed")
+        }
+
+        return (reader, output)
+    }
+
+    private static func pixelBuffer(from sample: CMSampleBuffer) throws -> CVPixelBuffer {
+        guard let buffer = CMSampleBufferGetImageBuffer(sample) else {
+            throw BeutlAVFError.readerFailed("CMSampleBufferGetImageBuffer returned nil.")
+        }
+        return buffer
+    }
+}
+
+final class AudioReaderContext {
+    static let outputBitDepth: Int = 32
+
+    private let outputLayout: AudioOutputLayout
+    private let outputBytesPerFrame: Int
+
+    private let asset: AVURLAsset
+    private let track: AVAssetTrack
+    private let cache: AudioSampleCache
+    private let thresholdSampleCount: Int
+    private let endTimestamp: CMTime
+
+    private var reader: AVAssetReader
+    private var output: AVAssetReaderTrackOutput
+    private var currentAudioTimestamp: CMTime = .zero
+    private var firstGapTimestamp: CMTime = .zero
+
+    let info: BeutlAudioInfo
+
+    init(asset: AVURLAsset, track: AVAssetTrack, options: BeutlReaderOptions) throws {
+        self.asset = asset
+        self.track = track
+        self.cache = AudioSampleCache(capacity: Int(options.maxAudioBufferSize))
+        self.thresholdSampleCount = Int(options.thresholdSampleCount)
+
+        let formatDescription = track.formatDescriptions.first.map { $0 as! CMFormatDescription }
+        let asbd = formatDescription.flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee }
+        let codecFourCC = formatDescription.map { Int32(bitPattern: CMFormatDescriptionGetMediaSubType($0)) } ?? 0
+        var layoutSize = 0
+        let sourceLayout = formatDescription.flatMap { CMAudioFormatDescriptionGetChannelLayout($0, sizeOut: &layoutSize) }
+        let outputLayout = AudioOutputLayout(
+            channelCount: asbd.map { Int($0.mChannelsPerFrame) }, sourceLayout: sourceLayout, layoutSize: layoutSize)
+        self.outputLayout = outputLayout
+        self.outputBytesPerFrame = outputLayout.channelCount * MemoryLayout<Float>.size
+        self.cache.reset(blockAlign: outputBytesPerFrame)
+
+        // naturalTimeScale can be the movie timescale rather than the sample rate. Prefer the ASBD rate.
+        let resolvedSampleRate = asbd?.mSampleRate ?? 0
+        let sampleRate = resolvedSampleRate > 0
+            ? Int(resolvedSampleRate.rounded())
+            : Int(track.naturalTimeScale)
+        let (reader, output) = try Self.makeReaderAndOutput(
+            asset: asset, track: track, start: nil, sampleRate: sampleRate, layout: outputLayout)
+        self.reader = reader
+        self.output = output
+
+        let timeRange = track.timeRange
+        self.endTimestamp = CMTimeRangeGetEnd(timeRange)
+        let duration = timeRange.duration
+        let durationSeconds = CMTimeGetSeconds(duration)
+        let durationRational = rational64(from: durationSeconds.isFinite ? durationSeconds : 0)
+
+        self.info = BeutlAudioInfo(
+            sampleRate: Int32(sampleRate),
+            codecFourCC: codecFourCC,
+            durationNum: durationRational.num,
+            durationDen: durationRational.den,
+            outputChannelCount: Int32(outputLayout.channelCount),
+            speakerMask: outputLayout.speakerMask)
+
+        try calibrateFirstGap()
+    }
+
+    func readSamples(
+        startSample: Int,
+        length: Int,
+        outBuffer: UnsafeMutableRawPointer,
+        capacityBytes: Int
+    ) throws -> Int {
+        let requiredBytes = length * outputBytesPerFrame
+        guard capacityBytes >= requiredBytes else {
+            throw BeutlAVFError.bufferTooSmall(required: requiredBytes, actual: capacityBytes)
+        }
+
+        // Zero-fill first so uncovered ranges read as silence instead of leaked memory.
+        outBuffer.initializeMemory(as: UInt8.self, repeating: 0, count: requiredBytes)
+
+        var cursor = startSample
+        var remaining = length
+        var buffer: UnsafeMutableRawPointer = outBuffer
+
+        if cache.copyInto(startSample: &cursor, remaining: &remaining, buffer: &buffer) {
+            return length
+        }
+
+        var currentSample = cache.lastAudioSampleNumber()
+        if currentSample == -1 {
+            currentSample = Int(currentAudioTimestamp.value)
+        }
+
+        let sampleRate = Int(info.sampleRate)
+        if cursor < currentSample || (currentSample + thresholdSampleCount) < cursor {
+            let streamTime = CMTime(value: CMTimeValue(cursor), timescale: CMTimeScale(sampleRate))
+            // Undo PTS normalization for the absolute track end and AVAssetReader time range.
+            let dest = CMTimeAdd(streamTime, firstGapTimestamp)
+            // AVAssetReader can fail to start when its timeRange begins at/past the track end.
+            // Treat that seek as EOF, preserving any frames already copied from the cache.
+            if endTimestamp.isNumeric && CMTimeCompare(dest, endTimestamp) >= 0 {
+                return length - remaining
+            }
+            try seek(to: dest)
+        }
+
+        while let _ = try readNextSample() {
+            if cache.copyInto(startSample: &cursor, remaining: &remaining, buffer: &buffer) {
+                return length
+            }
+        }
+        // Report only covered frames; the zero-filled tail is not part of the decoded result.
+        return length - remaining
+    }
+
+    private func seek(to timestamp: CMTime) throws {
+        cache.reset(blockAlign: outputBytesPerFrame)
+        let sampleRate = Int(info.sampleRate)
+        let (newReader, newOutput) = try Self.makeReaderAndOutput(
+            asset: asset, track: track, start: timestamp, sampleRate: sampleRate, layout: outputLayout)
+        self.reader = newReader
+        self.output = newOutput
+    }
+
+    private func readNextSample() throws -> CMSampleBuffer? {
+        guard let sample = output.copyNextSampleBuffer() else {
+            if reader.status == .failed {
+                throw BeutlAVFError.readerFailed(reader.error?.localizedDescription ?? "unknown")
+            }
+            return nil
+        }
+        guard CMSampleBufferDataIsReady(sample), CMSampleBufferIsValid(sample) else {
+            return try readNextSample()
+        }
+
+        var timestamp = CMSampleBufferGetPresentationTimeStamp(sample)
+        timestamp = CMTimeSubtract(timestamp, firstGapTimestamp)
+        let startSample = Int(timestamp.value)
+        cache.add(startSample: startSample, sample: sample)
+        currentAudioTimestamp = timestamp
+        return sample
+    }
+
+    private func calibrateFirstGap() throws {
+        guard let sample = try readNextSample() else {
+            throw BeutlAVFError.readerFailed("calibrateFirstGap: no samples available")
+        }
+        guard let format = CMSampleBufferGetFormatDescription(sample),
+              let delivered = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee else {
+            throw BeutlAVFError.readerFailed("Decoded audio has no stream description.")
+        }
+        guard delivered.mChannelsPerFrame == outputLayout.channelCount,
+              delivered.mBytesPerFrame == outputBytesPerFrame,
+              delivered.mFormatID == kAudioFormatLinearPCM,
+              delivered.mBitsPerChannel == Self.outputBitDepth,
+              delivered.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+              delivered.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0 else {
+            throw BeutlAVFError.readerFailed(
+                "Expected interleaved float32 audio with \(outputLayout.channelCount) channels and \(outputBytesPerFrame) bytes per frame; "
+                + "received \(delivered.mChannelsPerFrame) channels, \(delivered.mBytesPerFrame) bytes per frame, "
+                + "\(delivered.mBitsPerChannel) bits, format \(delivered.mFormatID), flags \(delivered.mFormatFlags).")
+        }
+        let firstAudioTimestamp = currentAudioTimestamp
+        try seek(to: .zero)
+        currentAudioTimestamp = .zero
+        firstGapTimestamp = firstAudioTimestamp
+    }
+
+    private static func makeReaderAndOutput(
+        asset: AVURLAsset,
+        track: AVAssetTrack,
+        start: CMTime?,
+        sampleRate: Int,
+        layout: AudioOutputLayout
+    ) throws -> (AVAssetReader, AVAssetReaderTrackOutput) {
+        let reader: AVAssetReader
+        do {
+            reader = try AVAssetReader(asset: asset)
+        } catch {
+            throw BeutlAVFError.readerFailed(error.localizedDescription)
+        }
+        if let start = start {
+            reader.timeRange = CMTimeRange(start: start, duration: .positiveInfinity)
+        }
+
+        var settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: outputBitDepth,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsNonInterleaved: false,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: layout.channelCount,
+        ]
+        if let layoutData = layout.data {
+            settings[AVChannelLayoutKey] = layoutData
+        }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        output.alwaysCopiesSampleData = false
+
+        guard reader.canAdd(output) else {
+            throw BeutlAVFError.readerFailed("Cannot add audio output to AVAssetReader.")
+        }
+        reader.add(output)
+
+        if !reader.startReading() {
+            throw BeutlAVFError.readerFailed(reader.error?.localizedDescription ?? "startReading failed")
+        }
+        return (reader, output)
+    }
+}

@@ -237,3 +237,243 @@ public sealed class IpcConnection : IDisposable
         try
         {
             return await MessageSerializer.ReadMessageAsync(_pipe, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _readLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// リクエストを送信し、レスポンスを待つ。
+    /// 多重化モードではIDベースルーティングを使い、並行リクエストを可能にする。
+    /// 通常モードでは送信→受信をatomicに行い、レスポンスの混在を防ぐ。
+    /// </summary>
+    /// <exception cref="System.OperationCanceledException">
+    /// <paramref name="ct"/> fired, or a host <c>CancelEncode</c> arriving in place of the expected response
+    /// surfaces as a cancellation (a cancel during an active encode is reported as cancellation rather than an
+    /// id mismatch).
+    /// </exception>
+    /// <exception cref="System.IO.IOException">The connection closed before a response was received.</exception>
+    /// <exception cref="FFmpegWorkerException">The worker reported an error in the response.</exception>
+    /// <exception cref="System.InvalidOperationException">The response id did not match the request id.</exception>
+    public async ValueTask<IpcMessage> SendAndReceiveAsync(IpcMessage request, CancellationToken ct = default)
+    {
+        if (IsMultiplexed)
+            return await SendAndReceiveMultiplexedAsync(request, ct).ConfigureAwait(false);
+
+        await _requestLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await MessageSerializer.WriteMessageAsync(_pipe, request, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
+
+            await _readLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var response = await MessageSerializer.ReadMessageAsync(_pipe, ct).ConfigureAwait(false)
+                    ?? throw new IOException("Connection closed while waiting for response.");
+
+                if (response.Error != null)
+                    throw new FFmpegWorkerException(
+                        response.Error, response.ErrorStackTrace, response.ErrorCode);
+
+                // CancelEncode is an out-of-band control message, not a reply to this request: during an
+                // active encode the host injects it with a fresh id while the worker is blocked here awaiting
+                // a frame/sample response, so it is read in place of that response and carries a non-matching
+                // id. Recognize it before the id-match check so a cancel surfaces as OperationCanceledException
+                // (which HandleStartAsync reports as "Cancelled") instead of "Response ID mismatch".
+                if (response.Type == MessageType.CancelEncode)
+                    throw new OperationCanceledException();
+
+                if (response.Id != request.Id)
+                    throw new InvalidOperationException(
+                        $"Response ID mismatch: expected {request.Id}, got {response.Id}");
+
+                return response;
+            }
+            finally
+            {
+                _readLock.Release();
+            }
+        }
+        finally
+        {
+            _requestLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// ペイロード付きリクエストを送信し、レスポンスのペイロードをデシリアライズして返す。
+    /// </summary>
+    public async ValueTask<TResponse> RequestAsync<TRequest, TResponse>(
+        MessageType requestType, MessageType responseType, TRequest payload, CancellationToken ct = default)
+    {
+        int id = NextId();
+        var request = IpcMessage.Create(id, requestType, payload);
+        var response = await SendAndReceiveAsync(request, ct).ConfigureAwait(false);
+
+        if (response.Type != responseType)
+            throw new InvalidOperationException(
+                $"Unexpected response type: expected {responseType}, got {response.Type}");
+
+        return response.GetPayload<TResponse>()
+            ?? throw new InvalidOperationException($"Failed to deserialize response payload for {responseType}");
+    }
+
+    private async ValueTask<IpcMessage> SendAndReceiveMultiplexedAsync(IpcMessage request, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_encodeCanceled)
+            throw new OperationCanceledException("Encoding was canceled by host.");
+
+        // 受信ループが既に死んでいたら、TCS をハングさせずに即時失敗する。
+        // 同じ fault インスタンスが複数 caller に rethrow されるため、各 caller の
+        // スタックトレースが残るよう ExceptionDispatchInfo 経由で投げる。
+        var fault = Volatile.Read(ref _receiveLoopFault);
+        if (fault != null)
+            ExceptionDispatchInfo.Capture(fault).Throw();
+
+        var tcs = new TaskCompletionSource<IpcMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Id 衝突は indexer 代入だと前 TCS を黙って捨てて永久 await になる。
+        // TryAdd で表面化させる。
+        if (!_pendingRequests.TryAdd(request.Id, tcs))
+        {
+            throw new InvalidOperationException(
+                $"Request id {request.Id} is already in flight on this multiplexed connection.");
+        }
+
+        // TryAdd の後に acquire-read で fault / cancel を再読する。受信ループ側の
+        // Volatile.Write (release) と対になり、ドレイン後の登録による永久 await を防ぐ。
+        if (_encodeCanceled)
+        {
+            _pendingRequests.TryRemove(new KeyValuePair<int, TaskCompletionSource<IpcMessage>>(request.Id, tcs));
+            throw new OperationCanceledException("Encoding was canceled by host.");
+        }
+
+        fault = Volatile.Read(ref _receiveLoopFault);
+        if (fault != null)
+        {
+            _pendingRequests.TryRemove(new KeyValuePair<int, TaskCompletionSource<IpcMessage>>(request.Id, tcs));
+            ExceptionDispatchInfo.Capture(fault).Throw();
+        }
+
+        try
+        {
+            // SendAsync 前にキャンセルを購読する。送信中・受信待機中いずれの局面でも
+            // ct 発火を tcs に伝播させる必要がある。Register は ObjectDisposedException
+            // を投げうるため try 内に置き、失敗時も finally で pending を撤去する。
+            using var registration = ct.Register(static state =>
+            {
+                var (innerTcs, token) = ((TaskCompletionSource<IpcMessage> Tcs, CancellationToken Token))state!;
+                innerTcs.TrySetCanceled(token);
+            }, (tcs, ct));
+
+            await SendAsync(request, ct).ConfigureAwait(false);
+            var response = await tcs.Task.ConfigureAwait(false);
+
+            if (response.Error != null)
+                throw new FFmpegWorkerException(
+                    response.Error, response.ErrorStackTrace, response.ErrorCode);
+
+            return response;
+        }
+        finally
+        {
+            // 自身が登録した TCS のみを撤去する。受信ループが先にスロットを取り出して
+            // 別の登録に差し替わっていた場合、KeyValuePair オーバーロードの参照不一致で
+            // TryRemove は失敗し、他リクエストの TCS を取り違えて消すのを防ぐ。
+            _pendingRequests.TryRemove(new KeyValuePair<int, TaskCompletionSource<IpcMessage>>(request.Id, tcs));
+        }
+    }
+
+    private void InvokeDroppedResponseHandler(IpcMessage message)
+    {
+        var handler = DroppedResponseHandler;
+        if (handler == null) return;
+        try
+        {
+            handler(message);
+        }
+        catch (Exception ex) when (!IsFatal(ex))
+        {
+            // ハンドラ例外は受信ループを止めない。診断のため上位ロガーへ送る。
+            WriteDiagnostic(
+                $"IpcConnection.DroppedResponseHandler threw {ex.GetType().Name} for message Id={message.Id} Type={message.Type}.",
+                ex);
+        }
+    }
+
+    private void WriteDiagnostic(string message, Exception? exception = null)
+    {
+        var logger = DiagnosticLogger;
+        if (logger != null)
+        {
+            try
+            {
+                logger(message, exception);
+                return;
+            }
+            catch (Exception ex) when (!IsFatal(ex))
+            {
+                Trace.TraceError(
+                    $"IpcConnection.DiagnosticLogger threw {ex.GetType().Name}: {ex}. Original message: {message}{(exception != null ? " | " + exception : string.Empty)}");
+                return;
+            }
+        }
+
+        Trace.TraceError(exception != null ? $"{message} {exception}" : message);
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
+        ExceptionDispatchInfo? fatalToRethrow = null;
+        try
+        {
+            _receiveLoopCts?.Cancel();
+
+            // 受信ループを待ってからパイプを破棄する。先に破棄すると自己 Dispose が "broken pipe" として
+            // 待機中の要求に伝わる。待機には上限があるので、ループが止まらなくても Dispose は完走する。
+            try
+            {
+                if (_receiveLoopTask is { } task && !task.Wait(TimeSpan.FromSeconds(5)))
+                {
+                    // ループが止まらなかった。続行はするが、痕跡を残す。
+                    WriteDiagnostic("IpcConnection.Dispose: receive loop did not exit within 5s; proceeding with disposal.");
+                }
+            }
+            catch (AggregateException ex)
+            {
+                // 例外は待機中の要求へ伝播済みだが、根因をたどれるよう記録する。
+                WriteDiagnostic("IpcConnection.Dispose: receive loop ended with exception.", ex);
+
+                // 致命系 (OOM/SOE/AVE) は握りつぶさず、リソースを解放した後に投げ直す。
+                var fatal = ex.InnerExceptions.FirstOrDefault(IsFatal);
+                if (fatal != null)
+                {
+                    fatalToRethrow = ExceptionDispatchInfo.Capture(fatal);
+                }
+            }
+        }
+        finally
+        {
+            // task.Wait がほかの例外で抜けても、ハンドルを必ず解放する。
+            _receiveLoopCts?.Dispose();
+            _requestLock.Dispose();
+            _writeLock.Dispose();
+            _readLock.Dispose();
+            _pipe.Dispose();
+        }
+
+        fatalToRethrow?.Throw();
+    }
+}

@@ -332,3 +332,338 @@ public sealed class FFmpegWorkerProcess : IDisposable
 
         IpcConnection connection;
         try
+        {
+            lock (_lifetimeGate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                connection = CreateConnection(pipeServer);
+                _connection = connection;
+            }
+        }
+        catch
+        {
+            pipeServer.Dispose();
+            throw;
+        }
+
+        // ハンドシェイク待機（プロトコルバージョン検証）
+        var handshake = await connection.ReceiveAsync(ct).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("Worker closed connection during handshake");
+        _handshake = ValidateHandshake(handshake);
+
+        // デコード用接続は多重化モードで起動（複数リーダーからの並行リクエスト対応）
+        // Startup cancellation belongs to this caller; the shared receive loop lives until connection disposal.
+        if (_multiplexed)
+            connection.StartMultiplexedReceive();
+
+        lock (_lifetimeGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _isReady = true;
+        }
+    }
+
+    private ProcessStartInfo CreateWorkerStartInfo(string pipeName, CancellationToken ct)
+    {
+        var startInfo = new ProcessStartInfo();
+        _configureWorkerStart(startInfo);
+        ct.ThrowIfCancellationRequested();
+        startInfo.ArgumentList.Add("--pipe");
+        startInfo.ArgumentList.Add(pipeName);
+        startInfo.ArgumentList.Add("--parent");
+        startInfo.ArgumentList.Add(Environment.ProcessId.ToString());
+        startInfo.UseShellExecute = false;
+        startInfo.CreateNoWindow = true;
+        startInfo.RedirectStandardError = true;
+        startInfo.RedirectStandardOutput = true;
+        return startInfo;
+    }
+
+    private static async Task WaitForWorkerConnectionAsync(
+        NamedPipeServerStream pipeServer, Process process, FFmpegWorkerLogPump logPump, CancellationToken ct)
+    {
+        // パイプ接続待機 + Worker早期終了検出
+        using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        connectCts.CancelAfter(TimeSpan.FromSeconds(30));
+
+        var connectTask = pipeServer.WaitForConnectionAsync(connectCts.Token);
+        var exitTask = process.WaitForExitAsync(connectCts.Token);
+        var completed = await Task.WhenAny(connectTask, exitTask).ConfigureAwait(false);
+
+        if (completed == exitTask)
+        {
+            // キャンセル経由でexitTaskが完了した場合は OperationCanceledException を再スロー
+            await exitTask.ConfigureAwait(false);
+
+            int code = process.ExitCode;
+            // WaitForExitAsync drains the redirected streams before completing.
+            string stderr = logPump.GetStandardErrorTail();
+            string details = stderr.Length == 0 ? string.Empty : $"{Environment.NewLine}Worker stderr: {stderr}";
+
+            // 敗者となった connectTask の例外を観測しておく（UnobservedTaskException 防止）
+            connectCts.Cancel();
+            ObserveFault(connectTask);
+
+            pipeServer.Dispose();
+            // 2 says that there are none, and 4 that they cannot be loaded, as when a part of them is damaged or gone. Both need another
+            // installation.
+            if (code is 2 or 4)
+            {
+#if !BEUTL_FFMPEG_WORKER
+                // A real probe observed the libraries missing: throttle the next probe.
+                FFmpegLibraryState.ArmReprobeCooldown();
+#endif
+                throw new FFmpegLibrariesNotFoundException(
+                    $"FFmpeg worker exited because the FFmpeg libraries could not be {(code == 2 ? "found" : "loaded")}." + details);
+            }
+            throw new InvalidOperationException(
+                $"FFmpeg worker exited unexpectedly with code {code} before establishing connection." + details);
+        }
+
+        // 接続が先に成立。例外があれば伝播させる
+        await connectTask.ConfigureAwait(false);
+        // 敗者となった exitTask の例外を観測しておく（UnobservedTaskException 防止）
+        ObserveFault(exitTask);
+    }
+
+    private static void ObserveFault(Task task)
+    {
+        _ = task.ContinueWith(
+            static t => { _ = t.Exception; },
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private static IpcConnection CreateConnection(NamedPipeServerStream pipeServer)
+    {
+        return new IpcConnection(pipeServer)
+        {
+            // 受信ループ / Dispose 異常系の診断は ILogger に転送する。
+            // LogError(Exception?, ...) は ex が null でも受け付ける。
+            DiagnosticLogger = (msg, ex) => s_logger.LogError(ex, "{Message}", msg),
+            // 現状ホスト側のリードはキャンセルトークンを渡しておらず、
+            // 共有メモリは参照カウントで管理されるため通常は呼ばれない。
+            // 将来 CancellationToken 対応リードを追加した際のリグレッション検知として
+            // 観測のみログに残す (実際のバッファ解放は消費側の責務とする)。
+            DroppedResponseHandler = msg => s_logger.LogWarning(
+                "Dropped IPC response Id={Id} Type={Type}; no awaiter present.", msg.Id, msg.Type)
+        };
+    }
+
+    private static HandshakeMessage? ValidateHandshake(IpcMessage handshake)
+    {
+        if (handshake.Type != MessageType.HandshakeAck)
+            throw new InvalidOperationException($"Invalid handshake: expected HandshakeAck, got {handshake.Type}");
+
+        var handshakePayload = handshake.GetPayload<HandshakeMessage>();
+        if (handshakePayload != null && handshakePayload.ProtocolVersion != ProtocolConstants.CurrentVersion)
+            throw new InvalidOperationException(
+                $"Protocol version mismatch: host={ProtocolConstants.CurrentVersion}, worker={handshakePayload.ProtocolVersion}");
+
+        return handshakePayload;
+    }
+
+    internal static Exception CreateWorkerStartCanceledException(CancellationToken ct)
+    {
+        return ct.IsCancellationRequested
+            ? new OperationCanceledException(ct)
+            : new TimeoutException("FFmpeg worker failed to connect within 30 seconds");
+    }
+
+    private static void ConfigureWorkerProcess(ProcessStartInfo startInfo)
+    {
+        string dotnetHost = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH")
+            ?? (OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet");
+
+        WorkerCommand command = ResolveWorkerCommand(
+            AppContext.BaseDirectory, OperatingSystem.IsWindows(), dotnetHost, File.Exists);
+
+        startInfo.FileName = command.FileName;
+        if (command.DllArgument is { } dll)
+        {
+            // DLL mode: pass the worker assembly as the first argument to the dotnet host.
+            startInfo.ArgumentList.Insert(0, dll);
+        }
+    }
+
+    internal readonly record struct WorkerCommand(string FileName, string? DllArgument);
+
+    /// <summary>
+    /// Resolves how to launch the GPL worker process. Dev builds isolate it under an
+    /// <c>FFmpegWorker/</c> subdirectory (so it never overwrites the app's shared assemblies); Nuke
+    /// publishes lay it out flat. Requires the worker DLL and its runtime configuration/dependency
+    /// manifests; skips incomplete layouts. Prefers the subdir over the flat layout, and an apphost
+    /// over DLL mode; when no apphost exists, launches the DLL via the dotnet host.
+    /// </summary>
+    internal static WorkerCommand ResolveWorkerCommand(
+        string baseDirectory, bool isWindows, string dotnetHost, Func<string, bool> fileExists)
+    {
+        (string exeSuffix, string subDirStem, string flatStem) = GetWorkerStems(baseDirectory, isWindows);
+        foreach (string stem in new[] { subDirStem, flatStem })
+        {
+            if (!IsWorkerDeploymentComplete(stem, fileExists))
+                continue;
+
+            string apphostPath = stem + exeSuffix;
+            return fileExists(apphostPath)
+                ? new WorkerCommand(apphostPath, null)
+                : new WorkerCommand(dotnetHost, stem + ".dll");
+        }
+
+        throw new FileNotFoundException(
+            "No complete FFmpeg worker deployment was found in FFmpegWorker/ or the application directory. "
+            + "Each layout requires Beutl.FFmpegWorker.dll, Beutl.FFmpegWorker.runtimeconfig.json, "
+            + "and Beutl.FFmpegWorker.deps.json.");
+    }
+
+    /// <summary>Reports whether a launchable Beutl.FFmpegWorker is present under
+    /// <paramref name="baseDirectory"/> (FFmpegWorker/ subdir, then flat layout).</summary>
+    public static bool IsWorkerAvailable(string baseDirectory)
+    {
+        (_, string subDirStem, string flatStem) = GetWorkerStems(baseDirectory, OperatingSystem.IsWindows());
+        return IsWorkerDeploymentComplete(subDirStem, File.Exists)
+            || IsWorkerDeploymentComplete(flatStem, File.Exists);
+    }
+
+    private static bool IsWorkerDeploymentComplete(string stem, Func<string, bool> fileExists)
+        => fileExists(stem + ".dll")
+            && fileExists(stem + ".runtimeconfig.json")
+            && fileExists(stem + ".deps.json");
+
+    private static (string ExeSuffix, string SubDirStem, string FlatStem) GetWorkerStems(
+        string baseDirectory, bool isWindows)
+    {
+        string exeSuffix = isWindows ? ".exe" : "";
+        string subDirStem = Path.Combine(baseDirectory, "FFmpegWorker", "Beutl.FFmpegWorker");
+        string flatStem = Path.Combine(baseDirectory, "Beutl.FFmpegWorker");
+        return (exeSuffix, subDirStem, flatStem);
+    }
+
+    private void Cleanup(bool graceful = false)
+    {
+        IpcConnection? connection;
+        Process? process;
+        FFmpegWorkerLogPump? logPump;
+        lock (_lifetimeGate)
+        {
+            _isReady = false;
+            connection = _connection;
+            _connection = null;
+            process = _process;
+            _process = null;
+            logPump = _logPump;
+            _logPump = null;
+        }
+
+        try
+        {
+            try
+            {
+                if (graceful && connection != null)
+                    RequestGracefulShutdown(connection);
+            }
+            finally
+            {
+                connection?.Dispose();
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (process != null)
+                    KillAndDispose(process);
+            }
+            finally
+            {
+                logPump?.Dispose();
+            }
+        }
+    }
+
+    private static void RequestGracefulShutdown(IpcConnection connection)
+    {
+        try
+        {
+            connection.SendAsync(IpcMessage.CreateSimple(0, MessageType.Shutdown))
+                .AsTask().Wait(3000);
+        }
+        catch (Exception ex)
+        {
+            s_logger.LogWarning(ex, "Graceful shutdown of FFmpeg worker failed");
+        }
+    }
+
+    // Kill returns before the process is gone. Waiting for it keeps a caller that removes what the worker created from
+    // racing a worker that is still creating it. A kill takes milliseconds; a process still there after this is stuck
+    // in the kernel, where waiting longer would not help.
+    private static readonly TimeSpan s_killedExitTimeout = TimeSpan.FromSeconds(3);
+
+    private static void KillAndDispose(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                try
+                {
+                    process.Kill();
+                    if (!process.WaitForExit(s_killedExitTimeout))
+                        s_logger.LogWarning("FFmpeg worker did not exit within {Timeout} of being killed", s_killedExitTimeout);
+                }
+                catch (InvalidOperationException) { }
+                catch (Exception ex)
+                {
+                    s_logger.LogWarning(ex, "Failed to kill worker process");
+                }
+            }
+        }
+        finally
+        {
+            process.Dispose();
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_lifetimeGate)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            _isReady = false;
+            // Cancellation also owns a lease, since callbacks can complete startup inline.
+            _activeCalls++;
+        }
+
+        try
+        {
+            _lifetimeCancellation.Cancel();
+        }
+        finally
+        {
+            try
+            {
+                // Retire owned resources even if a synchronous availability observer is blocked.
+                Cleanup(graceful: true);
+            }
+            finally
+            {
+                Exit();
+            }
+        }
+    }
+
+    private void CompleteDisposal()
+    {
+        try
+        {
+            _startLock.Dispose();
+        }
+        finally
+        {
+            _lifetimeCancellation.Dispose();
+        }
+    }
+}
