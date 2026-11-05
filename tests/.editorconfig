@@ -1,0 +1,7 @@
+# Settings that apply to every test project.
+
+[*.cs]
+
+# A fixture records its graph once and asserts, so the replay hazard BESG003 guards against cannot occur.
+# It stays a suggestion so a genuinely suspicious one is still visible.
+dotnet_diagnostic.BESG003.severity = suggestion

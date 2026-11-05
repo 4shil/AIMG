@@ -1,0 +1,318 @@
+# Remote control protocol
+
+The protocol the Beutl mobile app ([b-editor/beutl-mobile](https://github.com/b-editor/beutl-mobile)) uses to control
+the desktop app. The desktop is the **host**; the phone is the **client** and always starts a connection.
+
+- Reference implementation: `src/Beutl.RemoteControl` (C#). `RemoteClient` is the client side the mobile apps follow.
+- Message types: [`protocol.schema.json`](protocol.schema.json), generated from the C# types. Generate the Swift and
+  Kotlin types from it. Do not edit it by hand; see [Changing the protocol](#changing-the-protocol).
+
+The protocol has four layers. Each is independent of the one below it.
+
+| Layer | Job |
+|---|---|
+| Transport | Carries text frames in order: the Beutl Web relay, or a WebRTC DataChannel. |
+| Handshake and encryption | Authenticates both devices and seals every later frame. |
+| Session | Numbers messages so a session survives reconnects and moves between transports. |
+| JSON-RPC 2.0 | Requests, responses and notifications, after an `initialize` that agrees on a version and features. |
+
+## Transports
+
+A transport carries **frames**: one JSON object per transport message, as UTF-8 text. It must deliver frames in order
+or end; it never reorders or silently drops a frame. Two transports exist:
+
+- **Beutl Web relay.** Always available while the desktop is signed in to the account. The relay forwards frames
+  between the two devices without reading them. It is used for the project list, threads and notifications.
+- **WebRTC DataChannel.** While a project is open on the phone, the session moves to a reliable, ordered DataChannel
+  on the same peer connection as the preview stream, for lower latency. It works over TURN-only paths like the
+  preview does.
+
+Moving between them is the same operation as reconnecting: the client runs a new handshake on the new transport and
+resumes its session there (see [Sessions](#sessions)). Nothing is lost, and the old transport is released.
+
+A JSON-RPC message (the `body` below) may be at most 128 KiB of UTF-8 (`RemoteProtocol.MaxMessageBytes`). Sealed and
+wrapped for the relay, it stays under the 256 KiB a DataChannel message may have. Methods page or split anything
+larger. A side refuses to send a larger message; a host whose result would be too large answers `-32603` instead.
+
+### Beutl Web relay
+
+`GET /api/v3/remote/relay` upgrades to a WebSocket into a relay for the signed-in account (the same `Authorization`
+and, for native sign-in, `DPoP` headers as other API calls). The query names the device:
+`role` (`host` for a desktop, `client` for a phone), `key` (its public key, see [Keys](#keys)), `name`, `platform`
+and `version`, each at most 100 characters. Implementation: beutl-web `packages/api/src/remote/relay.ts`.
+
+The relay addresses a device by its key **fingerprint**. Messages are JSON text, at most 512 KiB:
+
+| Direction | Message |
+|---|---|
+| relay → device | `{"type":"peers","peers":[{role,key,fingerprint,name,platform,version}]}`: the other online devices of the account, sent whenever they change. |
+| device → relay | `{"type":"frame","to":<fingerprint>,"connection":<id>,"frame":<frame text>}` |
+| relay → device | `{"type":"frame","from":<fingerprint>,"connection":<id>,"frame":<frame text>}` |
+| device → relay → device | `{"type":"close","to"/"from":<fingerprint>,"connection":<id>}`: ends one connection. |
+| relay → device | `{"type":"unreachable","to":<fingerprint>,"connection":<id>}`: the receiver is not online. |
+
+A **connection** is one transport: the phone picks a new ID (1 to 64 characters of `A-Za-z0-9_-`) for each attempt,
+and the first frame on it is a `hello`. A device that leaves the `peers` list ends all its connections. A device that
+connects again replaces its earlier socket (close code 4000); an account may have 16 devices online. A socket ends
+after an hour (close code 4001) so that the device authenticates again; it reconnects and its sessions resume. The relay never
+reads the frames, and does not check that a socket holds its key's private key: the handshake does.
+
+#### Published devices
+
+Opening the relay socket also **publishes** the device: Beutl Web records its role, key, fingerprint and labels for
+the account, and updates them each time it connects. The record stays while the device is offline, so a phone can
+list desktops it cannot reach right now and knows their keys before it connects.
+
+| Request | Result |
+|---|---|
+| `GET /api/v3/remote/devices` | `{"devices":[{role,key,fingerprint,name,platform,version,createdAt,lastSeenAt}]}`, most recently seen first. |
+| `DELETE /api/v3/remote/devices/{fingerprint}` | Forgets a device (`204`, or `404` with `remoteDeviceNotFound`). It is published again the next time it connects. |
+
+An account keeps at most 32 published devices; publishing one more forgets the device seen longest ago. Online
+status comes from the relay's `peers`, not from this list.
+
+### WebRTC DataChannel
+
+The preview's peer connection has a negotiated, reliable and ordered DataChannel with ID 1 and label `beutl-control`
+(beside `beutl-playback`, ID 0). Each text message is one frame; the phone sends the `hello`. A new offer for the same
+viewer replaces the peer, and with it the channel, which ends that transport.
+
+The phone opens that peer connection for a project with `preview/offer` (see [Playback](#playback-playback)): the
+offer, the answer and the ICE candidates travel on the phone's remote-control session, over whichever transport it
+uses: the relay, or a DataChannel that is already open. So no pairing code or Beutl Web preview room is involved. The
+Mobile Preview tab's stream, which a browser joins with a pairing code, has the same channel.
+
+## Keys
+
+Every device has one long-term **P-256** key pair. The private key never leaves the device. The public key is written
+as the uncompressed SEC1 point (`0x04 || X || Y`, 65 bytes) in **unpadded base64url** (87 characters). Its
+**fingerprint** is the base64url SHA-256 of those 65 bytes; a person compares it when approving a device.
+
+Each device publishes its public key through Beutl Web (see [Published devices](#published-devices)). Beutl Web only
+distributes keys: the desktop trusts a phone's
+key only after its user approves it on the desktop, so a compromised Beutl Web cannot add a device unnoticed. An
+approved device may perform every action; there are no per-action permissions. Revoking a device on the desktop ends
+its sessions at once.
+
+On the desktop, "Control from a phone" in the Account settings turns control on and off while the relay socket stays
+open to the signed-in account. Turning it off ends every session and refuses every phone, approved or not, on every
+transport with `control-off`; a phone can therefore tell a running desktop that does not allow control from one that
+is not running. While control is on, an unknown phone's hello gets `approval-required`, and the desktop shows a
+notification with Allow and Deny, naming the phone as the relay lists it and the first 16 characters of its
+fingerprint. Deny refuses the key until Beutl restarts. Signing out closes the relay socket. The desktop keeps its
+key pair and the approved phones in `~/.beutl/remote-control/` (`identity.key`, readable only by the user, and
+`state.json`); they are not synced between computers.
+
+Receivers must check that a public key is a point on the curve before using it (an invalid point can leak the private
+key through ECDH). `RemotePublicKey.TryParse` shows the check.
+
+P-256, HKDF-SHA256 and AES-256-GCM are available without extra libraries in .NET, Apple's CryptoKit and Android.
+
+## Handshake
+
+The first frames on a transport are in the clear:
+
+```text
+client                                              host
+  hello   { version, from, to, ephemeral, nonce } -->
+          <-- welcome { ephemeral, nonce }    or    reject { reason }
+```
+
+- `version` is the **wire version**, currently `1`. It covers the framing, the key exchange and the session messages.
+  A host that sees another value answers `reject` with `unsupported-version`.
+- `from` and `to` are the client's and the host's long-term public keys. A host answers `wrong-host` to a hello for
+  another key.
+- `ephemeral` is a P-256 key pair created for this connection only; `nonce` is 32 random bytes in base64url.
+
+The host checks whether control from a phone is allowed and then the client's key against its trust list. While
+control is off, every hello gets `reject` with `control-off`. An unknown key gets `reject` with `approval-required`
+while the desktop asks its user; the client tries again later. A key the host will not trust gets `untrusted`.
+
+### Key derivation
+
+Both sides compute three ECDH agreements (each the raw 32-byte X coordinate, as every platform's ECDH returns it):
+
+| | Client computes | Host computes | Proves |
+|---|---|---|---|
+| `ee` | client ephemeral × host ephemeral | host ephemeral × client ephemeral | forward secrecy |
+| `es` | client ephemeral × host static | host static × client ephemeral | only the real host holds the host key |
+| `se` | client static × host ephemeral | host ephemeral × client static | only the real client holds the client key |
+
+```text
+transcript = SHA-256("beutl-remote/1" || 0x00 || clientStatic || hostStatic
+                     || clientEphemeral || hostEphemeral || clientNonce || hostNonce)
+               (keys as 65-byte points, nonces as 32 bytes)
+keys       = HKDF-SHA256(ikm = ee || es || se, salt = transcript, info = "beutl-remote/1 keys", length = 64)
+clientToHost = keys[0..32], hostToClient = keys[32..64]
+```
+
+A peer without the right private key derives different keys, so the first sealed frame it receives fails to open and
+the transport is closed. There is no separate confirmation step.
+
+### Sealed frames
+
+Every frame after `welcome` is
+
+```json
+{ "type": "sealed", "counter": 0, "data": "<base64url ciphertext || 16-byte tag>" }
+```
+
+- AES-256-GCM with the key for that direction.
+- Nonce: four zero bytes, then `counter` as a big-endian 64-bit integer.
+- Associated data: the 32-byte transcript.
+- `counter` starts at 0 in each direction on each transport and increases by one per frame. A receiver accepts only
+  the next value, which rules out replayed, reordered and skipped frames. Any failure closes the transport; the
+  session resumes on the next one.
+
+The plaintext is one **session message**, a JSON object with a `type`.
+
+## Sessions
+
+A session is one logical conversation between a phone and a desktop. It outlives its transports.
+
+The client's first sealed message on a transport is `open`; the host answers `opened`:
+
+```json
+{ "type": "open", "resume": { "session": "<id>", "received": 41 } }
+{ "type": "opened", "session": "<id>", "resumed": true, "received": 17 }
+```
+
+- Omit `resume` to start a new session.
+- `received` is the highest message number that side has received in order.
+- `resumed: false` means the host started a **new** session, for example because it restarted or the old session
+  expired. The client must fail what was in flight on the old session, send `initialize` again and **fetch its state
+  again** (resync).
+- A session belongs to the key that started it. Naming another device's session ID starts a new session instead.
+
+Application messages travel as
+
+```json
+{ "type": "message", "seq": 42, "ack": 17, "body": { "jsonrpc": "2.0", ... } }
+```
+
+- `seq` numbers each side's messages on the session from 1. A receiver accepts only `received + 1`, ignores numbers it
+  has already received, and closes the transport on a gap.
+- `ack` acknowledges everything up to that number. Each side keeps its unacknowledged messages and, after `opened`,
+  sends again every message above the peer's `received`, in order.
+- `{ "type": "ack", "ack": n }` acknowledges when there is nothing else to send. The reference implementation sends one
+  after 32 unacknowledged messages or 200 ms, whichever comes first.
+- `{ "type": "close", "reason": "..." }` ends the session for good, as when a device is revoked.
+
+When a transport ends, the host keeps the session for 10 minutes (`RemoteHostOptions.ResumeWindow`) for the client to
+resume. A side that holds more than 4096 unacknowledged messages ends the session; the client then starts a new one
+and resyncs.
+
+Before resuming on a new transport, the client stops reading the old one, so the `received` it sends cannot change
+while the host answers. The host, likewise, stops the old transport before it answers `opened`.
+
+## JSON-RPC 2.0
+
+`body` is a [JSON-RPC 2.0](https://www.jsonrpc.org/specification) request, notification or response object. Batches
+are not used. Either side may send requests and notifications; the host mostly sends notifications (events) and the
+client mostly sends requests.
+
+### initialize
+
+The first request on a new session, from the client:
+
+```json
+{ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+  "params": { "protocolVersion": 1, "minProtocolVersion": 1,
+              "capabilities": ["threads", "playback"],
+              "client": { "name": "Beutl for iOS", "version": "1.0" } } }
+```
+
+The host answers with the highest protocol version both speak and the capabilities both support:
+
+```json
+{ "jsonrpc": "2.0", "id": 1,
+  "result": { "protocolVersion": 1, "capabilities": ["threads"],
+              "host": { "name": "Beutl", "version": "2.0.0" } } }
+```
+
+- Both sides use only that version and those capabilities, so an older app keeps working with a newer desktop and
+  the other way round. Methods built on this channel name the capability they need.
+- With no version in common the host answers error `-32003` with `data: { minProtocolVersion, protocolVersion }`.
+- Until `initialize` succeeds the host answers every other request with `-32002`. A resumed session is not
+  initialized again.
+- Readers ignore object members they do not know, so a newer peer may add optional members without a new version.
+
+### Cancellation
+
+`$/cancelRequest` with `params: { "id": <request id> }` asks the peer to stop a request. The peer answers the request
+with `-32800`, or with its result if it had already finished.
+
+### Error codes
+
+| Code | Meaning |
+|---|---|
+| -32700, -32600, -32601, -32602, -32603 | The JSON-RPC 2.0 standard errors. |
+| -32002 | Not initialized: call `initialize` first. |
+| -32003 | No protocol version in common. |
+| -32004 | The method needs a capability that was not negotiated. |
+| -32800 | The request was cancelled. |
+| -32010 | The project ID is not in the host's list. |
+| -32011 | The project has no thumbnail. |
+| -32012 | The project file no longer exists. |
+| -32013 | Another window on the host has the project, or is opening it. |
+| -32014 | The host could not read the project; its window shows why. |
+| -32015 | The host has no window to load the project in. |
+| -32016 | The thread, or the tool call, is not in the project. |
+| -32017 | The project is not loaded on the host; open it with `projects/open` first. |
+| -32018 | The request waits for no answer: it was answered already, on the host or by another phone, or its turn ended. |
+| -32019 | The thread is busy with something a message cannot wait for, such as a change of its settings. |
+
+Internal errors carry no exception text, which could name local paths.
+
+## Methods
+
+Each group of methods sits behind a capability that the client lists in `initialize`. A host that does not support
+it leaves it out of its answer, and answers the group's methods with `-32601`. A host that supports it answers them
+with `-32004` when the client did not list it. The parameter and result types are in
+the schema by the names below.
+
+### Projects (`projects`)
+
+The project list the app opens on: the host's recent projects, most recent first, as its start screen lists them
+(at most 100). Hosted repositories that are not cloned on the host are not listed.
+
+| Method | Direction | Parameters | Result |
+|---|---|---|---|
+| `projects/list` | client → host | none | `RemoteProjectList` |
+| `projects/thumbnail` | client → host | `RemoteThumbnailParams` | `RemoteThumbnail` |
+| `projects/changed` | host → client notification | `RemoteProjectsChanged` | |
+| `projects/open` | client → host | `RemoteProjectOpenParams` | `RemoteProjectOpened` |
+| `projects/close` | client → host | `RemoteProjectCloseParams` | none |
+
+- A `RemoteProject` carries the project's ID (the ID in its project file, or one derived from its path when the file
+  cannot be read or a copy listed with it has that ID; use the listed ID in other requests), name, path, last edited time, the size,
+  frame rate and length of the scene it opens with, its agent threads (not archived) and unread threads, its agent
+  state (`idle`, `working`, or `needsApproval` while a turn waits for a permission or an answer), whether it is
+  loaded on the host now, and a thumbnail version. A project whose file is gone stays listed with `isMissing` and
+  no details.
+- The host reads these from the files and caches them; it does not load the projects to list them.
+- `projects/thumbnail` sends the thumbnail as a JPEG in base64, its longest side at most `maxSize` and never larger
+  than the host's own (480 x 270). Pass the `version` you have: while it is current the host answers without a
+  picture.
+- After the client's first `projects/list`, the host sends `projects/changed` when the list changes: a project added,
+  removed or reordered, a turn starting, waiting or ending, a thread added or read, a project loaded or unloaded, or a
+  new thumbnail. It carries the changed entries, the removed IDs and the whole order, so the client never polls.
+  A burst of changes is sent as one notification.
+
+#### Opening a project
+
+`projects/open` loads the project on the host without changing what its window shows: in the background, as an
+agent's `open_project` does while the window shows another project, and in the background too when the window shows
+none. The window's project, tabs and last opened project stay as they are. If the project is loaded already, shown
+or opened by another phone, the phone joins it as it is (`joined: true`). The result carries the project's entry, its
+scenes, the scene to preview (the one it opens on) and its agent threads that are not archived, at most 100
+(`moreThreads` says there are more). With `threads.paging`, the list also stops at 96 KiB of encoded summaries.
+When `moreThreads` is set, fetch the complete list with `threads/list` from the beginning, including archived threads.
+
+The project stays loaded while a phone has it open, an agent turn or a command that a turn left in the background runs
+in it, or the window shows it. A phone leaves it with `projects/close`, or when its session ends (the resume window has
+passed); a close sent while the open is still loading counts too, and an open that fails or is cancelled holds nothing.
+Once none of those holds, the host saves and unloads it after its idle timeout (Settings, "Unload idle projects"), so a
+phone that reconnects within that time finds it still loaded.
+
+#### Creating a project from a template (`projects.create`)

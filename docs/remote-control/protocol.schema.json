@@ -1,0 +1,3023 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/b-editor/beutl/blob/main/docs/remote-control/protocol.schema.json",
+  "title": "Beutl remote control protocol",
+  "description": "Wire version 1, protocol version 1. Generated from src/Beutl.RemoteControl; see docs/remote-control/README.md.",
+  "$defs": {
+    "AgentAssistantMessageCompleted": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "assistantMessageCompleted"
+        },
+        "text": {
+          "type": "string"
+        },
+        "messageId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "parentToolCallId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "text",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentAssistantTextDelta": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "assistantTextDelta"
+        },
+        "text": {
+          "type": "string"
+        },
+        "messageId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "parentToolCallId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "text",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentBackgroundWorkChanged": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "backgroundWorkChanged"
+        },
+        "running": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "turnId": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "toolCallId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "turnId",
+              "toolCallId"
+            ]
+          }
+        },
+        "waitsForTurn": {
+          "type": "boolean"
+        },
+        "mayGoOn": {
+          "type": "boolean",
+          "default": false
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "running",
+        "waitsForTurn",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentCompactionCompleted": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "compactionCompleted"
+        },
+        "usedHandoff": {
+          "type": "boolean",
+          "default": false
+        },
+        "succeeded": {
+          "type": "boolean",
+          "default": true
+        },
+        "contextUsage": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "usedTokens": {
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ],
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "default": null
+            },
+            "contextWindowTokens": {
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ],
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "default": null
+            },
+            "inputTokens": {
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ],
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "default": null
+            },
+            "outputTokens": {
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ],
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "default": null
+            },
+            "cachedInputTokens": {
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ],
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "default": null
+            }
+          },
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentCompactionStarted": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "compactionStarted"
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentComposerSuggestionsChanged": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "composerSuggestionsChanged"
+        },
+        "suggestions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "command",
+                  "skill"
+                ]
+              },
+              "argumentHint": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "source": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "name",
+              "kind"
+            ]
+          }
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "suggestions",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentContextCleared": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "contextCleared"
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentContextCompacted": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "contextCompacted"
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentContextUsageUpdated": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "contextUsageUpdated"
+        },
+        "usage": {
+          "type": "object",
+          "properties": {
+            "usedTokens": {
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ],
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "default": null
+            },
+            "contextWindowTokens": {
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ],
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "default": null
+            },
+            "inputTokens": {
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ],
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "default": null
+            },
+            "outputTokens": {
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ],
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "default": null
+            },
+            "cachedInputTokens": {
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ],
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "default": null
+            }
+          }
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "usage",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentErrorNotice": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "errorNotice"
+        },
+        "message": {
+          "type": "string"
+        },
+        "diagnosticKind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "cliMissing",
+            "authRequired",
+            "outdatedCli",
+            "rateLimited",
+            "mcpUnavailable",
+            "sessionUnavailable",
+            "generic",
+            null
+          ],
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "message",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentNextMessagePredicted": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "nextMessagePredicted"
+        },
+        "text": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "text",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentPermissionRequested": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "permissionRequested"
+        },
+        "request": {
+          "type": "object",
+          "properties": {
+            "requestId": {
+              "type": "string"
+            },
+            "threadId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "turnId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "toolName": {
+              "type": "string"
+            },
+            "mcpServerName": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "isReadOnly": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "options": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "object",
+                "properties": {
+                  "decision": {
+                    "type": "string",
+                    "enum": [
+                      "allowOnce",
+                      "allowAlways",
+                      "rejectOnce",
+                      "rejectAlways"
+                    ]
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "decision",
+                  "label"
+                ]
+              },
+              "default": null
+            }
+          },
+          "required": [
+            "requestId",
+            "threadId",
+            "turnId",
+            "toolName"
+          ]
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "request",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentPermissionResolved": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "permissionResolved"
+        },
+        "requestId": {
+          "type": "string"
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "allowOnce",
+            "allowAlways",
+            "rejectOnce",
+            "rejectAlways"
+          ]
+        },
+        "wasPresented": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "requestId",
+        "decision",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentPlanUpdated": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "planUpdated"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "pending",
+                  "inProgress",
+                  "completed"
+                ]
+              }
+            },
+            "required": [
+              "text",
+              "status"
+            ]
+          }
+        },
+        "explanation": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "steps",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentReasoningDelta": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "reasoningDelta"
+        },
+        "text": {
+          "type": "string"
+        },
+        "parentToolCallId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "text",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentSessionStateChanged": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "sessionStateChanged"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "open",
+            "closed"
+          ]
+        },
+        "externalSessionId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "lastEntryId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "state",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentSessionTitleChanged": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "sessionTitleChanged"
+        },
+        "title": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "title",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentThreadModelChanged": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "threadModelChanged"
+        },
+        "providerId": {
+          "type": "string"
+        },
+        "previousModel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "previousEffort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "providerId",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentThreadProviderChanged": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "threadProviderChanged"
+        },
+        "previousProviderId": {
+          "type": "string"
+        },
+        "providerId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "previousProviderId",
+        "providerId",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentTimelineEvent": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/AgentUserMessage"
+        },
+        {
+          "$ref": "#/$defs/AgentAssistantTextDelta"
+        },
+        {
+          "$ref": "#/$defs/AgentAssistantMessageCompleted"
+        },
+        {
+          "$ref": "#/$defs/AgentReasoningDelta"
+        },
+        {
+          "$ref": "#/$defs/AgentToolCallStarted"
+        },
+        {
+          "$ref": "#/$defs/AgentToolCallUpdated"
+        },
+        {
+          "$ref": "#/$defs/AgentToolCallCompleted"
+        },
+        {
+          "$ref": "#/$defs/AgentPlanUpdated"
+        },
+        {
+          "$ref": "#/$defs/AgentPermissionRequested"
+        },
+        {
+          "$ref": "#/$defs/AgentPermissionResolved"
+        },
+        {
+          "$ref": "#/$defs/AgentUserQuestionRequested"
+        },
+        {
+          "$ref": "#/$defs/AgentUserQuestionResolved"
+        },
+        {
+          "$ref": "#/$defs/AgentComposerSuggestionsChanged"
+        },
+        {
+          "$ref": "#/$defs/AgentBackgroundWorkChanged"
+        },
+        {
+          "$ref": "#/$defs/AgentUsageLimitsChanged"
+        },
+        {
+          "$ref": "#/$defs/AgentTurnStarted"
+        },
+        {
+          "$ref": "#/$defs/AgentTurnPhaseChanged"
+        },
+        {
+          "$ref": "#/$defs/AgentTurnUsageUpdated"
+        },
+        {
+          "$ref": "#/$defs/AgentContextUsageUpdated"
+        },
+        {
+          "$ref": "#/$defs/AgentContextCompacted"
+        },
+        {
+          "$ref": "#/$defs/AgentCompactionStarted"
+        },
+        {
+          "$ref": "#/$defs/AgentCompactionCompleted"
+        },
+        {
+          "$ref": "#/$defs/AgentContextCleared"
+        },
+        {
+          "$ref": "#/$defs/AgentThreadModelChanged"
+        },
+        {
+          "$ref": "#/$defs/AgentThreadProviderChanged"
+        },
+        {
+          "$ref": "#/$defs/AgentTurnCompleted"
+        },
+        {
+          "$ref": "#/$defs/AgentTurnFailed"
+        },
+        {
+          "$ref": "#/$defs/AgentTurnCancelled"
+        },
+        {
+          "$ref": "#/$defs/AgentTurnHistoryRecorded"
+        },
+        {
+          "$ref": "#/$defs/AgentSessionStateChanged"
+        },
+        {
+          "$ref": "#/$defs/AgentSessionTitleChanged"
+        },
+        {
+          "$ref": "#/$defs/AgentNextMessagePredicted"
+        },
+        {
+          "$ref": "#/$defs/AgentErrorNotice"
+        },
+        {
+          "$ref": "#/$defs/AgentUiSurfaceStateChanged"
+        }
+      ]
+    },
+    "AgentToolCallCompleted": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "toolCallCompleted"
+        },
+        "toolCallId": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "running",
+            "completed",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "outputs": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string"
+              },
+              "text": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "mimeType": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "data": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "default": null
+        },
+        "parentToolCallId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "toolCallId",
+        "status",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentToolCallStarted": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "toolCallStarted"
+        },
+        "toolCallId": {
+          "type": "string"
+        },
+        "toolName": {
+          "type": "string"
+        },
+        "mcpServerName": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "input": {
+          "default": null
+        },
+        "parentToolCallId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "subagent": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "role": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            }
+          },
+          "default": null
+        },
+        "isBackground": {
+          "type": "boolean",
+          "default": false
+        },
+        "backgroundTitle": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "toolCallId",
+        "toolName",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentToolCallUpdated": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "toolCallUpdated"
+        },
+        "toolCallId": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "running",
+            "completed",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "parentToolCallId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "toolCallId",
+        "status",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentTurnCancelled": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "turnCancelled"
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentTurnCompleted": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "turnCompleted"
+        },
+        "durationMs": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "pattern": "^-?(?:0|[1-9]\\d*)$",
+          "default": null
+        },
+        "inputTokens": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "pattern": "^-?(?:0|[1-9]\\d*)$",
+          "default": null
+        },
+        "outputTokens": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "pattern": "^-?(?:0|[1-9]\\d*)$",
+          "default": null
+        },
+        "cachedInputTokens": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "pattern": "^-?(?:0|[1-9]\\d*)$",
+          "default": null
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "contextUsage": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "usedTokens": {
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ],
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "default": null
+            },
+            "contextWindowTokens": {
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ],
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "default": null
+            },
+            "inputTokens": {
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ],
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "default": null
+            },
+            "outputTokens": {
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ],
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "default": null
+            },
+            "cachedInputTokens": {
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ],
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "default": null
+            }
+          },
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentTurnFailed": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "turnFailed"
+        },
+        "error": {
+          "type": "string"
+        },
+        "diagnosticKind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "cliMissing",
+            "authRequired",
+            "outdatedCli",
+            "rateLimited",
+            "mcpUnavailable",
+            "sessionUnavailable",
+            "generic",
+            null
+          ],
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "error",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentTurnHistoryRecorded": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "turnHistoryRecorded"
+        },
+        "transactionCount": {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "pattern": "^-?(?:0|[1-9]\\d*)$"
+        },
+        "changes": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "default": null
+        },
+        "scenes": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "scene": {
+                "type": "string"
+              },
+              "transactionCount": {
+                "type": [
+                  "string",
+                  "integer"
+                ],
+                "pattern": "^-?(?:0|[1-9]\\d*)$"
+              },
+              "sceneId": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "changes": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "default": null
+                    },
+                    "oldValue": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "text": {
+                          "type": "string"
+                        },
+                        "color": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "default": null
+                        },
+                        "seconds": {
+                          "type": [
+                            "string",
+                            "number",
+                            "null"
+                          ],
+                          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+                          "default": null
+                        }
+                      },
+                      "required": [
+                        "text"
+                      ],
+                      "default": null
+                    },
+                    "newValue": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "text": {
+                          "type": "string"
+                        },
+                        "color": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "default": null
+                        },
+                        "seconds": {
+                          "type": [
+                            "string",
+                            "number",
+                            "null"
+                          ],
+                          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+                          "default": null
+                        }
+                      },
+                      "required": [
+                        "text"
+                      ],
+                      "default": null
+                    },
+                    "timeSeconds": {
+                      "type": [
+                        "string",
+                        "number",
+                        "null"
+                      ],
+                      "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+                      "default": null
+                    },
+                    "objectIds": {
+                      "type": [
+                        "array",
+                        "null"
+                      ],
+                      "items": {
+                        "type": "string"
+                      },
+                      "default": null
+                    },
+                    "property": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "default": null
+                    },
+                    "keyFrameId": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "default": null
+                    },
+                    "markerId": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "default": null
+                    },
+                    "count": {
+                      "type": [
+                        "string",
+                        "integer"
+                      ],
+                      "pattern": "^-?(?:0|[1-9]\\d*)$",
+                      "default": 1
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "title"
+                  ]
+                },
+                "default": null
+              },
+              "elements": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "elementId": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "changed",
+                        "added",
+                        "removed"
+                      ]
+                    },
+                    "startSeconds": {
+                      "type": [
+                        "string",
+                        "number"
+                      ],
+                      "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$"
+                    },
+                    "durationSeconds": {
+                      "type": [
+                        "string",
+                        "number"
+                      ],
+                      "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$"
+                    },
+                    "layer": {
+                      "type": [
+                        "string",
+                        "integer"
+                      ],
+                      "pattern": "^-?(?:0|[1-9]\\d*)$"
+                    },
+                    "changes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "type": "string"
+                          },
+                          "title": {
+                            "type": "string"
+                          },
+                          "path": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "default": null
+                          },
+                          "oldValue": {
+                            "type": [
+                              "object",
+                              "null"
+                            ],
+                            "properties": {
+                              "text": {
+                                "type": "string"
+                              },
+                              "color": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "default": null
+                              },
+                              "seconds": {
+                                "type": [
+                                  "string",
+                                  "number",
+                                  "null"
+                                ],
+                                "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+                                "default": null
+                              }
+                            },
+                            "required": [
+                              "text"
+                            ],
+                            "default": null
+                          },
+                          "newValue": {
+                            "type": [
+                              "object",
+                              "null"
+                            ],
+                            "properties": {
+                              "text": {
+                                "type": "string"
+                              },
+                              "color": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "default": null
+                              },
+                              "seconds": {
+                                "type": [
+                                  "string",
+                                  "number",
+                                  "null"
+                                ],
+                                "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+                                "default": null
+                              }
+                            },
+                            "required": [
+                              "text"
+                            ],
+                            "default": null
+                          },
+                          "timeSeconds": {
+                            "type": [
+                              "string",
+                              "number",
+                              "null"
+                            ],
+                            "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+                            "default": null
+                          },
+                          "objectIds": {
+                            "type": [
+                              "array",
+                              "null"
+                            ],
+                            "items": {
+                              "type": "string"
+                            },
+                            "default": null
+                          },
+                          "property": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "default": null
+                          },
+                          "keyFrameId": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "default": null
+                          },
+                          "markerId": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "default": null
+                          },
+                          "count": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ],
+                            "pattern": "^-?(?:0|[1-9]\\d*)$",
+                            "default": 1
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "title"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "elementId",
+                    "name",
+                    "status",
+                    "startSeconds",
+                    "durationSeconds",
+                    "layer",
+                    "changes"
+                  ]
+                },
+                "default": null
+              },
+              "elementCount": {
+                "type": [
+                  "string",
+                  "integer",
+                  "null"
+                ],
+                "pattern": "^-?(?:0|[1-9]\\d*)$",
+                "default": null
+              },
+              "changeCount": {
+                "type": [
+                  "string",
+                  "integer",
+                  "null"
+                ],
+                "pattern": "^-?(?:0|[1-9]\\d*)$",
+                "default": null
+              }
+            },
+            "required": [
+              "scene",
+              "transactionCount"
+            ]
+          },
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "transactionCount",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentTurnPhaseChanged": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "turnPhaseChanged"
+        },
+        "phase": {
+          "type": "string",
+          "enum": [
+            "thinking",
+            "responding",
+            "runningTool",
+            "compacting",
+            "retrying"
+          ]
+        },
+        "toolName": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "phase",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentTurnStarted": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "turnStarted"
+        },
+        "isContinuation": {
+          "type": "boolean"
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentTurnUsageUpdated": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "turnUsageUpdated"
+        },
+        "inputTokens": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "pattern": "^-?(?:0|[1-9]\\d*)$",
+          "default": null
+        },
+        "outputTokens": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "pattern": "^-?(?:0|[1-9]\\d*)$",
+          "default": null
+        },
+        "cachedInputTokens": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "pattern": "^-?(?:0|[1-9]\\d*)$",
+          "default": null
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentUiSurfaceStateChanged": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "uiSurfaceStateChanged"
+        },
+        "surfaceTurnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "toolCallId": {
+          "type": "string"
+        },
+        "surfaceId": {
+          "type": "string"
+        },
+        "selectedOptionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "formValues": true,
+        "formSkipped": {
+          "type": "boolean"
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "toolCallId",
+        "surfaceId",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentUsageLimitsChanged": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "usageLimitsChanged"
+        },
+        "limits": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "usedPercent": {
+                "type": [
+                  "string",
+                  "number"
+                ],
+                "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$"
+              },
+              "windowMinutes": {
+                "type": [
+                  "string",
+                  "integer",
+                  "null"
+                ],
+                "pattern": "^-?(?:0|[1-9]\\d*)$",
+                "default": null
+              },
+              "resetsAt": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "default": null
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "isReached": {
+                "type": "boolean",
+                "default": false
+              }
+            },
+            "required": [
+              "usedPercent"
+            ]
+          }
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "limits",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentUserMessage": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "userMessage"
+        },
+        "text": {
+          "type": "string"
+        },
+        "attachments": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "mediaType": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "detail": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "isImage": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "path",
+              "label",
+              "isImage"
+            ]
+          },
+          "default": null
+        },
+        "includeSceneContext": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "mentions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "scene",
+                  "element",
+                  "file",
+                  "object"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "targetId": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "path": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "detail": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "token": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "sceneId": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "elementId": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "typeName": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "startSeconds": {
+                "type": [
+                  "string",
+                  "number",
+                  "null"
+                ],
+                "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+                "default": null
+              },
+              "endSeconds": {
+                "type": [
+                  "string",
+                  "number",
+                  "null"
+                ],
+                "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+                "default": null
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ]
+          },
+          "default": null
+        },
+        "notes": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "startSeconds": {
+                "type": [
+                  "string",
+                  "number"
+                ],
+                "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$"
+              },
+              "text": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "endSeconds": {
+                "type": [
+                  "string",
+                  "number",
+                  "null"
+                ],
+                "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+                "default": null
+              },
+              "sceneId": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "sceneName": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "region": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "x": {
+                    "type": [
+                      "string",
+                      "number"
+                    ],
+                    "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$"
+                  },
+                  "y": {
+                    "type": [
+                      "string",
+                      "number"
+                    ],
+                    "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$"
+                  },
+                  "width": {
+                    "type": [
+                      "string",
+                      "number"
+                    ],
+                    "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$"
+                  },
+                  "height": {
+                    "type": [
+                      "string",
+                      "number"
+                    ],
+                    "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$"
+                  },
+                  "path": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": [
+                        "string",
+                        "number"
+                      ],
+                      "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$"
+                    },
+                    "default": null
+                  }
+                },
+                "required": [
+                  "x",
+                  "y",
+                  "width",
+                  "height"
+                ],
+                "default": null
+              },
+              "elements": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "isBehind": {
+                      "type": "boolean",
+                      "default": false
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                },
+                "default": null
+              },
+              "imagePath": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "id",
+              "startSeconds"
+            ]
+          },
+          "default": null
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "text",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentUserQuestionRequested": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "userQuestionRequested"
+        },
+        "request": {
+          "type": "object",
+          "properties": {
+            "requestId": {
+              "type": "string"
+            },
+            "threadId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "turnId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "questions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "options": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "label": {
+                          "type": "string"
+                        },
+                        "description": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "default": null
+                        }
+                      },
+                      "required": [
+                        "label"
+                      ]
+                    },
+                    "default": null
+                  },
+                  "isSecret": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "header": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "default": null
+                  },
+                  "multiSelect": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "isOther": {
+                    "type": "boolean",
+                    "default": true
+                  }
+                },
+                "required": [
+                  "id",
+                  "text"
+                ]
+              }
+            }
+          },
+          "required": [
+            "requestId",
+            "threadId",
+            "turnId",
+            "questions"
+          ]
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "request",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "AgentUserQuestionResolved": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "userQuestionResolved"
+        },
+        "requestId": {
+          "type": "string"
+        },
+        "answered": {
+          "type": "boolean"
+        },
+        "threadId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "type",
+        "requestId",
+        "answered",
+        "threadId",
+        "timestamp"
+      ]
+    },
+    "RemoteAckMessage": {
+      "description": "Acknowledges received messages when there is nothing else to send.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "ack"
+        },
+        "ack": {
+          "description": "The highest sequence number this side has received in order.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "ack"
+      ]
+    },
+    "RemoteAgentModel": {
+      "description": "A model of an agent provider.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The model's ID, for threads/create.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The model's name.",
+          "type": "string"
+        },
+        "reasoningEfforts": {
+          "description": "The reasoning efforts it takes, for threads/create; empty when it takes none.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "defaultReasoningEffort": {
+          "description": "Its default reasoning effort.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "isDefault": {
+          "description": "The provider uses this model when none is chosen.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "reasoningEfforts"
+      ]
+    },
+    "RemoteAgentProvider": {
+      "description": "An agent provider, such as Claude Code or Codex.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The provider's ID, for threads/create.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The provider's name.",
+          "type": "string"
+        },
+        "isAvailable": {
+          "description": "The provider's CLI was found on the host. A turn of a provider that is not fails and says why.",
+          "type": "boolean"
+        },
+        "models": {
+          "description": "Its models as it last reported them, or the built-in ones before that.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "The model's ID, for threads/create.",
+                "type": "string"
+              },
+              "name": {
+                "description": "The model's name.",
+                "type": "string"
+              },
+              "reasoningEfforts": {
+                "description": "The reasoning efforts it takes, for threads/create; empty when it takes none.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "defaultReasoningEffort": {
+                "description": "Its default reasoning effort.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "isDefault": {
+                "description": "The provider uses this model when none is chosen.",
+                "type": "boolean",
+                "default": false
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "reasoningEfforts"
+            ]
+          }
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "isAvailable",
+        "models"
+      ]
+    },
+    "RemoteAgentProviders": {
+      "description": "The result of agents/providers: the agent providers set up on the host, as its Agent tab offers them.",
+      "type": "object",
+      "properties": {
+        "providers": {
+          "description": "The providers, in the order the Agent tab lists them.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "The provider's ID, for threads/create.",
+                "type": "string"
+              },
+              "name": {
+                "description": "The provider's name.",
+                "type": "string"
+              },
+              "isAvailable": {
+                "description": "The provider's CLI was found on the host. A turn of a provider that is not fails and says why.",
+                "type": "boolean"
+              },
+              "models": {
+                "description": "Its models as it last reported them, or the built-in ones before that.",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "description": "The model's ID, for threads/create.",
+                      "type": "string"
+                    },
+                    "name": {
+                      "description": "The model's name.",
+                      "type": "string"
+                    },
+                    "reasoningEfforts": {
+                      "description": "The reasoning efforts it takes, for threads/create; empty when it takes none.",
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "defaultReasoningEffort": {
+                      "description": "Its default reasoning effort.",
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "default": null
+                    },
+                    "isDefault": {
+                      "description": "The provider uses this model when none is chosen.",
+                      "type": "boolean",
+                      "default": false
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name",
+                    "reasoningEfforts"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "isAvailable",
+              "models"
+            ]
+          }
+        },
+        "defaultProviderId": {
+          "description": "The provider a new thread uses unless another is chosen; absent when none is set.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "defaultPermissionMode": {
+          "description": "The permission mode a new thread uses unless another is chosen.",
+          "$ref": "#/$defs/RemotePermissionMode"
+        }
+      },
+      "required": [
+        "providers"
+      ]
+    },
+    "RemoteAgentState": {
+      "enum": [
+        "idle",
+        "working",
+        "needsApproval"
+      ]
+    },
+    "RemoteCancelParams": {
+      "description": "The params of $/cancelRequest.",
+      "type": "object",
+      "properties": {
+        "id": true
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "RemoteCloseMessage": {
+      "description": "Ends the session. Neither side resumes it afterwards.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "close"
+        },
+        "reason": {
+          "description": "Why the session ended, for logs.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    "RemoteDataMessage": {
+      "description": "One JSON-RPC 2.0 message, numbered so it can be sent again after a reconnect.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "message"
+        },
+        "seq": {
+          "description": "Numbers this side's messages on the session, from 1.",
+          "type": "integer"
+        },
+        "ack": {
+          "description": "The highest sequence number this side has received in order.",
+          "type": "integer"
+        },
+        "body": true
+      },
+      "required": [
+        "type",
+        "seq",
+        "ack",
+        "body"
+      ]
+    },
+    "RemoteExport": {
+      "description": "An export of a project scene, as the host reports its progress.",
+      "type": "object",
+      "properties": {
+        "exportId": {
+          "description": "The export's ID.",
+          "type": "string"
+        },
+        "projectId": {
+          "description": "The project's ID.",
+          "type": "string"
+        },
+        "scene": {
+          "description": "The scene file path that was exported.",
+          "type": "string"
+        },
+        "state": {
+          "description": "What the export is doing.",
+          "$ref": "#/$defs/RemoteExportState"
+        },
+        "completedFrames": {
+          "description": "Frames written so far.",
+          "type": "integer"
