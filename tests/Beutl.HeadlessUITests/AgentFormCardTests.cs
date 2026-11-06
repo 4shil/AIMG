@@ -1,0 +1,279 @@
+﻿using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Headless;
+using Avalonia.Headless.NUnit;
+using Avalonia.Input;
+using Avalonia.Input.Raw;
+using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
+using Avalonia.Media;
+using Avalonia.Media.Fonts;
+using Avalonia.Styling;
+using Avalonia.VisualTree;
+using Beutl.Agents;
+using Beutl.Editor.Components.AgentTab;
+using Beutl.Editor.Components.AgentTab.GenerativeUi;
+using Beutl.Editor.Components.AgentTab.ViewModels;
+using Beutl.Editor.Components.AgentTab.Views;
+using Beutl.Language;
+using Beutl.Testing.Headless;
+using SkiaSharp;
+
+namespace Beutl.HeadlessUITests;
+
+[TestFixture, NonParallelizable]
+public sealed class AgentFormCardTests
+{
+    private const string CaptureFixture = "agent-rich-form";
+    private const string Title = "Title setup";
+    private const string MissingFont = "Beutl Missing Font 4813";
+
+    [AvaloniaTest]
+    public async Task Form_fits_the_dock_sends_typed_answers_and_shows_a_summary_after_reload()
+    {
+        await using var workspace = new AgentTabTestWorkspace();
+        string images = Directory.CreateDirectory(Path.Combine(workspace.Root, "renders")).FullName;
+        string installedFont = InstalledFontFamily();
+        var surface = new AgentUiSurface("title-setup", Title, new AgentUiFormNode(
+        [
+            new AgentUiChoiceField("looks", "Looks",
+            [
+                new AgentUiChoiceOption("warm", "Warm", "Orange glow", Image: WritePng(images, "warm.png", SKColor.Parse("#d0773a"))),
+                new AgentUiChoiceOption("gone", "Gone", Image: Path.Combine(images, "gone.png")),
+                new AgentUiChoiceOption("cool", "Cool", Color: "#3A73D0"),
+                new AgentUiChoiceOption("wide", "Widescreen", Aspect: "16:9")
+            ], Multiple: true, Help: "Pick any that fit.", Required: true),
+            new AgentUiNumberField("threshold", "Silence threshold", -60, 0, 5, "dB", -40),
+            new AgentUiColorField("accent", "Accent color", Required: true),
+            new AgentUiPaletteField("palette", "Palette", ["#112233"], 3, Help: "Up to three colors."),
+            new AgentUiDurationField("hold", "Hold", 2.5, 0.5, 10, Required: true),
+            new AgentUiFontField("font", "Title font", [installedFont, MissingFont], Required: true),
+            new AgentUiToggleField("captions", "Burn in captions"),
+            new AgentUiTextField("note", "Note", Placeholder: "Anything else?", MaxLength: 40)
+        ]));
+        workspace.Bridge.Script = (request, _) =>
+        {
+            if (request.Text == "Ask me")
+                EmitPresentUi(workspace, request, surface, "questions");
+            return Task.CompletedTask;
+        };
+
+        using var vm = workspace.CreateWorkspace(workspace.Editor);
+        await vm.InitializeAsync();
+        vm.Prompt = "Ask me";
+        await vm.SendAsync();
+        await HeadlessTestHelpers.WaitUntilAsync(() => !vm.IsRunning && vm.DisplayTimeline.OfType<AgentSurfaceItem>().Any());
+        AgentSurfaceItem item = vm.DisplayTimeline.OfType<AgentSurfaceItem>().Single();
+        int UserMessages() => vm.Timeline.OfType<AgentUserItem>().Count();
+
+        using var theme = AgentTabViewTests.UseDockTheme(ThemeVariant.Dark);
+        var view = new AgentTabView { DataContext = vm };
+        Window window = AgentTabViewTests.CreateDockWindow(view, ThemeVariant.Dark, 420, 1500);
+        try
+        {
+            window.Show();
+            AgentFormCard card = await WaitForFormAsync(view);
+            var looks = card.Editor<AgentFormChoiceEditor>("looks");
+            var threshold = card.Editor<AgentFormNumberEditor>("threshold");
+            var accent = card.Editor<AgentFormColorEditor>("accent");
+            var palette = card.Editor<AgentFormPaletteEditor>("palette");
+            var hold = card.Editor<AgentFormDurationEditor>("hold");
+            var font = card.Editor<AgentFormFontEditor>("font");
+            var captions = card.Editor<AgentFormToggleEditor>("captions");
+            var note = card.Editor<AgentFormTextEditor>("note");
+
+            // Every field fits the narrow dock; images load or show a placeholder, and fonts preview in their own face.
+            Assert.Multiple(() =>
+            {
+                Assert.That(card.Editors, Has.Count.EqualTo(8));
+                foreach (AgentFormFieldEditor editor in card.Editors)
+                {
+                    // Help reaches keyboard and screen reader users through the input, not only the pointer's info glyph.
+                    if (!string.IsNullOrWhiteSpace(editor.Field.Help))
+                    {
+                        Control[] focusable = editor.Root.GetLogicalDescendants().OfType<Control>()
+                            .Where(control => control.Focusable && control.Name != "InfoGlyph").ToArray();
+                        Assert.That(focusable, Is.Not.Empty, editor.Field.Id);
+                        Assert.That(focusable.Select(Avalonia.Automation.AutomationProperties.GetHelpText),
+                            Has.All.EqualTo(editor.Field.Help), editor.Field.Id);
+                    }
+                    Assert.That(editor.Root.Bounds.Width, Is.GreaterThan(100), editor.Field.Id);
+                    Assert.That(editor.Root.TranslatePoint(new Point(editor.Root.Bounds.Width, 0), card)!.Value.X,
+                        Is.LessThanOrEqualTo(card.Bounds.Width + 0.5), editor.Field.Id);
+                }
+                Assert.That(looks.OptionButtons.Select(button => button.TranslatePoint(new Point(button.Bounds.Width, 0), card)!.Value.X),
+                    Has.All.LessThanOrEqualTo(card.Bounds.Width + 0.5));
+                Assert.That(looks.PlaceholderStates, Is.EqualTo(new[] { false, true }));
+                Assert.That(font.InstalledStates, Is.EqualTo(new[] { true, false }));
+                Assert.That(font.OptionNames[0].FontFamily.Name, Is.EqualTo(installedFont));
+                Assert.That(threshold.Value, Is.EqualTo(-40));
+                Assert.That(hold.Box.Text, Is.EqualTo("00:00:02.50"));
+                Assert.That(card.SubmitButton.IsEffectivelyVisible, Is.True);
+                Assert.That(card.Summary.IsVisible, Is.False);
+            });
+            HeadlessCapture.SaveIfRequested(view, CaptureFixture, "form-open-420");
+
+            // Required fields block Submit with an inline error, and nothing is sent.
+            hold.Box.Text = "";
+            Click(card.SubmitButton);
+            HeadlessTestHelpers.Render(2);
+            Assert.Multiple(() =>
+            {
+                Assert.That(looks.Error, Is.EqualTo(AgentStrings.SurfaceFormRequiredError));
+                Assert.That(accent.Error, Is.EqualTo(AgentStrings.SurfaceFormRequiredError));
+                Assert.That(hold.Error, Is.EqualTo(AgentStrings.SurfaceFormRequiredError));
+                Assert.That(font.Error, Is.EqualTo(AgentStrings.SurfaceFormRequiredError));
+                Assert.That(threshold.Error, Is.Null);
+                Assert.That(note.Error, Is.Null);
+                Assert.That(card.Editors.Where(editor => editor.Error is not null)
+                    .Select(editor => editor.Root.GetVisualDescendants().OfType<TextBlock>().Single(text => text.Name == "FormFieldError").IsEffectivelyVisible),
+                    Has.All.True);
+                Assert.That(UserMessages(), Is.EqualTo(1));
+                Assert.That(card.IsCompleted, Is.False);
+            });
+
+            // A time that is not a timecode, or one out of range, is refused too.
+            hold.Box.Text = "soon";
+            Click(card.SubmitButton);
+            Assert.That(hold.Error, Is.EqualTo(AgentStrings.SurfaceFormDurationInvalid));
+            hold.Box.Text = "00:00:12.00";
+            Click(card.SubmitButton);
+            Assert.That(hold.Error, Is.EqualTo(string.Format(CultureInfo.CurrentCulture, AgentStrings.SurfaceFormOutOfRange, "00:00:00.50", "00:00:10.00")));
+            Assert.That(UserMessages(), Is.EqualTo(1));
+
+            // Fill in the form: slider (snapped to its step), color picker, multiple choice, duration, palette, font, toggle and text.
+            threshold.Slider.Value = -12.4;
+            Click(accent.Button);
+            HeadlessTestHelpers.Render(2);
+            Assert.That(accent.Flyout?.IsOpen, Is.True);
+            accent.Flyout!.ColorPicker.SetColor(Color.FromUInt32(0xFF3366CC));
+            accent.Flyout.Hide();
+            looks.OptionButtons[2].IsChecked = true;
+            looks.OptionButtons[3].IsChecked = true;
+            hold.Box.Text = "00:00:03.25";
+            Click(palette.AddButton);
+            HeadlessTestHelpers.Render(2);
+            Assert.That(palette.Flyout?.IsOpen, Is.True);
+            palette.Flyout!.ColorPicker.SetColor(Color.FromUInt32(0xFF00AA55));
+            palette.Flyout.Hide();
+            font.Picker.SelectedIndex = 0;
+            captions.Switch.IsChecked = true;
+            note.Box.Text = "  Keep it short  ";
+            HeadlessTestHelpers.Render(2);
+            Assert.Multiple(() =>
+            {
+                Assert.That(threshold.Box.Value, Is.EqualTo(-10m));
+                Assert.That(accent.Color, Is.EqualTo(0xFF3366CC));
+                Assert.That(palette.Colors, Is.EqualTo(new uint[] { 0xFF112233, 0xFF00AA55 }));
+                Assert.That(card.Editors.Select(editor => editor.Error), Has.All.Null);
+            });
+
+            // A draft in the composer is never replaced: Submit is refused and the form stays open.
+            vm.Prompt = "My own draft";
+            Click(card.SubmitButton);
+            HeadlessTestHelpers.Render(3);
+            Assert.Multiple(() =>
+            {
+                Assert.That(vm.Prompt, Is.EqualTo("My own draft"));
+                Assert.That(card.IsCompleted, Is.False);
+                Assert.That(card.SubmitButton.IsEnabled, Is.True);
+                Assert.That(UserMessages(), Is.EqualTo(1));
+            });
+            vm.Prompt = null;
+
+            Click(card.SubmitButton);
+            await HeadlessTestHelpers.WaitUntilAsync(() => !vm.IsRunning && UserMessages() == 2);
+            HeadlessTestHelpers.Render(3);
+            string sent = vm.Timeline.OfType<AgentUserItem>().Last().Text;
+            JsonObject values = ExtractJson(sent);
+            Assert.Multiple(() =>
+            {
+                Assert.That(sent, Does.StartWith(string.Format(CultureInfo.CurrentCulture, AgentStrings.SurfaceFormAnswersPrompt, Title)));
+                Assert.That(sent, Does.Contain("- Silence threshold: -10 dB"));
+                Assert.That(sent, Does.Contain("- Looks: Cool, Widescreen"));
+                Assert.That(values.Select(pair => pair.Key),
+                    Is.EqualTo(new[] { "looks", "threshold", "accent", "palette", "hold", "font", "captions", "note" }));
+                Assert.That(values["looks"]!.AsArray().Select(id => id!.GetValue<string>()), Is.EqualTo(new[] { "cool", "wide" }));
+                Assert.That(values["threshold"]!.GetValueKind(), Is.EqualTo(JsonValueKind.Number));
+                Assert.That(values["threshold"]!.GetValue<double>(), Is.EqualTo(-10));
+                Assert.That(values["accent"]!.GetValue<string>(), Is.EqualTo("#FF3366CC"));
+                Assert.That(values["palette"]!.AsArray().Select(color => color!.GetValue<string>()), Is.EqualTo(new[] { "#FF112233", "#FF00AA55" }));
+                Assert.That(values["hold"]!.GetValue<double>(), Is.EqualTo(3.25));
+                Assert.That(values["font"]!.GetValue<string>(), Is.EqualTo(installedFont));
+                Assert.That(values["captions"]!.GetValueKind(), Is.EqualTo(JsonValueKind.True));
+                Assert.That(values["note"]!.GetValue<string>(), Is.EqualTo("Keep it short"));
+            });
+
+            // The form collapses into its answers and cannot be sent again. Its state is saved after the send starts, so
+            // the collapse can follow the sent message by a moment.
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+            {
+                HeadlessTestHelpers.Render();
+                return card.IsCompleted;
+            }, message: "The form did not complete after its answer was sent.");
+            Assert.Multiple(() =>
+            {
+                Assert.That(card.IsCompleted, Is.True);
+                Assert.That(card.Summary.IsEffectivelyVisible, Is.True);
+                Assert.That(card.SubmitButton.IsEffectivelyVisible, Is.False);
+                Assert.That(SummaryValues(card)["Accent color"], Is.EqualTo("#FF3366CC"));
+                Assert.That(SummaryValues(card)["Hold"], Is.EqualTo("00:00:03.25"));
+            });
+            Click(card.SubmitButton);
+            HeadlessTestHelpers.Render(2);
+            Assert.That(UserMessages(), Is.EqualTo(2));
+            HeadlessCapture.SaveIfRequested(view, CaptureFixture, "form-submitted-420");
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+
+        // The thread keeps the answers; reopening it shows the summary and no Submit button.
+        var entries = await workspace.Runtime.LoadTimelineAsync(workspace.ProjectPath, vm.SelectedThread!.Id);
+        AgentUiSurfaceStateChanged state = entries.OfType<AgentUiSurfaceStateChanged>().Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That((state.SurfaceTurnId, state.ToolCallId, state.SurfaceId), Is.EqualTo((item.TurnId, "questions", "title-setup")));
+            Assert.That(state.SelectedOptionId, Is.Null);
+            Assert.That(state.FormSkipped, Is.False);
+            Assert.That(state.FormValues?.GetProperty("hold").GetDouble(), Is.EqualTo(3.25));
+        });
+        var restored = new AgentThreadTimeline();
+        restored.Restore(entries);
+        AgentSurfaceItem restoredItem = restored.Items.OfType<AgentSurfaceItem>().Single();
+        Assert.That(restoredItem.Choices.FormResult, Is.Not.Null);
+
+        var restoredView = new AgentSurfaceView { DataContext = restoredItem, Surface = restoredItem.Surface };
+        var restoredWindow = new Window { Width = 420, Height = 900, RequestedThemeVariant = ThemeVariant.Dark, Content = restoredView };
+        try
+        {
+            restoredWindow.Show();
+            HeadlessTestHelpers.Render(3);
+            AgentFormCard card = restoredView.GetVisualDescendants().OfType<AgentFormCard>().Single();
+            Assert.Multiple(() =>
+            {
+                Assert.That(card.IsCompleted, Is.True);
+                Assert.That(card.Summary.IsEffectivelyVisible, Is.True);
+                Assert.That(restoredView.GetVisualDescendants().OfType<Button>().Where(button => button.IsEffectivelyVisible
+                    && button.Name is "FormSubmitButton" or "FormSkipButton"), Is.Empty);
+                Assert.That(SummaryValues(card), Has.Count.EqualTo(8));
+                Assert.That(SummaryValues(card)["Looks"], Is.EqualTo("Cool, Widescreen"));
+                Assert.That(SummaryValues(card)["Burn in captions"], Is.EqualTo(AgentStrings.SurfaceFormOn));
+            });
+            HeadlessCapture.SaveIfRequested(restoredView, CaptureFixture, "form-restored-420");
+        }
+        finally
+        {
+            restoredWindow.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Skip_sends_a_short_note_and_the_reopened_thread_shows_the_form_as_skipped()
+    {
