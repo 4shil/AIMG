@@ -1,0 +1,60 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <TargetFrameworks>net11.0</TargetFrameworks>
+    <!-- Keep the SDK's executable test assembly, but use our worker entry point (TestWorkerProgram) instead of its
+         empty Main, for the tests that need a second process. VSTest still discovers and runs tests normally. -->
+    <GenerateProgramFile>false</GenerateProgramFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="NUnit" />
+    <PackageReference Include="NUnit3TestAdapter" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="NUnit.Framework" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\TestFolders.cs" Link="TestFolders.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Beutl.FFmpegIpc\Beutl.FFmpegIpc.csproj" />
+    <!-- MIT->MIT reference: the IPC proxy (FFmpegReaderProxy) and worker launcher
+         (FFmpegWorkerProcess) live in the MIT extension, which does NOT reference the GPL
+         Beutl.FFmpegWorker. The worker is reached only as a spawned process over IPC. -->
+    <ProjectReference Include="..\..\src\Beutl.Extensions.FFmpeg\Beutl.Extensions.FFmpeg.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.Extensions.MediaFoundation\Beutl.Extensions.MediaFoundation.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="Fixtures\**\*.*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <!-- Builds the GPL worker before the copy below, so its output exists even in a clean or parallel build. An
+       <MSBuild> call instead of a <ProjectReference> keeps the worker out of this MIT project's compile closure. -->
+  <Target Name="BuildWorkerForCopy" BeforeTargets="CopyWorkerBinary">
+    <MSBuild Projects="..\..\src\Beutl.FFmpegWorker\Beutl.FFmpegWorker.csproj"
+             Targets="Build"
+             Properties="Configuration=$(Configuration);TargetFramework=$(TargetFramework)" />
+  </Target>
+
+  <!-- Copies the worker binary next to the tests that start it as a separate process over IPC: the decoding
+       contract tests, the encoding and proxy generation tests, and MediaFoundationFallbackIntegrationTests.
+       Without it they skip, which fails CI under BEUTL_REQUIRE_FFMPEG. -->
+  <Target Name="CopyWorkerBinary" AfterTargets="Build">
+    <PropertyGroup>
+      <WorkerOutputDir>..\..\src\Beutl.FFmpegWorker\bin\$(Configuration)\$(TargetFramework)\</WorkerOutputDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <WorkerFiles Include="$(WorkerOutputDir)**\*" Exclude="$(WorkerOutputDir)**\*.dev.runtimeconfig.json" />
+    </ItemGroup>
+    <Copy SourceFiles="@(WorkerFiles)" DestinationFiles="@(WorkerFiles->'$(OutputPath)%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" UseHardlinksIfPossible="$(BeutlLinkOutputs)" />
+  </Target>
+
+</Project>
