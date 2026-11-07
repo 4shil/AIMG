@@ -1,0 +1,271 @@
+﻿using System.Net;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using Avalonia.Headless.NUnit;
+using Beutl.Api;
+using Beutl.Api.Services;
+using Beutl.Configuration;
+using Beutl.Extensibility;
+using Beutl.Language;
+using Beutl.Services;
+using Beutl.Services.StartupTasks;
+using Beutl.Testing.Headless;
+using Beutl.ViewModels.ExtensionsPages;
+using NuGet.Packaging;
+using NuGet.Packaging.Core;
+using NuGet.Versioning;
+
+namespace Beutl.HeadlessUITests;
+
+[TestFixture, NonParallelizable]
+public sealed class AutomaticExtensionUpdateTests
+{
+    [Test]
+    public async Task Update_checks_use_the_release_for_the_requested_Beutl_version()
+    {
+        var installed = new PackageIdentity("TargetedExtension", new NuGetVersion(1, 0, 0));
+        var future = new NuGetVersion(99, 0, 0);
+        using var store = new StoreHandler(TestStore.CreatePackageResponse(installed.Id),
+            TestStore.CreateReleaseResponse("4.0.0", targetVersion: $"[{future}]"),
+            TestStore.CreateReleaseResponse("3.0.0", fileId: "future", targetVersion: $"[{future}]"),
+            TestStore.CreateReleaseResponse("2.0.0", fileId: "current", targetVersion: $"[{BeutlApplication.Version}]"),
+            TestStore.CreateReleaseResponse("1.0.0"));
+        using var http = new HttpClient(store, false);
+        await using var app = new BeutlApiApplication(http, new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.Configuration.ViewConfig, TestShell.Configuration.UpdateConfig);
+        var manager = app.GetResource<PackageManager>();
+
+        var manual = (await manager.CheckUpdatesForHost(null, default, [installed])).Single();
+        Assert.That(manual.NewVersion.Version.Value, Is.EqualTo("2.0.0"));
+        var automatic = (await manager.CheckUpdatesForHost(future, default, [installed])).Single();
+        Assert.That(automatic.NewVersion.Version.Value, Is.EqualTo("3.0.0"));
+    }
+
+    [AvaloniaTest]
+    [TestCase(ExtensionUpdateMode.WithAppUpdate, true, true)]
+    [TestCase(ExtensionUpdateMode.Always, false, true)]
+    [TestCase(ExtensionUpdateMode.WithAppUpdate, true, false)]
+    public async Task Verified_update_is_applied_on_the_matching_launch(ExtensionUpdateMode mode, bool appUpdate, bool compatible)
+    {
+        using var notifications = new NotificationCapture(TestShell.Notifications);
+        using var registration = new AppRootFileBackup("installedPackages.json");
+        using var queue = new AppRootFileBackup("packageChanges.json");
+        var setting = TestShell.Configuration.UpdateConfig.ExtensionUpdates;
+        ExtensionUpdateMode previous = setting.Value;
+        var installed = new PackageIdentity($"AutoUpdate.{Guid.NewGuid():N}", NuGetVersion.Parse("1.0.0"));
+        var candidate = new PackageIdentity(installed.Id, NuGetVersion.Parse("2.0.0"));
+        NuGetVersion host = NuGetVersion.Parse(BeutlApplication.Version);
+        var cleanup = new List<string>
+        {
+            Helper.PackagePathResolver.GetInstallPath(candidate),
+            Path.Combine(Helper.AppRoot, "extensionUpdates", installed.Id.ToLowerInvariant())
+        };
+        using var store = new UpdateStore(candidate, compatible
+            ? TestPackages.CreateExtensionNupkg(candidate) : TestPackages.CreateIncompatibleNupkg(candidate, cleanup));
+        using var http = new HttpClient(store, disposeHandler: false);
+        try
+        {
+            setting.Value = mode;
+            await using (var app = new BeutlApiApplication(http, new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.Configuration.ViewConfig, TestShell.Configuration.UpdateConfig, () => new HttpClient(store, false), services: TestShell.MainViewModel.AppServices))
+            {
+                var manager = app.GetResource<PackageManager>();
+                var local = TestPackages.CreateExtracted(installed, false, loadable: true, cleanup);
+                var repository = app.GetResource<InstalledPackageRepository>();
+                repository.UpgradePackagesAndDeferNotifications(installed)();
+                // The user's own update of an extension in use is queued for the package tools, which may not get to it.
+                app.GetResource<PackageChangesQueue>().InstallQueue(candidate);
+                if (appUpdate)
+                {
+                    manager.Load(local);
+                    Assert.That((await manager.StageExtensionUpdatesAsync(host, false, default)).Staged, Is.Zero);
+                    Assert.That((await manager.StageExtensionUpdatesAsync(host, true, default)).Staged, Is.EqualTo(1));
+                }
+                else
+                {
+                    setting.Value = ExtensionUpdateMode.NotifyOnly;
+                    var startup = new Startup(app, new ProjectService(TestShell.Configuration.ViewConfig, TestShell.FontManager, TestShell.Notifications, TestShell.Sessions), new EditorService(app.GetResource<ExtensionProvider>(), TestShell.MainViewModel.AppServices, TestShell.Sessions));
+                    await startup.WaitAll().WaitAsync(TimeSpan.FromSeconds(20));
+                    Assert.That(store.Downloads, Is.Zero);
+                    setting.Value = ExtensionUpdateMode.Always;
+                    await HeadlessTestHelpers.WaitUntilAsync(() => PackageInstaller.FindStagedExtensionUpdate(installed, host, true) != null);
+                }
+                Assert.That((await manager.StageExtensionUpdatesAsync(host, appUpdate, default)).Staged, Is.EqualTo(1));
+                Assert.That(store.Downloads, Is.EqualTo(1));
+                Assert.That(repository.ExistsPackage(installed), Is.True);
+                Assert.That(manager.FindLoadedPackage(installed.Id).Single().Version, Is.EqualTo("1.0.0"));
+            }
+
+            // The store can be offline on the next launch.
+            using var offline = new HttpClient(new StoreHandler(TestStore.CreatePackageResponse(installed.Id)));
+            await using var restarted = new BeutlApiApplication(offline, new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.Configuration.ViewConfig, TestShell.Configuration.UpdateConfig, TestShell.MainViewModel.AppServices);
+            var editor = new EditorService(restarted.GetResource<ExtensionProvider>(), TestShell.MainViewModel.AppServices, TestShell.Sessions);
+            var projects = new ProjectService(TestShell.Configuration.ViewConfig, TestShell.FontManager, TestShell.Notifications, TestShell.Sessions);
+            var handler = new PackageOperationHandler(restarted, editor, projects);
+            Task<bool> Apply(NuGetVersion target) => handler.TryApplyStagedExtensionUpdateAsync(installed, target, () => Task.CompletedTask);
+            Assert.That(await Apply(NuGetVersion.Parse("9.0.0")), Is.False);
+            setting.Value = ExtensionUpdateMode.NotifyOnly;
+            Assert.That(await Apply(host), Is.False);
+            if (!appUpdate)
+            {
+                setting.Value = ExtensionUpdateMode.WithAppUpdate;
+                Assert.That(await Apply(host), Is.False);
+            }
+            setting.Value = mode;
+            handler.Queue.UninstallQueue(installed);
+            Assert.That(await Apply(host), Is.False);
+            handler.Queue.Cancel(installed.Id);
+            handler.Queue.InstallQueue(candidate);
+            var updateNotices = notifications.All.Where(n => n.Title == ExtensionsStrings.AutomaticExtensionUpdateCompleted);
+            Assert.That(updateNotices, Is.Empty);
+
+            var restartedStartup = new Startup(restarted, projects, editor);
+            await restartedStartup.WaitAll().WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.That(restartedStartup.GetTask<LoadInstalledExtensionTask>().Failures, Is.Empty);
+            Assert.That(handler.InstalledPackageRepository.ExistsPackage(candidate), Is.EqualTo(compatible));
+            Assert.That(handler.InstalledPackageRepository.ExistsPackage(installed), Is.EqualTo(!compatible));
+            var restartedManager = restarted.GetResource<PackageManager>();
+            Assert.That(restartedManager.FindLoadedPackage(installed.Id).Single().Version, Is.EqualTo(compatible ? "2.0.0" : "1.0.0"));
+            Assert.That(PackageInstaller.FindStagedExtensionUpdate(installed, host, true), Is.Null);
+            Assert.That(handler.Queue.GetInstalls(), Does.Not.Contain(candidate), "The package tools would install it on the way out.");
+            if (!compatible)
+            {
+                Assert.That(await Apply(host), Is.False);
+                Assert.That((await restartedManager.StageExtensionUpdatesAsync(host, true, default)).Staged, Is.Zero);
+                using var nextHttp = new HttpClient(store, false);
+                await using var next = new BeutlApiApplication(nextHttp, new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.Configuration.ViewConfig, TestShell.Configuration.UpdateConfig, () => new HttpClient(store, false));
+                var release = TestStore.CreateRelease(next, "2.0.0", fileId: "archive", name: installed.Id);
+                var installer = next.GetResource<PackageInstaller>();
+                Assert.That(await installer.StageExtensionUpdateAsync(installed, release, host, false, default), Is.EqualTo(ExtensionUpdateStageResult.Skipped));
+                Assert.That(store.Downloads, Is.EqualTo(1));
+                Assert.That(await installer.StageExtensionUpdateAsync(installed, release, new NuGetVersion(99, 0, 0), true, default), Is.EqualTo(ExtensionUpdateStageResult.Ready));
+            }
+
+            string[] expectedMessages = compatible ? [string.Empty] : [];
+            Assert.That(updateNotices.Select(n => n.Message), Is.EqualTo(expectedMessages));
+            // The update that could not be applied is named as in the store, and its report is the short one.
+            Notification[] failures = [.. notifications.All.Where(n => n.Title == string.Format(ExtensionsStrings.PackageNotUpdated, TestStore.PackageDisplayName))];
+            Assert.That(failures, Has.Length.EqualTo(compatible ? 0 : 1));
+            Assert.That(failures.Select(n => n.Message), Has.None.Contains(installed.Id));
+        }
+        finally
+        {
+            setting.Value = previous;
+            TestPackages.Delete(cleanup);
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Ready_update_keeps_its_dependencies_for_an_offline_restart(bool alreadyInstalled)
+    {
+        using var config = new AppRootFileBackup("nuget.config");
+        Directory.CreateDirectory(Helper.LocalSourcePath);
+        File.WriteAllText(config.Path, $"<configuration><packageSources><clear /><add key=\"Local\" value=\"{Helper.LocalSourcePath}\" /></packageSources></configuration>");
+        var cleanup = new List<string>();
+        var dependency = TestPackages.CreateNupkg("Required", "1.0.0", cleanup);
+        string dependencyFile = Helper.GetNupkgFilePath(dependency.Id, dependency.Version.ToString());
+        string installedDependencyPath = Helper.PackagePathResolver.GetInstallPath(dependency);
+        var installed = new PackageIdentity($"WithDependency.{Guid.NewGuid():N}", NuGetVersion.Parse("1.0.0"));
+        var candidate = new PackageIdentity(installed.Id, NuGetVersion.Parse("2.0.0"));
+        cleanup.Add(Helper.PackagePathResolver.GetInstallPath(candidate));
+        cleanup.Add(Path.Combine(Helper.AppRoot, "extensionUpdates", installed.Id.ToLowerInvariant()));
+        var host = NuGetVersion.Parse(BeutlApplication.Version);
+        using var store = new UpdateStore(candidate, TestPackages.CreateExtensionNupkg(candidate, dependency: dependency));
+        using var http = new HttpClient(store, false);
+        try
+        {
+            await using (var app = new BeutlApiApplication(http, new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.Configuration.ViewConfig, TestShell.Configuration.UpdateConfig, () => new HttpClient(store, false)))
+            {
+                var installer = app.GetResource<PackageInstaller>();
+                var release = TestStore.CreateRelease(app, "2.0.0", "archive", installed.Id);
+                byte[] bytes = File.ReadAllBytes(dependencyFile);
+                File.Delete(dependencyFile);
+                await Assert.ThatAsync(() => installer.StageExtensionUpdateAsync(installed, release, host, true, default), Throws.Exception);
+                Assert.That(PackageInstaller.FindStagedExtensionUpdate(installed, host, true), Is.Null);
+                File.WriteAllBytes(dependencyFile, bytes);
+                if (alreadyInstalled)
+                {
+                    var context = installer.PrepareForInstall(dependency.Id, dependency.Version.ToString());
+                    await installer.ResolveDependencies(context, null);
+                    File.Delete(dependencyFile);
+                }
+                Assert.That(await installer.StageExtensionUpdateAsync(installed, release, host, true, default), Is.EqualTo(ExtensionUpdateStageResult.Ready));
+                Assert.That(Directory.Exists(installedDependencyPath), Is.EqualTo(alreadyInstalled));
+            }
+            TestPackages.Delete([dependencyFile, installedDependencyPath]);
+            await using var offline = new StoreClients();
+            var ready = PackageInstaller.FindStagedExtensionUpdate(installed, host, true)!;
+            await offline.App.GetResource<PackageInstaller>().ResolveStagedExtensionAsync(ready, default);
+            Assert.That(File.ReadAllText(Path.Combine(installedDependencyPath, "content", "payload.txt")), Is.EqualTo("local payload"));
+        }
+        finally
+        {
+            TestPackages.Delete(cleanup);
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Automatic_updates_wait_for_the_required_license(bool licenseOnDependency)
+    {
+        using var registration = new AppRootFileBackup("installedPackages.json");
+        using var licenses = new AppRootFileBackup("accepted-licenses.json");
+        var installed = new PackageIdentity($"Licensed.{Guid.NewGuid():N}", new NuGetVersion(1, 0, 0));
+        var candidate = new PackageIdentity(installed.Id, new NuGetVersion(2, 0, 0));
+        var dependency = new PackageIdentity(installed.Id + ".Dependency", installed.Version);
+        byte[] dependencyBytes = TestPackages.CreateExtensionNupkg(dependency, requireLicenseAcceptance: licenseOnDependency);
+        byte[] candidateBytes = TestPackages.CreateExtensionNupkg(candidate, dependency: dependency, requireLicenseAcceptance: !licenseOnDependency);
+        var host = NuGetVersion.Parse(BeutlApplication.Version);
+        string updates = Path.Combine(Helper.AppRoot, "extensionUpdates", installed.Id.ToLowerInvariant());
+        string dependencyFile = Helper.GetNupkgFilePath(dependency.Id, dependency.Version.ToString());
+        var cleanup = new List<string> { updates, dependencyFile, Helper.PackagePathResolver.GetInstallPath(candidate), Helper.PackagePathResolver.GetInstallPath(dependency) };
+        using var store = new UpdateStore(candidate, candidateBytes);
+        using var http = new HttpClient(store, false);
+        await using var app = new BeutlApiApplication(http, new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.Configuration.ViewConfig, TestShell.Configuration.UpdateConfig, () => new HttpClient(store, false));
+        var setting = TestShell.Configuration.UpdateConfig.ExtensionUpdates;
+        var previous = setting.Value;
+        try
+        {
+            setting.Value = ExtensionUpdateMode.WithAppUpdate;
+            Directory.CreateDirectory(Helper.LocalSourcePath);
+            File.WriteAllBytes(dependencyFile, dependencyBytes);
+            TestPackages.CreateExtracted(installed, false, true, cleanup);
+            var handler = new PackageOperationHandler(app, new EditorService(app.GetResource<ExtensionProvider>(), TestShell.MainViewModel.AppServices, TestShell.Sessions), new ProjectService(TestShell.Configuration.ViewConfig, TestShell.FontManager, TestShell.Notifications, TestShell.Sessions));
+            handler.InstalledPackageRepository.UpgradePackagesAndDeferNotifications(installed)();
+            var manager = app.GetResource<PackageManager>();
+            var result = await manager.StageExtensionUpdatesAsync(host, true, default, [installed]);
+            Assert.That(result.Staged, Is.Zero);
+            Assert.That(result.Remaining.Single().Package.Name, Is.EqualTo(installed.Id));
+            Assert.That(PackageInstaller.FindStagedExtensionUpdate(installed, host, true), Is.Null);
+
+            // An earlier launch may already have prepared the update.
+            string feed = Path.Combine(updates, installed.Version.ToNormalizedString(), host.ToNormalizedString(), "app",
+                $"{candidate.Id}.{candidate.Version}.ready");
+            Directory.CreateDirectory(feed);
+            File.WriteAllBytes(Path.Combine(feed, Helper.PackagePathResolver.GetPackageFileName(candidate)), candidateBytes);
+            File.Copy(dependencyFile, Path.Combine(feed, Path.GetFileName(dependencyFile)));
+            Task<bool> Apply() => handler.TryApplyStagedExtensionUpdateAsync(installed, host, () => Task.CompletedTask);
+            Assert.That(await Apply(), Is.False);
+            Assert.That(handler.InstalledPackageRepository.ExistsPackage(installed), Is.True);
+            Assert.That(Helper.PackagePathResolver.GetInstalledPath(candidate), Is.Null);
+
+            using var reader = new PackageArchiveReader(new MemoryStream(licenseOnDependency ? dependencyBytes : candidateBytes));
+            app.GetResource<AcceptedLicenseManager>().Accepts([(reader.GetIdentity(), reader.NuspecReader.GetLicenseMetadata()!)]);
+            Assert.That((await manager.StageExtensionUpdatesAsync(host, true, default, [installed])).Staged, Is.EqualTo(1));
+            Assert.That(await Apply(), Is.True);
+            Assert.That(handler.InstalledPackageRepository.ExistsPackage(candidate), Is.True);
+        }
+        finally
+        {
+            setting.Value = previous;
+            TestPackages.Delete(cleanup);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Preparing_an_update_removes_the_drafts_an_earlier_run_left()
+    {
+        using var registration = new AppRootFileBackup("installedPackages.json");
+        var installed = new PackageIdentity($"Drafts.{Guid.NewGuid():N}", new NuGetVersion(1, 0, 0));
+        var candidate = new PackageIdentity(installed.Id, new NuGetVersion(2, 0, 0));

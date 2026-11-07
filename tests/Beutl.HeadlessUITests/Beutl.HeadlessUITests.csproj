@@ -1,0 +1,92 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <OutputType>Exe</OutputType>
+    <StartupObject>Beutl.HeadlessUITests.NativeTimelineTestHost</StartupObject>
+    <TargetFrameworks>net11.0</TargetFrameworks>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <!-- ARM64, detected as in src/Beutl/Beutl.csproj: an arm64 RID, or a RID-less build on a Windows ARM64 host. -->
+    <_BeutlTargetsArm64 Condition="$(RuntimeIdentifier.Contains('arm64'))">true</_BeutlTargetsArm64>
+    <_BeutlTargetsArm64 Condition="'$(_BeutlTargetsArm64)' == '' And '$(RuntimeIdentifier)' == '' And '$([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform($([System.Runtime.InteropServices.OSPlatform]::Windows)))' == 'true' And '$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)' == 'Arm64'">true</_BeutlTargetsArm64>
+    <!-- The app leaves the Media Foundation decoder out of Windows ARM64: it builds as x64 for Windows (Direct3D9/DXVA2),
+         so an ARM64 test process could not load it, and FormatManifestTests skips the comparison. Without a RID,
+         _BeutlTargetsArm64 is set only on a Windows host; with one, the RID must be a Windows RID, so macOS and Linux
+         keep the reference on ARM64. -->
+    <_WithoutMediaFoundation Condition="'$(_BeutlTargetsArm64)' == 'true' And ('$(RuntimeIdentifier)' == '' Or $(RuntimeIdentifier.StartsWith('win')))">true</_WithoutMediaFoundation>
+    <DefineConstants Condition="'$(_WithoutMediaFoundation)' == 'true'">$(DefineConstants);WITHOUT_MEDIA_FOUNDATION</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="NUnit" />
+    <PackageReference Include="NUnit3TestAdapter" />
+    <PackageReference Include="Avalonia" />
+    <PackageReference Include="Avalonia.Controls.WebView" />
+    <PackageReference Include="Avalonia.Headless.NUnit" />
+    <PackageReference Include="Avalonia.Skia" />
+    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" />
+    <PackageReference Include="Moq" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="NUnit.Framework" />
+    <EmbeddedResource Include="Assets/Flatpak/beutl.flatpak" />
+    <EmbeddedResource Include="..\Beutl.UnitTests\Assets\Font\BeutlTestVariable.ttf" LogicalName="ProjectFontFixture.ttf" />
+    <EmbeddedResource Include="..\Beutl.UnitTests\Assets\Font\Roboto-Regular.ttf" LogicalName="ProjectFontSecondFixture.ttf" />
+    <EmbeddedResource Include="..\Beutl.UnitTests\Assets\Font\Roboto-Medium.ttf" LogicalName="ProjectFontMediumFixture.ttf" />
+    <None Include="..\Beutl.FFmpegIpc.Tests\Fixtures\deinterlace-offset-tff.mp4"
+          Link="Fixtures\deinterlace-offset-tff.mp4" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Agent thread JSONL written by earlier builds, restored by AgentTabGenerativeUiTests. -->
+    <None Update="Fixtures\AgentThreads\*.jsonl" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Fixtures\AgentThreads\*.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The shared GPU gate: tests say whether they need any Vulkan device or a hardware GPU. -->
+    <Compile Include="..\TestFolders.cs" Link="TestFolders.cs" />
+    <Compile Include="..\TestGpu.cs" Link="TestGpu.cs" />
+    <!-- The in-memory settings sync server of the unit tests, for the Account page tests over the real service. -->
+    <Compile Include="..\Beutl.UnitTests\Api\SettingsSync\FakeSettingsSyncServer.cs" Link="SettingsSync\FakeSettingsSyncServer.cs" />
+    <!-- Software to install, and the server it comes from, of the unit tests. -->
+    <Compile Include="..\Beutl.UnitTests\Core\RuntimeComponents\FakeComponent.cs" Link="RuntimeComponents\FakeComponent.cs" />
+    <Compile Include="..\Beutl.UnitTests\Core\RuntimeComponents\FakeServer.cs" Link="RuntimeComponents\FakeServer.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The in-memory settings sync server and a process on a home, shared with the engine's tests. -->
+    <Compile Include="..\Beutl.UnitTests\Api\SettingsSync\SettingsSyncTestCommands.cs" Link="SettingsSync\SettingsSyncTestCommands.cs" />
+    <Compile Include="..\Beutl.UnitTests\Api\SettingsSync\SettingsSyncTestProcess.cs" Link="SettingsSync\SettingsSyncTestProcess.cs" />
+    <!-- The packages of a home and the account's library, for the notice about extensions on other environments. -->
+    <Compile Include="..\Beutl.UnitTests\Api\SettingsSync\FakeSettingsSyncPackages.cs" Link="SettingsSync\FakeSettingsSyncPackages.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Beutl.Testing.Headless\Beutl.Testing.Headless.csproj" />
+    <ProjectReference Include="..\..\src\Beutl\Beutl.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.Engine.SourceGenerators\Beutl.Engine.SourceGenerators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+  <!-- Only the Windows app builds this decoder in. FormatManifestTests reads its types everywhere but Windows ARM64. -->
+  <ItemGroup Condition="'$(_WithoutMediaFoundation)' != 'true'">
+    <ProjectReference Include="..\..\src\Beutl.Extensions.MediaFoundation\Beutl.Extensions.MediaFoundation.csproj" />
+  </ItemGroup>
+
+  <!-- Beutl builds the worker as a development dependency. Deploy it for the live proxy encode test. -->
+  <Target Name="CopyWorkerForProxyToolsTests" AfterTargets="Build" Condition="'$(TargetFramework)' != ''">
+    <PropertyGroup>
+      <ProxyTestWorkerDir>..\..\src\Beutl.FFmpegWorker\bin\$(Configuration)\$(TargetFramework)\$(RuntimeIdentifier)\</ProxyTestWorkerDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <ProxyTestWorkerFiles Include="$(ProxyTestWorkerDir)**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(ProxyTestWorkerFiles)"
+          DestinationFiles="@(ProxyTestWorkerFiles->'$(OutDir)FFmpegWorker\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true"
+          UseHardlinksIfPossible="$(BeutlLinkOutputs)" />
+  </Target>
+
+</Project>
