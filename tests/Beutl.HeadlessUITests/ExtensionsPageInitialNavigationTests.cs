@@ -1,0 +1,67 @@
+﻿using System.Net;
+using System.Net.Http;
+using System.Text;
+using Avalonia.Headless.NUnit;
+using Avalonia.VisualTree;
+using Beutl.Api;
+using Beutl.Api.Services;
+using Beutl.Pages;
+using Beutl.Pages.ExtensionsPages;
+using Beutl.Testing.Headless;
+using Beutl.ViewModels;
+using NUnit.Framework;
+
+namespace Beutl.HeadlessUITests;
+
+// Guards that the dialog renders the first tab on open; navigating before the Frame's template was
+// applied left it blank until a tab switch.
+[TestFixture]
+public class ExtensionsPageInitialNavigationTests
+{
+    [AvaloniaTest]
+    public async Task Opens_with_first_tab_rendered_without_tab_switch()
+    {
+        await TestReset.ResetShellAsync();
+        MainViewModel mainViewModel = TestShell.MainViewModel;
+
+        using var httpClient = new HttpClient(new EmptyJsonArrayHandler());
+        await using var clients = new BeutlApiApplication(httpClient, new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.Configuration.ViewConfig, TestShell.Configuration.UpdateConfig);
+        using var vm = new ExtensionsPageViewModel(
+            clients,
+            mainViewModel.EditorService,
+            mainViewModel.ProjectService);
+
+        var page = new ExtensionsPage { DataContext = vm };
+        try
+        {
+            page.Show();
+            HeadlessTestHelpers.Render();
+
+            bool discoverRendered = page.GetVisualDescendants().OfType<DiscoverPage>().Any();
+            Assert.That(
+                discoverRendered,
+                Is.True,
+                "the first tab (Discover) must render on open without a manual tab switch");
+        }
+        finally
+        {
+            page.Close();
+            vm.Dispose();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    private sealed class EmptyJsonArrayHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("[]", Encoding.UTF8, "application/json"),
+            };
+            return Task.FromResult(response);
+        }
+    }
+}
