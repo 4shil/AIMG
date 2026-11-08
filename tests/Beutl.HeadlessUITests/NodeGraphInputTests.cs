@@ -1,0 +1,463 @@
+﻿using System.Runtime.InteropServices;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.PanAndZoom;
+using Avalonia.Headless;
+using Avalonia.Headless.NUnit;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Styling;
+using Avalonia.VisualTree;
+using Beutl.Api.Services;
+using Beutl.Editor.Components.Helpers;
+using Beutl.Editor.Components.NodeGraphTab;
+using Beutl.Editor.Components.NodeGraphTab.ViewModels;
+using Beutl.Editor.Components.NodeGraphTab.Views;
+using Beutl.Extensibility;
+using Beutl.NodeGraph;
+using Beutl.NodeGraph.Nodes;
+using Beutl.NodeGraph.Nodes.Utilities;
+using Beutl.Services;
+using Beutl.Testing.Headless;
+using Beutl.ViewModels;
+
+namespace Beutl.HeadlessUITests;
+
+[TestFixture]
+public class NodeGraphInputTests
+{
+    [AvaloniaTest]
+    public async Task Node_deletion_uses_the_configured_key_from_the_node_header()
+    {
+        using GraphSession session = await GraphSession.CreateAsync();
+        var manager = new ContextCommandManager(new ContextCommandSettingsStore([], persist: false), new NotificationService());
+        manager.Register(NodeGraphTabExtension.Instance);
+        var entry = manager.GetDefinitions<NodeGraphTabExtension>().Single();
+        manager.ChangeKeyGesture(entry, new KeyGesture(Key.F8), ContextCommandManager.CurrentPlatform);
+        var previous = AppHelper.GetContextCommandManager;
+        AppHelper.GetContextCommandManager = () => manager;
+        try
+        {
+            GraphNodeView node = session.Canvas.Children.OfType<GraphNodeView>()
+                .Single(view => view.DataContext is GraphNodeViewModel { GraphNode: ExpressionNode });
+            Assert.That(node.FindControl<Border>("handle")!.Focus(), Is.True);
+            session.PressKey(Key.Delete);
+            Assert.That(session.Model.Nodes, Has.Count.EqualTo(2));
+            Assert.That(session.PressKey(Key.F8).Handled, Is.True);
+            Assert.That(session.Model.Nodes.Single().GraphNode, Is.TypeOf<OutputNode>());
+        }
+        finally
+        {
+            AppHelper.GetContextCommandManager = previous;
+        }
+    }
+
+    [AvaloniaTest]
+    public void The_macOS_keymap_keeps_Delete_and_adds_Backspace()
+    {
+        var manager = new ContextCommandManager(new ContextCommandSettingsStore([], persist: false), new NotificationService());
+        manager.Register(NodeGraphTabExtension.Instance);
+        ContextCommandEntry entry = manager.GetDefinitions<NodeGraphTabExtension>().Single();
+
+        Assert.That(entry.KeyGestures.Where(gesture => gesture.Platform == OSPlatform.OSX).Select(gesture => gesture.KeyGesture?.Key),
+            Is.EqualTo(new[] { Key.Delete, Key.Back }));
+        Assert.That(entry.KeyGestures.Where(gesture => gesture.Platform == OSPlatform.Windows).Select(gesture => gesture.KeyGesture?.Key),
+            Is.EqualTo(new[] { Key.Delete }));
+    }
+
+    [AvaloniaTest]
+    [TestCase(Key.Delete)]
+    [TestCase(Key.Back)]
+    public async Task Delete_and_backspace_remove_the_selection_as_one_undo_step(Key key)
+    {
+        using GraphSession session = await GraphSession.CreateAsync(attachToScene: true);
+        var history = ((EditViewModel)session.Model.EditorContext).HistoryManager;
+        int before = history.UndoCount;
+        foreach (GraphNodeViewModel node in session.Model.Nodes) node.IsSelected.Value = true;
+
+        var previous = AppHelper.GetContextCommandManager;
+        ContextCommandManager keymap = CreateDeleteKeymap();
+        AppHelper.GetContextCommandManager = () => keymap;
+        try
+        {
+            Assert.That(session.Zoom.Focus(), Is.True);
+            Assert.That(session.PressKey(key).Handled, Is.True);
+            Assert.That(session.Model.Nodes, Is.Empty);
+            Assert.That(history.UndoCount, Is.EqualTo(before + 1));
+            Assert.That(history.Undo(), Is.True);
+            Assert.That(session.Model.Nodes, Has.Count.EqualTo(2));
+            Assert.That(session.Model.AllConnections, Has.Count.EqualTo(1));
+        }
+        finally
+        {
+            AppHelper.GetContextCommandManager = previous;
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(Key.Delete, "13")]
+    [TestCase(Key.Back, "23")]
+    public async Task Delete_and_backspace_edit_text_when_a_node_input_has_focus(Key key, string expectedText)
+    {
+        using GraphSession session = await GraphSession.CreateAsync();
+        foreach (GraphNodeViewModel node in session.Model.Nodes) node.IsSelected.Value = true;
+        TextBox input = session.View.GetVisualDescendants().OfType<TextBox>().Single();
+        Assert.That(input.Focus(), Is.True);
+        input.Text = "123";
+        input.CaretIndex = 1;
+
+        var previous = AppHelper.GetContextCommandManager;
+        ContextCommandManager keymap = CreateDeleteKeymap();
+        AppHelper.GetContextCommandManager = () => keymap;
+        try
+        {
+            session.PressKey(key);
+            Assert.Multiple(() =>
+            {
+                Assert.That(input.Text, Is.EqualTo(expectedText));
+                Assert.That(session.Model.Nodes, Has.Count.EqualTo(2));
+            });
+        }
+        finally
+        {
+            AppHelper.GetContextCommandManager = previous;
+        }
+    }
+
+    private static ContextCommandManager CreateDeleteKeymap()
+    {
+        var manager = new ContextCommandManager(new ContextCommandSettingsStore([], persist: false), new NotificationService());
+        manager.Register(NodeGraphTabExtension.Instance);
+        if (!OperatingSystem.IsMacOS())
+        {
+            // Exercise the macOS chord through the same input path on other test hosts.
+            var entry = manager.GetDefinitions<NodeGraphTabExtension>().Single();
+            manager.ChangeKeyGesture(entry, new KeyGesture(Key.Back), ContextCommandManager.CurrentPlatform, gestureIndex: 1);
+        }
+        return manager;
+    }
+
+    [AvaloniaTest]
+    [TestCase(Key.OemPlus, RawInputModifiers.Shift, "+")]
+    [TestCase(Key.OemPlus, RawInputModifiers.None, "=")]
+    [TestCase(Key.Add, RawInputModifiers.None, "+")]
+    [TestCase(Key.OemMinus, RawInputModifiers.None, "-")]
+    [TestCase(Key.Subtract, RawInputModifiers.None, "-")]
+    public async Task Typing_in_a_node_does_not_invoke_graph_shortcuts(Key key, RawInputModifiers modifiers, string text)
+    {
+        using GraphSession session = await GraphSession.CreateAsync();
+        TextBox input = session.View.GetVisualDescendants().OfType<TextBox>().Single();
+        Assert.That(input.Focus(), Is.True);
+        input.CaretIndex = input.Text!.Length;
+        Matrix before = session.Zoom.Matrix;
+
+        KeyEventArgs args = session.PressKey(key, modifiers, text);
+        Assert.Multiple(() =>
+        {
+            Assert.That(args.Handled, Is.False, "The native input method must still be allowed to deliver the character.");
+            Assert.That(session.Zoom.Matrix, Is.EqualTo(before));
+        });
+        session.Window.KeyTextInput(text);
+        Assert.That(input.Text, Is.EqualTo("1" + text));
+
+        // Caret navigation belongs to the editor, too.
+        session.PressKey(Key.Home);
+        Assert.That(input.CaretIndex, Is.Zero);
+        Assert.That(session.Zoom.Matrix, Is.EqualTo(before));
+
+        // The same shortcut is still available after focus returns to the graph.
+        Assert.That(session.Zoom.Focus(), Is.True);
+        Assert.That(session.PressKey(Key.OemPlus).Handled, Is.True);
+        Assert.That(session.Zoom.ZoomX, Is.EqualTo(before.M11 * session.Zoom.KeyboardZoomStep).Within(0.0001));
+    }
+
+    [AvaloniaTest]
+    public async Task Custom_text_input_descendants_do_not_invoke_graph_shortcuts()
+    {
+        using GraphSession session = await GraphSession.CreateAsync();
+        var input = new Border { Focusable = true, Width = 100, Height = 30 };
+        var editor = new Border { Child = input };
+        ContextCommandInput.SetIsTextInput(editor, true);
+        session.Canvas.Children.Add(editor);
+        HeadlessTestHelpers.Render();
+        Assert.That(input.Focus(), Is.True);
+        Matrix before = session.Zoom.Matrix;
+        Assert.That(session.PressKey(Key.OemPlus).Handled, Is.False);
+        Assert.That(session.Zoom.Matrix, Is.EqualTo(before));
+    }
+
+    [AvaloniaTest]
+    public async Task Mouse_wheel_stays_in_the_node_text_box_at_both_scroll_limits()
+    {
+        using GraphSession session = await GraphSession.CreateAsync(_ => false);
+        var expression = session.Model.Nodes.Select(node => node.GraphNode).OfType<ExpressionNode>().Single();
+        expression.EditorSize.Value = new NodeEditorSize(CodeEditorHeight: 160);
+        expression.Expression.Property!.SetValue(string.Join('\n', Enumerable.Range(1, 30).Select(line => $"// Line {line:00}")) + "\n1");
+        HeadlessTestHelpers.Render(3);
+
+        TextBox input = session.View.GetVisualDescendants().OfType<TextBox>().Single();
+        ScrollViewer scroll = input.GetVisualDescendants().OfType<ScrollViewer>().Single();
+        Point point = HeadlessTestHelpers.Center(scroll, session.Window);
+        Matrix before = session.Zoom.Matrix;
+        Assert.That(scroll.ScrollBarMaximum.Y, Is.GreaterThan(50));
+
+        session.Window.MouseWheel(point, new Vector(0, -1));
+        Assert.That(scroll.Offset.Y, Is.InRange(1, scroll.ScrollBarMaximum.Y - 1));
+        Assert.That(session.Zoom.Matrix, Is.EqualTo(before));
+        session.Window.MouseWheel(point, new Vector(0, -30));
+        Assert.That(scroll.Offset.Y, Is.EqualTo(scroll.ScrollBarMaximum.Y));
+        session.Window.MouseWheel(point, new Vector(0, -1));
+        HeadlessTestHelpers.Render(3);
+        HeadlessCapture.SaveIfRequested(session.Window, nameof(NodeGraphInputTests), "text-box-scroll-end");
+        Assert.That(session.Zoom.Matrix, Is.EqualTo(before));
+
+        session.Window.MouseWheel(point, new Vector(0, 30));
+        Assert.That(scroll.Offset.Y, Is.Zero);
+        session.Window.MouseWheel(point, new Vector(0, 1));
+        Assert.That(session.Zoom.Matrix, Is.EqualTo(before));
+
+        session.Scroll(new Vector(0, 1));
+        Assert.That(session.Zoom.ZoomX, Is.GreaterThan(before.M11));
+    }
+
+    [AvaloniaTest]
+    public async Task Touchpad_scroll_over_a_long_script_scrolls_the_field_instead_of_the_graph()
+    {
+        using GraphSession session = await GraphSession.CreateAsync(_ => true);
+        var expression = session.Model.Nodes.Select(node => node.GraphNode).OfType<ExpressionNode>().Single();
+        expression.EditorSize.Value = new NodeEditorSize(CodeEditorHeight: 160);
+        expression.Expression.Property!.SetValue(string.Join('\n', Enumerable.Range(1, 30).Select(line => $"// Line {line:00}")) + "\n1");
+        HeadlessTestHelpers.Render(3);
+        TextBox input = session.View.GetVisualDescendants().OfType<TextBox>().Single();
+        ScrollViewer scroll = input.GetVisualDescendants().OfType<ScrollViewer>().Single();
+        Point point = HeadlessTestHelpers.Center(scroll, session.Window);
+        Matrix before = session.Zoom.Matrix;
+
+        session.Window.MouseWheel(point, new Vector(0, -1));
+        Assert.That(scroll.Offset.Y, Is.GreaterThan(0));
+        Assert.That(session.Zoom.Matrix, Is.EqualTo(before));
+        session.Window.MouseWheel(point, new Vector(0, -30));
+        session.Window.MouseWheel(point, new Vector(0, -1));
+        HeadlessTestHelpers.Render(3);
+        Assert.That(session.Zoom.Matrix, Is.EqualTo(before));
+    }
+
+    // A field with nothing to scroll leaves the gesture to the graph.
+    [AvaloniaTest]
+    public async Task Touchpad_scroll_over_a_short_field_pans_the_graph()
+    {
+        using GraphSession session = await GraphSession.CreateAsync(_ => true);
+        TextBox input = session.View.GetVisualDescendants().OfType<TextBox>().Single();
+        Point point = HeadlessTestHelpers.Center(input, session.Window);
+        Matrix before = session.Zoom.Matrix;
+
+        session.Window.MouseWheel(point, new Vector(0, -1));
+        HeadlessTestHelpers.Render(3);
+
+        Assert.That(session.Zoom.Matrix, Is.Not.EqualTo(before));
+        Assert.That(session.Zoom.ZoomX, Is.EqualTo(before.M11));
+    }
+
+    [AvaloniaTest]
+    [TestCase(0.5, 320, false)]
+    [TestCase(1, 640, false)]
+    [TestCase(2, 640, true)]
+    public async Task Touchpad_scroll_follows_both_axes_without_zoom_or_animation(double scale, int width, bool light)
+    {
+        using GraphSession session = await GraphSession.CreateAsync(_ => true);
+        session.Window.Width = width;
+        session.Window.RequestedThemeVariant = light ? ThemeVariant.Light : ThemeVariant.Dark;
+        session.Zoom.EnableAnimations = true;
+        HeadlessTestHelpers.Render(3);
+        session.Zoom.SetMatrix(new Matrix(scale, 0, 0, scale, 45, 30), true);
+        foreach (RawInputModifiers modifiers in new[] { RawInputModifiers.None, RawInputModifiers.Shift })
+        {
+            foreach (Vector delta in new[] { new Vector(0, -1), new Vector(-1, 0), new Vector(-0.4, -0.7), new Vector(0.25, 0.5) })
+            {
+                session.Zoom.SetMatrix(new Matrix(scale, 0, 0, scale, 45, 30), true);
+                Point point = new(100, 80);
+                Point before = session.Canvas.TranslatePoint(point, session.Window)!.Value;
+                session.Scroll(delta, modifiers);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(session.Zoom.ZoomX, Is.EqualTo(scale));
+                    Assert.That(session.Zoom.ZoomY, Is.EqualTo(scale));
+                    Assert.That(session.Zoom.OffsetX, Is.EqualTo(45 + delta.X * 50).Within(0.001));
+                    Assert.That(session.Zoom.OffsetY, Is.EqualTo(30 + delta.Y * 50).Within(0.001));
+                    Assert.That(session.Model.Matrix.Value, Is.EqualTo(session.Zoom.Matrix));
+                });
+                session.AssertRenderedPoint(point, before + delta * 50);
+            }
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Switching_input_devices_keeps_mouse_wheel_zoom_and_touchpad_pan()
+    {
+        bool touchpad = true;
+        using GraphSession session = await GraphSession.CreateAsync(_ => touchpad);
+        session.Scroll(new Vector(0, -0.25));
+        Assert.That(session.Zoom.ZoomX, Is.EqualTo(1));
+        Assert.That(session.Zoom.OffsetY, Is.EqualTo(-12.5));
+
+        touchpad = false;
+        session.Scroll(new Vector(0, 1));
+        Assert.That(session.Zoom.ZoomX, Is.EqualTo(1.2).Within(0.0001));
+        Matrix before = session.Zoom.Matrix;
+        touchpad = true;
+        session.Scroll(new Vector(-0.25, 0));
+        Assert.That(session.Zoom.ZoomX, Is.EqualTo(before.M11));
+        Assert.That(session.Zoom.OffsetX, Is.EqualTo(before.M31 - 12.5).Within(0.001));
+        Assert.That(session.Zoom.OffsetY, Is.EqualTo(before.M32));
+    }
+
+    [AvaloniaTest]
+    public async Task Command_scroll_keeps_zoom_anchored_to_pointer()
+    {
+        using GraphSession session = await GraphSession.CreateAsync(
+            _ => throw new AssertionException("Command zoom must not depend on the input device."));
+        session.Zoom.SetMatrix(new Matrix(1.5, 0, 0, 1.5, 45, 30), true);
+        session.Zoom.EnableAnimations = true;
+        Point anchor = session.Window.TranslatePoint(session.ScrollPosition, session.Canvas)!.Value;
+        RawInputModifiers modifier = KeyGestureHelper.GetCommandModifier() == KeyModifiers.Meta
+            ? RawInputModifiers.Meta : RawInputModifiers.Control;
+        session.Scroll(new Vector(0, 1), modifier);
+        Assert.That(session.Zoom.ZoomX, Is.EqualTo(1.8).Within(0.0001));
+        session.AssertRenderedPoint(anchor, session.ScrollPosition);
+    }
+
+    [AvaloniaTest]
+    [TestCase(0.5)]
+    [TestCase(1)]
+    [TestCase(2)]
+    public async Task Touchpad_pinch_uses_native_magnification_and_keeps_the_pointer_anchored(double scale)
+    {
+        using GraphSession session = await GraphSession.CreateAsync();
+        session.Zoom.SetMatrix(new Matrix(scale, 0, 0, scale, 45, 30), true);
+        session.Zoom.EnableAnimations = true;
+        Point position = new(180, 120);
+        Point anchor = session.Window.TranslatePoint(position, session.Canvas)!.Value;
+        using var pointer = new Pointer(Pointer.GetNextFreeId(), PointerType.Mouse, true);
+        foreach (double delta in new[] { 0.2, -0.1, 0.001 })
+        {
+            var args = new PointerDeltaEventArgs(InputElement.PointerTouchPadGestureMagnifyEvent,
+                session.Canvas, pointer, session.Window, position, 1, default, KeyModifiers.None, new Vector(delta, delta));
+            session.Canvas.RaiseEvent(args);
+            scale *= 1 + delta;
+            Assert.Multiple(() =>
+            {
+                Assert.That(args.Handled, Is.True);
+                Assert.That(session.Zoom.ZoomX, Is.EqualTo(scale).Within(0.0001));
+                Assert.That(session.Zoom.ZoomY, Is.EqualTo(scale).Within(0.0001));
+                Assert.That(session.Model.Matrix.Value, Is.EqualTo(session.Zoom.Matrix));
+            });
+            session.AssertRenderedPoint(anchor, position);
+        }
+    }
+
+    [AvaloniaTest]
+    public void Native_input_registration_is_released_on_detach_and_window_close()
+    {
+        int registrations = 0;
+        int removals = 0;
+        var view = new NodeGraphView(_ => false, _ =>
+        {
+            registrations++;
+            return System.Reactive.Disposables.Disposable.Create(() => removals++);
+        });
+        var first = new Window { Content = view };
+        var second = new Window();
+        try
+        {
+            first.Show();
+            Assert.That(registrations, Is.EqualTo(1));
+            first.Content = null;
+            Assert.That(removals, Is.EqualTo(1));
+            second.Content = view;
+            second.Show();
+            Assert.That(registrations, Is.EqualTo(2));
+            second.Close();
+            Assert.That(removals, Is.EqualTo(2));
+        }
+        finally
+        {
+            first.Close();
+            second.Close();
+        }
+        Assert.That(removals, Is.EqualTo(2));
+    }
+
+    private sealed class GraphSession : IDisposable
+    {
+        private GraphSession(NodeGraphViewModel model, Func<PointerWheelEventArgs, bool>? detector)
+        {
+            Model = model;
+            View = detector is null ? new NodeGraphView() : new NodeGraphView(detector);
+            View.DataContext = model;
+            Window = new Window { Content = View, Width = 640, Height = 360, RequestedThemeVariant = ThemeVariant.Dark };
+            Window.Show();
+            HeadlessTestHelpers.Render(3);
+            Zoom = View.FindControl<ZoomBorder>("zoomBorder")!;
+            Canvas = View.FindControl<Canvas>("canvas")!;
+        }
+
+        public NodeGraphViewModel Model { get; }
+        public NodeGraphView View { get; }
+        public Window Window { get; }
+        public ZoomBorder Zoom { get; }
+        public Canvas Canvas { get; }
+        public Point ScrollPosition => new(Window.ClientSize.Width - 30, Window.ClientSize.Height - 30);
+
+        public static async Task<GraphSession> CreateAsync(Func<PointerWheelEventArgs, bool>? detector = null, bool attachToScene = false)
+        {
+            (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("node-input");
+            var expression = new ExpressionNode { Position = { Value = (24, 24) } };
+            expression.Expression.Property!.SetValue("1");
+            var output = new OutputNode { Position = { Value = (320, 96) } };
+            var graph = new GraphModel();
+            graph.Nodes.AddRange([expression, output]);
+            graph.Connect(output.InputPort, expression.Output);
+            if (attachToScene)
+                await TestShell.AddElementAsync(editor, () => new NodeGraphDrawable { Model = { Value = graph } },
+                    MediaTime.Zero, MediaTime.FromSeconds(2));
+            return new GraphSession(new NodeGraphViewModel(graph, editor), detector);
+        }
+
+        public void Scroll(Vector delta, RawInputModifiers modifiers = RawInputModifiers.None)
+            => Window.MouseWheel(ScrollPosition, delta, modifiers);
+
+        public KeyEventArgs PressKey(Key key, RawInputModifiers modifiers = RawInputModifiers.None, string? symbol = null)
+        {
+            KeyEventArgs? received = null;
+            void Observe(object? sender, KeyEventArgs args) => received = args;
+            Window.AddHandler(InputElement.KeyDownEvent, Observe, RoutingStrategies.Bubble, handledEventsToo: true);
+            try
+            {
+                Window.KeyPress(key, modifiers, PhysicalKey.None, symbol);
+                Window.KeyRelease(key, modifiers, PhysicalKey.None, symbol);
+            }
+            finally
+            {
+                Window.RemoveHandler(InputElement.KeyDownEvent, Observe);
+            }
+            return received ?? throw new AssertionException("No key event reached the focused control.");
+        }
+
+        public void AssertRenderedPoint(Point canvasPoint, Point expected)
+        {
+            Point actual = Canvas.TranslatePoint(canvasPoint, Window)!.Value;
+            Assert.Multiple(() =>
+            {
+                Assert.That(actual.X, Is.EqualTo(expected.X).Within(0.001));
+                Assert.That(actual.Y, Is.EqualTo(expected.Y).Within(0.001));
+            });
+        }
+
+        public void Dispose()
+        {
+            View.DataContext = null;
+            Window.Close();
+            Model.Dispose();
+        }
+    }
+}
