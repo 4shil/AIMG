@@ -1,0 +1,327 @@
+﻿using System.Reactive.Linq;
+using System.Reflection;
+using Avalonia.Headless.NUnit;
+using Avalonia.Threading;
+using Beutl.Audio;
+using Beutl.Audio.Composing;
+using Beutl.Audio.Graph;
+using Beutl.Editor.Services;
+using Beutl.Graphics.Rendering;
+using Beutl.Media.Source;
+using Beutl.Models;
+using Beutl.ProjectSystem;
+using Beutl.ViewModels;
+using Reactive.Bindings;
+
+namespace Beutl.HeadlessUITests;
+
+[TestFixture]
+public class PlayerViewModelQuiescenceTests
+{
+    [AvaloniaTest]
+    public async Task History_waits_for_active_composition_after_the_playback_timeout()
+    {
+        EditViewModel editor = await OpenEditor();
+        var sound = AddBlockingSound(editor.Scene);
+        Task playback = StartComposition(editor);
+        Task<bool>? mutation = null;
+        bool mutated = false;
+        try
+        {
+            await sound.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            mutation = editor.ExecuteGuardedHistoryMutationAsync(() => true, () =>
+            {
+                mutated = true;
+                editor.Scene.Children.Clear();
+                return true;
+            }).AsTask();
+
+            await Task.WhenAny(mutation, Task.Delay(TimeSpan.FromSeconds(6)));
+            bool uiResponded = false;
+            await Dispatcher.UIThread.InvokeAsync(() => uiResponded = true);
+            Assert.Multiple(() =>
+            {
+                Assert.That(playback.IsCompleted, Is.False, "composition is still using the live scene");
+                Assert.That(mutation.IsCompleted, Is.False, "the native playback timeout must not release scene readers");
+                Assert.That(mutated, Is.False);
+                Assert.That(uiResponded, Is.True, "waiting for composition must yield the UI thread");
+            });
+        }
+        finally
+        {
+            sound.Release.Set();
+            await playback.WaitAsync(TimeSpan.FromSeconds(5));
+            if (mutation is not null)
+                await mutation.WaitAsync(TimeSpan.FromSeconds(5));
+            sound.Release.Dispose();
+        }
+
+        Assert.That(mutated, Is.True);
+    }
+
+    [AvaloniaTest]
+    public async Task A_pending_pause_prevents_queued_playback_startup()
+    {
+        EditViewModel editor = await OpenEditor();
+        var clock = (IEditorClock)editor.GetService(typeof(IEditorClock))!;
+        editor.Scene.Duration.Value = MediaTime.FromSeconds(30);
+        clock.Seek(MediaTime.FromSeconds(5));
+        int startedBuffers = 0;
+        using var subscription = editor.BufferStatus.StartTime.Subscribe(time =>
+        {
+            if (time != MediaTime.Zero)
+                Interlocked.Increment(ref startedBuffers);
+        });
+        object sessionLock = typeof(PlaybackSessionGuard)
+            .GetField("_sync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .GetValue(GetSessionGuard(editor.Player))!;
+        Task? pause = null;
+        try
+        {
+            Task playback;
+            lock (sessionLock)
+            {
+                // Let Play claim its session, but keep its worker out of PlayInternal until
+                // Pause has closed admission and queued its UI-side drain.
+                editor.Player.Play();
+                playback = (Task)typeof(PlayerViewModel)
+                    .GetField("_playbackTask", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .GetValue(editor.Player)!;
+                pause = editor.Player.Pause();
+            }
+
+            // Keep this UI turn occupied so PauseCore cannot retire the generation yet. The
+            // queued worker must stop without initializing scene buffers or an audio backend.
+            // A loaded CI runner can delay the worker; the ordering, not the 5-second budget,
+            // is what this test checks.
+            bool stopped = playback.Wait(TimeSpan.FromSeconds(15));
+            Assert.Multiple(() =>
+            {
+                Assert.That(stopped, Is.True);
+                Assert.That(Volatile.Read(ref startedBuffers), Is.Zero);
+                Assert.That(editor.Player.IsPlaying.Value, Is.False);
+                Assert.That(pause.IsCompleted, Is.False);
+            });
+        }
+        finally
+        {
+            if (pause is not null)
+                await pause.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_faulted_playback_task_still_drains_scene_work_before_history_mutation()
+    {
+        EditViewModel editor = await OpenEditor();
+        var sound = AddBlockingSound(editor.Scene);
+        Task composition = StartComposition(editor);
+        Task<bool>? mutation = null;
+        bool mutated = false;
+        try
+        {
+            await sound.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            SetPlaybackTask(editor.Player, Task.FromException(new InvalidOperationException("Playback failed.")));
+            mutation = editor.ExecuteGuardedHistoryMutationAsync(() => true, () =>
+            {
+                mutated = true;
+                editor.Scene.Children.Clear();
+                return true;
+            }).AsTask();
+
+            // Keep composition blocked while the other stop work finishes, so a regressed
+            // Pause that omits its compose barrier cannot pass only because it has not resumed.
+            await Task.WhenAny(mutation, Task.Delay(TimeSpan.FromSeconds(1)));
+            Assert.Multiple(() =>
+            {
+                Assert.That(mutation.IsCompleted, Is.False);
+                Assert.That(mutated, Is.False, "a failed backend must not release active scene readers");
+            });
+        }
+        finally
+        {
+            sound.Release.Set();
+            await composition.WaitAsync(TimeSpan.FromSeconds(5));
+            if (mutation is not null)
+                await mutation.WaitAsync(TimeSpan.FromSeconds(5));
+            sound.Release.Dispose();
+        }
+
+        Assert.That(mutated, Is.True, "a backend failure must not prevent a safe history operation");
+        await editor.Player.Pause().WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [AvaloniaTest]
+    public async Task Shuttle_pause_drains_clock_updates_before_restarting_in_the_other_direction()
+    {
+        EditViewModel editor = await OpenEditor();
+        var clock = (IEditorClock)editor.GetService(typeof(IEditorClock))!;
+        editor.Scene.Duration.Value = MediaTime.FromSeconds(20);
+        clock.Seek(MediaTime.FromSeconds(5));
+
+        await MoveAndPause(forward: true);
+        await MoveAndPause(forward: false);
+
+        async Task MoveAndPause(bool forward)
+        {
+            MediaTime start = clock.CurrentTime.Value;
+            var moved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var subscription = clock.CurrentTime.Subscribe(time =>
+            {
+                if (forward ? time > start : time < start)
+                    moved.TrySetResult();
+            });
+            try
+            {
+                if (forward)
+                    editor.Player.ShuttleForward();
+                else
+                    editor.Player.ShuttleBackward();
+                await moved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.That(editor.Player.IsPlaying.Value, Is.True);
+            }
+            finally
+            {
+                await editor.Player.Pause().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            MediaTime stoppedTime = clock.CurrentTime.Value;
+            // A retired shuttle may have already posted another clock update to the UI thread.
+            await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background);
+            Assert.Multiple(() =>
+            {
+                Assert.That(clock.CurrentTime.Value, Is.EqualTo(stoppedTime));
+                Assert.That(editor.Player.IsPlaying.Value, Is.False);
+                Assert.That(editor.Player.PlaybackDirection.Value, Is.EqualTo(PlaybackDirection.Stopped));
+                Assert.That(editor.Player.PlaybackSpeed.Value, Is.EqualTo(1.0f));
+            });
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Closing_an_editor_keeps_its_composer_alive_until_active_composition_finishes()
+    {
+        EditViewModel editor = await OpenEditor();
+        PlayerViewModel player = editor.Player;
+        SceneComposer composer = editor.Composer.Value;
+        var sound = AddBlockingSound(editor.Scene);
+        Task playback = StartComposition(editor);
+        Task? closing = null;
+        try
+        {
+            await sound.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            closing = TestShell.Editor.CloseTabItem(TestShell.Editor.SelectedTabItem.Value!, saveChanges: false).AsTask();
+
+            await Task.WhenAny(closing, Task.Delay(TimeSpan.FromSeconds(6)));
+            Assert.Multiple(() =>
+            {
+                Assert.That(closing.IsCompleted, Is.False);
+                Assert.That(composer.IsDisposed, Is.False, "the audio graph is still in use");
+                Assert.That(player.Scene, Is.Not.Null);
+            });
+        }
+        finally
+        {
+            sound.Release.Set();
+            await playback.WaitAsync(TimeSpan.FromSeconds(5));
+            if (closing is not null)
+                await closing.WaitAsync(TimeSpan.FromSeconds(5));
+            sound.Release.Dispose();
+        }
+
+        Assert.That(composer.IsDisposed, Is.True);
+        Assert.That(player.Scene, Is.Null);
+    }
+
+    [AvaloniaTest]
+    public async Task A_hung_native_backend_does_not_prevent_pause_when_scene_work_has_finished()
+    {
+        EditViewModel editor = await OpenEditor();
+        var backend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        SetPlaybackTask(editor.Player, backend.Task);
+        try
+        {
+            await editor.Player.Pause().WaitAsync(TimeSpan.FromSeconds(8));
+            Assert.That(backend.Task.IsCompleted, Is.False, "only the backend may be abandoned");
+            await editor.Player.Pause().WaitAsync(TimeSpan.FromSeconds(1));
+        }
+        finally
+        {
+            backend.TrySetResult();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Pause_drains_render_work_and_shares_the_drain_with_overlapping_callers()
+    {
+        EditViewModel editor = await OpenEditor();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        Task render = RenderThread.Dispatcher.InvokeAsync(() =>
+        {
+            entered.TrySetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(10)))
+                throw new TimeoutException("The test did not release rendering.");
+        });
+        Task? pause = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            pause = editor.Player.Pause();
+            Assert.That(editor.Player.Pause(), Is.SameAs(pause));
+            editor.Player.Play();
+            editor.Player.ShuttleForward();
+            Assert.Multiple(() =>
+            {
+                Assert.That(pause.IsCompleted, Is.False, "the playback task can finish before its render producer");
+                Assert.That(editor.Player.IsPlaying.Value, Is.False, "a new session must not enter behind the barrier");
+            });
+            Assert.That(await ((IPreviewPlayer)editor.Player).ComposeAudioAsync(MediaTime.Zero, MediaTime.FromSeconds(1)),
+                Is.Null, "idle audio requests must be suspended while draining");
+        }
+        finally
+        {
+            release.Set();
+            await render.WaitAsync(TimeSpan.FromSeconds(5));
+            if (pause is not null)
+                await pause.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Concurrent_pause_callers_share_one_scene_drain()
+    {
+        EditViewModel editor = await OpenEditor();
+        var renderEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseRender = new ManualResetEventSlim();
+        Task render = RenderThread.Dispatcher.InvokeAsync(() =>
+        {
+            renderEntered.TrySetResult();
+            if (!releaseRender.Wait(TimeSpan.FromSeconds(15)))
+                throw new TimeoutException("The test did not release rendering.");
+        });
+        using var callersStarted = new CountdownEvent(2);
+        TaskCompletionSource<Task>[] calls =
+        [
+            new(TaskCreationOptions.RunContinuationsAsynchronously),
+            new(TaskCreationOptions.RunContinuationsAsynchronously)
+        ];
+        Thread[] threads = calls.Select(call => new Thread(() =>
+        {
+            callersStarted.Signal();
+            try
+            {
+                call.SetResult(editor.Player.Pause());
+            }
+            catch (Exception ex)
+            {
+                call.SetException(ex);
+            }
+        })
+        { IsBackground = true }).ToArray();
+        try
+        {
+            await renderEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            object requestLock = typeof(PlayerViewModel)
+                .GetField("_renderRequestLock", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .GetValue(editor.Player)!;
