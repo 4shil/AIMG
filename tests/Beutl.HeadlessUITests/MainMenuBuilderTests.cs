@@ -1,0 +1,432 @@
+﻿using System.Collections;
+using System.Diagnostics.CodeAnalysis;
+using System.Reactive.Disposables;
+using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
+using System.Windows.Input;
+using Avalonia.Controls;
+using Avalonia.Headless.NUnit;
+using Avalonia.Input;
+using Avalonia.VisualTree;
+using Beutl.Api.Services;
+using Beutl.Editor.Components.AgentTab;
+using Beutl.Editor.Components.DockLayoutTab;
+using Beutl.Editor.Components.Helpers;
+using Beutl.Editor.Services;
+using Beutl.Extensibility;
+using Beutl.Graphics.Shapes;
+using Beutl.Language;
+using Beutl.ProjectSystem;
+using Beutl.Services;
+using Beutl.Services.PrimitiveImpls;
+using Beutl.Testing.Headless;
+using Beutl.ViewModels;
+using Beutl.Views;
+using Beutl.Views.Dialogs;
+using Reactive.Bindings;
+
+namespace Beutl.HeadlessUITests;
+
+[TestFixture, NonParallelizable]
+public sealed class MainMenuBuilderTests
+{
+    [AvaloniaTest]
+    public async Task Both_menus_show_the_menu_items_and_follow_the_recent_files()
+    {
+        await TestReset.ResetShellAsync();
+        MainViewModel viewModel = TestShell.MainViewModel;
+        MenuBarViewModel menuBar = viewModel.MenuBar;
+        var view = new MainView { DataContext = viewModel };
+        var macWindow = new MacWindow { DataContext = viewModel };
+        ItemCollection menu = view.FindControl<Menu>("MenuBar")!.Items;
+        IList<NativeMenuItemBase> nativeMenu = NativeMenu.GetMenu(macWindow)!.Items;
+        try
+        {
+            HeadlessTestHelpers.Settle();
+            menuBar.RecentFileItems.Add("recent.scene");
+            MenuItem recent = RecentFileEntry("recent.scene");
+            menuBar.RecentFileItems.Insert(0, "first.scene");
+            AssertMenus();
+            Assert.That(RecentFileEntry("recent.scene"), Is.SameAs(recent), "A change leaves the other entries in place.");
+            (int menuCount, int nativeCount) = (menu.Count, nativeMenu.Count);
+            Assert.Multiple(() =>
+            {
+                Assert.That(Describe(menu), Does.Contain((Strings.OpenSettingsMenu, (ICommand)menuBar.ShowSettings)));
+                Assert.That(Describe(nativeMenu), Does.Not.Contain((Strings.OpenSettingsMenu, (ICommand)menuBar.ShowSettings)));
+                Assert.That(Describe(menu), Does.Contain((Strings.CreateProjectMenu, (ICommand)menuBar.CreateNewProject)));
+                Assert.That(Describe(menu), Does.Contain((Strings.CreateSceneMenu, (ICommand)menuBar.NewScene)));
+                Assert.That(Describe(nativeMenu), Does.Contain(("recent.scene", (ICommand)menuBar.OpenRecentFile)));
+                foreach (ICommand command in new ICommand[] { menuBar.SwitchEditor, menuBar.OpenToolTab, menuBar.OpenToolWindow })
+                    Assert.That(Describe(nativeMenu).Select(entry => entry.Command), Does.Contain(command), "Extension entries");
+            });
+
+            menuBar.RecentFileItems.Remove("recent.scene");
+            AssertMenus();
+            view.DataContext = macWindow.DataContext = null;
+            Assert.That((menu.Count, nativeMenu.Count), Is.EqualTo((
+                menuCount - viewModel.MenuItems.Count(item => !item.IsInNativeMenuOnly),
+                nativeCount - viewModel.MenuItems.Count(item => !item.IsInWindowOnly))));
+            view.DataContext = macWindow.DataContext = viewModel;
+            AssertMenus();
+            Assert.That((menu.Count, nativeMenu.Count), Is.EqualTo((menuCount, nativeCount)));
+        }
+        finally
+        {
+            menuBar.RecentFileItems.Remove("recent.scene");
+            menuBar.RecentFileItems.Remove("first.scene");
+            macWindow.DataContext = null;
+            macWindow.Close();
+            view.DataContext = null;
+        }
+
+        MenuItem RecentFileEntry(string path) => ((MenuItem)menu[0]!).Items.OfType<MenuItem>()
+            .Single(item => Equals(item.Header, Strings.RecentFiles)).Items.OfType<MenuItem>().Single(item => Equals(item.Header, path));
+
+        void AssertMenus() => Assert.Multiple(() =>
+        {
+            Assert.That(Describe(menu), Is.EqualTo(Describe(viewModel.MenuItems, true)));
+            Assert.That(Describe(nativeMenu), Is.EqualTo(Describe(viewModel.MenuItems, false)));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Help_menu_shows_the_about_command_only_in_the_window()
+    {
+        await TestReset.ResetShellAsync();
+        MainViewModel viewModel = TestShell.MainViewModel;
+        var view = new MainView { DataContext = viewModel };
+        var macWindow = new MacWindow { DataContext = viewModel };
+        var window = new Window { Content = view, Width = 1000, Height = 680 };
+        try
+        {
+            window.Show();
+            Menu menu = view.FindControl<Menu>("MenuBar")!;
+            menu.IsVisible = true;
+            MenuItem help = menu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, Strings.Help));
+            help.Open();
+            HeadlessTestHelpers.Render(3);
+            MenuItem about = help.Items.OfType<MenuItem>()
+                .Single(item => ReferenceEquals(item.Command, viewModel.MenuBar.ShowInformation));
+            Assert.That(help.IsSubMenuOpen, Is.True);
+            HeadlessCapture.SaveIfRequested(about, nameof(MainMenuBuilderTests), "help-menu");
+
+            NativeMenuItem nativeHelp = NativeMenu.GetMenu(macWindow)!.Items.OfType<NativeMenuItem>()
+                .Single(item => item.Header == Strings.Help);
+            Assert.That(about.Header, Is.EqualTo(Strings.AboutBeutl));
+            Assert.That(nativeHelp.Menu!.Items.OfType<NativeMenuItem>().Select(item => item.Command),
+                Does.Not.Contain(viewModel.MenuBar.ShowInformation));
+        }
+        finally
+        {
+            macWindow.DataContext = null;
+            macWindow.Close();
+            view.DataContext = null;
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Tool_windows_appear_directly_in_View_and_follow_registration_and_removal()
+    {
+        await TestReset.ResetShellAsync();
+        MainViewModel viewModel = TestShell.MainViewModel;
+        var view = new MainView { DataContext = viewModel };
+        var macWindow = new MacWindow { DataContext = viewModel };
+        ItemCollection inWindow = view.FindControl<Menu>("MenuBar")!.Items;
+        IList<NativeMenuItemBase> native = NativeMenu.GetMenu(macWindow)!.Items;
+        var extension = new SampleToolWindowExtension();
+        const int packageId = -4633;
+        try
+        {
+            HeadlessTestHelpers.Settle();
+            MenuItem inWindowView = inWindow.OfType<MenuItem>().Single(item => Equals(item.Header, Strings.View));
+            NativeMenu nativeView = native.OfType<NativeMenuItem>().Single(item => item.Header == Strings.View).Menu!;
+            MenuItem[] originalInWindow = InWindowToolWindows();
+            NativeMenuItem[] originalNative = NativeToolWindows();
+
+            viewModel.ExtensionProvider.AddExtensions(packageId, [extension]);
+            HeadlessTestHelpers.Settle();
+            MenuItem[] inWindowEntries = InWindowToolWindows();
+            NativeMenuItem[] nativeEntries = NativeToolWindows();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(inWindow.OfType<MenuItem>().Select(item => item.Header), Does.Not.Contain(Strings.Tools));
+                Assert.That(native.OfType<NativeMenuItem>().Select(item => item.Header), Does.Not.Contain(Strings.Tools));
+                Assert.That(inWindowEntries.Select(item => item.CommandParameter),
+                    Is.EqualTo(viewModel.ToolWindowExtensions).And.Contain(extension));
+                Assert.That(nativeEntries.Select(item => item.CommandParameter),
+                    Is.EqualTo(viewModel.ToolWindowExtensions).And.Contain(extension));
+                Assert.That(inWindowView.Items[2], Is.TypeOf<Separator>());
+                Assert.That(inWindowView.Items.Skip(3).Take(inWindowEntries.Length), Is.EqualTo(inWindowEntries));
+                Assert.That(inWindowView.Items[3 + inWindowEntries.Length], Is.TypeOf<Separator>());
+                Assert.That(nativeView.Items[2], Is.TypeOf<NativeMenuItemSeparator>());
+                Assert.That(nativeView.Items.Skip(3).Take(nativeEntries.Length), Is.EqualTo(nativeEntries));
+                Assert.That(nativeView.Items[3 + nativeEntries.Length], Is.TypeOf<NativeMenuItemSeparator>());
+            });
+
+            viewModel.ExtensionProvider.RemoveExtensions(packageId);
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(InWindowToolWindows(), Is.EqualTo(originalInWindow));
+                Assert.That(NativeToolWindows(), Is.EqualTo(originalNative));
+            });
+
+            MenuItem[] InWindowToolWindows() => [.. inWindowView.Items.OfType<MenuItem>()
+                .Where(item => ReferenceEquals(item.Command, viewModel.MenuBar.OpenToolWindow))];
+
+            NativeMenuItem[] NativeToolWindows() => [.. nativeView.Items.OfType<NativeMenuItem>()
+                .Where(item => ReferenceEquals(item.Command, viewModel.MenuBar.OpenToolWindow))];
+        }
+        finally
+        {
+            viewModel.ExtensionProvider.RemoveExtensions(packageId);
+            macWindow.DataContext = view.DataContext = null;
+            macWindow.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task ImportMediaIsEnabledInBothFileMenusWhenASceneIsOpen()
+    {
+        await TestReset.ResetShellAsync();
+        MainViewModel viewModel = TestShell.MainViewModel;
+        var view = new MainView { DataContext = viewModel };
+        var macWindow = new MacWindow { DataContext = viewModel };
+        var window = new Window { Width = 1000, Height = 680 };
+        try
+        {
+            window.Show();
+            window.Content = view;
+            Menu menu = view.FindControl<Menu>("MenuBar")!;
+            menu.IsVisible = true;
+            MenuItem file = menu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, Strings.File));
+            MenuItem import = file.Items.OfType<MenuItem>().Single(item => Equals(item.Header, Strings.ImportMedia));
+            NativeMenuItem nativeImport = NativeMenu.GetMenu(macWindow)!.Items.OfType<NativeMenuItem>()
+                .Single(item => item.Header == Strings.File).Menu!.Items.OfType<NativeMenuItem>()
+                .Single(item => item.Header == Strings.ImportMedia);
+
+            file.Open();
+            HeadlessTestHelpers.Render(3);
+            Assert.Multiple(() =>
+            {
+                Assert.That(import.Command, Is.SameAs(viewModel.MenuBar.ImportMedia));
+                Assert.That(nativeImport.Command, Is.SameAs(viewModel.MenuBar.ImportMedia));
+                Assert.That((import.IsEffectivelyEnabled, nativeImport.IsEnabled), Is.EqualTo((false, false)));
+            });
+
+            file.Close();
+            await TestShell.OpenNewSceneEditorAsync("file-menu-import-media");
+            file.Open();
+            HeadlessTestHelpers.Render(3);
+            Assert.That((import.IsEffectivelyEnabled, nativeImport.IsEnabled), Is.EqualTo((true, true)));
+            if (HeadlessCapture.IsRequested)
+            {
+                CaptureMenu(file, "file");
+                CaptureMenu(file.Items.OfType<MenuItem>().Single(item => Equals(item.Header, Strings.CreateNew)), "file-create-new");
+                file.Close();
+
+                foreach ((string header, string name) in new[] { (Strings.Edit, "edit"), (Strings.View, "view"), (Strings.Scene, "scene") })
+                {
+                    MenuItem item = menu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, header));
+                    CaptureMenu(item, name);
+                    item.Close();
+                }
+
+                file.Open();
+            }
+
+            await TestShell.Editor.CloseTabItem(TestShell.Editor.SelectedTabItem.Value!, saveChanges: false);
+            HeadlessTestHelpers.Settle();
+            Assert.That((import.IsEffectivelyEnabled, nativeImport.IsEnabled), Is.EqualTo((false, false)));
+        }
+        finally
+        {
+            macWindow.DataContext = null;
+            macWindow.Close();
+            view.DataContext = null;
+            window.Close();
+            await TestReset.ResetShellAsync();
+        }
+
+        static void CaptureMenu(MenuItem item, string name)
+        {
+            item.Open();
+            HeadlessTestHelpers.Render(5);
+            HeadlessCapture.SaveIfRequested(item.Items.OfType<MenuItem>().First(child => child.IsVisible),
+                nameof(MainMenuBuilderTests), name);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Dock_layout_menu_shows_built_in_layouts_and_follows_saved_presets()
+    {
+        await TestReset.ResetShellAsync();
+        MainViewModel viewModel = TestShell.MainViewModel;
+        DockLayoutPresetService presets = DockLayoutPresetService.Instance;
+        var view = new MainView { DataContext = viewModel };
+        var macWindow = new MacWindow { DataContext = viewModel };
+        DockLayoutPresetItem preset = presets.Save("Menu preset", new JsonObject())!;
+        string[] builtInNames = [.. BuiltInDockLayouts.All.Select(BuiltInDockLayouts.GetDisplayName)];
+        var expanded = TestShell.Configuration.ViewConfig.IsProjectListExpanded;
+        bool previousExpanded = expanded.Value;
+        try
+        {
+            presets.Rename(preset, "Renamed preset");
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That((InWindowPresets().IsVisible, NativePresets().IsVisible), Is.EqualTo((true, true)));
+                Assert.That(InWindowPresets().Items.OfType<MenuItem>().Take(builtInNames.Length).Select(item => item.Header),
+                    Is.EqualTo(builtInNames));
+                Assert.That(InWindowPresets().Items.OfType<MenuItem>().Select(item => item.Header),
+                    Does.Contain("Renamed preset").And.Not.Contain("Menu preset"));
+                Assert.That(InWindowPresets().Items[builtInNames.Length], Is.TypeOf<Separator>());
+
+                Assert.That(NativePresets().Menu!.Items.OfType<NativeMenuItem>().Take(builtInNames.Length).Select(item => item.Header),
+                    Is.EqualTo(builtInNames));
+                Assert.That(NativePresets().Menu!.Items.OfType<NativeMenuItem>().Select(item => item.Header),
+                    Does.Contain("Renamed preset").And.Not.Contain("Menu preset"));
+                Assert.That(NativePresets().Menu!.Items[builtInNames.Length], Is.TypeOf<NativeMenuItemSeparator>());
+                NativeMenuItem[] nativeItems = [.. NativePresets().Menu!.Items.OfType<NativeMenuItem>()
+                    .Where(item => item is not NativeMenuItemSeparator)];
+                Assert.That(nativeItems.Take(builtInNames.Length).Select(item => item.Command),
+                    Is.All.InstanceOf<MainMenuBuilder.DialogGuardedCommand>(),
+                    "The native menu stays usable while the new scene dialog is open.");
+                Assert.That(nativeItems.Skip(builtInNames.Length).Select(item => item.Command),
+                    Is.All.InstanceOf<MainMenuBuilder.DialogGuardedCommand>());
+            });
+
+            presets.Remove(preset);
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That((InWindowPresets().IsVisible, NativePresets().IsVisible), Is.EqualTo((true, true)));
+                if (presets.Items.Count == 0)
+                {
+                    Assert.That(InWindowPresets().Items.OfType<Separator>(), Is.Empty);
+                    Assert.That(InWindowPresets().Items.OfType<MenuItem>().Select(item => item.Header), Is.EqualTo(builtInNames));
+                    Assert.That(NativePresets().Menu!.Items.OfType<NativeMenuItemSeparator>(), Is.Empty);
+                    Assert.That(NativePresets().Menu!.Items.OfType<NativeMenuItem>().Select(item => item.Header), Is.EqualTo(builtInNames));
+                }
+            });
+
+            EditViewModel editor = await TestShell.OpenNewSceneEditorAsync("menu-apply-built-in", 1920, 1080);
+            MenuItem agentItem = InWindowPresets().Items.OfType<MenuItem>()
+                .Single(item => item.CommandParameter is BuiltInDockLayoutItem { Layout: BuiltInDockLayout.Agent });
+            Assert.That(agentItem.Command, Is.SameAs(viewModel.MenuBar.ApplyBuiltInDockLayout));
+            agentItem.Command!.Execute(agentItem.CommandParameter);
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(editor.DockHost.Factory.EnumerateTools().Select(t => t.ToolContext.Extension),
+                    Has.Some.InstanceOf<AgentTabExtension>());
+                Assert.That(expanded.Value, Is.True);
+            });
+        }
+        finally
+        {
+            expanded.Value = previousExpanded;
+            presets.Remove(preset);
+            macWindow.DataContext = null;
+            macWindow.Close();
+            view.DataContext = null;
+            await TestReset.ResetShellAsync();
+        }
+
+        MenuItem InWindowPresets() => view.FindControl<Menu>("MenuBar")!.Items.OfType<MenuItem>()
+            .Single(item => Equals(item.Header, Strings.View)).Items.OfType<MenuItem>()
+            .Single(item => Equals(item.Header, Strings.ApplyDockLayout));
+
+        NativeMenuItem NativePresets() => NativeMenu.GetMenu(macWindow)!.Items.OfType<NativeMenuItem>()
+            .Single(item => item.Header == Strings.View).Menu!.Items.OfType<NativeMenuItem>()
+            .Single(item => item.Header == Strings.ApplyDockLayout);
+    }
+
+    // DockLayoutPresetService is app-wide, so a disposed view model must stop following it.
+    [AvaloniaTest]
+    public async Task A_disposed_view_model_stops_following_the_dock_layout_presets()
+    {
+        var viewModel = new MainViewModel(TestShell.MainViewModel.AppServices, TestShell.MainViewModel.SessionId);
+        DockLayoutPresetService presets = DockLayoutPresetService.Instance;
+        IReadOnlyList<MainMenuItem> entries = viewModel.MenuItems.Single(item => item.Header == Strings.View).Items!
+            .Single(item => item.Header == Strings.ApplyDockLayout).Items!;
+        DockLayoutPresetItem before = presets.Save("Before disposal", new JsonObject())!;
+        DockLayoutPresetItem? after = null;
+        try
+        {
+            HeadlessTestHelpers.Settle();
+            Assert.That(entries.Select(entry => entry.Header), Does.Contain("Before disposal"));
+
+            viewModel.Dispose();
+            await viewModel.WaitForDisposalAsync();
+            after = presets.Save("After disposal", new JsonObject());
+            HeadlessTestHelpers.Settle();
+            Assert.That(entries.Select(entry => entry.Header), Does.Not.Contain("After disposal"));
+        }
+        finally
+        {
+            presets.Remove(before);
+            if (after is not null)
+                presets.Remove(after);
+        }
+    }
+
+    [AvaloniaTest]
+    public void Every_menu_shortcut_names_a_registered_command()
+    {
+        MainViewModel viewModel = TestShell.MainViewModel;
+        var shortcuts = Entries(viewModel.MenuItems).Where(item => item.GestureCommand is not null)
+            .GroupBy(item => item.InWindowGestureExtensionType ?? typeof(MainViewExtension));
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(shortcuts.Select(group => group.Key),
+                Is.EquivalentTo(new[] { typeof(MainViewExtension), typeof(SceneEditorExtension), typeof(TimelineTabExtension) }));
+            foreach (var group in shortcuts)
+            {
+                string[] commands = [.. group.Select(item => item.GestureCommand!).Distinct()];
+                ContextCommandEntry[] definitions = [.. viewModel.ContextCommandManager.GetDefinitions(group.Key)];
+                Assert.That(commands, Is.SubsetOf(definitions.Select(entry => entry.Definition.Id)));
+                Assert.That(
+                    definitions.Where(entry => commands.Contains(entry.Definition.Id)
+                        && !entry.KeyGestures.Any(gesture => gesture.KeyGesture is not null
+                            && (group.Key != typeof(MainViewExtension) || gesture.Platform == OSPlatform.OSX
+                                // Cmd+Shift+W closes the project on macOS, so Close Window has its key elsewhere only.
+                                || entry.Definition.Id == MainViewExtension.CloseWindowCommandId)))
+                        .Select(entry => entry.Definition.Id),
+                    Is.Empty);
+            }
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Scene_marker_and_playback_entries_run_the_selected_scene_commands()
+    {
+        await TestReset.ResetShellAsync();
+        MainViewModel viewModel = TestShell.MainViewModel;
+        var view = new MainView { DataContext = viewModel };
+        var macWindow = new MacWindow { DataContext = viewModel };
+        try
+        {
+            MenuItem scene = view.FindControl<Menu>("MenuBar")!.Items.OfType<MenuItem>()
+                .Single(item => Equals(item.Header, Strings.Scene));
+            NativeMenu nativeScene = NativeMenu.GetMenu(macWindow)!.Items.OfType<NativeMenuItem>()
+                .Single(item => item.Header == Strings.Scene).Menu!;
+            string[] groups = [Strings.Markers, Strings.Playback];
+            MenuItem[] entries = [.. groups.SelectMany(group => scene.Items.OfType<MenuItem>()
+                .Single(item => Equals(item.Header, group)).Items.OfType<MenuItem>())];
+            NativeMenuItem[] nativeEntries = [.. groups.SelectMany(group => nativeScene.Items.OfType<NativeMenuItem>()
+                .Single(item => item.Header == group).Menu!.Items.OfType<NativeMenuItem>())
+                .Where(item => item is not NativeMenuItemSeparator)];
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(entries.Select(item => item.Command!.CanExecute(null)), Is.All.False);
+                Assert.That(nativeEntries.Select(item => item.Command!.CanExecute(null)), Is.All.False);
+                Assert.That(entries.Select(item => item.InputGesture), Is.All.Not.Null);
+                Assert.That(nativeEntries.Select(item => item.Gesture), Is.All.Null);
+            });
+
+            (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("scene-menu-commands", reset: false);
+            ICommand toggleMarker = entries.Single(item => Equals(item.Header, Strings.ToggleMarker)).Command!;
