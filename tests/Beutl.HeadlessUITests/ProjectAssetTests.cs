@@ -1,0 +1,426 @@
+﻿using System.Reflection;
+using Avalonia.Controls;
+using Avalonia.Headless.NUnit;
+using Avalonia.VisualTree;
+using Beutl.AgentHost;
+using Beutl.Animation;
+using Beutl.Editor;
+using Beutl.Editor.Components.FileBrowserTab;
+using Beutl.Editor.Components.FileBrowserTab.ViewModels;
+using Beutl.Editor.Components.FileBrowserTab.Views;
+using Beutl.Editor.Components.GraphEditorTab.ViewModels;
+using Beutl.Graphics;
+using Beutl.Graphics3D;
+using Beutl.Graphics3D.Models;
+using Beutl.Helpers;
+using Beutl.Language;
+using Beutl.Media.Source;
+using Beutl.ProjectSystem;
+using Beutl.Serialization;
+using Beutl.Services;
+using Beutl.Testing.Headless;
+using Beutl.ViewModels;
+using Beutl.Views;
+using FluentAvalonia.UI.Controls;
+using Reactive.Bindings;
+using SkiaSharp;
+
+namespace Beutl.HeadlessUITests;
+
+[TestFixture, NonParallelizable]
+public sealed class ProjectAssetTests
+{
+    private static ProjectAssetCoordinator Assets => TestShell.Editor.ProjectAssets!;
+
+    [AvaloniaTest]
+    public async Task Collection_leaves_media_in_a_shared_media_folder_where_it_is()
+    {
+        await TestReset.ResetShellAsync();
+        string work = Directory.CreateTempSubdirectory("beutl-asset-shared-").FullName;
+        string footage = Directory.CreateDirectory(Path.Combine(work, "footage")).FullName;
+        string image = MakeImage(Path.Combine(footage, "shared.png"), SKColors.Red);
+        var configuration = TestShell.Configuration;
+        configuration.EditorConfig.SharedMediaFolders["footage"] = footage;
+        try
+        {
+            (Project project, Scene scene, _) = await TestShell.OpenNewSceneAsync("AssetShared", reset: false);
+            AddImage(scene, image);
+
+            ProjectAssetPreview preview = await Assets.PreviewAsync(project, CancellationToken.None);
+            ProjectAssetService.Inspection inspection = await Assets.InspectAsync(project, CancellationToken.None);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(preview.External, Is.Empty);
+                Assert.That(inspection.External, Is.Empty);
+            });
+        }
+        finally
+        {
+            configuration.EditorConfig.SharedMediaFolders.Remove("footage");
+            await TestReset.ResetShellAsync();
+            Directory.Delete(work, recursive: true);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Collection_saves_all_affected_scenes_and_the_project_can_move()
+    {
+        (Project project, Scene scene, _) = await TestShell.OpenNewSceneAsync("Collection", width: 64, height: 64);
+        string root = Path.GetDirectoryName(project.Uri!.LocalPath)!;
+        string sources = Path.Combine(Path.GetDirectoryName(root)!, "outside");
+        string first = MakeImage(Path.Combine(sources, "first", "photo #1.png"), SKColors.Red);
+        string second = MakeImage(Path.Combine(sources, "second", "photo #1.png"), SKColors.Blue);
+        var unopened = new Scene(64, 64, "Unopened") { Uri = new Uri(Path.Combine(root, "unopened", "unopened.scene")) };
+        using (TestShell.Editor.SuppressProjectItemActivation()) project.Items.Add(unopened);
+        ImageSource inUnopened = AddImage(unopened, first, enabled: false);
+        CoreSerializer.StoreToUri(project, project.Uri);
+
+        bool autoSave = EditViewModel.IsAutoSaveSuppressedForTesting;
+        EditViewModel.IsAutoSaveSuppressedForTesting = true;
+        try
+        {
+            ImageSource live = AddImage(scene, first);
+            ImageSource different = AddImage(scene, second);
+            ProjectAssetPreview preview = await Assets.PreviewAsync(project, CancellationToken.None);
+
+            Assert.That(preview.External, Has.Length.EqualTo(2));
+            Assert.That(Directory.Exists(Path.Combine(root, "resources")), Is.False, "Preview must be read-only.");
+            await Assets.ApplyAsync(project, preview, ProjectAssetAction.Collect, preview.External, CancellationToken.None);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(live.Uri, Is.EqualTo(inUnopened.Uri));
+                Assert.That(live.Uri, Is.Not.EqualTo(different.Uri));
+                Assert.That(File.ReadAllBytes(live.Uri.LocalPath), Is.EqualTo(File.ReadAllBytes(first)));
+                Assert.That(File.ReadAllBytes(different.Uri.LocalPath), Is.EqualTo(File.ReadAllBytes(second)));
+                Assert.That(TestShell.Project.CurrentProject.Value, Is.SameAs(project));
+            });
+            Project saved = CoreSerializer.RestoreFromUri<Project>(project.Uri);
+            Assert.That(ReadSceneMedia(saved, scene), Is.EquivalentTo(new[] { live.Uri, different.Uri }));
+            Assert.That(ReadSceneMedia(saved, unopened), Is.EqualTo(new[] { live.Uri }));
+            Assert.That((await Assets.PreviewAsync(project, CancellationToken.None)).External, Is.Empty);
+
+            string fileName = Path.GetFileName(project.Uri.LocalPath);
+            await TestShell.Project.CloseProjectAsync();
+            Directory.Move(sources, sources + "-offline");
+            string moved = root + "-moved";
+            Directory.Move(root, moved);
+            Project reopened = CoreSerializer.RestoreFromUri<Project>(new Uri(Path.Combine(moved, fileName)));
+            Uri movedFirst = UriHelper.CreateFromPath(Path.Combine(moved, Path.GetRelativePath(root, live.Uri.LocalPath)));
+            Uri movedSecond = UriHelper.CreateFromPath(Path.Combine(moved, Path.GetRelativePath(root, different.Uri.LocalPath)));
+            Assert.That(ReadSceneMedia(reopened, scene), Is.EquivalentTo(new[] { movedFirst, movedSecond }));
+            Assert.That(ReadSceneMedia(reopened, unopened), Is.EqualTo(new[] { movedFirst }));
+            Assert.That(ReadColor(movedFirst.LocalPath), Is.EqualTo(SKColors.Red));
+            Assert.That(ReadColor(movedSecond.LocalPath), Is.EqualTo(SKColors.Blue));
+        }
+        finally
+        {
+            EditViewModel.IsAutoSaveSuppressedForTesting = autoSave;
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Asset_apply_releases_transition_gate_during_file_work_while_holding_close_barrier()
+    {
+        (Project project, Scene scene, _) = await TestShell.OpenNewSceneAsync("AssetGate", width: 64, height: 64);
+        string root = Path.GetDirectoryName(project.Uri!.LocalPath)!;
+        string outside = Path.Combine(Path.GetDirectoryName(root)!, "outside-gate");
+        string image = MakeImage(Path.Combine(outside, "photo.png"), SKColors.Green);
+        AddImage(scene, image);
+        ProjectAssetPreview preview = await Assets.PreviewAsync(project, CancellationToken.None);
+        Assert.That(preview.External, Has.Length.EqualTo(1));
+
+        bool? transitionWasNullDuringWrite = null;
+        Task? barrierTaskDuringWrite = null;
+        EditorWorkspace workspace = TestShell.Editor.WorkspaceFor(project);
+        using (StorageWriteTransaction.InjectFaultsForTesting((step, _) =>
+               {
+                   if (step == StorageWriteStep.Replace && transitionWasNullDuringWrite is null)
+                   {
+                       transitionWasNullDuringWrite = TestShell.Project.CurrentTransition is null;
+                       barrierTaskDuringWrite = workspace.WaitForCloseBarriersAsync(CancellationToken.None);
+                   }
+               }))
+        {
+            await Assets.ApplyAsync(project, preview, ProjectAssetAction.Collect, preview.External, CancellationToken.None);
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(transitionWasNullDuringWrite, Is.True,
+                "File I/O in ProjectAssetCoordinator.ApplyAsync should run outside the global transition gate.");
+            Assert.That(barrierTaskDuringWrite, Is.Not.Null);
+            Assert.That(barrierTaskDuringWrite!.IsCompleted, Is.True,
+                "The workspace close barrier completes once ApplyAsync releases its guards.");
+        });
+    }
+
+    private static Uri[] ReadSceneMedia(Project project, Scene original)
+        => MissingMediaService.GetFileUris(
+            new MediaReferenceIndex(project.Items.OfType<Scene>().Single(scene => scene.Id.Value == original.Id.Value)).GetReferences());
+
+    [AvaloniaTest]
+    public async Task Collection_preserves_saved_fingerprints_in_another_scene_with_unsaved_edits()
+    {
+        (Project project, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("Asset fingerprints");
+        var paths = new ProjectAssetPaths(project);
+        var other = new Scene(64, 64, "Other") { Uri = UriHelper.CreateFromPath(Path.Combine(paths.Root, "other", "other.scene")) };
+        using (TestShell.Editor.SuppressProjectItemActivation()) project.Items.Add(other);
+        var otherEditor = (EditViewModel)TestShell.Editor.GetOrCreateBackgroundTabItem(other)!.Context.Value!;
+        await TestShell.WaitForProjectWritesAsync();
+
+        using (otherEditor.HistoryManager.SuppressRecording())
+            AddImage(other, MakeImage(Path.Combine(paths.Resources, "saved.png"), SKColors.Red));
+        string savedUri = MissingMediaService.GetFileUris(new MediaReferenceIndex(other).GetReferences()).Single().AbsoluteUri;
+        await otherEditor.FlushMediaFingerprintsAsync();
+        Assert.That(await otherEditor.SaveAsync(), Is.True);
+        await otherEditor.WaitForMediaFingerprintsAsync();
+        var fingerprint = other.MediaFingerprints[savedUri];
+
+        using (otherEditor.HistoryManager.SuppressRecording()) other.Children.Clear();
+        using (editor.HistoryManager.SuppressRecording())
+            AddImage(scene, MakeImage(Path.Combine(Path.GetDirectoryName(paths.Root)!, "external.png"), SKColors.Blue));
+        ProjectAssetPreview preview = await Assets.PreviewAsync(project, CancellationToken.None);
+        Assert.That(preview.External, Has.Length.EqualTo(1));
+        await Assets.ApplyAsync(project, preview, ProjectAssetAction.Collect, preview.External, CancellationToken.None);
+        await otherEditor.WaitForMediaFingerprintsAsync();
+
+        Scene saved = CoreSerializer.RestoreFromUri<Scene>(other.Uri!);
+        Assert.That(MissingMediaService.GetFileUris(new MediaReferenceIndex(saved).GetReferences()).Single().AbsoluteUri, Is.EqualTo(savedUri));
+        Assert.That(saved.MediaFingerprints[savedUri], Is.EqualTo(fingerprint));
+    }
+
+    [AvaloniaTest]
+    public async Task Collection_records_fingerprints_for_other_references_saved_in_the_same_element()
+    {
+        (Project project, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("Asset fingerprint update");
+        var paths = new ProjectAssetPaths(project);
+        string outside = MakeImage(Path.Combine(Path.GetDirectoryName(paths.Root)!, "external.png"), SKColors.Blue);
+        string original = MakeImage(Path.Combine(paths.Resources, "original.png"), SKColors.Red);
+        string changed = MakeImage(Path.Combine(paths.Resources, "changed.png"), SKColors.Green);
+        var other = NewImage(original);
+        ImageSource collected;
+        using (editor.HistoryManager.SuppressRecording())
+        {
+            collected = AddImage(scene, outside);
+            scene.Children.Single().AddObject(new SourceImage { Source = { Value = other } });
+        }
+        await editor.FlushMediaFingerprintsAsync();
+        Assert.That(await editor.SaveAsync(), Is.True);
+        await editor.WaitForMediaFingerprintsAsync();
+
+        using (editor.HistoryManager.SuppressRecording()) other.ReadFrom(UriHelper.CreateFromPath(changed));
+        ProjectAssetPreview preview = await Assets.PreviewAsync(project, CancellationToken.None);
+        Assert.That(preview.External.Single().Path, Is.EqualTo(outside));
+        await Assets.ApplyAsync(project, preview, ProjectAssetAction.Collect, preview.External, CancellationToken.None);
+        await editor.WaitForMediaFingerprintsAsync();
+
+        Scene saved = CoreSerializer.RestoreFromUri<Scene>(scene.Uri!);
+        Assert.That(MissingMediaService.GetFileUris(new MediaReferenceIndex(saved).GetReferences()), Is.EquivalentTo(new[] { collected.Uri, other.Uri }));
+        Assert.That(saved.MediaFingerprints.Keys, Does.Contain(other.Uri.AbsoluteUri));
+    }
+
+    [AvaloniaTest]
+    public async Task Collection_copies_model_dependencies_and_keeps_edited_geometry()
+    {
+        (Project project, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("Asset model");
+        var paths = new ProjectAssetPaths(project);
+        string outside = Path.Combine(Path.GetDirectoryName(paths.Root)!, "model-source");
+        Directory.CreateDirectory(outside);
+        MakeImage(Path.Combine(outside, "texture.png"), SKColors.Coral);
+        File.WriteAllText(Path.Combine(outside, "surface.mtl"), "newmtl surface\nmap_Kd texture.png\n");
+        string original = Path.Combine(outside, "triangle.obj");
+        File.WriteAllText(original, "mtllib surface.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl surface\nf 1 2 3\n");
+        var source = new ModelSource();
+        source.ReadFrom(new Uri(original));
+        var model = new Model3D { Source = { Value = source } };
+        Object3D editedChild = model.Children.Single();
+        editedChild.Name.Value = "Edited triangle";
+        var scene3D = new Scene3D();
+        scene3D.Objects.Add(model);
+        var element = new Element
+        {
+            Uri = new Uri(Path.Combine(Path.GetDirectoryName(scene.Uri!.LocalPath)!, "model.belm")),
+            Length = { Value = MediaTime.FromSeconds(1) },
+        };
+        element.AddObject(scene3D);
+        scene.Children.Add(element);
+        await TestShell.WaitForProjectWritesAsync();
+        Assert.That(await editor.SaveAsync(), Is.True);
+
+        ProjectAssetPreview preview = await Assets.PreviewAsync(project, CancellationToken.None);
+        Assert.That(preview.External.Single().Files.Select(file => Path.GetFileName(file.Path)),
+            Is.EquivalentTo(new[] { "triangle.obj", "surface.mtl", "texture.png" }));
+        await Assets.ApplyAsync(project, preview, ProjectAssetAction.Collect, preview.External, CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(model.Children.Single(), Is.SameAs(editedChild));
+            Assert.That(model.Children.Single().Name.Value, Is.EqualTo("Edited triangle"));
+            Assert.That(source.Dependencies, Is.All.StartsWith(paths.Resources + Path.DirectorySeparatorChar));
+            Assert.That(File.Exists(original), Is.True);
+        });
+        Assert.That((await Assets.PreviewAsync(project, CancellationToken.None)).Unused, Is.Empty);
+    }
+
+    [AvaloniaTest]
+    public async Task Cleanup_protects_model_dependencies_referenced_only_by_a_saved_element()
+    {
+        (Project project, _, _) = await TestShell.OpenNewSceneAsync("Saved model dependencies");
+        var paths = new ProjectAssetPaths(project);
+        string modelDirectory = Path.Combine(paths.Resources, "model");
+        string textureFile = MakeImage(Path.Combine(modelDirectory, "texture.png"), SKColors.Coral);
+        string materialFile = Path.Combine(modelDirectory, "surface.mtl");
+        File.WriteAllText(materialFile, "newmtl surface\nmap_Kd texture.png\n");
+        string modelFile = Path.Combine(modelDirectory, "triangle.obj");
+        File.WriteAllText(modelFile, "mtllib surface.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl surface\nf 1 2 3\n");
+        string unused = MakeImage(Path.Combine(paths.Resources, "unused.png"), SKColors.Green);
+        ProjectAssetPreview beforeSave = await Assets.PreviewAsync(project, CancellationToken.None);
+        ProjectAssetItem material = beforeSave.Unused.Single(item => item.Path == materialFile);
+        Assert.That(material.CanApply(ProjectAssetAction.Quarantine), Is.True);
+
+        var source = new ModelSource();
+        source.ReadFrom(new Uri(modelFile));
+        var model = new Model3D { Source = { Value = source } };
+        model.Children.Clear(); // Leave the texture referenced only by the model's material file.
+        var scene3D = new Scene3D();
+        scene3D.Objects.Add(model);
+        var element = new Element { Uri = new Uri(Path.Combine(paths.Root, "archived.belm")) };
+        element.AddObject(scene3D);
+        CoreSerializer.StoreToUri(element, element.Uri);
+
+        ProjectAssetPreview saved = await Assets.PreviewAsync(project, CancellationToken.None);
+        Assert.That(saved.Unused.Select(item => item.Path), Is.EqualTo(new[] { unused }));
+        await Assert.ThrowsAsync<ProjectAssetPlanChangedException>(() => Assets.ApplyAsync(project, beforeSave,
+            ProjectAssetAction.Quarantine, [material], CancellationToken.None));
+        Assert.That(File.Exists(materialFile) && File.Exists(textureFile), Is.True);
+
+        File.Delete(modelFile);
+        ProjectAssetPreview missing = await Assets.PreviewAsync(project, CancellationToken.None);
+        Assert.That(missing.CleanupIssue, Is.EqualTo(ProjectAssetIssue.IncompleteReferences));
+        Assert.That(missing.Unused.Single(item => item.Path == unused).CanApply(ProjectAssetAction.Quarantine), Is.False);
+    }
+
+    // Another loaded project can use this project's files, such as a clip pasted from it, and the file browser already
+    // refuses to delete them for that (#4910).
+    [AvaloniaTest]
+    public async Task Cleanup_protects_files_another_loaded_project_uses()
+    {
+        (Project owner, _, _) = await TestShell.OpenNewSceneAsync("Assets owner");
+        string resources = new ProjectAssetPaths(owner).Resources;
+        string used = MakeImage(Path.Combine(resources, "used-elsewhere.png"), SKColors.Red);
+        string history = MakeImage(Path.Combine(resources, "undo-elsewhere.png"), SKColors.Blue);
+        string unused = MakeImage(Path.Combine(resources, "unused.png"), SKColors.Green);
+        (_, Scene otherScene, EditViewModel otherEditor) = await TestShell.OpenNewSceneAsync("Assets other", reset: false);
+        Assert.That(TestShell.Project.CurrentProject.Value, Is.Not.SameAs(owner));
+        AddImage(otherScene, used);
+        AddImage(otherScene, history);
+        otherEditor.HistoryManager.Commit();
+        otherScene.Children.RemoveAt(otherScene.Children.Count - 1);
+        otherEditor.HistoryManager.Commit();
+
+        ProjectAssetPreview preview = await TestShell.Editor.WorkspaceFor(owner).ProjectAssets!
+            .PreviewAsync(owner, CancellationToken.None);
+
+        Assert.That(preview.Unused.Select(item => (item.Path, item.Issue)), Is.EquivalentTo(new[]
+        {
+            (history, (ProjectAssetIssue?)ProjectAssetIssue.EditHistory),
+            (unused, null),
+        }));
+    }
+
+    [AvaloniaTest]
+    public async Task Cleanup_suspends_other_loaded_projects_so_live_sessions_cannot_add_references_during_apply()
+    {
+        (Project owner, _, _) = await TestShell.OpenNewSceneAsync("Assets owner cleanup lock");
+        string resources = new ProjectAssetPaths(owner).Resources;
+        string unused = MakeImage(Path.Combine(resources, "unused-lock.png"), SKColors.Green);
+        (_, _, EditViewModel otherEditor) = await TestShell.OpenNewSceneAsync("Assets other cleanup lock", reset: false);
+        await TestShell.Project.OpenProject(owner.Uri!.LocalPath);
+        Assert.That(TestShell.Project.CurrentProject.Value, Is.SameAs(owner));
+
+        var otherBinding = new EditViewModelLiveBinding(otherEditor);
+        Assert.That(otherBinding.IsAlive, Is.True);
+
+        bool sawOtherDisabledDuringQuarantine = false;
+        using (otherEditor.IsEnabled.Subscribe(enabled =>
+        {
+            if (!enabled && !otherBinding.IsAlive)
+                sawOtherDisabledDuringQuarantine = true;
+        }))
+        {
+            ProjectAssetPreview preview = await Assets.PreviewAsync(owner, CancellationToken.None);
+            ProjectAssetItem item = preview.Unused.Single(entry => entry.Path == unused);
+            await Assets.ApplyAsync(owner, preview, ProjectAssetAction.Quarantine, [item], CancellationToken.None);
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(sawOtherDisabledDuringQuarantine, Is.True);
+            Assert.That(otherBinding.IsAlive, Is.True);
+        });
+
+        bool sawOtherDisabledDuringDelete = false;
+        using (otherEditor.IsEnabled.Subscribe(enabled =>
+        {
+            if (!enabled && !otherBinding.IsAlive)
+                sawOtherDisabledDuringDelete = true;
+        }))
+        {
+            ProjectAssetPreview trashPreview = await Assets.PreviewAsync(owner, CancellationToken.None);
+            ProjectAssetItem trashed = trashPreview.Quarantined.Single();
+            await Assets.ApplyAsync(owner, trashPreview, ProjectAssetAction.Delete, [trashed], CancellationToken.None);
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(sawOtherDisabledDuringDelete, Is.True);
+            Assert.That(otherBinding.IsAlive, Is.True);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Cleanup_protects_the_target_of_a_saved_reference_through_an_external_link()
+    {
+        (Project project, _, _) = await TestShell.OpenNewSceneAsync("Saved reference through a link");
+        var paths = new ProjectAssetPaths(project);
+        string target = MakeImage(Path.Combine(paths.Resources, "referenced.png"), SKColors.Red);
+        string unused = MakeImage(Path.Combine(paths.Resources, "unused.png"), SKColors.Green);
+        string link = Path.Combine(Path.GetDirectoryName(paths.Root)!, "outside.png");
+        try
+        {
+            File.CreateSymbolicLink(link, target);
+        }
+        catch (Exception ex) when (OperatingSystem.IsWindows() && ex is IOException or UnauthorizedAccessException)
+        {
+            Assert.Ignore($"Symbolic links are not available: {ex.Message}");
+        }
+
+        Uri elementUri = UriHelper.CreateFromPath(Path.Combine(paths.Root, "archived.belm"));
+        var element = new Element { Uri = elementUri };
+        element.AddObject(new SourceImage { Source = { Value = NewImage(link) } });
+        CoreSerializer.StoreToUri(element, elementUri);
+
+        ProjectAssetPreview preview = await Assets.PreviewAsync(project, CancellationToken.None);
+        Assert.That(preview.Unused.Select(item => item.Path), Is.EqualTo(new[] { unused }));
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Failed_collection_restores_uris_and_documents_and_discards_new_copies(bool sourceChanged)
+    {
+        (Project project, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("Asset rollback");
+        string root = Path.GetDirectoryName(project.Uri!.LocalPath)!;
+        string original = MakeImage(Path.Combine(Path.GetDirectoryName(root)!, "external.png"), SKColors.Coral);
+        ImageSource source = AddImage(scene, original);
+        await TestShell.WaitForProjectWritesAsync();
+        Assert.That(await editor.SaveAsync(), Is.True);
+        string elementFile = scene.Children.Single().Uri!.LocalPath;
+        byte[] previous = File.ReadAllBytes(elementFile);
+        ProjectAssetPreview preview = await Assets.PreviewAsync(project, CancellationToken.None);
+        Assert.That(preview.External.Single().Path, Is.EqualTo(original));
+
+        string projectFile = project.Uri!.LocalPath;
+        using (StorageWriteTransaction.InjectFaultsForTesting((step, path) =>
