@@ -1,0 +1,825 @@
+﻿using System.Reactive.Linq;
+using Avalonia.Headless.NUnit;
+using Beutl.Configuration;
+using Beutl.Editor.Services;
+using Beutl.Editor.VersionControl;
+using Beutl.Extensibility;
+using Beutl.Graphics.Shapes;
+using Beutl.Language;
+using Beutl.ProjectSystem;
+using Beutl.Serialization;
+using Beutl.Services;
+using Beutl.Services.PrimitiveImpls;
+using Beutl.Testing.Headless;
+using Beutl.ViewModels;
+using Beutl.ViewModels.Dialogs;
+using Beutl.ViewModels.ExtensionsPages;
+using FluentAvalonia.UI.Controls;
+using Reactive.Bindings;
+using static Beutl.HeadlessUITests.GitTestSupport;
+using static Beutl.Testing.Headless.HeadlessTestHelpers;
+
+namespace Beutl.HeadlessUITests;
+
+[TestFixture]
+public class VersionControlSaveTests
+{
+    [AvaloniaTest]
+    public async Task Save_all_does_not_snapshot_partially_saved_files()
+    {
+        await using RealGitScope git = await RealGitScope.StartAsync(
+            autoCommitOnSave: true,
+            autoCommitOnClose: false,
+            useLfsWhenAvailable: false);
+
+        Project project = await git.CreateProjectAsync(
+            "version-control-partial-save",
+            "partial-save");
+
+        string projectRoot = Path.GetDirectoryName(project.Uri!.LocalPath)!;
+        int commitsBeforeSave = await CountCommitsAsync(git.GitPath, projectRoot);
+        var failedCommands = new FailedSaveOperation();
+        var failedItem = new Scene
+        {
+            Uri = new Uri(Path.Combine(projectRoot, "failed.scene")),
+        };
+        TestShell.Editor.TabItems.Add(new EditorTabItem(
+            new FailedSaveEditorContext(failedItem, failedCommands.SaveAsync)));
+        project.Variables.Value["partially-saved"] = "true";
+
+        await TestShell.MainViewModel.MenuBar.SaveAll.ExecuteAsync();
+
+        int commitsAfterSave = await CountCommitsAsync(git.GitPath, projectRoot);
+        int saveSnapshots = await CountSnapshotsAsync(git.GitPath, projectRoot, "save");
+        WorkspaceStatus status = await TestShell.VersionControl.CurrentService!
+            .GetStatusAsync(CancellationToken.None);
+        Project persisted = CoreSerializer.RestoreFromUri<Project>(project.Uri);
+        Assert.Multiple(() =>
+        {
+            Assert.That(failedCommands.SaveCalls, Is.EqualTo(1));
+            Assert.That(persisted.Variables.Value["partially-saved"], Is.EqualTo("true"));
+            Assert.That(commitsAfterSave, Is.EqualTo(commitsBeforeSave));
+            Assert.That(saveSnapshots, Is.Zero);
+            Assert.That(status.IsClean, Is.False);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Opening_and_auto_save_hash_updates_leave_pending_files_uncommitted()
+    {
+        bool oldAutoSave = EditViewModel.IsAutoSaveSuppressedForTesting;
+        try
+        {
+            // Inside the try, so the shell resets before auto-save is back on.
+            await using RealGitScope git = await RealGitScope.StartAsync(
+                autoCommitOnSave: true,
+                autoCommitOnClose: false,
+                useLfsWhenAvailable: false);
+            EditViewModel.IsAutoSaveSuppressedForTesting = false;
+            Project project = await git.CreateProjectAsync(
+                "version-control-background-media",
+                "tracked",
+                initialize: false);
+            string projectRoot = Path.GetDirectoryName(project.Uri!.LocalPath)!;
+            Scene scene = project.Items.OfType<Scene>().Single();
+            byte[] png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=");
+            void AddMedia(string name)
+            {
+                string media = Path.Combine(projectRoot, name + ".png"); File.WriteAllBytes(media, png);
+                var source = new Beutl.Media.Source.ImageSource(); source.ReadFrom(new Uri(media));
+                var element = new Element { Uri = new Uri(Path.Combine(Path.GetDirectoryName(scene.Uri!.LocalPath)!, name + ".belm")) };
+                element.Objects.Add(new Beutl.Graphics.SourceImage { Source = { Value = source } });
+                scene.Children.Add(element);
+            }
+            AddMedia("old");
+            CoreSerializer.StoreToUri(scene, scene.Uri!);
+            Assert.That(await GitTestSupport.InitializeCurrentProjectAsync(project,
+                _ => Task.FromResult<GitIdentity?>(new GitIdentity("Beutl Headless Test", "headless@example.invalid"))), Is.True);
+            int initialCommits = await CountCommitsAsync(git.GitPath, projectRoot);
+            File.WriteAllText(Path.Combine(projectRoot, "pending.txt"), "Work the user has not committed.");
+            TestShell.Editor.ActivateTabItem(scene);
+            var editor = (EditViewModel)TestShell.Editor.SelectedTabItem.Value!.Context.Value;
+            await editor.WaitForMediaFingerprintsAsync();
+            Assert.That(CoreSerializer.RestoreFromUri<Scene>(scene.Uri!).MediaFingerprints, Has.Count.EqualTo(1));
+            Assert.That(await CountCommitsAsync(git.GitPath, projectRoot), Is.EqualTo(initialCommits));
+
+            AddMedia("new"); editor.HistoryManager.Commit("Add media");
+            HeadlessTestHelpers.Settle(); await editor.WaitForMediaFingerprintsAsync();
+            Assert.That(CoreSerializer.RestoreFromUri<Scene>(scene.Uri!).MediaFingerprints, Has.Count.EqualTo(2));
+            Assert.That(await CountCommitsAsync(git.GitPath, projectRoot), Is.EqualTo(initialCommits));
+            Assert.That(await CountSnapshotsAsync(git.GitPath, projectRoot, "save"), Is.Zero);
+            Assert.That(await RunGitAsync(git.GitPath, projectRoot, "ls-tree", "-r", "--name-only", "HEAD"), Does.Not.Contain("pending.txt"));
+        }
+        finally
+        {
+            EditViewModel.IsAutoSaveSuppressedForTesting = oldAutoSave;
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Delayed_media_fingerprints_are_recorded_by_the_next_save(bool saveAll)
+    {
+        await using RealGitScope git = await RealGitScope.StartAsync(
+            autoCommitOnSave: true,
+            autoCommitOnClose: false,
+            useLfsWhenAvailable: false);
+        var release = new TaskCompletionSource();
+        try
+        {
+            Project project = await git.CreateProjectAsync(
+                $"version-control-delayed-media-{saveAll}",
+                "tracked");
+            string projectRoot = Path.GetDirectoryName(project.Uri!.LocalPath)!;
+            Scene scene = project.Items.OfType<Scene>().Single();
+            TestShell.Editor.ActivateTabItem(scene);
+            var editor = (EditViewModel)TestShell.Editor.SelectedTabItem.Value!.Context.Value;
+            await editor.WaitForMediaFingerprintsAsync();
+            string media = Path.Combine(projectRoot, "image.png");
+            File.WriteAllBytes(media, Convert.FromBase64String(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="));
+            using (editor.HistoryManager.SuppressRecording())
+            {
+                var element = new Element { Uri = new Uri(Path.Combine(Path.GetDirectoryName(scene.Uri!.LocalPath)!, "media.belm")) };
+                var source = new Beutl.Media.Source.ImageSource(); source.ReadFrom(new Uri(media));
+                element.Objects.Add(new Beutl.Graphics.SourceImage { Source = { Value = source } });
+                scene.Children.Add(element);
+            }
+            var entered = new TaskCompletionSource();
+            editor.CaptureMediaFingerprints = async (value, token) =>
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(token);
+                await new Beutl.Editor.MissingMediaService(TestShell.FontManager, TestShell.Decoders).UpdateFingerprintsAsync(value, token);
+            };
+            if (saveAll) await TestShell.MainViewModel.MenuBar.SaveAll.ExecuteAsync();
+            else await TestShell.MainViewModel.MenuBar.Save.ExecuteAsync();
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.That(await CountSnapshotsAsync(git.GitPath, projectRoot, "save"), Is.EqualTo(1));
+            // An ordinary auto-save must not cancel the explicit save that is
+            // waiting for its media hash, nor request a snapshot of its own.
+            scene.Duration.Value += MediaTime.FromSeconds(1);
+            editor.HistoryManager.Commit("Edit while hashing");
+            HeadlessTestHelpers.Settle();
+            await TestShell.WaitForProjectWritesAsync();
+            release.SetResult();
+            await editor.WaitForMediaFingerprintsAsync();
+            // The save wrote the scene file before the media were hashed, so it references no fingerprint file,
+            // and the update writes none and asks for no snapshot. The scene keeps the fingerprints instead.
+            string hash = scene.MediaFingerprints[new Uri(media).AbsoluteUri].Sha256;
+            Assert.That(File.Exists(MediaFingerprintFile.GetPath(scene.Uri!.LocalPath)), Is.False);
+            Assert.That(await CountSnapshotsAsync(git.GitPath, projectRoot, "save"), Is.EqualTo(1));
+
+            // The next save writes them, and its snapshot records them.
+            if (saveAll) await TestShell.MainViewModel.MenuBar.SaveAll.ExecuteAsync();
+            else await TestShell.MainViewModel.MenuBar.Save.ExecuteAsync();
+            await editor.WaitForMediaFingerprintsAsync();
+            string relativeScene = Path.GetRelativePath(projectRoot, scene.Uri.LocalPath).Replace('\\', '/');
+            string committedScene = await RunGitAsync(git.GitPath, projectRoot, "show", $"HEAD:{relativeScene}");
+            string relativeFingerprints = Path.GetRelativePath(projectRoot, MediaFingerprintFile.GetPath(scene.Uri.LocalPath))
+                .Replace('\\', '/');
+            string committedFingerprints = await RunGitAsync(git.GitPath, projectRoot, "show", $"HEAD:{relativeFingerprints}");
+            Assert.That(committedFingerprints, Does.Contain(hash));
+            Assert.That(committedScene, Does.Contain("\"MediaFingerprintFile\": \"media-fingerprints.json\""));
+            Assert.That(committedScene, Does.Not.Contain(nameof(Scene.MediaFingerprints)));
+            Assert.That(await CountSnapshotsAsync(git.GitPath, projectRoot, "save"), Is.EqualTo(2));
+            Assert.That((await TestShell.VersionControl.CurrentService!.GetStatusAsync(CancellationToken.None)).IsClean, Is.True);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Saving_after_only_a_media_timestamp_changed_leaves_the_scene_and_history_alone()
+    {
+        await using RealGitScope git = await RealGitScope.StartAsync(
+            autoCommitOnSave: true,
+            autoCommitOnClose: false,
+            useLfsWhenAvailable: false);
+        Project project = await git.CreateProjectAsync(
+            "version-control-media-timestamp",
+            "tracked");
+        string projectRoot = Path.GetDirectoryName(project.Uri!.LocalPath)!;
+        Scene scene = project.Items.OfType<Scene>().Single();
+        TestShell.Editor.ActivateTabItem(scene);
+        var editor = (EditViewModel)TestShell.Editor.SelectedTabItem.Value!.Context.Value;
+        await editor.WaitForMediaFingerprintsAsync();
+        string media = Path.Combine(projectRoot, "image.png");
+        File.WriteAllBytes(media, Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="));
+        using (editor.HistoryManager.SuppressRecording())
+        {
+            var element = new Element { Uri = new Uri(Path.Combine(Path.GetDirectoryName(scene.Uri!.LocalPath)!, "media.belm")) };
+            var source = new Beutl.Media.Source.ImageSource(); source.ReadFrom(new Uri(media));
+            element.Objects.Add(new Beutl.Graphics.SourceImage { Source = { Value = source } });
+            scene.Children.Add(element);
+        }
+        // Hash the media before the first save, which then writes the fingerprints with the scene.
+        editor.ScheduleMediaFingerprints();
+        await editor.WaitForMediaFingerprintsAsync();
+        await TestShell.MainViewModel.MenuBar.Save.ExecuteAsync();
+        await editor.WaitForMediaFingerprintsAsync();
+        Assert.That(CoreSerializer.RestoreFromUri<Scene>(scene.Uri).MediaFingerprints, Has.Count.EqualTo(1));
+        Assert.That((await TestShell.VersionControl.CurrentService!.GetStatusAsync(CancellationToken.None)).IsClean, Is.True);
+        // The fingerprints are committed in their own file next to the scene, not in the scene file.
+        string fingerprintFile = MediaFingerprintFile.GetPath(scene.Uri.LocalPath);
+        string relativeFingerprints = Path.GetRelativePath(projectRoot, fingerprintFile).Replace('\\', '/');
+        Assert.That(
+            (await RunGitAsync(git.GitPath, projectRoot, "ls-tree", "-r", "--name-only", "HEAD")).Split('\n'),
+            Does.Contain(relativeFingerprints));
+        Assert.That(File.ReadAllText(scene.Uri.LocalPath), Does.Not.Contain(nameof(Scene.MediaFingerprints)));
+        int snapshots = await CountSnapshotsAsync(git.GitPath, projectRoot, "save");
+        byte[] savedScene = File.ReadAllBytes(scene.Uri.LocalPath);
+        byte[] savedFingerprints = File.ReadAllBytes(fingerprintFile);
+        DateTime fingerprintsWritten = File.GetLastWriteTimeUtc(fingerprintFile);
+
+        // As after a checkout on another machine: the same file with another timestamp.
+        File.SetLastWriteTimeUtc(media, File.GetLastWriteTimeUtc(media).AddHours(-3));
+        await TestShell.MainViewModel.MenuBar.Save.ExecuteAsync();
+        await editor.WaitForMediaFingerprintsAsync();
+
+        int snapshotsAfter = await CountSnapshotsAsync(git.GitPath, projectRoot, "save");
+        bool clean = (await TestShell.VersionControl.CurrentService!.GetStatusAsync(CancellationToken.None)).IsClean;
+        Assert.Multiple(() =>
+        {
+            Assert.That(File.ReadAllBytes(scene.Uri.LocalPath), Is.EqualTo(savedScene));
+            Assert.That(File.ReadAllBytes(fingerprintFile), Is.EqualTo(savedFingerprints));
+            Assert.That(File.GetLastWriteTimeUtc(fingerprintFile), Is.EqualTo(fingerprintsWritten), "The fingerprint file is not rewritten.");
+            Assert.That(snapshotsAfter, Is.EqualTo(snapshots));
+            Assert.That(clean, Is.True);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Explicit_save_persists_element_edits_when_auto_save_is_disabled()
+    {
+        await TestReset.ResetShellAsync();
+        bool oldAutoSave = EditViewModel.IsAutoSaveSuppressedForTesting;
+        try
+        {
+            EditViewModel.IsAutoSaveSuppressedForTesting = true;
+            string location = Path.Combine(
+                BeutlHomeIsolation.CurrentHome!,
+                "explicit-element-save");
+            Directory.CreateDirectory(location);
+            Project project = (await TestShell.Project.CreateProject(
+                640,
+                480,
+                new Rational(30),
+                44100,
+                "explicit-save",
+                location))!;
+            Scene scene = project.Items.OfType<Scene>().Single();
+            TestShell.Editor.ActivateTabItem(scene);
+            HeadlessTestHelpers.Settle();
+            var editor = (EditViewModel)TestShell.Editor.SelectedTabItem.Value!.Context.Value;
+            var adder = (IElementAdder)editor.GetService(typeof(IElementAdder))!;
+            await AddRectangleAsync(adder);
+            HeadlessTestHelpers.Settle();
+            Element element = scene.Children.Single();
+            element.Name.Value = "saved-without-auto-save";
+
+            await TestShell.MainViewModel.MenuBar.SaveAll.ExecuteAsync();
+
+            Element persisted = CoreSerializer.RestoreFromUri<Element>(element.Uri!);
+            Assert.That(persisted.Name.Value, Is.EqualTo("saved-without-auto-save"));
+        }
+        finally
+        {
+            try
+            {
+                await TestReset.ResetShellAsync();
+            }
+            finally
+            {
+                EditViewModel.IsAutoSaveSuppressedForTesting = oldAutoSave;
+            }
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Explicit_save_creates_one_snapshot_and_a_second_clean_save_creates_none()
+    {
+        await using RealGitScope git = await RealGitScope.StartAsync(
+            autoCommitOnSave: true,
+            autoCommitOnClose: true,
+            useLfsWhenAvailable: false);
+
+        Project project = await git.CreateProjectAsync("version-control-save", "tracked");
+
+        string projectRoot = Path.GetDirectoryName(project.Uri!.LocalPath)!;
+        Assert.That(await CountCommitsAsync(git.GitPath, projectRoot), Is.EqualTo(1));
+
+        Scene scene = project.Items.OfType<Scene>().Single();
+        TestShell.Editor.ActivateTabItem(scene);
+        HeadlessTestHelpers.Settle();
+        var editor = (EditViewModel)TestShell.Editor.SelectedTabItem.Value!.Context.Value;
+        Assert.That(
+            editor.GetService(typeof(IProjectVersionControlService)),
+            Is.SameAs(TestShell.VersionControl.CurrentService));
+
+        var adder = (IElementAdder)editor.GetService(typeof(IElementAdder))!;
+        await AddRectangleAsync(adder);
+        HeadlessTestHelpers.Settle();
+
+        await TestShell.MainViewModel.MenuBar.Save.ExecuteAsync();
+        int afterFirstSave = await CountCommitsAsync(git.GitPath, projectRoot);
+        int saveSnapshotsAfterFirstSave = await CountSnapshotsAsync(git.GitPath, projectRoot, "save");
+
+        await TestShell.MainViewModel.MenuBar.Save.ExecuteAsync();
+        int afterSecondSave = await CountCommitsAsync(git.GitPath, projectRoot);
+        int saveSnapshotsAfterSecondSave = await CountSnapshotsAsync(git.GitPath, projectRoot, "save");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(afterFirstSave, Is.EqualTo(2));
+            Assert.That(saveSnapshotsAfterFirstSave, Is.EqualTo(1));
+            Assert.That(afterSecondSave, Is.EqualTo(2));
+            Assert.That(saveSnapshotsAfterSecondSave, Is.EqualTo(1));
+        });
+
+        await File.WriteAllTextAsync(Path.Combine(projectRoot, "close-marker.txt"), "close\n");
+        await TestShell.MainViewModel.MenuBar.CloseProject.ExecuteAsync();
+        int afterClose = await CountCommitsAsync(git.GitPath, projectRoot);
+        int closeSnapshots = await CountSnapshotsAsync(git.GitPath, projectRoot, "close");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(TestShell.Project.CurrentProject.Value, Is.Null);
+            Assert.That(afterClose, Is.EqualTo(3));
+            Assert.That(closeSnapshots, Is.EqualTo(1));
+        });
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Explicit_save_reports_snapshot_failure_without_reporting_file_save_failure(
+        bool saveAll)
+    {
+        await using RealGitScope git = await RealGitScope.StartAsync(
+            autoCommitOnSave: true,
+            autoCommitOnClose: false,
+            useLfsWhenAvailable: false);
+
+        Project project = await git.CreateProjectAsync(
+            $"version-control-save-snapshot-warning-{saveAll}",
+            "snapshot-warning");
+
+        string projectRoot = Path.GetDirectoryName(project.Uri!.LocalPath)!;
+        Scene scene = project.Items.OfType<Scene>().Single();
+        TestShell.Editor.ActivateTabItem(scene);
+        HeadlessTestHelpers.Settle();
+        var editor = (EditViewModel)TestShell.Editor.SelectedTabItem.Value!.Context.Value;
+        var adder = (IElementAdder)editor.GetService(typeof(IElementAdder))!;
+        await AddRectangleAsync(adder);
+        HeadlessTestHelpers.Settle();
+
+        string hookPath = Path.Combine(projectRoot, ".git", "hooks", "pre-commit");
+        // A rejecting hook explains itself on stderr; the warning has to pass that on.
+        const string hookReason = "pre-commit: simulated lint rejection";
+        await File.WriteAllTextAsync(
+            hookPath,
+            $"#!/bin/sh\necho '{hookReason}' >&2\nexit 17\n");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(
+                hookPath,
+                UnixFileMode.UserRead
+                | UnixFileMode.UserWrite
+                | UnixFileMode.UserExecute);
+        }
+
+        using var notifications = new NotificationCapture(TestShell.Notifications);
+        if (saveAll)
+        {
+            await TestShell.MainViewModel.MenuBar.SaveAll.ExecuteAsync();
+        }
+        else
+        {
+            await TestShell.MainViewModel.MenuBar.Save.ExecuteAsync();
+        }
+
+        HeadlessTestHelpers.Settle();
+        Notification[] observed = notifications.All.ToArray();
+        string savedScene = await File.ReadAllTextAsync(scene.Uri!.LocalPath);
+        int commitCount = await CountCommitsAsync(git.GitPath, projectRoot);
+        Assert.Multiple(() =>
+        {
+            Assert.That(savedScene, Does.Contain(".belm"));
+            Assert.That(
+                observed.Count(item => item.Type == NotificationType.Success),
+                Is.EqualTo(1));
+            Assert.That(
+                observed.Count(item => item.Type == NotificationType.Warning),
+                Is.EqualTo(1));
+            Assert.That(
+                observed.Count(item =>
+                    item.Type == NotificationType.Warning
+                    && item.Message.Contains(hookReason, StringComparison.Ordinal)),
+                Is.EqualTo(1),
+                "The snapshot warning must carry the hook's reason.");
+            Assert.That(
+                observed.Any(item => item.Type == NotificationType.Error),
+                Is.False);
+            Assert.That(
+                observed.Any(item => item.Message == MessageStrings.OperationFailed),
+                Is.False);
+            Assert.That(commitCount, Is.EqualTo(1));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Initialization_publishes_tracked_state_and_disables_the_enable_command()
+    {
+        await using RealGitScope git = await RealGitScope.StartAsync(useLfsWhenAvailable: false);
+
+        GitAvailability availability =
+            await TestShell.VersionControl.GetAvailabilityAsync();
+        Assert.That(
+            availability.State,
+            Is.EqualTo(GitAvailabilityState.Installed));
+
+        await git.CreateProjectAsync(
+            "version-control-tracked-state",
+            "tracked-state",
+            initialize: false);
+
+        var enableCommand =
+            (System.Windows.Input.ICommand)TestShell.MainViewModel.MenuBar.EnableVersionControl;
+        Assert.Multiple(() =>
+        {
+            Assert.That(TestShell.VersionControl.IsTracked.Value, Is.False);
+            Assert.That(enableCommand.CanExecute(null), Is.True);
+        });
+
+        bool initialized = await GitTestSupport.InitializeCurrentProjectAsync(
+            TestShell.Project.CurrentProject.Value!,
+            _ => Task.FromResult<GitIdentity?>(new GitIdentity(
+                "Beutl Headless Test",
+                "headless@example.invalid")));
+        HeadlessTestHelpers.Settle();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(initialized, Is.True);
+            Assert.That(TestShell.VersionControl.IsTracked.Value, Is.True);
+            Assert.That(enableCommand.CanExecute(null), Is.False);
+            Assert.That(
+                ((System.Windows.Input.ICommand)TestShell.MainViewModel.MenuBar.CommitVersion)
+                .CanExecute(null),
+                Is.True);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task New_project_dialog_opens_the_editor_after_git_records_the_first_version()
+    {
+        await using RealGitScope git = await RealGitScope.StartAsync(
+            autoCommitOnClose: true,
+            useLfsWhenAvailable: false);
+        var editorStates = new List<(ProjectLifecycleActivity Activity, bool Enabled)>();
+        var disabledEditors = new List<ProjectLifecycleActivity>();
+        var subscriptions = new List<IDisposable>();
+        System.Collections.Specialized.NotifyCollectionChangedEventHandler onTabsChanged = (_, e) =>
+        {
+            foreach (EditorTabItem item in e.NewItems?.OfType<EditorTabItem>() ?? [])
+            {
+                IEditorContext context = item.Context.Value;
+                editorStates.Add((TestShell.Editor.LifecycleActivity.Value, context.IsEnabled.Value));
+                subscriptions.Add(context.IsEnabled.Subscribe(enabled =>
+                {
+                    if (!enabled)
+                    {
+                        disabledEditors.Add(TestShell.Editor.LifecycleActivity.Value);
+                    }
+                }));
+            }
+        };
+
+        try
+        {
+            ((System.Collections.Specialized.INotifyCollectionChanged)TestShell.Editor.TabItems)
+                .CollectionChanged += onTabsChanged;
+            string location = Path.Combine(
+                BeutlHomeIsolation.CurrentHome!,
+                "version-control-new-project-dialog");
+            Directory.CreateDirectory(location);
+            int identityRequests = 0;
+            TestShell.VersionControl.RequestIdentityAsync = _ =>
+            {
+                identityRequests++;
+                return Task.FromResult<GitIdentity?>(new GitIdentity(
+                    "Beutl Headless Test",
+                    "headless@example.invalid"));
+            };
+            var viewModel = new CreateNewProjectViewModel(
+                TestShell.Project,
+                TestShell.VersionControl, TestShell.Configuration);
+            await WaitUntilAsync(() => viewModel.IsGitAvailable.Value);
+            viewModel.Location.Value = location;
+            viewModel.Name.Value = "dialog-tracked";
+            viewModel.TrackHistory.Value = true;
+            await viewModel.Checking;
+            HeadlessTestHelpers.Settle();
+
+            await viewModel.Create.ExecuteAsync();
+            HeadlessTestHelpers.Settle();
+
+            Project project = TestShell.Project.CurrentProject.Value!;
+            string projectRoot = Path.GetDirectoryName(project.Uri!.LocalPath)!;
+            string? repositoryRoot = TestShell.VersionControl.CurrentService?.Repository?.ProjectRoot;
+            int commits = await CountCommitsAsync(git.GitPath, projectRoot);
+            string status = await RunGitAsync(git.GitPath, projectRoot, "status", "--porcelain");
+            Assert.Multiple(() =>
+            {
+                Assert.That(identityRequests, Is.EqualTo(1));
+                Assert.That(commits, Is.EqualTo(1));
+                Assert.That(status.Trim(), Is.Empty);
+                Assert.That(TestShell.VersionControl.IsTracked.Value, Is.True);
+                Assert.That(
+                    repositoryRoot is not null && FilePathComparison.AreSameCanonicalPath(repositoryRoot, projectRoot),
+                    Is.True, $"Repository root '{repositoryRoot}' should match project root '{projectRoot}'.");
+                // The editor opens once, behind the progress view, and is never disabled for Git.
+                Assert.That(
+                    editorStates,
+                    Is.EqualTo(new[] { (ProjectLifecycleActivity.CreatingProject, true) }));
+                Assert.That(disabledEditors, Is.Empty);
+                Assert.That(TestShell.Editor.TabItems.Single().Context.Value.IsEnabled.Value, Is.True);
+                Assert.That(
+                    TestShell.Editor.LifecycleActivity.Value,
+                    Is.EqualTo(ProjectLifecycleActivity.None));
+            });
+
+            await TestShell.MainViewModel.MenuBar.CloseProject.ExecuteAsync();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(TestShell.Project.CurrentProject.Value, Is.Null);
+                // Closing disables the editor only behind the progress view.
+                Assert.That(disabledEditors, Is.Not.Empty);
+                Assert.That(disabledEditors, Has.All.EqualTo(ProjectLifecycleActivity.ClosingProject));
+                Assert.That(
+                    TestShell.Editor.LifecycleActivity.Value,
+                    Is.EqualTo(ProjectLifecycleActivity.None));
+            });
+        }
+        finally
+        {
+            ((System.Collections.Specialized.INotifyCollectionChanged)TestShell.Editor.TabItems)
+                .CollectionChanged -= onTabsChanged;
+            foreach (IDisposable subscription in subscriptions)
+            {
+                subscription.Dispose();
+            }
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Enabling_version_control_disables_the_open_editor_only_behind_the_progress_view()
+    {
+        await using RealGitScope git = await RealGitScope.StartAsync(useLfsWhenAvailable: false);
+        var editorStates = new List<(bool Enabled, ProjectLifecycleActivity Activity)>();
+        IDisposable? subscription = null;
+
+        try
+        {
+            Project project = await git.CreateProjectAsync(
+                "version-control-enable-progress",
+                "enable-progress",
+                initialize: false);
+            IEditorContext editor = TestShell.Editor.TabItems.Single().Context.Value;
+            subscription = editor.IsEnabled
+                .Skip(1)
+                .Subscribe(enabled => editorStates.Add((enabled, TestShell.Editor.LifecycleActivity.Value)));
+            var identityRequests = new List<(bool EditorEnabled, ProjectLifecycleActivity Activity)>();
+
+            bool initialized = await GitTestSupport.InitializeCurrentProjectAsync(
+                project,
+                _ =>
+                {
+                    identityRequests.Add((editor.IsEnabled.Value, TestShell.Editor.LifecycleActivity.Value));
+                    return Task.FromResult<GitIdentity?>(new GitIdentity(
+                        "Beutl Headless Test",
+                        "headless@example.invalid"));
+                });
+            HeadlessTestHelpers.Settle();
+
+            string projectRoot = Path.GetDirectoryName(project.Uri!.LocalPath)!;
+            int commits = await CountCommitsAsync(git.GitPath, projectRoot);
+            string status = await RunGitAsync(git.GitPath, projectRoot, "status", "--porcelain");
+            Assert.Multiple(() =>
+            {
+                Assert.That(initialized, Is.True);
+                Assert.That(commits, Is.EqualTo(1));
+                Assert.That(status.Trim(), Is.Empty);
+                Assert.That(TestShell.VersionControl.IsTracked.Value, Is.True);
+                // The identity is asked for while the editor is usable and in view.
+                Assert.That(
+                    identityRequests,
+                    Is.EqualTo(new[] { (true, ProjectLifecycleActivity.None) }));
+                // Both attempts, before and after the identity prompt, disable the editor only behind the
+                // progress view.
+                Assert.That(
+                    editorStates,
+                    Is.EqualTo(new[]
+                    {
+                        (false, ProjectLifecycleActivity.EnablingVersionControl),
+                        (true, ProjectLifecycleActivity.EnablingVersionControl),
+                        (false, ProjectLifecycleActivity.EnablingVersionControl),
+                        (true, ProjectLifecycleActivity.EnablingVersionControl),
+                    }));
+                Assert.That(editor.IsEnabled.Value, Is.True);
+                Assert.That(
+                    TestShell.Editor.LifecycleActivity.Value,
+                    Is.EqualTo(ProjectLifecycleActivity.None));
+            });
+        }
+        finally
+        {
+            subscription?.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Discovered_repository_hygiene_finishes_before_tracked_service_publication()
+    {
+        await using RealGitScope git = await RealGitScope.StartAsync(
+            autoCommitOnClose: false,
+            useLfsWhenAvailable: false);
+
+        Project project = await git.CreateProjectAsync(
+            "version-control-auto-hygiene",
+            "auto-hygiene");
+
+        string projectFile = project.Uri!.LocalPath;
+        string projectRoot = Path.GetDirectoryName(projectFile)!;
+        int initialCommitCount = await CountCommitsAsync(git.GitPath, projectRoot);
+        await TestShell.MainViewModel.MenuBar.CloseProject.ExecuteAsync();
+        File.Delete(Path.Combine(projectRoot, ".gitignore"));
+        File.Delete(Path.Combine(projectRoot, ".gitattributes"));
+
+        await TestShell.Project.OpenProject(projectFile);
+        await WaitUntilAsync(
+            () => TestShell.VersionControl.CurrentService?.Repository is not null);
+        string staged = await RunGitAsync(
+            git.GitPath,
+            projectRoot,
+            "diff",
+            "--cached",
+            "--name-only");
+        int finalCommitCount = await CountCommitsAsync(git.GitPath, projectRoot);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(File.ReadAllText(Path.Combine(projectRoot, ".gitignore")),
+                Is.EqualTo("**/.beutl/\n*.[tT][mM][pP]\n"));
+            Assert.That(File.ReadAllText(Path.Combine(projectRoot, ".gitattributes")),
+                Does.Contain("*.[bB][eE][pP] text eol=lf\n"));
+            Assert.That(finalCommitCount, Is.EqualTo(initialCommitCount));
+            Assert.That(staged, Is.Empty);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Identity_view_model_prefills_the_os_user_and_writes_the_repository_identity()
+    {
+        var viewModel = new GitIdentityDialogViewModel();
+
+        Assert.That(viewModel.Name.Value, Is.EqualTo(Environment.UserName));
+        viewModel.Email.Value = "local@example.invalid";
+        GitIdentity identity = viewModel.CreateIdentity();
+
+        Assert.That(
+            identity,
+            Is.EqualTo(new GitIdentity(Environment.UserName, "local@example.invalid")));
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Save_reserves_the_workspace_while_an_extension_writes_files(bool saveAll)
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            BlockingSaveOperation blocking = await CreateProjectWithBlockingEditorAsync(
+                saveAll ? "save-all-workspace-lease" : "save-workspace-lease");
+
+            Task save = saveAll
+                ? TestShell.MainViewModel.MenuBar.SaveAll.ExecuteAsync()
+                : TestShell.MainViewModel.MenuBar.Save.ExecuteAsync();
+            try
+            {
+                await WaitUntilAsync(() => blocking.SaveEntered, message: "The extension save never started.");
+
+                using IDisposable? blockedMutation = TestShell.Editor.ActiveWorkspace.Value.TryBeginWorktreeMutation();
+                Assert.That(
+                    blockedMutation,
+                    Is.Null,
+                    "A worktree mutation must not start while an extension is still writing files.");
+            }
+            finally
+            {
+                // A failed assertion must not leave the extension save parked: it holds the
+                // process-wide write lease, which would wedge every later test in the assembly.
+                blocking.Release();
+            }
+
+            // Awaiting an unbounded pending save would turn a lease deadlock into a hung CI job
+            // instead of a failing test.
+            await WaitUntilAsync(() => save.IsCompleted, message: "The save never completed.");
+            await save;
+
+            using IDisposable? mutationAfterSave = TestShell.Editor.ActiveWorkspace.Value.TryBeginWorktreeMutation();
+            Assert.That(
+                mutationAfterSave,
+                Is.Not.Null,
+                "The write lease must be released once every save completed.");
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    private static async Task<BlockingSaveOperation> CreateProjectWithBlockingEditorAsync(string directoryName)
+    {
+        string location = Path.Combine(BeutlHomeIsolation.CurrentHome!, directoryName);
+        Directory.CreateDirectory(location);
+        Project project = (await TestShell.Project.CreateProject(
+            640,
+            480,
+            new Rational(30),
+            44100,
+            directoryName,
+            location))!;
+        HeadlessTestHelpers.Settle();
+
+        string projectRoot = Path.GetDirectoryName(project.Uri!.LocalPath)!;
+        var blocking = new BlockingSaveOperation();
+        var blockingItem = new Scene
+        {
+            Uri = new Uri(Path.Combine(projectRoot, "blocking.scene")),
+        };
+        var tabItem = new EditorTabItem(new FailedSaveEditorContext(blockingItem, blocking.SaveAsync));
+        TestShell.Editor.TabItems.Add(tabItem);
+        TestShell.Editor.SelectedTabItem.Value = tabItem;
+        HeadlessTestHelpers.Settle();
+        return blocking;
+    }
+
+    private static string ToRepositoryPath(string repositoryRoot, string path)
+    {
+        return Path.GetRelativePath(repositoryRoot, path).Replace(Path.DirectorySeparatorChar, '/');
+    }
+
+    private static async Task<int> CountCommitsAsync(string gitPath, string repositoryRoot)
+    {
+        string output = await RunGitAsync(gitPath, repositoryRoot, "rev-list", "--count", "HEAD");
+        return int.Parse(output.Trim(), System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    private static async Task<int> CountSnapshotsAsync(string gitPath, string repositoryRoot, string kind)
+    {
+        string output = await RunGitAsync(gitPath, repositoryRoot, "log", "--format=%B");
+        return CountOccurrences(output, $"Beutl-Snapshot: {kind}");
+    }
+
+    private static int CountOccurrences(string text, string value)
+    {
+        int count = 0;
+        int index = 0;
+        while ((index = text.IndexOf(value, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += value.Length;
+        }
+
+        return count;
+    }
+
+    [AvaloniaTest]
+    public async Task Initial_revision_records_editor_state_that_autosave_has_not_written()
+    {
+        await using RealGitScope git = await RealGitScope.StartAsync(
+            autoCommitOnSave: false,
+            autoCommitOnClose: false,
+            useLfsWhenAvailable: false);
+
+        Project project = await git.CreateProjectAsync(
+            "version-control-initial-revision",
+            "initial-revision",
+            initialize: false);
+        string projectRoot = Path.GetDirectoryName(project.Uri!.LocalPath)!;
+
+        Scene scene = project.Items.OfType<Scene>().Single();
+        TestShell.Editor.ActivateTabItem(scene);
+        HeadlessTestHelpers.Settle();
+        var editor = (EditViewModel)TestShell.Editor.SelectedTabItem.Value!.Context.Value;
+        var adder = (IElementAdder)editor.GetService(typeof(IElementAdder))!;
+        await TestShell.WaitForProjectWritesAsync();
+        using (editor.HistoryManager.SuppressRecording()) await AddRectangleAsync(adder);
