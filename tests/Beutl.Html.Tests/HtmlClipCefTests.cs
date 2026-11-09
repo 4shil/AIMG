@@ -1,0 +1,306 @@
+﻿using System.Diagnostics;
+using Beutl.Animation;
+using Beutl.Animation.Easings;
+using Beutl.Audio;
+using Beutl.Configuration;
+using Beutl.Engine.Expressions;
+using Beutl.Graphics;
+using Beutl.Graphics.Rendering;
+using Beutl.Graphics.Shapes;
+using Beutl.Media;
+using Beutl.Media.Decoding;
+using Beutl.Media.Html;
+using Beutl.Media.Pixel;
+using Beutl.Media.Source;
+using Beutl.Models;
+using Beutl.ProjectSystem;
+
+namespace Beutl.Html.Tests;
+
+/// <summary>
+/// The HTML clip with a real browser: a page is put at the clip's own time by <c>window.__hf.seek</c>, takes the clip's
+/// variables, and is composed and exported by the same code as any other picture.
+/// </summary>
+[TestFixture]
+[NonParallelizable]
+public sealed class HtmlClipCefTests
+{
+    private const int SceneWidth = 400;
+    private const int SceneHeight = 200;
+    private const double ElementStart = 2;
+
+    private HtmlWorkerProcess _process = null!;
+    private CefHtmlPageProvider _provider = null!;
+    private DecoderRegistry _decoders = null!;
+    private string _scratch = null!;
+
+    [SetUp]
+    public void SetUp()
+    {
+        CefTestEnvironment.RequireRenderer();
+        TestGpu.RequireAnyDevice();
+        _process = new HtmlWorkerProcess(() => CefTestEnvironment.Root, AppContext.BaseDirectory);
+        _provider = new CefHtmlPageProvider(client: new HtmlWorkerClient(_process));
+        _decoders = new DecoderRegistry(new ExtensionConfig()) { HtmlPages = _provider };
+        _scratch = Path.Combine(Path.GetTempPath(), "beutl-html-clip-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_scratch);
+    }
+
+    [TearDown]
+    public void TearDown()
+    {
+        _process?.Dispose();
+        if (_scratch is not null && Directory.Exists(_scratch))
+        {
+            Directory.Delete(_scratch, recursive: true);
+        }
+    }
+
+    [Test]
+    public void A_page_is_put_at_the_time_of_its_element_and_the_rest_of_the_frame_stays_transparent()
+    {
+        HtmlClip clip = CreateClip("seek-box");
+
+        Render(clip, (renderer, _) =>
+        {
+            using Bitmap atStart = RenderFrame(renderer, 0);
+            using Bitmap half = RenderFrame(renderer, 0.5);
+            using Bitmap one = RenderFrame(renderer, 1);
+
+            // The page puts its box at 200 pixels for each second it is seeked to.
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(LeftEdge(atStart, 100), Is.EqualTo(0).Within(2));
+                Assert.That(LeftEdge(half, 100), Is.EqualTo(100).Within(2));
+                Assert.That(LeftEdge(one, 100), Is.EqualTo(200).Within(2));
+                foreach (Bitmap frame in new[] { atStart, half, one })
+                {
+                    Assert.That(Pixel(frame, 390, 10).A, Is.Zero, "Where the page draws nothing, the frame is transparent.");
+                    Assert.That(Pixel(frame, 390, 190).A, Is.Zero);
+                    Assert.That(Pixel(frame, 5, 10).A, Is.Zero, "Above the box.");
+                }
+
+                Assert.That(IsRed(Pixel(atStart, 50, 100)), Is.True);
+                Assert.That(IsRed(Pixel(half, 150, 100)), Is.True);
+                Assert.That(IsRed(Pixel(one, 250, 100)), Is.True);
+            }
+        });
+    }
+
+    [Test]
+    public void The_negative_control_a_page_that_ignores_the_seek_does_not_move_in_the_same_scene()
+    {
+        // The same page with a seek that does nothing: if the clip drew by anything but the page's own seek, this would
+        // still move, and the test above could not tell the difference.
+        string folder = CefTestEnvironment.CopyPage("seek-box", Path.Combine(_scratch, "no-seek"));
+        string html = File.ReadAllText(Path.Combine(folder, "index.html"));
+        const string body = "document.getElementById('box').style.left = (t * 200) + 'px';";
+        Assert.That(html, Does.Contain(body));
+        File.WriteAllText(Path.Combine(folder, "index.html"), html.Replace(body, string.Empty));
+        HtmlClip clip = new() { Source = { Value = HtmlSource.Open(folder) } };
+
+        Render(clip, (renderer, _) =>
+        {
+            using Bitmap atStart = RenderFrame(renderer, 0);
+            using Bitmap half = RenderFrame(renderer, 0.5);
+            using Bitmap one = RenderFrame(renderer, 1);
+
+            Assert.That(new[] { LeftEdge(atStart, 100), LeftEdge(half, 100), LeftEdge(one, 100) }, Is.EqualTo(new[] { 0, 0, 0 }));
+        });
+    }
+
+    [Test]
+    public void The_variables_of_each_declared_type_are_set_on_the_clip_and_reach_the_page()
+    {
+        HtmlClip clip = CreateClip("variables-load");
+        string path = Path.Combine(CefTestEnvironment.PageFolder("variables-load"), "index.html");
+        clip.SyncVariables(HtmlVariableDeclaration.ReadFile(path));
+
+        Render(clip, (renderer, _) =>
+        {
+            // As declared: a green square of 100 pixels in the corner.
+            using Bitmap declared = RenderFrame(renderer, 0);
+            Assert.That(clip.Variables.Select(v => v.Name.Value), Is.EqualTo(new[] { "color", "size", "title", "shape", "visible" }));
+            using (Assert.EnterMultipleScope())
+            {
+                AssertNear(Pixel(declared, 50, 50), Color.FromRgb(0, 255, 0));
+                Assert.That(Pixel(declared, 150, 50).A, Is.Zero);
+                Assert.That(Pixel(declared, 2, 2).A, Is.EqualTo(255), "A square has its corner.");
+            }
+
+            Variable<HtmlColorVariable>(clip, "color").Value.Value = Colors.Red;
+            Variable<HtmlNumberVariable>(clip, "size").Value.Value = 150;
+            Variable<HtmlTextVariable>(clip, "shape").Value.Value = "round";
+            using Bitmap changed = RenderFrame(renderer, 0);
+            using (Assert.EnterMultipleScope())
+            {
+                AssertNear(Pixel(changed, 75, 75), Color.FromRgb(255, 0, 0));
+                Assert.That(Pixel(changed, 125, 75).A, Is.EqualTo(255), "The box is 150 pixels wide now.");
+                Assert.That(Pixel(changed, 2, 2).A, Is.Zero, "A round box has no corner.");
+            }
+
+            Variable<HtmlBooleanVariable>(clip, "visible").Value.Value = false;
+            using Bitmap hidden = RenderFrame(renderer, 0);
+            Assert.That(Pixel(hidden, 50, 50).A, Is.Zero);
+        });
+    }
+
+    [Test]
+    public void A_variable_that_is_keyframed_moves_with_the_clip_time()
+    {
+        HtmlClip clip = CreateClip("variables-load");
+        clip.SyncVariables(HtmlVariableDeclaration.ReadFile(Path.Combine(CefTestEnvironment.PageFolder("variables-load"), "index.html")));
+        var animation = new KeyFrameAnimation<float>();
+        animation.KeyFrames.Add(
+            new KeyFrame<float> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = 50f }, Easing = { Value = new LinearEasing() } }, out _);
+        animation.KeyFrames.Add(
+            new KeyFrame<float> { KeyTime = { Value = MediaTime.FromSeconds(1) }, Value = { Value = 150f }, Easing = { Value = new LinearEasing() } }, out _);
+        Variable<HtmlNumberVariable>(clip, "size").Value.SetKeyFrameAnimation(animation);
+
+        Render(clip, (renderer, _) =>
+        {
+            using Bitmap atStart = RenderFrame(renderer, 0);
+            using Bitmap half = RenderFrame(renderer, 0.5);
+            using Bitmap one = RenderFrame(renderer, 1);
+
+            // The page reads its variables as it loads, and the clip loads it again for a frame whose values differ.
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(RightEdge(atStart, 10), Is.EqualTo(50).Within(2));
+                Assert.That(RightEdge(half, 10), Is.EqualTo(100).Within(2));
+                Assert.That(RightEdge(one, 10), Is.EqualTo(150).Within(2));
+            }
+        });
+    }
+
+    // The length of the page comes from a variable (#5805): a clip whose variable was changed is as long as the page says for the new
+    // value, once it has been drawn with it, and the page still says its own for the value that it had.
+    [Test]
+    public void The_original_length_of_a_clip_follows_the_variable_that_the_length_of_its_page_comes_from()
+    {
+        HtmlClip clip = CreateClip("variables-duration");
+        clip.SyncVariables(HtmlVariableDeclaration.ReadFile(Path.Combine(CefTestEnvironment.PageFolder("variables-duration"), "index.html")));
+
+        Render(clip, (renderer, _) =>
+        {
+            using Bitmap declared = RenderFrame(renderer, 0);
+            double asDeclared = OriginalSeconds(clip);
+
+            Variable<HtmlNumberVariable>(clip, "seconds").Value.Value = 6;
+            double beforeDrawing = OriginalSeconds(clip);
+            using Bitmap longer = RenderFrame(renderer, 0);
+            double asChanged = OriginalSeconds(clip);
+
+            Variable<HtmlNumberVariable>(clip, "seconds").Value.Value = 2;
+            using Bitmap back = RenderFrame(renderer, 0);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(asDeclared, Is.EqualTo(2).Within(1e-6), "the default of the variable");
+                Assert.That(beforeDrawing, Is.EqualTo(2).Within(1e-6), "the clip has not been drawn with the new value yet");
+                Assert.That(asChanged, Is.EqualTo(6).Within(1e-6), "the value that the page was drawn with");
+                Assert.That(OriginalSeconds(clip), Is.EqualTo(2).Within(1e-6), "back to the first value");
+                Assert.That(clip.RenderError, Is.Null);
+            }
+        });
+    }
+
+    private double OriginalSeconds(HtmlClip clip)
+        => clip.TryGetOriginalDuration(out MediaTime length, _decoders) ? length.ToSeconds() : double.NaN;
+
+    [Test]
+    public void A_variable_that_is_linked_to_a_scene_input_follows_it()
+    {
+        HtmlClip clip = CreateClip("variables-load");
+        clip.SyncVariables(HtmlVariableDeclaration.ReadFile(Path.Combine(CefTestEnvironment.PageFolder("variables-load"), "index.html")));
+        var holder = new RectShape { Width = { Value = 120 } };
+        var input = new SceneInput { Name = { Value = "Size" } };
+        input.PropertyNames.Add(nameof(RectShape.Width));
+        input.Holder.Value = holder;
+        Variable<HtmlNumberVariable>(clip, "size").Value.Expression = new ReferenceExpression<float>(holder.Id.Value, nameof(RectShape.Width));
+
+        Render(clip, (renderer, scene) =>
+        {
+            scene.Inputs.Add(input);
+            using Bitmap first = RenderFrame(renderer, 0);
+            holder.Width.Value = 80;
+            using Bitmap second = RenderFrame(renderer, 0);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(RightEdge(first, 10), Is.EqualTo(120).Within(2));
+                Assert.That(RightEdge(second, 10), Is.EqualTo(80).Within(2));
+            }
+        });
+    }
+
+    [Test]
+    public void A_page_asks_for_the_density_the_output_has()
+    {
+        HtmlClip clip = CreateClip("seek-box");
+
+        Render(clip, (renderer, _) =>
+        {
+            using Bitmap half = RenderFrame(renderer, 0.5);
+
+            // The page is 400 by 200 pixels of CSS, drawn at twice the density: the box is twice as far, and as wide.
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(half.Width, Is.EqualTo(SceneWidth * 2));
+                Assert.That(LeftEdge(half, 200), Is.EqualTo(200).Within(3));
+                Assert.That(IsRed(Pixel(half, 300, 200)), Is.True);
+            }
+        }, renderScale: 2f);
+    }
+
+    [Test]
+    public void Killing_the_worker_during_a_render_does_not_end_the_host_and_the_next_frame_is_drawn()
+    {
+        HtmlClip clip = CreateClip("seek-box");
+
+        Render(clip, (renderer, _) =>
+        {
+            using Bitmap before = RenderFrame(renderer, 0.5);
+            Assert.That(clip.RenderError, Is.Null);
+            int generation = _process.Generation;
+
+            int pid = _process.ProcessId;
+            Assert.That(pid, Is.GreaterThan(0));
+            using (Process worker = Process.GetProcessById(pid))
+            {
+                worker.Kill(entireProcessTree: true);
+                worker.WaitForExit();
+            }
+
+            // The frame that needed the worker is empty, the clip says why, and nothing else went wrong.
+            using Bitmap failed = RenderFrame(renderer, 1);
+            string? error = clip.RenderError;
+            using Bitmap recovered = RenderFrame(renderer, 1.5);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(LeftEdge(before, 100), Is.EqualTo(100).Within(2));
+                Assert.That(CountRed(failed), Is.Zero);
+                Assert.That(error, Is.Not.Null.And.Not.Empty);
+                Assert.That(LeftEdge(recovered, 100), Is.EqualTo(300).Within(2));
+                Assert.That(clip.RenderError, Is.Null, "The clip draws again, so it no longer reports the failure.");
+                Assert.That(_process.Generation, Is.GreaterThan(generation), "A new worker was started.");
+            }
+        });
+    }
+
+    [Test]
+    public void Killing_the_worker_in_the_middle_of_a_frame_ends_that_frame_and_the_next_one_is_drawn()
+    {
+        // The page's seek never settles after half a second, so the frame at 1 s is in the worker when it is killed.
+        HtmlClip clip = CreateClip("slow-seek");
+
+        Render(clip, (renderer, _) =>
+        {
+            using Bitmap first = RenderFrame(renderer, 0.1);
+            Assert.That(clip.RenderError, Is.Null);
+            int pid = _process.ProcessId;
+            Task killer = Task.Run(async () =>
+            {
+                await Task.Delay(1000);
+                using Process worker = Process.GetProcessById(pid);
