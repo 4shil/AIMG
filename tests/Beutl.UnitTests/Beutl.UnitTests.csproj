@@ -1,0 +1,70 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <!-- Keep the SDK's executable test assembly, but use our subprocess worker entry point
+         instead of its empty Main. VSTest still discovers and runs tests normally. -->
+    <GenerateProgramFile>false</GenerateProgramFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The linked package-link parser uses WebUtilities from the shared framework. -->
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="Moq" />
+    <PackageReference Include="NUnit" />
+    <PackageReference Include="NUnit3TestAdapter" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="NUnit.Framework" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The shared GPU gate: tests say whether they need any Vulkan device or a hardware GPU. -->
+    <Compile Include="..\TestFolders.cs" Link="TestFolders.cs" />
+    <Compile Include="..\TestGpu.cs" Link="TestGpu.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Beutl.Testing.Headless\Beutl.Testing.Headless.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.Threading\Beutl.Threading.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.Engine\Beutl.Engine.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.NodeGraph\Beutl.NodeGraph.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.ProjectSystem\Beutl.ProjectSystem.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.Editor\Beutl.Editor.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.Editor.Components\Beutl.Editor.Components.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.Extensions.FFmpeg\Beutl.Extensions.FFmpeg.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.Configuration\Beutl.Configuration.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.Language\Beutl.Language.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.Api\Beutl.Api.csproj" />
+    <ProjectReference Include="..\Beutl.Benchmarks\Beutl.Benchmarks.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.PackageTools.UI\Beutl.PackageTools.UI.csproj" />
+    <ProjectReference Include="..\..\src\Beutl.Engine.SourceGenerators\Beutl.Engine.SourceGenerators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Linked, not project-referenced: the test project must not depend on the Beutl app exe, so these
+         pure helpers are compiled directly into the test assembly. -->
+    <Compile Include="..\..\nukebuild\DistributionTrimmer.cs" Link="Build\DistributionTrimmer.cs" />
+    <Compile Include="..\..\nukebuild\ReleaseLegalFiles.cs" Link="Build\ReleaseLegalFiles.cs" />
+    <Compile Include="..\..\src\Beutl\Helpers\ExportSupersampling.cs" Link="Editor\Linked\ExportSupersampling.cs" />
+    <Compile Include="..\..\src\Beutl\Helpers\CancellationTokenSourceHelper.cs" Link="Helpers\Linked\CancellationTokenSourceHelper.cs" />
+    <Compile Include="..\..\src\Beutl\Helpers\HistoryMutationPlaybackGuard.cs" Link="Helpers\Linked\HistoryMutationPlaybackGuard.cs" />
+    <Compile Include="..\..\src\Beutl\Services\BeutlLinkRequest.cs" Link="Services\Linked\BeutlLinkRequest.cs" />
+    <Compile Include="..\..\src\Beutl\Services\PackageInstallRequest.cs" Link="Services\Linked\PackageInstallRequest.cs" />
+    <Compile Include="..\..\src\Beutl\Services\PackageLinkBroker.cs" Link="Services\Linked\PackageLinkBroker.cs" />
+    <Compile Include="..\..\src\Beutl\Services\PackageLinkLauncher.cs" Link="Services\Linked\PackageLinkLauncher.cs" />
+    <Compile Include="..\..\src\Beutl\Services\LaunchArguments.cs" Link="Services\Linked\LaunchArguments.cs" />
+    <Compile Include="..\..\src\Beutl\Models\BufferedPlayerWaitGate.cs" Link="Models\Linked\BufferedPlayerWaitGate.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Assets\**\*.*" />
+    <EmbeddedResource Include="..\..\src\Beutl.BundledFonts\Fonts\NotoColorEmoji\NotoColorEmoji.ttf" LogicalName="NotoColorEmoji.ttf" />
+    <EmbeddedResource Include="..\..\src\Beutl.BundledFonts\Fonts\NotoSansSC\NotoSansSC-Variable.ttf" LogicalName="NotoSansSC-Variable.ttf" />
+  </ItemGroup>
+
+</Project>
