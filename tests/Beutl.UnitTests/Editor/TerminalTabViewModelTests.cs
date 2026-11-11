@@ -1,0 +1,248 @@
+﻿using System.Text.Json.Nodes;
+
+using Beutl.Editor.Components.Helpers;
+using Beutl.Editor.Components.TerminalTab;
+using Beutl.Editor.Components.TerminalTab.ViewModels;
+using Beutl.Language;
+using Beutl.ProjectSystem;
+using Beutl.UnitTests.TestInfrastructure;
+
+namespace Beutl.UnitTests.Editor;
+
+[TestFixture]
+public class TerminalTabViewModelTests
+{
+    [Test]
+    public void ResolveShell_OnWindows_UsesComSpec()
+    {
+        (string path, string[] args) = TerminalTabViewModel.ResolveShell(
+            name => name == "COMSPEC" ? @"C:\Windows\System32\cmd.exe" : null,
+            isWindows: true,
+            isMacOS: false);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(path, Is.EqualTo(@"C:\Windows\System32\cmd.exe"));
+            Assert.That(args, Is.Empty);
+        });
+    }
+
+    [Test]
+    public void ResolveShell_OnWindows_FallsBackToCmdExe()
+    {
+        (string path, string[] args) = TerminalTabViewModel.ResolveShell(
+            _ => null,
+            isWindows: true,
+            isMacOS: false);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(path, Is.EqualTo("cmd.exe"));
+            Assert.That(args, Is.Empty);
+        });
+    }
+
+    [Test]
+    public void ResolveShell_OnUnix_UsesShellEnvironmentVariableAsLoginShell()
+    {
+        (string path, string[] args) = TerminalTabViewModel.ResolveShell(
+            name => name == "SHELL" ? "/opt/homebrew/bin/fish" : null,
+            isWindows: false,
+            isMacOS: true);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(path, Is.EqualTo("/opt/homebrew/bin/fish"));
+            Assert.That(args, Is.EqualTo(new[] { "-l" }));
+        });
+    }
+
+    [TestCase(true, "/bin/zsh")]
+    [TestCase(false, "/bin/bash")]
+    public void ResolveShell_OnUnix_FallsBackToPlatformDefault(bool isMacOS, string expected)
+    {
+        (string path, string[] args) = TerminalTabViewModel.ResolveShell(
+            _ => null,
+            isWindows: false,
+            isMacOS: isMacOS);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(path, Is.EqualTo(expected));
+            Assert.That(args, Is.EqualTo(new[] { "-l" }));
+        });
+    }
+
+    [Test]
+    public void ResolveLangFallback_OnWindows_ReturnsNull()
+    {
+        string? result = TerminalTabViewModel.ResolveLangFallback(
+            _ => null, "ja-JP", isWindows: true);
+
+        Assert.That(result, Is.Null);
+    }
+
+    [Test]
+    public void CustomShell_UsesOnlyTheSuppliedArguments()
+    {
+        const string executable = "/some path/pwsh";
+        var command = TerminalTabViewModel.ResolveShell(_ => null, false, true, executable, null);
+        Assert.That(command.Path, Is.EqualTo(executable));
+        Assert.That(command.Args, Is.Empty);
+
+        const string arguments = "-File\r\n\r\nmy scripts/start.ps1\n  literal spaces  ";
+        command = TerminalTabViewModel.ResolveShell(_ => null, true, false, executable, arguments);
+        Assert.That(command.Args, Is.EqualTo(new[] { "-File", "my scripts/start.ps1", "  literal spaces  " }));
+
+        command = TerminalTabViewModel.ResolveShell(_ => "/bin/fish", false, false, " ", "--no-config");
+        Assert.That(command.Path, Is.EqualTo("/bin/fish"));
+        Assert.That(command.Args, Is.EqualTo(new[] { "--no-config" }));
+
+        command = TerminalTabViewModel.ResolveShell(_ => null, false, true, executable, "  ");
+        Assert.That(command.Args, Is.EqualTo(new[] { "  " }));
+    }
+
+    [TestCase("LANG")]
+    [TestCase("LC_ALL")]
+    [TestCase("LC_CTYPE")]
+    public void ResolveLangFallback_ReturnsNull_WhenLocaleIsAlreadyConfigured(string variable)
+    {
+        string? result = TerminalTabViewModel.ResolveLangFallback(
+            name => name == variable ? "ja_JP.UTF-8" : null,
+            "ja-JP",
+            isWindows: false);
+
+        Assert.That(result, Is.Null);
+    }
+
+    [TestCase("ja-JP", "ja_JP.UTF-8")]
+    [TestCase("en-US", "en_US.UTF-8")]
+    [TestCase("", "en_US.UTF-8")]
+    [TestCase("zh-Hant-TW", "zh_TW.UTF-8")]
+    [TestCase("zh-Hans-CN", "zh_CN.UTF-8")]
+    [TestCase("sr-Latn-RS", "sr_RS.UTF-8")]
+    [TestCase("en", "en_US.UTF-8")]
+    public void ResolveLangFallback_BuildsUtf8Locale_WhenEnvironmentHasNoLocale(
+        string cultureName, string expected)
+    {
+        string? result = TerminalTabViewModel.ResolveLangFallback(
+            _ => null, cultureName, isWindows: false);
+
+        Assert.That(result, Is.EqualTo(expected));
+    }
+
+    [Test]
+    public void ResolveWorkingDirectory_PrefersProjectDirectory()
+    {
+        string projectDir = Path.Combine(Path.GetTempPath(), "beutl-terminal-test", "proj");
+        string sceneDir = Path.Combine(projectDir, "scenes", "scene1");
+        var scene = new Scene(640, 480, string.Empty)
+        {
+            Uri = new Uri(Path.Combine(sceneDir, "scene1.scene")),
+        };
+        var project = new Project
+        {
+            Uri = new Uri(Path.Combine(projectDir, "proj.bproj")),
+        };
+        project.Items.Add(scene);
+        var editorContext = new TestEditorContext(scene);
+        editorContext.AddService(scene);
+
+        string? result = EditorContextDirectories.GetProjectOrSceneDirectory(editorContext);
+
+        Assert.That(result, Is.EqualTo(projectDir));
+    }
+
+    [Test]
+    public void ResolveWorkingDirectory_FallsBackToSceneDirectory()
+    {
+        string sceneDir = Path.Combine(Path.GetTempPath(), "beutl-terminal-test", "scene-only");
+        var scene = new Scene(640, 480, string.Empty)
+        {
+            Uri = new Uri(Path.Combine(sceneDir, "scene1.scene")),
+        };
+        var editorContext = new TestEditorContext(scene);
+        editorContext.AddService(scene);
+
+        string? result = EditorContextDirectories.GetProjectOrSceneDirectory(editorContext);
+
+        Assert.That(result, Is.EqualTo(sceneDir));
+    }
+
+    [Test]
+    public void ResolveWorkingDirectory_ReturnsNull_WhenSceneIsUnavailable()
+    {
+        var scene = new Scene(640, 480, string.Empty);
+        var editorContext = new TestEditorContext(scene);
+
+        string? result = EditorContextDirectories.GetProjectOrSceneDirectory(editorContext);
+
+        Assert.That(result, Is.Null);
+    }
+
+    [Test]
+    public void Header_NumbersEachInstance()
+    {
+        var scene = new Scene(640, 480, string.Empty);
+        var editorContext = new TestEditorContext(scene);
+        using var first = new TerminalTabViewModel(editorContext);
+        using var second = new TerminalTabViewModel(editorContext);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(second.InstanceNumber, Is.EqualTo(first.InstanceNumber + 1));
+            Assert.That(first.Header.Value, Is.EqualTo($"{Strings.Terminal} {first.InstanceNumber}"));
+            Assert.That(second.Header.Value, Is.Not.EqualTo(first.Header.Value));
+        });
+    }
+
+    [Test]
+    public void Header_AppendsTheTitleTheShellReports()
+    {
+        var scene = new Scene(640, 480, string.Empty);
+        using var viewModel = new TerminalTabViewModel(new TestEditorContext(scene));
+        string numbered = viewModel.Header.Value;
+
+        viewModel.TerminalTitle.Value = "  vim Program.cs  ";
+        Assert.That(viewModel.Header.Value, Is.EqualTo($"{numbered}: vim Program.cs"));
+
+        viewModel.TerminalTitle.Value = "   ";
+        Assert.That(viewModel.Header.Value, Is.EqualTo(numbered));
+    }
+
+    [Test]
+    public void Instance_numbers_stay_unique_across_a_view_state_round_trip()
+    {
+        var scene = new Scene(640, 480, string.Empty);
+        var editorContext = new TestEditorContext(scene);
+        using var sceneA = new TerminalTabViewModel(editorContext);
+        var json = new JsonObject();
+        sceneA.WriteToJson(json);
+
+        using var sceneB = new TerminalTabViewModel(editorContext);
+        sceneB.ReadFromJson(json);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(json, Is.Empty);
+            Assert.That(sceneB.InstanceNumber, Is.Not.EqualTo(sceneA.InstanceNumber));
+            Assert.That(sceneB.Header.Value, Is.Not.EqualTo(sceneA.Header.Value));
+        });
+    }
+
+    [Test]
+    public void Dispose_IsIdempotent()
+    {
+        var scene = new Scene(640, 480, string.Empty);
+        var editorContext = new TestEditorContext(scene);
+        var viewModel = new TerminalTabViewModel(editorContext);
+
+        Assert.DoesNotThrow(() =>
+        {
+            viewModel.Dispose();
+            viewModel.Dispose();
+        });
+
+        Assert.That(viewModel.Extension, Is.SameAs(TerminalTabExtension.Instance));
+    }
+}
