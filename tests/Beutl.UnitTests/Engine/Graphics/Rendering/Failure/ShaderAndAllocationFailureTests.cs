@@ -1,0 +1,366 @@
+﻿using Beutl.Graphics.Effects;
+using Beutl.Graphics.Rendering;
+using Beutl.Graphics.Rendering.Cache;
+using Beutl.Graphics.Shaders;
+using Beutl.Media;
+
+using SkiaSharp;
+
+namespace Beutl.UnitTests.Engine.Graphics.Rendering.Failure;
+
+[TestFixture]
+public sealed class ShaderAndAllocationFailureTests
+{
+    [Test]
+    public void DescriptionValidationFailure_HappensDuringRecordingBeforeAnyTargetAllocation()
+    {
+        using var node = new InvalidDescriptionNode();
+        var factory = new FailureTestTargetFactory();
+        using var renderer = FailureTestSupport.CreateRenderer(node, factory);
+
+        ArgumentException? failure = Assert.Throws<ArgumentException>(() => renderer.Rasterize());
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(failure!.Message, Does.Contain("CurrentPixel"));
+            Assert.That(factory.CreateCalls, Is.Zero);
+            Assert.That(factory.Targets, Is.Empty);
+            Assert.That(renderer.TargetPoolStatistics.LeasedTargets, Is.Zero);
+            Assert.That(renderer.ProgramCacheStatistics.RetainedPrograms, Is.Zero);
+        });
+    }
+
+    [Test]
+    public void InvalidProgram_PreservesValidationFailureAndReturnsEveryTargetToThePool()
+    {
+        using var node = new ShaderNode(ShaderDescription.WholeSource(
+            "uniform shader src; half4 main(float2 p) { this is not valid SkSL; }",
+            RenderBoundsContract.Identity));
+        var factory = new FailureTestTargetFactory();
+        var renderer = FailureTestSupport.CreateRenderer(node, factory);
+
+        InvalidOperationException? failure = Assert.Throws<InvalidOperationException>(
+            () => renderer.Rasterize());
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(failure!.Message, Does.StartWith("SkSL program validation failed:"));
+            Assert.That(renderer.TargetPoolStatistics.LeasedTargets, Is.Zero);
+            Assert.That(renderer.TargetPoolStatistics.OwnedTargets, Is.GreaterThan(0));
+            Assert.That(renderer.ProgramCacheStatistics.RetainedPrograms, Is.Zero,
+                "A failed backend compile must not install a program-cache entry.");
+            Assert.That(factory.Targets, Has.All.Matches<FailureTestRenderTarget>(target => target is { IsDisposed: false }));
+        });
+
+        renderer.Dispose();
+        Assert.That(factory.Targets, Has.All.Matches<FailureTestRenderTarget>(target => target is { DisposeCalls: 1 }));
+    }
+
+    [TestCase(RuntimeBindingFailure.MissingUniform)]
+    [TestCase(RuntimeBindingFailure.DuplicateUniform)]
+    [TestCase(RuntimeBindingFailure.MissingResource)]
+    [TestCase(RuntimeBindingFailure.DuplicateResource)]
+    public void RuntimeBindingFailure_SealsTheWriterAndDischargesEveryTarget(
+        RuntimeBindingFailure failurePoint)
+    {
+        using var node = new RuntimeBindingFailureNode(failurePoint);
+        var factory = new FailureTestTargetFactory();
+        var renderer = FailureTestSupport.CreateRenderer(node, factory);
+
+        InvalidOperationException? failure = Assert.Throws<InvalidOperationException>(
+            () => renderer.Rasterize());
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(failure!.Message, Does.Contain("must set its writer exactly once"));
+            Assert.That(renderer.TargetPoolStatistics.LeasedTargets, Is.Zero);
+            Assert.That(renderer.ProgramCacheStatistics.RetainedPrograms, Is.EqualTo(1),
+                "A runtime binding failure must not corrupt the immutable compiled program.");
+        });
+        Action verifyRetainedWriter = node.VerifyRetainedWriter
+            ?? throw new AssertionException("The runtime binder did not expose its retained-writer probe.");
+        Assert.That(verifyRetainedWriter, Throws.TypeOf<InvalidOperationException>());
+
+        renderer.Dispose();
+        Assert.That(factory.Targets, Has.All.Matches<FailureTestRenderTarget>(target => target is { DisposeCalls: 1 }));
+    }
+
+    [Test]
+    public void MaterializationCallbackFailure_DischargesTheCreatedOutputWithoutPartialPublication()
+    {
+        var primary = new InvalidOperationException("materialization-callback-primary");
+        using var node = new MaterializationFailureNode(primary);
+        var factory = new FailureTestTargetFactory();
+        var renderer = FailureTestSupport.CreateRenderer(node, factory);
+
+        InvalidOperationException? failure = Assert.Throws<InvalidOperationException>(
+            () => renderer.Rasterize());
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(failure, Is.SameAs(primary));
+            Assert.That(node.CallbackEntries, Is.EqualTo(1));
+            Assert.That(factory.CreateCalls, Is.EqualTo(2),
+                "The root and callback output were both acquired before the injected callback fault.");
+            Assert.That(renderer.TargetPoolStatistics.LeasedTargets, Is.Zero);
+            Assert.That(node.Cache.IsCached, Is.False);
+            Assert.That(factory.Targets, Has.All.Matches<FailureTestRenderTarget>(target => target is { IsDisposed: false }));
+        });
+
+        renderer.Dispose();
+        Assert.That(factory.Targets, Has.All.Matches<FailureTestRenderTarget>(target => target is { DisposeCalls: 1 }));
+    }
+
+    [Test]
+    public void UniformProviderFailure_RemainsPrimaryAndDoesNotPublishARasterization()
+    {
+        ShaderDescription description = ShaderDescription.CurrentPixel(
+            "uniform float gain; half4 apply(half4 color) { return color * gain; }",
+            bindings => bindings.Uniform(
+                "gain",
+                0.5f,
+                static (_, _, _) => throw new InvalidOperationException("uniform-provider-failure")));
+        using var node = new ShaderNode(description);
+        var factory = new FailureTestTargetFactory();
+        var renderer = FailureTestSupport.CreateRenderer(node, factory);
+
+        InvalidOperationException? failure = Assert.Throws<InvalidOperationException>(
+            () => renderer.Rasterize());
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(failure!.Message, Is.EqualTo("uniform-provider-failure"));
+            Assert.That(renderer.TargetPoolStatistics.LeasedTargets, Is.Zero);
+            Assert.That(renderer.ProgramCacheStatistics.RetainedPrograms, Is.EqualTo(1),
+                "A provider failure must not corrupt the immutable compiled program.");
+        });
+
+        renderer.Dispose();
+        Assert.That(factory.Targets, Has.All.Matches<FailureTestRenderTarget>(target => target is { DisposeCalls: 1 }));
+    }
+
+    [Test]
+    public void DeliveryTargetAcquisitionFailure_DischargesTheAlreadyAcceptedRootWithoutPartialOutput()
+    {
+        using var node = new ShaderNode(ShaderDescription.CurrentPixel(
+            "half4 apply(half4 color) { return color; }"));
+        var factory = new FailureTestTargetFactory(failAt: 1);
+        var renderer = FailureTestSupport.CreateRenderer(node, factory, intent: RenderIntent.Delivery);
+
+        InvalidOperationException? failure = Assert.Throws<RenderTargetAllocationException>(
+            () => renderer.Rasterize());
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(failure!.Message, Does.Contain("could not allocate"));
+            Assert.That(factory.CreateCalls, Is.EqualTo(2));
+            Assert.That(factory.Targets, Has.Count.EqualTo(1));
+            Assert.That(renderer.TargetPoolStatistics.LeasedTargets, Is.Zero);
+            Assert.That(factory.Targets.Single().IsDisposed, Is.False,
+                "An accepted target remains renderer-owned until renderer disposal.");
+        });
+
+        renderer.Dispose();
+        Assert.That(factory.Targets.Single().DisposeCalls, Is.EqualTo(1));
+    }
+
+    [Test]
+    public void PreviewTargetAcquisitionFailure_SilentlyChangesThePixelsDeliveryRefusesToProduce()
+    {
+        static byte[] RasterizePreview(FailureTestTargetFactory factory)
+        {
+            using var node = new ShaderNode(ShaderDescription.CurrentPixel(
+                "half4 apply(half4 color) { return color; }"));
+            using RenderNodeRenderer renderer = FailureTestSupport.CreateRenderer(node, factory, intent: RenderIntent.Preview);
+            using RenderNodeRasterization rasterization = renderer.Rasterize();
+            Assert.That(renderer.TargetPoolStatistics.LeasedTargets, Is.Zero);
+            return rasterization.Bitmap!.GetPixelSpan().ToArray();
+        }
+
+        byte[] intact = RasterizePreview(new FailureTestTargetFactory());
+        byte[] degraded = RasterizePreview(new FailureTestTargetFactory(failAt: 1));
+
+        Assert.That(degraded, Is.Not.EqualTo(intact),
+            "Preview absorbs the allocation failure and returns different pixels, which is why a "
+            + "delivery-grade render must use RenderIntent.Delivery and fail instead.");
+    }
+
+    [Test]
+    public void ProgramCreationFailure_LeavesNoEntryAndAValidRetryCanBeRetained()
+    {
+        using var cache = new ProgramCache<FailureTestDisposable>(
+            static _ => 1,
+            maxRetainedBytes: 16);
+        ShaderProgramIdentity identity = ShaderProgramIdentity.CreateSksl(
+            "half4 main(float2 p) { return half4(1); }",
+            [],
+            SkslBackendBudget.Unlimited);
+        var context = new ProgramCacheContextKey(
+            "device",
+            "context",
+            "capability",
+            "options");
+        var primary = new InvalidOperationException("program-creation-primary");
+
+        InvalidOperationException? failure = Assert.Throws<InvalidOperationException>(
+            () => cache.GetOrCreate(identity, context, primary, static exception => throw exception));
+        var recovered = new FailureTestDisposable();
+        using (ProgramCacheLease<FailureTestDisposable> lease = cache.GetOrCreate(
+                   identity,
+                   context,
+                   () => recovered,
+                   static factory => factory()))
+        {
+            Assert.That(lease.IsCacheHit, Is.False);
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(failure, Is.SameAs(primary));
+            Assert.That(cache.Statistics.Misses, Is.EqualTo(2));
+            Assert.That(cache.Statistics.Creations, Is.EqualTo(1));
+            Assert.That(cache.Statistics.RetainedPrograms, Is.EqualTo(1));
+        });
+
+        cache.Dispose();
+        Assert.That(recovered.DisposeCalls, Is.EqualTo(1));
+    }
+
+    [Test]
+    public void RendererDisposal_StopsBeforeProgramsAndPlansWhenPoolCleanupFails()
+    {
+        var poolFailure = new InvalidOperationException("renderer-pool-dispose-primary");
+        using var node = new ShaderNode(ShaderDescription.CurrentPixel(
+            "half4 apply(half4 color) { return color; }"));
+        var factory = new FailureTestTargetFactory(
+            disposeFailure: index => index == 0 ? poolFailure : null);
+        var renderer = FailureTestSupport.CreateRenderer(node, factory);
+        using (RenderNodeRasterization rasterization = renderer.Rasterize())
+        {
+            Assert.That(rasterization.IsEmpty, Is.False);
+        }
+        Assert.Multiple(() =>
+        {
+            Assert.That(renderer.ProgramCacheStatistics.RetainedPrograms, Is.EqualTo(1));
+            Assert.That(renderer.StructuralPlanCacheStatistics.RetainedPlans, Is.EqualTo(1));
+            Assert.That(factory.Targets, Has.Count.GreaterThanOrEqualTo(2));
+        });
+
+        InvalidOperationException? failure = Assert.Throws<InvalidOperationException>(renderer.Dispose);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(failure, Is.SameAs(poolFailure));
+            Assert.That(renderer.TargetPoolStatistics.OwnedTargets, Is.Zero);
+            Assert.That(renderer.TargetPoolStatistics.LeasedTargets, Is.Zero);
+            Assert.That(renderer.ProgramCacheStatistics.RetainedPrograms, Is.EqualTo(1));
+            Assert.That(renderer.StructuralPlanCacheStatistics.RetainedPlans, Is.EqualTo(1));
+            Assert.That(factory.Targets, Has.All.Matches<FailureTestRenderTarget>(target => target is { DisposeCalls: 1 }));
+            Assert.DoesNotThrow(renderer.Dispose);
+        });
+    }
+
+    public enum RuntimeBindingFailure
+    {
+        MissingUniform,
+        DuplicateUniform,
+        MissingResource,
+        DuplicateResource,
+    }
+
+    private sealed class ShaderNode(ShaderDescription description) : RenderNode
+    {
+        public override void Process(RenderNodeContext context)
+        {
+            context.Publish(context.Shader(
+                context.OpaqueSource(FailureTestSupport.SourceDescription()),
+                description));
+        }
+    }
+
+    private sealed class InvalidDescriptionNode : RenderNode
+    {
+        public override void Process(RenderNodeContext context)
+        {
+            _ = ShaderDescription.CurrentPixel(
+                "half4 main(float2 position) { return half4(position, 0, 1); }");
+        }
+    }
+
+    private sealed class RuntimeBindingFailureNode(RuntimeBindingFailure failurePoint) : RenderNode
+    {
+        private readonly object _resource = new();
+
+        public Action? VerifyRetainedWriter { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            ShaderDescription description = failurePoint is RuntimeBindingFailure.MissingUniform
+                or RuntimeBindingFailure.DuplicateUniform
+                ? CreateUniformDescription()
+                : CreateResourceDescription(context);
+            RenderFragmentHandle source = context.OpaqueSource(FailureTestSupport.SourceDescription());
+            context.Publish(context.Shader(source, description));
+        }
+
+        private ShaderDescription CreateUniformDescription()
+        {
+            return ShaderDescription.CurrentPixel(
+                "uniform float gain; half4 apply(half4 color) { return color * gain; }",
+                bindings => bindings.Uniform(
+                    "gain",
+                    0.5f,
+                    (writer, value, _) =>
+                    {
+                        VerifyRetainedWriter = () => writer.Set(value);
+                        if (failurePoint == RuntimeBindingFailure.MissingUniform)
+                            return;
+
+                        writer.Set(value);
+                        writer.Set(value);
+                    }));
+        }
+
+        private ShaderDescription CreateResourceDescription(RenderNodeContext context)
+        {
+            RenderResource<object> resource = context.Borrow(_resource);
+            return ShaderDescription.CurrentPixel(
+                "uniform shader lookup; half4 apply(half4 color) { return lookup.eval(color.rg); }",
+                bindings => bindings.Resource(
+                    "lookup",
+                    resource,
+                    ShaderResourceCoordinateSpace.Value,
+                    (writer, _, _) =>
+                    {
+                        VerifyRetainedWriter = () =>
+                        {
+                            using SKShader retained = SKShader.CreateColor(StableColors.White);
+                            writer.Set(retained);
+                        };
+                        if (failurePoint == RuntimeBindingFailure.MissingResource)
+                            return;
+
+                        writer.Set(SKShader.CreateColor(StableColors.White));
+                        using SKShader duplicate = SKShader.CreateColor(StableColors.Black);
+                        writer.Set(duplicate);
+                    }));
+        }
+    }
+
+    private sealed class MaterializationFailureNode(InvalidOperationException failure) : RenderNode
+    {
+        public int CallbackEntries { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            context.Publish(context.OpaqueSource(FailureTestSupport.SourceDescription(
+                session =>
+                {
+                    CallbackEntries++;
+                    using OpaqueRenderOutput output = session.CreateOutput(session.OutputBounds);
+                    output.Canvas.Use(canvas => canvas.Clear(Colors.CornflowerBlue));
+                    throw failure;
+                })));
+        }
+    }
+}
