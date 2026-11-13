@@ -1,0 +1,79 @@
+﻿using Beutl.Composition;
+using Beutl.Graphics;
+using Beutl.Graphics.Effects;
+using Beutl.Graphics.Shapes;
+using Beutl.Media;
+using Beutl.UnitTests.Engine.Graphics.Backend;
+
+namespace Beutl.UnitTests.Engine.Graphics.Rendering.Golden;
+
+[NonParallelizable]
+[TestFixture]
+public sealed class CurvesFiniteOutputTests
+{
+    private static readonly PixelSize s_frame = new(128, 96);
+
+    [Test]
+    public void OutOfRangeMasterCurve_ProducesFiniteExtendedRangePixels()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            var curves = new Curves();
+            curves.MasterCurve.Value = new CurveMap(
+            [
+                new CurveControlPoint(-0.5f, -0.5f),
+                new CurveControlPoint(1.5f, 1.5f),
+            ]);
+
+            var shape = new RectShape();
+            shape.Width.Value = s_frame.Width;
+            shape.Height.Value = s_frame.Height;
+            shape.Fill.Value = new SolidColorBrush(Colors.Black);
+            shape.FilterEffect.Value = curves;
+
+            using Drawable.Resource resource = shape.ToResource(CompositionContext.Default);
+            using Bitmap actual = GoldenImageHarness.RenderAtScale(
+                resource,
+                s_frame,
+                2f,
+                clearColor: Colors.Transparent,
+                maxWorkingScale: 2f);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(
+                    ImageMetrics.FirstNonFinite(("out-of-range curves", actual)),
+                    Is.Null,
+                    "An extended-range curve must not turn a finite input into NaN or infinity.");
+                Assert.That(
+                    ImageMetrics.HasFiniteVisibleContent(actual, alphaThreshold: 0.01f),
+                    Is.True,
+                    "The curve render must retain visible content so the finiteness assertion is meaningful.");
+                Assert.That(
+                    HasExtendedRangeRgb(actual),
+                    Is.True,
+                    "The curve render must preserve finite RGB values outside [0, 1].");
+            });
+        });
+    }
+
+    private static bool HasExtendedRangeRgb(Bitmap bitmap)
+    {
+        for (int y = 0; y < bitmap.Height; y++)
+        {
+            ReadOnlySpan<ushort> row = bitmap.GetRow<ushort>(y);
+            for (int i = 0; i < row.Length; i += 4)
+            {
+                for (int channel = 0; channel < 3; channel++)
+                {
+                    float value = (float)BitConverter.UInt16BitsToHalf(row[i + channel]);
+                    if (float.IsFinite(value) && (value < 0f || value > 1f))
+                        return true;
+                }
+            }
+        }
+
+        return false;
+    }
+}
