@@ -1,0 +1,386 @@
+﻿using Beutl.Graphics;
+using Beutl.Graphics.Rendering;
+using Beutl.Graphics.Rendering.Cache;
+using Beutl.Graphics.Rendering.Requests;
+using Beutl.Media;
+using SkiaSharp;
+using static Beutl.UnitTests.Engine.Graphics.Rendering.Golden.ImageMetrics;
+using static Beutl.UnitTests.Engine.Graphics.Rendering.RenderGraphTestSupport;
+
+namespace Beutl.UnitTests.Engine.Graphics.Rendering.Planning;
+
+[TestFixture]
+public sealed class TargetScopeLoweringTests
+{
+    private static readonly Rect s_rootDomain = new(0, 0, 100, 60);
+
+    [Test]
+    public void RootSequence_ThreadsA_Clear_BThroughOneTargetTokenChain()
+    {
+        using var root = new ContainerRenderNode();
+        root.AddChild(new SourceNode(new Rect(0, 0, 20, 20), "root-a"));
+        root.AddChild(new ClearRenderNode(Colors.Transparent));
+        root.AddChild(new SourceNode(new Rect(40, 10, 20, 20), "root-b"));
+
+        using CompiledRenderRequest compiled = Compile(root, s_rootDomain);
+        TargetDependencyStep[] steps = compiled.TargetDependencies.Steps.ToArray();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(steps.Select(static step => step.Kind), Is.EqualTo(new[]
+            {
+                TargetDependencyKind.Composite,
+                TargetDependencyKind.Command,
+                TargetDependencyKind.Composite,
+            }));
+            Assert.That(steps.Select(static step => step.ScopeId).Distinct().Count(), Is.EqualTo(1));
+            Assert.That(steps[1].InputToken, Is.EqualTo(steps[0].OutputToken));
+            Assert.That(steps[2].InputToken, Is.EqualTo(steps[1].OutputToken));
+            Assert.That(compiled.Measurement.OutputBounds, Is.EqualTo(s_rootDomain));
+            Assert.That(compiled.Measurement.QueryBounds, Is.EqualTo(new Rect(0, 0, 60, 30)));
+        });
+    }
+
+    [Test]
+    public void FiniteLayer_ThreadsA_Clear_BLocallyThenCompositesExactlyOnce()
+    {
+        var domain = new Rect(10, 20, 50, 30);
+        using var root = new ContainerRenderNode();
+        var layer = new LayerRenderNode(domain);
+        layer.AddChild(new SourceNode(new Rect(12, 22, 5, 4), "layer-a"));
+        layer.AddChild(new ClearRenderNode(Colors.Transparent));
+        layer.AddChild(new SourceNode(new Rect(30, 35, 6, 7), "layer-b"));
+        root.AddChild(layer);
+
+        using CompiledRenderRequest compiled = Compile(root, targetDomain: null);
+        TargetScopePlan local = FindOwnedScope(compiled, RenderFragmentKind.Layer);
+        TargetDependencyStep[] localSteps = compiled.TargetDependencies.Steps
+            .Where(step => step.ScopeId == local.Id)
+            .ToArray();
+        TargetDependencyStep outer = compiled.TargetDependencies.Steps.Single(step =>
+            step.Kind == TargetDependencyKind.ScopeComposite);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(local.ResolvedDomain, Is.EqualTo(domain));
+            Assert.That(localSteps.Select(static step => step.Kind), Is.EqualTo(new[]
+            {
+                TargetDependencyKind.Composite,
+                TargetDependencyKind.Command,
+                TargetDependencyKind.Composite,
+            }));
+            Assert.That(localSteps[1].InputToken, Is.EqualTo(localSteps[0].OutputToken));
+            Assert.That(localSteps[2].InputToken, Is.EqualTo(localSteps[1].OutputToken));
+            Assert.That(outer.ScopeId, Is.Not.EqualTo(local.Id));
+            Assert.That(compiled.Measurement.OutputBounds, Is.EqualTo(domain));
+            Assert.That(compiled.Measurement.QueryBounds, Is.EqualTo(new Rect(12, 22, 24, 20)));
+        });
+    }
+
+    [Test]
+    public void FiniteLayerFanOutAcrossTargetDomains_ExecutesWithOneResolvedOwningScope()
+    {
+        var layerDomain = new Rect(0, 0, 24, 16);
+        var secondTargetDomain = new Rect(8, 4, 40, 24);
+        using var root = new LayerFanOutNode(layerDomain, secondTargetDomain);
+        using CompiledRenderRequest compiled = Compile(root, s_rootDomain);
+        int owningScopeCount = compiled.TargetDependencies.Scopes.Count(scope =>
+            scope.OwnerFragmentId is { } owner
+            && References(compiled.Graph)[owner].Kind == RenderFragmentKind.Layer);
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = s_rootDomain,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, new CpuRenderTargetFactory());
+
+        using RenderNodeRasterization raster = renderer.Rasterize();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(raster.Bitmap, Is.Not.Null);
+            Assert.That(owningScopeCount, Is.EqualTo(1));
+            Assert.That(root.SourceExecutionCount, Is.EqualTo(1));
+            Assert.That(AlphaAt(raster.Bitmap!, 4, 4), Is.GreaterThan(0.99f));
+        });
+    }
+
+    [Test]
+    public void TransformedFullTargetLayer_ResolvesAgainstMappedCurrentTargetDomain()
+    {
+        using var root = new ContainerRenderNode();
+        var transform = new TransformRenderNode(
+            Matrix.CreateTranslation(10, 0),
+            TransformOperator.Prepend);
+        var isolation = new LayerRenderNode(default);
+        isolation.AddChild(new ClearRenderNode(Colors.White));
+        transform.AddChild(isolation);
+        root.AddChild(transform);
+
+        using CompiledRenderRequest compiled = Compile(root, s_rootDomain);
+        TargetScopePlan transformed = FindOwnedScope(compiled, RenderFragmentKind.TargetScope);
+        TargetScopePlan isolated = FindOwnedScope(compiled, RenderFragmentKind.TargetLayerScope);
+        RenderFragmentReference transformedReference = References(compiled.Graph)[transformed.OwnerFragmentId!.Value];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(transformed.ResolvedDomain, Is.EqualTo(new Rect(-10, 0, 100, 60)));
+            Assert.That(isolated.ResolvedDomain, Is.EqualTo(new Rect(-10, 0, 100, 60)));
+            Assert.That(isolated.ParentId, Is.EqualTo(transformed.Id));
+            Assert.That(compiled.Measurement.OutputBounds, Is.EqualTo(s_rootDomain));
+            Assert.That(compiled.Measurement.QueryBounds, Is.EqualTo(Rect.Empty));
+            Assert.That(compiled.ExecutionTargetBounds, Is.EqualTo(s_rootDomain));
+            Assert.That(
+                compiled.Regions.GetFragmentRequirement(transformedReference).Resolve(s_rootDomain),
+                Is.EqualTo(s_rootDomain));
+        });
+
+        var factory = new CpuRenderTargetFactory();
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = s_rootDomain,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, factory);
+        using RenderNodeRasterization raster = renderer.Rasterize();
+        Bitmap bitmap = raster.Bitmap!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(raster.Bounds, Is.EqualTo(s_rootDomain));
+            Assert.That(bitmap, Is.Not.Null);
+            Assert.That(AlphaAt(bitmap, 0, 30), Is.GreaterThan(0.99f),
+                "The inverse-mapped local Full must include the root's left edge.");
+            Assert.That(AlphaAt(bitmap, 99, 30), Is.GreaterThan(0.99f),
+                "The local Full must still include the root's right edge.");
+        });
+    }
+
+    [Test]
+    public void ClippedTransformedFullTargetLayer_ResolvesAgainstTheClippedLocalDomain()
+    {
+        var clipDomain = new Rect(20, 0, 30, 60);
+        using var root = new RectClipRenderNode(clipDomain, ClipOperation.Intersect);
+        var transform = new TransformRenderNode(
+            Matrix.CreateTranslation(10, 0),
+            TransformOperator.Prepend);
+        var isolation = new LayerRenderNode(default);
+        isolation.AddChild(new ClearRenderNode(Colors.White));
+        transform.AddChild(isolation);
+        root.AddChild(transform);
+
+        using CompiledRenderRequest compiled = Compile(root, s_rootDomain);
+        IReadOnlyDictionary<RenderFragmentId, RenderFragmentReference> references = References(compiled.Graph);
+        TargetScopePlan[] mappedScopes = compiled.TargetDependencies.Scopes
+            .Where(scope => scope.OwnerFragmentId is { } owner
+                            && references[owner].Kind == RenderFragmentKind.TargetScope)
+            .ToArray();
+        TargetScopePlan clipped = mappedScopes.Single(scope =>
+            scope.ResolvedDomain == clipDomain);
+        TargetScopePlan transformed = mappedScopes.Single(scope =>
+            scope.ParentId == clipped.Id);
+        TargetScopePlan isolated = FindOwnedScope(compiled, RenderFragmentKind.TargetLayerScope);
+        RenderFragmentReference transformedReference = references[transformed.OwnerFragmentId!.Value];
+        var localDomain = new Rect(10, 0, 30, 60);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(transformed.ResolvedDomain, Is.EqualTo(localDomain));
+            Assert.That(isolated.ResolvedDomain, Is.EqualTo(localDomain));
+            Assert.That(isolated.ParentId, Is.EqualTo(transformed.Id));
+            Assert.That(compiled.Measurement.OutputBounds, Is.EqualTo(clipDomain));
+            Assert.That(compiled.Measurement.QueryBounds, Is.EqualTo(Rect.Empty));
+            Assert.That(compiled.ExecutionTargetBounds, Is.EqualTo(clipDomain));
+            Assert.That(
+                compiled.Regions.GetFragmentRequirement(transformedReference).Resolve(clipDomain),
+                Is.EqualTo(clipDomain));
+        });
+
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = s_rootDomain,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, new CpuRenderTargetFactory());
+        using RenderNodeRasterization raster = renderer.Rasterize();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(raster.Bounds, Is.EqualTo(clipDomain));
+            Assert.That(AlphaAt(raster.Bitmap!, 0, 30), Is.GreaterThan(0.99f));
+            Assert.That(AlphaAt(raster.Bitmap!, 29, 30), Is.GreaterThan(0.99f));
+        });
+    }
+
+    [Test]
+    public void TransformedRootReadback_MapsItsLocalAccessIntoTheRootExecutionTarget()
+    {
+        var localAccess = new Rect(5, 7, 20, 11);
+        using var root = new ContainerRenderNode();
+        root.AddChild(new OrderOnlyCommandNode());
+        var transform = new TransformRenderNode(
+            Matrix.CreateTranslation(10, 0),
+            TransformOperator.Prepend);
+        transform.AddChild(new ReadbackCommandNode(localAccess));
+        root.AddChild(transform);
+
+        using CompiledRenderRequest compiled = Compile(root, s_rootDomain);
+        RenderFragmentReference readback = References(compiled.Graph).Values.Single(reference =>
+            reference.Payload is TargetCommandRenderFragmentPayload payload
+            && payload.Description.Access == TargetAccess.Readback);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(compiled.SelectedOutputBounds, Is.EqualTo(new Rect(15, 7, 20, 11)));
+            Assert.That(
+                compiled.Regions.GetTargetAccessRequirement(readback).Resolve(s_rootDomain),
+                Is.EqualTo(localAccess));
+            Assert.That(
+                compiled.ExecutionTargetBounds,
+                Is.EqualTo(new Rect(15, 7, 20, 11)));
+        });
+    }
+
+    [Test]
+    public void FiniteReadbackRequirement_CrossesAnUnresolvedTargetScope()
+    {
+        var localAccess = new Rect(5, 7, 20, 11);
+        using var root = new ContainerRenderNode();
+        root.AddChild(new OrderOnlyCommandNode());
+        var transform = new TransformRenderNode(
+            Matrix.CreateTranslation(10, 0),
+            TransformOperator.Prepend);
+        transform.AddChild(new ReadbackCommandNode(localAccess));
+        root.AddChild(transform);
+
+        using CompiledRenderRequest compiled = Compile(root, targetDomain: null);
+
+        Assert.That(
+            compiled.ExecutionTargetBounds,
+            Is.EqualTo(new Rect(15, 7, 20, 11)));
+    }
+
+    [TestCase("opacity")]
+    [TestCase("blend")]
+    [TestCase("opacity-mask")]
+    public void TypedTargetStateScope_PreservesTargetOnlyFullWrite(string scopeKind)
+    {
+        using ContainerRenderNode root = scopeKind switch
+        {
+            "opacity" => new OpacityRenderNode(1),
+            "blend" => new BlendModeRenderNode(BlendMode.SrcOver),
+            "opacity-mask" => new OpacityMaskRenderNode(
+                Brushes.Resource.White,
+                s_rootDomain,
+                invert: false),
+            _ => throw new ArgumentOutOfRangeException(nameof(scopeKind)),
+        };
+        root.AddChild(new ClearRenderNode(Colors.White));
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = s_rootDomain,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, new CpuRenderTargetFactory());
+
+        using RenderNodeRasterization raster = renderer.Rasterize();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(raster.Bounds, Is.EqualTo(s_rootDomain));
+            Assert.That(AlphaAt(raster.Bitmap!, 0, 30), Is.GreaterThan(0.99f));
+            Assert.That(AlphaAt(raster.Bitmap!, 99, 30), Is.GreaterThan(0.99f));
+        });
+    }
+
+    [Test]
+    public void DestructiveBlend_LowersAsFullDomainTargetCommand()
+    {
+        var sourceBounds = new Rect(20, 10, 30, 20);
+        using var root = new BlendModeRenderNode(BlendMode.DstIn);
+        root.AddChild(new SourceNode(sourceBounds, "dst-in-source"));
+
+        using CompiledRenderRequest compiled = Compile(root, s_rootDomain);
+        RenderFragmentReference blend = References(compiled.Graph).Values.Single(reference =>
+            reference.Kind == RenderFragmentKind.Blend);
+        TargetDependencyStep step = compiled.TargetDependencies.Steps.Single(item =>
+            item.FragmentId == blend.Id);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(step.Kind, Is.EqualTo(TargetDependencyKind.Command));
+            Assert.That(compiled.Measurement.OutputBounds, Is.EqualTo(s_rootDomain));
+            Assert.That(compiled.Measurement.QueryBounds, Is.EqualTo(sourceBounds));
+            Assert.That(
+                compiled.Regions.GetTargetAccessRequirement(blend).Resolve(s_rootDomain),
+                Is.EqualTo(s_rootDomain));
+            Assert.That(
+                compiled.Regions.GetFragmentRequirement(blend).Resolve(s_rootDomain),
+                Is.EqualTo(s_rootDomain));
+        });
+    }
+
+    [Test]
+    public void NonDestructiveBlend_KeepsChildBoundsComposite()
+    {
+        var sourceBounds = new Rect(20, 10, 30, 20);
+        using var root = new BlendModeRenderNode(BlendMode.Multiply);
+        root.AddChild(new SourceNode(sourceBounds, "multiply-source"));
+
+        using CompiledRenderRequest compiled = Compile(root, s_rootDomain);
+        RenderFragmentReference blend = References(compiled.Graph).Values.Single(reference =>
+            reference.Kind == RenderFragmentKind.Blend);
+        TargetDependencyStep step = compiled.TargetDependencies.Steps.Single(item =>
+            item.FragmentId == blend.Id);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(step.Kind, Is.EqualTo(TargetDependencyKind.Composite));
+            Assert.That(compiled.Measurement.OutputBounds, Is.EqualTo(sourceBounds));
+            Assert.That(compiled.Measurement.QueryBounds, Is.EqualTo(sourceBounds));
+            Assert.That(compiled.Regions.GetTargetAccessRequirement(blend).IsEmpty, Is.True);
+        });
+    }
+
+    [TestCaseSource(nameof(AllBlendModes))]
+    public void BlendMode_FullTargetRegionClassificationMatchesTransparentSourceSemantics(
+        BlendMode blendMode)
+    {
+        bool transparentSourceChangesDestination = TransparentSourceChangesDestination(blendMode);
+
+        Assert.That(
+            BlendModeRenderNode.RequiresFullTargetRegion(blendMode),
+            Is.EqualTo(transparentSourceChangesDestination));
+    }
+
+    private static IEnumerable<BlendMode> AllBlendModes()
+        => Enum.GetValues<BlendMode>();
+
+    private static bool TransparentSourceChangesDestination(BlendMode blendMode)
+    {
+        var destination = new SKColor(53, 107, 181, 199);
+        using var bitmap = new SKBitmap(
+            new SKImageInfo(1, 1, SKColorType.Rgba8888, SKAlphaType.Premul));
+        using var canvas = new SKCanvas(bitmap);
+        canvas.Clear(destination);
+        SKColor before = bitmap.GetPixel(0, 0);
+        using var paint = new SKPaint
+        {
+            Color = SKColors.Transparent,
+            BlendMode = (SKBlendMode)blendMode,
+        };
+
+        canvas.DrawRect(SKRect.Create(1, 1), paint);
+
+        return bitmap.GetPixel(0, 0) != before;
+    }
+
+    [Test]
+    public void RootFullTargetLayer_ReplaysAndCompositesItsLocalTarget()
+    {
+        using var root = new EmptyTargetLayerNode(TargetRegion.Full);
+        root.AddChild(new FullCommandNode(Colors.White));
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = s_rootDomain,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
