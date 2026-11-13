@@ -1,0 +1,345 @@
+﻿using Beutl.Configuration;
+using Beutl.Graphics;
+using Beutl.Graphics.Rendering;
+using Beutl.Logging;
+using Beutl.Media;
+using Beutl.Media.Decoding;
+using Beutl.Media.Html;
+using Beutl.Media.Pixel;
+using Beutl.Media.Source;
+using Beutl.ProjectSystem;
+using Beutl.UnitTests.Engine.Graphics.Backend;
+using Beutl.UnitTests.TestInfrastructure;
+using Microsoft.Extensions.Logging;
+
+namespace Beutl.UnitTests.Engine.Html;
+
+/// <summary>
+/// The clip as the scene draws it, with a browser that is a fake: where its pixels land, what stays transparent, and what
+/// the clip does when the page fails.
+/// </summary>
+[TestFixture]
+public sealed class HtmlClipRenderTests
+{
+    private const int FrameWidth = 64;
+    private const int FrameHeight = 48;
+    private const double ElementStart = 2;
+
+    private string _folder = null!;
+
+    [SetUp]
+    public void SetUp()
+    {
+        _folder = Path.Combine(Path.GetTempPath(), "beutl-html-render-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_folder);
+        File.WriteAllText(Path.Combine(_folder, "index.html"), "<html></html>");
+    }
+
+    [TearDown]
+    public void TearDown() => Directory.Delete(_folder, recursive: true);
+
+    [Test]
+    public void The_page_is_drawn_at_the_time_of_the_element()
+    {
+        var provider = new FakeHtmlPageProvider { Duration = 5 };
+        HtmlClip clip = CreateClip();
+
+        WithRenderer(clip, provider, renderer =>
+        {
+            using Bitmap atStart = RenderFrame(renderer, 0);
+            using Bitmap later = RenderFrame(renderer, 0.5);
+            using Bitmap last = RenderFrame(renderer, 1);
+
+            using (Assert.EnterMultipleScope())
+            {
+                AssertNear(Pixel(atStart, 8, 24), Color.FromRgb(FakeHtmlPageProvider.RedAt(0), 40, 0));
+                AssertNear(Pixel(later, 8, 24), Color.FromRgb(FakeHtmlPageProvider.RedAt(0.5), 40, 0));
+                AssertNear(Pixel(last, 8, 24), Color.FromRgb(FakeHtmlPageProvider.RedAt(1), 40, 0));
+                Assert.That(provider.Renders.Select(r => r.Seconds), Is.EqualTo(new[] { 0.0, 0.5, 1.0 }).Within(1e-9));
+            }
+        });
+    }
+
+    [Test]
+    public void A_page_that_is_as_it_was_is_drawn_once_and_shows_the_same_picture_for_the_frames_that_follow()
+    {
+        var provider = new FakeHtmlPageProvider { Duration = 5, SupportsReuse = true, AsItWas = static (_, _) => true };
+        HtmlClip clip = CreateClip();
+
+        WithRenderer(clip, provider, renderer =>
+        {
+            using Bitmap first = RenderFrame(renderer, 0.5);
+            using Bitmap second = RenderFrame(renderer, 0.5 + (1 / 30.0));
+            using Bitmap third = RenderFrame(renderer, 1);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(provider.RenderCount, Is.EqualTo(1));
+                // The page was at 0.5 when it drew the frame, and it is that frame that is shown.
+                AssertNear(Pixel(first, 8, 24), Color.FromRgb(FakeHtmlPageProvider.RedAt(0.5), 40, 0));
+                AssertNear(Pixel(second, 8, 24), Color.FromRgb(FakeHtmlPageProvider.RedAt(0.5), 40, 0));
+                AssertNear(Pixel(third, 8, 24), Color.FromRgb(FakeHtmlPageProvider.RedAt(0.5), 40, 0));
+            }
+        });
+    }
+
+    [Test]
+    public void A_page_that_moves_is_drawn_for_every_frame_whatever_it_is_asked()
+    {
+        // The page says it is as it was only where it is the same time; every frame is another time.
+        var provider = new FakeHtmlPageProvider { Duration = 5, SupportsReuse = true, AsItWas = static (drawn, now) => drawn == now };
+        HtmlClip clip = CreateClip();
+
+        WithRenderer(clip, provider, renderer =>
+        {
+            using Bitmap first = RenderFrame(renderer, 0.5);
+            using Bitmap second = RenderFrame(renderer, 0.5 + (1 / 30.0));
+            using Bitmap third = RenderFrame(renderer, 1);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(provider.RenderCount, Is.EqualTo(3));
+                AssertNear(Pixel(first, 8, 24), Color.FromRgb(FakeHtmlPageProvider.RedAt(0.5), 40, 0));
+                AssertNear(Pixel(second, 8, 24), Color.FromRgb(FakeHtmlPageProvider.RedAt(0.5 + (1 / 30.0)), 40, 0));
+                AssertNear(Pixel(third, 8, 24), Color.FromRgb(FakeHtmlPageProvider.RedAt(1), 40, 0));
+            }
+        });
+    }
+
+    [Test]
+    public void What_the_page_leaves_empty_stays_transparent()
+    {
+        var provider = new FakeHtmlPageProvider();
+        HtmlClip clip = CreateClip();
+
+        WithRenderer(clip, provider, renderer =>
+        {
+            using Bitmap frame = RenderFrame(renderer, 0.5);
+
+            using (Assert.EnterMultipleScope())
+            {
+                // The picture is resampled with a filter that carries a little of an edge to the pixel beside it.
+                Assert.That(Pixel(frame, 29, 0).A, Is.EqualTo(255));
+                Assert.That(Pixel(frame, 34, 0).A, Is.Zero);
+                Assert.That(Pixel(frame, 63, 47).A, Is.Zero);
+                Assert.That(Pixel(frame, 56, 24), Is.EqualTo(Color.FromArgb(0, 0, 0, 0)));
+            }
+        });
+    }
+
+    [Test]
+    public void The_page_is_laid_out_at_the_scene_size_unless_the_clip_has_a_size_of_its_own()
+    {
+        var provider = new FakeHtmlPageProvider();
+        HtmlClip clip = CreateClip();
+
+        WithRenderer(clip, provider, renderer =>
+        {
+            RenderFrame(renderer, 0).Dispose();
+            clip.Width.Value = 32;
+            clip.Height.Value = 16;
+            RenderFrame(renderer, 0).Dispose();
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(provider.Opened, Has.Count.EqualTo(2));
+                Assert.That((provider.Opened[0].Width, provider.Opened[0].Height), Is.EqualTo((FrameWidth, FrameHeight)));
+                Assert.That((provider.Opened[1].Width, provider.Opened[1].Height), Is.EqualTo((32, 16)));
+                Assert.That(provider.Opened[0].EntryFile, Is.EqualTo("index.html"));
+                Assert.That(provider.Opened[0].Folder, Is.EqualTo(_folder));
+            }
+        });
+    }
+
+    [Test]
+    public void A_larger_output_asks_the_page_for_more_pixels_per_pixel_of_the_page()
+    {
+        var provider = new FakeHtmlPageProvider();
+        HtmlClip clip = CreateClip();
+
+        WithRenderer(clip, provider, renderer =>
+        {
+            using Bitmap frame = RenderFrame(renderer, 0.5);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(provider.Opened[0].DeviceScaleFactor, Is.EqualTo(2f));
+                Assert.That((provider.Opened[0].Width, provider.Opened[0].Height), Is.EqualTo((FrameWidth, FrameHeight)));
+                Assert.That(frame.Width, Is.EqualTo(FrameWidth * 2));
+                AssertNear(Pixel(frame, 16, 48), Color.FromRgb(FakeHtmlPageProvider.RedAt(0.5), 40, 0));
+                Assert.That(Pixel(frame, 100, 48).A, Is.Zero);
+            }
+        }, renderScale: 2f);
+    }
+
+    [Test]
+    public void A_page_that_fails_leaves_the_frame_empty_and_the_next_frame_is_drawn_again()
+    {
+        int attempts = 0;
+        var provider = new FakeHtmlPageProvider
+        {
+            RenderFailure = (_, _) => ++attempts == 2 ? new HtmlPageException("The renderer stopped.") : null,
+        };
+        HtmlClip clip = CreateClip();
+
+        WithRenderer(clip, provider, renderer =>
+        {
+            using Bitmap good = RenderFrame(renderer, 0.5);
+            string? beforeFailure = clip.RenderError;
+            using Bitmap failed = RenderFrame(renderer, 1);
+            string? afterFailure = clip.RenderError;
+            using Bitmap recovered = RenderFrame(renderer, 1.5);
+
+            using (Assert.EnterMultipleScope())
+            {
+                AssertNear(Pixel(good, 8, 24), Color.FromRgb(FakeHtmlPageProvider.RedAt(0.5), 40, 0));
+                Assert.That(beforeFailure, Is.Null);
+                Assert.That(Pixel(failed, 8, 24).A, Is.Zero, "A frame that could not be drawn is empty.");
+                Assert.That(afterFailure, Is.EqualTo("The renderer stopped."));
+                AssertNear(Pixel(recovered, 8, 24), Color.FromRgb(FakeHtmlPageProvider.RedAt(1.5), 40, 0));
+                Assert.That(clip.RenderError, Is.Null, "A clip that draws again no longer reports the failure.");
+                Assert.That(provider.Opened, Has.Count.EqualTo(2), "The page was opened again after the failure.");
+            }
+        });
+    }
+
+    [Test]
+    public void Without_a_browser_the_clip_draws_nothing_and_says_why()
+    {
+        HtmlClip clip = CreateClip();
+
+        WithRenderer(clip, provider: null, renderer =>
+        {
+            using Bitmap frame = RenderFrame(renderer, 0.5);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(Pixel(frame, 8, 24).A, Is.Zero);
+                Assert.That(clip.RenderError, Does.Contain("no browser"));
+            }
+        });
+    }
+
+    // The error log is read for failures, and every new install finds the browser being downloaded when its first HTML clip is drawn:
+    // that is told as information, once, and only a browser that cannot be had, or a page that failed, is an error.
+    [TestCase(HtmlPageFailure.RendererInstalling, LogLevel.Information, TestName = "A_browser_that_is_being_downloaded_is_logged_once_as_information_and_not_as_an_error")]
+    [TestCase(HtmlPageFailure.RendererMissing, LogLevel.Error, TestName = "A_browser_that_cannot_be_had_is_logged_once_as_an_error")]
+    [TestCase(HtmlPageFailure.Failed, LogLevel.Error, TestName = "A_page_that_failed_is_logged_once_as_an_error")]
+    [TestCase(HtmlPageFailure.PageMissing, LogLevel.Error, TestName = "A_page_that_is_missing_is_logged_once_as_an_error")]
+    public void A_page_that_is_not_drawn_is_logged_once_at_the_level_of_its_kind(HtmlPageFailure kind, LogLevel expected)
+    {
+        // Every test of the process logs to the same category, so the line is found by its reason.
+        string reason = $"Not drawn, {kind}, {Guid.NewGuid():N}.";
+        using var logs = new CapturingLoggerProvider(category => category == typeof(HtmlClip).FullName);
+        Log.LoggerFactory.AddProvider(logs);
+        var provider = new FakeHtmlPageProvider { OpenFailure = _ => new HtmlPageException(reason, kind) };
+        HtmlClip clip = CreateClip();
+
+        WithRenderer(clip, provider, renderer =>
+        {
+            // The clip asks again on every frame, and says the reason once.
+            RenderFrame(renderer, 0.5).Dispose();
+            RenderFrame(renderer, 1).Dispose();
+            RenderFrame(renderer, 1.5).Dispose();
+        });
+
+        (LogLevel Level, string Message)[] told = [.. logs.Records.Where(record => record.Message.Contains(reason, StringComparison.Ordinal))];
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(told, Has.Length.EqualTo(1), "The reason is logged once, however many frames ask.");
+            Assert.That(told.Select(record => record.Level), Is.EqualTo(new[] { expected }));
+            Assert.That(clip.RenderError, Is.EqualTo(reason), "Whatever the level, the clip says why it draws nothing.");
+        }
+    }
+
+    [Test]
+    public void A_page_that_is_not_there_draws_nothing_and_says_why()
+    {
+        var provider = new FakeHtmlPageProvider();
+        HtmlClip clip = CreateClip();
+        File.Delete(Path.Combine(_folder, "index.html"));
+
+        WithRenderer(clip, provider, renderer =>
+        {
+            using Bitmap frame = RenderFrame(renderer, 0.5);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(Pixel(frame, 8, 24).A, Is.Zero);
+                Assert.That(clip.RenderError, Does.Contain("not there"));
+                Assert.That(provider.Opened, Is.Empty);
+            }
+        });
+    }
+
+    [Test]
+    public void Clips_of_one_page_at_one_size_share_the_open_page()
+    {
+        var provider = new FakeHtmlPageProvider();
+        HtmlClip first = CreateClip();
+        HtmlClip second = CreateClip();
+
+        WithRenderer(first, provider, renderer =>
+        {
+            RenderFrame(renderer, 0.5).Dispose();
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(provider.Opened, Has.Count.EqualTo(1));
+                Assert.That(provider.RenderCount, Is.EqualTo(1), "The second clip is at the same frame, which is kept.");
+            }
+        }, extra: second);
+    }
+
+    [Test]
+    public void A_variable_that_changes_is_handed_to_the_page_with_its_frame()
+    {
+        var provider = new FakeHtmlPageProvider { Duration = 5 };
+        HtmlClip clip = CreateClip();
+        var size = new HtmlNumberVariable { Name = { Value = "size" }, Value = { Value = 1f } };
+        clip.Variables.Add(size);
+
+        WithRenderer(clip, provider, renderer =>
+        {
+            RenderFrame(renderer, 0.5).Dispose();
+            size.Value.Value = 2f;
+            RenderFrame(renderer, 0.5).Dispose();
+
+            Assert.That(provider.Renders.Select(r => r.Variables), Is.EqualTo(new[] { "{\"size\":1}", "{\"size\":2}" }));
+        });
+    }
+
+    // A page can take its length from a variable (#5805). The original length of a clip is the length that its page gave for the values that
+    // the clip was last drawn with: the page says it again each time that new values load it.
+    [Test]
+    public void The_original_length_of_a_clip_is_the_length_of_its_page_for_the_values_it_was_last_drawn_with()
+    {
+        var provider = new FakeHtmlPageProvider { DurationOf = static variables => variables == "{\"seconds\":3}" ? 3 : 8 };
+        HtmlClip clip = CreateClip();
+        var seconds = new HtmlNumberVariable { Name = { Value = "seconds" }, Value = { Value = 3f } };
+        clip.Variables.Add(seconds);
+        var decoders = new DecoderRegistry(new ExtensionConfig()) { HtmlPages = provider };
+
+        WithRenderer(clip, provider, renderer =>
+        {
+            RenderFrame(renderer, 0.5).Dispose();
+            double drawn = OriginalSeconds(clip, decoders);
+            seconds.Value.Value = 8f;
+            // It has not been drawn with the new value yet: its page was 3 seconds for the value that it was drawn with.
+            double beforeDrawing = OriginalSeconds(clip, decoders);
+            RenderFrame(renderer, 0.5).Dispose();
+            double changed = OriginalSeconds(clip, decoders);
+            seconds.Value.Value = 3f;
+            RenderFrame(renderer, 0.5).Dispose();
+            double back = OriginalSeconds(clip, decoders);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(drawn, Is.EqualTo(3).Within(1e-6));
+                Assert.That(beforeDrawing, Is.EqualTo(3).Within(1e-6));
+                Assert.That(changed, Is.EqualTo(8).Within(1e-6));
+                Assert.That(back, Is.EqualTo(3).Within(1e-6));
+            }
+        });
+    }
+
