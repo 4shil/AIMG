@@ -1,0 +1,315 @@
+﻿using System.Numerics;
+using Beutl.Graphics;
+using Beutl.Graphics.Effects;
+using Beutl.Graphics.Rendering;
+using Beutl.Graphics.Rendering.Requests;
+using Beutl.Graphics.Shaders;
+
+namespace Beutl.UnitTests.Engine.Graphics.Rendering.Planning;
+
+[TestFixture]
+public sealed class RegionAnalyzerTests
+{
+    [Test]
+    public void Analyze_MapsShiftedRequestBackwardThroughForwardGrowth()
+    {
+        var graph = new FragmentGraph();
+        RenderFragmentReference source = graph.Source(
+            new Rect(10, 10, 100, 100),
+            EffectiveScale.At(2));
+        RenderBoundsContract grow = RenderBoundsContract.Create(
+            static input => input.Inflate(new Thickness(5)),
+            static requested => requested.Inflate(new Thickness(5)));
+        RenderFragmentReference output = graph.Map(source, grow);
+        var options = Options(requestedRegion: new Rect(0, 0, 20, 20));
+
+        RegionAnalysis result = new RegionAnalyzer().Analyze(options, [output]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Measurement.OutputBounds, Is.EqualTo(new Rect(5, 5, 110, 110)));
+            Assert.That(result.FinalCommitBounds, Is.EqualTo(new Rect(5, 5, 15, 15)));
+            Assert.That(result.GetFragmentRequirement(output),
+                Is.EqualTo(RequiredRegion.Region(new Rect(5, 5, 15, 15))));
+            Assert.That(result.GetFragmentRequirement(source),
+                Is.EqualTo(RequiredRegion.Region(new Rect(10, 10, 15, 15))));
+            Assert.That(result.Metadata[source.Id!.Value].EffectiveScale, Is.EqualTo(EffectiveScale.At(2)));
+            Assert.That(result.Metadata[output.Id!.Value].EffectiveScale, Is.EqualTo(EffectiveScale.At(2)));
+        });
+    }
+
+    [Test]
+    public void Analyze_NullRequestSelectsCompleteForwardShrinkWithoutPromotingItToFullFallback()
+    {
+        var graph = new FragmentGraph();
+        RenderFragmentReference source = graph.Source(
+            new Rect(0, 0, 100, 100),
+            EffectiveScale.At(3));
+        RenderBoundsContract shrink = RenderBoundsContract.Create(
+            static input => input.Deflate(new Thickness(10)),
+            static requested => requested.Inflate(new Thickness(10)));
+        RenderFragmentReference output = graph.Map(source, shrink);
+
+        RegionAnalysis result = new RegionAnalyzer().Analyze(Options(), [output]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Measurement.OutputBounds, Is.EqualTo(new Rect(10, 10, 80, 80)));
+            Assert.That(result.FinalCommitBounds, Is.EqualTo(result.Measurement.OutputBounds));
+            Assert.That(result.GetFragmentRequirement(source),
+                Is.EqualTo(RequiredRegion.Region(new Rect(0, 0, 100, 100))));
+            Assert.That(result.GetFragmentRequirement(source), Is.Not.EqualTo(RequiredRegion.Full));
+            Assert.That(result.Metadata[output.Id!.Value].EffectiveScale, Is.EqualTo(EffectiveScale.At(3)));
+        });
+    }
+
+    [Test]
+    public void Analyze_ClipsOutsideAndShiftedEmptyCommitBoundsToTheRootOutputExtent()
+    {
+        var graph = new FragmentGraph();
+        RenderFragmentReference source = graph.Source(new Rect(10, 20, 30, 40));
+        var analyzer = new RegionAnalyzer();
+
+        RegionAnalysis outside = analyzer.Analyze(
+            Options(requestedRegion: new Rect(100, 200, 7, 9)),
+            [source]);
+        RegionAnalysis empty = analyzer.Analyze(
+            Options(requestedRegion: new Rect(70, 80, 0, 10)),
+            [source]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(outside.FinalCommitBounds, Is.EqualTo(Rect.Empty));
+            Assert.That(outside.GetFragmentRequirement(source), Is.EqualTo(RequiredRegion.Empty));
+            Assert.That(empty.FinalCommitBounds, Is.EqualTo(new Rect(70, 80, 0, 10)));
+            Assert.That(empty.GetFragmentRequirement(source), Is.EqualTo(RequiredRegion.Empty));
+        });
+    }
+
+    [Test]
+    public void Analyze_UsesExplicitFullForConservativeFullInputFallback()
+    {
+        var graph = new FragmentGraph();
+        RenderFragmentReference source = graph.Source(new Rect(0, 0, 100, 80));
+        RenderFragmentReference identity = graph.Map(source, RenderBoundsContract.Identity);
+        RenderFragmentReference output = graph.Map(identity, RenderBoundsContract.FullInput);
+
+        RegionAnalysis result = new RegionAnalyzer().Analyze(
+            Options(requestedRegion: new Rect(30, 20, 10, 10)),
+            [output]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.GetFragmentRequirement(output),
+                Is.EqualTo(RequiredRegion.Region(new Rect(30, 20, 10, 10))));
+            Assert.That(result.GetFragmentRequirement(identity), Is.EqualTo(RequiredRegion.Full));
+            Assert.That(result.GetFragmentRequirement(source), Is.EqualTo(RequiredRegion.Full));
+        });
+    }
+
+    [Test]
+    public void Analyze_UnionsFanOutRequirementsBeforeVisitingSharedProducer()
+    {
+        var graph = new FragmentGraph();
+        RenderFragmentReference source = graph.Source(new Rect(0, 0, 100, 20));
+        RenderBoundsContract leftBounds = RenderBoundsContract.Create(
+            static _ => new Rect(0, 0, 40, 20),
+            static requested => requested);
+        RenderBoundsContract rightBounds = RenderBoundsContract.Create(
+            static _ => new Rect(60, 0, 40, 20),
+            static requested => requested);
+        RenderFragmentReference left = graph.Map(source, leftBounds);
+        RenderFragmentReference right = graph.Map(source, rightBounds);
+
+        RegionAnalysis result = new RegionAnalyzer().Analyze(
+            Options(requestedRegion: new Rect(10, 0, 80, 20)),
+            [left, right]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.GetFragmentRequirement(left),
+                Is.EqualTo(RequiredRegion.Region(new Rect(10, 0, 30, 20))));
+            Assert.That(result.GetFragmentRequirement(right),
+                Is.EqualTo(RequiredRegion.Region(new Rect(60, 0, 30, 20))));
+            Assert.That(result.GetFragmentRequirement(source),
+                Is.EqualTo(RequiredRegion.Region(new Rect(10, 0, 80, 20))));
+        });
+    }
+
+    [Test]
+    public void Analyze_ExpandsTargetReadApronWithoutChangingDeclaredDensity()
+    {
+        var graph = new FragmentGraph();
+        Rect domain = new(0, 0, 100, 100);
+        RenderFragmentReference capture = graph.Capture(domain, EffectiveScale.At(2));
+        RenderBoundsContract blur = RenderBoundsContract.Create(
+            static input => input.Inflate(new Thickness(10)),
+            static requested => requested.Inflate(new Thickness(10)));
+        RenderFragmentReference output = graph.Map(capture, blur, contributes: true);
+
+        RegionAnalysis result = new RegionAnalyzer().Analyze(
+            Options(targetDomain: domain, requestedRegion: new Rect(40, 40, 10, 10)),
+            [output]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.GetFragmentRequirement(capture),
+                Is.EqualTo(RequiredRegion.Region(new Rect(30, 30, 30, 30))));
+            Assert.That(result.GetTargetAccessRequirement(capture),
+                Is.EqualTo(RequiredRegion.Region(new Rect(30, 30, 30, 30))));
+            Assert.That(result.Metadata[capture.Id!.Value].EffectiveScale, Is.EqualTo(EffectiveScale.At(2)));
+            Assert.That(result.Metadata[output.Id!.Value].EffectiveScale, Is.EqualTo(EffectiveScale.At(2)));
+        });
+    }
+
+    [Test]
+    public void Analyze_RejectsInvalidForwardAndBackwardMappings()
+    {
+        var forwardGraph = new FragmentGraph();
+        RenderFragmentReference forwardSource = forwardGraph.Source(new Rect(0, 0, 10, 10));
+        RenderBoundsContract invalidForward = RenderBoundsContract.Create(
+            static _ => new Rect(float.NaN, 0, 10, 10),
+            static requested => requested);
+        RenderFragmentReference invalidForwardOutput = forwardGraph.Map(
+            forwardSource,
+            invalidForward,
+            recordedBounds: new Rect(0, 0, 10, 10));
+
+        var backwardGraph = new FragmentGraph();
+        RenderFragmentReference backwardSource = backwardGraph.Source(new Rect(0, 0, 10, 10));
+        RenderBoundsContract invalidBackward = RenderBoundsContract.Create(
+            static input => input,
+            static _ => new Rect(0, 0, -1, 10));
+        RenderFragmentReference invalidBackwardOutput = backwardGraph.Map(backwardSource, invalidBackward);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                () => new RegionAnalyzer().Analyze(Options(), [invalidForwardOutput]),
+                Throws.TypeOf<InvalidOperationException>());
+            Assert.That(
+                () => new RegionAnalyzer().Analyze(
+                    Options(requestedRegion: new Rect(0, 0, 5, 5)),
+                    [invalidBackwardOutput]),
+                Throws.TypeOf<InvalidOperationException>());
+        });
+    }
+
+    [Test]
+    public void Analyze_RejectsNonDeterministicConcreteForwardMapping()
+    {
+        var graph = new FragmentGraph();
+        RenderFragmentReference source = graph.Source(new Rect(0, 0, 10, 10));
+        int calls = 0;
+        RenderBoundsContract nonDeterministic = RenderBoundsContract.Create(
+            input => calls++ == 0 ? input : input.Translate(new Point(0.25f, 0)),
+            static requested => requested);
+        RenderFragmentReference output = graph.Map(source, nonDeterministic);
+
+        InvalidOperationException? failure = Assert.Throws<InvalidOperationException>(
+            () => new RegionAnalyzer().Analyze(Options(), [output]));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                failure!.Message,
+                Does.Contain("changed between recording and graph-wide metadata resolution"));
+            Assert.That(calls, Is.EqualTo(2));
+        });
+    }
+
+    [Test]
+    public void Analyze_RejectsNonDeterministicSymbolicForwardMapping()
+    {
+        var graph = new FragmentGraph();
+        var placeholder = new Rect(0, 0, 10, 10);
+        RenderFragmentReference source = graph.Source(
+            placeholder,
+            requirement: RenderFragmentBoundsRequirement.OwningTargetDomain);
+        var inset = new DriftingInset();
+        RenderBoundsContract nonDeterministic = RenderBoundsContract.Create(
+            inset,
+            static (state, input) => input.Inflate(state.Next),
+            static (_, requested) => requested);
+        RenderFragmentReference output = graph.Map(source, nonDeterministic);
+
+        InvalidOperationException? failure = Assert.Throws<InvalidOperationException>(
+            () => new RegionAnalyzer().Analyze(Options(new Rect(0, 0, 200, 200)), [output]));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(output.RecordedBounds, Is.EqualTo(placeholder),
+                "Recording must have mapped the placeholder before the inset moved.");
+            Assert.That(
+                failure!.Message,
+                Does.Contain("A forward bounds mapping changed between recording and graph-wide metadata resolution"));
+            // Recording, resolving over the owning domain, and replaying at the recorded point. The last two
+            // read the same moved inset, so comparing them to each other would have accepted this mapping.
+            Assert.That(inset.Reads, Is.EqualTo(3));
+        });
+    }
+
+    [Test]
+    public void Analyze_RejectsNonDeterministicSymbolicSupplyContract()
+    {
+        var graph = new FragmentGraph();
+        RenderFragmentReference source = graph.Source(
+            new Rect(0, 0, 10, 10),
+            requirement: RenderFragmentBoundsRequirement.OwningTargetDomain);
+        var supply = new DriftingSupply();
+        RenderFragmentReference output = graph.Map(
+            source,
+            RenderBoundsContract.Identity,
+            scale: RenderScaleContract.MapInputSupplyPreservingDemand(
+                supply,
+                static (state, input) => state.Map(input)));
+
+        InvalidOperationException? failure = Assert.Throws<InvalidOperationException>(
+            () => new RegionAnalyzer().Analyze(Options(new Rect(0, 0, 200, 200)), [output]));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(output.RecordedEffectiveScale, Is.EqualTo(EffectiveScale.At(1)));
+            Assert.That(
+                failure!.Message,
+                Does.Contain("A supply-density contract changed between recording and graph-wide metadata resolution"));
+            // Recording, resolving over the moved input supply, and replaying at the recorded point.
+            Assert.That(supply.Reads, Is.EqualTo(3));
+        });
+    }
+
+    [Test]
+    public void Analyze_AcceptsDeterministicSymbolicMappingsOverAnInputThatMoved()
+    {
+        var graph = new FragmentGraph();
+        RenderFragmentReference source = graph.Source(
+            new Rect(0, 0, 10, 10),
+            requirement: RenderFragmentBoundsRequirement.OwningTargetDomain);
+        RenderBoundsContract grow = RenderBoundsContract.Create(
+            static input => input.Inflate(new Thickness(4)),
+            static requested => requested.Inflate(new Thickness(4)));
+        RenderFragmentReference output = graph.Map(
+            source,
+            grow,
+            scale: RenderScaleContract.MapInputSupplyPreservingDemand(HalveSupply));
+        var domain = new Rect(0, 0, 200, 200);
+
+        RegionAnalysis result = new RegionAnalyzer().Analyze(Options(domain), [output]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Metadata[source.Id!.Value].Bounds, Is.EqualTo(domain),
+                "The symbolic input must resolve away from its recorded placeholder.");
+            Assert.That(result.Metadata[output.Id!.Value].Bounds, Is.EqualTo(domain.Inflate(new Thickness(4))));
+            Assert.That(result.Metadata[output.Id!.Value].EffectiveScale, Is.EqualTo(EffectiveScale.At(0.5f)));
+        });
+    }
+
+    private static EffectiveScale HalveSupply(EffectiveScale input)
+        => input.IsUnbounded ? EffectiveScale.Unbounded : EffectiveScale.At(input.Value / 2);
+
+    private sealed class DriftingInset
+    {
+        private int _reads;
+
+        public int Reads => _reads;
