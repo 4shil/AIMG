@@ -1,0 +1,364 @@
+﻿using Beutl.Composition;
+using Beutl.Graphics;
+using Beutl.Graphics.Rendering;
+using Beutl.Graphics.Rendering.Cache;
+using Beutl.Media;
+
+namespace Beutl.UnitTests.Engine.Graphics.Rendering.Cache;
+
+public class RenderNodeCacheHelperTest
+{
+    [Test]
+    public void DefaultPolicy_IsDisabledAndCacheRequiresExplicitOptIn()
+    {
+        Assert.Multiple(() =>
+        {
+            Assert.That(RenderCacheOptions.Default.IsEnabled, Is.False);
+            Assert.That(RenderCacheOptions.Default, Is.SameAs(RenderCacheOptions.Disabled));
+            Assert.That(RenderCacheOptions.Enabled.IsEnabled, Is.True);
+        });
+    }
+
+    [Test]
+    public void Lifecycle_FollowsReferencedChildNodesForInvalidation()
+    {
+        using var child = new ContainerRenderNode();
+        using var root = new ReferencesChildRenderNode(child);
+        RenderNodeCache.PublishAtomically(
+        [
+            RenderCacheTestSupport.CreatePublication(root.Cache, RenderTarget.CreateNull(1, 1), new Rect(0, 0, 1, 1)),
+            RenderCacheTestSupport.CreatePublication(child.Cache, RenderTarget.CreateNull(1, 1), new Rect(0, 0, 1, 1)),
+        ]);
+        child.MarkChanged();
+
+        RenderNodeCacheLifecycle.Create(root);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(root.Cache.IsCached, Is.False);
+            Assert.That(child.Cache.IsCached, Is.False);
+        });
+    }
+
+    [Test]
+    public void Lifecycle_WithoutSuccessfulCompletion_DoesNotClearDirtyFlags()
+    {
+        using var root = new ContainerRenderNode();
+        root.MarkChanged();
+
+        _ = RenderNodeCacheLifecycle.Create(root);
+
+        Assert.That(root.HasChanges, Is.True);
+    }
+
+    [Test]
+    public void ClearAllCaches_ReleasesTheCacheOfEveryNodeTheEntryOwns()
+    {
+        var drawable = new OwnedCacheProbeDrawable();
+        using var resource = (Drawable.Resource)drawable.ToResource(CompositionContext.Default);
+        var frame = new CompositionFrame(
+            [resource],
+            new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(1)),
+            new PixelSize(100, 100),
+            null);
+
+        RenderThread.Dispatcher.Invoke(() =>
+        {
+            using Renderer renderer = RendererTestSupport.CreateCpuRenderer(100, 100);
+            renderer.CacheOptions = RenderCacheOptions.Enabled;
+            for (int i = 0; i <= RenderNodeCache.StableRequestCount + 1; i++)
+                renderer.Render(frame);
+            Assert.That(drawable.Leaf.Cache.IsCached, Is.True);
+
+            renderer.ClearAllCaches();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(drawable.Leaf.IsDisposed, Is.True);
+                Assert.That(drawable.Leaf.Cache.IsCached, Is.False);
+            });
+        });
+    }
+
+    [Test]
+    public void DirectFrameRequests_WarmAutomaticallyAndPublishEligibleCacheCandidates()
+    {
+        using var containerNode = new ContainerRenderNode();
+        var childNode = new EllipseRenderNode(new Rect(0, 0, 100, 100), Brushes.Resource.White, null);
+        containerNode.AddChild(childNode);
+        containerNode.MarkChanged();
+        using var renderer = CreateFrameRenderer(containerNode);
+
+        RenderRequests(renderer, RenderNodeCache.StableRequestCount + 2);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(containerNode.HasChanges, Is.False);
+            Assert.That(containerNode.Cache.IsCached, Is.True);
+            Assert.That(childNode.Cache.IsCached, Is.True);
+        });
+    }
+
+    [Test]
+    public void FrameRequest_ShouldNotPublishWhenCachePolicyIsDisabled()
+    {
+        using var containerNode = new ContainerRenderNode();
+        var childNode = new EllipseRenderNode(new Rect(0, 0, 100, 100), Brushes.Resource.White, null);
+        containerNode.AddChild(childNode);
+        containerNode.MarkChanged();
+        using var renderer = CreateFrameRenderer(containerNode, useRenderCache: false);
+
+        RenderRequests(renderer, RenderNodeCache.StableRequestCount + 2);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(containerNode.Cache.IsCached, Is.False);
+            Assert.That(childNode.Cache.IsCached, Is.False);
+        });
+    }
+
+    [Test]
+    public void DirectFrameRequest_DoesNotCaptureBeforeAutomaticWarmupCompletes()
+    {
+        using var containerNode = new ContainerRenderNode();
+        var childNode = new EllipseRenderNode(new Rect(0, 0, 100, 100), Brushes.Resource.White, null);
+        containerNode.AddChild(childNode);
+        containerNode.SettleConstruction();
+        using var renderer = CreateFrameRenderer(containerNode);
+
+        RenderRequests(renderer, RenderNodeCache.StableRequestCount);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(containerNode.Cache.IsCached, Is.False);
+            Assert.That(childNode.Cache.IsCached, Is.False);
+        });
+
+        RenderRequests(renderer, 1);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(containerNode.Cache.IsCached, Is.True);
+            Assert.That(childNode.Cache.IsCached, Is.True);
+        });
+    }
+
+    [Test]
+    public void DirectFrameRequest_WhenRecordingFails_RetainsDirtyFlag()
+    {
+        using var node = new ThrowingRenderNode();
+        node.MarkChanged();
+        using var renderer = CreateFrameRenderer(node);
+
+        Assert.That(
+            () => renderer.Rasterize(),
+            Throws.TypeOf<InvalidOperationException>().With.Message.EqualTo("recording failed"));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(node.HasChanges, Is.True);
+            Assert.That(node.Cache.CanCapture, Is.False);
+        });
+        node.Cache.AssertWarmupRestarted();
+    }
+
+    [Test]
+    public void DirectFrameRequest_CallStateChangesReuseWarmCacheUntilHasChangesIsSet()
+    {
+        using var node = new StatefulCallNode(Colors.Red);
+        using var renderer = CreateFrameRenderer(node);
+
+        RenderRequests(renderer, RenderNodeCache.StableRequestCount + 1);
+        int warmedExecutionCount = node.ExecutionCount;
+
+        Assert.That(node.Cache.IsCached, Is.True);
+
+        node.SetCallState(Colors.Blue, reportChanges: false);
+        using (renderer.Rasterize())
+        {
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(node.ExecutionCount, Is.EqualTo(warmedExecutionCount),
+                "Call state alone must not replace a warmed output cache entry.");
+            Assert.That(node.Cache.IsCached, Is.True);
+        });
+
+        node.SetCallState(Colors.Green, reportChanges: true);
+        using (renderer.Rasterize())
+        {
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(node.ExecutionCount, Is.EqualTo(warmedExecutionCount + 1),
+                "HasChanges must evict the warm output and execute the newly recorded Call state.");
+            Assert.That(node.HasChanges, Is.False,
+                "The successful request, not the state setter, consumes the invalidation signal.");
+            Assert.That(node.Cache.IsCached, Is.False);
+            Assert.That(node.Cache.CanCapture, Is.False);
+        });
+        node.Cache.AssertWarmupRestarted();
+    }
+
+    [Test]
+    public void DirectFrameRequests_DirtyParentAndChangingSiblingEachFrame_WarmAndReuseStableChildCache()
+    {
+        using var parent = new ContainerRenderNode();
+        using var stable = new StatefulCallNode(Colors.Red);
+        using var changing = new StatefulCallNode(Colors.Blue);
+        parent.AddChild(stable);
+        parent.AddChild(changing);
+        using var renderer = CreateFrameRenderer(parent);
+
+        for (int frame = 0; frame <= RenderNodeCache.StableRequestCount; frame++)
+        {
+            parent.MarkChanged();
+            changing.SetCallState(
+                frame % 2 == 0 ? Colors.Blue : Colors.Green,
+                reportChanges: true);
+            using RenderNodeRasterization rasterization = renderer.Rasterize();
+        }
+
+        int stableExecutionCount = stable.ExecutionCount;
+        int changingExecutionCount = changing.ExecutionCount;
+        Assert.Multiple(() =>
+        {
+            Assert.That(parent.Cache.CanCapture, Is.False, "the dirty parent restarts warm-up each frame");
+            Assert.That(parent.Cache.IsCached, Is.False);
+            Assert.That(changing.Cache.CanCapture, Is.False, "the changing child restarts warm-up each frame");
+            Assert.That(changing.Cache.IsCached, Is.False);
+            Assert.That(stable.Cache.CanCapture, Is.True, "the unchanged child reaches cache admission");
+            Assert.That(stable.Cache.IsCached, Is.True, "the unchanged child publishes a reusable output");
+        });
+
+        parent.MarkChanged();
+        changing.SetCallState(Colors.Purple, reportChanges: true);
+        using (renderer.Rasterize())
+        {
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(parent.Cache.CanCapture, Is.False);
+            Assert.That(changing.Cache.CanCapture, Is.False);
+            Assert.That(changing.ExecutionCount, Is.EqualTo(changingExecutionCount + 1));
+            Assert.That(stable.Cache.CanCapture, Is.True);
+            Assert.That(stable.Cache.IsCached, Is.True);
+            Assert.That(stable.ExecutionCount, Is.EqualTo(stableExecutionCount),
+                "the stable child output is reused while its parent and sibling change.");
+        });
+    }
+
+    [TestCase(10_404, true)]
+    [TestCase(10_403, false)]
+    public void FrameRequest_ShouldApplyConfiguredCacheRulesToPhysicalCapture(int maxPixels, bool expectedCached)
+    {
+        using var containerNode = new ContainerRenderNode();
+        var childNode = new EllipseRenderNode(new Rect(0, 0, 100, 100), Brushes.Resource.White, null);
+        containerNode.AddChild(childNode);
+        containerNode.MarkChanged();
+        using var renderer = CreateFrameRenderer(
+            containerNode,
+            cacheRules: new RenderCacheRules(maxPixels, 1));
+
+        RenderRequests(renderer, RenderNodeCache.StableRequestCount + 2);
+
+        Assert.That(containerNode.Cache.IsCached, Is.EqualTo(expectedCached));
+    }
+
+    private static RenderNodeRenderer CreateFrameRenderer(
+        RenderNode node,
+        bool useRenderCache = true,
+        RenderCacheRules? cacheRules = null)
+        => new(node, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = new Rect(0, 0, 100, 100),
+            CacheOptions = new RenderCacheOptions(
+                useRenderCache,
+                cacheRules ?? RenderCacheRules.Default),
+            Purpose = RenderRequestPurpose.Frame,
+        }, new CpuRenderTargetFactory());
+
+    private static void RenderRequests(RenderNodeRenderer renderer, int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            using RenderNodeRasterization rasterization = renderer.Rasterize();
+        }
+    }
+
+    private sealed class ThrowingRenderNode : RenderNode
+    {
+        public override void Process(RenderNodeContext context)
+            => throw new InvalidOperationException("recording failed");
+    }
+
+    private sealed class StatefulCallNode(Color color) : RenderNode
+    {
+        private static readonly Rect s_bounds = new(0, 0, 100, 100);
+        private static readonly RenderResourceSlot<ExecutionProbe> s_probeSlot = new();
+        private readonly ExecutionProbe _probe = new();
+        private Color _color = color;
+
+        public int ExecutionCount => _probe.Count;
+
+        public void SetCallState(Color color, bool reportChanges)
+        {
+            _color = color;
+            if (reportChanges)
+                MarkChanged();
+        }
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderResource<ExecutionProbe> probe = context.Borrow(_probe);
+            context.Publish(context.OpaqueSource(OpaqueRenderDescription.Create(
+                _color,
+                static (session, state) => session.UseResource(s_probeSlot, probe =>
+                {
+                    probe.Record();
+                    using OpaqueRenderOutput output = session.CreateOutput(s_bounds);
+                    output.Canvas.Use(canvas => canvas.Clear(state));
+                    session.Publish(output);
+                }),
+                OpaqueRenderBoundsContract.Source(s_bounds),
+                RenderHitTestContract.OutputBounds,
+                RenderValueCardinality.Single,
+                RenderScaleContract.Vector,
+                resources: [s_probeSlot.Bind(probe)])));
+        }
+    }
+}
+
+// Top-level partial because EngineObjectResourceGenerator does not support nested types.
+internal sealed partial class OwnedCacheProbeDrawable : Drawable
+{
+    private readonly ContainerRenderNode _group = new();
+
+    public OwnedCacheProbeDrawable()
+    {
+        _group.AddChild(Leaf);
+    }
+
+    // Two levels below the entry's node, so only a release that follows ownership reaches its cache.
+    public EllipseRenderNode Leaf { get; } = new(new Rect(0, 0, 100, 100), Brushes.Resource.White, null);
+
+    private void RenderContent(GraphicsContext2D context)
+    {
+        context.DrawNode(_group);
+    }
+
+    public new partial class Resource
+    {
+        protected override void RenderCore(GraphicsContext2D context) => RequireOriginal().RenderContent(context);
+
+        protected override Size MeasureCore(Size availableSize) => new(100, 100);
+
+        protected override void OnDraw(GraphicsContext2D context)
+        {
+        }
+    }
+}
