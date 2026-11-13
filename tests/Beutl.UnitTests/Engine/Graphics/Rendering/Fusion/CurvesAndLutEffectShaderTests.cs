@@ -1,0 +1,480 @@
+﻿using System.Numerics;
+using System.Text;
+using Beutl.Composition;
+using Beutl.Graphics;
+using Beutl.Graphics.Effects;
+using Beutl.Graphics.Rendering;
+using Beutl.Graphics.Shaders;
+using Beutl.Media;
+using Beutl.Media.Source;
+using SkiaSharp;
+
+namespace Beutl.UnitTests.Engine.Graphics.Rendering.Fusion;
+
+[TestFixture]
+[NonParallelizable]
+public sealed class CurvesAndLutEffectShaderTests
+{
+    private static readonly Rect s_bounds = new(0, 0, 16, 12);
+
+    [TestCase(CubeFileDimension.OneDimension, 3)]
+    [TestCase(CubeFileDimension.ThreeDimension, 2)]
+    [TestCase(CubeFileDimension.ThreeDimension, 3)]
+    [TestCase(CubeFileDimension.ThreeDimension, 5)]
+    public void IdentityLut_PreservesIntermediateValuesAndEndpointsInLinearTarget(CubeFileDimension dimension, int size)
+    {
+        var cube = new StringBuilder($"LUT_{(dimension == CubeFileDimension.OneDimension ? "1D" : "3D")}_SIZE {size}\n");
+        int length = dimension == CubeFileDimension.OneDimension ? size : size * size * size;
+        for (int index = 0; index < length; index++)
+        {
+            Vector3 value = dimension == CubeFileDimension.OneDimension
+                ? new Vector3(index / (float)(size - 1))
+                : new Vector3(
+                    index % size / (float)(size - 1),
+                    index / size % size / (float)(size - 1),
+                    index / (size * size) / (float)(size - 1));
+            cube.AppendLine(FormattableString.Invariant($"{value.X} {value.Y} {value.Z}"));
+        }
+
+        var source = new CubeSource();
+        source.ReadFrom(new Uri("data:text/plain;base64," + Convert.ToBase64String(Encoding.ASCII.GetBytes(cube.ToString()))));
+        var effect = new LutEffect { Source = { Value = source } };
+        Color[] colors =
+        [
+            new(255, 128, 64, 192),
+            new(255, 128, 128, 128),
+            new(255, 254, 254, 254),
+            new(128, 128, 64, 192),
+            new(255, 0, 0, 0),
+            new(255, 255, 0, 0),
+            new(255, 0, 255, 0),
+            new(255, 0, 0, 255),
+            new(255, 255, 255, 0),
+            new(255, 255, 0, 255),
+            new(255, 0, 255, 255),
+            new(255, 255, 255, 255),
+        ];
+        foreach (Color color in colors)
+        {
+            using Brush.Resource fill = new SolidColorBrush(color).ToResource(CompositionContext.Default);
+            SKColor control = Render(new LutEffect(), fill: fill);
+            SKColor actual = Render(effect, fill: fill);
+            Assert.Multiple(() =>
+            {
+                Assert.That(actual.Red, Is.EqualTo(control.Red).Within(2), $"input={color}, red");
+                Assert.That(actual.Green, Is.EqualTo(control.Green).Within(2), $"input={color}, green");
+                Assert.That(actual.Blue, Is.EqualTo(control.Blue).Within(2), $"input={color}, blue");
+                Assert.That(actual.Alpha, Is.EqualTo(control.Alpha).Within(1), $"input={color}, alpha");
+            });
+        }
+    }
+
+    [Test]
+    public void Curves_RecordsTypedResourcesAndFusesUnderEveryCapabilityProfile()
+    {
+        var effect = new Curves();
+        CurveMap masterCurve = effect.MasterCurve.Value;
+        using FilterEffect.Resource resource = effect.ToResource(CompositionContext.Default);
+        var context = new FilterEffectContext(s_bounds);
+        RenderResource[] tokens = [];
+
+        try
+        {
+            context.ApplyTransactional(resource);
+
+            FEItem_Shader item = AssertTypedShader(context);
+            ShaderDescription description = item.Description;
+            tokens = description.Resources.Select(static binding => binding.Resource).ToArray();
+            SkslMergedProgram portableProgram = SkslSnippetMerger.MergeAndSplit(
+                [description],
+                SkslBackendBudgetResolver.Portable).Single();
+            SkslMergedProgram vulkanProgram = SkslSnippetMerger.MergeAndSplit(
+                [description],
+                SkslBackendBudgetResolver.Resolve(GRBackend.Vulkan)).Single();
+            SkslMergedProgram metalProgram = SkslSnippetMerger.MergeAndSplit(
+                [description],
+                SkslBackendBudgetResolver.Resolve(GRBackend.Metal)).Single();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(description.Resources, Has.Count.EqualTo(9));
+                Assert.That(
+                    description.Resources.Select(static binding => binding.CoordinateSpace),
+                    Is.All.EqualTo(ShaderResourceCoordinateSpace.Value));
+                Assert.That(portableProgram.StageCount, Is.EqualTo(1));
+                Assert.That(portableProgram.SamplerCount, Is.EqualTo(10));
+                Assert.That(portableProgram.RequiresStandaloneExecution, Is.False);
+                Assert.That(portableProgram.OverflowReasons, Is.Empty);
+                Assert.That(vulkanProgram.RequiresStandaloneExecution, Is.False);
+                Assert.That(metalProgram.RequiresStandaloneExecution, Is.False);
+            });
+        }
+        finally
+        {
+            context.Dispose();
+        }
+
+        Assert.That(
+            tokens.Select(static token => token.RegistrationState),
+            Is.All.EqualTo(RenderResourceRegistrationState.Released));
+        using SKShader rebound = masterCurve.ToShader();
+        Assert.That(rebound.Handle, Is.Not.EqualTo(IntPtr.Zero));
+    }
+
+    [Test]
+    public void A_curve_shows_the_same_on_every_frame_from_one_lookup_image()
+    {
+        var curve = new CurveMap([new CurveControlPoint(0, 1), new CurveControlPoint(1, 0)]);
+        var effect = new Curves { MasterCurve = { Value = curve } };
+
+        SKColor first = Render(effect);
+        SKImage image = curve.LookupImage;
+        SKColor second = Render(effect);
+
+        Assert.That(curve.LookupImage, Is.SameAs(image));
+        Assert.That(second, Is.EqualTo(first));
+    }
+
+    [TestCase(CubeFileDimension.OneDimension)]
+    [TestCase(CubeFileDimension.ThreeDimension)]
+    public void LutEffect_RecordsTypedResourceAndPreservesBorrowedLifetime(
+        CubeFileDimension dimension)
+    {
+        CubeSource source = CreateRedToCyanLutSource(dimension);
+        var effect = new LutEffect
+        {
+            Source = { Value = source },
+        };
+        using FilterEffect.Resource resource = effect.ToResource(CompositionContext.Default);
+        var lutResource = (LutEffect.Resource)resource;
+        CubeSource.Resource capturedSource = lutResource.Source!;
+        CubeFile cube = capturedSource.Cube!;
+        var context = new FilterEffectContext(s_bounds);
+        RenderResource? token = null;
+
+        try
+        {
+            context.ApplyTransactional(resource);
+
+            FEItem_Shader item = AssertTypedShader(context);
+            ShaderDescription description = item.Description;
+            ShaderResourceBinding binding = description.Resources.Single();
+            token = binding.Resource;
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(description.Uniforms.Select(static uniform => uniform.Name),
+                    Is.EqualTo(new[] { "lutSize", "lutWidth", "domainMin", "domainMax", "strength" }));
+                Assert.That(binding.Name, Is.EqualTo("lut"));
+                Assert.That(binding.CoordinateSpace, Is.EqualTo(ShaderResourceCoordinateSpace.Value));
+                Assert.That(lutResource.Strength, Is.EqualTo(100f));
+                Assert.That(lutResource.IsEnabled, Is.True);
+                Assert.That(cube.Dimention, Is.EqualTo(dimension));
+                if (dimension == CubeFileDimension.OneDimension)
+                    Assert.That(cube.Data[0], Is.Not.EqualTo(cube.Data[1]));
+            });
+        }
+        finally
+        {
+            context.Dispose();
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(token, Is.Not.Null);
+            Assert.That(token!.RegistrationState, Is.EqualTo(RenderResourceRegistrationState.Released));
+            Assert.That(capturedSource.Cube, Is.SameAs(cube));
+            Assert.That(cube.Data, Is.Not.Empty);
+        });
+    }
+
+    [TestCase(CubeFileDimension.OneDimension)]
+    [TestCase(CubeFileDimension.ThreeDimension)]
+    public void LutEffect_ReusesParsedSource(CubeFileDimension dimension)
+    {
+        SkslSource first = RecordLutSource(dimension);
+        SkslSource second = RecordLutSource(dimension);
+
+        Assert.That(second, Is.SameAs(first));
+    }
+
+    [Test]
+    public void Curves_PortableShaderExecutionPreservesOutput()
+    {
+        var effect = new Curves
+        {
+            MasterCurve =
+            {
+                Value = new CurveMap(
+                    [new CurveControlPoint(0, 1), new CurveControlPoint(1, 0)]),
+            },
+        };
+
+        SKColor color = Render(effect, expectedShaderStages: 1);
+
+        AssertCyan(color);
+    }
+
+    [TestCase(CubeFileDimension.OneDimension)]
+    [TestCase(CubeFileDimension.ThreeDimension)]
+    public void LutEffect_CurrentPixelExecutionPreservesOutput(CubeFileDimension dimension)
+    {
+        var effect = new LutEffect
+        {
+            Source = { Value = CreateRedToCyanLutSource(dimension) },
+        };
+
+        SKColor color = Render(effect, expectedShaderStages: 1);
+
+        AssertCyan(color);
+    }
+
+    [TestCase(CubeFileDimension.OneDimension)]
+    [TestCase(CubeFileDimension.ThreeDimension)]
+    public void LutEffect_KeepsTheSnapshotItTookOfACubeFile(CubeFileDimension dimension)
+    {
+        var effect = new LutEffect
+        {
+            Source = { Value = CreateRedToCyanLutSource(dimension) },
+        };
+        using var effectResource = (LutEffect.Resource)effect.ToResource(CompositionContext.Default);
+        CubeFile cube = effectResource.Source!.Cube!;
+        using var firstContext = new FilterEffectContext(s_bounds);
+        firstContext.ApplyTransactional(effectResource);
+
+        for (int i = 0; i < cube.Data.Length; i++)
+        {
+            cube.Data[i] = Vector3.One - cube.Data[i];
+        }
+
+        using var secondContext = new FilterEffectContext(s_bounds);
+        secondContext.ApplyTransactional(effectResource);
+
+        SKColor first = ExecuteRecordedLut(firstContext);
+        SKColor second = ExecuteRecordedLut(secondContext);
+
+        // The file is snapshotted once, so writing its data in place reaches neither recording.
+        AssertCyan(first);
+        AssertCyan(second);
+    }
+
+    [TestCaseSource(nameof(ResourceBackedEffects))]
+    public void ResourceBackedCurrentPixelEffects_DirectCompatibilityExecution_CommitsAndReleasesResources(
+        Func<FilterEffect> factory)
+    {
+        FilterEffect effect = factory();
+        using FilterEffect.Resource resource = effect.ToResource(CompositionContext.Default);
+        using RenderTarget backing = new CpuRenderTarget(1, 1);
+        backing.Value.Canvas.Clear(SKColors.Red);
+        backing.Value.Canvas.Flush();
+        using var targets = new EffectTargets
+        {
+            new EffectTarget(
+                backing,
+                new Rect(0, 0, 1, 1),
+                EffectiveScale.At(1),
+                new PixelRect(0, 0, 1, 1)),
+        };
+        var context = new FilterEffectContext(new Rect(0, 0, 1, 1));
+        RenderResource[] tokens = [];
+        try
+        {
+            context.ApplyTransactional(resource);
+            tokens = ((FEItem_Shader)context.GetOrderedItems().Single())
+                .Description.Resources.Select(static binding => binding.Resource).ToArray();
+            Assert.That(
+                tokens.Select(static token => token.RegistrationState),
+                Is.All.EqualTo(RenderResourceRegistrationState.Pending));
+
+            using var builder = new SKImageFilterBuilder();
+            using var executor = new FilterEffectExecutor(
+                targets,
+                builder,
+                RenderIntent.Preview,
+                RenderRequestPurpose.Auxiliary,
+                drawableBrushMaterializer: null,
+                outputScale: 1,
+                workingScale: 1,
+                maxWorkingScale: 1);
+            executor.Apply(context);
+            Assert.That(
+                tokens.Select(static token => token.RegistrationState),
+                Is.All.EqualTo(RenderResourceRegistrationState.Committed));
+            executor.Flush(false);
+
+            using Bitmap bitmap = targets.Single().RenderTarget!.Snapshot();
+            AssertCyan(bitmap.SKBitmap.GetPixel(0, 0));
+        }
+        finally
+        {
+            context.Dispose();
+        }
+
+        Assert.That(
+            tokens.Select(static token => token.RegistrationState),
+            Is.All.EqualTo(RenderResourceRegistrationState.Released));
+    }
+
+    private static IEnumerable<TestCaseData> ResourceBackedEffects()
+    {
+        yield return new TestCaseData(
+                (Func<FilterEffect>)(() => new Curves
+                {
+                    MasterCurve =
+                    {
+                        Value = new CurveMap(
+                            [new CurveControlPoint(0, 1), new CurveControlPoint(1, 0)]),
+                    },
+                }))
+            .SetName("Curves_DirectCompatibilityResourceLifecycle");
+        yield return new TestCaseData(
+                (Func<FilterEffect>)(() => new LutEffect
+                {
+                    Source =
+                    {
+                        Value = CreateRedToCyanLutSource(CubeFileDimension.OneDimension),
+                    },
+                }))
+            .SetName("LutEffect1D_DirectCompatibilityResourceLifecycle");
+        yield return new TestCaseData(
+                (Func<FilterEffect>)(() => new LutEffect
+                {
+                    Source =
+                    {
+                        Value = CreateRedToCyanLutSource(CubeFileDimension.ThreeDimension),
+                    },
+                }))
+            .SetName("LutEffect3D_DirectCompatibilityResourceLifecycle");
+    }
+
+    private static FEItem_Shader AssertTypedShader(FilterEffectContext context)
+    {
+        IFEItem item = context.GetOrderedItems().Single();
+        Assert.That(item, Is.TypeOf<FEItem_Shader>());
+        var shader = (FEItem_Shader)item;
+        Assert.That(shader.Description.Kind, Is.EqualTo(ShaderDescriptionKind.CurrentPixel));
+        return shader;
+    }
+
+    private static SkslSource RecordLutSource(CubeFileDimension dimension)
+    {
+        var effect = new LutEffect
+        {
+            Source = { Value = CreateRedToCyanLutSource(dimension) },
+        };
+        using FilterEffect.Resource resource = effect.ToResource(CompositionContext.Default);
+        using var context = new FilterEffectContext(s_bounds);
+
+        context.ApplyTransactional(resource);
+
+        return AssertTypedShader(context).Description.Source;
+    }
+
+    private static SKColor ExecuteRecordedLut(FilterEffectContext context)
+    {
+        using RenderTarget backing = new CpuRenderTarget((int)s_bounds.Width, (int)s_bounds.Height);
+        backing.Value.Canvas.Clear(SKColors.Red);
+        backing.Value.Canvas.Flush();
+        using var targets = new EffectTargets
+        {
+            new EffectTarget(
+                backing,
+                s_bounds,
+                EffectiveScale.At(1),
+                PixelRect.FromRect(s_bounds, 1)),
+        };
+        using var builder = new SKImageFilterBuilder();
+        using var executor = new FilterEffectExecutor(
+            targets,
+            builder,
+            RenderIntent.Preview,
+            RenderRequestPurpose.Auxiliary,
+            drawableBrushMaterializer: null,
+            outputScale: 1,
+            workingScale: 1,
+            maxWorkingScale: 1);
+
+        executor.Apply(context);
+        executor.Flush(false);
+
+        using Bitmap bitmap = targets.Single().RenderTarget!.Snapshot();
+        return bitmap.SKBitmap.GetPixel(bitmap.Width / 2, bitmap.Height / 2);
+    }
+
+    private static SKColor Render(FilterEffect effect, int? expectedShaderStages = null, Brush.Resource? fill = null)
+    {
+        using var root = new FilterEffectRenderNode(
+            effect.ToResource(CompositionContext.Default));
+        root.AddChild(new RectangleRenderNode(
+            s_bounds,
+            fill ?? Brushes.Resource.Red,
+            null));
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = s_bounds,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, new CpuRenderTargetFactory());
+        using RenderNodeRasterization rasterization = renderer.Rasterize();
+        if (expectedShaderStages is int expected)
+        {
+            Assert.That(renderer.LastExecutionStatistics.ShaderStageExecutions, Is.EqualTo(expected));
+        }
+        return ReadCenterPixel(rasterization);
+    }
+
+    private static SKColor ReadCenterPixel(RenderNodeRasterization rasterization)
+    {
+        Bitmap? bitmap = rasterization.Bitmap;
+        Assert.That(bitmap, Is.Not.Null);
+        return bitmap!.SKBitmap.GetPixel(bitmap.Width / 2, bitmap.Height / 2);
+    }
+
+    private static void AssertCyan(SKColor color)
+    {
+        Assert.Multiple(() =>
+        {
+            Assert.That(color.Red, Is.LessThan(16));
+            Assert.That(color.Green, Is.GreaterThan(239));
+            Assert.That(color.Blue, Is.GreaterThan(239));
+            Assert.That(color.Alpha, Is.GreaterThan(239));
+        });
+    }
+
+    private static CubeSource CreateRedToCyanLutSource(CubeFileDimension dimension)
+    {
+        string cubeText = dimension switch
+        {
+            CubeFileDimension.OneDimension =>
+                """
+                TITLE "invert-1d"
+                LUT_1D_SIZE 2
+                DOMAIN_MIN 0 0 0
+                DOMAIN_MAX 1 1 1
+                1 1 1
+                0 0 0
+                """,
+            CubeFileDimension.ThreeDimension =>
+                """
+                TITLE "invert-3d"
+                LUT_3D_SIZE 2
+                DOMAIN_MIN 0 0 0
+                DOMAIN_MAX 1 1 1
+                1 1 1
+                0 1 1
+                1 0 1
+                0 0 1
+                1 1 0
+                0 1 0
+                1 0 0
+                0 0 0
+                """,
+            _ => throw new ArgumentOutOfRangeException(nameof(dimension)),
+        };
+        var source = new CubeSource();
+        source.ReadFrom(new Uri(
+            "data:text/plain;base64,"
+            + Convert.ToBase64String(Encoding.ASCII.GetBytes(cubeText + "\n"))));
+        return source;
+    }
+}
