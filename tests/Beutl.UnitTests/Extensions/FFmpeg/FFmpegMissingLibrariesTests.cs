@@ -1,0 +1,188 @@
+﻿using System.Reactive.Linq;
+using System.Reflection;
+using Avalonia;
+using Avalonia.Headless;
+using Beutl.Editor.Services;
+using Beutl.Extensibility;
+using Beutl.Extensions.FFmpeg;
+using Beutl.Extensions.FFmpeg.Encoding;
+using Beutl.Extensions.FFmpeg.PropertyEditors;
+using Beutl.FFmpegIpc;
+using Beutl.Logging;
+using Beutl.RuntimeComponents;
+using Beutl.Services;
+using Beutl.UnitTests.TestInfrastructure;
+using Microsoft.Extensions.Logging;
+using Moq;
+using AudioFormat = Beutl.Extensions.FFmpeg.Encoding.FFmpegAudioEncoderSettings.AudioFormat;
+
+namespace Beutl.UnitTests.Extensions.FFmpeg;
+
+[TestFixture]
+[NonParallelizable]
+public sealed class FFmpegMissingLibrariesTests
+{
+    private const BindingFlags InstanceFlags = BindingFlags.Instance | BindingFlags.NonPublic;
+    private readonly CapturingLoggerProvider _logs =
+        new(category => category.StartsWith("Beutl.Extensions.FFmpeg", StringComparison.Ordinal));
+    private HeadlessUnitTestSession _session = null!;
+
+    [OneTimeSetUp]
+    public void Initialize()
+    {
+        if (!Log.IsLoggerFactoryConfigured)
+            Log.LoggerFactory = LoggerFactory.Create(builder => builder.SetMinimumLevel(LogLevel.Trace));
+        Log.LoggerFactory.AddProvider(_logs);
+        _session = HeadlessUnitTestSession.StartNew(typeof(Application));
+    }
+
+    [SetUp]
+    public void SetUp()
+    {
+        FFmpegWorkerCodecCache.Invalidate();
+        FFmpegLibraryState.MarkInstalled();
+        _logs.Entries.Clear();
+    }
+
+    [TearDown]
+    public void TearDown()
+    {
+        FFmpegWorkerCodecCache.Invalidate();
+        FFmpegLibraryState.MarkInstalled();
+    }
+
+    [OneTimeTearDown]
+    public void Cleanup()
+    {
+        _session.Dispose();
+        _logs.Dispose();
+    }
+
+    [TestCase("audio", true)]
+    [TestCase("audio", false)]
+    [TestCase("pixel", true)]
+    [TestCase("pixel", false)]
+    [TestCase("sample-rate", true)]
+    [TestCase("sample-rate", false)]
+    public async Task EditorRefresh_PreservesFallbackAndLogsOnlyUnexpectedFailures(string editorKind, bool missing)
+    {
+        Exception failure = missing
+            ? new FFmpegLibrariesNotFoundException("FFmpeg is not installed.")
+            : new InvalidOperationException("Worker query failed.");
+
+        await _session.Dispatch(async () =>
+        {
+            switch (editorKind)
+            {
+                case "audio":
+                    var audioProperty = CreateProperty(AudioFormat.Fltp);
+                    using (var editor = new AudioFormatEditorViewModel(audioProperty.Object, PropertyEditorExtension.Instance))
+                    {
+                        await FailRefreshAsync(editor, FFmpegOptionsCaches.AudioFormats, failure);
+                        Assert.That(GetField<AudioFormat[]>(editor, "_currentFormats"),
+                            Is.EqualTo(new[] { AudioFormat.Default }.Concat(AudioFormatOptions.All())));
+                        audioProperty.Verify(property => property.SetValue(It.IsAny<AudioFormat>()), Times.Never);
+                    }
+                    break;
+                case "pixel":
+                    var pixelProperty = CreateProperty(FFPixelFormat.YUV420P);
+                    using (var editor = new PixelFormatEditorViewModel(pixelProperty.Object, PropertyEditorExtension.Instance))
+                    {
+                        await FailRefreshAsync(editor, FFmpegOptionsCaches.PixelFormats, failure);
+                        Assert.That(GetField<int[]>(editor, "_currentFormats"), Is.EqualTo(new[] { FFPixelFormat.None }));
+                        pixelProperty.Verify(property => property.SetValue(It.IsAny<int>()), Times.Never);
+                    }
+                    break;
+                default:
+                    var rateProperty = CreateProperty(48000);
+                    using (var editor = new SampleRateEditorViewModel(rateProperty.Object, PropertyEditorExtension.Instance))
+                    {
+                        await FailRefreshAsync(editor, FFmpegOptionsCaches.SampleRates, failure);
+                        Assert.That(GetField<string[]>(editor, "_currentSuggestions"), Is.Empty);
+                        rateProperty.Verify(property => property.SetValue(It.IsAny<int>()), Times.Never);
+                    }
+                    break;
+            }
+
+            return 0;
+        }, CancellationToken.None);
+
+        if (missing)
+            Assert.That(_logs.Entries, Is.Empty, "An expected installation state must not be logged.");
+        else
+            Assert.That(_logs.Entries.ToArray(), Is.EqualTo(new[] { (LogLevel.Warning, failure) }));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void CodecChoices_WhenLibrariesMissing_ReturnDefaultWithoutLogging(bool audio)
+    {
+        if (FFmpegWorkerProcess.DecodingInstance.IsRunning)
+            Assert.Ignore("A shared decoder is already running; the missing-library path cannot be exercised.");
+
+        FFmpegLibraryState.MarkMissing();
+
+        IReadOnlyList<object> codecs = audio
+            ? FFmpegWorkerCodecCache.GetAudioCodecs()
+            : FFmpegWorkerCodecCache.GetVideoCodecs();
+
+        Assert.That(codecs, Is.EqualTo(new object[] { CodecRecord.Default }));
+        Assert.That(FFmpegLibraryState.IsLibrariesMissing, Is.True);
+        Assert.That(_logs.Entries, Is.Empty);
+    }
+
+    [Test]
+    public void The_extension_has_its_component_installed_and_reports_missing_libraries_until_it_is_unloaded()
+    {
+        string home = Directory.CreateTempSubdirectory("beutl-ffmpeg-extension-").FullName;
+        using var notifications = new NotificationCapture();
+        using var components = new RuntimeComponentManager(home, () => throw new AssertionException("Nothing is to be downloaded."));
+        using var services = new EditorServiceRegistry().Add<INotificationService>(() => notifications).Add(() => components);
+        var context = new ExtensionContext(services);
+        var extension = new FFmpegComponentExtension();
+        try
+        {
+            extension.Load(context);
+            Assert.That(components.Find(FFmpegComponent.ComponentId)?.Owner, Is.Null, "It is Beutl itself that needs it.");
+            FFmpegLibraryState.NotifyMissing();
+            Assert.That(notifications.All.Single().Title, Is.EqualTo(Beutl.Extensions.FFmpeg.Properties.Strings.FFmpegMissing));
+
+            extension.Unload(context);
+            FFmpegLibraryState.MarkInstalled();
+            FFmpegLibraryState.NotifyMissing();
+            Assert.That(components.Installers, Is.Empty);
+            Assert.That(notifications.All, Has.Count.EqualTo(1));
+        }
+        finally
+        {
+            extension.Unload(context);
+            Directory.Delete(home, recursive: true);
+        }
+    }
+
+    private static Mock<IPropertyAdapter<T>> CreateProperty<T>(T value)
+    {
+        var property = new Mock<IPropertyAdapter<T>>();
+        property.Setup(adapter => adapter.GetValue()).Returns(value);
+        property.Setup(adapter => adapter.GetObservable()).Returns(Observable.Return(value));
+        return property;
+    }
+
+    private static T GetField<T>(object instance, string name)
+        => (T)instance.GetType().GetField(name, InstanceFlags)!.GetValue(instance)!;
+
+    private static async Task FailRefreshAsync<T>(IPropertyEditorContext editor, FFmpegOptionsCache<T> cache, Exception failure)
+    {
+        var query = new CodecQueryParams("test-codec", "output.mp4");
+        string key = CodecOptionQuery.BuildCacheKey(query);
+        var completion = new TaskCompletionSource<OptionsQueryResult<T>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Share an in-flight query with the editor so failures are deterministic without starting a worker.
+        Task<OptionsQueryResult<T>> pending = cache.GetOrQueryAsync(key, () => completion.Task);
+        // UpdateAsync is private to the shared CodecOptionEditorViewModel base.
+        var refresh = (Task)editor.GetType().BaseType!.GetMethod("UpdateAsync", InstanceFlags)!
+            .Invoke(editor, [query, key, CancellationToken.None])!;
+        completion.SetException(failure);
+        await refresh.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.That(await Assert.CatchAsync<Exception>(async () => await pending), Is.SameAs(failure));
+    }
+}
