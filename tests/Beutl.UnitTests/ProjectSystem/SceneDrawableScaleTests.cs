@@ -1,0 +1,374 @@
+﻿using Beutl.Composition;
+using Beutl.Graphics;
+using Beutl.Graphics.Rendering;
+using Beutl.Graphics.Rendering.Cache;
+using Beutl.Graphics.Shapes;
+using Beutl.Media;
+using Beutl.ProjectSystem;
+using Beutl.UnitTests.Engine.Graphics.Backend;
+using Beutl.UnitTests.Engine.Graphics.Rendering;
+
+namespace Beutl.UnitTests.ProjectSystem;
+
+// SceneDrawable must preserve output scale and nested render-tree lifetime. Execution cases are Vulkan-gated.
+[NonParallelizable]
+[TestFixture]
+public class SceneDrawableScaleTests
+{
+    private string _basePath = null!;
+
+    [SetUp]
+    public void SetUp()
+    {
+        _basePath = Path.Combine(Path.GetTempPath(), $"beutl_scenedrawable_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_basePath);
+    }
+
+    [TearDown]
+    public void TearDown()
+    {
+        if (Directory.Exists(_basePath)) Directory.Delete(_basePath, recursive: true);
+    }
+
+    private static Scene CreateInnerScene(string basePath, int width, int height)
+    {
+        var scene = new Scene(width, height, string.Empty)
+        {
+            Uri = new Uri(Path.Combine(basePath, "inner.scene"))
+        };
+
+        // One renderable child: a RectShape carries a default White Fill, so it actually rasterizes content.
+        var rect = new RectShape
+        {
+            Width = { Value = width },
+            Height = { Value = height },
+        };
+        SceneDrawableTestHelpers.AddElement(scene, basePath, rect);
+        return scene;
+    }
+
+    private static Scene CreateInnerSceneWithBackdrop(string basePath, int width, int height)
+    {
+        Scene scene = CreateInnerScene(basePath, width, height);
+        SceneDrawableTestHelpers.AddElement(scene, basePath, new SourceBackdrop(), zIndex: 1);
+        return scene;
+    }
+
+    private static Scene CreateInnerSceneWithTwoDrawables(string basePath, int width, int height)
+    {
+        Scene scene = CreateInnerScene(basePath, width, height);
+        var rect = new RectShape
+        {
+            Width = { Value = width / 2f },
+            Height = { Value = height / 2f },
+        };
+        SceneDrawableTestHelpers.AddElement(scene, basePath, rect, zIndex: 1);
+        return scene;
+    }
+
+    private static Scene CreateInnerSceneWithRetryingDrawable(
+        string basePath,
+        int width,
+        int height,
+        out RetryingSceneDrawable drawable)
+    {
+        Scene scene = CreateInnerScene(basePath, width, height);
+        drawable = new RetryingSceneDrawable();
+        SceneDrawableTestHelpers.AddElement(scene, basePath, drawable, zIndex: 1);
+        return scene;
+    }
+
+    // Materializes the recorded nested-scene subtree and reports its concrete output metadata.
+    private static RenderNodeMeasurement MeasureConcreteOutput(
+        SceneDrawable drawable,
+        Scene inner,
+        float outputScale)
+    {
+        using Drawable.Resource resource = drawable.ToResource(new CompositionContext(MediaTime.Zero));
+        var root = new DrawableRenderNode(resource);
+        using (var ctx = new GraphicsContext2D(root, inner.FrameSize.Value.ToSize(1), outputScale))
+        {
+            resource.Render(ctx);
+        }
+
+        using var pipeline = ScaleRecordingTestHelper.SubtreePipeline(
+            root,
+            ScaleRecordingTestHelper.Layer(new Rect(0, 0, inner.FrameSize.Value.Width, inner.FrameSize.Value.Height)),
+            ScaleRecordingTestHelper.Materialize());
+        return ScaleRecordingTestHelper.Measure(pipeline, outputScale);
+    }
+
+    [TestCase(1.0f)] // even at s_out == 1 the nested buffer is concrete At(1), not Unbounded vector.
+    [TestCase(1.5f)]
+    [TestCase(2.0f)]
+    public void NestedScene_InheritsConcreteEffectiveScale_AtOutputScale(float outputScale)
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            Scene inner = CreateInnerScene(_basePath, 120, 90);
+            SceneDrawable drawable = SceneDrawableTestHelpers.CreateDrawable(inner);
+
+            RenderNodeMeasurement measurement = MeasureConcreteOutput(drawable, inner, outputScale);
+
+            Assert.That(measurement.HasFragments, Is.True,
+                "SceneDrawable emitted no recorded fragment for the nested scene.");
+            Assert.That(measurement.EffectiveScale.IsUnbounded, Is.False,
+                "the nested-scene surface was reported as re-rasterizable Unbounded instead of a concrete bitmap");
+            Assert.That(measurement.EffectiveScale.Value, Is.EqualTo(outputScale).Within(1e-4),
+                $"the nested scene did not inherit the outer output scale {outputScale} as its supply density");
+        });
+    }
+
+    [Test]
+    public void NestedScene_WithSourceBackdrop_RasterizesAfterRecording()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            Scene inner = CreateInnerSceneWithBackdrop(_basePath, 120, 90);
+            SceneDrawable drawable = SceneDrawableTestHelpers.CreateDrawable(inner);
+
+            using Drawable.Resource resource = drawable.ToResource(new CompositionContext(MediaTime.Zero));
+            using var root = new DrawableRenderNode(resource);
+            using (var context = new GraphicsContext2D(root, inner.FrameSize.Value.ToSize(1)))
+            {
+                resource.Render(context);
+            }
+
+            using RenderNodeRenderer renderer = SceneDrawableTestHelpers.CreateRenderer(root, inner);
+            using RenderNodeRasterization rasterization = renderer.Rasterize();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(rasterization.IsEmpty, Is.False);
+                Assert.That(rasterization.Bitmap, Is.Not.Null);
+                Assert.That(rasterization.Bitmap!.GetPixelSpan().ToArray(), Has.Some.Not.Zero);
+            });
+        });
+    }
+
+    [Test]
+    public void NestedScene_ReusesChildrenAndWarmsStableChildCachesDespiteChangingAncestors()
+    {
+        Scene inner = CreateInnerSceneWithTwoDrawables(_basePath, 120, 90);
+        SceneDrawable drawable = SceneDrawableTestHelpers.CreateDrawable(inner);
+
+        using var resource = (SceneDrawable.Resource)drawable.ToResource(
+            new CompositionContext(MediaTime.Zero));
+        using var root = new DrawableRenderNode(resource);
+        RenderDrawableTree(resource, root, inner.FrameSize.Value.ToSize(1));
+
+        ContainerRenderNode sceneNode = FindNestedSceneNode(root);
+        DrawableRenderNode[] nested = [.. sceneNode.Children.Cast<DrawableRenderNode>()];
+        Assert.That(nested, Has.Length.EqualTo(2));
+        DrawableRenderNode stable = nested[0];
+        DrawableRenderNode changing = nested[1];
+        Drawable.Resource changingResource = resource.Frame!.Value.Objects
+            .OfType<Drawable.Resource>()
+            .ElementAt(1);
+
+        CompleteSuccessfulFrame(root);
+        for (int frame = 0; frame < RenderNodeCache.StableRequestCount; frame++)
+        {
+            changingResource.Version++;
+            resource.Version++;
+            Assert.That(root.Update(resource), Is.True);
+            RenderDrawableTree(resource, root, inner.FrameSize.Value.ToSize(1));
+
+            ContainerRenderNode currentSceneNode = FindNestedSceneNode(root);
+            Assert.Multiple(() =>
+            {
+                Assert.That(currentSceneNode, Is.SameAs(sceneNode));
+                Assert.That(currentSceneNode.Children[0], Is.SameAs(stable));
+                Assert.That(currentSceneNode.Children[1], Is.SameAs(changing));
+            });
+            CompleteSuccessfulFrame(root);
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(root.Cache.CanCapture, Is.False, "the changing parent restarts warm-up each frame");
+            Assert.That(sceneNode.Cache.CanCapture, Is.False, "the changing child invalidates its ancestors");
+            Assert.That(changing.Cache.CanCapture, Is.False, "the changing child restarts warm-up each frame");
+            Assert.That(stable.Cache.CanCapture, Is.True, "the unchanged child retains its warm-up");
+        });
+
+        root.Dispose();
+        Assert.Multiple(() =>
+        {
+            Assert.That(sceneNode.IsDisposed, Is.True);
+            Assert.That(stable.IsDisposed, Is.True);
+            Assert.That(changing.IsDisposed, Is.True);
+        });
+    }
+
+    [Test]
+    public void NestedScene_RebuildsWhenARequestAsksForADifferentOutputScale()
+    {
+        Scene inner = CreateInnerSceneWithRetryingDrawable(
+            _basePath,
+            120,
+            90,
+            out RetryingSceneDrawable retrying);
+        SceneDrawable drawable = SceneDrawableTestHelpers.CreateDrawable(inner);
+
+        using var resource = (SceneDrawable.Resource)drawable.ToResource(
+            new CompositionContext(MediaTime.Zero));
+        using var root = new DrawableRenderNode(resource);
+        RenderDrawableTree(
+            resource,
+            root,
+            inner.FrameSize.Value.ToSize(1),
+            outputScale: 1);
+
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = new Rect(default, inner.FrameSize.Value.ToSize(1)),
+            OutputScale = 1,
+            CacheOptions = RenderCacheOptions.Disabled,
+            Purpose = RenderRequestPurpose.Bounds,
+        });
+        renderer.Measure();
+        int afterRecordingScale = retrying.RenderCalls;
+
+        renderer.Measure(new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = new Rect(default, inner.FrameSize.Value.ToSize(1)),
+            OutputScale = 2,
+            CacheOptions = RenderCacheOptions.Disabled,
+            Purpose = RenderRequestPurpose.Bounds,
+        });
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(
+                afterRecordingScale,
+                Is.EqualTo(1),
+                "The control: a request at the recording density must not rebuild anything.");
+            Assert.That(
+                retrying.ObservedOutputScales,
+                Is.EqualTo(new[] { 1f, 2f }),
+                "A request at a new density must rebuild the nested graph at that density.");
+        }
+    }
+
+    [Test]
+    public void NestedScene_RebuildsAtANewOutputScaleWithoutReplacingChildren()
+    {
+        Scene inner = CreateInnerSceneWithRetryingDrawable(
+            _basePath,
+            120,
+            90,
+            out RetryingSceneDrawable retrying);
+        SceneDrawable drawable = SceneDrawableTestHelpers.CreateDrawable(inner);
+
+        using var resource = (SceneDrawable.Resource)drawable.ToResource(
+            new CompositionContext(MediaTime.Zero));
+        using var root = new DrawableRenderNode(resource);
+        RenderDrawableTree(
+            resource,
+            root,
+            inner.FrameSize.Value.ToSize(1),
+            outputScale: 1);
+
+        ContainerRenderNode sceneNode = FindNestedSceneNode(root);
+        DrawableRenderNode child = sceneNode.Children
+            .Cast<DrawableRenderNode>()
+            .Single(node => ReferenceEquals(node.Drawable!.Value.Resource.GetOriginal(), retrying));
+        RenderNode[] firstOutputs = [.. child.Children];
+
+        RenderDrawableTree(
+            resource,
+            root,
+            inner.FrameSize.Value.ToSize(1),
+            outputScale: 2);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(FindNestedSceneNode(root), Is.SameAs(sceneNode));
+            Assert.That(sceneNode.Children, Does.Contain(child));
+            Assert.That(retrying.RenderCalls, Is.EqualTo(2));
+            Assert.That(retrying.ObservedOutputScales, Is.EqualTo(new[] { 1f, 2f }));
+            Assert.That(child.Children, Has.Count.EqualTo(2));
+            Assert.That(child.Children, Is.Not.EqualTo(firstOutputs));
+            Assert.That(child.Children, Has.All.Matches<RenderNode>(node => node is { IsDisposed: false }));
+            Assert.That(firstOutputs, Has.All.Matches<RenderNode>(node => node is { IsDisposed: true }));
+        });
+    }
+
+    private static void RenderDrawableTree(
+        Drawable.Resource resource,
+        DrawableRenderNode root,
+        Size canvasSize,
+        float outputScale = 1)
+    {
+        using var context = new GraphicsContext2D(root, canvasSize, outputScale);
+        resource.Render(context);
+    }
+
+    private static ContainerRenderNode FindNestedSceneNode(RenderNode root)
+    {
+        return EnumerateSubtree(root)
+            .OfType<ContainerRenderNode>()
+            .Single(node => node.Children.Count == 2
+                            && node.Children.All(static child => child is DrawableRenderNode));
+    }
+
+    private static IEnumerable<RenderNode> EnumerateSubtree(RenderNode node)
+    {
+        yield return node;
+        if (node is not ContainerRenderNode container)
+            yield break;
+
+        foreach (RenderNode child in container.Children)
+        {
+            foreach (RenderNode descendant in EnumerateSubtree(child))
+                yield return descendant;
+        }
+    }
+
+    private static void CompleteSuccessfulFrame(RenderNode node)
+    {
+        RenderNodeCacheLifecycle.Create(node).CompleteSuccessfully(advanceWarmup: true);
+    }
+}
+
+internal sealed partial class RetryingSceneDrawable : Drawable
+{
+    public int RenderCalls { get; private set; }
+
+    public List<float> ObservedOutputScales { get; } = [];
+
+    private void RenderContent(GraphicsContext2D context)
+    {
+        RenderCalls++;
+        ObservedOutputScales.Add(context.OutputScale);
+        for (int index = 0; index < 2; index++)
+        {
+            context.DrawNode(new TrackingSceneRenderNode());
+        }
+    }
+
+    public new partial class Resource
+    {
+        protected override void RenderCore(GraphicsContext2D context) => RequireOriginal().RenderContent(context);
+
+        protected override Size MeasureCore(Size availableSize)
+            => new(16, 16);
+
+        protected override void OnDraw(GraphicsContext2D context)
+        {
+        }
+    }
+}
+
+internal sealed class TrackingSceneRenderNode : RenderNode
+{
+    public override void Process(RenderNodeContext context)
+    {
+        context.PassThrough();
+    }
+}
