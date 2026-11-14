@@ -1,0 +1,406 @@
+{
+  "Nodes": [
+    {
+      "IsExpanded": false,
+      "EditorSize": {},
+      "IsEnabled": true,
+      "Id": "00000000-0000-0000-0000-000000000001",
+      "Name": "",
+      "Animations": {},
+      "Expressions": {},
+      "Position": "120.5,80.25",
+      "Items": [
+        {
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000002",
+          "Name": "Output",
+          "Animations": {},
+          "Expressions": {},
+          "Connections": [],
+          "$type": "[Beutl.NodeGraph]:OutputPort<[Beutl.Engine]Beutl.Media:Pen>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000004",
+          "Name": "Brush",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[Beutl.Engine]Beutl.Media:Brush>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000005",
+          "Name": "DashArray",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[Beutl.Core]Beutl.Collections:CoreList<[System.Private.CoreLib]System:Single>>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000006",
+          "Name": "DashOffset",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[System.Private.CoreLib]System:Single>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000007",
+          "Name": "Thickness",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[System.Private.CoreLib]System:Single>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000008",
+          "Name": "MiterLimit",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[System.Private.CoreLib]System:Single>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000009",
+          "Name": "StrokeCap",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[Beutl.Engine]Beutl.Media:StrokeCap>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000010",
+          "Name": "StrokeJoin",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[Beutl.Engine]Beutl.Media:StrokeJoin>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000011",
+          "Name": "StrokeAlignment",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[Beutl.Engine]Beutl.Media:StrokeAlignment>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000012",
+          "Name": "StrokeOrder",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[Beutl.Engine]Beutl.Media:StrokeOrder>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000013",
+          "Name": "TrimStart",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[System.Private.CoreLib]System:Single>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000014",
+          "Name": "TrimEnd",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[System.Private.CoreLib]System:Single>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000015",
+          "Name": "TrimOffset",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[System.Private.CoreLib]System:Single>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000016",
+          "Name": "Offset",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[System.Private.CoreLib]System:Single>"
+        }
+      ],
+      "NestedInputPorts": [
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000017",
+          "Name": "Color",
+          "Animations": {},
+          "Expressions": {},
+          "RootMember": "00000000-0000-0000-0000-000000000004",
+          "PropertyPath": [
+            "p:Color"
+          ],
+          "$type": "[Beutl.NodeGraph]:NestedInputPort<[Beutl.Engine]Beutl.Media:Color>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000018",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000019",
+          "Name": "Opacity",
+          "Animations": {},
+          "Expressions": {},
+          "RootMember": "00000000-0000-0000-0000-000000000004",
+          "PropertyPath": [
+            "p:Opacity"
+          ],
+          "$type": "[Beutl.NodeGraph]:NestedInputPort<[System.Private.CoreLib]System:Single>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000020",
+          "Name": "Transform",
+          "Animations": {},
+          "Expressions": {},
+          "RootMember": "00000000-0000-0000-0000-000000000004",
+          "PropertyPath": [
+            "p:Transform"
+          ],
+          "$type": "[Beutl.NodeGraph]:NestedInputPort<[Beutl.Engine]Beutl.Graphics.Transformation:Transform>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000021",
+          "Name": "TransformOrigin",
+          "Animations": {},
+          "Expressions": {},
+          "RootMember": "00000000-0000-0000-0000-000000000004",
+          "PropertyPath": [
+            "p:TransformOrigin"
+          ],
+          "$type": "[Beutl.NodeGraph]:NestedInputPort<[Beutl.Engine]Beutl.Graphics:RelativePoint>"
+        }
+      ],
+      "Object": {
+        "IsEnabled": true,
+        "Id": "00000000-0000-0000-0000-000000000022",
+        "Name": "",
+        "Animations": {},
+        "Expressions": {},
+        "Brush": {
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000023",
+          "Name": "",
+          "Animations": {},
+          "Expressions": {
+            "Opacity": {
+              "$type": "[Beutl.NodeGraph]:NodePortExpression<[System.Private.CoreLib]System:Single>"
+            }
+          },
+          "Color": "White",
+          "Opacity": 100,
+          "Transform": null,
+          "TransformOrigin": "50%, 50%",
+          "$type": "[Beutl.Engine]Beutl.Media:SolidColorBrush"
+        },
+        "DashArray": null,
+        "DashOffset": 0,
+        "Thickness": 1,
+        "MiterLimit": 10,
+        "StrokeCap": 0,
+        "StrokeJoin": 0,
+        "StrokeAlignment": 0,
+        "StrokeOrder": 0,
+        "TrimStart": 0,
+        "TrimEnd": 100,
+        "TrimOffset": 0,
+        "Offset": 0
+      },
+      "$type": "[Beutl.NodeGraph].Nodes:FactoryNode<[Beutl.Engine]Beutl.Media:Pen>"
+    },
+    {
+      "IsExpanded": true,
+      "EditorSize": {},
+      "IsEnabled": true,
+      "Id": "00000000-0000-0000-0000-000000000024",
+      "Name": "",
+      "Animations": {},
+      "Expressions": {},
+      "Position": "0,0",
+      "Items": [
+        {
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000025",
+          "Name": "Opacity",
+          "Animations": {},
+          "Expressions": {},
+          "Connections": [
+            "00000000-0000-0000-0000-000000000018"
+          ],
+          "Property": "Opacity",
+          "Setter": 42,
+          "$type": "[Beutl.NodeGraph].Nodes:LayerInputNode:LayerInputPort<[System.Private.CoreLib]System:Single>"
+        }
+      ],
+      "$type": "[Beutl.NodeGraph].Nodes:LayerInputNode"
+    },
+    {
+      "IsExpanded": true,
+      "EditorSize": {},
+      "IsEnabled": true,
+      "Id": "00000000-0000-0000-0000-000000000026",
+      "Name": "",
+      "Animations": {},
+      "Expressions": {},
+      "Position": "0,0",
+      "Items": [
+        {
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000027",
+          "Name": "Output",
+          "Animations": {},
+          "Expressions": {},
+          "Connections": [],
+          "$type": "[Beutl.NodeGraph]:OutputPort<[Beutl.Engine]Beutl.Graphics.Rendering:DrawableRenderNode>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000028",
+          "Name": "FontWeight",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[Beutl.Engine]Beutl.Media:FontWeight>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000029",
+          "Name": "FontStyle",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[Beutl.Engine]Beutl.Media:FontStyle>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000030",
+          "Name": "FontFamily",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[Beutl.Engine]Beutl.Media:FontFamily>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000031",
+          "Name": "Size",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[System.Private.CoreLib]System:Single>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000032",
+          "Name": "Spacing",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[System.Private.CoreLib]System:Single>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000033",
+          "Name": "Text",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[System.Private.CoreLib]System:String>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000034",
+          "Name": "Fill",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[Beutl.Engine]Beutl.Media:Brush>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000035",
+          "Name": "Pen",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[Beutl.Engine]Beutl.Media:Pen>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000036",
+          "Name": "SplitByCharacters",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[System.Private.CoreLib]System:Boolean>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000037",
+          "Name": "TextAlignment",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[Beutl.Engine]Beutl.Media:TextAlignment>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000038",
+          "Name": "WritingMode",
+          "Animations": {},
+          "Expressions": {},
+          "$type": "[Beutl.NodeGraph]:EnginePropertyBackedInputPort<[Beutl.Engine]Beutl.Media:WritingMode>"
+        }
+      ],
+      "NestedInputPorts": [
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000039",
+          "Name": "Color",
+          "Animations": {},
+          "Expressions": {},
+          "RootMember": "00000000-0000-0000-0000-000000000034",
+          "PropertyPath": [
+            "p:Color"
+          ],
+          "$type": "[Beutl.NodeGraph]:NestedInputPort<[Beutl.Engine]Beutl.Media:Color>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000040",
+          "Name": "Opacity",
+          "Animations": {},
+          "Expressions": {},
+          "RootMember": "00000000-0000-0000-0000-000000000034",
+          "PropertyPath": [
+            "p:Opacity"
+          ],
+          "$type": "[Beutl.NodeGraph]:NestedInputPort<[System.Private.CoreLib]System:Single>"
+        },
+        {
+          "Connection": "00000000-0000-0000-0000-000000000003",
+          "IsEnabled": true,
+          "Id": "00000000-0000-0000-0000-000000000041",

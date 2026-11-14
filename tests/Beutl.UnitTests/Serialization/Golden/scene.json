@@ -1,0 +1,64 @@
+{
+  "FrameSize": "1280, 720",
+  "FrameRate": "30000/1001",
+  "SampleRate": 44100,
+  "ChannelLayout": 1,
+  "Bpm": 120,
+  "BeatSubdivisions": 4,
+  "BeatOffset": 0,
+  "Start": 705600000,
+  "Duration": 21168000000,
+  "MasterVolume": 100,
+  "Layers": [
+    {
+      "ZIndex": 2,
+      "Color": "Blue",
+      "IsLocked": true,
+      "IsAudioMuted": true,
+      "IsVideoMuted": true,
+      "IsSolo": true,
+      "Id": "00000000-0000-0000-0000-000000000001",
+      "Name": "layer",
+      "$type": "[Beutl.ProjectSystem]:TimelineLayer"
+    }
+  ],
+  "Id": "00000000-0000-0000-0000-000000000002",
+  "Name": "golden",
+  "Width": 1280,
+  "Height": 720,
+  "Groups": [
+    "00000000-0000-0000-0000-000000000003:00000000-0000-0000-0000-000000000004"
+  ],
+  "Markers": [
+    {
+      "Position": null,
+      "Time": 2116800000,
+      "Color": "Green",
+      "Note": "note",
+      "Id": "00000000-0000-0000-0000-000000000005",
+      "Name": "",
+      "$type": "[Beutl.ProjectSystem]:SceneMarker"
+    }
+  ],
+  "Inputs": [
+    {
+      "Holder": {
+        "Id": "00000000-0000-0000-0000-000000000006",
+        "Name": "",
+        "Animations": {},
+        "Expressions": {},
+        "Text": "Golden input",
+        "$type": "[Beutl.Engine]Beutl.Graphics.Shapes:TextBlock"
+      },
+      "Id": "00000000-0000-0000-0000-000000000007",
+      "Name": "Title",
+      "PropertyNames": [
+        "Text"
+      ]
+    }
+  ],
+  "Elements": {
+    "Include": "**/*.belm"
+  },
+  "$type": "[Beutl.ProjectSystem]:Scene"
+}
