@@ -583,3 +583,589 @@ public sealed class SessionToolsTests
         string root = TestWorkspace.CreateDirectory();
         RecoveredProjectFixture fixture = CreateProjectWithMalformedElement(root);
         byte[] healthyBytes = File.ReadAllBytes(fixture.HealthyPath);
+        var manager = new AgentSessionManager();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        SessionTools sessionTools = TestSessions.CreateSessionTools(source, manager);
+        ToolResult<OpenProjectResponse> opened = await sessionTools.OpenProject(fixture.ProjectPath);
+        Assert.That(opened.IsSuccess, Is.True, opened.Error?.Message);
+        var editTools = new EditTools(manager);
+        JsonObject patch = new()
+        {
+            ["Elements"] = new JsonArray(new JsonObject
+            {
+                [nameof(CoreObject.Id)] = fixture.MalformedId.ToString(),
+                ["$delete"] = true,
+            }),
+        };
+
+        ToolResult<ApplyEditResponse> deleted = editTools.ApplyEdit(
+            patch: patch,
+            schemaVersion: SchemaVersion.Current);
+        ToolResult<SaveProjectResponse> saved = sessionTools.SaveProject(opened.Value!.Session);
+
+        Project reopenedProject = CoreSerializer.RestoreFromUri<Project>(new Uri(fixture.ProjectPath));
+        Scene reopenedScene = reopenedProject.Items.OfType<Scene>().Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(deleted.IsSuccess, Is.True, deleted.Error?.Message);
+            Assert.That(saved.IsSuccess, Is.True, saved.Error?.Message);
+            Assert.That(File.ReadAllBytes(fixture.MalformedPath), Is.EqualTo(fixture.MalformedBytes),
+                "Declarative deletion excludes the recovered sidecar; it does not destroy the opaque source file.");
+            Assert.That(File.ReadAllBytes(fixture.HealthyPath), Is.EqualTo(healthyBytes));
+            Assert.That(reopenedScene.Children.Select(static item => item.Id.Value), Does.Not.Contain(fixture.MalformedId));
+            Assert.That(reopenedScene.Children.Select(static item => item.Id.Value), Does.Contain(fixture.HealthyId));
+        });
+    }
+
+    [Test]
+    public async Task Create_project_starts_file_backed_session_for_document_tools()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        var manager = new AgentSessionManager();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        SessionTools sessionTools = TestSessions.CreateSessionTools(source, manager);
+        var queryTools = new QueryTools(manager, new SchemaGenerator(_library), TestFonts.Manager);
+
+        ToolResult<CreateProjectResponse> created = await sessionTools.CreateProject(
+            Path.Combine(root, "motion.bep"),
+            width: 640,
+            height: 360,
+            frameRate: 30,
+            duration: "00:00:04");
+        Assert.That(created.IsSuccess, Is.True, created.Error?.Message);
+
+        ToolResult<DocumentSummaryResponse> summary = queryTools.ReadDocumentSummary();
+        ToolResult<SaveProjectResponse> saved = sessionTools.SaveProject(created.Value!.Session);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(File.Exists(created.Value!.SavedPath), Is.True);
+            Assert.That(created.Value.Summary.Scenes, Has.Count.EqualTo(1));
+            Assert.That(summary.IsSuccess, Is.True, summary.Error?.Message);
+            Assert.That(summary.Value!.Source, Is.EqualTo("File"));
+            Assert.That(summary.Value.Width, Is.EqualTo(640));
+            Assert.That(summary.Value.Height, Is.EqualTo(360));
+            Assert.That(summary.Value.Duration, Is.EqualTo("00:00:04"));
+            Assert.That(saved.IsSuccess, Is.True, saved.Error?.Message);
+            Assert.That(saved.Value!.SavedPath, Is.EqualTo(created.Value.SavedPath));
+        });
+    }
+
+    // A rate such as 29.97 fps is a numerator and a denominator; the project keeps it reduced, as a whole rate such as
+    // 60/2 would be written as its numerator.
+    [TestCase(30000, 1001, "30000/1001")]
+    [TestCase(60000, 1000, "60")]
+    [TestCase(24, 1, "24")]
+    public async Task Create_project_takes_a_fractional_frame_rate(int frameRate, int frameRateDenominator, string saved)
+    {
+        string root = TestWorkspace.CreateDirectory();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        SessionTools sessionTools = TestSessions.CreateSessionTools(source, new AgentSessionManager());
+
+        ToolResult<CreateProjectResponse> created = await sessionTools.CreateProject(
+            Path.Combine(root, "ntsc.bep"),
+            width: 640,
+            height: 360,
+            frameRate: frameRate,
+            duration: "00:00:04",
+            frameRateDenominator: frameRateDenominator);
+
+        Assert.That(created.IsSuccess, Is.True, created.Error?.Message);
+        Project project = ((FileEditingSession)source.CurrentSession!).Project;
+        Scene scene = project.Items.OfType<Scene>().Single();
+        JsonObject sceneFile = JsonNode.Parse(File.ReadAllText(scene.Uri!.LocalPath))!.AsObject();
+        Assert.Multiple(() =>
+        {
+            Assert.That(scene.FrameRate.Value.ToString(), Is.EqualTo(saved));
+            Assert.That((string?)sceneFile["FrameRate"], Is.EqualTo(saved));
+        });
+    }
+
+    [Test]
+    public async Task Create_project_rejects_a_frame_rate_denominator_that_is_not_positive()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        SessionTools sessionTools = TestSessions.CreateSessionTools(source, new AgentSessionManager());
+
+        ToolResult<CreateProjectResponse> result = await sessionTools.CreateProject(
+            Path.Combine(root, "zero.bep"),
+            width: 640,
+            height: 360,
+            frameRate: 30,
+            duration: "00:00:04",
+            frameRateDenominator: 0);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.False);
+            Assert.That(result.Error!.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(File.Exists(Path.Combine(root, "zero.bep")), Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Create_project_existing_path_requires_confirmation()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        string path = Path.Combine(root, "exists.bep");
+        File.WriteAllText(path, "{}");
+        using var source = new FileSessionSource(TestFonts.Manager);
+        SessionTools sessionTools = TestSessions.CreateSessionTools(source, new AgentSessionManager());
+
+        ToolResult<CreateProjectResponse> result = await sessionTools.CreateProject(
+            Path.Combine(root, "exists.bep"),
+            width: 640,
+            height: 360,
+            frameRate: 30,
+            duration: "00:00:04");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.False);
+            Assert.That(result.Error!.Code, Is.EqualTo(ErrorCode.DestructiveIntent));
+        });
+    }
+
+    [Test]
+    public async Task Create_project_does_not_overwrite_existing_default_scene_sidecar()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        string existingDir = Path.Combine(root, "demo");
+        Directory.CreateDirectory(existingDir);
+        string existingSidecar = Path.Combine(existingDir, "demo.scene");
+        File.WriteAllText(existingSidecar, "existing scene sidecar");
+        using var source = new FileSessionSource(TestFonts.Manager);
+        SessionTools sessionTools = TestSessions.CreateSessionTools(source, new AgentSessionManager());
+
+        ToolResult<CreateProjectResponse> created = await sessionTools.CreateProject(
+            Path.Combine(root, "demo.bep"),
+            width: 640,
+            height: 360,
+            frameRate: 30,
+            duration: "00:00:04");
+
+        Scene scene = ((FileEditingSession)source.CurrentSession!).Project.Items.OfType<Scene>().Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(created.IsSuccess, Is.True, created.Error?.Message);
+            Assert.That(File.ReadAllText(existingSidecar), Is.EqualTo("existing scene sidecar"));
+            Assert.That(scene.Uri!.LocalPath, Is.Not.EqualTo(existingSidecar));
+            Assert.That(File.Exists(scene.Uri.LocalPath), Is.True);
+            Assert.That(Path.GetFileName(Path.GetDirectoryName(scene.Uri.LocalPath)!), Is.EqualTo("demo-2"));
+        });
+    }
+
+    [Test]
+    public async Task Add_scene_adds_and_activates_the_new_scene_through_the_session_dispatcher()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        var manager = new AgentSessionManager();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        SessionTools sessionTools = TestSessions.CreateSessionTools(source, manager);
+
+        ToolResult<CreateProjectResponse> created = await sessionTools.CreateProject(
+            Path.Combine(root, "motion.bep"), width: 640, height: 360, frameRate: 30, duration: "00:00:04");
+        Assert.That(created.IsSuccess, Is.True, created.Error?.Message);
+
+        ToolResult<AddSceneResponse> added = await sessionTools.AddScene(
+            created.Value!.Session, width: 320, height: 240, start: "00:00:00", duration: "00:00:02", name: "second");
+
+        FileEditingSession session = ((FileEditingSession)source.CurrentSession!);
+        Assert.Multiple(() =>
+        {
+            Assert.That(added.IsSuccess, Is.True, added.Error?.Message);
+            Assert.That(session.Project.Items.OfType<Scene>().Count(), Is.EqualTo(2));
+            Assert.That(session.Scene.Id.Value.ToString(), Is.EqualTo(added.Value!.SceneId));
+            Assert.That(session.Scene.Name.Value, Is.EqualTo("second"));
+        });
+    }
+
+    [Test]
+    public async Task Failed_create_project_save_keeps_the_previous_session_current()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        var manager = new AgentSessionManager();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        SessionTools sessionTools = TestSessions.CreateSessionTools(source, manager);
+
+        ToolResult<CreateProjectResponse> first = await sessionTools.CreateProject(
+            Path.Combine(root, "first.bep"), width: 640, height: 360, frameRate: 30, duration: "00:00:04");
+        Assert.That(first.IsSuccess, Is.True, first.Error?.Message);
+        FileEditingSession firstSession = ((FileEditingSession)source.CurrentSession!);
+
+        // A directory occupying the target .bep path makes the initial save throw.
+        Directory.CreateDirectory(Path.Combine(root, "broken.bep"));
+        ToolResult<CreateProjectResponse> failed = await sessionTools.CreateProject(
+            Path.Combine(root, "broken.bep"), width: 640, height: 360, frameRate: 30, duration: "00:00:04");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(failed.IsSuccess, Is.False);
+            Assert.That(source.CurrentSession, Is.SameAs(firstSession));
+            Assert.That(manager.CurrentSession, Is.SameAs(firstSession));
+        });
+    }
+
+    [Test]
+    public async Task Failed_save_as_restores_the_original_project_and_scene_uris()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        var manager = new AgentSessionManager();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        SessionTools sessionTools = TestSessions.CreateSessionTools(source, manager);
+
+        ToolResult<CreateProjectResponse> created = await sessionTools.CreateProject(
+            Path.Combine(root, "orig.bep"), width: 640, height: 360, frameRate: 30, duration: "00:00:04");
+        Assert.That(created.IsSuccess, Is.True, created.Error?.Message);
+
+        FileEditingSession session = ((FileEditingSession)source.CurrentSession!);
+        string originalProjectUri = session.Project.Uri!.LocalPath;
+        string[] originalSceneUris = session.Project.Items.OfType<Scene>().Select(s => s.Uri!.LocalPath).ToArray();
+
+        // A directory occupying the destination .bep path makes ProjectOperations.Save throw after
+        // Save As has already rewritten the URIs.
+        Directory.CreateDirectory(Path.Combine(root, "dest.bep"));
+
+        ToolResult<SaveProjectResponse> failed = sessionTools.SaveProject(
+            created.Value!.Session, Path.Combine(root, "dest.bep"), confirmOverwrite: true);
+
+        string[] restoredSceneUris = session.Project.Items.OfType<Scene>().Select(s => s.Uri!.LocalPath).ToArray();
+        Assert.Multiple(() =>
+        {
+            Assert.That(failed.IsSuccess, Is.False);
+            Assert.That(session.Project.Uri!.LocalPath, Is.EqualTo(originalProjectUri));
+            Assert.That(restoredSceneUris, Is.EqualTo(originalSceneUris));
+        });
+    }
+
+    [Test]
+    public async Task Create_project_rejects_a_malformed_duration_as_a_validation_error()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        SessionTools sessionTools = TestSessions.CreateSessionTools(source, new AgentSessionManager());
+
+        ToolResult<CreateProjectResponse> result = await sessionTools.CreateProject(
+            Path.Combine(root, "motion.bep"),
+            width: 640,
+            height: 360,
+            frameRate: 30,
+            duration: "not-a-timespan");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.False);
+            Assert.That(result.Error!.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(result.Error.Target, Is.EqualTo("duration"));
+        });
+    }
+
+    [TestCase("-00:00:04")]
+    [TestCase("00:00:00")]
+    public async Task Create_project_rejects_a_non_positive_duration(string duration)
+    {
+        string root = TestWorkspace.CreateDirectory();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        SessionTools sessionTools = TestSessions.CreateSessionTools(source, new AgentSessionManager());
+
+        ToolResult<CreateProjectResponse> result = await sessionTools.CreateProject(
+            Path.Combine(root, "motion.bep"),
+            width: 640,
+            height: 360,
+            frameRate: 30,
+            duration: duration);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.False);
+            Assert.That(result.Error!.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(result.Error.Target, Is.EqualTo("duration"));
+        });
+    }
+
+    [TestCase("-00:00:01", "00:00:02", "start")]
+    [TestCase("00:00:00", "-00:00:02", "duration")]
+    [TestCase("00:00:00", "00:00:00", "duration")]
+    public async Task Add_scene_rejects_negative_start_and_non_positive_duration(
+        string start, string duration, string expectedTarget)
+    {
+        string root = TestWorkspace.CreateDirectory();
+        var manager = new AgentSessionManager();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        SessionTools sessionTools = TestSessions.CreateSessionTools(source, manager);
+
+        ToolResult<CreateProjectResponse> created = await sessionTools.CreateProject(
+            Path.Combine(root, "motion.bep"), width: 640, height: 360, frameRate: 30, duration: "00:00:04");
+        Assert.That(created.IsSuccess, Is.True, created.Error?.Message);
+
+        ToolResult<AddSceneResponse> added = await sessionTools.AddScene(
+            created.Value!.Session, width: 320, height: 240, start: start, duration: duration);
+
+        FileEditingSession session = ((FileEditingSession)source.CurrentSession!);
+        Assert.Multiple(() =>
+        {
+            Assert.That(added.IsSuccess, Is.False);
+            Assert.That(added.Error!.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(added.Error.Target, Is.EqualTo(expectedTarget));
+            Assert.That(session.Project.Items.OfType<Scene>().Count(), Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public async Task Create_project_rejects_package_extension_and_appends_missing_project_extension()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        SessionTools sessionTools = TestSessions.CreateSessionTools(source, new AgentSessionManager());
+
+        ToolResult<CreateProjectResponse> rejected = await sessionTools.CreateProject(
+            Path.Combine(root, "wrong.beutl"),
+            width: 640,
+            height: 360,
+            frameRate: 30,
+            duration: "00:00:04");
+        ToolResult<CreateProjectResponse> normalized = await sessionTools.CreateProject(
+            Path.Combine(root, "motion"),
+            width: 640,
+            height: 360,
+            frameRate: 30,
+            duration: "00:00:04");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rejected.IsSuccess, Is.False);
+            Assert.That(rejected.Error!.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(rejected.Error.Message, Does.Contain(".bep"));
+            Assert.That(rejected.Error.Message, Does.Contain(".beutl"));
+            Assert.That(normalized.IsSuccess, Is.True, normalized.Error?.Message);
+            Assert.That(Path.GetExtension(normalized.Value!.SavedPath), Is.EqualTo(".bep"));
+        });
+    }
+
+    [Test]
+    public async Task Save_project_rejects_package_extension()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        SessionTools sessionTools = TestSessions.CreateSessionTools(source, new AgentSessionManager());
+        ToolResult<CreateProjectResponse> created = await sessionTools.CreateProject(
+            Path.Combine(root, "motion.bep"),
+            width: 640,
+            height: 360,
+            frameRate: 30,
+            duration: "00:00:04");
+
+        ToolResult<SaveProjectResponse> rejected = sessionTools.SaveProject(created.Value!.Session, Path.Combine(root, "package.beutl"));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(created.IsSuccess, Is.True, created.Error?.Message);
+            Assert.That(rejected.IsSuccess, Is.False);
+            Assert.That(rejected.Error!.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+        });
+    }
+
+    [Test]
+    public async Task Save_project_uses_current_file_session_when_session_is_omitted()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        var manager = new AgentSessionManager();
+        SessionTools sessionTools = TestSessions.CreateSessionTools(source, manager);
+        ToolResult<CreateProjectResponse> created = await sessionTools.CreateProject(
+            Path.Combine(root, "sessionless-save.bep"),
+            width: 640,
+            height: 360,
+            frameRate: 30,
+            duration: "00:00:04");
+
+        ToolResult<SaveProjectResponse> saved = sessionTools.SaveProject();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(created.IsSuccess, Is.True, created.Error?.Message);
+            Assert.That(saved.IsSuccess, Is.True, saved.Error?.Message);
+            Assert.That(saved.Value!.Session, Is.EqualTo(created.Value!.Session));
+            Assert.That(saved.Value.SavedPath, Is.EqualTo(created.Value.SavedPath));
+            Assert.That(File.Exists(created.Value.SavedPath), Is.True);
+        });
+    }
+
+    [Test]
+    public void Save_project_reports_live_editor_sessions_as_not_required()
+    {
+        using var liveSession = new AgentToolkitTestSession(new Scene(), EditingSessionSource.LiveEditor);
+        AgentSessionManager manager = liveSession.CreateManager();
+        using var fileSource = new FileSessionSource(TestFonts.Manager);
+        SessionTools sessionTools = TestSessions.CreateSessionTools(fileSource, manager);
+
+        ToolResult<SaveProjectResponse> saved = sessionTools.SaveProject(liveSession.SessionId);
+        ToolResult<OperationStatusResponse> status = sessionTools.ReadOperationStatus();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(saved.IsSuccess, Is.True, saved.Error?.Message);
+            Assert.That(saved.Value!.Saved, Is.False);
+            Assert.That(saved.Value.Source, Is.EqualTo(nameof(EditingSessionSource.LiveEditor)));
+            Assert.That(saved.Value.Message, Does.Contain("save_project is not required or supported"));
+            Assert.That(status.IsSuccess, Is.True, status.Error?.Message);
+            Assert.That(status.Value!.SaveProjectSupported, Is.False);
+            Assert.That(status.Value.Source, Is.EqualTo(nameof(EditingSessionSource.LiveEditor)));
+        });
+    }
+
+    [Test]
+    public async Task Create_project_builds_live_summary_through_session_dispatcher()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        var gateway = new DispatchingProjectGateway();
+        var sessionTools = new SessionTools(
+            gateway,
+            new AgentSessionManager(),
+            new DestructiveGuard(),
+            new RenderJobManager());
+
+        ToolResult<CreateProjectResponse> created = await sessionTools.CreateProject(
+            Path.Combine(root, "live-summary.bep"),
+            width: 640,
+            height: 360,
+            frameRate: 30,
+            duration: "00:00:04");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(created.IsSuccess, Is.True, created.Error?.Message);
+            Assert.That(created.Value!.Summary.Scenes, Has.Count.EqualTo(1));
+            Assert.That(gateway.LastSession!.InvokeCount, Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public async Task Add_scene_operates_on_the_passed_session_not_the_current_one()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        var manager = new AgentSessionManager();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        var gateway = new FileProjectSessionGateway(source, manager);
+
+        FileEditingSession sessionB = TestWorkspace.CreateFileSession(source, new ProjectCreateOptions(
+            Path.Combine(root, "b.bep"), 640, 360, new Rational(30), TimeSpan.FromSeconds(4)));
+        sessionB.Save(skipConflictCheck: true);
+
+        // The gateway uses the passed session, not the current one: add_scene targets B, and B is
+        // the only scene collection mutated.
+        ProjectSceneResult result = await gateway.AddSceneAsync(
+            sessionB, new SceneCreateOptions(320, 240, TimeSpan.Zero, TimeSpan.FromSeconds(2), "added"));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Session, Is.SameAs(sessionB));
+            Assert.That(sessionB.Project.Items.OfType<Scene>().Count(), Is.EqualTo(2));
+        });
+
+        // A session swapped out of the source is disposed, so add_scene authorized for it is
+        // rejected rather than silently retargeting the new current project.
+        FileEditingSession sessionC = TestWorkspace.CreateFileSession(source, new ProjectCreateOptions(
+            Path.Combine(root, "c.bep"), 640, 360, new Rational(30), TimeSpan.FromSeconds(4)));
+        sessionC.Save(skipConflictCheck: true);
+
+        await Assert.ThrowsAsync<SessionUnavailableException>(async () => await gateway.AddSceneAsync(
+            sessionB, new SceneCreateOptions(320, 240, TimeSpan.Zero, TimeSpan.FromSeconds(2), "stale")));
+    }
+
+    private static RecoveredProjectFixture CreateProjectWithMalformedElement(string root)
+    {
+        string projectPath = Path.Combine(root, "recovered-project.bep");
+        Project project = ProjectOperations.CreateProject(new ProjectCreateOptions(
+            projectPath,
+            64,
+            64,
+            new Rational(30),
+            TimeSpan.FromSeconds(1)));
+        Scene scene = project.Items.OfType<Scene>().Single();
+        string sceneDirectory = Path.GetDirectoryName(scene.Uri!.LocalPath)!;
+        var healthy = new Element
+        {
+            Name = { Value = "Healthy element" },
+            Length = { Value = MediaTime.FromSeconds(1) },
+            Uri = new Uri(Path.Combine(sceneDirectory, "healthy-element.belm")),
+        };
+        healthy.AddObject(new RectShape
+        {
+            Width = { Value = 32 },
+            Height = { Value = 32 },
+            Fill = { Value = Brushes.White },
+        });
+        var malformed = new Element
+        {
+            Name = { Value = "Malformed element" },
+            Length = { Value = MediaTime.FromSeconds(1) },
+            Uri = new Uri(Path.Combine(sceneDirectory, "malformed-element.belm")),
+        };
+        malformed.AddObject(new RectShape
+        {
+            Width = { Value = 16 },
+            Height = { Value = 16 },
+            Fill = { Value = Brushes.Red },
+        });
+        scene.Children.Add(healthy);
+        scene.Children.Add(malformed);
+        ProjectOperations.Save(project);
+
+        byte[] malformedBytes = System.Text.Encoding.UTF8.GetBytes(
+            $"{{\"Id\":\"{malformed.Id.Value}\",\"Name\":\"Malformed element\",\"Objects\":[");
+        File.WriteAllBytes(malformed.Uri!.LocalPath, malformedBytes);
+        return new RecoveredProjectFixture(
+            projectPath,
+            healthy.Uri!.LocalPath,
+            healthy.Id.Value,
+            malformed.Uri.LocalPath,
+            malformed.Id.Value,
+            malformedBytes);
+    }
+
+    public sealed class AnimatedValueHolder : EngineObject
+    {
+        public AnimatedValueHolder()
+        {
+            ScanProperties<AnimatedValueHolder>();
+        }
+
+        public IExpressionProperty<EngineObject?> AnimatedValue { get; } = Property.CreateAnimatable<EngineObject?>();
+    }
+
+    private sealed record RecoveredProjectFixture(
+        string ProjectPath,
+        string HealthyPath,
+        Guid HealthyId,
+        string MalformedPath,
+        Guid MalformedId,
+        byte[] MalformedBytes);
+
+    private sealed class DispatchingProjectGateway : IProjectSessionGateway
+    {
+        public DispatchingTestSession? LastSession { get; private set; }
+
+        public ValueTask<ProjectSessionResult> OpenProjectAsync(string fullPath, CancellationToken cancellationToken = default)
+            => CreateProjectAsync(new ProjectCreateOptions(fullPath, 640, 360, new Rational(30), TimeSpan.FromSeconds(4)), cancellationToken);
+
+        public ValueTask<ProjectSessionResult> CreateProjectAsync(
+            ProjectCreateOptions options,
+            CancellationToken cancellationToken = default)
+        {
+            Project project = ProjectOperations.CreateProject(options);
+            Scene scene = project.Items.OfType<Scene>().Single();
+            LastSession = new DispatchingTestSession(scene);
+            return ValueTask.FromResult(new ProjectSessionResult(LastSession, project));
+        }
+
+        public ValueTask<ProjectSceneResult> AddSceneAsync(
+            IEditingSession activeSession,
+            SceneCreateOptions options,
+            CancellationToken cancellationToken = default)
+        {
+            throw new NotSupportedException();
+        }
+    }
+}

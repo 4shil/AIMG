@@ -317,3 +317,323 @@ public sealed class CompareSceneWithMediaToolTests
             Assert.That(Directory.GetFiles(workspace, "*.png"), Is.Empty);
         });
     }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Compare_scene_with_media_keeps_the_largest_pair_count_visible_in_the_image(bool writeSheet)
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        string video = WriteVideo(workspace);
+        Scene scene = CreateColorScene(workspace);
+        using var session = new AgentToolkitTestSession(scene);
+        RenderTools tools = CreateTools(session, new ReferenceMediaDecoderInfo());
+
+        CallToolResult call = await tools.CompareSceneWithMedia(
+            video,
+            sampleCount: 24,
+            outputPath: writeSheet ? Path.Combine(workspace, "sheet.png") : null,
+            returnImageContent: true,
+            cancellationToken: CancellationToken.None);
+        using SKBitmap image = SKBitmap.Decode(
+            call.Content.OfType<ImageContentBlock>().Single().DecodedData.ToArray());
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(Math.Max(image.Width, image.Height), Is.LessThanOrEqualTo(ImagePreviewEncoder.DefaultMaxLongEdge));
+            Assert.That(Math.Min(image.Width, image.Height), Is.GreaterThan(400));
+        });
+    }
+
+    [Test]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Compare_scene_with_media_rejects_output_path_equal_to_the_reference(bool confirmOverwrite)
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        string video = WriteVideo(workspace);
+        var decoder = new ReferenceMediaDecoderInfo();
+        Scene scene = CreateColorScene(workspace);
+        using var session = new AgentToolkitTestSession(scene);
+        RenderTools tools = CreateTools(session, decoder);
+
+        ToolResult<CompareSceneWithMediaResponse> result = ToolResultReader.Read<CompareSceneWithMediaResponse>(
+            await tools.CompareSceneWithMedia(
+                video,
+                timeSeconds: [0.5],
+                outputPath: video,
+                confirmOverwrite: confirmOverwrite,
+                cancellationToken: CancellationToken.None));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.False);
+            Assert.That(result.Error!.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(result.Error.Target, Is.EqualTo("outputPath"));
+            Assert.That(new FileInfo(video).Length, Is.Zero);
+        });
+    }
+
+    [Test]
+    [TestCase("empty-times", "timeSeconds")]
+    [TestCase("too-many-times", "timeSeconds")]
+    [TestCase("nan-time", "timeSeconds")]
+    [TestCase("negative-time", "timeSeconds")]
+    [TestCase("outside-scene", "timeSeconds")]
+    [TestCase("reference-without-times", "referenceTimeSeconds")]
+    [TestCase("reference-length-mismatch", "referenceTimeSeconds")]
+    [TestCase("reference-with-offset", "referenceOffsetSeconds")]
+    [TestCase("reference-negative", "referenceTimeSeconds")]
+    [TestCase("reference-nan", "referenceTimeSeconds")]
+    [TestCase("reference-past-end", "referenceTimeSeconds")]
+    [TestCase("offset-nan", "referenceOffsetSeconds")]
+    [TestCase("empty-overlap", "referenceOffsetSeconds")]
+    [TestCase("derived-reference-negative", "referenceOffsetSeconds")]
+    [TestCase("derived-reference-past-end", "referenceOffsetSeconds")]
+    [TestCase("sample-count-zero", "sampleCount")]
+    [TestCase("sample-count-25", "sampleCount")]
+    [TestCase("relative-reference", "referencePath")]
+    [TestCase("relative-output", "outputPath")]
+    public async Task Compare_scene_with_media_rejects_invalid_arguments(string scenario, string expectedTarget)
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        string video = WriteVideo(workspace);
+        var decoder = new ReferenceMediaDecoderInfo();
+        Scene scene = CreateColorScene(workspace);
+        using var session = new AgentToolkitTestSession(scene);
+        RenderTools tools = CreateTools(session, decoder);
+        string referencePath = video;
+        double[]? timeSeconds = null;
+        double[]? referenceTimeSeconds = null;
+        double referenceOffsetSeconds = 0;
+        int sampleCount = 5;
+        string? outputPath = null;
+        switch (scenario)
+        {
+            case "empty-times":
+                timeSeconds = [];
+                break;
+            case "too-many-times":
+                timeSeconds = Enumerable.Range(0, 25).Select(index => index * 0.1).ToArray();
+                break;
+            case "nan-time":
+                timeSeconds = [double.NaN];
+                break;
+            case "negative-time":
+                timeSeconds = [-0.1];
+                break;
+            case "outside-scene":
+                timeSeconds = [3.5];
+                break;
+            case "reference-without-times":
+                referenceTimeSeconds = [0.5];
+                break;
+            case "reference-length-mismatch":
+                timeSeconds = [0.5];
+                referenceTimeSeconds = [0.5, 1.0];
+                break;
+            case "reference-with-offset":
+                timeSeconds = [0.5];
+                referenceTimeSeconds = [0.5];
+                referenceOffsetSeconds = 0.1;
+                break;
+            case "reference-negative":
+                timeSeconds = [0.5];
+                referenceTimeSeconds = [-0.1];
+                break;
+            case "reference-nan":
+                timeSeconds = [0.5];
+                referenceTimeSeconds = [double.NaN];
+                break;
+            case "reference-past-end":
+                timeSeconds = [0.5, 1.0];
+                referenceTimeSeconds = [0.5, 3.0];
+                break;
+            case "offset-nan":
+                referenceOffsetSeconds = double.NaN;
+                break;
+            case "empty-overlap":
+                referenceOffsetSeconds = 5;
+                break;
+            case "derived-reference-negative":
+                timeSeconds = [0.1];
+                referenceOffsetSeconds = -0.5;
+                break;
+            case "derived-reference-past-end":
+                timeSeconds = [2.9];
+                referenceOffsetSeconds = 0.5;
+                break;
+            case "sample-count-zero":
+                sampleCount = 0;
+                break;
+            case "sample-count-25":
+                sampleCount = 25;
+                break;
+            case "relative-reference":
+                referencePath = "reference.testmedia";
+                break;
+            case "relative-output":
+                outputPath = "comparison.png";
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(scenario), scenario, null);
+        }
+
+        ToolResult<CompareSceneWithMediaResponse> result = ToolResultReader.Read<CompareSceneWithMediaResponse>(
+            await tools.CompareSceneWithMedia(
+                referencePath,
+                timeSeconds: timeSeconds,
+                referenceTimeSeconds: referenceTimeSeconds,
+                referenceOffsetSeconds: referenceOffsetSeconds,
+                sampleCount: sampleCount,
+                outputPath: outputPath,
+                cancellationToken: CancellationToken.None));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.False);
+            Assert.That(result.Error!.Code, Is.EqualTo(ErrorCode.ValidationRejected), scenario);
+            Assert.That(result.Error.Target, Is.EqualTo(expectedTarget), scenario);
+            if (scenario == "reference-past-end")
+            {
+                Assert.That(result.Error.Message, Does.Contain("referenceTimeSeconds[1]"));
+            }
+        });
+    }
+
+    [Test]
+    public async Task Compare_scene_with_media_maps_an_unreadable_reference_to_media_unsupported()
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        string video = WriteVideo(workspace);
+        var decoder = new ReferenceMediaDecoderInfo { FailAtFrame = 0 };
+        Scene scene = CreateColorScene(workspace);
+        using var session = new AgentToolkitTestSession(scene);
+        RenderTools tools = CreateTools(session, decoder);
+
+        ToolResult<CompareSceneWithMediaResponse> result = ToolResultReader.Read<CompareSceneWithMediaResponse>(
+            await tools.CompareSceneWithMedia(
+                video,
+                timeSeconds: [0.5],
+                cancellationToken: CancellationToken.None));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.False);
+            Assert.That(result.Error!.Code, Is.EqualTo(ErrorCode.MediaUnsupported));
+            Assert.That(result.Error.Target, Is.EqualTo(video));
+        });
+    }
+
+    [Test]
+    public async Task Compare_scene_with_media_reports_media_not_found_for_a_missing_reference()
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        string video = Path.Combine(workspace, "missing.testmedia");
+        var decoder = new ReferenceMediaDecoderInfo();
+        Scene scene = CreateColorScene(workspace);
+        using var session = new AgentToolkitTestSession(scene);
+        RenderTools tools = CreateTools(session, decoder);
+
+        ToolResult<CompareSceneWithMediaResponse> result = ToolResultReader.Read<CompareSceneWithMediaResponse>(
+            await tools.CompareSceneWithMedia(
+                video,
+                timeSeconds: [0.5],
+                cancellationToken: CancellationToken.None));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.False);
+            Assert.That(result.Error!.Code, Is.EqualTo(ErrorCode.MediaNotFound));
+            Assert.That(result.Error.Target, Is.EqualTo(video));
+        });
+    }
+
+    private static RenderTools CreateTools(AgentToolkitTestSession session, ReferenceMediaDecoderInfo decoder)
+    {
+        var decoders = new DecoderRegistry(new());
+        decoders.Register(decoder);
+        return TestRenderTools.Create(session.CreateManager(), decoders: decoders);
+    }
+
+    private static Scene CreateVideoScene(string workspace, string videoPath, double sceneStartSeconds)
+    {
+        var scene = new Scene(160, 90, "video-scene")
+        {
+            Duration = { Value = MediaTime.FromSeconds(3) },
+            Uri = new Uri(Path.Combine(workspace, "Scene.scene")),
+        };
+        if (sceneStartSeconds != 0)
+        {
+            scene.Start.Value = MediaTime.FromSeconds(sceneStartSeconds);
+        }
+
+        var element = new Element
+        {
+            Start = { Value = MediaTime.FromSeconds(sceneStartSeconds) },
+            Length = { Value = MediaTime.FromSeconds(3) },
+            Uri = new Uri(Path.Combine(workspace, "video.belm")),
+        };
+        var source = new VideoSource();
+        source.ReadFrom(new Uri(videoPath));
+        element.Objects.Add(new SourceVideo
+        {
+            Source = { Value = source },
+            OffsetPosition = { Value = MediaTime.Zero },
+            Speed = { Value = 100 },
+        });
+        scene.Children.Add(element);
+        return scene;
+    }
+
+    private static Scene CreateColorScene(string workspace, bool sideBars = false)
+    {
+        var scene = new Scene(160, 90, "color-scene")
+        {
+            Duration = { Value = MediaTime.FromSeconds(3) },
+            Uri = new Uri(Path.Combine(workspace, "Scene.scene")),
+        };
+        if (sideBars)
+        {
+            AddRectElement(scene, workspace, "bars.belm", 160, 90, Colors.Black, zIndex: 0);
+            AddRectElement(scene, workspace, "center.belm", 120, 90, Colors.Red, zIndex: 1);
+        }
+        else
+        {
+            AddRectElement(scene, workspace, "full.belm", 160, 90, Colors.Red, zIndex: 0);
+        }
+
+        return scene;
+    }
+
+    private static void AddRectElement(
+        Scene scene,
+        string workspace,
+        string fileName,
+        float width,
+        float height,
+        Color color,
+        int zIndex)
+    {
+        var element = new Element
+        {
+            Start = { Value = MediaTime.Zero },
+            Length = { Value = MediaTime.FromSeconds(3) },
+            ZIndex = { Value = zIndex },
+            Uri = new Uri(Path.Combine(workspace, fileName)),
+        };
+        element.Objects.Add(new RectShape
+        {
+            Width = { Value = width },
+            Height = { Value = height },
+            Fill = { Value = new SolidColorBrush(color) },
+        });
+        scene.Children.Add(element);
+    }
+
+    private static string WriteVideo(string workspace)
+    {
+        string path = Path.Combine(workspace, "reference.testmedia");
+        File.WriteAllBytes(path, []);
+        return path;
+    }
+}
