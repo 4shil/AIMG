@@ -727,3 +727,732 @@ public sealed class RenderToolsStoryboardTests
         var scene = new Scene(1920, 1080, "full-hd")
         {
             Duration = { Value = MediaTime.FromSeconds(3) },
+            Uri = new Uri(Path.Combine(workspace, "Scene.scene"))
+        };
+        AddColorRectElement(scene, workspace, "opening", MediaTime.Zero, MediaTime.FromSeconds(1), 1920, 1080, Colors.Red);
+        AddColorRectElement(scene, workspace, "middle", MediaTime.FromSeconds(1), MediaTime.FromSeconds(1), 1920, 1080, Colors.Blue);
+        AddColorRectElement(scene, workspace, "closing", MediaTime.FromSeconds(2), MediaTime.FromSeconds(1), 1920, 1080, Colors.Green);
+        using var session = new AgentToolkitTestSession(scene);
+        RenderTools tools = CreateTools(session);
+
+        CallToolResult call = await tools.RenderStoryboard(
+            shots: [
+                new StoryboardShotInput("opening", 0.5),
+                new StoryboardShotInput("detail", 1.5),
+                new StoryboardShotInput("closing", 2.5)
+            ],
+            outputDirectory: Path.Combine(workspace, "storyboards"),
+            basename: "full-hd",
+            returnImageContent: true,
+            cancellationToken: CancellationToken.None);
+        ToolResult<RenderStoryboardResult> result = ToolResultReader.Read<RenderStoryboardResult>(call);
+
+        Assert.That(result.IsSuccess, Is.True, result.Error?.Message);
+        RenderStoryboardResponse response = result.Value!.Result!;
+        using SKBitmap sheet = SKBitmap.Decode(response.ContactSheetPath);
+        using SKBitmap preview = Decode(call.Content.OfType<ImageContentBlock>().Single());
+        int captionTop = StoryboardRenderer.Padding + 540;
+        Assert.Multiple(() =>
+        {
+            // Every still is written at the full render size, as a PNG.
+            foreach (string stillPath in response.Shots.Select(shot => shot.StillPath))
+            {
+                using SKCodec codec = SKCodec.Create(stillPath);
+                Assert.That(codec.Info.Size, Is.EqualTo(new SKSizeI(1920, 1080)), stillPath);
+                Assert.That(PngInspector.ZlibLevelFlag(stillPath), Is.EqualTo(PngInspector.FastestZlibLevelFlag), stillPath);
+            }
+
+            // Three cells of 960 x 540 in one row, with the label strip below them.
+            Assert.That(sheet.Width, Is.EqualTo(32 + (3 * 960) + (2 * 16)));
+            Assert.That(sheet.Height, Is.EqualTo(32 + 540 + StoryboardRenderer.LabelHeight));
+            Assert.That(PngInspector.ZlibLevelFlag(response.ContactSheetPath), Is.EqualTo(PngInspector.FastestZlibLevelFlag));
+            SKColor firstCell = sheet.GetPixel(StoryboardRenderer.Padding + 480, StoryboardRenderer.Padding + 270);
+            Assert.That(firstCell.Red, Is.GreaterThan(250));
+            Assert.That(firstCell.Green, Is.LessThan(5));
+            Assert.That(firstCell.Blue, Is.LessThan(5));
+            Assert.That(ContainsDarkText(sheet, captionTop, captionTop + StoryboardRenderer.LabelHeight), Is.True);
+
+            // The preview is drawn from the same cells, and still fits the preview limit.
+            Assert.That(Math.Max(preview.Width, preview.Height), Is.LessThanOrEqualTo(ImagePreviewEncoder.DefaultMaxLongEdge));
+            Assert.That(preview.Width, Is.GreaterThan(500));
+        });
+    }
+
+    [Test]
+    public async Task Render_still_return_image_content_appends_downscaled_png()
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        var scene = new Scene(1600, 900, "large-still")
+        {
+            Duration = { Value = MediaTime.FromSeconds(1) },
+            Uri = new Uri(Path.Combine(workspace, "Scene.scene"))
+        };
+        AddColorRectElement(scene, workspace, "large background", MediaTime.Zero, MediaTime.FromSeconds(1), 1600, 900, Colors.Red);
+        using var session = new AgentToolkitTestSession(scene);
+        RenderTools tools = CreateTools(session);
+
+        CallToolResult call = await tools.RenderStill(
+            Path.Combine(workspace, "large-still.png"),
+            returnImageContent: true,
+            cancellationToken: CancellationToken.None);
+        ToolResult<RenderStillResponse> result = ToolResultReader.Read<RenderStillResponse>(call);
+        ImageContentBlock image = call.Content.OfType<ImageContentBlock>().Single();
+        using SKBitmap bitmap = Decode(image);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.True, result.Error?.Message);
+            Assert.That(result.Value!.Width, Is.EqualTo(1600));
+            Assert.That(result.Value.Height, Is.EqualTo(900));
+            Assert.That(call.Content.OfType<TextContentBlock>(), Has.Exactly(1).Items);
+            Assert.That(image.MimeType, Is.EqualTo("image/png"));
+            Assert.That(Math.Max(bitmap.Width, bitmap.Height), Is.EqualTo(ImagePreviewEncoder.DefaultMaxLongEdge));
+        });
+    }
+
+    [TestCase("render_still")]
+    [TestCase("export_video")]
+    [TestCase("render_storyboard")]
+    [TestCase("measure_frame_differences")]
+    [TestCase("compare_scene_with_media")]
+    public async Task Every_render_scale_tool_rejects_over_limit_extent_before_rendering(string toolName)
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        var scene = new Scene(1920, 1080, $"oversized-{toolName}")
+        {
+            Duration = { Value = MediaTime.FromSeconds(1) },
+            Uri = new Uri(Path.Combine(workspace, "Scene.scene"))
+        };
+        using var session = new AgentToolkitTestSession(scene);
+        RenderTools tools = CreateTools(session);
+        // The overwrite guard, and for .webm the encoder preflight, would reject first if the extent check ran late.
+        string existingOutput = Path.Combine(workspace, toolName == "export_video" ? "oversized.webm" : "oversized.png");
+        File.WriteAllText(existingOutput, "existing output");
+
+        ToolError? error;
+        switch (toolName)
+        {
+            case "render_still":
+                error = ToolResultReader.Read<RenderStillResponse>(
+                    await tools.RenderStill(
+                        existingOutput,
+                        renderScale: 9f,
+                        confirmOverwrite: false,
+                        cancellationToken: CancellationToken.None)).Error;
+                break;
+            case "export_video":
+                error = (await tools.ExportVideo(
+                    existingOutput,
+                    renderScale: 9f,
+                    confirmOverwrite: false,
+                    cancellationToken: CancellationToken.None)).Error;
+                break;
+            case "render_storyboard":
+                error = ToolResultReader.Read<RenderStoryboardResult>(
+                    await tools.RenderStoryboard(
+                        timeSeconds: [0],
+                        outputDirectory: Path.Combine(workspace, "oversized-storyboard"),
+                        renderScale: 9,
+                        cancellationToken: CancellationToken.None)).Error;
+                break;
+            case "measure_frame_differences":
+                error = (await tools.MeasureFrameDifferences(
+                    timeSeconds: [0, 0.5],
+                    renderScale: 9,
+                    cancellationToken: CancellationToken.None)).Error;
+                break;
+            case "compare_scene_with_media":
+                error = ToolResultReader.Read<CompareSceneWithMediaResponse>(
+                    await tools.CompareSceneWithMedia(
+                        Path.Combine(workspace, "reference.testcuts"),
+                        timeSeconds: [0],
+                        renderScale: 9,
+                        cancellationToken: CancellationToken.None)).Error;
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(toolName), toolName, null);
+        }
+
+        AssertRenderScaleLimitError(error, "17280x9720");
+    }
+
+    [Test]
+    public async Task Render_storyboard_rejects_image_content_for_background_job()
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        Scene scene = CreateStaticStoryboardScene(workspace);
+        using var session = new AgentToolkitTestSession(scene);
+        RenderTools tools = CreateTools(session);
+
+        CallToolResult call = await tools.RenderStoryboard(
+            outputDirectory: Path.Combine(workspace, "storyboards"),
+            basename: "bg-with-image",
+            background: true,
+            returnImageContent: true,
+            cancellationToken: CancellationToken.None);
+        ToolResult<RenderStoryboardResult> result = ToolResultReader.Read<RenderStoryboardResult>(call);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.False);
+            Assert.That(result.Error!.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(call.Content.OfType<ImageContentBlock>(), Is.Empty);
+        });
+    }
+
+    [Test]
+    public async Task Busy_output_operation_is_rejected_before_session_capture()
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        var outputOperations = new RejectingOutputOperationLeaseProvider();
+        RenderTools tools = TestRenderTools.Create(new AgentSessionManager(), outputOperations: outputOperations);
+
+        ToolResult<RenderStillResponse> still = ToolResultReader.Read<RenderStillResponse>(
+            await tools.RenderStill(Path.Combine(workspace, "busy-still.png"), cancellationToken: CancellationToken.None));
+        ToolResult<RenderStoryboardResult> storyboard = ToolResultReader.Read<RenderStoryboardResult>(
+            await tools.RenderStoryboard(workspace, background: true, cancellationToken: CancellationToken.None));
+        ToolResult<FrameDifferenceResponse> motion = await tools.MeasureFrameDifferences(
+            cancellationToken: CancellationToken.None);
+        ToolResult<ExportVideoResult> export = await tools.ExportVideo(
+            Path.Combine(workspace, "busy-export.unknown"),
+            background: true,
+            cancellationToken: CancellationToken.None);
+        ToolResult<CompareSceneWithMediaResponse> comparison = ToolResultReader.Read<CompareSceneWithMediaResponse>(
+            await tools.CompareSceneWithMedia(
+                Path.Combine(workspace, "busy-reference.testcuts"),
+                cancellationToken: CancellationToken.None));
+
+        Assert.Multiple(() =>
+        {
+            AssertWorkspaceBusy(still);
+            AssertWorkspaceBusy(storyboard);
+            AssertWorkspaceBusy(motion);
+            AssertWorkspaceBusy(export);
+            AssertWorkspaceBusy(comparison);
+            Assert.That(outputOperations.AcquireAttempts, Is.EqualTo(5));
+            Assert.That(Directory.GetFiles(workspace, "*", SearchOption.AllDirectories), Is.Empty);
+        });
+    }
+
+    [Test]
+    public async Task Background_enqueue_failure_releases_the_caller_owned_output_operation_once()
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        using var session = new AgentToolkitTestSession(CreateStaticScene(workspace));
+        var outputOperations = new TrackingOutputOperationLeaseProvider();
+        var renderJobs = new RenderJobManager();
+        renderJobs.Dispose();
+        RenderTools tools = CreateTools(
+            session,
+            outputOperations,
+            renderJobs: renderJobs);
+
+        ToolResult<RenderStoryboardResult> result = ToolResultReader.Read<RenderStoryboardResult>(
+            await tools.RenderStoryboard(
+                outputDirectory: Path.Combine(workspace, "enqueue-failure"),
+                basename: "busy",
+                background: true,
+                cancellationToken: CancellationToken.None));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.False);
+            Assert.That(result.Error!.Code, Is.EqualTo("internal_error"));
+            Assert.That(outputOperations.AcquireAttempts, Is.EqualTo(1));
+            Assert.That(outputOperations.Lease, Is.Not.Null);
+            Assert.That(outputOperations.Lease!.DisposeCount, Is.EqualTo(1));
+            Assert.That(Directory.GetFiles(workspace, "*", SearchOption.AllDirectories), Is.Empty);
+        });
+    }
+
+    [Test]
+    public async Task Background_storyboard_transfers_its_output_operation_to_the_queued_job()
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        using var session = new AgentToolkitTestSession(CreateStaticScene(workspace));
+        var outputOperations = new TrackingOutputOperationLeaseProvider();
+        using var renderJobs = new RenderJobManager();
+        var blockerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseBlocker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string blockerJob = renderJobs.Enqueue("blocker", async (_, _) =>
+        {
+            blockerStarted.TrySetResult();
+            await releaseBlocker.Task.ConfigureAwait(false);
+            return JsonValue.Create(true)!;
+        }, new CountingLease());
+        await blockerStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        RenderTools tools = CreateTools(
+            session,
+            outputOperations,
+            renderJobs);
+
+        try
+        {
+            ToolResult<RenderStoryboardResult> started = ToolResultReader.Read<RenderStoryboardResult>(
+                await tools.RenderStoryboard(
+                    outputDirectory: Path.Combine(workspace, "queued-storyboard"),
+                    basename: "queued",
+                    background: true,
+                    cancellationToken: CancellationToken.None));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(started.IsSuccess, Is.True, started.Error?.Message);
+                Assert.That(started.Value!.Status, Is.EqualTo("running"));
+                Assert.That(outputOperations.Lease, Is.Not.Null);
+                Assert.That(outputOperations.Lease!.DisposeCount, Is.EqualTo(0));
+            });
+
+            string storyboardJob = started.Value!.JobId!;
+            tools.CancelRenderJob(storyboardJob);
+            RenderJobSnapshot cancelled = await PollUntilTerminalAsync(tools, storyboardJob);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(cancelled.State, Is.EqualTo("cancelled"));
+                Assert.That(outputOperations.Lease!.DisposeCount, Is.EqualTo(1));
+                Assert.That(Directory.GetFiles(workspace, "*", SearchOption.AllDirectories), Is.Empty);
+            });
+        }
+        finally
+        {
+            releaseBlocker.TrySetResult();
+            await PollUntilTerminalAsync(tools, blockerJob);
+        }
+    }
+
+    [Test]
+    public async Task Render_still_holds_output_operation_until_the_file_is_complete()
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        string expectedPath = Path.Combine(workspace, "leased-still.png");
+        using var session = new AgentToolkitTestSession(CreateStaticScene(workspace));
+        var outputOperations = new CompletionObservingOutputOperationLeaseProvider(
+            () => File.Exists(expectedPath) && new FileInfo(expectedPath).Length > 0);
+        RenderTools tools = CreateTools(session, outputOperations);
+
+        ToolResult<RenderStillResponse> result = ToolResultReader.Read<RenderStillResponse>(
+            await tools.RenderStill(expectedPath, cancellationToken: CancellationToken.None));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.True, result.Error?.Message);
+            Assert.That(outputOperations.AcquireAttempts, Is.EqualTo(1));
+            Assert.That(outputOperations.FileWasCompleteWhenReleased, Is.True);
+            Assert.That(result.Value!.OutputPath, Is.EqualTo(expectedPath));
+            Assert.That(Directory.GetDirectories(workspace), Is.Empty, "Rendering a still must not create an output directory.");
+        });
+    }
+
+    private static IEnumerable<TestCaseData> InvalidStoryboardTimeCases()
+    {
+        yield return new TestCaseData(Array.Empty<double>(), "at least one");
+        yield return new TestCaseData(new[] { double.NaN }, "finite");
+        yield return new TestCaseData(new[] { -0.1 }, "outside the scene range");
+        yield return new TestCaseData(new[] { 3.1 }, "outside the scene range");
+        yield return new TestCaseData(new[] { 1.0, 1.0 }, "duplicate");
+    }
+
+    private static async Task<RenderJobSnapshot> PollUntilTerminalAsync(RenderTools tools, string jobId)
+    {
+        for (int attempt = 0; attempt < 300; attempt++)
+        {
+            ToolResult<RenderJobSnapshot> poll = tools.ReadRenderJob(jobId);
+            Assert.That(poll.IsSuccess, Is.True, poll.Error?.Message);
+            if (poll.Value!.State != "running")
+            {
+                return poll.Value;
+            }
+
+            await Task.Delay(100);
+        }
+
+        Assert.Fail($"Render job '{jobId}' did not reach a terminal state in time.");
+        throw new InvalidOperationException("unreachable");
+    }
+
+    [Test]
+    public void Resolve_frame_sample_times_clamp_the_exclusive_scene_end_to_the_last_renderable_flick()
+    {
+        var scene = new Scene(320, 180, "clamp-edge") { Duration = { Value = MediaTime.FromSeconds(2) } };
+
+        IReadOnlyList<MediaTime> samples = RenderTools.ResolveFrameSampleTimes(
+            scene, [0.0, scene.Duration.Value.ToSeconds()], sampleCount: 2);
+
+        Assert.That(samples, Is.EqualTo(new[] { MediaTime.Zero, scene.Duration.Value - new MediaTime(1) }));
+    }
+
+    [Test]
+    public async Task Frame_measurement_rejects_times_that_all_clamp_to_a_single_sample()
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        var scene = new Scene(320, 180, "clamp-collapse")
+        {
+            Duration = { Value = MediaTime.FromSeconds(2) },
+            Uri = new Uri(Path.Combine(workspace, "Scene.scene"))
+        };
+        AddColorRectElement(scene, workspace, "bg", MediaTime.Zero, MediaTime.FromSeconds(2), 320, 180, Colors.Red);
+        using var session = new AgentToolkitTestSession(scene);
+        RenderTools tools = CreateTools(session);
+
+        // Both times sit past the 2s duration, so each clamps to 2s and Distinct() collapses to one
+        // sample — which must surface as a validation error, not an unmapped analyzer exception.
+        ToolResult<FrameDifferenceResponse> result = await tools.MeasureFrameDifferences(
+            timeSeconds: [5.0, 6.0],
+            sampleCount: 2,
+            cancellationToken: CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.False);
+            Assert.That(result.Error!.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(result.Error.Target, Is.EqualTo("timeSeconds"));
+        });
+    }
+
+    [Test]
+    public async Task Export_video_rejects_a_relative_path_before_the_encoder_preflight()
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        using var session = new AgentToolkitTestSession(CreateStaticScene(workspace));
+        RenderTools tools = CreateTools(session);
+
+        // .webm needs the FFmpeg worker, which a test host may lack; the path is still checked first.
+        ToolResult<ExportVideoResult> result = await tools.ExportVideo(
+            "movie.webm",
+            cancellationToken: CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.False);
+            Assert.That(result.Error!.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(result.Error.Target, Is.EqualTo("outputPath"));
+        });
+    }
+
+    [Test]
+    public async Task Audio_rhythm_analysis_rejects_a_relative_path()
+    {
+        RenderTools tools = TestRenderTools.Create(new AgentSessionManager());
+
+        ToolResult<AnalyzeAudioRhythmResponse> result = await tools.AnalyzeAudioRhythm(
+            "beat.wav",
+            cancellationToken: CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.False);
+            Assert.That(result.Error!.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(result.Error.Target, Is.EqualTo("path"));
+        });
+    }
+
+    private static RenderTools CreateTools(
+        AgentToolkitTestSession session,
+        IOutputOperationLeaseProvider? outputOperations = null,
+        RenderJobManager? renderJobs = null)
+        => TestRenderTools.Create(session.CreateManager(), renderJobs: renderJobs, outputOperations: outputOperations);
+
+    private static void AssertWorkspaceBusy<T>(ToolResult<T> result)
+    {
+        Assert.That(result.IsSuccess, Is.False);
+        Assert.That(result.Error!.Code, Is.EqualTo(ErrorCode.WorkspaceBusy));
+        Assert.That(result.Error.Hint, Does.Contain("Retry"));
+    }
+
+    private sealed class RejectingOutputOperationLeaseProvider : IOutputOperationLeaseProvider
+    {
+        public int AcquireAttempts { get; private set; }
+
+        public IDisposable? TryBeginOutputOperation()
+        {
+            AcquireAttempts++;
+            return null;
+        }
+    }
+
+    private sealed class CompletionObservingOutputOperationLeaseProvider(Func<bool> isFileComplete)
+        : IOutputOperationLeaseProvider
+    {
+        public int AcquireAttempts { get; private set; }
+
+        public bool FileWasCompleteWhenReleased { get; private set; }
+
+        public IDisposable? TryBeginOutputOperation()
+        {
+            AcquireAttempts++;
+            return new CountingLease(() => FileWasCompleteWhenReleased = isFileComplete());
+        }
+    }
+
+    private sealed class TrackingOutputOperationLeaseProvider : IOutputOperationLeaseProvider
+    {
+        public int AcquireAttempts { get; private set; }
+
+        public CountingLease? Lease { get; private set; }
+
+        public IDisposable? TryBeginOutputOperation()
+        {
+            AcquireAttempts++;
+            Lease = new CountingLease();
+            return Lease;
+        }
+    }
+
+    private static Scene CreateStaticStoryboardScene(string workspace)
+    {
+        var scene = new Scene(320, 180, "storyboard")
+        {
+            Duration = { Value = MediaTime.FromSeconds(3) },
+            Uri = new Uri(Path.Combine(workspace, "Scene.scene"))
+        };
+        AddColorRectElement(scene, workspace, "opening", MediaTime.Zero, MediaTime.FromSeconds(1), 320, 180, Colors.Red);
+        AddColorRectElement(scene, workspace, "middle", MediaTime.FromSeconds(1), MediaTime.FromSeconds(1), 320, 180, Colors.Blue);
+        AddColorRectElement(scene, workspace, "closing", MediaTime.FromSeconds(2), MediaTime.FromSeconds(1), 320, 180, Colors.Green);
+        return scene;
+    }
+
+    private static Scene CreateStaticScene(string workspace)
+    {
+        var scene = new Scene(320, 180, "static-scene")
+        {
+            Duration = { Value = MediaTime.FromSeconds(3) },
+            Uri = new Uri(Path.Combine(workspace, "Scene.scene"))
+        };
+        AddColorRectElement(scene, workspace, "Background plate", MediaTime.Zero, MediaTime.FromSeconds(3), 320, 180, Color.Parse("#ff20242b"));
+        AddColorRoundedRectElement(scene, workspace, "Title backing plate", MediaTime.Zero, MediaTime.FromSeconds(3), 120, 44, Color.Parse("#eeedf0e8"));
+        AddTextElement(scene, workspace, "Launch notes", MediaTime.Zero, MediaTime.FromSeconds(3));
+        AddEllipseElement(scene, workspace, "Soft accent", MediaTime.Zero, MediaTime.FromSeconds(3));
+        return scene;
+    }
+
+    private static Scene CreateEyeTraceScene(string workspace, bool jumpAcrossCut)
+    {
+        var scene = new Scene(320, 180, "eye-trace")
+        {
+            Duration = { Value = MediaTime.FromSeconds(2) },
+            Uri = new Uri(Path.Combine(workspace, "Scene.scene"))
+        };
+        AddColorRectElement(scene, workspace, "black background", MediaTime.Zero, MediaTime.FromSeconds(2), 320, 180, Colors.Black);
+        AddFocalRectElement(scene, workspace, "first focal", MediaTime.Zero, MediaTime.FromSeconds(1), -120, -60);
+        AddFocalRectElement(
+            scene,
+            workspace,
+            "second focal",
+            MediaTime.FromSeconds(1),
+            MediaTime.FromSeconds(1),
+            jumpAcrossCut ? 120 : -120,
+            jumpAcrossCut ? 60 : -60);
+        return scene;
+    }
+
+    private static void AddColorRectElement(
+        Scene scene,
+        string workspace,
+        string name,
+        MediaTime start,
+        MediaTime length,
+        float width,
+        float height,
+        Color color)
+    {
+        var rect = new RectShape
+        {
+            Name = { Value = name },
+            Width = { Value = width },
+            Height = { Value = height },
+            Fill = { Value = new SolidColorBrush(color) }
+        };
+        AddElement(scene, workspace, name, start, length, scene.Children.Count, rect);
+    }
+
+    private static void AddFocalRectElement(
+        Scene scene,
+        string workspace,
+        string name,
+        MediaTime start,
+        MediaTime length,
+        float x,
+        float y)
+    {
+        var rect = new RectShape
+        {
+            Name = { Value = name },
+            Width = { Value = 48 },
+            Height = { Value = 48 },
+            Fill = { Value = new SolidColorBrush(Colors.White) },
+            Transform =
+            {
+                Value = new TransformGroup
+                {
+                    Children = { new TranslateTransform(x, y) }
+                }
+            }
+        };
+        AddElement(scene, workspace, name, start, length, 10, rect);
+    }
+
+    private static void AddColorRoundedRectElement(
+        Scene scene,
+        string workspace,
+        string name,
+        MediaTime start,
+        MediaTime length,
+        float width,
+        float height,
+        Color color)
+    {
+        var rect = new RoundedRectShape
+        {
+            Name = { Value = name },
+            Width = { Value = width },
+            Height = { Value = height },
+            CornerRadius = { Value = new CornerRadius(12) },
+            Fill = { Value = new SolidColorBrush(color) }
+        };
+        AddElement(scene, workspace, name, start, length, scene.Children.Count, rect);
+    }
+
+    private static void AddTextElement(Scene scene, string workspace, string text, MediaTime start, MediaTime length)
+    {
+        var block = new TextBlock
+        {
+            Name = { Value = text },
+            Text = { Value = text },
+            Size = { Value = 24 },
+            Fill = { Value = new SolidColorBrush(Color.Parse("#ff1a2028")) }
+        };
+        AddElement(scene, workspace, text, start, length, 10, block);
+    }
+
+    private static void AddEllipseElement(Scene scene, string workspace, string name, MediaTime start, MediaTime length)
+    {
+        var ellipse = new EllipseShape
+        {
+            Name = { Value = name },
+            Width = { Value = 42 },
+            Height = { Value = 42 },
+            Fill = { Value = new SolidColorBrush(Color.Parse("#ffb85c38")) },
+            Transform =
+            {
+                Value = new TransformGroup
+                {
+                    Children = { new TranslateTransform(74, -46) }
+                }
+            }
+        };
+        AddElement(scene, workspace, name, start, length, 6, ellipse);
+    }
+
+    private static void AddElement(
+        Scene scene,
+        string workspace,
+        string name,
+        MediaTime start,
+        MediaTime length,
+        int zIndex,
+        EngineObject obj)
+    {
+        var element = new Element
+        {
+            Name = { Value = name },
+            Start = { Value = start },
+            Length = { Value = length },
+            ZIndex = { Value = zIndex },
+            Uri = new Uri(Path.Combine(workspace, $"{name}.belm"))
+        };
+        element.AddObject(obj);
+        scene.Children.Add(element);
+    }
+
+    // 2000 divides 1000 times a power-of-two limit, so the exact limit has three decimals and the hint is the
+    // step below it.
+    [TestCase(1920, 1080)]
+    [TestCase(1080, 1920)]
+    [TestCase(2000, 2000)]
+    [TestCase(7, 5)]
+    public void Render_scale_hint_is_three_decimals_below_the_limit_and_accepted(int width, int height)
+    {
+        var scene = new Scene(width, height, "hint");
+        int limit = BufferDimensionBudget.Resolve(BufferBudgetScope.Prediction).MaxDimension;
+        long thousandths = ((1000L * limit) - 1) / Math.Max(width, height);
+        string expected = (thousandths / 1000.0).ToString("0.###", CultureInfo.InvariantCulture);
+
+        var rejected = Assert.Throws<ReconcileException>(
+            () => RenderTools.ValidateRenderScale(scene, limit + 1f, "render_still"));
+        float hinted = float.Parse(expected, CultureInfo.InvariantCulture);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rejected!.Error.Hint, Is.EqualTo($"Use renderScale <= {expected} for this frame size."));
+            Assert.That(RenderTools.ValidateRenderScale(scene, hinted, "render_still"), Is.EqualTo(hinted));
+        });
+    }
+
+    [Test]
+    public void Render_scale_hint_for_a_frame_over_a_thousand_times_the_limit_names_no_scale()
+    {
+        int limit = BufferDimensionBudget.Resolve(BufferBudgetScope.Prediction).MaxDimension;
+        var scene = new Scene(1000 * limit + 1, 1, "huge");
+
+        var rejected = Assert.Throws<ReconcileException>(
+            () => RenderTools.ValidateRenderScale(scene, 1f, "render_still"));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rejected!.Error.Message, Does.EndWith("needs a renderScale below 0.001."));
+            Assert.That(rejected.Error.Hint, Is.EqualTo("Use a renderScale below 0.001 for this frame size."));
+        });
+    }
+
+    // The limit depends on the device, so it is read here instead of hard-coding 16384.
+    private static void AssertRenderScaleLimitError(ToolError? error, string requestedExtent)
+    {
+        int limit = BufferDimensionBudget.Resolve(BufferBudgetScope.Prediction).MaxDimension;
+        string maximumScale = (((1000L * limit) - 1) / 1920 / 1000.0)
+            .ToString("0.###", CultureInfo.InvariantCulture);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(error, Is.Not.Null);
+            Assert.That(error!.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(error.Target, Is.EqualTo("renderScale"));
+            Assert.That(error.Message, Does.Contain(limit.ToString(CultureInfo.InvariantCulture)));
+            Assert.That(error.Message, Does.Contain(requestedExtent));
+            Assert.That(error.Message, Does.EndWith($"is {maximumScale}."));
+            Assert.That(error.Hint, Is.EqualTo($"Use renderScale <= {maximumScale} for this frame size."));
+        });
+    }
+
+    private static void AssertTimes(
+        IReadOnlyList<RenderTools.ResolvedStoryboardFrame> frames,
+        IReadOnlyList<double> expectedSeconds)
+    {
+        Assert.That(
+            frames.Select(frame => frame.Time.ToSeconds()).ToArray(),
+            Is.EqualTo(expectedSeconds.ToArray()).Within(0.000001));
+    }
+
+    private static bool ContainsDarkText(SKBitmap bitmap, int topInclusive, int bottomExclusive)
+    {
+        for (int y = Math.Clamp(topInclusive, 0, bitmap.Height); y < Math.Clamp(bottomExclusive, 0, bitmap.Height); y++)
+        {
+            for (int x = 0; x < bitmap.Width; x++)
+            {
+                SKColor pixel = bitmap.GetPixel(x, y);
+                if (pixel.Red < 80 && pixel.Green < 80 && pixel.Blue < 80)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static SKBitmap Decode(ImageContentBlock image)
+    {
+        return SKBitmap.Decode(image.DecodedData.ToArray())
+               ?? throw new InvalidOperationException("Image content block was not a decodable PNG.");
+    }
+}

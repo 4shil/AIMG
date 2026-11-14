@@ -327,3 +327,333 @@ public sealed class FileEditingSessionTests
         {
             Name = { Value = "clip" },
             Length = { Value = MediaTime.FromSeconds(1) },
+            Uri = new Uri(Path.Combine(Path.GetDirectoryName(scene.Uri!.LocalPath)!, relativePath)),
+        };
+        scene.Children.Add(element);
+        session.Save(skipConflictCheck: true);
+
+        session.SaveAs(Path.Combine(root, "copy.bep"), skipConflictCheck: true);
+
+        string newSceneDirectory = Path.GetDirectoryName(scene.Uri!.LocalPath)!;
+        Assert.That(
+            Path.GetRelativePath(newSceneDirectory, element.Uri!.LocalPath),
+            Is.EqualTo(relativePath));
+    }
+
+    [Test]
+    public void SaveAs_uniquifies_escaping_same_named_recovered_sidecars()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        string projectPath = Path.Combine(root, "demo.bep");
+        using var source = new FileSessionSource(TestFonts.Manager);
+        FileEditingSession session = TestWorkspace.CreateFileSession(source, new ProjectCreateOptions(
+            projectPath, 640, 360, new Rational(30), TimeSpan.FromSeconds(2), Name: "demo"));
+        Scene scene = session.Project.Items.OfType<Scene>().Single();
+        string sceneDirectory = Path.GetDirectoryName(scene.Uri!.LocalPath)!;
+        string firstPath = Path.Combine(sceneDirectory, "first", "clip.belm");
+        string secondPath = Path.Combine(sceneDirectory, "second", "clip.belm");
+        scene.Children.Add(new Element
+        {
+            Name = { Value = "First" },
+            Length = { Value = MediaTime.FromSeconds(1) },
+            Uri = new Uri(firstPath),
+        });
+        scene.Children.Add(new Element
+        {
+            Name = { Value = "Second" },
+            Start = { Value = MediaTime.FromSeconds(1) },
+            Length = { Value = MediaTime.FromSeconds(1) },
+            Uri = new Uri(secondPath),
+        });
+        session.Save(skipConflictCheck: true);
+
+        byte[] firstBytes = "{\"$type\":\"[Missing]Example:First\",\"Id\":\"11111111-1111-1111-1111-111111111111\"}"u8.ToArray();
+        byte[] secondBytes = "{\"$type\":\"[Missing]Example:Second\",\"Id\":\"22222222-2222-2222-2222-222222222222\"}"u8.ToArray();
+        File.WriteAllBytes(firstPath, firstBytes);
+        File.WriteAllBytes(secondPath, secondBytes);
+
+        FileEditingSession recovered = source.OpenProject(projectPath);
+        Scene recoveredScene = recovered.Project.Items.OfType<Scene>().Single();
+        Element first = recoveredScene.Children.Single(element => element.Uri!.LocalPath == firstPath);
+        Element second = recoveredScene.Children.Single(element => element.Uri!.LocalPath == secondPath);
+        string firstOutsidePath = Path.Combine(root, "outside-first", "clip.belm");
+        string secondOutsidePath = Path.Combine(root, "outside-second", "clip.belm");
+        first.Uri = new Uri(firstOutsidePath);
+        second.Uri = new Uri(secondOutsidePath);
+
+        recovered.SaveAs(Path.Combine(root, "copy.bep"), skipConflictCheck: true);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(first.Uri!.LocalPath, Is.Not.EqualTo(second.Uri!.LocalPath));
+            Assert.That(
+                new[] { Path.GetFileName(first.Uri.LocalPath), Path.GetFileName(second.Uri.LocalPath) },
+                Is.EquivalentTo(new[] { "clip.belm", "clip-2.belm" }));
+            Assert.That(File.Exists(first.Uri.LocalPath), Is.True);
+            Assert.That(File.Exists(second.Uri.LocalPath), Is.True);
+            Assert.That(File.ReadAllBytes(first.Uri.LocalPath), Is.EqualTo(firstBytes));
+            Assert.That(File.ReadAllBytes(second.Uri.LocalPath), Is.EqualTo(secondBytes));
+        });
+    }
+
+    [Test]
+    public void Failed_plain_save_restores_the_original_uri_state()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        FileEditingSession session = TestWorkspace.CreateFileSession(source, new ProjectCreateOptions(
+            Path.Combine(root, "demo.bep"), 640, 360, new Rational(30), TimeSpan.FromSeconds(2)));
+        session.Save(skipConflictCheck: true);
+        string projectPath = session.Project.Uri!.LocalPath;
+        string[] originalSceneUris = session.Project.Items.OfType<Scene>().Select(s => s.Uri!.LocalPath).ToArray();
+
+        // A directory occupying the project file path makes the final project write throw after
+        // ProjectOperations.Save already normalized the sidecar URIs.
+        File.Delete(projectPath);
+        Directory.CreateDirectory(projectPath);
+
+        Assert.Multiple(() =>
+        {
+            Assert.Catch(() => session.Save(skipConflictCheck: true));
+            Assert.That(session.Project.Uri!.LocalPath, Is.EqualTo(projectPath));
+            Assert.That(
+                session.Project.Items.OfType<Scene>().Select(s => s.Uri!.LocalPath),
+                Is.EqualTo(originalSceneUris));
+        });
+    }
+
+    [Test]
+    public void Failed_save_as_restores_reinstated_suppression_state()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        string projectPath = Path.Combine(root, "demo.bep");
+        using var source = new FileSessionSource(TestFonts.Manager);
+        FileEditingSession session = TestWorkspace.CreateFileSession(source, new ProjectCreateOptions(
+            projectPath, 640, 360, new Rational(30), TimeSpan.FromSeconds(2), Name: "demo"));
+        Scene scene = session.Project.Items.OfType<Scene>().Single();
+        string elementPath = Path.Combine(Path.GetDirectoryName(scene.Uri!.LocalPath)!, "clip.belm");
+        scene.Children.Add(new Element
+        {
+            Name = { Value = "clip" },
+            Length = { Value = MediaTime.FromSeconds(1) },
+            Uri = new Uri(elementPath),
+            Objects = { new RectShape() },
+        });
+        session.Save(skipConflictCheck: true);
+
+        JsonObject elementJson = JsonNode.Parse(File.ReadAllText(elementPath))!.AsObject();
+        UnreadableEasing.AddTo(elementJson[nameof(Element.Objects)]!.AsArray()[0]!.AsObject());
+        File.WriteAllText(elementPath, elementJson.ToJsonString());
+        byte[] malformedBytes = File.ReadAllBytes(elementPath);
+        FileEditingSession recovered = source.OpenProject(projectPath);
+        Element recoveredElement = recovered.Scene.Children.Single();
+        JsonObject desired = recovered.Documents.Read(recovered.Scene);
+        JsonObject repairedJson = CoreSerializer.SerializeToJsonObject(new RectShape
+        {
+            Name = { Value = "Repaired shape" },
+        });
+        repairedJson.Remove(nameof(CoreObject.Id));
+        desired["Elements"]!.AsArray()[0]!.AsObject()[nameof(Element.Objects)]
+            = new JsonArray(repairedJson);
+        new Reconciler(TestFonts.Manager).Apply(recovered, desired);
+        CoreSerializer.StoreToUri(recovered.Scene, recovered.Scene.Uri!);
+        byte[] repairedBytes = File.ReadAllBytes(elementPath);
+        bool undone = recovered.History.Undo();
+
+        string failedTarget = Path.Combine(root, "copy.bep");
+        Directory.CreateDirectory(failedTarget);
+        Assert.Catch(() => recovered.SaveAs(failedTarget, skipConflictCheck: true));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(recovered.Project.Uri!.LocalPath, Is.EqualTo(projectPath));
+            Assert.That(recoveredElement.Uri!.LocalPath, Is.EqualTo(elementPath));
+            Assert.That(undone, Is.True);
+            Assert.That(repairedBytes, Is.Not.EqualTo(malformedBytes));
+        });
+
+        recovered.Save(skipConflictCheck: true);
+
+        Assert.That(File.ReadAllBytes(elementPath), Is.EqualTo(malformedBytes));
+    }
+
+    private static readonly TestCaseData[] s_disposedSessionOperations =
+    [
+        new TestCaseData((Action<FileEditingSession, string>)((session, _) => session.Save(skipConflictCheck: true)))
+            .SetName("Save_on_a_disposed_session_throws_session_unavailable"),
+        new TestCaseData((Action<FileEditingSession, string>)((session, root) =>
+                session.SaveAs(Path.Combine(root, "copy.bep"), skipConflictCheck: true)))
+            .SetName("SaveAs_on_a_disposed_session_throws_session_unavailable"),
+        new TestCaseData((Action<FileEditingSession, string>)((session, _) => session.Invoke(() => { })))
+            .SetName("Invoke_after_dispose_reports_an_unavailable_session_not_an_internal_error"),
+    ];
+
+    [TestCaseSource(nameof(s_disposedSessionOperations))]
+    public void Operations_on_a_disposed_session_throw_session_unavailable(Action<FileEditingSession, string> operation)
+    {
+        string root = TestWorkspace.CreateDirectory();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        FileEditingSession session = TestWorkspace.CreateFileSession(source, new ProjectCreateOptions(
+            Path.Combine(root, "demo.bep"), 640, 360, new Rational(30), TimeSpan.FromSeconds(2)));
+
+        session.Dispose();
+
+        Assert.Throws<SessionUnavailableException>(() => operation(session, root));
+    }
+
+    [Test]
+    public void Open_project_returns_the_session_created_for_the_requested_path()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        string pathA = Path.Combine(root, "a.bep");
+        string pathB = Path.Combine(root, "b.bep");
+        using var source = new FileSessionSource(TestFonts.Manager);
+        TestWorkspace.CreateFileSession(source, new ProjectCreateOptions(pathA, 640, 360, new Rational(30), TimeSpan.FromSeconds(2))).Save(skipConflictCheck: true);
+        TestWorkspace.CreateFileSession(source, new ProjectCreateOptions(pathB, 640, 360, new Rational(30), TimeSpan.FromSeconds(2))).Save(skipConflictCheck: true);
+
+        for (int i = 0; i < 20; i++)
+        {
+            using var barrier = new Barrier(2);
+            FileEditingSession? fromA = null;
+            FileEditingSession? fromB = null;
+            Task openA = Task.Run(() =>
+            {
+                barrier.SignalAndWait();
+                fromA = source.OpenProject(pathA);
+            });
+            Task openB = Task.Run(() =>
+            {
+                barrier.SignalAndWait();
+                fromB = source.OpenProject(pathB);
+            });
+            Task.WaitAll(openA, openB);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(fromA!.Project.Uri!.LocalPath, Is.EqualTo(Path.GetFullPath(pathA)));
+                Assert.That(fromB!.Project.Uri!.LocalPath, Is.EqualTo(Path.GetFullPath(pathB)));
+            });
+        }
+    }
+
+    [Test]
+    public void Invoke_serializes_concurrent_dispatches()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        FileEditingSession session = TestWorkspace.CreateFileSession(source, new ProjectCreateOptions(
+            Path.Combine(root, "demo.bep"), 640, 360, new Rational(30), TimeSpan.FromSeconds(2), Name: "demo"));
+
+        const int threadCount = 8;
+        int concurrent = 0;
+        int maxObserved = 0;
+        using var start = new Barrier(threadCount);
+
+        void Body()
+        {
+            start.SignalAndWait();
+            session.Invoke(() =>
+            {
+                int now = Interlocked.Increment(ref concurrent);
+                InterlockedMax(ref maxObserved, now);
+                Thread.Sleep(5);
+                Interlocked.Decrement(ref concurrent);
+            });
+        }
+
+        Thread[] threads = [.. Enumerable.Range(0, threadCount).Select(_ => new Thread(Body))];
+        foreach (Thread thread in threads)
+        {
+            thread.Start();
+        }
+
+        foreach (Thread thread in threads)
+        {
+            thread.Join();
+        }
+
+        // The reconciler runs its read/merge/write critical section inside a single Invoke, so the
+        // file dispatcher must admit only one action at a time — parity with the live UI thread.
+        Assert.That(maxObserved, Is.EqualTo(1));
+    }
+
+    [Test]
+    public void Dispose_waits_for_an_in_flight_Invoke()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        // Not disposed via `using`: the test disposes the session itself and RecordingPipeline.Dispose is not idempotent.
+        var source = new FileSessionSource(TestFonts.Manager);
+        FileEditingSession session = TestWorkspace.CreateFileSession(source, new ProjectCreateOptions(
+            Path.Combine(root, "demo.bep"), 640, 360, new Rational(30), TimeSpan.FromSeconds(2), Name: "demo"));
+
+        Assert.That(OperationWaitsForInFlightInvoke(session, s => s.Dispose()), Is.True);
+    }
+
+    [Test]
+    public void Save_waits_for_an_in_flight_Invoke()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        FileEditingSession session = TestWorkspace.CreateFileSession(source, new ProjectCreateOptions(
+            Path.Combine(root, "demo.bep"), 640, 360, new Rational(30), TimeSpan.FromSeconds(2), Name: "demo"));
+
+        Assert.That(OperationWaitsForInFlightInvoke(session, s => s.Save(skipConflictCheck: true)), Is.True);
+    }
+
+    [Test]
+    public void SaveAs_waits_for_an_in_flight_Invoke()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        FileEditingSession session = TestWorkspace.CreateFileSession(source, new ProjectCreateOptions(
+            Path.Combine(root, "demo.bep"), 640, 360, new Rational(30), TimeSpan.FromSeconds(2), Name: "demo"));
+
+        Assert.That(OperationWaitsForInFlightInvoke(session, s => s.SaveAs(Path.Combine(root, "copy.bep"), skipConflictCheck: true)), Is.True);
+    }
+
+    // The operation takes the dispatch lock, so it can only finish after the in-flight Invoke released it.
+    private static bool OperationWaitsForInFlightInvoke(FileEditingSession session, Action<FileEditingSession> operation)
+    {
+        using var inInvoke = new ManualResetEventSlim();
+        using var releaseInvoke = new ManualResetEventSlim();
+        bool invokeCompleted = false;
+        bool operationSawCompletedInvoke = false;
+
+        var invokeThread = new Thread(() => session.Invoke(() =>
+        {
+            inInvoke.Set();
+            releaseInvoke.Wait();
+            Thread.Sleep(20);
+            Volatile.Write(ref invokeCompleted, true);
+        }));
+        invokeThread.Start();
+        inInvoke.Wait();
+
+        var operationThread = new Thread(() =>
+        {
+            operation(session);
+            operationSawCompletedInvoke = Volatile.Read(ref invokeCompleted);
+        });
+        operationThread.Start();
+
+        releaseInvoke.Set();
+        invokeThread.Join();
+        operationThread.Join();
+        return operationSawCompletedInvoke;
+    }
+
+    private static void InterlockedMax(ref int target, int value)
+    {
+        int current = Volatile.Read(ref target);
+        while (value > current)
+        {
+            int prior = Interlocked.CompareExchange(ref target, value, current);
+            if (prior == current)
+            {
+                break;
+            }
+
+            current = prior;
+        }
+    }
+}

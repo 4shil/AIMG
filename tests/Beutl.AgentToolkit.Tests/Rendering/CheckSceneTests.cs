@@ -329,3 +329,334 @@ public sealed class CheckSceneTests
 
         Scene animatedScene = CreateScene(160, 90, 4);
         for (int index = 0; index < 4; index++)
+        {
+            Element element = AddElement(animatedScene, index, 1);
+            element.AddObject(CreateFullFrameRect(160, 90, index switch
+            {
+                0 => Colors.Red,
+                1 => Colors.Blue,
+                2 => Colors.Lime,
+                _ => Color.FromRgb(240, 200, 40)
+            }));
+        }
+
+        Scene blankScene = CreateScene(160, 90, 4);
+
+        CheckSceneResponse staticResult = await AnalyzeAsync(staticScene, new SceneCheckOptions
+        {
+            Checks = [SceneCheckCategories.StaticStretches],
+            SampleIntervalSeconds = 1
+        });
+        CheckSceneResponse animatedResult = await AnalyzeAsync(animatedScene, new SceneCheckOptions
+        {
+            Checks = [SceneCheckCategories.StaticStretches],
+            SampleIntervalSeconds = 1
+        });
+        CheckSceneResponse blankResult = await AnalyzeAsync(blankScene, new SceneCheckOptions
+        {
+            Checks = [SceneCheckCategories.StaticStretches],
+            SampleIntervalSeconds = 1
+        });
+
+        Assert.Multiple(() =>
+        {
+            SceneCheckFinding stretch = staticResult.Findings.Single(item => item.Code == SceneCheckCodes.StaticStretch);
+            Assert.That(stretch.TimeRange.EndSeconds - stretch.TimeRange.StartSeconds, Is.GreaterThanOrEqualTo(3));
+            Assert.That(animatedResult.Findings.Any(item => item.Code == SceneCheckCodes.StaticStretch), Is.False);
+            Assert.That(blankResult.Findings.Any(item => item.Code == SceneCheckCodes.StaticStretch), Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Missing_audio_is_reported_without_stopping_text_bounds_checks()
+    {
+        Scene scene = CreateScene(160, 90, 2);
+        Element audioElement = AddElement(scene, 0, 2);
+        var source = new SoundSource();
+        source.ReadFrom(new Uri(Path.Combine(_directory, "missing.wav")));
+        var sound = new SourceSound { Source = { Value = source } };
+        audioElement.AddObject(sound);
+
+        Element textElement = AddElement(scene, 0, 2);
+        TextBlock outside = CreateText("MMMM", 32, AlignmentX.Left, AlignmentY.Top, 150, 0);
+        textElement.AddObject(outside);
+
+        CheckSceneResponse response = await AnalyzeAsync(scene, new SceneCheckOptions
+        {
+            Checks = [SceneCheckCategories.Audio, SceneCheckCategories.TextBounds],
+            SampleIntervalSeconds = 1
+        });
+
+        SceneCheckFinding missing = response.Findings.Single(item => item.Code == SceneCheckCodes.AudioMissingOrUnreadable);
+        Assert.Multiple(() =>
+        {
+            Assert.That(missing.ElementId, Is.EqualTo(audioElement.Id.Value.ToString()));
+            Assert.That(missing.ObjectId, Is.EqualTo(sound.Id.Value.ToString()));
+            Assert.That(response.Findings.Select(item => item.Code), Does.Contain(SceneCheckCodes.TextOutsideFrame));
+            Assert.That(response.Findings.Select(item => item.ObjectId), Does.Contain(outside.Id.Value.ToString()));
+        });
+    }
+
+    [Test]
+    public async Task Silent_and_audible_audio_clips_are_distinguished()
+    {
+        Scene silentScene = CreateAudioScene("silent", levelDb: null, seconds: 2);
+        Scene audibleScene = CreateAudioScene("audible", levelDb: -14, seconds: 2);
+
+        CheckSceneResponse silent = await AnalyzeAsync(silentScene, new SceneCheckOptions
+        {
+            Checks = [SceneCheckCategories.Audio]
+        });
+        CheckSceneResponse audible = await AnalyzeAsync(audibleScene, new SceneCheckOptions
+        {
+            Checks = [SceneCheckCategories.Audio]
+        });
+
+        SceneCheckFinding finding = silent.Findings.Single(item => item.Code == SceneCheckCodes.AudioClipSilent);
+        Element silentElement = silentScene.Children.Single();
+        EngineObject silentSound = silentElement.Objects.Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(finding.ElementId, Is.EqualTo(silentElement.Id.Value.ToString()));
+            Assert.That(finding.ObjectId, Is.EqualTo(silentSound.Id.Value.ToString()));
+            Assert.That(silent.SampleCount, Is.EqualTo(0));
+            Assert.That(audible.Findings.Any(item => item.Code == SceneCheckCodes.AudioClipSilent), Is.False);
+        });
+
+        CheckSceneResponse ignoredAudio = await AnalyzeAsync(silentScene, new SceneCheckOptions
+        {
+            Checks = [SceneCheckCategories.Audio],
+            IgnoreIds = new HashSet<Guid> { silentSound.Id.Value }
+        });
+        Assert.That(ignoredAudio.Findings.Any(item => item.Code == SceneCheckCodes.AudioClipSilent), Is.False);
+
+        // Ignoring a SoundGroup suppresses silence findings from its nested sources too.
+        Scene groupedScene = CreateScene(160, 90, 2);
+        groupedScene.SampleRate.Value = SampleRate;
+        string groupedPath = Path.Combine(_directory, "grouped-silent.wav");
+        WriteWave(groupedPath, levelDb: null, seconds: 2);
+        Element groupedElement = AddElement(groupedScene, 0, 2);
+        var silentSource = new SoundSource();
+        silentSource.ReadFrom(new Uri(groupedPath));
+        var groupedSound = new SourceSound { Source = { Value = silentSource } };
+        var soundGroup = new SoundGroup();
+        soundGroup.Children.Add(groupedSound);
+        groupedElement.AddObject(soundGroup);
+
+        CheckSceneResponse ignoredGroup = await AnalyzeAsync(groupedScene, new SceneCheckOptions
+        {
+            Checks = [SceneCheckCategories.Audio],
+            IgnoreIds = new HashSet<Guid> { soundGroup.Id.Value }
+        });
+        Assert.That(ignoredGroup.Findings.Any(item => item.Code == SceneCheckCodes.AudioClipSilent), Is.False);
+
+        // Disabled audio objects must not produce silence findings.
+        groupedSound.IsEnabled.Value = false;
+        CheckSceneResponse disabledAudio = await AnalyzeAsync(groupedScene, new SceneCheckOptions
+        {
+            Checks = [SceneCheckCategories.Audio]
+        });
+        Assert.That(disabledAudio.Findings.Any(item => item.Code == SceneCheckCodes.AudioClipSilent), Is.False);
+    }
+
+    [Test]
+    public async Task Checks_run_only_the_requested_categories()
+    {
+        Scene outsideScene = CreateScene(160, 90, 1);
+        Element outsideElement = AddElement(outsideScene, 0, 1);
+        outsideElement.AddObject(CreateText("MMMM", 32, AlignmentX.Left, AlignmentY.Top, 150, 0));
+
+        Scene blankScene = CreateScene(160, 90, 1);
+
+        CheckSceneResponse blankOnly = await AnalyzeAsync(outsideScene, new SceneCheckOptions
+        {
+            Checks = [SceneCheckCategories.BlankFrames],
+            SampleIntervalSeconds = 0.5
+        });
+        CheckSceneResponse textOnly = await AnalyzeAsync(blankScene, new SceneCheckOptions
+        {
+            Checks = [SceneCheckCategories.TextBounds],
+            SampleIntervalSeconds = 0.5
+        });
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(blankOnly.ChecksRun, Is.EqualTo(new[] { SceneCheckCategories.BlankFrames }));
+            Assert.That(blankOnly.Findings.Any(item => item.Code == SceneCheckCodes.TextOutsideFrame), Is.False);
+            Assert.That(textOnly.ChecksRun, Is.EqualTo(new[] { SceneCheckCategories.TextBounds }));
+            Assert.That(textOnly.Findings.Any(item => item.Code == SceneCheckCodes.FirstFrameEmpty), Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Check_scene_parameters_are_rejected_by_name()
+    {
+        Scene scene = CreateScene(160, 90, 1);
+        using var session = new AgentToolkitTestSession(scene);
+        RenderTools tools = TestRenderTools.Create(session.CreateManager(), decoders: _decoders);
+
+        await AssertRejected(tools.CheckScene(startSeconds: -1), "startSeconds");
+        await AssertRejected(tools.CheckScene(startSeconds: double.NaN), "startSeconds");
+        await AssertRejected(tools.CheckScene(startSeconds: 1), "startSeconds");
+        await AssertRejected(tools.CheckScene(startSeconds: 2), "startSeconds");
+        await AssertRejected(tools.CheckScene(durationSeconds: 0), "durationSeconds");
+        await AssertRejected(tools.CheckScene(sampleIntervalSeconds: 0), "sampleIntervalSeconds");
+        await AssertRejected(tools.CheckScene(maxSamples: 0), "maxSamples");
+        await AssertRejected(tools.CheckScene(renderScale: float.NaN), "renderScale");
+        await AssertRejected(tools.CheckScene(renderScale: 0), "renderScale");
+        await AssertRejected(tools.CheckScene(titleSafeScale: 0), "titleSafeScale");
+        await AssertRejected(tools.CheckScene(titleSafeScale: 1.1), "titleSafeScale");
+        await AssertRejected(tools.CheckScene(staticStretchMinSeconds: 0), "staticStretchMinSeconds");
+        await AssertRejected(tools.CheckScene(pixelDeltaThreshold: 0), "pixelDeltaThreshold");
+        await AssertRejected(tools.CheckScene(pixelDeltaThreshold: 800), "pixelDeltaThreshold");
+        await AssertRejected(tools.CheckScene(foregroundLumaThreshold: -1), "foregroundLumaThreshold");
+        await AssertRejected(tools.CheckScene(foregroundLumaThreshold: 300), "foregroundLumaThreshold");
+        await AssertRejected(tools.CheckScene(staticChangedPixelRatioThreshold: 1.1), "staticChangedPixelRatioThreshold");
+        await AssertRejected(tools.CheckScene(transitionMaxSeconds: 0), "transitionMaxSeconds");
+        await AssertRejected(tools.CheckScene(transitionMaxSeconds: 11), "transitionMaxSeconds");
+        await AssertRejected(tools.CheckScene(transitionMaxSeconds: double.NaN), "transitionMaxSeconds");
+        await AssertRejected(tools.CheckScene(silenceThresholdDb: 1), "silenceThresholdDb");
+        await AssertRejected(tools.CheckScene(silenceMinDurationSeconds: 0), "silenceMinDurationSeconds");
+        await AssertRejected(tools.CheckScene(openingSeconds: 0), "openingSeconds");
+        await AssertRejected(tools.CheckScene(openingSeconds: 11), "openingSeconds");
+        await AssertRejected(tools.CheckScene(openingChangedPixelRatioThreshold: 1.1), "openingChangedPixelRatioThreshold");
+        await AssertRejected(tools.CheckScene(beatToleranceMilliseconds: 0), "beatToleranceMilliseconds");
+        await AssertRejected(tools.CheckScene(beatToleranceMilliseconds: 1001), "beatToleranceMilliseconds");
+        await AssertRejected(tools.CheckScene(rhythmElementId: "not-a-guid"), "rhythmElementId");
+        await AssertRejected(
+            tools.CheckScene(rhythmElementId: "not-a-guid", rhythmAudioPath: "/tmp/rhythm.wav"),
+            "rhythmAudioPath");
+        await AssertRejected(
+            tools.CheckScene(checks: [SceneCheckCategories.RhythmAlignment]),
+            "rhythmElementId");
+        await AssertRejected(tools.CheckScene(rhythmAudioPath: "relative.wav"), "rhythmAudioPath");
+        await AssertRejected(tools.CheckScene(checks: ["unknown"]), "checks");
+        await AssertRejected(tools.CheckScene(ignoreIds: ["not-a-guid"]), "ignoreIds");
+
+        static async Task AssertRejected(ValueTask<ToolResult<CheckSceneResponse>> call, string target)
+        {
+            ToolError? error = (await call).Error;
+            Assert.That((error?.Code, error?.Target), Is.EqualTo((ErrorCode.ValidationRejected, target)));
+        }
+    }
+
+    [Test]
+    public async Task Mcp_server_round_trips_check_scene()
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        await using InProcessAgentToolkitServer server =
+            await InProcessAgentToolkitServer.StartAsync(TestWorkspace.CreateDirectory());
+        McpClient client = server.Client;
+        CallToolResult create = await client.CallToolAsync("create_project", new Dictionary<string, object?>
+        {
+            ["path"] = Path.Combine(workspace, "check.bep"),
+            ["width"] = 32,
+            ["height"] = 18,
+            ["frameRate"] = 30,
+            ["duration"] = "00:00:02"
+        });
+        Assert.That(ToolResultReader.Read<object>(create).IsSuccess, Is.True);
+
+        CallToolResult result = await client.CallToolAsync("check_scene", new Dictionary<string, object?>
+        {
+            ["checks"] = new[] { SceneCheckCategories.BlankFrames },
+            ["sampleIntervalSeconds"] = 1
+        });
+
+        ToolResult<CheckSceneResponse> read = ToolResultReader.Read<CheckSceneResponse>(result);
+        Assert.Multiple(() =>
+        {
+            Assert.That(read.IsSuccess, Is.True, read.Error?.Message);
+            Assert.That(read.Value!.ChecksRun, Is.EqualTo(new[] { SceneCheckCategories.BlankFrames }));
+            Assert.That(read.Value.Findings.Select(item => item.Code), Does.Contain(SceneCheckCodes.FirstFrameEmpty));
+            Assert.That(read.Value.SampleCount, Is.GreaterThan(0));
+        });
+    }
+
+    private async ValueTask<CheckSceneResponse> AnalyzeAsync(Scene scene, SceneCheckOptions options)
+        => await new SceneCheckAnalyzer(_decoders).AnalyzeAsync(
+            scene, options, TestFonts.Manager, CancellationToken.None);
+
+    private Scene CreateScene(int width, int height, double duration)
+    {
+        return new Scene(width, height, "check")
+        {
+            Duration = { Value = MediaTime.FromSeconds(duration) },
+            Uri = new Uri(Path.Combine(_directory, "Scene.scene"))
+        };
+    }
+
+    private static Element AddElement(Scene scene, double startSeconds, double lengthSeconds)
+    {
+        Element element = TestWorkspace.AddElement(
+            scene,
+            MediaTime.FromSeconds(startSeconds),
+            MediaTime.FromSeconds(lengthSeconds));
+        return element;
+    }
+
+    private static TextBlock CreateText(
+        string text,
+        float size,
+        AlignmentX alignmentX = AlignmentX.Center,
+        AlignmentY alignmentY = AlignmentY.Center,
+        float translateX = 0,
+        float translateY = 0)
+    {
+        var textBlock = new TextBlock
+        {
+            Text = { Value = text },
+            Size = { Value = size },
+            Fill = { Value = new SolidColorBrush(Colors.White) }
+        };
+        textBlock.AlignmentX.Value = alignmentX;
+        textBlock.AlignmentY.Value = alignmentY;
+        if (translateX != 0 || translateY != 0)
+        {
+            textBlock.Transform.Value = new TranslateTransform(translateX, translateY);
+        }
+
+        return textBlock;
+    }
+
+    private static RectShape CreateFullFrameRect(int width, int height, Color color)
+    {
+        var rect = new RectShape
+        {
+            Width = { Value = width },
+            Height = { Value = height },
+            Fill = { Value = new SolidColorBrush(color) }
+        };
+        rect.AlignmentX.Value = AlignmentX.Left;
+        rect.AlignmentY.Value = AlignmentY.Top;
+        return rect;
+    }
+
+    private Scene CreateAudioScene(string name, double? levelDb, double seconds)
+    {
+        Scene scene = CreateScene(64, 64, seconds);
+        scene.SampleRate.Value = SampleRate;
+        string path = Path.Combine(_directory, $"{name}.wav");
+        WriteWave(path, levelDb, seconds);
+
+        Element element = AddElement(scene, 0, seconds);
+        element.Name.Value = name;
+        var source = new SoundSource();
+        source.ReadFrom(new Uri(path));
+        element.AddObject(new SourceSound { Source = { Value = source } });
+        return scene;
+    }
+
+    private static void WriteWave(string path, double? levelDb, double seconds)
+    {
+        using var writer = new WaveFileWriter(path, WaveFormat.CreateIeeeFloatWaveFormat(SampleRate, 2));
+        for (int index = 0; index < seconds * SampleRate; index++)
+        {
+            float sample = levelDb is { } level
+                ? (float)(Math.Pow(10, level / 20) * Math.Sin(2 * Math.PI * 1000 * index / SampleRate))
+                : 0;
+            writer.WriteSample(sample);
+            writer.WriteSample(sample);
+        }
+    }
+}

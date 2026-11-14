@@ -775,3 +775,781 @@ public sealed class UnloadedObjectDiagnosticsTests
             Assert.That(duringEnter[0], Does.Contain("Test.Outgoing 1.0.0 (1 object(s);"));
             Assert.That(UnloadedObjectDiagnostics.CollectForTime(enterScene, MediaTime.FromSeconds(3.5), packages), Is.Empty);
         });
+    }
+
+    [Test]
+    public void Output_hidden_element_skips_graphics_unless_used_as_track_matte_while_keeping_audio()
+    {
+        var scene = new Scene(160, 90, "visibility")
+        {
+            Uri = new Uri(Path.Combine(TestWorkspace.CreateDirectory(), "Visibility.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        Element hidden = AddElement(scene, 0, 4);
+        hidden.ZIndex.Value = 0;
+        hidden.IsVisibleInOutput.Value = false;
+        hidden.AddObject(CreateFallback("[Missing.HiddenGfx]Hidden:Drawable"));
+        hidden.AddObject(CreateFallbackSound("[Missing.HiddenAud]Hidden:Sound"));
+        InstalledExtensionPackage[] packages =
+        [
+            Package("Test.HiddenGfx", "Missing.HiddenGfx"),
+            Package("Test.HiddenAud", "Missing.HiddenAud"),
+        ];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(UnloadedObjectDiagnostics.CollectForTime(scene, MediaTime.FromSeconds(1), packages), Is.Empty);
+            IReadOnlyList<string> export = UnloadedObjectDiagnostics.CollectForWindow(scene, packages);
+            Assert.That(export, Has.Count.EqualTo(1));
+            Assert.That(export[0], Does.Contain("Test.HiddenAud 1.0.0 (1 object(s);"));
+            Assert.That(export[0], Does.Not.Contain("Test.HiddenGfx"));
+        });
+
+        Element consumer = AddElement(scene, 0, 4);
+        consumer.ZIndex.Value = 1;
+        consumer.MatteMode.Value = MatteMode.Alpha;
+        consumer.MatteSourceKind.Value = MatteSourceKind.Layer;
+        consumer.MatteSourceZIndex.Value = 0;
+
+        IReadOnlyList<string> withMatte = UnloadedObjectDiagnostics.CollectForTime(scene, MediaTime.FromSeconds(1), packages);
+        Assert.Multiple(() =>
+        {
+            Assert.That(withMatte, Has.Count.EqualTo(1));
+            Assert.That(withMatte[0], Does.Contain("Test.HiddenGfx 1.0.0 (1 object(s);"));
+        });
+    }
+
+    [Test]
+    public void Outgoing_transition_clamps_in_range_tail_to_last_frame_for_embedded_scene()
+    {
+        string dir = TestWorkspace.CreateDirectory();
+        var child = new Scene(160, 90, "child-hold")
+        {
+            Uri = new Uri(Path.Combine(dir, "ChildHold.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        Element childEl = AddElement(child, 1.96, 0.01);
+        childEl.AddObject(CreateFallback("[Missing.TailHold]TailHold:Thing"));
+
+        var scene = new Scene(160, 90, "root-hold")
+        {
+            Uri = new Uri(Path.Combine(dir, "RootHold.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        Element outgoing = AddElement(scene, 0, 2);
+        outgoing.ZIndex.Value = 0;
+        outgoing.ExitTransition.Value = new FadeTransition { Duration = { Value = MediaTime.FromSeconds(1) } };
+        outgoing.AddObject(new SceneDrawable { ReferencedScene = { Value = child } });
+        Element incoming = AddElement(scene, 2, 2);
+        incoming.ZIndex.Value = 0;
+        InstalledExtensionPackage[] packages = [Package("Test.TailHold", "Missing.TailHold")];
+
+        Assert.Multiple(() =>
+        {
+            IReadOnlyList<string> held = UnloadedObjectDiagnostics.CollectForTime(scene, MediaTime.FromSeconds(1.99), packages);
+            Assert.That(held, Has.Count.EqualTo(1));
+            Assert.That(held[0], Does.Contain("Test.TailHold 1.0.0 (1 object(s);"));
+            Assert.That(UnloadedObjectDiagnostics.CollectForTime(scene, MediaTime.FromSeconds(0.5), packages), Is.Empty);
+        });
+    }
+
+    [Test]
+    public void Extreme_embedded_scene_sound_speed_clamps_without_overflow_in_window_query()
+    {
+        string dir = TestWorkspace.CreateDirectory();
+        var child = new Scene(160, 90, "child-speed")
+        {
+            Uri = new Uri(Path.Combine(dir, "ChildSpeed.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        Element childEl = AddElement(child, 0, 4);
+        childEl.AddObject(CreateFallbackSound("[Missing.FastAudio]FastAudio:Sound"));
+
+        var scene = new Scene(160, 90, "root-speed")
+        {
+            Uri = new Uri(Path.Combine(dir, "RootSpeed.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        Element el = AddElement(scene, 0, 1);
+        el.AddObject(new SceneSound
+        {
+            ReferencedScene = { Value = child },
+            Speed = { Value = 1e13f },
+        });
+        InstalledExtensionPackage[] packages = [Package("Test.FastAudio", "Missing.FastAudio")];
+
+        IReadOnlyList<string> warnings = UnloadedObjectDiagnostics.CollectForWindow(scene, packages);
+        Assert.Multiple(() =>
+        {
+            Assert.That(warnings, Has.Count.EqualTo(1));
+            Assert.That(warnings[0], Does.Contain("Test.FastAudio 1.0.0 (1 object(s);"));
+        });
+    }
+
+    [Test]
+    public void Track_matte_above_resolves_only_nearest_active_layer_and_does_not_bypass_solo_on_farther_layers()
+    {
+        var scene = new Scene(160, 90, "matte-nearest")
+        {
+            Uri = new Uri(Path.Combine(TestWorkspace.CreateDirectory(), "MatteNearest.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        scene.Layers.Add(new TimelineLayer { ZIndex = { Value = 2 }, IsSolo = { Value = true } });
+
+        Element consumer = AddElement(scene, 0, 4);
+        consumer.ZIndex.Value = 2;
+        consumer.MatteMode.Value = MatteMode.Alpha;
+        consumer.MatteSourceKind.Value = MatteSourceKind.Above;
+
+        Element middle = AddElement(scene, 0, 4);
+        middle.ZIndex.Value = 1;
+        middle.AddObject(new RectShape());
+
+        Element farther = AddElement(scene, 0, 4);
+        farther.ZIndex.Value = 0;
+        farther.AddObject(CreateFallback("[Missing.Farther]Farther:Drawable"));
+        InstalledExtensionPackage[] packages = [Package("Test.Farther", "Missing.Farther")];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(UnloadedObjectDiagnostics.CollectForTime(scene, MediaTime.FromSeconds(1), packages), Is.Empty);
+            Assert.That(UnloadedObjectDiagnostics.CollectForWindow(scene, packages), Is.Empty);
+        });
+
+        middle.Length.Value = MediaTime.FromSeconds(2);
+        Assert.Multiple(() =>
+        {
+            Assert.That(UnloadedObjectDiagnostics.CollectForTime(scene, MediaTime.FromSeconds(1), packages), Is.Empty);
+            IReadOnlyList<string> unshadowed = UnloadedObjectDiagnostics.CollectForTime(scene, MediaTime.FromSeconds(3), packages);
+            Assert.That(unshadowed, Has.Count.EqualTo(1));
+            Assert.That(unshadowed[0], Does.Contain("Test.Farther 1.0.0 (1 object(s);"));
+            IReadOnlyList<string> export = UnloadedObjectDiagnostics.CollectForWindow(scene, packages);
+            Assert.That(export, Has.Count.EqualTo(1));
+            Assert.That(export[0], Does.Contain("Test.Farther 1.0.0 (1 object(s);"));
+        });
+    }
+
+    [Test]
+    public void Hidden_track_matte_source_only_reports_graphics_when_consumer_is_active_at_that_time()
+    {
+        var scene = new Scene(160, 90, "matte-timing")
+        {
+            Uri = new Uri(Path.Combine(TestWorkspace.CreateDirectory(), "MatteTiming.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+
+        Element hiddenSource = AddElement(scene, 0, 1);
+        hiddenSource.ZIndex.Value = 0;
+        hiddenSource.IsVisibleInOutput.Value = false;
+        hiddenSource.AddObject(CreateFallback("[Missing.TimedMatte]TimedMatte:Drawable"));
+
+        Element consumer = AddElement(scene, 2, 1);
+        consumer.ZIndex.Value = 1;
+        consumer.MatteMode.Value = MatteMode.Alpha;
+        consumer.MatteSourceKind.Value = MatteSourceKind.Layer;
+        consumer.MatteSourceZIndex.Value = 0;
+        InstalledExtensionPackage[] packages = [Package("Test.TimedMatte", "Missing.TimedMatte")];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(UnloadedObjectDiagnostics.CollectForTime(scene, MediaTime.FromSeconds(0.5), packages), Is.Empty);
+            Assert.That(UnloadedObjectDiagnostics.CollectForTime(scene, MediaTime.FromSeconds(2.5), packages), Is.Empty);
+            Assert.That(UnloadedObjectDiagnostics.CollectForWindow(scene, packages), Is.Empty);
+        });
+
+        consumer.Start.Value = MediaTime.FromSeconds(0.5);
+        consumer.Length.Value = MediaTime.FromSeconds(2.5);
+        Assert.Multiple(() =>
+        {
+            Assert.That(UnloadedObjectDiagnostics.CollectForTime(scene, MediaTime.FromSeconds(0.25), packages), Is.Empty);
+            IReadOnlyList<string> overlap = UnloadedObjectDiagnostics.CollectForTime(scene, MediaTime.FromSeconds(0.75), packages);
+            Assert.That(overlap, Has.Count.EqualTo(1));
+            Assert.That(overlap[0], Does.Contain("Test.TimedMatte 1.0.0 (1 object(s);"));
+            IReadOnlyList<string> export = UnloadedObjectDiagnostics.CollectForWindow(scene, packages);
+            Assert.That(export, Has.Count.EqualTo(1));
+            Assert.That(export[0], Does.Contain("Test.TimedMatte 1.0.0 (1 object(s);"));
+        });
+    }
+
+    [Test]
+    public void Healthy_scene_with_track_matte_skips_building_matte_graph()
+    {
+        var scene = new Scene(160, 90, "healthy-matte")
+        {
+            Uri = new Uri(Path.Combine(TestWorkspace.CreateDirectory(), "HealthyMatte.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        Element source = AddElement(scene, 0, 4);
+        source.ZIndex.Value = 0;
+        source.AddObject(new RectShape());
+
+        Element consumer = AddElement(scene, 0, 4);
+        consumer.ZIndex.Value = 1;
+        consumer.MatteMode.Value = MatteMode.Alpha;
+        consumer.MatteSourceKind.Value = MatteSourceKind.Above;
+
+        Assert.That(UnloadedObjectDiagnostics.Capture(scene).MatteGraph, Is.Null);
+    }
+
+    [Test]
+    public void Sequential_clips_with_long_track_matte_resolve_windows_across_many_intervals()
+    {
+        var scene = new Scene(160, 90, "sweep-matte")
+        {
+            Uri = new Uri(Path.Combine(TestWorkspace.CreateDirectory(), "SweepMatte.scene")),
+            Duration = { Value = MediaTime.FromSeconds(2000) },
+        };
+        scene.Layers.Add(new TimelineLayer { ZIndex = { Value = 2 }, IsSolo = { Value = true } });
+
+        for (int i = 0; i < 2000; i++)
+        {
+            if (i == 1000)
+            {
+                continue;
+            }
+
+            Element clip = AddElement(scene, i, 1);
+            clip.ZIndex.Value = 1;
+            clip.AddObject(new RectShape());
+        }
+
+        Element consumer = AddElement(scene, 0, 2000);
+        consumer.ZIndex.Value = 2;
+        consumer.MatteMode.Value = MatteMode.Alpha;
+        consumer.MatteSourceKind.Value = MatteSourceKind.Above;
+
+        Element shadowed = AddElement(scene, 0, 1000);
+        shadowed.ZIndex.Value = 0;
+        shadowed.AddObject(CreateFallback("[Missing.Shadowed]Shadowed:Drawable"));
+
+        Element gap = AddElement(scene, 1000, 1);
+        gap.ZIndex.Value = 0;
+        gap.AddObject(CreateFallback("[Missing.Gap]Gap:Drawable"));
+
+        InstalledExtensionPackage[] packages =
+        [
+            Package("Test.Shadowed", "Missing.Shadowed"),
+            Package("Test.Gap", "Missing.Gap"),
+        ];
+
+        IReadOnlyList<string> warnings = UnloadedObjectDiagnostics.CollectForWindow(scene, packages);
+        Assert.Multiple(() =>
+        {
+            Assert.That(warnings, Has.Count.EqualTo(1));
+            Assert.That(warnings[0], Does.Contain("Test.Gap 1.0.0 (1 object(s);"));
+            Assert.That(warnings[0], Does.Not.Contain("Test.Shadowed"));
+        });
+    }
+
+    [Test]
+    public void Track_matte_below_resolves_nearest_active_layer_and_handles_missing_target()
+    {
+        var scene = new Scene(160, 90, "matte-below")
+        {
+            Uri = new Uri(Path.Combine(TestWorkspace.CreateDirectory(), "MatteBelow.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        scene.Layers.Add(new TimelineLayer { ZIndex = { Value = 0 }, IsSolo = { Value = true } });
+        scene.Layers.Add(new TimelineLayer { ZIndex = { Value = 5 }, IsSolo = { Value = true } });
+
+        Element consumer = AddElement(scene, 0, 4);
+        consumer.ZIndex.Value = 0;
+        consumer.MatteMode.Value = MatteMode.Alpha;
+        consumer.MatteSourceKind.Value = MatteSourceKind.Below;
+
+        Element bottomConsumer = AddElement(scene, 0, 4);
+        bottomConsumer.ZIndex.Value = 5;
+        bottomConsumer.MatteMode.Value = MatteMode.Alpha;
+        bottomConsumer.MatteSourceKind.Value = MatteSourceKind.Below;
+
+        Element middle = AddElement(scene, 0, 2);
+        middle.ZIndex.Value = 1;
+        middle.AddObject(new RectShape());
+
+        Element farther = AddElement(scene, 0, 4);
+        farther.ZIndex.Value = 2;
+        farther.AddObject(CreateFallback("[Missing.BelowFar]BelowFar:Drawable"));
+        InstalledExtensionPackage[] packages = [Package("Test.BelowFar", "Missing.BelowFar")];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(UnloadedObjectDiagnostics.CollectForTime(scene, MediaTime.FromSeconds(1), packages), Is.Empty);
+            IReadOnlyList<string> unshadowed = UnloadedObjectDiagnostics.CollectForTime(scene, MediaTime.FromSeconds(3), packages);
+            Assert.That(unshadowed, Has.Count.EqualTo(1));
+            Assert.That(unshadowed[0], Does.Contain("Test.BelowFar 1.0.0 (1 object(s);"));
+            IReadOnlyList<string> export = UnloadedObjectDiagnostics.CollectForWindow(scene, packages);
+            Assert.That(export, Has.Count.EqualTo(1));
+            Assert.That(export[0], Does.Contain("Test.BelowFar 1.0.0 (1 object(s);"));
+        });
+    }
+
+    [Test]
+    public void Chained_and_cyclic_track_mattes_resolve_transitive_hidden_sources_without_looping()
+    {
+        var scene = new Scene(160, 90, "matte-chain")
+        {
+            Uri = new Uri(Path.Combine(TestWorkspace.CreateDirectory(), "MatteChain.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+
+        Element root = AddElement(scene, 0, 4);
+        root.ZIndex.Value = 2;
+        root.MatteMode.Value = MatteMode.Alpha;
+        root.MatteSourceKind.Value = MatteSourceKind.Above;
+
+        Element mid = AddElement(scene, 0, 4);
+        mid.ZIndex.Value = 1;
+        mid.IsVisibleInOutput.Value = false;
+        mid.MatteMode.Value = MatteMode.Alpha;
+        mid.MatteSourceKind.Value = MatteSourceKind.Above;
+        mid.AddObject(CreateFallback("[Missing.ChainMid]ChainMid:Drawable"));
+
+        Element leaf = AddElement(scene, 0, 4);
+        leaf.ZIndex.Value = 0;
+        leaf.IsVisibleInOutput.Value = false;
+        leaf.MatteMode.Value = MatteMode.Alpha;
+        leaf.MatteSourceKind.Value = MatteSourceKind.Layer;
+        leaf.MatteSourceZIndex.Value = 2;
+        leaf.AddObject(CreateFallback("[Missing.ChainLeaf]ChainLeaf:Drawable"));
+
+        InstalledExtensionPackage[] packages =
+        [
+            Package("Test.ChainMid", "Missing.ChainMid"),
+            Package("Test.ChainLeaf", "Missing.ChainLeaf"),
+        ];
+
+        Assert.Multiple(() =>
+        {
+            IReadOnlyList<string> frame = UnloadedObjectDiagnostics.CollectForTime(scene, MediaTime.FromSeconds(1), packages);
+            Assert.That(frame, Has.Count.EqualTo(1));
+            Assert.That(frame[0], Does.Contain("Test.ChainMid"));
+            Assert.That(frame[0], Does.Contain("Test.ChainLeaf"));
+
+            IReadOnlyList<string> export = UnloadedObjectDiagnostics.CollectForWindow(scene, packages);
+            Assert.That(export, Has.Count.EqualTo(1));
+            Assert.That(export[0], Does.Contain("Test.ChainMid"));
+            Assert.That(export[0], Does.Contain("Test.ChainLeaf"));
+        });
+    }
+
+    [Test]
+    public void Track_matte_transition_holds_and_overlapping_clips_extend_active_matte_windows()
+    {
+        var endScene = new Scene(160, 90, "matte-end-transition")
+        {
+            Uri = new Uri(Path.Combine(TestWorkspace.CreateDirectory(), "MatteEndTransition.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        Element outgoing = AddElement(endScene, 0, 2);
+        outgoing.ZIndex.Value = 1;
+        outgoing.MatteMode.Value = MatteMode.Alpha;
+        outgoing.MatteSourceKind.Value = MatteSourceKind.Layer;
+        outgoing.MatteSourceZIndex.Value = 0;
+
+        Element next = AddElement(endScene, 2, 2);
+        next.ZIndex.Value = 1;
+        next.EnterTransition.Value = new FadeTransition { Duration = { Value = MediaTime.FromSeconds(1) } };
+
+        Element other = AddElement(endScene, 0, 4);
+        other.ZIndex.Value = 0;
+        other.IsVisibleInOutput.Value = false;
+        other.AddObject(new RectShape());
+
+        Element heldSource = AddElement(endScene, 2.2, 0.6);
+        heldSource.ZIndex.Value = 0;
+        heldSource.IsVisibleInOutput.Value = false;
+        heldSource.AddObject(CreateFallback("[Missing.EndMatte]EndMatte:Drawable"));
+
+        InstalledExtensionPackage[] endPackages = [Package("Test.EndMatte", "Missing.EndMatte")];
+        Assert.Multiple(() =>
+        {
+            IReadOnlyList<string> duringHold = UnloadedObjectDiagnostics.CollectForTime(endScene, MediaTime.FromSeconds(2.5), endPackages);
+            Assert.That(duringHold, Has.Count.EqualTo(1));
+            Assert.That(duringHold[0], Does.Contain("Test.EndMatte"));
+            Assert.That(UnloadedObjectDiagnostics.CollectForTime(endScene, MediaTime.FromSeconds(3.5), endPackages), Is.Empty);
+            IReadOnlyList<string> export = UnloadedObjectDiagnostics.CollectForWindow(endScene, endPackages);
+            Assert.That(export, Has.Count.EqualTo(1));
+            Assert.That(export[0], Does.Contain("Test.EndMatte"));
+        });
+
+        var startScene = new Scene(160, 90, "matte-start-transition")
+        {
+            Uri = new Uri(Path.Combine(TestWorkspace.CreateDirectory(), "MatteStartTransition.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        Element prev = AddElement(startScene, 0, 2);
+        prev.ZIndex.Value = 1;
+        prev.ExitTransition.Value = new FadeTransition { Duration = { Value = MediaTime.FromSeconds(1) } };
+
+        Element incoming = AddElement(startScene, 2, 2);
+        incoming.ZIndex.Value = 1;
+        incoming.MatteMode.Value = MatteMode.Alpha;
+        incoming.MatteSourceKind.Value = MatteSourceKind.Layer;
+        incoming.MatteSourceZIndex.Value = 0;
+
+        Element startSource = AddElement(startScene, 1.2, 0.6);
+        startSource.ZIndex.Value = 0;
+        startSource.IsVisibleInOutput.Value = false;
+        startSource.AddObject(CreateFallback("[Missing.StartMatte]StartMatte:Drawable"));
+
+        InstalledExtensionPackage[] startPackages = [Package("Test.StartMatte", "Missing.StartMatte")];
+        Assert.Multiple(() =>
+        {
+            Assert.That(UnloadedObjectDiagnostics.CollectForTime(startScene, MediaTime.FromSeconds(0.5), startPackages), Is.Empty);
+            IReadOnlyList<string> duringHold = UnloadedObjectDiagnostics.CollectForTime(startScene, MediaTime.FromSeconds(1.5), startPackages);
+            Assert.That(duringHold, Has.Count.EqualTo(1));
+            Assert.That(duringHold[0], Does.Contain("Test.StartMatte"));
+            IReadOnlyList<string> export = UnloadedObjectDiagnostics.CollectForWindow(startScene, startPackages);
+            Assert.That(export, Has.Count.EqualTo(1));
+            Assert.That(export[0], Does.Contain("Test.StartMatte"));
+        });
+    }
+
+    [Test]
+    public void Hidden_element_own_transition_warning_follows_a_boundary_with_a_visible_side()
+    {
+        var scene = new Scene(160, 90, "hidden-enter-transition")
+        {
+            Uri = new Uri(Path.Combine(TestWorkspace.CreateDirectory(), "HiddenEnterTransition.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        Element visible = AddElement(scene, 0, 2);
+        visible.ZIndex.Value = 0;
+        Element hidden = AddElement(scene, 2, 2);
+        hidden.ZIndex.Value = 0;
+        hidden.IsVisibleInOutput.Value = false;
+        hidden.AddObject(CreateFallback("[Missing.HiddenGfx]Hidden:Drawable"));
+        var enter = new FallbackClipTransition
+        {
+            Json = new JsonObject { ["$type"] = "[Missing.EnterTransition]Missing:Transition" },
+        };
+        enter.Duration.Value = MediaTime.FromSeconds(1);
+        hidden.EnterTransition.Value = enter;
+        InstalledExtensionPackage[] packages =
+        [
+            Package("Test.EnterTransition", "Missing.EnterTransition"),
+            Package("Test.HiddenGfx", "Missing.HiddenGfx"),
+        ];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(UnloadedObjectDiagnostics.CollectForTime(scene, MediaTime.FromSeconds(0.5), packages), Is.Empty);
+            IReadOnlyList<string> during = UnloadedObjectDiagnostics.CollectForTime(
+                scene,
+                MediaTime.FromSeconds(2.5),
+                packages);
+            Assert.That(during, Has.Count.EqualTo(1));
+            Assert.That(during[0], Does.Contain("Test.EnterTransition 1.0.0 (1 object(s);"));
+            Assert.That(during[0], Does.Not.Contain("Test.HiddenGfx"));
+            Assert.That(UnloadedObjectDiagnostics.CollectForTime(scene, MediaTime.FromSeconds(3.5), packages), Is.Empty);
+            IReadOnlyList<string> export = UnloadedObjectDiagnostics.CollectForWindow(scene, packages);
+            Assert.That(export, Has.Count.EqualTo(1));
+            Assert.That(export[0], Does.Contain("Test.EnterTransition 1.0.0 (1 object(s);"));
+            Assert.That(export[0], Does.Not.Contain("Test.HiddenGfx"));
+        });
+
+        var exitScene = new Scene(160, 90, "hidden-exit-transition")
+        {
+            Uri = new Uri(Path.Combine(TestWorkspace.CreateDirectory(), "HiddenExitTransition.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        Element hiddenOutgoing = AddElement(exitScene, 0, 2);
+        hiddenOutgoing.ZIndex.Value = 0;
+        hiddenOutgoing.IsVisibleInOutput.Value = false;
+        hiddenOutgoing.AddObject(CreateFallback("[Missing.HiddenOutGfx]HiddenOut:Drawable"));
+        var exit = new FallbackClipTransition
+        {
+            Json = new JsonObject { ["$type"] = "[Missing.ExitTransition]Missing:Transition" },
+        };
+        exit.Duration.Value = MediaTime.FromSeconds(1);
+        hiddenOutgoing.ExitTransition.Value = exit;
+        Element visibleIncoming = AddElement(exitScene, 2, 2);
+        visibleIncoming.ZIndex.Value = 0;
+        InstalledExtensionPackage[] exitPackages =
+        [
+            Package("Test.ExitTransition", "Missing.ExitTransition"),
+            Package("Test.HiddenOutGfx", "Missing.HiddenOutGfx"),
+        ];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(UnloadedObjectDiagnostics.CollectForTime(exitScene, MediaTime.FromSeconds(0.5), exitPackages), Is.Empty);
+            IReadOnlyList<string> during = UnloadedObjectDiagnostics.CollectForTime(
+                exitScene,
+                MediaTime.FromSeconds(1.5),
+                exitPackages);
+            Assert.That(during, Has.Count.EqualTo(1));
+            Assert.That(during[0], Does.Contain("Test.ExitTransition 1.0.0 (1 object(s);"));
+            Assert.That(during[0], Does.Not.Contain("Test.HiddenOutGfx"));
+            Assert.That(UnloadedObjectDiagnostics.CollectForTime(exitScene, MediaTime.FromSeconds(2.5), exitPackages), Is.Empty);
+            IReadOnlyList<string> export = UnloadedObjectDiagnostics.CollectForWindow(exitScene, exitPackages);
+            Assert.That(export, Has.Count.EqualTo(1));
+            Assert.That(export[0], Does.Contain("Test.ExitTransition 1.0.0 (1 object(s);"));
+            Assert.That(export[0], Does.Not.Contain("Test.HiddenOutGfx"));
+        });
+    }
+
+    [Test]
+    public void Expression_driven_offset_includes_embedded_child_fallbacks_over_the_full_range()
+    {
+        string dir = TestWorkspace.CreateDirectory();
+        var inner = new Scene(160, 90, "inner-expr-offset")
+        {
+            Uri = new Uri(Path.Combine(dir, "InnerExprOffset.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        Element innerFallback = AddElement(inner, 3, 1);
+        innerFallback.AddObject(CreateFallback("[Missing.StepInner]StepInner:Thing"));
+
+        var outer = new Scene(160, 90, "outer-expr-offset")
+        {
+            Uri = new Uri(Path.Combine(dir, "OuterExprOffset.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        var embed = new SceneDrawable { ReferencedScene = { Value = inner } };
+        embed.OffsetPosition.Expression = new StepOffsetExpression();
+        Element outerElement = AddElement(outer, 0, 4);
+        outerElement.AddObject(embed);
+        InstalledExtensionPackage[] packages = [Package("Test.StepInner", "Missing.StepInner")];
+
+        IReadOnlyList<string> firstSample = UnloadedObjectDiagnostics.CollectForTime(
+            outer,
+            MediaTime.FromSeconds(1),
+            packages);
+        IReadOnlyList<string> secondSample = UnloadedObjectDiagnostics.CollectForTime(
+            outer,
+            MediaTime.FromSeconds(2),
+            packages);
+        IReadOnlyList<string> export = UnloadedObjectDiagnostics.CollectForWindow(outer, packages);
+
+        embed.OffsetPosition.Expression = null;
+        embed.OffsetPosition.Value = MediaTime.Zero;
+        IReadOnlyList<string> constantOffset = UnloadedObjectDiagnostics.CollectForTime(
+            outer,
+            MediaTime.FromSeconds(2),
+            packages);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(firstSample, Has.Count.EqualTo(1));
+            Assert.That(firstSample[0], Does.Contain("Test.StepInner 1.0.0 (1 object(s);"));
+            Assert.That(secondSample, Has.Count.EqualTo(1));
+            Assert.That(secondSample[0], Does.Contain("Test.StepInner 1.0.0 (1 object(s);"));
+            Assert.That(export, Has.Count.EqualTo(1));
+            Assert.That(export[0], Does.Contain("Test.StepInner 1.0.0 (1 object(s);"));
+            Assert.That(constantOffset, Is.Empty);
+        });
+    }
+
+    [Test]
+    public void Export_window_evaluates_a_held_matte_source_at_last_frame_not_over_child_range()
+    {
+        string dir = TestWorkspace.CreateDirectory();
+        var child = new Scene(160, 90, "hold-tail-child")
+        {
+            Uri = new Uri(Path.Combine(dir, "HoldTailChild.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        Element childLate = AddElement(child, 1.98, 0.02);
+        childLate.AddObject(CreateFallback("[Missing.HoldTail]HoldTail:Thing"));
+
+        var scene = new Scene(160, 90, "hold-tail-root")
+        {
+            Uri = new Uri(Path.Combine(dir, "HoldTailRoot.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        Element hiddenSource = AddElement(scene, 0, 2);
+        hiddenSource.ZIndex.Value = 0;
+        hiddenSource.IsVisibleInOutput.Value = false;
+        hiddenSource.ExitTransition.Value = new FadeTransition { Duration = { Value = MediaTime.FromSeconds(1) } };
+        hiddenSource.AddObject(new SceneDrawable { ReferencedScene = { Value = child } });
+        Element following = AddElement(scene, 2, 2);
+        following.ZIndex.Value = 0;
+        Element consumer = AddElement(scene, 1.98, 0.02);
+        consumer.ZIndex.Value = 1;
+        consumer.MatteMode.Value = MatteMode.Alpha;
+        consumer.MatteSourceKind.Value = MatteSourceKind.Layer;
+        consumer.MatteSourceZIndex.Value = 0;
+        scene.Layers.Add(new TimelineLayer { ZIndex = { Value = 1 }, IsSolo = { Value = true } });
+        InstalledExtensionPackage[] packages = [Package("Test.HoldTail", "Missing.HoldTail")];
+
+        IReadOnlyList<string> export = UnloadedObjectDiagnostics.CollectForWindow(scene, packages);
+        childLate.Start.Value = MediaTime.FromSeconds(1.96);
+        childLate.Length.Value = MediaTime.FromSeconds(0.01);
+        IReadOnlyList<string> atHold = UnloadedObjectDiagnostics.CollectForWindow(scene, packages);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(export, Is.Empty);
+            Assert.That(atHold, Has.Count.EqualTo(1));
+            Assert.That(atHold[0], Does.Contain("Test.HoldTail 1.0.0 (1 object(s);"));
+        });
+    }
+
+    [Test]
+    public void Expression_offset_scans_child_fallbacks_beyond_the_child_duration()
+    {
+        string dir = TestWorkspace.CreateDirectory();
+        var child = new Scene(160, 90, "child-beyond-duration")
+        {
+            Uri = new Uri(Path.Combine(dir, "ChildBeyondDuration.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        Element beyond = AddElement(child, 10, 1);
+        beyond.AddObject(CreateFallback("[Missing.BeyondDuration]Beyond:Thing"));
+
+        var outer = new Scene(160, 90, "outer-beyond-duration")
+        {
+            Uri = new Uri(Path.Combine(dir, "OuterBeyondDuration.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        var embed = new SceneDrawable { ReferencedScene = { Value = child } };
+        embed.OffsetPosition.Expression = new ConstantOffsetExpression(MediaTime.FromSeconds(10));
+        Element outerElement = AddElement(outer, 0, 4);
+        outerElement.AddObject(embed);
+        InstalledExtensionPackage[] packages = [Package("Test.BeyondDuration", "Missing.BeyondDuration")];
+
+        IReadOnlyList<string> atSample = UnloadedObjectDiagnostics.CollectForTime(
+            outer,
+            MediaTime.FromSeconds(0.5),
+            packages);
+        IReadOnlyList<string> export = UnloadedObjectDiagnostics.CollectForWindow(outer, packages);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(atSample, Has.Count.EqualTo(1));
+            Assert.That(atSample[0], Does.Contain("Test.BeyondDuration 1.0.0 (1 object(s);"));
+            Assert.That(export, Has.Count.EqualTo(1));
+            Assert.That(export[0], Does.Contain("Test.BeyondDuration 1.0.0 (1 object(s);"));
+        });
+    }
+
+    [Test]
+    public void Expression_speed_that_starts_at_zero_still_reports_child_audio_fallbacks()
+    {
+        string dir = TestWorkspace.CreateDirectory();
+        var child = new Scene(160, 90, "child-dynamic-speed")
+        {
+            Uri = new Uri(Path.Combine(dir, "ChildDynamicSpeed.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        Element childAudio = AddElement(child, 1, 2);
+        childAudio.AddObject(CreateFallbackSound("[Missing.DynamicSpeed]DynamicSpeed:Sound"));
+
+        var outer = new Scene(160, 90, "outer-dynamic-speed")
+        {
+            Uri = new Uri(Path.Combine(dir, "OuterDynamicSpeed.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        var sound = new SceneSound { ReferencedScene = { Value = child } };
+        sound.Speed.Expression = new StepSpeedExpression();
+        Element outerElement = AddElement(outer, 0, 4);
+        outerElement.AddObject(sound);
+        InstalledExtensionPackage[] packages = [Package("Test.DynamicSpeed", "Missing.DynamicSpeed")];
+
+        IReadOnlyList<string> export = UnloadedObjectDiagnostics.CollectForWindow(outer, packages);
+        Assert.Multiple(() =>
+        {
+            Assert.That(export, Has.Count.EqualTo(1));
+            Assert.That(export[0], Does.Contain("Test.DynamicSpeed 1.0.0 (1 object(s);"));
+        });
+    }
+
+    private sealed class StepOffsetExpression : IExpression<MediaTime>
+    {
+        public string ExpressionString => "step";
+
+        public bool Validate(out string? error)
+        {
+            error = null;
+            return true;
+        }
+
+        public MediaTime Evaluate(ExpressionContext context)
+            => context.Time >= MediaTime.FromSeconds(2) ? MediaTime.FromSeconds(1) : MediaTime.Zero;
+    }
+
+    private sealed class ConstantOffsetExpression(MediaTime offset) : IExpression<MediaTime>
+    {
+        public string ExpressionString => "constant offset";
+
+        public bool Validate(out string? error)
+        {
+            error = null;
+            return true;
+        }
+
+        public MediaTime Evaluate(ExpressionContext context) => offset;
+    }
+
+    private sealed class StepSpeedExpression : IExpression<float>
+    {
+        public string ExpressionString => "step speed";
+
+        public bool Validate(out string? error)
+        {
+            error = null;
+            return true;
+        }
+
+        public float Evaluate(ExpressionContext context)
+            => context.Time >= MediaTime.FromSeconds(2) ? 100f : 0f;
+    }
+
+    private static Scene CreateScene(out Element element)
+    {
+        var scene = new Scene(160, 90, "unloaded")
+        {
+            Uri = new Uri(Path.Combine(TestWorkspace.CreateDirectory(), "Scene.scene")),
+            Duration = { Value = MediaTime.FromSeconds(4) },
+        };
+        element = AddElement(scene, 0, 1);
+        return scene;
+    }
+
+    private static Element AddElement(Scene scene, double startSeconds, double lengthSeconds, bool enabled = true)
+    {
+        var element = new Element
+        {
+            Start = { Value = MediaTime.FromSeconds(startSeconds) },
+            Length = { Value = MediaTime.FromSeconds(lengthSeconds) },
+            IsEnabled = { Value = enabled },
+            Uri = new Uri(Path.Combine(
+                Path.GetDirectoryName(scene.Uri!.LocalPath)!,
+                $"element-{Guid.NewGuid():N}.belm")),
+        };
+        scene.Children.Add(element);
+        return element;
+    }
+
+    private static FallbackDrawable CreateFallback(
+        string typeName,
+        FallbackReason reason = FallbackReason.TypeNotFound,
+        string? message = null)
+    {
+        return new FallbackDrawable
+        {
+            Json = new JsonObject { ["$type"] = typeName },
+            Reason = reason,
+            ErrorMessage = message,
+        };
+    }
+
+    private static FallbackSound CreateFallbackSound(
+        string typeName,
+        FallbackReason reason = FallbackReason.TypeNotFound,
+        string? message = null)
+    {
+        return new FallbackSound
+        {
+            Json = new JsonObject { ["$type"] = typeName },
+            Reason = reason,
+            ErrorMessage = message,
+        };
+    }
+
+    private static InstalledExtensionPackage Package(string name, string assembly)
+    {
+        return new InstalledExtensionPackage(name, "1.0.0", [assembly], null);
+    }
+}
