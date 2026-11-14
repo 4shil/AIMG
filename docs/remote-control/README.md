@@ -316,3 +316,321 @@ Once none of those holds, the host saves and unloads it after its idle timeout (
 phone that reconnects within that time finds it still loaded.
 
 #### Creating a project from a template (`projects.create`)
+
+The project list's `+` action uses these methods, which extend `projects` and need the `projects.create` capability
+(a host that supports it answers `-32004` when the client did not negotiate it).
+
+| Method | Direction | Parameters | Result |
+|---|---|---|---|
+| `projects/templates` | client → host | none | `RemoteProjectTemplates` |
+| `projects/create` | client → host | `RemoteProjectCreateParams` | `RemoteProjectCreated` |
+
+- `projects/templates` lists the host's built-in formats first, then its user project templates (`isUserTemplate`
+  is true for a project package copied on creation). A template carries the size and frame rate its new project
+  starts with.
+- `projects/create` creates the project in the host's default project folder, from the template ID. `name` is the
+  folder and file name; omit it to let the host choose the first free default (`Project1`, `Project2`, ...). The
+  new project is opened on the host in the current window and returned as `projects/list` describes it; the host
+  also sends the usual `projects/changed` notification. An unknown template, an invalid name, or a name whose folder
+  already exists is refused with `-32602`.
+
+#### Hosted repositories (`projects.hosted`)
+
+The project list also offers the signed-in desktop account's hosted repositories that are not cloned on the host
+yet. These methods extend `projects` and need the `projects.hosted` capability.
+
+| Method | Direction | Parameters | Result |
+|---|---|---|---|
+| `projects/hosted` | client → host | none | `RemoteHostedRepositories` |
+| `projects/hosted/open` | client → host | `RemoteHostedRepositoryOpenParams` | `RemoteProjectOpened` |
+
+- `projects/hosted` lists the hosted repositories of the desktop's account that no recent project is a clone of,
+  most recently updated first. A phone without a signed-in desktop account gets an empty list. A repository whose
+  clone exists elsewhere on the desktop is only found when its path is in the recent projects list.
+- `projects/hosted/open` clones the repository into the host's default project folder when no clone is found,
+  choosing a free folder named after the repository, then opens its project in the background exactly as
+  `projects/open` does. If the clone has several Beutl projects, the one named after the repository is opened,
+  otherwise the first. The result is the new project's `RemoteProjectOpened`; the phone also receives the usual
+  `projects/changed` notification. An unknown repository ID, a signed-out desktop, or a repository without a Beutl
+  project is refused with `-32602`. The project stays loaded and held by the phone like one opened with
+  `projects/open`, so close it with `projects/close` using the returned project ID.
+
+### Files (`files`)
+
+A phone and the desktop transfer files in bounded chunks: directly over the session when its transport is a WebRTC
+DataChannel, or through encrypted temporary storage on Beutl Web when it runs on the relay. These methods need the
+`files` capability.
+
+| Method | Direction | Parameters | Result |
+|---|---|---|---|
+| `files/uploadBegin` | client → host | `RemoteFileUploadParams` | `RemoteFileTransfer` |
+| `files/uploadChunk` | client → host | `RemoteFileChunkParams` | none (direct only) |
+| `files/uploadFinish` | client → host | `RemoteFileFinishParams` | `RemoteFileReceived` |
+| `files/downloadBegin` | client → host | `RemoteFileDownloadParams` | `RemoteFileTransfer` |
+| `files/downloadChunk` | client → host | `RemoteFileDownloadChunkParams` | `RemoteFileDownloadChunk` (direct only) |
+| `files/downloadFinish` | client → host | `RemoteFileFinishParams` | none |
+
+- **Transfer.** `RemoteFileTransfer` names the `TransferId`, the mode (`direct` or `relay`), the plaintext chunk size
+  (`ChunkSize`, 64 KiB) and, for relay transfers, the AES-256-GCM key and the Beutl Web URL. Direct uploads send
+  base64 plaintext chunks in order (`uploadChunk`, at `Offset`), then `uploadFinish` with the whole file's SHA-256;
+  the host verifies size and hash, stores the file and returns `RemoteFileReceived` with its stored ID, host path and
+  metadata. Direct downloads request chunks with `downloadChunk` until `Done`, then `downloadFinish`.
+- **Relay fallback.** When the session runs on the relay, `uploadBegin` returns a `relay` transfer with a key and
+  `/api/v3/remote/files/{id}` URL. The phone encrypts the file with AES-256-GCM (12-byte nonce, ciphertext, 16-byte
+  tag), `PUT`s it to that URL with the account's authorization, then calls `uploadFinish`; the host `GET`s and
+  decrypts it. For a download the host encrypts and `PUT`s it and the phone `GET`s and decrypts it before
+  `downloadFinish`. The receiver sends `DELETE` after receipt; `GET` streams the stored ciphertext so an
+  interrupted download can be retried, and a one-day lifecycle rule on the `remote-transfer/` prefix expires
+  abandoned objects.
+- **Limits and visibility.** Uploads and relay transfers accept files up to 64 MiB so direct chunks and relay buffers
+  stay bounded; direct downloads stream finished exports up to 4 GiB without buffering the whole file. Transfers belong
+  to the session that began them, are removed when they finish, and their temporary local file or Web object is cleaned
+  up when the session ends. `downloadBegin` only serves files the desktop offers (for example a finished export).
+
+### Project materials (`projects.materials`)
+
+Importing a file the phone uploaded as a project material (#48). A desktop that offers the `files` capability
+stores each upload under the remote-control files directory and returns `RemoteFileReceived`; these methods need
+`projects.materials` in addition to `projects`.
+
+| Method | Direction | Parameters | Result |
+|---|---|---|---|
+| `materials/import` | client → host | `RemoteImportMaterialParams` | `RemoteMaterial` |
+
+- **Import:** `materials/import` copies the received file named by `fileId` (the ID from `files/uploadFinish`) into
+  the project's `resources/materials` folder, using a unique file name when one exists. It returns the material's ID
+  (its file name), display name, media type, full host path and whether it is an image.
+- **Boundary and retries:** the destination must resolve inside the project's own `resources/materials` folder
+  without passing through a link. Repeating an import with the same project and `fileId` returns the earlier material
+  instead of creating another copy.
+- **Attaching to a message:** a material's `path`, `name` and `mediaType` can be passed in
+  `RemoteThreadSendParams.files` to `threads/send` (at most four). The file must be inside the project and exist on
+  the host. This optional field needs the `threads.files` capability; older desktops reject file attachments while
+  text and frame attachments keep working.
+
+### Exports (`exports`)
+
+Starting an export from the phone and following its progress (#49). The exported file is then offered through
+`files/downloadBegin` with the export's `offerId`.
+
+| Method | Direction | Parameters | Result |
+|---|---|---|---|
+| `exports/start` | client → host | `RemoteExportStartParams` | `RemoteExport` |
+| `exports/status` | client → host | `RemoteExportParams` | `RemoteExport` |
+| `exports/cancel` | client → host | `RemoteExportParams` | `RemoteExport` |
+| `exports/changed` | host → client notification | `RemoteExport` | |
+
+- **Starting:** `exports/start` exports the chosen scene of a loaded project (the opening scene when `scene` is
+  absent) through a registered headless encoder to a fresh file under `remote-control/exports`. The project must be
+  loaded (`-32017` otherwise).
+- **Progress:** `RemoteExport` reports `state` (`running`, `completed`, `failed` or `cancelled`), completed and total
+  frames, and when complete `fileName`, `mediaType` and `offerId`. The host sends `exports/changed` as the export
+  progresses and when it ends. `File`/frame totals are the export's own frame count; for an audio-only format they are
+  elapsed time units as reported by the exporter.
+- **Receiving:** after `completed`, call `files/downloadBegin` with `offerId`. The exported file is offered with
+  media type `video/mp4`; `exports/cancel` requests cancellation of a running export, and the final state is reported
+  by the runner (`completed`, `failed` or `cancelled`). At most two exports run at once.
+- **Retention:** completed exports are a transient result of the running desktop: offers live in memory, finished
+  files become eligible for pruning after 24 hours and cleanup runs on subsequent export/status/download requests
+  (at most 20 exports are retained), and files left by earlier runs are removed when cleanup runs. Download a finished
+  export before restarting the desktop; a lost offer requires a new export. A finished video above the relay limit
+  (64 MiB) needs a direct session to download.
+
+### Threads (`threads`)
+
+An agent thread as the desktop's Agent tab sees it, whoever started its turns. Events are `AgentTimelineEvent`s in
+the form the desktop stores them (`src/Beutl.Agents/AgentTimeline.cs`), each wrapped in a `RemoteTimelineEntry`.
+
+| Method | Direction | Parameters | Result |
+|---|---|---|---|
+| `threads/list` | client → host | `RemoteThreadListParams` | `RemoteThreadList` |
+| `threads/history` | client → host | `RemoteThreadHistoryParams` | `RemoteThreadHistory` |
+| `threads/subscribe` | client → host | `RemoteThreadParams` | `RemoteThreadSubscribed` |
+| `threads/unsubscribe` | client → host | `RemoteThreadParams` | none |
+| `threads/event` | host → client notification | `RemoteThreadEvents` | |
+| `threads/rewound` | host → client notification | `RemoteThreadRewound` | (needs `threads.rewind`) |
+| `threads/toolOutput` | client → host | `RemoteToolOutputParams` | `RemoteToolOutput` |
+
+Negotiate `threads.paging` alongside `threads` in `initialize` for list pagination and history anchors.
+If either peer lacks `threads.paging`, send only `projectId` to `threads/list`. The host returns the entire list
+or the existing size error if the response exceeds 128 KiB. History still uses `before` without an anchor,
+so compaction can move its position undetected.
+
+- **List** — `threads/list` lists pinned threads first, then the most recently changed. With `threads.paging`, request up to `limit`
+  threads (1–500, default 500). Pages also stop at 96 KiB of encoded summaries. If a single summary cannot fit,
+  the host shortens its long strings with an ellipsis. Pass `next` as `after` until `next` is absent. The cursor
+  identifies the last thread on the page. Refresh from the first page if the order changes or the host reports
+  an unknown cursor (`-32602`).
+- **History:** `threads/history` returns stored events oldest first, the newest turns first: at most `maxTurns`
+  turns (10 by default), and fewer when they would not fit a message, in which case the page starts inside a turn.
+  When `hasMore` is true, pass `start` as `before`. With `threads.paging`, also send back `anchor` unchanged. The anchor
+  identifies the event at that position. If compaction moved the boundary, the host returns the newest page with
+  `restart: true`. Discard the pages from the previous read and continue from this response. Appending new events
+  leaves the boundary valid.
+- **Live events:** after `threads/subscribe`, the first `threads/event` has `replace: true` and starts the latest
+  turn as stored so far; replace your copy of that turn (`turnId`) with it. It can arrive before the response to
+  `threads/subscribe`, so handle the thread's events from the moment you send the request. A turn too large for one
+  message goes on in the next ones, without `replace`. Every later event of the thread follows,
+  in order, none twice. Text and reasoning deltas that arrive within about 100 ms are joined into one. The desktop's
+  own Agent tab is unaffected.
+- **Work that outlives a turn:** a turn can end while a command that it started goes on in the background. The command's
+  `toolCallCompleted` then follows among the events of later turns, with the `turnId` of its own, so apply it to that
+  turn. When the agent goes on by itself after that, a turn begins without a `userMessage`, and its `turnStarted` has
+  `isContinuation: true`.
+- **Rewinds:** negotiate `threads.rewind` alongside `threads` in `initialize` to be notified when the desktop rewinds
+  a subscribed thread. `threads/rewound` carries `threadId`, `rewoundTurnId` and `throughTurnId` (absent when no turn
+  remains in the transcript). Drop `rewoundTurnId` and every later turn before applying subsequent events. Hosts do
+  not send `threads/rewound` to clients that did not negotiate `threads.rewind`.
+- **Size:** an event over 16 KiB has its large parts cut, such as a tool's input or outputs or a long text, and is
+  marked `isCut`. `threads/toolOutput` returns a tool call's whole input and outputs, cut only where one message
+  cannot hold them (`isComplete: false`).
+- **Reconnects:** a session that resumes gets every event it missed from the session layer. After `resumed: false`,
+  call `threads/subscribe` again (and `threads/history` for the newest page) and replace the turns it returns by
+  their turn ID. More turns than a page holds may have ended meanwhile: while `hasMore` is set and the page does not
+  reach a turn you already have, ask for the preceding page with `before` and any returned `anchor`. A page that begins inside a
+  turn holds only its end. Collect the rest of the turn before replacing your copy. Events carry no
+  sequence numbers: a turn is the unit a phone replaces, since the desktop compacts a
+  turn's deltas into its messages once the turn ends.
+- A session's subscriptions end with the session, or with `threads/unsubscribe`.
+
+### Acting on threads (`threads.write`)
+
+Starting threads and turns, answering an agent's permission requests and questions, and stopping turns. What the
+phone does here goes through the same thread sessions as the desktop's Agent tab, so the results reach the phone as
+`threads/event`s of the threads it subscribed to (the `threads` capability). A desktop that also advertises
+`threads.surface` answers Generative UI cards with `threads/respondSurface`; older desktops reject it.
+
+| Method | Direction | Parameters | Result |
+|---|---|---|---|
+| `agents/providers` | client → host | none | `RemoteAgentProviders` |
+| `threads/create` | client → host | `RemoteThreadCreateParams` | `RemoteThreadCreated` |
+| `threads/send` | client → host | `RemoteThreadSendParams` | `RemoteThreadSent` |
+| `threads/respondPermission` | client → host | `RemotePermissionResponseParams` | none |
+| `threads/answerQuestion` | client → host | `RemoteQuestionAnswerParams` | none |
+| `threads/cancelTurn` | client → host | `RemoteThreadParams` | none |
+| `threads/respondSurface` | client → host | `RemoteSurfaceResponseParams` | none (needs `threads.surface`) |
+
+- **Providers:** `agents/providers` lists the providers set up on the host as its Agent tab offers them, whether each
+  one's CLI was found, and their models as the provider last reported them (the built-in ones before that), with the
+  host's default provider and permission mode.
+- **New threads:** `threads/create` makes a thread with a placeholder title, which the first message replaces, as in
+  the Agent tab. The model, reasoning effort and permission mode default to the provider's model, the model's effort
+  and the host's mode. The project need not be loaded.
+- **Messages:** `threads/send` runs a turn exactly as one sent from the Agent tab: the same tools and project session,
+  in the editor of the project's newest open Agent tab, or with no scene when no editor of the project is open. The
+  project must be loaded (`-32017` otherwise; `projects/open` loads it). While a turn runs, the message waits in the
+  thread's queue, as the desktop queues it (`isQueued`), and starts when that turn ends. An Agent tab that shows the
+  thread shows the turn live, with its permission requests and questions. An optional `frame` attaches a phone preview
+  frame: its scene time in seconds, a base64 JPEG of at most 64 KiB decoded (leaving room for base64 and text in the
+  128 KiB message), and an optional marked rectangle in scene pixels from the frame's top-left. The desktop validates
+  the JPEG, stores the image as a thread attachment, and includes the time and rectangle as its label and detail in the
+  user message and agent context. This optional field needs the `threads.frame` capability; older desktops reject a
+  frame attachment, while text-only messages keep working with `threads.write`. An optional `files` array attaches up
+  to four project material files by their host paths (`RemoteThreadFileAttachment`); each must exist inside the
+  project. This needs the `threads.files` capability.
+- **Answers:** a permission request (`permissionRequested`) or a question (`userQuestionRequested`) can be answered on
+  the desktop or by any phone; the first answer wins, and every side sees it resolved through its
+  `permissionResolved` or `userQuestionResolved` event. The desktop's card shows the answer a phone gave. A later
+  answer is refused with `-32018`. A decision the request's `options` do not list is refused with `-32602`. Answers
+  to a question are keyed by question ID; a question left out is skipped.
+- **Stopping:** `threads/cancelTurn` stops the running turn as the Agent tab's Stop button does; messages queued
+  behind it stay queued. It does nothing when no turn runs.
+- **Generative UI cards:** `threads/respondSurface` records the option applied in an `optionGallery` card (`optionId`)
+  or the answers of a `form` card (`formValues` or `formSkipped: true`) as the desktop's card does, emitting the
+  matching `uiSurfaceStateChanged` event to subscribers. An option's or form's action, or a card's own action, runs in
+  the same call: `prompt` sends the message as `threads/send` does, and `navigateUri` opens a safe `beutl://` link on
+  the desktop; either can be sent without recording state. The project must be loaded (`-32017` otherwise). The card's
+  state reaches open Agent tabs and reopened threads.
+
+### Playback (`playback`)
+
+The phone's own playback of a project it opened (`projects/open`), and the WebRTC stream that shows it. The phone's
+playhead is independent of the desktop's: playing, seeking and stepping on the phone never move the desktop's playhead
+or start its audio, and the desktop's playback leaves the phone's alone. Every method takes the project's ID; a
+project that is not loaded is refused with `-32017`.
+
+| Method | Direction | Parameters | Result |
+|---|---|---|---|
+| `playback/state` | client → host | `RemotePlaybackParams` | `RemotePlaybackState` |
+| `playback/play` | client → host | `RemotePlaybackParams` | `RemotePlaybackState` |
+| `playback/pause` | client → host | `RemotePlaybackParams` | `RemotePlaybackState` |
+| `playback/seek` | client → host | `RemotePlaybackSeekParams` | `RemotePlaybackState` |
+| `playback/step` | client → host | `RemotePlaybackStepParams` | `RemotePlaybackState` |
+| `playback/setResolution` | client → host | `RemotePlaybackResolutionParams` | `RemotePlaybackState` |
+| `playback/changed` | host → client notification | `RemotePlaybackState` | |
+| `preview/offer` | client → host | `RemotePreviewOfferParams` | none |
+| `preview/candidate` | client → host | `RemotePreviewCandidateParams` | none |
+| `preview/signal` | host → client notification | `RemotePreviewSignal` | |
+| `preview/setQuality` | client → host | `RemotePreviewQualityParams` | none |
+| `preview/close` | client → host | `RemotePlaybackParams` | none |
+
+- **Playhead:** positions are seconds from the scene's start. A playback starts paused at the start of the scene the
+  project opens with; `scene` in `RemotePlaybackParams` switches to another scene of `projects/open` and starts it
+  from the beginning. Seeking and stepping land on frames; playing past the last frame pauses there, and playing from
+  the last frame starts again from the first. `playback/changed` follows every change, with the position when the host
+  sent it: while `isPlaying`, the phone moves it on by itself.
+- **Resolution:** `full`, `half` or `quarter` of the scene's size (`resolutions` lists the sizes). The stream scales
+  the picture down further when its quality needs it.
+- **Stream:** `preview/offer` starts the project's stream, or replaces its peer connection. The phone creates the
+  offer as the Beutl Web viewer does: receive-only VP8 video (VP9 profile 2 with `hdr`), Opus audio, and the
+  negotiated DataChannels `beutl-playback` (ID 0) and `beutl-control` (ID 1). The answer, the host's candidates and
+  its connection states arrive as `preview/signal`, tagged with the offer's `connectionId`; send the phone's
+  candidates with `preview/candidate`. The host uses the ICE servers the offer lists: on the same network none are
+  needed, and STUN finds most other paths (TURN credentials for the phone are b-editor/beutl-web#403). With `relayOnly` the host keeps to the relayed settings, as it does for a
+  TURN viewer of the Mobile Preview tab. Frames are rendered only while a stream is open; the phone's stream carries
+  its video and, unless its quality is `background`, the scene's audio composed for the phone's own playhead. Pausing,
+  seeking and playing again start the audio at the phone's playhead instead of the desktop's.
+  `preview/close` ends the stream and keeps the playhead.
+- **Quality:** `preview/setQuality` chooses between three. A switch takes effect at the next frame, from a key frame,
+  and the audio plays on through one between `full` and `reduced`.
+  - `full` while the preview is shown: 30 frames a second up to 1920 pixels on the longer side at 8 Mbps (VP8) or 12
+    Mbps (VP9 HDR) on a direct path, and 15 frames up to 1280 pixels at 2 or 4 Mbps through a TURN relay.
+  - `reduced` to show the preview with less data, such as on a mobile network: the settings of a TURN relay on any
+    path. It needs the `playback.reduced` capability; an older desktop refuses it.
+  - `background` while the picture is only a blurred backdrop, such as behind the agent screen: 4 frames a second up to
+    640 pixels at 250 or 400 kbps, without audio.
+
+  Each phone's stream has its own encoder, so its quality changes nothing for other viewers, such as those of the
+  Mobile Preview tab.
+- **Lifetime:** a playback ends when the phone closes the project (`projects/close`), when its session ends, or
+  when the project is no longer loaded on the host.
+
+### Timeline (`timeline`)
+
+A read-only overview of a scene's timeline for the phone's preview screen: its tracks (layers) and their elements. The
+playhead is not part of it; `playback/changed` carries the phone's own.
+
+| Method | Direction | Parameters | Result |
+|---|---|---|---|
+| `timeline/subscribe` | client → host | `RemoteTimelineParams` | `RemoteTimelineOverview` |
+| `timeline/unsubscribe` | client → host | `RemoteTimelineParams` | none |
+| `timeline/changed` | host → client notification | `RemoteTimelineOverview` | |
+
+- **Scene:** `scene` names a scene of `projects/open`. Without it the host takes the scene the phone plays
+  (`playback/*`), or else the one the project opens with. A phone watches one scene of a project at a time:
+  subscribing again with another scene switches to it. A project that is not loaded is refused with `-32017`.
+- **Content:** the scene's length and frame rate, how many elements it has, and the tracks that have elements, by index
+  (0 is the desktop's top row), each with its name and its elements by start time. An element has its ID, name, start and
+  length in seconds from the scene's start, kind (`video`, `audio`, `image`, `text`, `shape`, `group`, `scene` or
+  `other`), color and whether it is enabled.
+- **Size:** an overview fits in one message. On a scene too large for that, the host keeps the elements that start first,
+  and sets `isTruncated`; `elementCount` still counts them all. Names are cut at 200 characters.
+- **Changes:** after `timeline/subscribe`, `timeline/changed` carries the whole overview whenever it changes, by the
+  desktop's user or by an agent, so the phone never polls. Edits are not counted one by one: the host reads the
+  scene again at most every 250 ms while edits go on, and sends only when the overview differs from the last one.
+- **Lifetime:** a subscription ends with `timeline/unsubscribe`, when the phone closes the project
+  (`projects/close`), when its session ends, or when the project is no longer loaded on the host.
+
+## Changing the protocol
+
+- **A new method, notification or optional member:** add it behind a new capability. No version change.
+- **A change an older peer would misread:** raise `RemoteProtocol.ProtocolVersion`. Raise `MinimumProtocolVersion` only
+  when the desktop drops the old behaviour.
+- **A change to frames, the key exchange or session messages:** raise `RemoteProtocol.WireVersion`. Peers on different
+  wire versions cannot talk at all, so avoid it.
+
+After changing a message type, regenerate the schema and commit it with the change:
+
+```sh
+BEUTL_UPDATE_REMOTE_SCHEMA=1 dotnet test tests/Beutl.RemoteControl.Tests --filter "FullyQualifiedName~RemoteProtocolSchemaTests"
+```

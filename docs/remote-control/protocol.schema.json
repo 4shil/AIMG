@@ -3021,3 +3021,3026 @@
         "completedFrames": {
           "description": "Frames written so far.",
           "type": "integer"
+        },
+        "totalFrames": {
+          "description": "Frames in the exported scene.",
+          "type": "integer"
+        },
+        "fileName": {
+          "description": "The finished file's name, once completed.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "mediaType": {
+          "description": "The finished file's media type, once completed.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "offerId": {
+          "description": "The offer ID for files/downloadBegin, once completed.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "message": {
+          "description": "Why the export failed or was cancelled; absent otherwise.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "exportId",
+        "projectId",
+        "scene",
+        "state",
+        "completedFrames",
+        "totalFrames"
+      ]
+    },
+    "RemoteExportParams": {
+      "description": "The parameters of exports/status and exports/cancel.",
+      "type": "object",
+      "properties": {
+        "exportId": {
+          "description": "The export's ID from exports/start.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "exportId"
+      ]
+    },
+    "RemoteExportStartParams": {
+      "description": "The parameters of exports/start: export a scene of a loaded project on the host.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "scene": {
+          "description": "The scene file path from projects/open; the project's opening scene when absent.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "projectId"
+      ]
+    },
+    "RemoteExportState": {
+      "enum": [
+        "running",
+        "completed",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "RemoteFileChunkParams": {
+      "description": "The parameters of files/uploadChunk: one base64 plaintext chunk at Offset.",
+      "type": "object",
+      "properties": {
+        "transferId": {
+          "description": "The transfer's ID.",
+          "type": "string"
+        },
+        "offset": {
+          "description": "The byte offset in the file; chunks are sent in order.",
+          "type": "integer"
+        },
+        "data": {
+          "description": "The chunk bytes in standard base64.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "transferId",
+        "offset",
+        "data"
+      ]
+    },
+    "RemoteFileDownloadChunk": {
+      "description": "The result of files/downloadChunk: one base64 plaintext chunk.",
+      "type": "object",
+      "properties": {
+        "data": {
+          "description": "The chunk bytes in standard base64.",
+          "type": "string"
+        },
+        "done": {
+          "description": "True when no bytes follow after this chunk.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "data",
+        "done"
+      ]
+    },
+    "RemoteFileDownloadChunkParams": {
+      "description": "The parameters of files/downloadChunk.",
+      "type": "object",
+      "properties": {
+        "transferId": {
+          "description": "The transfer's ID.",
+          "type": "string"
+        },
+        "offset": {
+          "description": "The byte offset to read from.",
+          "type": "integer"
+        },
+        "length": {
+          "description": "The number of bytes to read, at most the transfer's ChunkSize.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "transferId",
+        "offset",
+        "length"
+      ]
+    },
+    "RemoteFileDownloadParams": {
+      "description": "The parameters of files/downloadBegin: the file offered by the desktop.",
+      "type": "object",
+      "properties": {
+        "offerId": {
+          "description": "The offer's ID from the desktop's export or share flow.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "offerId"
+      ]
+    },
+    "RemoteFileFinishParams": {
+      "description": "The parameters of files/uploadFinish and files/downloadFinish.",
+      "type": "object",
+      "properties": {
+        "transferId": {
+          "description": "The transfer's ID.",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "The whole file's SHA-256 in lowercase hex; required for uploadFinish.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "transferId"
+      ]
+    },
+    "RemoteFileReceived": {
+      "description": "The result of files/uploadFinish: the received file, stored on the host.",
+      "type": "object",
+      "properties": {
+        "transferId": {
+          "description": "The transfer's ID.",
+          "type": "string"
+        },
+        "id": {
+          "description": "The stored file's ID; used by desktop methods that import or attach it.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The file's name.",
+          "type": "string"
+        },
+        "mediaType": {
+          "description": "The file's media type.",
+          "type": "string"
+        },
+        "size": {
+          "description": "The file's size in bytes.",
+          "type": "integer"
+        },
+        "sha256": {
+          "description": "The file's SHA-256 in lowercase hex.",
+          "type": "string"
+        },
+        "path": {
+          "description": "The file's full path on the host.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "transferId",
+        "id",
+        "name",
+        "mediaType",
+        "size",
+        "sha256",
+        "path"
+      ]
+    },
+    "RemoteFileTransfer": {
+      "description": "Where and how to transfer one file: the result of files/uploadBegin and files/downloadBegin.",
+      "type": "object",
+      "properties": {
+        "transferId": {
+          "description": "Identifies this transfer in its chunk and finish requests.",
+          "type": "string"
+        },
+        "mode": {
+          "description": "direct: chunks over the session; relay: encrypted bytes on Beutl Web at Url.",
+          "$ref": "#/$defs/RemoteFileTransferMode"
+        },
+        "key": {
+          "description": "Base64 of the 32-byte AES-256-GCM key for a relay transfer; absent for direct.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "url": {
+          "description": "The Beutl Web URL for a relay transfer; the receiver deletes the encrypted object with DELETE after receipt.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "chunkSize": {
+          "description": "The largest plaintext chunk, in bytes, in a direct chunk request or response.",
+          "type": "integer",
+          "default": 0
+        },
+        "name": {
+          "description": "The file's name for a download transfer.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "mediaType": {
+          "description": "The file's media type for a download transfer.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "size": {
+          "description": "The file's size in bytes for a download transfer.",
+          "type": "integer",
+          "default": 0
+        }
+      },
+      "required": [
+        "transferId",
+        "mode"
+      ]
+    },
+    "RemoteFileTransferMode": {
+      "enum": [
+        "direct",
+        "relay"
+      ]
+    },
+    "RemoteFileUploadParams": {
+      "description": "The parameters of files/uploadBegin.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The file's name, without a directory.",
+          "type": "string"
+        },
+        "mediaType": {
+          "description": "The media type, such as \"image/jpeg\".",
+          "type": "string"
+        },
+        "size": {
+          "description": "The file's size in bytes.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "mediaType",
+        "size"
+      ]
+    },
+    "RemoteFrame": {
+      "description": "A frame on a transport.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/RemoteHelloFrame"
+        },
+        {
+          "$ref": "#/$defs/RemoteWelcomeFrame"
+        },
+        {
+          "$ref": "#/$defs/RemoteRejectFrame"
+        },
+        {
+          "$ref": "#/$defs/RemoteSealedFrame"
+        }
+      ]
+    },
+    "RemoteFrameAttachment": {
+      "description": "A preview frame attached to a phone's message.",
+      "type": "object",
+      "properties": {
+        "time": {
+          "description": "The frame's time from the scene start, in seconds.",
+          "type": "number"
+        },
+        "jpeg": {
+          "description": "The frame image as a base64-encoded JPEG, decoded at most 64 KiB.",
+          "type": "string"
+        },
+        "rectangle": {
+          "description": "The marked rectangle in scene pixels; absent when the whole frame is attached.",
+          "$ref": "#/$defs/RemoteFrameRectangle"
+        }
+      },
+      "required": [
+        "time",
+        "jpeg"
+      ]
+    },
+    "RemoteFrameRectangle": {
+      "description": "A rectangle marked on a preview frame, in scene pixels from the frame's top-left corner.",
+      "type": "object",
+      "properties": {
+        "x": {
+          "description": "The left edge in scene pixels.",
+          "type": "number"
+        },
+        "y": {
+          "description": "The top edge in scene pixels.",
+          "type": "number"
+        },
+        "width": {
+          "description": "The width in scene pixels.",
+          "type": "number"
+        },
+        "height": {
+          "description": "The height in scene pixels.",
+          "type": "number"
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ]
+    },
+    "RemoteHelloFrame": {
+      "description": "The client's first frame. Keys are P-256 points in uncompressed SEC1 form, written as unpadded base64url.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "hello"
+        },
+        "version": {
+          "description": "The wire version; see RemoteProtocol.WireVersion.",
+          "type": "integer"
+        },
+        "from": {
+          "description": "The client's long-term public key.",
+          "type": "string"
+        },
+        "to": {
+          "description": "The host's long-term public key, so a host can tell a hello meant for another host.",
+          "type": "string"
+        },
+        "ephemeral": {
+          "description": "A key pair the client creates for this connection only.",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "32 random bytes in base64url.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "version",
+        "from",
+        "to",
+        "ephemeral",
+        "nonce"
+      ]
+    },
+    "RemoteHostedRepositories": {
+      "description": "The result of projects/hosted: the account's hosted repositories that are not cloned on the host, most recently updated first.",
+      "type": "object",
+      "properties": {
+        "repositories": {
+          "description": "The repositories.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "The repository's ID, for projects/hosted/open.",
+                "type": "string"
+              },
+              "name": {
+                "description": "The repository's name.",
+                "type": "string"
+              },
+              "updatedAt": {
+                "description": "When the repository was last updated on the host's account.",
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "updatedAt"
+            ]
+          }
+        }
+      },
+      "required": [
+        "repositories"
+      ]
+    },
+    "RemoteHostedRepository": {
+      "description": "A hosted repository of the signed-in account that is not cloned on the host yet.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The repository's ID, for projects/hosted/open.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The repository's name.",
+          "type": "string"
+        },
+        "updatedAt": {
+          "description": "When the repository was last updated on the host's account.",
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "updatedAt"
+      ]
+    },
+    "RemoteHostedRepositoryOpenParams": {
+      "description": "The parameters of projects/hosted/open.",
+      "type": "object",
+      "properties": {
+        "repositoryId": {
+          "description": "The repository's ID from projects/hosted.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repositoryId"
+      ]
+    },
+    "RemoteIceServer": {
+      "description": "An ICE server for the host's peer connection, as WebRTC's RTCIceServer.",
+      "type": "object",
+      "properties": {
+        "urls": {
+          "description": "The server's URLs, such as \"stun:stun.cloudflare.com:3478\" or \"turn:...\".",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "username": {
+          "description": "The user name of a TURN server.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "credential": {
+          "description": "The credential of a TURN server.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "urls"
+      ]
+    },
+    "RemoteImportMaterialParams": {
+      "description": "The parameters of materials/import: copy a received file into a project's resources/materials folder.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "fileId": {
+          "description": "The received file's ID from files/uploadFinish.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The material's file name; the received file's name when absent.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "projectId",
+        "fileId"
+      ]
+    },
+    "RemoteInitializeParams": {
+      "description": "The params of initialize, the first request a client sends on a new session.",
+      "type": "object",
+      "properties": {
+        "protocolVersion": {
+          "description": "The highest protocol version the client speaks.",
+          "type": "integer"
+        },
+        "minProtocolVersion": {
+          "description": "The lowest protocol version the client speaks.",
+          "type": "integer"
+        },
+        "capabilities": {
+          "description": "The features the client supports.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "client": {
+          "description": "The client application.",
+          "$ref": "#/$defs/RemotePeerInfo"
+        }
+      },
+      "required": [
+        "protocolVersion",
+        "minProtocolVersion",
+        "capabilities",
+        "client"
+      ]
+    },
+    "RemoteInitializeResult": {
+      "description": "The result of initialize. Both sides use only the version and features listed here.",
+      "type": "object",
+      "properties": {
+        "protocolVersion": {
+          "description": "The highest protocol version both sides speak.",
+          "type": "integer"
+        },
+        "capabilities": {
+          "description": "The features both sides support.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "host": {
+          "description": "The host application.",
+          "$ref": "#/$defs/RemotePeerInfo"
+        }
+      },
+      "required": [
+        "protocolVersion",
+        "capabilities",
+        "host"
+      ]
+    },
+    "RemoteMaterial": {
+      "description": "A file imported into a project's resources as a material.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The material's ID (its file name in the project's materials folder).",
+          "type": "string"
+        },
+        "name": {
+          "description": "The material's display name.",
+          "type": "string"
+        },
+        "mediaType": {
+          "description": "The material's media type, such as \"image/jpeg\".",
+          "type": "string"
+        },
+        "path": {
+          "description": "The material file's full path on the host.",
+          "type": "string"
+        },
+        "isImage": {
+          "description": "True for an image, false for a video or other material.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "mediaType",
+        "path",
+        "isImage"
+      ]
+    },
+    "RemoteOpenMessage": {
+      "description": "The client's first sealed message on a connection: start a session, or resume one.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "open"
+        },
+        "resume": {
+          "description": "The session to resume. Absent to start a new session.",
+          "$ref": "#/$defs/RemoteResume"
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    "RemoteOpenedMessage": {
+      "description": "The host's answer to open.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "opened"
+        },
+        "session": {
+          "description": "The session ID to give when resuming.",
+          "type": "string"
+        },
+        "resumed": {
+          "description": "True when the requested session continues. False when the host started a new one, and the client must initialize it and fetch its state again.",
+          "type": "boolean"
+        },
+        "received": {
+          "description": "The highest message sequence number the host has received in order on this session.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "session",
+        "resumed",
+        "received"
+      ]
+    },
+    "RemotePeerInfo": {
+      "description": "Who is on the other end, for display and logs.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The application, such as \"Beutl\" or \"Beutl for iOS\".",
+          "type": "string"
+        },
+        "version": {
+          "description": "The application's version.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ]
+    },
+    "RemotePermissionDecision": {
+      "enum": [
+        "allowOnce",
+        "allowAlways",
+        "rejectOnce",
+        "rejectAlways"
+      ]
+    },
+    "RemotePermissionMode": {
+      "enum": [
+        "supervised",
+        "autoAcceptEdits",
+        "auto",
+        "fullAccess"
+      ]
+    },
+    "RemotePermissionResponseParams": {
+      "description": "The parameters of threads/respondPermission.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "threadId": {
+          "description": "The thread's ID.",
+          "type": "string"
+        },
+        "requestId": {
+          "description": "The request's ID, from its permissionRequested event.",
+          "type": "string"
+        },
+        "decision": {
+          "description": "The decision; one of the request's options when it lists them.",
+          "$ref": "#/$defs/RemotePermissionDecision"
+        }
+      },
+      "required": [
+        "projectId",
+        "threadId",
+        "requestId",
+        "decision"
+      ]
+    },
+    "RemotePlaybackParams": {
+      "description": "The parameters of playback/state, playback/play, playback/pause and preview/close.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list. The project must be open (projects/open).",
+          "type": "string"
+        },
+        "scene": {
+          "description": "A scene's path from projects/open to play from now on, from its start; the scene played so far when absent, at first the one the project opens with.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "projectId"
+      ]
+    },
+    "RemotePlaybackResolution": {
+      "enum": [
+        "full",
+        "half",
+        "quarter"
+      ]
+    },
+    "RemotePlaybackResolutionChoice": {
+      "description": "A size the phone may render the scene at.",
+      "type": "object",
+      "properties": {
+        "resolution": {
+          "description": "The choice, for playback/setResolution.",
+          "$ref": "#/$defs/RemotePlaybackResolution"
+        },
+        "width": {
+          "description": "Width in pixels.",
+          "type": "integer"
+        },
+        "height": {
+          "description": "Height in pixels.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "resolution",
+        "width",
+        "height"
+      ]
+    },
+    "RemotePlaybackResolutionParams": {
+      "description": "The parameters of playback/setResolution.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "resolution": {
+          "description": "The size to render the scene at.",
+          "$ref": "#/$defs/RemotePlaybackResolution"
+        }
+      },
+      "required": [
+        "projectId",
+        "resolution"
+      ]
+    },
+    "RemotePlaybackSeekParams": {
+      "description": "The parameters of playback/seek.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "time": {
+          "description": "Seconds from the scene's start; kept within the scene and moved to the frame at or before it.",
+          "type": "number"
+        }
+      },
+      "required": [
+        "projectId",
+        "time"
+      ]
+    },
+    "RemotePlaybackState": {
+      "description": "The phone's playback of a project: the result of the playback methods, and the playback/changed notification.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "scene": {
+          "description": "The path of the scene played.",
+          "type": "string"
+        },
+        "isPlaying": {
+          "description": "The phone's playhead moves.",
+          "type": "boolean"
+        },
+        "position": {
+          "description": "The playhead, in seconds from the scene's start, when the host sent this; while playing it moves on in real time.",
+          "type": "number"
+        },
+        "duration": {
+          "description": "The scene's length in seconds.",
+          "type": "number"
+        },
+        "frameRate": {
+          "description": "Frames per second, as a fraction such as \"30000/1001\".",
+          "type": "string"
+        },
+        "resolution": {
+          "description": "The size the scene is rendered at.",
+          "$ref": "#/$defs/RemotePlaybackResolution"
+        },
+        "resolutions": {
+          "description": "The sizes it may be rendered at.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "resolution": {
+                "description": "The choice, for playback/setResolution.",
+                "$ref": "#/$defs/RemotePlaybackResolution"
+              },
+              "width": {
+                "description": "Width in pixels.",
+                "type": "integer"
+              },
+              "height": {
+                "description": "Height in pixels.",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "resolution",
+              "width",
+              "height"
+            ]
+          }
+        },
+        "quality": {
+          "description": "The stream's quality.",
+          "$ref": "#/$defs/RemotePreviewQuality"
+        },
+        "isStreaming": {
+          "description": "A stream is open (preview/offer).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "projectId",
+        "scene",
+        "isPlaying",
+        "position",
+        "duration",
+        "frameRate",
+        "resolution",
+        "resolutions",
+        "quality",
+        "isStreaming"
+      ]
+    },
+    "RemotePlaybackStepParams": {
+      "description": "The parameters of playback/step.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "frames": {
+          "description": "Frames to move: forward when positive, back when negative. Playback pauses first.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "projectId",
+        "frames"
+      ]
+    },
+    "RemotePreviewCandidateParams": {
+      "description": "The parameters of preview/candidate: one of the phone's ICE candidates.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "connectionId": {
+          "description": "The attempt's ID from preview/offer.",
+          "type": "string"
+        },
+        "candidate": {
+          "description": "The candidate line, as RTCIceCandidate.candidate.",
+          "type": "string"
+        },
+        "sdpMid": {
+          "description": "The media stream ID it belongs to; \"0\" when absent.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "projectId",
+        "connectionId",
+        "candidate"
+      ]
+    },
+    "RemotePreviewOfferParams": {
+      "description": "The parameters of preview/offer: the phone's offer for a project's stream. A new offer replaces the project's peer connection.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list. The project must be open (projects/open).",
+          "type": "string"
+        },
+        "connectionId": {
+          "description": "Names this attempt; 1 to 64 characters. Signals for it carry it, and signals for an older attempt are dropped.",
+          "type": "string"
+        },
+        "sdp": {
+          "description": "The SDP offer, with a recvonly video and audio, a negotiated DataChannel \"beutl-playback\" (ID 0) and \"beutl-control\" (ID 1).",
+          "type": "string"
+        },
+        "iceServers": {
+          "description": "The ICE servers the host uses; none when absent, which reaches only hosts on the same network.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "urls": {
+                "description": "The server's URLs, such as \"stun:stun.cloudflare.com:3478\" or \"turn:...\".",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "username": {
+                "description": "The user name of a TURN server.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "credential": {
+                "description": "The credential of a TURN server.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "urls"
+            ]
+          },
+          "default": null
+        },
+        "relayOnly": {
+          "description": "Only a TURN relay may carry the stream: the host keeps to the relayed settings.",
+          "type": "boolean",
+          "default": false
+        },
+        "hdr": {
+          "description": "Asks for 10-bit VP9 HDR video instead of VP8.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "projectId",
+        "connectionId",
+        "sdp"
+      ]
+    },
+    "RemotePreviewQuality": {
+      "enum": [
+        "full",
+        "reduced",
+        "background"
+      ]
+    },
+    "RemotePreviewQualityParams": {
+      "description": "The parameters of preview/setQuality.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "mode": {
+          "description": "full while the preview is shown, reduced to show it with less data (needs the \"playback.reduced\" capability), background while the picture is only a blurred backdrop.",
+          "$ref": "#/$defs/RemotePreviewQuality"
+        }
+      },
+      "required": [
+        "projectId",
+        "mode"
+      ]
+    },
+    "RemotePreviewSignal": {
+      "description": "A signal from the host for a project's stream: the preview/signal notification.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "type": {
+          "description": "What the signal carries.",
+          "$ref": "#/$defs/RemotePreviewSignalType"
+        },
+        "connectionId": {
+          "description": "The attempt it belongs to; absent for an error about the whole stream.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "sdp": {
+          "description": "The SDP answer, for answer.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "hdr": {
+          "description": "The answer uses VP9 HDR video, for answer.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "candidate": {
+          "description": "The candidate line, for candidate.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "sdpMid": {
+          "description": "The candidate's media stream ID, for candidate.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "state": {
+          "description": "The peer connection's new state, such as \"connected\" or \"failed\", for state.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "message": {
+          "description": "Why, for error: \"negotiation-failed\", \"hdr-unavailable\" or \"encoding-failed\".",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "projectId",
+        "type"
+      ]
+    },
+    "RemotePreviewSignalType": {
+      "enum": [
+        "answer",
+        "candidate",
+        "state",
+        "error"
+      ]
+    },
+    "RemoteProject": {
+      "description": "A project in the host's recent list.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Identifies the project across renames and moves: the ID in its project file, or one derived from its path when the file cannot be read or when another listed project (a copy) has that ID. Use the ID the list gives in other requests.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The project's name.",
+          "type": "string"
+        },
+        "path": {
+          "description": "The project file's full path on the host.",
+          "type": "string"
+        },
+        "isMissing": {
+          "description": "The project file no longer exists. The phone lists it as the host does, without details.",
+          "type": "boolean"
+        },
+        "threadCount": {
+          "description": "Agent threads that are not archived.",
+          "type": "integer"
+        },
+        "unreadThreadCount": {
+          "description": "Threads among them with activity the user has not seen.",
+          "type": "integer"
+        },
+        "agentState": {
+          "description": "What the project's agents are doing.",
+          "$ref": "#/$defs/RemoteAgentState"
+        },
+        "isOpen": {
+          "description": "The project is loaded on the host now, shown in a window or in the background.",
+          "type": "boolean"
+        },
+        "lastEditedAt": {
+          "description": "When the project was last edited: the later of the project file's and its thumbnail's modification times. Absent for a missing project.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time",
+          "default": null
+        },
+        "scene": {
+          "description": "The scene the project opens with; absent when it cannot be read.",
+          "$ref": "#/$defs/RemoteSceneSummary"
+        },
+        "thumbnailVersion": {
+          "description": "Changes whenever the thumbnail does, so a phone can cache it; absent when there is none.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "path",
+        "isMissing",
+        "threadCount",
+        "unreadThreadCount",
+        "agentState",
+        "isOpen"
+      ]
+    },
+    "RemoteProjectCloseParams": {
+      "description": "The parameters of projects/close.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The project's ID.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "RemoteProjectCreateParams": {
+      "description": "The parameters of projects/create.",
+      "type": "object",
+      "properties": {
+        "templateId": {
+          "description": "The template's ID from projects/templates.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The new project's folder and file name; absent to let the host choose the first free default.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "templateId"
+      ]
+    },
+    "RemoteProjectCreated": {
+      "description": "The result of projects/create: the new project, as projects/list lists it.",
+      "type": "object",
+      "properties": {
+        "project": {
+          "description": "The new project.",
+          "$ref": "#/$defs/RemoteProject"
+        }
+      },
+      "required": [
+        "project"
+      ]
+    },
+    "RemoteProjectList": {
+      "description": "The result of projects/list: the host's recent projects, most recent first.",
+      "type": "object",
+      "properties": {
+        "projects": {
+          "description": "The projects.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "Identifies the project across renames and moves: the ID in its project file, or one derived from its path when the file cannot be read or when another listed project (a copy) has that ID. Use the ID the list gives in other requests.",
+                "type": "string"
+              },
+              "name": {
+                "description": "The project's name.",
+                "type": "string"
+              },
+              "path": {
+                "description": "The project file's full path on the host.",
+                "type": "string"
+              },
+              "isMissing": {
+                "description": "The project file no longer exists. The phone lists it as the host does, without details.",
+                "type": "boolean"
+              },
+              "threadCount": {
+                "description": "Agent threads that are not archived.",
+                "type": "integer"
+              },
+              "unreadThreadCount": {
+                "description": "Threads among them with activity the user has not seen.",
+                "type": "integer"
+              },
+              "agentState": {
+                "description": "What the project's agents are doing.",
+                "$ref": "#/$defs/RemoteAgentState"
+              },
+              "isOpen": {
+                "description": "The project is loaded on the host now, shown in a window or in the background.",
+                "type": "boolean"
+              },
+              "lastEditedAt": {
+                "description": "When the project was last edited: the later of the project file's and its thumbnail's modification times. Absent for a missing project.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "default": null
+              },
+              "scene": {
+                "description": "The scene the project opens with; absent when it cannot be read.",
+                "$ref": "#/$defs/RemoteSceneSummary"
+              },
+              "thumbnailVersion": {
+                "description": "Changes whenever the thumbnail does, so a phone can cache it; absent when there is none.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "path",
+              "isMissing",
+              "threadCount",
+              "unreadThreadCount",
+              "agentState",
+              "isOpen"
+            ]
+          }
+        }
+      },
+      "required": [
+        "projects"
+      ]
+    },
+    "RemoteProjectOpenParams": {
+      "description": "The parameters of projects/open.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "RemoteProjectOpened": {
+      "description": "The result of projects/open: what the agent screen needs.",
+      "type": "object",
+      "properties": {
+        "project": {
+          "description": "The project, as projects/list lists it now.",
+          "$ref": "#/$defs/RemoteProject"
+        },
+        "joined": {
+          "description": "The project was loaded already, shown on the host or opened by another phone, and the phone joined it as it is.",
+          "type": "boolean"
+        },
+        "scenes": {
+          "description": "The project's scenes, in the project's order.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "description": "The scene file's full path on the host; identifies the scene.",
+                "type": "string"
+              },
+              "name": {
+                "description": "The scene's name.",
+                "type": "string"
+              },
+              "width": {
+                "description": "Width in pixels.",
+                "type": "integer"
+              },
+              "height": {
+                "description": "Height in pixels.",
+                "type": "integer"
+              },
+              "frameRate": {
+                "description": "Frames per second, as a fraction such as \"30000/1001\".",
+                "type": "string"
+              },
+              "duration": {
+                "description": "Length in seconds.",
+                "type": "number"
+              }
+            },
+            "required": [
+              "path",
+              "name",
+              "width",
+              "height",
+              "frameRate",
+              "duration"
+            ]
+          }
+        },
+        "threads": {
+          "description": "The agent threads that are not archived, pinned first, then the most recently changed; at most 100.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "The thread's ID.",
+                "type": "string"
+              },
+              "title": {
+                "description": "The thread's title.",
+                "type": "string"
+              },
+              "provider": {
+                "description": "The agent provider, such as \"codex\" or \"claude-code\".",
+                "type": "string"
+              },
+              "isPinned": {
+                "description": "The thread is pinned to the top of the list.",
+                "type": "boolean"
+              },
+              "isArchived": {
+                "description": "The thread is archived.",
+                "type": "boolean"
+              },
+              "isUnread": {
+                "description": "The thread has activity the user has not seen.",
+                "type": "boolean"
+              },
+              "state": {
+                "description": "What the thread's agent is doing.",
+                "$ref": "#/$defs/RemoteAgentState"
+              },
+              "updatedAt": {
+                "description": "When the thread last changed.",
+                "type": "string",
+                "format": "date-time"
+              },
+              "model": {
+                "description": "The model, when one was chosen.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "lastActivityAt": {
+                "description": "When the agent last finished a turn or asked the user something.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "default": null
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "provider",
+              "isPinned",
+              "isArchived",
+              "isUnread",
+              "state",
+              "updatedAt"
+            ]
+          }
+        },
+        "previewScene": {
+          "description": "The path of the scene to preview: the one the project opens on.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "moreThreads": {
+          "description": "More threads than these exist; the phone lists them on request.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "project",
+        "joined",
+        "scenes",
+        "threads"
+      ]
+    },
+    "RemoteProjectTemplate": {
+      "description": "A template a phone can create a new project from.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The template's ID, for projects/create.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The template's name.",
+          "type": "string"
+        },
+        "width": {
+          "description": "Width in pixels of the project's first scene.",
+          "type": "integer"
+        },
+        "height": {
+          "description": "Height in pixels of the project's first scene.",
+          "type": "integer"
+        },
+        "frameRate": {
+          "description": "Frames per second, as the template dialog shows it, such as \"30\" or \"29.97\".",
+          "type": "string"
+        },
+        "isUserTemplate": {
+          "description": "The template copies a user project package; absent or false for a built-in format.",
+          "type": "boolean",
+          "default": false
+        },
+        "frameLabel": {
+          "description": "A built-in template's shape label, such as \"16:9\".",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "width",
+        "height",
+        "frameRate"
+      ]
+    },
+    "RemoteProjectTemplates": {
+      "description": "The result of projects/templates: the built-in formats and the host's user templates.",
+      "type": "object",
+      "properties": {
+        "templates": {
+          "description": "The templates, built-in ones first.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "The template's ID, for projects/create.",
+                "type": "string"
+              },
+              "name": {
+                "description": "The template's name.",
+                "type": "string"
+              },
+              "width": {
+                "description": "Width in pixels of the project's first scene.",
+                "type": "integer"
+              },
+              "height": {
+                "description": "Height in pixels of the project's first scene.",
+                "type": "integer"
+              },
+              "frameRate": {
+                "description": "Frames per second, as the template dialog shows it, such as \"30\" or \"29.97\".",
+                "type": "string"
+              },
+              "isUserTemplate": {
+                "description": "The template copies a user project package; absent or false for a built-in format.",
+                "type": "boolean",
+                "default": false
+              },
+              "frameLabel": {
+                "description": "A built-in template's shape label, such as \"16:9\".",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "width",
+              "height",
+              "frameRate"
+            ]
+          }
+        }
+      },
+      "required": [
+        "templates"
+      ]
+    },
+    "RemoteProjectsChanged": {
+      "description": "The parameters of projects/changed: what changed in the list since the last list or notification.",
+      "type": "object",
+      "properties": {
+        "changed": {
+          "description": "Projects that were added or whose details changed.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "Identifies the project across renames and moves: the ID in its project file, or one derived from its path when the file cannot be read or when another listed project (a copy) has that ID. Use the ID the list gives in other requests.",
+                "type": "string"
+              },
+              "name": {
+                "description": "The project's name.",
+                "type": "string"
+              },
+              "path": {
+                "description": "The project file's full path on the host.",
+                "type": "string"
+              },
+              "isMissing": {
+                "description": "The project file no longer exists. The phone lists it as the host does, without details.",
+                "type": "boolean"
+              },
+              "threadCount": {
+                "description": "Agent threads that are not archived.",
+                "type": "integer"
+              },
+              "unreadThreadCount": {
+                "description": "Threads among them with activity the user has not seen.",
+                "type": "integer"
+              },
+              "agentState": {
+                "description": "What the project's agents are doing.",
+                "$ref": "#/$defs/RemoteAgentState"
+              },
+              "isOpen": {
+                "description": "The project is loaded on the host now, shown in a window or in the background.",
+                "type": "boolean"
+              },
+              "lastEditedAt": {
+                "description": "When the project was last edited: the later of the project file's and its thumbnail's modification times. Absent for a missing project.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "default": null
+              },
+              "scene": {
+                "description": "The scene the project opens with; absent when it cannot be read.",
+                "$ref": "#/$defs/RemoteSceneSummary"
+              },
+              "thumbnailVersion": {
+                "description": "Changes whenever the thumbnail does, so a phone can cache it; absent when there is none.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "path",
+              "isMissing",
+              "threadCount",
+              "unreadThreadCount",
+              "agentState",
+              "isOpen"
+            ]
+          }
+        },
+        "removed": {
+          "description": "IDs of projects that left the list.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "order": {
+          "description": "The IDs of the whole list in its new order.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "changed",
+        "removed",
+        "order"
+      ]
+    },
+    "RemoteQuestionAnswerParams": {
+      "description": "The parameters of threads/answerQuestion.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "threadId": {
+          "description": "The thread's ID.",
+          "type": "string"
+        },
+        "requestId": {
+          "description": "The request's ID, from its userQuestionRequested event.",
+          "type": "string"
+        },
+        "answers": {
+          "description": "The answers by question ID: the chosen options' labels, or the text typed. A question left out is skipped; an empty object skips them all.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "required": [
+        "projectId",
+        "threadId",
+        "requestId",
+        "answers"
+      ]
+    },
+    "RemoteRejectFrame": {
+      "description": "The host's answer to a hello it refuses. The host closes the transport after sending it.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "reject"
+        },
+        "reason": {
+          "description": "Why the hello was refused.",
+          "$ref": "#/$defs/RemoteRejectReason"
+        }
+      },
+      "required": [
+        "type",
+        "reason"
+      ]
+    },
+    "RemoteRejectReason": {
+      "enum": [
+        "untrusted",
+        "approval-required",
+        "control-off",
+        "wrong-host",
+        "unsupported-version",
+        "invalid"
+      ]
+    },
+    "RemoteResume": {
+      "description": "A session the client wants to continue on this connection.",
+      "type": "object",
+      "properties": {
+        "session": {
+          "description": "The session ID the host gave in opened.",
+          "type": "string"
+        },
+        "received": {
+          "description": "The highest message sequence number the client has received in order.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "session",
+        "received"
+      ]
+    },
+    "RemoteRpcError": {
+      "description": "The error member of a JSON-RPC 2.0 response.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "See RemoteErrorCodes.",
+          "type": "integer"
+        },
+        "message": {
+          "type": "string"
+        },
+        "data": {
+          "default": null
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "RemoteSceneInfo": {
+      "description": "A scene of a project the phone opened.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "The scene file's full path on the host; identifies the scene.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The scene's name.",
+          "type": "string"
+        },
+        "width": {
+          "description": "Width in pixels.",
+          "type": "integer"
+        },
+        "height": {
+          "description": "Height in pixels.",
+          "type": "integer"
+        },
+        "frameRate": {
+          "description": "Frames per second, as a fraction such as \"30000/1001\".",
+          "type": "string"
+        },
+        "duration": {
+          "description": "Length in seconds.",
+          "type": "number"
+        }
+      },
+      "required": [
+        "path",
+        "name",
+        "width",
+        "height",
+        "frameRate",
+        "duration"
+      ]
+    },
+    "RemoteSceneSummary": {
+      "description": "The scene a project opens with.",
+      "type": "object",
+      "properties": {
+        "width": {
+          "description": "Width in pixels.",
+          "type": "integer"
+        },
+        "height": {
+          "description": "Height in pixels.",
+          "type": "integer"
+        },
+        "frameRate": {
+          "description": "Frames per second, as a fraction such as \"30000/1001\".",
+          "type": "string"
+        },
+        "duration": {
+          "description": "Length in seconds.",
+          "type": "number"
+        }
+      },
+      "required": [
+        "width",
+        "height",
+        "frameRate",
+        "duration"
+      ]
+    },
+    "RemoteSealedFrame": {
+      "description": "A session message encrypted with AES-256-GCM.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "sealed"
+        },
+        "counter": {
+          "description": "Counts the sealed frames sent in this direction on this connection, from 0. It forms the nonce, so it never repeats, and a receiver accepts only the next value.",
+          "type": "integer"
+        },
+        "data": {
+          "description": "The ciphertext followed by the 16-byte tag, in base64url.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "counter",
+        "data"
+      ]
+    },
+    "RemoteSessionMessage": {
+      "description": "A message inside a sealed frame.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/RemoteOpenMessage"
+        },
+        {
+          "$ref": "#/$defs/RemoteOpenedMessage"
+        },
+        {
+          "$ref": "#/$defs/RemoteDataMessage"
+        },
+        {
+          "$ref": "#/$defs/RemoteAckMessage"
+        },
+        {
+          "$ref": "#/$defs/RemoteCloseMessage"
+        }
+      ]
+    },
+    "RemoteSurfaceResponseParams": {
+      "description": "The parameters of threads/respondSurface: an option applied in an optionGallery card or a form completed in a form card, and optionally the message or link the card's action runs.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "threadId": {
+          "description": "The thread's ID.",
+          "type": "string"
+        },
+        "toolCallId": {
+          "description": "The present_ui call's ID, from its toolCallCompleted event.",
+          "type": "string"
+        },
+        "surfaceId": {
+          "description": "The card's surfaceId.",
+          "type": "string"
+        },
+        "surfaceTurnId": {
+          "description": "The turn that holds the present_ui call, from the surface's state event or the tool call's event; absent when the call has no turn.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "optionId": {
+          "description": "The option applied in an optionGallery card. Absent when completing the card's form.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "formValues": {
+          "default": null
+        },
+        "formSkipped": {
+          "description": "The form was skipped without answers.",
+          "type": "boolean",
+          "default": false
+        },
+        "prompt": {
+          "description": "The message the answer sends to the agent, such as a form's summary or an option's sendPrompt action; absent when the answer only records a choice or opens a link.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "navigateUri": {
+          "description": "The beutl:// link an option's navigate action opens on the desktop; absent unless the card's action opens one.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "projectId",
+        "threadId",
+        "toolCallId",
+        "surfaceId"
+      ]
+    },
+    "RemoteThreadCreateParams": {
+      "description": "The parameters of threads/create.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "providerId": {
+          "description": "The provider's ID from agents/providers.",
+          "type": "string"
+        },
+        "model": {
+          "description": "The model's ID; the provider's default when absent.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "reasoningEffort": {
+          "description": "The reasoning effort; the model's default when absent.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "permissionMode": {
+          "description": "The permission mode; the host's default when absent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RemotePermissionMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "projectId",
+        "providerId"
+      ]
+    },
+    "RemoteThreadCreated": {
+      "description": "The result of threads/create.",
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "description": "The new thread's ID. Its title is a placeholder until the first message names it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "threadId"
+      ]
+    },
+    "RemoteThreadEvents": {
+      "description": "The parameters of threads/event: events of a subscribed thread, oldest first. Text deltas arriving close together are joined into one.",
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "description": "The thread's ID.",
+          "type": "string"
+        },
+        "events": {
+          "description": "The events.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "event": {
+                "description": "The event; see AgentTimelineEvent.",
+                "$ref": "#/$defs/AgentTimelineEvent"
+              },
+              "isCut": {
+                "description": "Large parts, such as a tool's input or outputs or a long text, were cut. threads/toolOutput fetches a tool call's whole input and outputs.",
+                "type": "boolean",
+                "default": false
+              }
+            },
+            "required": [
+              "event"
+            ]
+          }
+        },
+        "replace": {
+          "description": "The events start the latest turn so far, as stored when the subscription began: the phone replaces its copy of that turn with them. Only the first threads/event of a subscription sets it; the rest of a turn too large for one message follows without it.",
+          "type": "boolean",
+          "default": false
+        },
+        "turnId": {
+          "description": "With replace, the turn the events belong to; absent when the thread has no turn yet.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "threadId",
+        "events"
+      ]
+    },
+    "RemoteThreadFileAttachment": {
+      "description": "A project material file attached to a phone's message.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "The material file's full path on the host, from materials/import.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The file's display name.",
+          "type": "string"
+        },
+        "mediaType": {
+          "description": "The file's media type, such as \"image/jpeg\".",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "name",
+        "mediaType"
+      ]
+    },
+    "RemoteThreadHistory": {
+      "description": "The result of threads/history: a page of stored events, oldest first.",
+      "type": "object",
+      "properties": {
+        "events": {
+          "description": "The events, oldest first.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "event": {
+                "description": "The event; see AgentTimelineEvent.",
+                "$ref": "#/$defs/AgentTimelineEvent"
+              },
+              "isCut": {
+                "description": "Large parts, such as a tool's input or outputs or a long text, were cut. threads/toolOutput fetches a tool call's whole input and outputs.",
+                "type": "boolean",
+                "default": false
+              }
+            },
+            "required": [
+              "event"
+            ]
+          }
+        },
+        "start": {
+          "description": "The position of the first event; pass it as before for the page before this one.",
+          "type": "integer"
+        },
+        "hasMore": {
+          "description": "Older events exist.",
+          "type": "boolean"
+        },
+        "anchor": {
+          "description": "Identifies the event at start. Pass back with before when fetching older events.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "restart": {
+          "description": "The transcript changed at the cursor. Discard the previous pages and start again with this newest page.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "events",
+        "start",
+        "hasMore"
+      ]
+    },
+    "RemoteThreadHistoryParams": {
+      "description": "The parameters of threads/history. Anchors require threads.paging.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "threadId": {
+          "description": "The thread's ID.",
+          "type": "string"
+        },
+        "before": {
+          "description": "Returns the events before this position: the start of the page the phone has. Absent for the newest page.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "default": null
+        },
+        "maxTurns": {
+          "description": "The most turns to return, 1 to 50; 10 when absent. A page can hold fewer to fit a message.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "default": null
+        },
+        "anchor": {
+          "description": "Pass the anchor returned with start alongside before to detect a rewritten transcript.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "projectId",
+        "threadId"
+      ]
+    },
+    "RemoteThreadList": {
+      "description": "The result of threads/list.",
+      "type": "object",
+      "properties": {
+        "threads": {
+          "description": "The threads, pinned first, then the most recently changed.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "The thread's ID.",
+                "type": "string"
+              },
+              "title": {
+                "description": "The thread's title.",
+                "type": "string"
+              },
+              "provider": {
+                "description": "The agent provider, such as \"codex\" or \"claude-code\".",
+                "type": "string"
+              },
+              "isPinned": {
+                "description": "The thread is pinned to the top of the list.",
+                "type": "boolean"
+              },
+              "isArchived": {
+                "description": "The thread is archived.",
+                "type": "boolean"
+              },
+              "isUnread": {
+                "description": "The thread has activity the user has not seen.",
+                "type": "boolean"
+              },
+              "state": {
+                "description": "What the thread's agent is doing.",
+                "$ref": "#/$defs/RemoteAgentState"
+              },
+              "updatedAt": {
+                "description": "When the thread last changed.",
+                "type": "string",
+                "format": "date-time"
+              },
+              "model": {
+                "description": "The model, when one was chosen.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "lastActivityAt": {
+                "description": "When the agent last finished a turn or asked the user something.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "default": null
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "provider",
+              "isPinned",
+              "isArchived",
+              "isUnread",
+              "state",
+              "updatedAt"
+            ]
+          }
+        },
+        "next": {
+          "description": "Pass as after to continue. Absent on the last page.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "threads"
+      ]
+    },
+    "RemoteThreadListParams": {
+      "description": "The parameters of threads/list. Without threads.paging, send only projectId for the complete list.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "limit": {
+          "description": "The most threads to return, 1 to 500. Defaults to 500. A page may hold fewer to fit a message.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "default": null
+        },
+        "after": {
+          "description": "The preceding page's next cursor. Omit for the first page.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "projectId"
+      ]
+    },
+    "RemoteThreadParams": {
+      "description": "Names a thread.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "threadId": {
+          "description": "The thread's ID.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "projectId",
+        "threadId"
+      ]
+    },
+    "RemoteThreadRewound": {
+      "description": "The parameters of threads/rewound: the desktop rewound a subscribed thread, removing rewoundTurnId and every later turn. Drop rewoundTurnId and every later turn before applying later events.",
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "description": "The thread's ID.",
+          "type": "string"
+        },
+        "rewoundTurnId": {
+          "description": "The turn ID that was rewound; drop this turn and every turn after it.",
+          "type": "string"
+        },
+        "throughTurnId": {
+          "description": "The last turn ID that remains in the transcript, or absent when no turn remains.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "threadId",
+        "rewoundTurnId"
+      ]
+    },
+    "RemoteThreadSendParams": {
+      "description": "The parameters of threads/send.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "threadId": {
+          "description": "The thread's ID.",
+          "type": "string"
+        },
+        "text": {
+          "description": "The user's message.",
+          "type": "string"
+        },
+        "frame": {
+          "description": "A preview frame and optional marked rectangle attached to the message.",
+          "$ref": "#/$defs/RemoteFrameAttachment"
+        },
+        "files": {
+          "description": "Project material files attached to the message; at most four.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "description": "The material file's full path on the host, from materials/import.",
+                "type": "string"
+              },
+              "name": {
+                "description": "The file's display name.",
+                "type": "string"
+              },
+              "mediaType": {
+                "description": "The file's media type, such as \"image/jpeg\".",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "name",
+              "mediaType"
+            ]
+          },
+          "default": null
+        }
+      },
+      "required": [
+        "projectId",
+        "threadId",
+        "text"
+      ]
+    },
+    "RemoteThreadSent": {
+      "description": "The result of threads/send.",
+      "type": "object",
+      "properties": {
+        "turnId": {
+          "description": "The turn the message started; absent when it was queued behind the running turn, as the desktop queues it.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "isQueued": {
+          "description": "The message waits in the thread's queue and starts once the running turn ends.",
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "RemoteThreadSubscribed": {
+      "description": "The result of threads/subscribe. The subscription's first threads/event carries the latest turn so far, with replace set, and can arrive before this result; live events follow. Handle the thread's events from the moment the request is sent.",
+      "type": "object",
+      "properties": {
+        "isRunning": {
+          "description": "A turn runs in the thread now.",
+          "type": "boolean"
+        },
+        "turnId": {
+          "description": "The latest turn's ID, absent when the thread has no turn yet.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "isRunning"
+      ]
+    },
+    "RemoteThreadSummary": {
+      "description": "An agent thread of a project.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The thread's ID.",
+          "type": "string"
+        },
+        "title": {
+          "description": "The thread's title.",
+          "type": "string"
+        },
+        "provider": {
+          "description": "The agent provider, such as \"codex\" or \"claude-code\".",
+          "type": "string"
+        },
+        "isPinned": {
+          "description": "The thread is pinned to the top of the list.",
+          "type": "boolean"
+        },
+        "isArchived": {
+          "description": "The thread is archived.",
+          "type": "boolean"
+        },
+        "isUnread": {
+          "description": "The thread has activity the user has not seen.",
+          "type": "boolean"
+        },
+        "state": {
+          "description": "What the thread's agent is doing.",
+          "$ref": "#/$defs/RemoteAgentState"
+        },
+        "updatedAt": {
+          "description": "When the thread last changed.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "model": {
+          "description": "The model, when one was chosen.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "lastActivityAt": {
+          "description": "When the agent last finished a turn or asked the user something.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time",
+          "default": null
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "provider",
+        "isPinned",
+        "isArchived",
+        "isUnread",
+        "state",
+        "updatedAt"
+      ]
+    },
+    "RemoteThumbnail": {
+      "description": "The result of projects/thumbnail.",
+      "type": "object",
+      "properties": {
+        "version": {
+          "description": "The thumbnail's version.",
+          "type": "string"
+        },
+        "width": {
+          "description": "The picture's width in pixels, or 0 when no picture is sent.",
+          "type": "integer"
+        },
+        "height": {
+          "description": "The picture's height in pixels, or 0 when no picture is sent.",
+          "type": "integer"
+        },
+        "jpeg": {
+          "description": "The picture as a JPEG in base64; absent when the phone already has this version.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "version",
+        "width",
+        "height"
+      ]
+    },
+    "RemoteThumbnailParams": {
+      "description": "The parameters of projects/thumbnail.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The project's ID.",
+          "type": "string"
+        },
+        "maxSize": {
+          "description": "The longest side of the picture, in pixels. The host sends at most its own thumbnail's size.",
+          "type": "integer"
+        },
+        "version": {
+          "description": "The version the phone already has, if any. When it is still current, the host sends no picture.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "id",
+        "maxSize"
+      ]
+    },
+    "RemoteTimelineElement": {
+      "description": "An element on a track.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The element's ID, a GUID.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The element's name; empty when the user gave it none. At most 200 characters.",
+          "type": "string"
+        },
+        "start": {
+          "description": "Where the element starts, in seconds from the scene's start; negative when it starts before it.",
+          "type": "number"
+        },
+        "length": {
+          "description": "The element's length in seconds.",
+          "type": "number"
+        },
+        "kind": {
+          "description": "What the element shows or plays.",
+          "$ref": "#/$defs/RemoteTimelineElementKind"
+        },
+        "color": {
+          "description": "The element's color on the desktop's timeline, as \"#RRGGBB\".",
+          "type": "string"
+        },
+        "isEnabled": {
+          "description": "False when the element is turned off: it neither draws nor plays.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "start",
+        "length",
+        "kind",
+        "color",
+        "isEnabled"
+      ]
+    },
+    "RemoteTimelineElementKind": {
+      "enum": [
+        "video",
+        "audio",
+        "image",
+        "text",
+        "shape",
+        "group",
+        "scene",
+        "other"
+      ]
+    },
+    "RemoteTimelineEntry": {
+      "description": "An agent thread event as the desktop stores it, and whether parts of it were cut to fit a message.",
+      "type": "object",
+      "properties": {
+        "event": {
+          "description": "The event; see AgentTimelineEvent.",
+          "$ref": "#/$defs/AgentTimelineEvent"
+        },
+        "isCut": {
+          "description": "Large parts, such as a tool's input or outputs or a long text, were cut. threads/toolOutput fetches a tool call's whole input and outputs.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "event"
+      ]
+    },
+    "RemoteTimelineOverview": {
+      "description": "A scene's timeline: the result of timeline/subscribe, and the timeline/changed notification.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "scene": {
+          "description": "The scene's path.",
+          "type": "string"
+        },
+        "duration": {
+          "description": "The scene's length in seconds.",
+          "type": "number"
+        },
+        "frameRate": {
+          "description": "Frames per second, as a fraction such as \"30000/1001\".",
+          "type": "string"
+        },
+        "tracks": {
+          "description": "The tracks that have elements, by index.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "index": {
+                "description": "The layer's number; 0 is the top row of the desktop's timeline.",
+                "type": "integer"
+              },
+              "name": {
+                "description": "The layer's name; empty when the user gave it none.",
+                "type": "string"
+              },
+              "elements": {
+                "description": "The layer's elements, by start time.",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "description": "The element's ID, a GUID.",
+                      "type": "string"
+                    },
+                    "name": {
+                      "description": "The element's name; empty when the user gave it none. At most 200 characters.",
+                      "type": "string"
+                    },
+                    "start": {
+                      "description": "Where the element starts, in seconds from the scene's start; negative when it starts before it.",
+                      "type": "number"
+                    },
+                    "length": {
+                      "description": "The element's length in seconds.",
+                      "type": "number"
+                    },
+                    "kind": {
+                      "description": "What the element shows or plays.",
+                      "$ref": "#/$defs/RemoteTimelineElementKind"
+                    },
+                    "color": {
+                      "description": "The element's color on the desktop's timeline, as \"#RRGGBB\".",
+                      "type": "string"
+                    },
+                    "isEnabled": {
+                      "description": "False when the element is turned off: it neither draws nor plays.",
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name",
+                    "start",
+                    "length",
+                    "kind",
+                    "color",
+                    "isEnabled"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "index",
+              "name",
+              "elements"
+            ]
+          }
+        },
+        "elementCount": {
+          "description": "How many elements the scene has, including any left out.",
+          "type": "integer"
+        },
+        "isTruncated": {
+          "description": "Elements were left out to fit one message: tracks carry the elements that start first.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "projectId",
+        "scene",
+        "duration",
+        "frameRate",
+        "tracks",
+        "elementCount",
+        "isTruncated"
+      ]
+    },
+    "RemoteTimelineParams": {
+      "description": "The parameters of timeline/subscribe and timeline/unsubscribe.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list. The project must be open (projects/open).",
+          "type": "string"
+        },
+        "scene": {
+          "description": "A scene's path from projects/open. When absent: the scene the phone plays (playback/*), or else the one the project opens with. Ignored by timeline/unsubscribe.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "projectId"
+      ]
+    },
+    "RemoteTimelineTrack": {
+      "description": "A track (a layer) of the timeline and its elements.",
+      "type": "object",
+      "properties": {
+        "index": {
+          "description": "The layer's number; 0 is the top row of the desktop's timeline.",
+          "type": "integer"
+        },
+        "name": {
+          "description": "The layer's name; empty when the user gave it none.",
+          "type": "string"
+        },
+        "elements": {
+          "description": "The layer's elements, by start time.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "The element's ID, a GUID.",
+                "type": "string"
+              },
+              "name": {
+                "description": "The element's name; empty when the user gave it none. At most 200 characters.",
+                "type": "string"
+              },
+              "start": {
+                "description": "Where the element starts, in seconds from the scene's start; negative when it starts before it.",
+                "type": "number"
+              },
+              "length": {
+                "description": "The element's length in seconds.",
+                "type": "number"
+              },
+              "kind": {
+                "description": "What the element shows or plays.",
+                "$ref": "#/$defs/RemoteTimelineElementKind"
+              },
+              "color": {
+                "description": "The element's color on the desktop's timeline, as \"#RRGGBB\".",
+                "type": "string"
+              },
+              "isEnabled": {
+                "description": "False when the element is turned off: it neither draws nor plays.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "start",
+              "length",
+              "kind",
+              "color",
+              "isEnabled"
+            ]
+          }
+        }
+      },
+      "required": [
+        "index",
+        "name",
+        "elements"
+      ]
+    },
+    "RemoteToolOutput": {
+      "description": "The result of threads/toolOutput: a tool call's input and outputs, cut only where one message cannot hold them.",
+      "type": "object",
+      "properties": {
+        "outputs": {
+          "description": "The tool's outputs.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "description": "The kind of output, such as text, image or resource.",
+                "type": "string"
+              },
+              "text": {
+                "description": "Its text.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "mimeType": {
+                "description": "Its media type.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "data": {
+                "description": "Binary data in base64.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "uri": {
+                "description": "A URI it refers to.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "type"
+            ]
+          }
+        },
+        "isComplete": {
+          "description": "Everything fit; when false, long texts were cut and binary data left out.",
+          "type": "boolean"
+        },
+        "input": {
+          "default": null
+        }
+      },
+      "required": [
+        "outputs",
+        "isComplete"
+      ]
+    },
+    "RemoteToolOutputParams": {
+      "description": "The parameters of threads/toolOutput.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "description": "The project's ID from projects/list.",
+          "type": "string"
+        },
+        "threadId": {
+          "description": "The thread's ID.",
+          "type": "string"
+        },
+        "toolCallId": {
+          "description": "The tool call's ID.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "projectId",
+        "threadId",
+        "toolCallId"
+      ]
+    },
+    "RemoteToolOutputPart": {
+      "description": "One output of a tool call.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "description": "The kind of output, such as text, image or resource.",
+          "type": "string"
+        },
+        "text": {
+          "description": "Its text.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "mimeType": {
+          "description": "Its media type.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "data": {
+          "description": "Binary data in base64.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "uri": {
+          "description": "A URI it refers to.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    "RemoteVersionRange": {
+      "description": "The data of an UnsupportedProtocolVersion error.",
+      "type": "object",
+      "properties": {
+        "minProtocolVersion": {
+          "description": "The lowest protocol version the host speaks.",
+          "type": "integer"
+        },
+        "protocolVersion": {
+          "description": "The highest protocol version the host speaks.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "minProtocolVersion",
+        "protocolVersion"
+      ]
+    },
+    "RemoteWelcomeFrame": {
+      "description": "The host's answer to a hello it accepts.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "welcome"
+        },
+        "ephemeral": {
+          "description": "A key pair the host creates for this connection only.",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "32 random bytes in base64url.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "ephemeral",
+        "nonce"
+      ]
+    }
+  }
+}
