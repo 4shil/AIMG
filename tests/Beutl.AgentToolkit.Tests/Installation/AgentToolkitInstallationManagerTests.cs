@@ -327,3 +327,332 @@ public sealed class AgentToolkitInstallationManagerTests
         {
             Assert.Ignore("Symlink creation is unavailable.");
         }
+
+        AgentToolkitInstallationManager manager = Manager();
+        await manager.UpdateAsync(manager.List(AgentToolkitOptionalGroups.None).Single(), s_server, AgentToolkitOptionalGroups.None);
+
+        Assert.That(
+            manager.List(AgentToolkitOptionalGroups.None).Select(status => (status.Installation.AgentId, status.HasMcp, status.State)),
+            Is.EqualTo(new[] { ("cursor", true, AgentToolkitInstallationState.UpToDate) }));
+    }
+
+    [Test]
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task An_unrecorded_registration_of_the_cli_is_expected_where_mcp_was_installed(bool expected)
+    {
+        await Manager().InstallAsync(Request("claude-code"));
+        ForgetInstallations(forgetMcp: true);
+
+        AgentToolkitInstallationStatus status = new AgentToolkitInstallationManager
+        {
+            ManifestPath = _manifest,
+            UserProfile = _home,
+            Assets = s_assets,
+            ExpectsUnrecordedMcp = expected,
+        }.List(AgentToolkitOptionalGroups.None).Single();
+
+        Assert.That((status.HasMcp, status.State), Is.EqualTo((expected, expected
+            ? AgentToolkitInstallationState.Outdated : AgentToolkitInstallationState.UpToDate)));
+    }
+
+    // Records the registrations as an earlier version left them.
+    private void AgeMcp()
+    {
+        AgentToolkitInstallManifest manifest = AgentToolkitInstallManifestStore.Load(_manifest)!;
+        AgentToolkitInstallManifestStore.Save(_manifest, manifest with
+        {
+            McpLayout = 0,
+            McpTargets = [.. manifest.McpTargets!.Select(target => target with { Layout = 0 })],
+        });
+    }
+
+    [Test]
+    public async Task The_old_mcp_layout_stays_recorded_until_every_registration_is_replaced()
+    {
+        string project = Project(), other = Project("other"), plain = Project("plain");
+        AgentToolkitInstallationManager manager = Manager();
+        await manager.InstallAsync(Request("cursor", project));
+        await manager.InstallAsync(Request("claude-code", other));
+        AgeMcp();
+
+        IReadOnlyList<AgentToolkitInstallationStatus> before = manager.List(AgentToolkitOptionalGroups.None);
+        await manager.InstallAsync(Request("cline", plain, mcp: false));
+        int withoutMcp = AgentToolkitInstallManifestStore.Load(_manifest)!.McpLayout;
+        await manager.UpdateAsync(Of(before, "cursor"), s_server, AgentToolkitOptionalGroups.None);
+        AgentToolkitInstallManifest first = AgentToolkitInstallManifestStore.Load(_manifest)!;
+        IReadOnlyList<AgentToolkitInstallationStatus> between = manager.List(AgentToolkitOptionalGroups.None);
+        await manager.UpdateAsync(Of(before, "claude-code"), s_server, AgentToolkitOptionalGroups.None);
+        AgentToolkitInstallManifest second = AgentToolkitInstallManifestStore.Load(_manifest)!;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(before.Select(status => status.IsBehindBundle), Is.All.True);
+            Assert.That(withoutMcp, Is.EqualTo(0));
+            Assert.That(first.McpLayout, Is.EqualTo(0));
+            Assert.That(first.McpTargets!.Select(target => target.Layout), Is.EquivalentTo(new[] { 0, 1 }));
+            Assert.That(Of(between, "cursor").State, Is.EqualTo(AgentToolkitInstallationState.UpToDate));
+            Assert.That(Of(between, "claude-code").State, Is.EqualTo(AgentToolkitInstallationState.Outdated));
+            Assert.That(second.McpLayout, Is.EqualTo(AgentToolkitInstallManifest.CurrentMcpLayout));
+        });
+    }
+
+    [Test]
+    public async Task A_registration_whose_configuration_is_gone_does_not_hold_the_layout_back()
+    {
+        string project = Project(), other = Project("other");
+        AgentToolkitInstallationManager manager = Manager();
+        await manager.InstallAsync(Request("cursor", project));
+        await manager.InstallAsync(Request("cursor", other));
+        AgeMcp();
+        File.Delete(Path.Combine(other, ".cursor", "mcp.json"));
+
+        await manager.InstallAsync(Request("cursor", project));
+
+        Assert.That(AgentToolkitInstallManifestStore.Load(_manifest)!.McpLayout,
+            Is.EqualTo(AgentToolkitInstallManifest.CurrentMcpLayout));
+    }
+
+    // From before the registrations were recorded, so that nobody knows where the old entries are.
+    [Test]
+    public async Task An_unknown_old_layout_ends_with_an_install_that_replaces_the_entry_or_has_none_to_replace()
+    {
+        int LayoutNow() => AgentToolkitInstallManifestStore.Load(_manifest)!.McpLayout;
+        void Reset() => AgentToolkitInstallManifestStore.Save(_manifest, new AgentToolkitInstallManifest("stale", []));
+        string project = Project();
+        AgentToolkitInstallationManager manager = Manager();
+
+        Reset();
+        // There is no server to register, so the configuration still has the old entries.
+        await manager.InstallAsync(Request("cursor", project) with { McpServer = null });
+        int withoutServer = LayoutNow();
+        await manager.InstallAsync(Request("cursor", project));
+        int replaced = LayoutNow();
+        Reset();
+        await manager.InstallAsync(Request("cline", project));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(withoutServer, Is.EqualTo(0));
+            Assert.That(replaced, Is.EqualTo(AgentToolkitInstallManifest.CurrentMcpLayout));
+            Assert.That(LayoutNow(), Is.EqualTo(AgentToolkitInstallManifest.CurrentMcpLayout), "Cline takes no registration.");
+        });
+    }
+
+    [Test]
+    public async Task What_another_installation_uses_too_stays_when_one_is_removed()
+    {
+        string project = Project();
+        AgentToolkitInstallationManager manager = Manager();
+        await manager.InstallAsync(Request("codex", project));
+        await manager.InstallAsync(Request("zed", project));
+        string skill = Path.Combine(project, ".agents", "skills", "edit", "SKILL.md");
+        string agent = Path.Combine(project, ".codex", "agents", "builder.toml");
+
+        AgentToolkitDestinations? offered = null;
+        await manager.UninstallAsync(Of(manager.List(AgentToolkitOptionalGroups.None), "codex").Installation, destinations =>
+        {
+            offered = destinations;
+            return Task.FromResult<AgentToolkitDestinations?>(destinations);
+        });
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(offered!.Skills, Is.Null);
+            Assert.That(offered.Shared, Is.EqualTo(new[] { Path.Combine(project, ".agents", "skills") }));
+            Assert.That(File.Exists(skill), Is.True);
+            Assert.That(File.Exists(agent), Is.False);
+            Assert.That(manager.List(AgentToolkitOptionalGroups.None).Select(status => status.Installation.AgentId),
+                Is.EqualTo(new[] { "zed" }));
+        });
+
+        await manager.UninstallAsync(Of(manager.List(AgentToolkitOptionalGroups.None), "zed").Installation,
+            destinations => Task.FromResult<AgentToolkitDestinations?>(destinations));
+        Assert.Multiple(() =>
+        {
+            Assert.That(File.Exists(skill), Is.False);
+            Assert.That(File.Exists(_manifest), Is.False);
+        });
+    }
+
+    // As people do who keep their skills in one place: ~/.claude/skills is a link to ~/.agents/skills.
+    [Test]
+    public async Task Agents_whose_folders_are_linked_share_one_copy_of_the_files()
+    {
+        string shared = Directory.CreateDirectory(Path.Combine(_home, ".agents", "skills")).FullName;
+        Directory.CreateDirectory(Path.Combine(_home, ".claude"));
+        try
+        {
+            Directory.CreateSymbolicLink(Path.Combine(_home, ".claude", "skills"), shared);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            Assert.Ignore("Symlink creation is unavailable.");
+        }
+
+        string skill = Path.Combine(shared, "edit", "SKILL.md");
+        await Manager().InstallAsync(Request("codex", mcp: false));
+        await Manager().InstallAsync(Request("claude-code", mcp: false));
+        bool installed = File.Exists(skill);
+
+        AgentToolkitInstallationManager newer = Manager(Newer());
+        var backups = new List<BackedUpFile>();
+        foreach (AgentToolkitInstallationStatus status in newer.List(AgentToolkitOptionalGroups.None))
+            backups.AddRange((await newer.UpdateAsync(status, s_server, AgentToolkitOptionalGroups.None)).BackedUpFiles);
+        string updated = File.ReadAllText(skill);
+        AgentToolkitInstallationState[] states =
+            [.. newer.List(AgentToolkitOptionalGroups.None).Select(status => status.State)];
+
+        AgentToolkitDestinations? offered = null;
+        await newer.UninstallAsync(Of(newer.List(AgentToolkitOptionalGroups.None), "claude-code").Installation, destinations =>
+        {
+            offered = destinations;
+            return Task.FromResult<AgentToolkitDestinations?>(destinations);
+        });
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(installed, Is.True, "The second install wrote the files that the first one had, and kept them.");
+            Assert.That(updated, Is.EqualTo("edit v2"));
+            Assert.That(backups, Is.Empty, "Nobody edited them.");
+            Assert.That(states, Is.EqualTo(new[] { AgentToolkitInstallationState.UpToDate, AgentToolkitInstallationState.UpToDate }));
+            Assert.That(offered!.Skills, Is.Null);
+            Assert.That(offered.Shared, Has.Count.EqualTo(1));
+            Assert.That(File.Exists(skill), Is.True, "Codex still uses them.");
+        });
+    }
+
+    [Test]
+    public async Task Files_removed_by_hand_take_the_installation_off_the_list([Values] bool isEarlierVersion)
+    {
+        string project = Project();
+        AgentToolkitInstallationManager manager = Manager();
+        await manager.InstallAsync(Request("cline", project));
+        await manager.InstallAsync(Request("opencode"));
+        await manager.InstallAsync(Request("warp", project, skills: false));
+        if (isEarlierVersion)
+            ForgetInstallations();
+        Directory.Delete(Path.Combine(project, ".agents"), recursive: true);
+        Directory.Delete(Path.Combine(project, ".warp"), recursive: true);
+        Directory.Delete(Path.Combine(_home, ".config"), recursive: true);
+
+        Assert.That(manager.List(AgentToolkitOptionalGroups.None), Is.Empty);
+    }
+
+    [Test]
+    public async Task A_configuration_file_removed_by_hand_is_no_longer_recorded()
+    {
+        string project = Project();
+        AgentToolkitInstallationManager manager = Manager();
+        await manager.InstallAsync(Request("cursor", project));
+        File.Delete(Path.Combine(project, ".cursor", "mcp.json"));
+
+        AgentToolkitInstallationStatus status = manager.List(AgentToolkitOptionalGroups.None).Single();
+        await manager.InstallAsync(Request("claude-code", mcp: false));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That((status.HasSkills, status.HasMcp), Is.EqualTo((true, false)));
+            Assert.That(AgentToolkitInstallManifestStore.Load(_manifest)!.McpTargets, Is.Empty);
+        });
+    }
+
+    [Test]
+    public async Task A_missing_folder_is_shown_until_it_is_forgotten()
+    {
+        string project = Project(), other = Project("other");
+        AgentToolkitInstallationManager manager = Manager();
+        await manager.InstallAsync(Request("cursor", project));
+        await manager.InstallAsync(Request("claude-code", project));
+        await manager.InstallAsync(Request("claude-code", other));
+        Directory.Move(project, project + "-away");
+        Directory.Move(other, other + "-away");
+
+        AgentToolkitInstallationStatus missing = Of(manager.List(AgentToolkitOptionalGroups.None), "cursor");
+        await manager.ForgetAsync(missing.Installation);
+        Directory.Move(project + "-away", project);
+        Directory.Move(other + "-away", other);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(missing.State, Is.EqualTo(AgentToolkitInstallationState.FolderMissing));
+            // The others were as much gone, but nobody asked to forget them.
+            Assert.That(manager.List(AgentToolkitOptionalGroups.None).Select(status => (
+                    status.Installation.AgentId, status.Installation.Root, (status.HasSkills, status.HasSubagents, status.HasMcp))),
+                Is.EquivalentTo(new[]
+                {
+                    ("claude-code", project, (true, true, true)), ("claude-code", other, (true, true, true)),
+                }));
+        });
+    }
+
+    [Test]
+    public async Task What_is_on_a_disconnected_drive_stays_recorded_while_others_change([Values] bool isEarlierVersion)
+    {
+        string project = Project(), custom = Project("custom"), other = Project("other");
+        AgentToolkitInstallationManager manager = Manager();
+        await manager.InstallAsync(Request("claude-code", project));
+        await manager.InstallAsync(Request(AgentToolkitTarget.CustomAgentId, custom, overrides: new("my-skills", "my-agents")));
+        if (isEarlierVersion)
+            ForgetInstallations();
+        Directory.Move(project, project + "-away");
+        Directory.Move(custom, custom + "-away");
+        await manager.InstallAsync(Request("cursor", other));
+        IReadOnlyList<AgentToolkitInstallationStatus> disconnected = manager.List(AgentToolkitOptionalGroups.None);
+        await manager.UninstallAsync(Of(disconnected, "cursor").Installation,
+            destinations => Task.FromResult<AgentToolkitDestinations?>(destinations));
+        Directory.Move(project + "-away", project);
+        Directory.Move(custom + "-away", custom);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                disconnected.Where(status => status.State == AgentToolkitInstallationState.FolderMissing)
+                    .Select(status => status.Installation.Root),
+                Is.EquivalentTo(new[] { project, custom }));
+            Assert.That(
+                manager.List(AgentToolkitOptionalGroups.None).Select(status => (
+                    status.Installation.Root, (status.HasSkills, status.HasSubagents, status.HasMcp), status.State)),
+                Is.EquivalentTo(new[]
+                {
+                    (project, (true, true, true), AgentToolkitInstallationState.UpToDate),
+                    (custom, (true, true, true), AgentToolkitInstallationState.UpToDate),
+                }));
+        });
+    }
+
+    [Test]
+    public async Task A_project_that_was_moved_goes_on_in_its_new_folder()
+    {
+        string project = Project(), moved = Path.Combine(_root, "moved");
+        await Manager().InstallAsync(Request("cursor", project));
+        await Manager().InstallAsync(Request("claude-code", project));
+        Directory.Move(project, moved);
+
+        AgentToolkitInstallationManager newer = Manager(Newer());
+        AgentToolkitInstallReport report = await newer.RelocateAsync(
+            Of(newer.List(AgentToolkitOptionalGroups.None), "cursor"), moved, s_server, AgentToolkitOptionalGroups.None);
+        IReadOnlyList<AgentToolkitInstallationStatus> list = newer.List(AgentToolkitOptionalGroups.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(File.ReadAllText(Path.Combine(moved, ".agents", "skills", "edit", "SKILL.md")), Is.EqualTo("edit v2"));
+            Assert.That(report.BackedUpFiles, Is.Empty, "Nobody edited the files that moved.");
+            Assert.That(list.Select(status => status.Installation.Root), Is.EqualTo(new[] { moved, moved }));
+            Assert.That(Of(list, "cursor").State, Is.EqualTo(AgentToolkitInstallationState.UpToDate));
+            // The other agent of the project moved with it, and is updated on its own.
+            Assert.That((Of(list, "claude-code").State, Of(list, "claude-code").HasMcp),
+                Is.EqualTo((AgentToolkitInstallationState.Outdated, true)));
+            Assert.That(Directory.Exists(project), Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Installs_at_the_same_time_are_all_recorded()
+    {
+        string[] agents = ["claude-code", "codex", "cursor", "gemini-cli", "windsurf"];
+        await Task.WhenAll(agents.Select(agent => Manager().InstallAsync(Request(agent))));
+
+        Assert.That(Manager().List(AgentToolkitOptionalGroups.None).Select(status => status.Installation.AgentId), Is.EquivalentTo(agents));
+    }
+}

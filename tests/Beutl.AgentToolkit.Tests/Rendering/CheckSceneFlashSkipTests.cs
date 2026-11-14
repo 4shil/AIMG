@@ -343,3 +343,348 @@ public sealed class CheckSceneFlashSkipTests
     [Test]
     public async Task Keyframes_on_a_brush_that_flash_are_found_as_without_the_shortcut()
     {
+        Scene scene = CreateScene(4);
+        AddStill(scene, 0, 4, Colors.Black);
+        var brush = new SolidColorBrush(Colors.White);
+        brush.Opacity.SetKeyFrameAnimation(CheckSceneTestHelpers.FloatAnimation(
+            false,
+            [(0, 0, new HoldEasing()), .. Enumerable.Range(0, 12).Select(index =>
+                (1.0042 + (index * 0.1), index % 2 == 0 ? 100f : 0f, (Easing)new HoldEasing()))]));
+        var shape = new RectShape
+        {
+            Width = { Value = Width },
+            Height = { Value = Height },
+            Fill = { Value = brush }
+        };
+        shape.AlignmentX.Value = AlignmentX.Left;
+        shape.AlignmentY.Value = AlignmentY.Top;
+        Element flicker = CheckSceneTestHelpers.AddElement(scene, 0, 4);
+        flicker.ZIndex.Value = 1;
+        flicker.AddObject(shape);
+
+        (CheckSceneResponse skipped, CheckSceneResponse full) = await AnalyzeBothWaysAsync(scene);
+
+        AssertFound(skipped, full, null);
+    }
+
+    [Test]
+    public async Task Keyframes_on_an_effect_that_flash_are_found_as_without_the_shortcut()
+    {
+        Scene scene = CreateScene(4);
+        AddStill(scene, 0, 4, Colors.Black);
+        var effect = new OpacityEffect();
+        effect.Opacity.SetKeyFrameAnimation(CheckSceneTestHelpers.FloatAnimation(
+            false,
+            [(0, 0, new HoldEasing()), .. Enumerable.Range(0, 12).Select(index =>
+                (1.0042 + (index * 0.1), index % 2 == 0 ? 100f : 0f, (Easing)new HoldEasing()))]));
+        RectShape shape = CreateRect(Colors.White);
+        shape.FilterEffect.Value = effect;
+        Element flicker = CheckSceneTestHelpers.AddElement(scene, 0, 4);
+        flicker.ZIndex.Value = 1;
+        flicker.AddObject(shape);
+
+        (CheckSceneResponse skipped, CheckSceneResponse full) = await AnalyzeBothWaysAsync(scene);
+
+        AssertFound(skipped, full, null);
+    }
+
+    [Test]
+    public async Task Flicker_computed_by_an_expression_is_found_as_without_the_shortcut()
+    {
+        Scene scene = CreateScene(4);
+        AddStill(scene, 0, 4, Colors.Black);
+        RectShape shape = CreateRect(Colors.White);
+        shape.Opacity.Expression = new StringExpression<float>("((int)(Time * 20)) % 2 == 0 ? 100f : 0f");
+        Element flicker = CheckSceneTestHelpers.AddElement(scene, 1, 2);
+        flicker.ZIndex.Value = 1;
+        flicker.AddObject(shape);
+
+        (CheckSceneResponse skipped, CheckSceneResponse full) = await AnalyzeBothWaysAsync(scene);
+
+        AssertFound(skipped, full, null);
+    }
+
+    [Test]
+    public async Task A_window_that_starts_inside_a_still_stretch_is_measured_as_without_the_shortcut()
+    {
+        Scene scene = CreateScene(4);
+        AddStill(scene, 0, 4, Colors.Black);
+        for (int index = 0; index < 10; index++)
+        {
+            Element blip = CheckSceneTestHelpers.AddElement(scene, 2 + (index * 0.1), 0.05);
+            blip.ZIndex.Value = 1;
+            blip.AddObject(CreateRect(Colors.White));
+        }
+
+        SceneCheckOptions window = s_flashOnly with { StartSeconds = 0.5 };
+        CheckSceneResponse skipped = await AnalyzeAsync(scene, window);
+        CheckSceneResponse full = await AnalyzeAsync(scene, window with { SkipStaticFlashFrames = false });
+
+        AssertFound(skipped, full, "10 general flashes per second");
+    }
+
+    [Test]
+    public void The_default_plan_leaves_out_smooth_motion_that_naming_flashes_renders()
+    {
+        Scene scene = CreateScene(8);
+        RectShape shape = CreateRect(Colors.White);
+        shape.Opacity.SetKeyFrameAnimation(CheckSceneTestHelpers.FloatAnimation(
+            false, (1, 100, new LinearEasing()), (5, 0, new LinearEasing())));
+        CheckSceneTestHelpers.AddElement(scene, 0, 8).AddObject(shape);
+
+        bool[] named = Plan(scene, 8);
+        bool[] byDefault = Plan(scene, 8, fastChangesOnly: true);
+
+        Assert.Multiple(() =>
+        {
+            AssertRendered(named, 1, 5, "the value moves for four seconds");
+            AssertSkipped(byDefault, 0.2, 7.8);
+        });
+    }
+
+    [Test]
+    public void The_default_plan_keeps_cuts_holds_transitions_and_fast_keyframe_changes()
+    {
+        Scene scene = CreateScene(12);
+        RectShape fast = CreateRect(Colors.White);
+        fast.Opacity.SetKeyFrameAnimation(CheckSceneTestHelpers.FloatAnimation(
+            false, (1, 100, new LinearEasing()), (1.3, 0, new LinearEasing())));
+        CheckSceneTestHelpers.AddElement(scene, 0, 12).AddObject(fast);
+        RectShape hold = CreateRect(Colors.White);
+        hold.Opacity.SetKeyFrameAnimation(CheckSceneTestHelpers.FloatAnimation(
+            false, (0, 100, new HoldEasing()), (4.0042, 0, new HoldEasing())));
+        Element held = CheckSceneTestHelpers.AddElement(scene, 0, 12);
+        held.ZIndex.Value = 1;
+        held.AddObject(hold);
+        Element outgoing = CheckSceneTestHelpers.AddElement(scene, 6, 2);
+        outgoing.ZIndex.Value = 2;
+        outgoing.AddObject(CreateRect(Colors.White));
+        outgoing.ExitTransition.Value = new CrossDissolveTransition { Duration = { Value = MediaTime.FromSeconds(1) } };
+        Element incoming = CheckSceneTestHelpers.AddElement(scene, 8, 2);
+        incoming.ZIndex.Value = 2;
+        incoming.AddObject(CreateRect(Colors.Black));
+
+        bool[] plan = Plan(scene, 12, fastChangesOnly: true);
+
+        Assert.Multiple(() =>
+        {
+            AssertRendered(plan, 1, 1.3, "a keyframe segment of 0.3 s is a fast change");
+            AssertRendered(plan, 3.98, 4.03, "a hold jumps");
+            AssertRendered(plan, 7.05, 7.95, "the Elements blend");
+            AssertRendered(plan, 7.97, 8.03, "a cut");
+            AssertSkipped(plan, 1.5, 3.9);
+            AssertSkipped(plan, 4.2, 5.9);
+            AssertSkipped(plan, 6.1, 6.9);
+        });
+    }
+
+    [TestCaseSource(nameof(ContentThatCanChangeWithoutKeyframes))]
+    public void The_default_plan_leaves_out_content_that_changes_continuously_as_naming_flashes_renders_it(
+        string name, Action<Element> add)
+    {
+        Scene scene = CreateScene(6);
+        Element element = CheckSceneTestHelpers.AddElement(scene, 1, 4);
+        add(element);
+
+        bool[] named = Plan(scene, 6);
+        bool[] byDefault = Plan(scene, 6, fastChangesOnly: true);
+
+        Assert.Multiple(() =>
+        {
+            AssertRendered(named, 1, 5, name);
+            AssertRendered(byDefault, 0.97, 1.03, "the Element starts");
+            AssertSkipped(byDefault, 1.2, 4.8);
+            AssertRendered(byDefault, 4.97, 5.03, "the Element ends");
+        });
+    }
+
+    [Test]
+    public async Task The_default_run_says_what_it_leaves_out_and_naming_flashes_finds_it()
+    {
+        Scene scene = CreateScene(4);
+        AddStill(scene, 0, 4, Colors.Black);
+        RectShape shape = CreateRect(Colors.White);
+        shape.Opacity.Expression = new StringExpression<float>("((int)(Time * 20)) % 2 == 0 ? 100f : 0f");
+        Element flicker = CheckSceneTestHelpers.AddElement(scene, 1, 2);
+        flicker.ZIndex.Value = 1;
+        flicker.AddObject(shape);
+
+        CheckSceneResponse byDefault = await AnalyzeAsync(scene, s_flashOnly with { Checks = null });
+        CheckSceneResponse named = await AnalyzeAsync(scene, s_flashOnly);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(byDefault.Findings.Select(finding => finding.Code), Does.Not.Contain(SceneCheckCodes.FlashRate));
+            Assert.That(byDefault.Warnings, Has.Some.StartsWith("flashes measured only the frames around cuts"));
+            Assert.That(named.Findings.Select(finding => finding.Code), Does.Contain(SceneCheckCodes.FlashRate));
+            Assert.That(named.Warnings, Has.None.StartsWith("flashes measured only"));
+        });
+    }
+
+    [Test]
+    public async Task The_default_run_finds_flicker_made_of_cuts_and_fast_keyframe_changes()
+    {
+        Scene scene = CreateScene(4);
+        AddStill(scene, 0, 4, Colors.Black);
+        RectShape shape = CreateRect(Colors.White);
+        shape.Opacity.SetKeyFrameAnimation(CheckSceneTestHelpers.FloatAnimation(
+            false,
+            [(0, 0, new HoldEasing()), .. Enumerable.Range(0, 12).Select(index =>
+                (1.0042 + (index * 0.1), index % 2 == 0 ? 100f : 0f, (Easing)new HoldEasing()))]));
+        Element flicker = CheckSceneTestHelpers.AddElement(scene, 0, 4);
+        flicker.ZIndex.Value = 1;
+        flicker.AddObject(shape);
+        for (int index = 0; index < 10; index++)
+        {
+            Element blip = CheckSceneTestHelpers.AddElement(scene, 3 + (index * 0.05), 0.025);
+            blip.ZIndex.Value = 2;
+            blip.AddObject(CreateRect(Colors.White));
+        }
+
+        CheckSceneResponse byDefault = await AnalyzeAsync(scene, s_flashOnly with { Checks = null });
+        CheckSceneResponse named = await AnalyzeAsync(scene, s_flashOnly);
+
+        Assert.That(named.Findings, Is.Not.Empty);
+        Assert.That(
+            byDefault.Findings.Where(finding => finding.Code == SceneCheckCodes.FlashRate),
+            Is.EqualTo(named.Findings));
+    }
+
+    [Test]
+    public async Task Cancelling_a_sweep_stops_it_and_leaves_the_next_one_unharmed()
+    {
+        Scene scene = CreateScene(20);
+        for (int index = 0; index < 200; index++)
+        {
+            Element blip = CheckSceneTestHelpers.AddElement(scene, index * 0.1, 0.05);
+            blip.AddObject(CreateRect(Colors.White));
+        }
+
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(20));
+        await Assert.CatchAsync<OperationCanceledException>(async () =>
+            await new SceneCheckAnalyzer(_decoders).AnalyzeAsync(
+                scene, s_flashOnly, TestFonts.Manager, cancellation.Token));
+
+        Scene next = CreateScene(2);
+        for (int index = 0; index < 20; index++)
+        {
+            CheckSceneTestHelpers.AddElement(next, index * 0.1, 0.05).AddObject(CreateRect(Colors.White));
+        }
+
+        CheckSceneResponse response = await AnalyzeAsync(next, s_flashOnly);
+        Assert.That(response.Findings.Select(finding => finding.Code), Does.Contain(SceneCheckCodes.FlashRate));
+    }
+
+    private static IEnumerable<TestCaseData> ContentThatCanChangeWithoutKeyframes()
+    {
+        yield return new TestCaseData("a video follows its own frames", new Action<Element>(
+            element => element.AddObject(new SourceVideo()))).SetName("Video");
+        yield return new TestCaseData("a portal draws the layers above it", new Action<Element>(
+            element => element.AddObject(new PortalObject()))).SetName("Portal");
+        yield return new TestCaseData("an effect that reads the time", new Action<Element>(element =>
+        {
+            RectShape shape = CreateRect(Colors.White);
+            shape.FilterEffect.Value = new ShakeEffect();
+            element.AddObject(shape);
+        })).SetName("ShakeEffect");
+        yield return new TestCaseData("an effect that renders earlier frames", new Action<Element>(element =>
+        {
+            RectShape shape = CreateRect(Colors.White);
+            shape.FilterEffect.Value = new Echo();
+            element.AddObject(shape);
+        })).SetName("Echo");
+        yield return new TestCaseData("a brush that draws a drawable", new Action<Element>(element =>
+        {
+            var shape = new RectShape { Width = { Value = Width }, Height = { Value = Height } };
+            shape.Fill.Value = new DrawableBrush();
+            element.AddObject(shape);
+        })).SetName("DrawableBrush");
+        yield return new TestCaseData("a transform that presents another object's", new Action<Element>(element =>
+        {
+            RectShape shape = CreateRect(Colors.White);
+            shape.Transform.Value = new TransformPresenter();
+            element.AddObject(shape);
+        })).SetName("TransformPresenter");
+        yield return new TestCaseData("an effect that presents another object's", new Action<Element>(element =>
+        {
+            RectShape shape = CreateRect(Colors.White);
+            shape.FilterEffect.Value = new FilterEffectPresenter();
+            element.AddObject(shape);
+        })).SetName("FilterEffectPresenter");
+        yield return new TestCaseData("a brush that presents another object's", new Action<Element>(element =>
+        {
+            var shape = new RectShape { Width = { Value = Width }, Height = { Value = Height } };
+            shape.Fill.Value = new BrushPresenter();
+            element.AddObject(shape);
+        })).SetName("BrushPresenter");
+        yield return new TestCaseData("a group holding such an effect", new Action<Element>(element =>
+        {
+            var group = new DrawableGroup();
+            RectShape shape = CreateRect(Colors.White);
+            shape.FilterEffect.Value = new FilmGrain();
+            group.Children.Add(shape);
+            element.AddObject(group);
+        })).SetName("EffectInGroup");
+    }
+
+    private Scene CreateScene(double duration)
+        => CheckSceneTestHelpers.CreateScene(_directory, Width, Height, duration, frameRate: FrameRate);
+
+    private static RectShape CreateRect(Color color)
+        => CheckSceneTestHelpers.CreateFullFrameRect(Width, Height, color);
+
+    private static void AddStill(Scene scene, double start, double length, Color? color = null)
+    {
+        Element element = CheckSceneTestHelpers.AddElement(scene, start, length);
+        element.AddObject(CreateRect(color ?? Colors.White));
+    }
+
+    private ValueTask<CheckSceneResponse> AnalyzeAsync(Scene scene, SceneCheckOptions options)
+        => CheckSceneTestHelpers.AnalyzeAsync(_decoders, scene, options);
+
+    private async Task<(CheckSceneResponse Skipped, CheckSceneResponse Full)> AnalyzeBothWaysAsync(Scene scene)
+    {
+        CheckSceneResponse skipped = await AnalyzeAsync(scene, s_flashOnly);
+        CheckSceneResponse full = await AnalyzeAsync(scene, s_flashOnly with { SkipStaticFlashFrames = false });
+        return (skipped, full);
+    }
+
+    private static void AssertFound(CheckSceneResponse skipped, CheckSceneResponse full, string? measured)
+    {
+        Assert.Multiple(() =>
+        {
+            Assert.That(full.Findings, Is.Not.Empty, "the scene flashes, or the comparison proves nothing");
+            Assert.That(skipped.Findings, Is.EqualTo(full.Findings));
+            if (measured is not null)
+            {
+                Assert.That(full.Findings.Select(finding => finding.Measured), Does.Contain(measured));
+            }
+        });
+    }
+
+    // The plan for the frames of a window that starts at windowStart and ends at seconds.
+    private static bool[] Plan(Scene scene, double seconds, double windowStart = 0, bool fastChangesOnly = false)
+    {
+        var rate = new Rational(FrameRate);
+        long first = (long)Math.Round(windowStart * FrameRate);
+        int count = (int)Math.Round(seconds * FrameRate) - (int)first;
+        MediaTime[] times = [.. Enumerable.Range(0, count).Select(index => MediaTime.FromFrames(first + index, rate))];
+        return SceneCheckAnalyzer.PlanFlashRenders(scene, times, rate, fastChangesOnly);
+    }
+
+    private static void AssertRendered(bool[] plan, double from, double to, string reason)
+    {
+        for (int frame = (int)Math.Ceiling(from * FrameRate); frame <= (int)Math.Floor(to * FrameRate); frame++)
+        {
+            Assert.That(plan[frame], Is.True, $"frame {frame} ({frame / (double)FrameRate:0.####} s) is rendered: {reason}");
+        }
+    }
+
+    private static void AssertSkipped(bool[] plan, double from, double to)
+    {
+        for (int frame = (int)Math.Ceiling(from * FrameRate); frame <= (int)Math.Floor(to * FrameRate); frame++)
+        {
+            Assert.That(plan[frame], Is.False, $"frame {frame} ({frame / (double)FrameRate:0.####} s) is left out");
+        }
+    }
+}

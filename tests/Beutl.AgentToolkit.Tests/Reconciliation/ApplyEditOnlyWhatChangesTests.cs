@@ -399,3 +399,404 @@ public sealed class ApplyEditOnlyWhatChangesTests
         Fixture fixture = CreateFixture();
         var held = new Held(fixture);
         held.Watch();
+        using var session = new AgentToolkitTestSession(fixture.Scene);
+
+        ToolResult<ApplyEditResponse> result = session.CreateEditTools().ApplyEdit(
+            patch: AccentColorPatch(fixture.Unrelated, Colors.Coral),
+            schemaVersion: SchemaVersion.Current);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.True, result.Error?.Message);
+            Assert.That(held.ExpressionChanges, Is.Zero, "An expression was set.");
+            Assert.That(
+                DescribeOperations(session.History.PeekUndo()).Where(operation => operation.EndsWith(".Expression")),
+                Is.Empty);
+            held.AssertExpressionsKept();
+        });
+    }
+
+    [Test]
+    public void An_unchanged_value_of_an_extensions_type_is_not_applied_again()
+    {
+        Fixture fixture = CreateFixture();
+        var held = new Held(fixture);
+        held.Watch();
+        using var session = new AgentToolkitTestSession(fixture.Scene);
+
+        ToolResult<ApplyEditResponse> result = session.CreateEditTools().ApplyEdit(
+            patch: AccentColorPatch(fixture.Unrelated, Colors.Coral),
+            schemaVersion: SchemaVersion.Current);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.True, result.Error?.Message);
+            Assert.That(held.ValueChanges, Is.Zero, "Source was set.");
+            Assert.That(
+                DescribeOperations(session.History.PeekUndo()).Where(operation => operation.EndsWith(".Source")),
+                Is.Empty);
+            held.AssertValueKept();
+        });
+    }
+
+    // Each way to change the groups records that change and no other, and undo and redo move it back and forth.
+    [TestCase("add", new[] { "InsertCollectionRange Groups" })]
+    [TestCase("remove", new[] { "RemoveCollectionRange Groups" })]
+    [TestCase("replace", new[] { "RemoveCollectionRange Groups", "InsertCollectionRange Groups" })]
+    [TestCase("reorder", new[] { "MoveCollectionRange Groups" })]
+    [TestCase("clear", new[] { "RemoveCollectionRange Groups" })]
+    public void A_changed_group_is_the_only_change_recorded(string edit, string[] expectedOperations)
+    {
+        Fixture fixture = CreateFixture();
+        ImmutableHashSet<Guid>[] before = [.. fixture.Scene.Groups];
+        using var session = new AgentToolkitTestSession(fixture.Scene);
+        // The texts of the groups as the document writes them.
+        string[] written = [.. session.Documents.Read(fixture.Scene)["Groups"]!.AsArray().Select(node => node!.GetValue<string>())];
+        ImmutableHashSet<Guid> added = ImmutableHashSet.Create(fixture.Unrelated.Id.Value, fixture.Character.Id.Value);
+        ImmutableHashSet<Guid> replaced = before[1].Add(fixture.Unrelated.Id.Value);
+        (JsonObject Patch, ImmutableHashSet<Guid>[] Expected) change = edit switch
+        {
+            "add" => (GroupsPatch(written[0], written[1], string.Join(':', added)), [before[0], before[1], added]),
+            "remove" => (GroupsPatch(written[1]), [before[1]]),
+            "replace" => (GroupsPatch(written[0], string.Join(':', replaced)), [before[0], replaced]),
+            "reorder" => (GroupsPatch(written[1], written[0]), [before[1], before[0]]),
+            _ => (new JsonObject { ["Groups"] = null }, []),
+        };
+        ImmutableHashSet<Guid>[] expected = change.Expected;
+
+        ToolResult<ApplyEditResponse> result = session.CreateEditTools().ApplyEdit(patch: change.Patch, schemaVersion: SchemaVersion.Current);
+
+        ImmutableHashSet<Guid>[] applied = [.. fixture.Scene.Groups];
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.True, result.Error?.Message);
+            Assert.That(DescribeOperations(session.History.PeekUndo()), Is.EqualTo(expectedOperations));
+            Assert.That(applied, Has.Length.EqualTo(expected.Length));
+            for (int i = 0; i < expected.Length && i < applied.Length; i++)
+            {
+                // A group the document still holds is the same object, in the document's place.
+                Assert.That(
+                    applied[i],
+                    before.Any(group => ReferenceEquals(group, expected[i])) ? Is.SameAs(expected[i]) : Is.EquivalentTo(expected[i]),
+                    $"Group {i}.");
+            }
+        });
+
+        Assert.That(session.History.Undo(), Is.True);
+        Assert.That(fixture.Scene.Groups, Has.Count.EqualTo(before.Length));
+        for (int i = 0; i < before.Length; i++)
+        {
+            Assert.That(fixture.Scene.Groups[i], Is.SameAs(before[i]), $"Group {i} after undo.");
+        }
+
+        Assert.That(session.History.Redo(), Is.True);
+        Assert.That(fixture.Scene.Groups, Has.Count.EqualTo(applied.Length));
+        for (int i = 0; i < applied.Length; i++)
+        {
+            Assert.That(fixture.Scene.Groups[i], Is.SameAs(applied[i]), $"Group {i} after redo.");
+        }
+    }
+
+    // A group the document names with an element that is not in the scene, or with one element, is no group, as before.
+    [Test]
+    public void A_group_that_holds_fewer_than_two_elements_of_the_scene_is_not_added()
+    {
+        Fixture fixture = CreateFixture();
+        using var session = new AgentToolkitTestSession(fixture.Scene);
+        string[] written = [.. session.Documents.Read(fixture.Scene)["Groups"]!.AsArray().Select(node => node!.GetValue<string>())];
+
+        ToolResult<ApplyEditResponse> result = session.CreateEditTools().ApplyEdit(
+            patch: GroupsPatch(written[0], written[1], $"{fixture.Unrelated.Id.Value}:{Guid.NewGuid()}", fixture.Character.Id.Value.ToString()),
+            schemaVersion: SchemaVersion.Current);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.True, result.Error?.Message);
+            Assert.That(fixture.Scene.Groups, Is.EqualTo(fixture.Groups).Using<ImmutableHashSet<Guid>>(ReferenceEquals));
+            Assert.That(DescribeOperations(session.History.PeekUndo()), Is.Empty);
+        });
+    }
+
+    // Each way to change an expression records that change and no other, and undo and redo move it back and forth.
+    [TestCase("reference")]
+    [TestCase("text")]
+    [TestCase("extension")]
+    [TestCase("remove")]
+    [TestCase("add")]
+    public void A_changed_expression_is_the_only_change_recorded(string edit)
+    {
+        Fixture fixture = CreateFixture();
+        using var session = new AgentToolkitTestSession(fixture.Scene);
+        JsonObject document = session.Documents.Read(fixture.Scene);
+        var slots = new Dictionary<string, Func<object?>>
+        {
+            ["Width"] = () => fixture.Rects[0].Width.Expression,
+            ["Opacity"] = () => fixture.Rects[0].Opacity.Expression,
+            ["Height"] = () => fixture.Rects[0].Height.Expression,
+            ["LipSyncOffset"] = () => fixture.Holder.LipSyncOffset.Expression,
+        };
+        var original = slots.ToDictionary(slot => slot.Key, slot => slot.Value());
+
+        (string Property, Element Element, EngineObject Target, JsonNode? Node) change = edit switch
+        {
+            "reference" => ("Width", fixture.Plain[0], fixture.Rects[0], ReferenceNode(fixture.Rects[2], nameof(RectShape.Width))),
+            "text" => ("Opacity", fixture.Plain[0], fixture.Rects[0], JsonValue.Create("75")),
+            "extension" => ("LipSyncOffset", fixture.Character, fixture.Holder, ChangedLinkedExpression(document, fixture)),
+            "remove" => ("Width", fixture.Plain[0], fixture.Rects[0], null),
+            _ => ("Height", fixture.Plain[0], fixture.Rects[0], ReferenceNode(fixture.Rects[3], nameof(RectShape.Height))),
+        };
+        string property = change.Property;
+
+        ToolResult<ApplyEditResponse> result = session.CreateEditTools().ApplyEdit(
+            patch: ObjectPatch(
+                change.Element,
+                change.Target,
+                new JsonObject { ["Expressions"] = new JsonObject { [property] = change.Node } }),
+            schemaVersion: SchemaVersion.Current);
+
+        object? applied = slots[property]();
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.True, result.Error?.Message);
+            Assert.That(
+                DescribeOperations(session.History.PeekUndo()),
+                Is.EqualTo(new[] { $"UpdatePropertyValue Children.Objects.{property}.Expression" }));
+            Assert.That(applied, edit == "remove" ? Is.Null : Is.Not.Null.And.Not.SameAs(original[property]));
+            foreach ((string name, object? expression) in original.Where(pair => pair.Key != property))
+            {
+                Assert.That(slots[name](), Is.SameAs(expression), $"{name}.Expression was replaced.");
+            }
+        });
+
+        Assert.That(session.History.Undo(), Is.True);
+        Assert.That(slots[property](), Is.SameAs(original[property]));
+        Assert.That(session.History.Redo(), Is.True);
+        Assert.That(slots[property](), Is.SameAs(applied));
+    }
+
+    // The expression the document writes for the extension's, with another group.
+    private static JsonNode ChangedLinkedExpression(JsonObject document, Fixture fixture)
+    {
+        var node = (JsonObject)FindById(document, fixture.Holder.Id.Value)["Expressions"]!["LipSyncOffset"]!.DeepClone();
+        node["GroupId"] = Guid.NewGuid().ToString();
+        return node;
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void A_changed_value_of_an_extensions_type_is_the_only_change_recorded(bool remove)
+    {
+        Fixture fixture = CreateFixture();
+        var held = new Held(fixture);
+        held.Watch();
+        using var session = new AgentToolkitTestSession(fixture.Scene);
+
+        ToolResult<ApplyEditResponse> result = session.CreateEditTools().ApplyEdit(
+            patch: ObjectPatch(
+                fixture.Character,
+                fixture.Holder,
+                new JsonObject { [nameof(CharacterHolder.Source)] = remove ? null : "other.psd" }),
+            schemaVersion: SchemaVersion.Current);
+
+        CharacterFile? applied = fixture.Holder.Source.Value;
+        string expectedPath = Path.Combine(Path.GetDirectoryName(fixture.Character.Uri!.LocalPath)!, "other.psd");
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.True, result.Error?.Message);
+            Assert.That(DescribeOperations(session.History.PeekUndo()), Is.EqualTo(new[] { "UpdatePropertyValue Children.Objects.Source" }));
+            if (remove)
+            {
+                Assert.That(applied, Is.Null);
+            }
+            else
+            {
+                Assert.That(applied, Is.Not.SameAs(fixture.File));
+                Assert.That(applied!.Uri.LocalPath, Is.EqualTo(expectedPath));
+            }
+
+            Assert.That(held.ValueChanges, Is.EqualTo(1));
+            Assert.That(held.ExpressionChanges, Is.Zero);
+            held.AssertExpressionsKept();
+            held.AssertGroupsKept();
+        });
+
+        Assert.That(session.History.Undo(), Is.True);
+        Assert.That(fixture.Holder.Source.Value, Is.SameAs(fixture.File));
+        Assert.That(session.History.Redo(), Is.True);
+        Assert.That(fixture.Holder.Source.Value, Is.SameAs(applied));
+    }
+
+    // A document that changes several of the three at once records each of them once, and nothing else.
+    [Test]
+    public void Several_changes_are_recorded_once_each()
+    {
+        Fixture fixture = CreateFixture();
+        using var session = new AgentToolkitTestSession(fixture.Scene);
+        string[] written = [.. session.Documents.Read(fixture.Scene)["Groups"]!.AsArray().Select(node => node!.GetValue<string>())];
+        JsonObject groups = GroupsPatch(written[0], written[1], GroupText(fixture.Unrelated, fixture.Character));
+        JsonObject widthPatch = ObjectPatch(fixture.Plain[0], fixture.Rects[0], new JsonObject
+        {
+            ["Expressions"] = new JsonObject
+            {
+                [nameof(RectShape.Width)] = ReferenceNode(fixture.Rects[2], nameof(RectShape.Width))
+            }
+        });
+        JsonObject sourcePatch = ObjectPatch(
+            fixture.Character, fixture.Holder, new JsonObject { [nameof(CharacterHolder.Source)] = "other.psd" });
+        JsonObject colorPatch = AccentColorPatch(fixture.Unrelated, Colors.Coral);
+        var patch = new JsonObject
+        {
+            ["Groups"] = groups["Groups"]!.DeepClone(),
+            ["Elements"] = new JsonArray(
+                widthPatch["Elements"]![0]!.DeepClone(),
+                sourcePatch["Elements"]![0]!.DeepClone(),
+                colorPatch["Elements"]![0]!.DeepClone())
+        };
+
+        ToolResult<ApplyEditResponse> result = session.CreateEditTools().ApplyEdit(patch: patch, schemaVersion: SchemaVersion.Current);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.True, result.Error?.Message);
+            Assert.That(
+                DescribeOperations(session.History.PeekUndo()),
+                Is.EquivalentTo(new[]
+                {
+                    "UpdatePropertyValue Children.Objects.Width.Expression",
+                    "UpdatePropertyValue Children.Objects.Source",
+                    "UpdatePropertyValue Children.AccentColor",
+                    "InsertCollectionRange Groups",
+                }));
+            Assert.That(fixture.Scene.Groups, Has.Count.EqualTo(3));
+            Assert.That(fixture.Scene.Groups[0], Is.SameAs(fixture.Groups[0]));
+            Assert.That(fixture.Scene.Groups[1], Is.SameAs(fixture.Groups[1]));
+        });
+    }
+
+    // An autosave writes the file of each object that a recorded operation touched, with the files above it.
+    [Test]
+    public void The_files_an_autosave_of_the_edit_writes_are_the_edited_elements_and_the_scene()
+    {
+        Fixture fixture = CreateFixture();
+        using var session = new AgentToolkitTestSession(fixture.Scene);
+
+        ToolResult<ApplyEditResponse> result = session.CreateEditTools().ApplyEdit(
+            patch: AccentColorPatch(fixture.Unrelated, Colors.Coral),
+            schemaVersion: SchemaVersion.Current);
+
+        IReadOnlyList<string> files = AutoSaveService.FilesToWrite(session.History.PeekUndo()!.Operations);
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.True, result.Error?.Message);
+            Assert.That(
+                files,
+                Is.EquivalentTo(new[] { fixture.Unrelated.Uri!.LocalPath, fixture.Scene.Uri!.LocalPath }));
+        });
+    }
+
+    // The editor's save writes the elements that the recorded operations touched since the last one.
+    [Test]
+    public void The_elements_a_save_of_the_editor_writes_are_the_edited_ones()
+    {
+        Fixture fixture = CreateFixture();
+        using var session = new AgentToolkitTestSession(fixture.Scene);
+        var unsaved = new EditedElements(fixture.Scene);
+        unsaved.Clear();
+
+        ToolResult<ApplyEditResponse> result = session.CreateEditTools().ApplyEdit(
+            patch: AccentColorPatch(fixture.Unrelated, Colors.Coral),
+            schemaVersion: SchemaVersion.Current);
+        foreach (ChangeOperation operation in session.History.PeekUndo()!.Operations)
+        {
+            unsaved.Add(operation);
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.True, result.Error?.Message);
+            Assert.That(unsaved.All, Is.False);
+            Assert.That(fixture.Elements.Where(unsaved.Contains), Is.EquivalentTo(new[] { fixture.Unrelated }));
+        });
+    }
+
+    // The issue as it showed: the files of the characters were written by an older Beutl, and the autosave of an edit
+    // elsewhere brought them up to the current format.
+    [Test]
+    public void The_autosave_of_the_edit_leaves_the_files_of_the_elements_nobody_edited_as_they_are()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        FileEditingSession session = TestWorkspace.CreateFileSession(source, new ProjectCreateOptions(
+            Path.Combine(root, "demo.bep"), 640, 360, new Rational(30), TimeSpan.FromSeconds(20)));
+        Fixture fixture = CreateFixture(session.Scene);
+        session.Save(skipConflictCheck: true);
+
+        // An older format: a member of the current one is not there, and the version that is needed is lower.
+        var olderFiles = new Dictionary<string, byte[]>();
+        foreach (Element element in fixture.Elements.Where(element => element != fixture.Unrelated))
+        {
+            string path = element.Uri!.LocalPath;
+            JsonObject json = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+            json.Remove("IsVisibleInOutput");
+            json["minAppVersion"] = "2.0.0-preview.1";
+            File.WriteAllText(path, json.ToJsonString());
+            olderFiles[path] = File.ReadAllBytes(path);
+        }
+
+        var manager = new AgentSessionManager();
+        manager.UseSource(source);
+        ToolResult<ApplyEditResponse> result = new EditTools(manager).ApplyEdit(
+            patch: AccentColorPatch(fixture.Unrelated, Colors.Coral),
+            schemaVersion: SchemaVersion.Current);
+        using var autoSave = new AutoSaveService();
+        autoSave.AutoSave(session.History.PeekUndo()!.Operations);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.True, result.Error?.Message);
+            foreach ((string path, byte[] bytes) in olderFiles)
+            {
+                Assert.That(File.ReadAllBytes(path), Is.EqualTo(bytes), $"{Path.GetFileName(path)} was written.");
+            }
+
+            Assert.That(
+                JsonNode.Parse(File.ReadAllText(fixture.Unrelated.Uri!.LocalPath))![nameof(Element.AccentColor)]!.GetValue<string>(),
+                Is.EqualTo("Coral"));
+        });
+    }
+
+    // A file session saves the whole project, and an element file is written when its bytes differ from what the element
+    // saves as. The edit leaves the others saving as they were, so only the edited element's file is written.
+    [Test]
+    public void The_project_save_after_the_edit_writes_only_the_edited_elements_file()
+    {
+        string root = TestWorkspace.CreateDirectory();
+        using var source = new FileSessionSource(TestFonts.Manager);
+        FileEditingSession session = TestWorkspace.CreateFileSession(source, new ProjectCreateOptions(
+            Path.Combine(root, "demo.bep"), 640, 360, new Rational(30), TimeSpan.FromSeconds(20)));
+        Fixture fixture = CreateFixture(session.Scene);
+        session.Save(skipConflictCheck: true);
+        string[] files = [.. fixture.Elements.Select(element => element.Uri!.LocalPath).Append(fixture.Scene.Uri!.LocalPath)];
+        var before = files.ToDictionary(file => file, file => (Bytes: File.ReadAllBytes(file), Stamp: File.GetLastWriteTimeUtc(file)));
+
+        var manager = new AgentSessionManager();
+        manager.UseSource(source);
+        ToolResult<ApplyEditResponse> result = new EditTools(manager).ApplyEdit(
+            patch: AccentColorPatch(fixture.Unrelated, Colors.Coral),
+            schemaVersion: SchemaVersion.Current);
+        ToolResult<SaveProjectResponse> saved = TestSessions.CreateSessionTools(source, manager).SaveProject();
+
+        string unrelated = fixture.Unrelated.Uri!.LocalPath;
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.True, result.Error?.Message);
+            Assert.That(saved.IsSuccess, Is.True, saved.Error?.Message);
+            Assert.That(File.ReadAllBytes(unrelated), Is.Not.EqualTo(before[unrelated].Bytes));
+            foreach ((string file, (byte[] bytes, DateTime stamp)) in before.Where(pair => pair.Key != unrelated))
+            {
+                Assert.That(File.ReadAllBytes(file), Is.EqualTo(bytes), $"{Path.GetFileName(file)} changed.");
+                Assert.That(File.GetLastWriteTimeUtc(file), Is.EqualTo(stamp), $"{Path.GetFileName(file)} was written.");
+            }
+        });
+    }
+}

@@ -317,3 +317,323 @@ public sealed class ApplyEditResponseSizeTests
             Assert.That(renames["changeCount"]!.GetValue<int>(), Is.EqualTo(15));
             Assert.That(renames.Select(pair => pair.Key), Is.EquivalentTo(s_fullMembers));
             Assert.That(renamesLength, Is.LessThan(EditTools.SummaryThresholdCharacters));
+            Assert.That(insert["changeCount"]!.GetValue<int>(), Is.EqualTo(1));
+            Assert.That(insert.Select(pair => pair.Key), Is.EquivalentTo(s_summaryMembers));
+        });
+    }
+
+    [Test]
+    public void A_summary_lists_each_distinct_warning_once()
+    {
+        Scene scene = TestWorkspace.CreateScene();
+        using var session = new AgentToolkitTestSession(scene);
+        JsonObject patch = InsertPatch(10);
+        foreach (JsonNode? element in patch["Elements"]!.AsArray())
+        {
+            element!["Objects"]![1]!["FontFamily"] = "No Such Family 5778";
+        }
+
+        (JsonObject response, _) = Read(session.CreateEditTools().ApplyEdit(patch: patch, schemaVersion: SchemaVersion.Current));
+
+        JsonArray warnings = response["warnings"]!.AsArray();
+        Assert.Multiple(() =>
+        {
+            Assert.That(response["validationStatuses"]!["Warning"]!.GetValue<int>(), Is.EqualTo(10));
+            Assert.That(warnings, Has.Count.EqualTo(1));
+            Assert.That(warnings[0]!["status"]!.GetValue<string>(), Is.EqualTo("Warning"));
+            Assert.That(warnings[0]!["message"]!.GetValue<string>(), Does.Contain("No Such Family 5778"));
+            Assert.That(warnings[0]!["hint"]!.GetValue<string>(), Does.Contain("list_fonts"));
+        });
+    }
+
+    // Twelve families that are not installed are twelve distinct warnings; the summary lists ten and says there are more.
+    [Test]
+    public void A_summary_of_more_distinct_warnings_than_it_lists_says_so()
+    {
+        Scene scene = TestWorkspace.CreateScene();
+        using var session = new AgentToolkitTestSession(scene);
+        JsonObject patch = InsertPatch(12);
+        int family = 0;
+        foreach (JsonNode? element in patch["Elements"]!.AsArray())
+        {
+            element!["Objects"]![1]!["FontFamily"] = $"No Such Family 5778-{family++}";
+        }
+
+        (JsonObject response, _) = Read(session.CreateEditTools().ApplyEdit(patch: patch, schemaVersion: SchemaVersion.Current));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(response["validationStatuses"]!["Warning"]!.GetValue<int>(), Is.EqualTo(12));
+            Assert.That(response["warnings"]!.AsArray(), Has.Count.EqualTo(10));
+            Assert.That(response["hint"]!.GetValue<string>(), Does.Contain("first 10 of the 12 distinct warnings"));
+        });
+    }
+
+    [Test]
+    public void A_summary_lists_a_coerced_value_once_with_the_value_it_became()
+    {
+        Scene scene = TestWorkspace.CreateScene();
+        using var session = new AgentToolkitTestSession(scene);
+        JsonObject patch = InsertPatch(10);
+        foreach (JsonNode? element in patch["Elements"]!.AsArray())
+        {
+            element!["Objects"]![1]!["Opacity"] = 250;
+        }
+
+        (JsonObject response, _) = Read(session.CreateEditTools().ApplyEdit(patch: patch, schemaVersion: SchemaVersion.Current));
+
+        JsonArray warnings = response["warnings"]!.AsArray();
+        Assert.Multiple(() =>
+        {
+            Assert.That(response["validationStatuses"]!["Coerced"]!.GetValue<int>(), Is.EqualTo(10));
+            Assert.That(warnings, Has.Count.EqualTo(1));
+            Assert.That(warnings[0]!["status"]!.GetValue<string>(), Is.EqualTo("Coerced"));
+            Assert.That(warnings[0]!["originalValue"]!.GetValue<int>(), Is.EqualTo(250));
+            Assert.That(warnings[0]!["coercedValue"]!.GetValue<int>(), Is.EqualTo(100));
+        });
+    }
+
+    [Test]
+    public void A_summary_of_more_inserts_than_it_lists_says_so()
+    {
+        Scene scene = TestWorkspace.CreateScene();
+        using var session = new AgentToolkitTestSession(scene);
+
+        (JsonObject response, int length) = Read(session.CreateEditTools().ApplyEdit(
+            patch: InsertPatch(120), schemaVersion: SchemaVersion.Current));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(scene.Children, Has.Count.EqualTo(120));
+            Assert.That(response["changeCount"]!.GetValue<int>(), Is.EqualTo(120));
+            Assert.That(response["createdIds"]!.AsArray(), Has.Count.EqualTo(100));
+            Assert.That(response["createdIdCount"]!.GetValue<int>(), Is.EqualTo(120 * 9));
+            Assert.That(response["hint"]!.GetValue<string>(), Does.Contain("first 100 of the 120 entities"));
+            Assert.That(length, Is.LessThan(25_000), $"{length} characters");
+        });
+    }
+
+    [Test]
+    public void A_summary_of_inserted_objects_lists_the_objects()
+    {
+        Scene scene = TestWorkspace.CreateScene();
+        Element element = TestWorkspace.AddElement(scene, MediaTime.Zero, MediaTime.FromSeconds(2));
+        using var session = new AgentToolkitTestSession(scene);
+        JsonObject text = InsertPatch(1)["Elements"]![0]!["Objects"]![1]!.AsObject();
+        var objects = new JsonArray();
+        for (int i = 0; i < 10; i++)
+        {
+            var copy = (JsonObject)text.DeepClone();
+            copy["Name"] = $"Line {i}";
+            copy["Text"] = new string('x', 2_000);
+            objects.Add(copy);
+        }
+
+        (JsonObject response, _) = Read(session.CreateEditTools().ApplyEdit(
+            patch: new JsonObject
+            {
+                ["Elements"] = new JsonArray(new JsonObject
+                {
+                    ["Id"] = element.Id.Value.ToString(),
+                    ["Objects"] = objects,
+                })
+            },
+            schemaVersion: SchemaVersion.Current));
+
+        JsonArray createdIds = response["createdIds"]!.AsArray();
+        Assert.Multiple(() =>
+        {
+            Assert.That(response.Select(pair => pair.Key), Is.EquivalentTo(s_summaryMembers));
+            Assert.That(element.Objects, Has.Count.EqualTo(10));
+            Assert.That(createdIds.Select(item => item!["name"]!.GetValue<string>()),
+                Is.EqualTo(Enumerable.Range(0, 10).Select(index => $"Line {index}")));
+            Assert.That(createdIds.Select(item => item!["path"]!.GetValue<string>()),
+                Has.All.Contain($"$/Elements[Id={element.Id.Value}]/Objects[Id="));
+            // Each line's brush is created too, and only counted.
+            Assert.That(response["createdIdCount"]!.GetValue<int>(), Is.EqualTo(20));
+        });
+    }
+
+    [Test]
+    public void A_large_edit_that_is_rejected_keeps_its_error()
+    {
+        Scene scene = TestWorkspace.CreateScene();
+        using var session = new AgentToolkitTestSession(scene);
+        JsonObject patch = InsertPatch(10);
+        patch["Elements"]![3]!["Start"] = "-00:00:01";
+
+        ToolResult<ApplyEditResponse> result = session.CreateEditTools().ApplyEdit(patch: patch, schemaVersion: SchemaVersion.Current);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.False);
+            Assert.That(result.Error?.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(result.Error?.Message, Does.Contain("Start"));
+            Assert.That(scene.Children, Is.Empty);
+        });
+    }
+
+    // Over MCP, quiet is a nullable boolean that a client may leave out, send as null or set either way.
+    [Test]
+    public async Task A_client_gets_the_summary_unless_it_sets_quiet()
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        await using InProcessAgentToolkitServer server =
+            await InProcessAgentToolkitServer.StartAsync(TestWorkspace.CreateDirectory());
+        McpClient client = server.Client;
+        CallToolResult create = await client.CallToolAsync("create_project", new Dictionary<string, object?>
+        {
+            ["path"] = Path.Combine(workspace, "summary.bep"),
+            ["width"] = 320,
+            ["height"] = 180,
+            ["frameRate"] = 30,
+            ["duration"] = "00:00:30",
+        });
+        Assert.That(create.IsError, Is.Not.True);
+
+        McpClientTool applyEdit = (await client.ListToolsAsync()).Single(tool => tool.Name == "apply_edit");
+        JsonElement schema = applyEdit.JsonSchema;
+        string[] required = schema.TryGetProperty("required", out JsonElement requiredNames)
+            ? [.. requiredNames.EnumerateArray().Select(name => name.GetString()!)]
+            : [];
+
+        // Four edits that insert ten elements each, one for every way a client may pass quiet.
+        var results = new Dictionary<string, JsonObject>();
+        int first = 0;
+        foreach ((string label, Dictionary<string, object?> extra) in new (string, Dictionary<string, object?>)[]
+                 {
+                     ("omitted", []),
+                     ("null", new() { ["quiet"] = null }),
+                     ("false", new() { ["quiet"] = false }),
+                     ("true", new() { ["quiet"] = true }),
+                 })
+        {
+            var arguments = new Dictionary<string, object?>
+            {
+                ["schemaVersion"] = SchemaVersion.Current,
+                ["patch"] = InsertPatch(10, first),
+            };
+            first += 10;
+            foreach (KeyValuePair<string, object?> pair in extra)
+            {
+                arguments[pair.Key] = pair.Value;
+            }
+
+            CallToolResult result = await client.CallToolAsync("apply_edit", arguments);
+            Assert.That(result.IsError, Is.Not.True, label);
+            results[label] = JsonNode.Parse(result.Content.OfType<TextContentBlock>().Single().Text)!["value"]!.AsObject();
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(schema.GetProperty("properties").TryGetProperty("quiet", out _), Is.True);
+            Assert.That(required, Does.Not.Contain("quiet"));
+            Assert.That(results["omitted"].Select(pair => pair.Key), Is.EquivalentTo(s_summaryMembers));
+            Assert.That(results["null"].Select(pair => pair.Key), Is.EquivalentTo(s_summaryMembers));
+            Assert.That(results["false"].Select(pair => pair.Key), Is.EquivalentTo(s_fullMembers));
+            Assert.That(results["true"].Select(pair => pair.Key), Is.EquivalentTo(s_quietMembers));
+        });
+    }
+
+    [Test]
+    public void The_description_states_the_limits_of_the_summary()
+    {
+        string description = typeof(EditTools).GetMethod(nameof(EditTools.ApplyEdit))!
+            .GetCustomAttribute<DescriptionAttribute>()!.Description;
+        string quietDescription = typeof(EditTools).GetMethod(nameof(EditTools.ApplyEdit))!.GetParameters()
+            .Single(parameter => parameter.Name == "quiet").GetCustomAttribute<DescriptionAttribute>()!.Description;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(EditTools.SummaryThresholdText,
+                Is.EqualTo(EditTools.SummaryThresholdCharacters.ToString("N0", CultureInfo.InvariantCulture)));
+            Assert.That(description, Does.Contain($"past {EditTools.SummaryThresholdText} characters"));
+            Assert.That(description, Does.Contain($"the first {EditTools.SummaryChangeLimitText} changes"));
+            Assert.That(description, Does.Contain("quiet:false"));
+            Assert.That(quietDescription, Does.Contain($"under {EditTools.SummaryThresholdText} characters"));
+        });
+    }
+
+    [Test]
+    public void The_description_states_the_matching_rule_and_the_kept_ids()
+    {
+        string description = typeof(EditTools).GetMethod(nameof(EditTools.ApplyEdit))!
+            .GetCustomAttribute<DescriptionAttribute>()!.Description;
+        string desiredDescription = typeof(EditTools).GetMethod(nameof(EditTools.ApplyEdit))!.GetParameters()
+            .Single(parameter => parameter.Name == "desired").GetCustomAttribute<DescriptionAttribute>()!.Description;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(description, Does.Contain("omits Id").And.Contain("same $type and the same Name").And.Contain("in order"));
+            Assert.That(description, Does.Contain("keptIds").And.Contain("keptIdCount"));
+            Assert.That(desiredDescription, Does.Contain("omits Id").And.Contain("same $type and Name"));
+        });
+    }
+
+    // The response as the client receives it: the members of the tool's value, and its length in characters.
+    private static (JsonObject Response, int Length) Read(ToolResult<ApplyEditResponse> result)
+    {
+        Assert.That(result.IsSuccess, Is.True, result.Error?.Message);
+        string json = JsonSerializer.Serialize(result, ToolResultExtensions.ToolSerializerOptions);
+        return (JsonNode.Parse(json)!["value"]!.AsObject(), json.Length);
+    }
+
+    // A patch that inserts elements as an agent writes them: a card of a background and two lines of text.
+    private static JsonObject InsertPatch(int count, int first = 0)
+        => new() { ["Elements"] = new JsonArray(Enumerable.Range(first, count).Select(index => (JsonNode)CreateElementJson(index)).ToArray()) };
+
+    private static JsonObject CreateElementJson(int index)
+    {
+        string brush = IdentityHelper.WriteDiscriminator(typeof(Beutl.Media.SolidColorBrush));
+        string group = IdentityHelper.WriteDiscriminator(typeof(Beutl.Graphics.Transformation.TransformGroup));
+        string translate = IdentityHelper.WriteDiscriminator(typeof(Beutl.Graphics.Transformation.TranslateTransform));
+        string text = IdentityHelper.WriteDiscriminator(typeof(TextBlock));
+        JsonObject Brush(string color) => new() { ["$type"] = brush, ["Color"] = color };
+
+        return new JsonObject
+        {
+            ["$type"] = IdentityHelper.WriteDiscriminator(typeof(Element)),
+            ["Name"] = $"Shot {index:00} card",
+            ["Start"] = TimeSpan.FromSeconds(index * 2).ToString("c"),
+            ["Length"] = TimeSpan.FromSeconds(2).ToString("c"),
+            ["ZIndex"] = index % 6,
+            ["Objects"] = new JsonArray(
+                new JsonObject
+                {
+                    ["$type"] = IdentityHelper.WriteDiscriminator(typeof(RectShape)),
+                    ["Name"] = $"Shot {index:00} background",
+                    ["Width"] = 1280,
+                    ["Height"] = 320,
+                    ["Fill"] = Brush("#e6101820"),
+                    ["Transform"] = new JsonObject
+                    {
+                        ["$type"] = group,
+                        ["Children"] = new JsonArray(new JsonObject { ["$type"] = translate, ["X"] = 0, ["Y"] = 120 }),
+                    },
+                },
+                new JsonObject
+                {
+                    ["$type"] = text,
+                    ["Name"] = $"Shot {index:00} title",
+                    ["Text"] = $"Title of shot {index}",
+                    ["Size"] = 72,
+                    ["Fill"] = Brush("#fff5f5f5"),
+                    ["Animations"] = new JsonObject
+                    {
+                        ["Opacity"] = new JsonObject
+                        {
+                            ["$kf"] = new JsonArray(new JsonArray(0, 0), new JsonArray(0.4, 100, "CubicEaseOut")),
+                        },
+                    },
+                },
+                new JsonObject
+                {
+                    ["$type"] = text,
+                    ["Name"] = $"Shot {index:00} caption",
+                    ["Text"] = $"Caption of shot {index}",
+                    ["Size"] = 36,
+                    ["Fill"] = Brush("#ffb0b8c0"),
+                }),
+        };
+    }
+}
