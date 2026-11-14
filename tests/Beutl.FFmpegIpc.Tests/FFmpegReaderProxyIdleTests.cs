@@ -608,3 +608,614 @@ public class FFmpegReaderProxyIdleTests
             CloseWarningDelay = TimeSpan.FromMilliseconds(50),
         };
 
+        _worker.ReleaseCloses.Reset();
+        Task<byte>? read = null;
+        try
+        {
+            Assert.That(TrySuspend(reader), Is.True);
+            read = Task.Run(() => ReadFirstByte(reader, 0));
+
+            // Well past the warning delay, the read is still waiting rather than giving up.
+            Thread.Sleep(300);
+            Assert.Multiple(() =>
+            {
+                Assert.That(read.IsCompleted, Is.False);
+                Assert.That(reopenCount, Is.Zero);
+            });
+        }
+        finally
+        {
+            _worker.ReleaseCloses.Set();
+        }
+
+        Assert.That(read!.Wait(TimeSpan.FromSeconds(5)), Is.True);
+        Assert.Multiple(() =>
+        {
+            Assert.That(read.Result, Is.EqualTo(FakeWorker.PixelValue(reader.ReaderId, 0)));
+            Assert.That(reopenCount, Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public void Resume_WaitsUntilTheWorkerClosedTheSuspendedReader()
+    {
+        bool? closedWhenReopened = null;
+        int suspendedId = 0;
+        using var reader = CreateVideoProxy(() =>
+        {
+            closedWhenReopened = _worker.IsClosed(suspendedId);
+            return (_worker.Connection, _worker.OpenVideo());
+        });
+        suspendedId = reader.ReaderId;
+
+        _worker.ReleaseCloses.Reset();
+        Task<byte>? read = null;
+        try
+        {
+            Assert.That(TrySuspend(reader), Is.True);
+            Assert.That(_worker.CloseReceived.Wait(TimeSpan.FromSeconds(5)), Is.True);
+
+            read = Task.Run(() => ReadFirstByte(reader, 0));
+            Thread.Sleep(100);
+            Assert.Multiple(() =>
+            {
+                Assert.That(read.IsCompleted, Is.False, "the read must wait for the close");
+                Assert.That(closedWhenReopened, Is.Null, "nothing may be reopened before the close completes");
+            });
+        }
+        finally
+        {
+            _worker.ReleaseCloses.Set();
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(read!.Wait(TimeSpan.FromSeconds(5)), Is.True);
+            Assert.That(closedWhenReopened, Is.True);
+        });
+    }
+
+    // After the shared worker exits (a crash, or running out of memory), the host starts a new one on the next
+    // open. Readers opened on the old worker must move to the new one instead of failing every read.
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ReadVideo_ReopensOnTheNewWorker_AfterTheWorkerExits(bool hostDisposedTheConnection)
+    {
+        using var restartedWorker = new FakeWorker(firstReaderId: 9);
+        int reopenCount = 0;
+        using var reader = CreateVideoProxy(() =>
+        {
+            reopenCount++;
+            return (restartedWorker.Connection, restartedWorker.OpenVideo());
+        });
+        ReadFirstByte(reader, 0);
+
+        // Starting the new worker disposes the connection to the old one.
+        if (hostDisposedTheConnection)
+            _worker.Connection.Dispose();
+        _worker.Exit();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ReadFirstByte(reader, 1), Is.EqualTo(FakeWorker.PixelValue(9, 1)));
+            Assert.That(reader.ReaderId, Is.EqualTo(9));
+            Assert.That(reader.IsSuspended, Is.False);
+            Assert.That(_tracker.TrackedCount, Is.EqualTo(1), "the reopened reader is tracked again");
+        });
+        Assert.Multiple(() =>
+        {
+            Assert.That(ReadFirstByte(reader, 2), Is.EqualTo(FakeWorker.PixelValue(9, 2)));
+            Assert.That(reopenCount, Is.EqualTo(1), "later reads stay on the new worker");
+        });
+    }
+
+    [Test]
+    public void ReadAudio_ReopensOnTheNewWorker_AfterTheWorkerExits()
+    {
+        using var restartedWorker = new FakeWorker(firstReaderId: 9);
+        OpenFileResponse response = _worker.OpenAudio(sampleRate: 8000);
+        using var reader = new FFmpegReaderProxy(
+            _worker.Connection, response.ReaderId, response,
+            () => (restartedWorker.Connection, restartedWorker.OpenAudio(sampleRate: 8000)), _tracker);
+        Assert.That(ReadSamples(reader, 100), Is.EqualTo(100));
+
+        _worker.Exit();
+
+        Assert.Multiple(() =>
+        {
+            // Longer than one second, so the proxy splits the request into chunks.
+            Assert.That(ReadSamples(reader, 9000), Is.EqualTo(9000));
+            Assert.That(reader.ReaderId, Is.EqualTo(9));
+        });
+    }
+
+    // A worker that stops answering would block the reading thread, often the render thread, for good. It is
+    // treated like one that exited, and the worker still closes the old reader once its read finishes.
+    [Test]
+    public void ReadVideo_ReopensTheReader_WhenTheWorkerStopsAnswering()
+    {
+        using var restartedWorker = new FakeWorker(firstReaderId: 9);
+        OpenFileResponse response = _worker.OpenVideo();
+        // Well under the 10 seconds the fake holds a read, and long enough for the retry on a slow CI runner.
+        using var reader = new FFmpegReaderProxy(
+            _worker.Connection, response.ReaderId, response,
+            () => (restartedWorker.Connection, restartedWorker.OpenVideo()), _tracker)
+        {
+            RequestTimeout = TimeSpan.FromSeconds(3),
+        };
+        int stuckId = reader.ReaderId;
+
+        _worker.ReleaseReads.Reset();
+        try
+        {
+            // Without the time limit the read waits for the stuck worker, which answers with reader 1's frame.
+            Assert.That(ReadFirstByte(reader, 1), Is.EqualTo(FakeWorker.PixelValue(9, 1)));
+        }
+        finally
+        {
+            _worker.ReleaseReads.Set();
+        }
+
+        _worker.WaitForClose(stuckId);
+    }
+
+    // The reopened reader can lose its worker too. The read then fails, as a read on a lost worker always did, but
+    // the reader stays suspended, so the next read reopens it again.
+    [Test]
+    public void ReadVideo_ReopensOncePerRead_AndTheNextReadReopensAgain()
+    {
+        using var crashingWorker = new FakeWorker(firstReaderId: 5);
+        using var restartedWorker = new FakeWorker(firstReaderId: 9);
+        int reopenCount = 0;
+        using var reader = CreateVideoProxy(() =>
+        {
+            if (++reopenCount > 1)
+                return (restartedWorker.Connection, restartedWorker.OpenVideo());
+
+            OpenFileResponse opened = crashingWorker.OpenVideo();
+            crashingWorker.Exit();
+            return (crashingWorker.Connection, opened);
+        });
+        _worker.Exit();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(() => reader.ReadVideo(0, out _), Throws.InstanceOf<IOException>());
+            Assert.That(reader.IsSuspended, Is.True);
+            Assert.That(reopenCount, Is.EqualTo(1));
+        });
+        Assert.Multiple(() =>
+        {
+            Assert.That(ReadFirstByte(reader, 1), Is.EqualTo(FakeWorker.PixelValue(9, 1)));
+            Assert.That(reopenCount, Is.EqualTo(2));
+        });
+    }
+
+    // While no worker can be started, a reader that lost its worker returns no media, like a suspended reader
+    // that fails to reopen, and the next read tries again.
+    [Test]
+    public void ReadVideo_ReturnsFalse_WhileTheReaderCannotBeReopened_AndRecoversLater()
+    {
+        using var restartedWorker = new FakeWorker(firstReaderId: 9);
+        int attempts = 0;
+        using var reader = CreateVideoProxy(() =>
+        {
+            if (++attempts == 1)
+                throw new InvalidOperationException("FFmpeg worker startup failed recently; retry after the cooldown.");
+            return (restartedWorker.Connection, restartedWorker.OpenVideo());
+        });
+        _worker.Exit();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(reader.ReadVideo(0, out var image), Is.False);
+            Assert.That(image, Is.Null);
+            Assert.That(reader.IsSuspended, Is.True);
+        });
+        Assert.Multiple(() =>
+        {
+            Assert.That(ReadFirstByte(reader, 1), Is.EqualTo(FakeWorker.PixelValue(9, 1)));
+            Assert.That(attempts, Is.EqualTo(2));
+        });
+    }
+
+    // A close waits at most RequestTimeout, but it must still reach a worker that stopped reading its pipe for longer
+    // than that, as when queued requests fill the pipe; a dropped close would leave the reader's decoder in the worker
+    // until it exits.
+    [Test]
+    public void Close_ReachesTheWorker_AfterWaitingToBeWrittenPastTheTimeLimit()
+    {
+        using FFmpegReaderProxy blocker = CreateVideoProxy();
+        OpenFileResponse response = _worker.OpenVideo();
+        var reader = new FFmpegReaderProxy(_worker.Connection, response.ReaderId, response)
+        {
+            RequestTimeout = TimeSpan.FromMilliseconds(200),
+        };
+
+        _worker.ReleaseReads.Reset();
+        Task<byte>? read = null;
+        Task? largeWrite = null;
+        try
+        {
+            // While the fake holds this read, it neither answers nor reads its pipe.
+            read = Task.Run(() => ReadFirstByte(blocker, 0));
+            Assert.That(_worker.ReadVideoReceived.Wait(TimeSpan.FromSeconds(60)), Is.True);
+
+            // Larger than any pipe buffer, so this write holds the connection's write lock until the fake reads again,
+            // and the close queues behind it for well over its time limit.
+            largeWrite = _worker.Connection.SendAsync(IpcMessage.Create(
+                _worker.Connection.NextId(), MessageType.QueryCodecs,
+                new OpenFileRequest { FilePath = new string('x', 16 << 20) })).AsTask();
+            reader.Dispose();
+            Thread.Sleep(TimeSpan.FromSeconds(1));
+        }
+        finally
+        {
+            _worker.ReleaseReads.Set();
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(read!.Wait(TimeSpan.FromSeconds(60)), Is.True);
+            Assert.That(largeWrite!.Wait(TimeSpan.FromSeconds(60)), Is.True);
+        });
+        _worker.WaitForClose(response.ReaderId);
+    }
+
+    // Reopening a reader opens it on the worker as well, so an open must not wait for good either. A reader the
+    // worker opens after the time limit is closed instead of staying in the worker.
+    [Test]
+    public void DecoderInfo_Open_GivesUpOnAWorkerThatDoesNotAnswer_AndClosesTheLateReader()
+    {
+        var decoderInfo = new FFmpegDecoderInfo(
+            new FFmpegDecodingSettings(), _ => _worker.Connection, _tracker, TimeSpan.FromSeconds(3));
+        _worker.ReleaseOpens.Reset();
+        try
+        {
+            Assert.That(decoderInfo.Open("clip.mp4", new MediaOptions(MediaMode.Video)), Is.Null);
+        }
+        finally
+        {
+            _worker.ReleaseOpens.Set();
+        }
+
+        // The first reader the worker opens gets ID 1.
+        _worker.WaitForClose(1);
+    }
+
+    // DecoderRegistry tries the next decoder only when this one returns null.
+    [Test]
+    public void DecoderInfo_Open_ReturnsNull_AndClosesTheReader_WhenTheFileHasNoneOfTheRequestedStreams()
+    {
+        var decoderInfo = new FFmpegDecoderInfo(new FFmpegDecodingSettings(), _ => _worker.Connection, _tracker);
+
+        Assert.That(decoderInfo.Open("clip.mp4", new MediaOptions(MediaMode.Audio)), Is.Null);
+        _worker.WaitForClose(1);
+    }
+
+    private static bool TrySuspend(FFmpegReaderProxy reader)
+    {
+        var suspendable = (IIdleSuspendableReader)reader;
+        return suspendable.TrySuspend(suspendable.LastAccessTicks);
+    }
+
+    private static int ReadSamples(FFmpegReaderProxy reader, int length)
+    {
+        Assert.That(reader.ReadAudio(0, length, out var sound), Is.True);
+        using (sound)
+            return sound!.SampleCount;
+    }
+
+    private FFmpegReaderProxy CreateVideoProxy(
+        Func<(IpcConnection Connection, OpenFileResponse Response)>? reopen = null)
+    {
+        OpenFileResponse response = _worker.OpenVideo();
+        return new FFmpegReaderProxy(
+            _worker.Connection, response.ReaderId, response,
+            reopen ?? (() => (_worker.Connection, _worker.OpenVideo())), _tracker);
+    }
+
+    private void Suspend(FFmpegReaderProxy reader)
+    {
+        var suspendable = (IIdleSuspendableReader)reader;
+        int readerId = reader.ReaderId;
+        Assert.That(suspendable.TrySuspend(suspendable.LastAccessTicks), Is.True);
+        _worker.WaitForClose(readerId);
+    }
+
+    private static byte ReadFirstByte(FFmpegReaderProxy reader, int frame)
+    {
+        Assert.That(reader.ReadVideo(frame, out var image), Is.True);
+        using (image)
+            return image!.Value.GetPixelSpan()[0];
+    }
+
+    // Answers OpenFile/ReadVideo/ReadAudio/CloseReader like the worker, writing media into shared memory it owns.
+    private sealed class FakeWorker : IDisposable
+    {
+        private const int Width = 4;
+        private const int Height = 4;
+        private const int BytesPerPixel = 4;
+
+        private readonly NamedPipeServerStream _server;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly ConcurrentDictionary<int, SharedMemoryBuffer> _buffers = new();
+        private readonly ConcurrentDictionary<int, bool> _closed = new();
+        private readonly ConcurrentDictionary<int, bool> _recreateVideoBuffer = new();
+        private readonly ConcurrentDictionary<int, (int Width, int Height)> _videoSizes = new();
+        private readonly ConcurrentDictionary<int, OpenFileResponse> _audioStreams = new();
+        private readonly ConcurrentBag<SharedMemoryBuffer> _retiredBuffers = [];
+        private readonly Task _loop;
+        private int _nextReaderId;
+
+        public ConcurrentQueue<OpenFileRequest> OpenRequests { get; } = new();
+
+        // Signalled when a ReadVideo arrives; while ReleaseReads is reset, the worker holds its response.
+        public ManualResetEventSlim ReadVideoReceived { get; } = new(false);
+
+        public ManualResetEventSlim ReleaseReads { get; } = new(true);
+
+        // Signalled when a CloseReader arrives; while ReleaseCloses is reset, the reader stays open.
+        public ManualResetEventSlim CloseReceived { get; } = new(false);
+
+        public ManualResetEventSlim ReleaseCloses { get; } = new(true);
+
+        // While reset, the worker holds its answer to OpenFile.
+        public ManualResetEventSlim ReleaseOpens { get; } = new(true);
+
+        public FakeWorker(int firstReaderId = 1)
+        {
+            _nextReaderId = firstReaderId - 1;
+            (_server, NamedPipeClientStream client) = PipeTestHelpers.ConnectPair("beutl-fake-worker-");
+
+            Connection = new IpcConnection(client);
+            Connection.StartMultiplexedReceive();
+            _loop = Task.Run(RunAsync);
+        }
+
+        public IpcConnection Connection { get; }
+
+        public int AudioEnd { get; set; } = int.MaxValue;
+
+        public Action<ReadAudioResponse>? ChangeAudioResponse { get; set; }
+
+        public static float SampleValue(int channel, int position) => (channel + 1) / 8f + position / 65536f;
+
+        public static byte PixelValue(int readerId, int frame) => (byte)(readerId * 16 + frame);
+
+        public OpenFileResponse OpenVideo(int frameRateNum = 30, int slotCount = 1, int bytesPerPixel = BytesPerPixel)
+        {
+            int id = Interlocked.Increment(ref _nextReaderId);
+            long slotSize = Width * Height * bytesPerPixel + 64;
+            string name = $"beutl-fake-video-{Guid.NewGuid():N}";
+            _buffers[id] = SharedMemoryBuffer.Create(name, slotSize * slotCount);
+            return new OpenFileResponse
+            {
+                ReaderId = id,
+                HasVideo = true,
+                VideoCodecName = "fake",
+                VideoNumFrames = 30,
+                VideoWidth = Width,
+                VideoHeight = Height,
+                FrameRateNum = frameRateNum,
+                FrameRateDen = 1,
+                DurationNum = 1,
+                DurationDen = 1,
+                VideoSharedMemoryName = name,
+                VideoRingBufferSlotCount = slotCount,
+                VideoRingBufferSlotSize = slotSize,
+            };
+        }
+
+        // Like the worker, the answer gives the size of the buffer, unless reportBufferSize is false, as for an older worker.
+        public OpenFileResponse OpenAudio(int sampleRate, int channels = 2, bool positions = true, bool reportBufferSize = true)
+        {
+            int id = Interlocked.Increment(ref _nextReaderId);
+            string name = $"beutl-fake-audio-{Guid.NewGuid():N}";
+            var buffer = _buffers[id] = SharedMemoryBuffer.Create(name, (long)sampleRate * channels * sizeof(float) + 64);
+            return _audioStreams[id] = new OpenFileResponse
+            {
+                ReaderId = id,
+                HasAudio = true,
+                AudioCodecName = "fake",
+                AudioSampleRate = sampleRate,
+                AudioNumChannels = channels,
+                AudioSpeakerMask = positions ? (uint)AudioChannelLayout.GetDefault(channels).Speakers : 0,
+                AudioDurationNum = 10,
+                AudioDurationDen = 1,
+                AudioSharedMemoryName = name,
+                AudioBufferSize = reportBufferSize ? buffer.Capacity : 0,
+            };
+        }
+
+        // Like the worker growing a ring buffer, the next read answers from a new mapping with a new name.
+        public void RecreateVideoBufferOnNextRead(int readerId) => _recreateVideoBuffer[readerId] = true;
+
+        public void ResizeVideoOnNextRead(int readerId, int width, int height)
+        {
+            _videoSizes[readerId] = (width, height);
+            _recreateVideoBuffer[readerId] = true;
+        }
+
+        public bool IsClosed(int readerId) => _closed.ContainsKey(readerId);
+
+        // The name of the buffer the worker currently has for the reader.
+        public string BufferName(int readerId) => _buffers[readerId].Name;
+
+        public long SlotSizeOf(int readerId) => _buffers[readerId].Capacity;
+
+        public void WaitForClose(int readerId)
+        {
+            Assert.That(() => _closed.ContainsKey(readerId), Is.True.After(5000, 10),
+                $"the worker never received CloseReader for reader {readerId}");
+        }
+
+        // Like the worker process exiting: it stops answering, its end of the pipe closes, which faults the host's
+        // connection, and the shared memory it owned goes away.
+        public void Exit()
+        {
+            _cts.Cancel();
+            _server.Dispose();
+            foreach (int readerId in _buffers.Keys)
+            {
+                if (_buffers.TryRemove(readerId, out SharedMemoryBuffer? buffer))
+                    buffer.Dispose();
+            }
+        }
+
+        public void Dispose()
+        {
+            // Proxies close their readers asynchronously; let those CloseReader requests finish before the
+            // pipe goes away instead of failing them mid-flight.
+            SpinWait.SpinUntil(() => _buffers.IsEmpty, TimeSpan.FromSeconds(2));
+            _cts.Cancel();
+            Connection.Dispose();
+            _server.Dispose();
+            try
+            {
+                _loop.Wait(TimeSpan.FromSeconds(5));
+            }
+            catch (AggregateException)
+            {
+            }
+
+            foreach (SharedMemoryBuffer buffer in _buffers.Values.Concat(_retiredBuffers))
+                buffer.Dispose();
+            ReadVideoReceived.Dispose();
+            ReleaseReads.Dispose();
+            CloseReceived.Dispose();
+            ReleaseCloses.Dispose();
+            ReleaseOpens.Dispose();
+        }
+
+        private async Task RunAsync()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                IpcMessage? request;
+                try
+                {
+                    request = await MessageSerializer.ReadMessageAsync(_server, _cts.Token);
+                }
+                catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
+                {
+                    return;
+                }
+
+                if (request == null)
+                    return;
+
+                IpcMessage response = request.Type switch
+                {
+                    MessageType.OpenFile => HandleOpen(request),
+                    MessageType.ReadVideo => HandleReadVideo(request),
+                    MessageType.ReadAudio => HandleReadAudio(request),
+                    MessageType.CloseReader => HandleClose(request),
+                    _ => IpcMessage.CreateError(request.Id, $"Unsupported message: {request.Type}"),
+                };
+
+                try
+                {
+                    await MessageSerializer.WriteMessageAsync(_server, response, _cts.Token);
+                }
+                catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
+                {
+                    return;
+                }
+            }
+        }
+
+        private IpcMessage HandleOpen(IpcMessage request)
+        {
+            var payload = request.GetPayload<OpenFileRequest>()!;
+            OpenRequests.Enqueue(payload);
+            ReleaseOpens.Wait(TimeSpan.FromSeconds(10));
+            // The fake file has only video, so an open without video finds no stream, as the worker answers then.
+            OpenFileResponse response = ((MediaMode)payload.StreamsToLoad).HasFlag(MediaMode.Video)
+                ? OpenVideo()
+                : new OpenFileResponse { ReaderId = Interlocked.Increment(ref _nextReaderId) };
+            return IpcMessage.Create(request.Id, MessageType.OpenFileResult, response);
+        }
+
+        private IpcMessage HandleReadVideo(IpcMessage request)
+        {
+            var payload = request.GetPayload<ReadVideoRequest>()!;
+            ReadVideoReceived.Set();
+            ReleaseReads.Wait(TimeSpan.FromSeconds(10));
+            if (!_buffers.TryGetValue(payload.ReaderId, out SharedMemoryBuffer? buffer))
+                return IpcMessage.CreateError(request.Id, $"Unknown reader ID: {payload.ReaderId}");
+
+            (int width, int height) = _videoSizes.GetValueOrDefault(payload.ReaderId, (Width, Height));
+            int length = width * height * BytesPerPixel;
+            string? newName = null;
+            long? newSlotSize = null;
+            if (_recreateVideoBuffer.TryRemove(payload.ReaderId, out _))
+            {
+                newName = $"beutl-fake-video-{Guid.NewGuid():N}";
+                newSlotSize = Math.Max(buffer.Capacity * 2, length + 64L);
+                _retiredBuffers.Add(buffer);
+                buffer = _buffers[payload.ReaderId] = SharedMemoryBuffer.Create(newName, newSlotSize.Value);
+            }
+
+            byte[] pixels = new byte[length];
+            Array.Fill(pixels, PixelValue(payload.ReaderId, payload.Frame));
+            buffer.Write(pixels);
+
+            return IpcMessage.Create(request.Id, MessageType.ReadVideoResult, new ReadVideoResponse
+            {
+                Success = true,
+                Width = width,
+                Height = height,
+                BytesPerPixel = BytesPerPixel,
+                SlotDataOffset = 0,
+                SharedMemoryName = newName,
+                RingBufferSlotSize = newSlotSize,
+                RingBufferSlotCount = newName != null ? 1 : null,
+            });
+        }
+
+        private IpcMessage HandleReadAudio(IpcMessage request)
+        {
+            var payload = request.GetPayload<ReadAudioRequest>()!;
+            if (!_buffers.TryGetValue(payload.ReaderId, out SharedMemoryBuffer? buffer))
+                return IpcMessage.CreateError(request.Id, $"Unknown reader ID: {payload.ReaderId}");
+
+            // Like the worker, fail a request that does not fit the buffer created at open.
+            OpenFileResponse stream = _audioStreams[payload.ReaderId];
+            int channels = stream.AudioNumChannels;
+            if (buffer.Capacity < (long)payload.Length * channels * sizeof(float) + 64)
+            {
+                return IpcMessage.Create(
+                    request.Id, MessageType.ReadAudioResult, new ReadAudioResponse { Success = false });
+            }
+
+            int samples = Math.Min(payload.Length, Math.Max(0, AudioEnd - payload.Start));
+            float[] interleaved = new float[samples * channels];
+            for (int i = 0; i < samples; i++)
+                for (int channel = 0; channel < channels; channel++)
+                    interleaved[i * channels + channel] = SampleValue(channel, payload.Start + i);
+            buffer.Write(MemoryMarshal.AsBytes(interleaved.AsSpan()));
+            var response = new ReadAudioResponse
+            {
+                Success = true,
+                SampleRate = stream.AudioSampleRate,
+                NumChannels = channels,
+                NumSamples = samples,
+                DataLength = samples * channels * sizeof(float),
+            };
+            ChangeAudioResponse?.Invoke(response);
+            return IpcMessage.Create(request.Id, MessageType.ReadAudioResult, response);
+        }
+
+        private IpcMessage HandleClose(IpcMessage request)
+        {
+            var payload = request.GetPayload<CloseReaderRequest>()!;
+            CloseReceived.Set();
+            ReleaseCloses.Wait(TimeSpan.FromSeconds(10));
+            if (_buffers.TryRemove(payload.ReaderId, out SharedMemoryBuffer? buffer))
+                buffer.Dispose();
+            _closed[payload.ReaderId] = true;
+            return IpcMessage.CreateSimple(request.Id, MessageType.CloseReaderResult);
+        }
+    }
+}

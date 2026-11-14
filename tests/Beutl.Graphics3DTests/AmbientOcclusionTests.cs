@@ -478,3 +478,483 @@ public sealed class AmbientOcclusionTests
             using var radiusAnimated = new DrawableHarness(128, 72);
             radiusAnimated.Scene.AmbientOcclusion.Value = 1f;
             _ = radiusAnimated.Render(MediaTime.Zero);
+            radiusAnimated.Scene.AmbientOcclusionRadius.SetKeyFrameAnimation(
+                LinearAnimation(50f, 1f, MediaTime.FromSeconds(1)));
+            Frame radiusStart = radiusAnimated.Render(MediaTime.Zero);
+            Frame radiusEnd = radiusAnimated.Render(MediaTime.FromSeconds(1));
+            Assert.That(radiusAnimated.LastNodeUpdated, Is.True, "Animating the radius must update the scene node.");
+            Assert.That(radiusEnd.Color, Is.Not.EqualTo(radiusStart.Color),
+                "Animating the radius must redraw the picture.");
+        });
+    }
+
+    private static KeyFrameAnimation<float> LinearAnimation(float from, float to, MediaTime duration)
+    {
+        var animation = new KeyFrameAnimation<float>();
+        animation.KeyFrames.Add(new KeyFrame<float>
+        {
+            KeyTime = { Value = MediaTime.Zero },
+            Value = { Value = from },
+            Easing = { Value = new LinearEasing() },
+        });
+        animation.KeyFrames.Add(new KeyFrame<float>
+        {
+            KeyTime = { Value = duration },
+            Value = { Value = to },
+            Easing = { Value = new LinearEasing() },
+        });
+        return animation;
+    }
+
+    private static ProceduralSkybox SolidSky(Color color)
+        => new()
+        {
+            SkyColor = { Value = color },
+            HorizonColor = { Value = color },
+            GroundColor = { Value = color },
+            SunIntensity = { Value = 0f },
+            ShowBackground = { Value = false },
+            LightsScene = { Value = true },
+        };
+
+    private static PBRMaterial WhiteMaterial()
+        => new()
+        {
+            Albedo = { Value = Colors.White },
+            Roughness = { Value = 0.9f },
+            Metallic = { Value = 0f },
+        };
+
+    private static PerspectiveCamera CreatePerspectiveCamera(Vector3 position, Vector3 target, float fieldOfView)
+        => new()
+        {
+            Position = { Value = position },
+            Target = { Value = target },
+            Up = { Value = -Vector3.UnitY },
+            FieldOfView = { Value = fieldOfView },
+            NearPlane = { Value = 1f },
+            FarPlane = { Value = 5000f },
+        };
+
+    private static OrthographicCamera CreateOrthographicCamera(Vector3 position, Vector3 target, float width)
+        => new()
+        {
+            Position = { Value = position },
+            Target = { Value = target },
+            Up = { Value = -Vector3.UnitY },
+            Width = { Value = width },
+            NearPlane = { Value = 1f },
+            FarPlane = { Value = 5000f },
+        };
+
+    private static GpuScene CreateContactScene(
+        IGraphicsContext context,
+        int width = ContactWidth,
+        int height = ContactHeight,
+        int sampleCount = 1,
+        Camera3D? camera = null,
+        PBRMaterial? floorMaterial = null,
+        IEnumerable<Light3D>? lights = null,
+        float ambientIntensity = 1f,
+        float surfaceDensity = 1f,
+        Skybox3D? skybox = null,
+        Color? backgroundColor = null)
+    {
+        var floor = new Cube3D
+        {
+            Width = { Value = 1100f },
+            Height = { Value = 20f },
+            Depth = { Value = 1100f },
+            Position = { Value = new Vector3(0f, 10f, 100f) },
+            ReceiveShadows = { Value = true },
+            Material = { Value = floorMaterial ?? WhiteMaterial() },
+        };
+        var box = new Cube3D
+        {
+            Width = { Value = ContactBoxSize.X },
+            Height = { Value = ContactBoxSize.Y },
+            Depth = { Value = ContactBoxSize.Z },
+            Position = { Value = ContactBoxCenter },
+            Material = { Value = WhiteMaterial() },
+        };
+        Camera3D cameraModel = camera
+            ?? CreatePerspectiveCamera(new Vector3(0f, -420f, -520f), new Vector3(0f, -10f, 20f), 50f);
+        return new GpuScene(context, width, height, sampleCount, cameraModel, [floor, box], lights,
+            backgroundColor: backgroundColor, ambientIntensity: ambientIntensity,
+            surfaceDensity: surfaceDensity, skybox: skybox);
+    }
+
+    private static GpuScene CreateFlatFloorScene(
+        IGraphicsContext context,
+        Vector3 offset,
+        PerspectiveCamera? camera = null,
+        int width = ContactWidth,
+        int height = ContactHeight,
+        int sampleCount = 1)
+    {
+        var floor = new Cube3D
+        {
+            Width = { Value = 2000f },
+            Height = { Value = 20f },
+            Depth = { Value = 2000f },
+            Position = { Value = new Vector3(0f, 10f, 0f) + offset },
+            Material = { Value = WhiteMaterial() },
+        };
+        camera ??= CreatePerspectiveCamera(
+            new Vector3(0f, -450f, -700f) + offset,
+            new Vector3(0f, 0f, 0f) + offset,
+            45f);
+        return new GpuScene(context, width, height, sampleCount, camera, [floor]);
+    }
+
+    private static GpuScene CreateRangeScene(IGraphicsContext context)
+    {
+        var wall = new Cube3D
+        {
+            Width = { Value = 1200f },
+            Height = { Value = 1200f },
+            Depth = { Value = 20f },
+            Position = { Value = new Vector3(0f, 0f, 10f) },
+            Material = { Value = WhiteMaterial() },
+        };
+        var objectCube = new Cube3D
+        {
+            Width = { Value = 40f },
+            Height = { Value = 40f },
+            Depth = { Value = 40f },
+            Position = { Value = new Vector3(0f, 0f, -600f) },
+            Material = { Value = WhiteMaterial() },
+        };
+        PerspectiveCamera camera = CreatePerspectiveCamera(new Vector3(0f, 0f, -1200f), Vector3.Zero, 45f);
+        return new GpuScene(context, ContactWidth, ContactHeight, 1, camera, [wall, objectCube]);
+    }
+
+    private static (float X, float Y) Project(
+        Camera3D.Resource camera, float aspectRatio, Vector3 world, int width, int height)
+    {
+        Matrix4x4 viewProjection = camera.GetViewMatrix() * camera.GetProjectionMatrix(aspectRatio);
+        Vector4 clip = Vector4.Transform(new Vector4(world, 1f), viewProjection);
+        float ndcX = clip.X / clip.W;
+        float ndcY = clip.Y / clip.W;
+        return ((ndcX * 0.5f + 0.5f) * width, (1f - (ndcY * 0.5f + 0.5f)) * height);
+    }
+
+    private static Vector2[] ProjectBox(
+        Camera3D.Resource camera,
+        float aspectRatio,
+        Vector3 center,
+        Vector3 size,
+        int width,
+        int height)
+    {
+        var points = new List<Vector2>(8);
+        for (int corner = 0; corner < 8; corner++)
+        {
+            var world = new Vector3(
+                center.X + ((corner & 1) == 0 ? -0.5f : 0.5f) * size.X,
+                center.Y + ((corner & 2) == 0 ? -0.5f : 0.5f) * size.Y,
+                center.Z + ((corner & 4) == 0 ? -0.5f : 0.5f) * size.Z);
+            (float x, float y) = Project(camera, aspectRatio, world, width, height);
+            points.Add(new Vector2(x, y));
+        }
+
+        return [.. points];
+    }
+
+    private static Vector2[] ProjectBoxHull(
+        Camera3D.Resource camera,
+        float aspectRatio,
+        Vector3 center,
+        Vector3 size,
+        int width,
+        int height)
+        => ConvexHull([.. ProjectBox(camera, aspectRatio, center, size, width, height)]);
+
+    private static Vector2[] ConvexHull(List<Vector2> points)
+    {
+        points.Sort(static (a, b) => a.X != b.X ? a.X.CompareTo(b.X) : a.Y.CompareTo(b.Y));
+        var hull = new List<Vector2>();
+        foreach (Vector2 point in points)
+        {
+            while (hull.Count >= 2 && Cross(hull[^2], hull[^1], point) <= 0f)
+                hull.RemoveAt(hull.Count - 1);
+            hull.Add(point);
+        }
+
+        int lowerCount = hull.Count;
+        for (int i = points.Count - 2; i >= 0; i--)
+        {
+            Vector2 point = points[i];
+            while (hull.Count > lowerCount && Cross(hull[^2], hull[^1], point) <= 0f)
+                hull.RemoveAt(hull.Count - 1);
+            hull.Add(point);
+        }
+
+        hull.RemoveAt(hull.Count - 1);
+        return [.. hull];
+
+        static float Cross(Vector2 a, Vector2 b, Vector2 c)
+            => (b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X);
+    }
+
+    private static bool InsideConvexPolygon(IReadOnlyList<Vector2> hull, float x, float y)
+    {
+        bool hasPositive = false;
+        bool hasNegative = false;
+        for (int i = 0; i < hull.Count; i++)
+        {
+            Vector2 a = hull[i];
+            Vector2 b = hull[(i + 1) % hull.Count];
+            float cross = (b.X - a.X) * (y - a.Y) - (b.Y - a.Y) * (x - a.X);
+            if (cross > 1e-4f)
+                hasPositive = true;
+            else if (cross < -1e-4f)
+                hasNegative = true;
+            if (hasPositive && hasNegative)
+                return false;
+        }
+
+        return true;
+    }
+
+    private static (float Off, float On) PatchLuminance(Frame off, Frame on, float centerX, float centerY, int radius)
+    {
+        int left = Math.Max(0, (int)MathF.Round(centerX) - radius);
+        int right = Math.Min(off.Width - 1, (int)MathF.Round(centerX) + radius);
+        int top = Math.Max(0, (int)MathF.Round(centerY) - radius);
+        int bottom = Math.Min(off.Height - 1, (int)MathF.Round(centerY) + radius);
+        float offSum = 0f;
+        float onSum = 0f;
+        int count = 0;
+        for (int y = top; y <= bottom; y++)
+        {
+            for (int x = left; x <= right; x++)
+            {
+                offSum += Luma(off.At(x, y));
+                onSum += Luma(on.At(x, y));
+                count++;
+            }
+        }
+
+        return (offSum / count, onSum / count);
+    }
+
+    private static (float MeanDarkening, int Count) MeanDarkeningInQuad(
+        Frame off, Frame on, Camera3D.Resource camera, Vector3[] worldCorners)
+    {
+        float aspect = (float)off.Width / off.Height;
+        Vector2[] quad = [.. worldCorners.Select(corner =>
+        {
+            (float x, float y) = Project(camera, aspect, corner, off.Width, off.Height);
+            return new Vector2(x, y);
+        })];
+        int left = Math.Max(0, (int)MathF.Floor(quad.Min(static p => p.X)));
+        int right = Math.Min(off.Width - 1, (int)MathF.Ceiling(quad.Max(static p => p.X)));
+        int top = Math.Max(0, (int)MathF.Floor(quad.Min(static p => p.Y)));
+        int bottom = Math.Min(off.Height - 1, (int)MathF.Ceiling(quad.Max(static p => p.Y)));
+        float sum = 0f;
+        int count = 0;
+        for (int y = top; y <= bottom; y++)
+        {
+            for (int x = left; x <= right; x++)
+            {
+                if (!InsideConvexPolygon(quad, x + 0.5f, y + 0.5f))
+                    continue;
+                float offLuma = Luma(off.At(x, y));
+                if (offLuma < 0.5f)
+                    continue;
+                sum += 1f - Luma(on.At(x, y)) / offLuma;
+                count++;
+            }
+        }
+
+        return (count == 0 ? 0f : sum / count, count);
+    }
+
+    private static float Luma(Vector4 color)
+        => 0.2126f * color.X + 0.7152f * color.Y + 0.0722f * color.Z;
+
+    private sealed class GpuScene : IDisposable
+    {
+        private readonly CompositionContext _composition = new(MediaTime.Zero);
+        private readonly Renderer3D _renderer;
+        private readonly Camera3D.Resource _camera;
+        private readonly Object3D.Resource[] _objects;
+        private readonly Light3D.Resource[] _lights;
+        private readonly Skybox3D.Resource? _skybox;
+        private readonly Color _backgroundColor;
+        private readonly Color _ambientColor;
+        private readonly float _ambientIntensity;
+
+        public GpuScene(
+            IGraphicsContext context,
+            int width,
+            int height,
+            int sampleCount,
+            Camera3D camera,
+            IEnumerable<Object3D> objects,
+            IEnumerable<Light3D>? lights = null,
+            Color? backgroundColor = null,
+            Color? ambientColor = null,
+            float ambientIntensity = 1f,
+            float surfaceDensity = 1f,
+            Skybox3D? skybox = null)
+        {
+            Width = width;
+            Height = height;
+            _camera = (Camera3D.Resource)camera.ToResource(_composition);
+            _objects = [.. objects.Select(item => (Object3D.Resource)item.ToResource(_composition))];
+            _lights = lights is null
+                ? []
+                : [.. lights.Select(item => (Light3D.Resource)item.ToResource(_composition))];
+            _skybox = skybox is null ? null : (Skybox3D.Resource)skybox.ToResource(_composition);
+            _backgroundColor = backgroundColor ?? Colors.Black;
+            _ambientColor = ambientColor ?? Colors.White;
+            _ambientIntensity = ambientIntensity;
+            _renderer = new Renderer3D(context, sampleCount);
+            _renderer.Initialize(width, height);
+            _renderer.SurfaceDensity = surfaceDensity;
+            if (_skybox is not null)
+            {
+                _renderer.EnsureSkyboxTarget();
+                _renderer.EnsureEnvironmentTarget();
+            }
+        }
+
+        public int Width { get; private set; }
+
+        public int Height { get; private set; }
+
+        public Renderer3D Renderer => _renderer;
+
+        public Camera3D.Resource Camera => _camera;
+
+        public Frame RenderDefault()
+        {
+            _renderer.Render(_composition, _camera, _objects, _lights, _backgroundColor, _ambientColor,
+                _ambientIntensity, null, GizmoMode.None, _skybox);
+            return new Frame(_renderer.DownloadPixels(), Width, Height);
+        }
+
+        public Frame Render(float strength, float radius = 50f)
+        {
+            _renderer.AmbientOcclusion = strength;
+            _renderer.AmbientOcclusionRadius = radius;
+            _renderer.Render(_composition, _camera, _objects, _lights, _backgroundColor, _ambientColor,
+                _ambientIntensity, null, GizmoMode.None, _skybox);
+            return new Frame(_renderer.DownloadPixels(), Width, Height);
+        }
+
+        public void Resize(int width, int height)
+        {
+            Width = width;
+            Height = height;
+            _renderer.Resize(width, height);
+        }
+
+        public void Dispose()
+        {
+            _renderer.Dispose();
+            foreach (Object3D.Resource item in _objects)
+                item.Dispose();
+            foreach (Light3D.Resource item in _lights)
+                item.Dispose();
+            _skybox?.Dispose();
+            _camera.Dispose();
+        }
+    }
+
+    private sealed class DrawableHarness : IDisposable
+    {
+        private readonly CompositionContext _firstContext = CompositionContext.Default;
+        private readonly Scene3D.Resource _resource;
+        private readonly Scene3DRenderNode _node;
+        private readonly int _width;
+        private readonly int _height;
+
+        public DrawableHarness(int width, int height)
+        {
+            _width = width;
+            _height = height;
+            Scene = new Scene3D
+            {
+                RenderWidth = { Value = width },
+                RenderHeight = { Value = height },
+                AmbientIntensity = { Value = 1f },
+                AmbientColor = { Value = Colors.White },
+                BackgroundColor = { Value = Colors.Black },
+                AntiAliasing = { Value = AntiAliasingMode.Off },
+                Camera =
+                {
+                    Value = CreatePerspectiveCamera(new Vector3(0f, -420f, -520f), new Vector3(0f, -10f, 20f), 50f),
+                },
+            };
+            Scene.Objects.Add(new Cube3D
+            {
+                Width = { Value = 1100f },
+                Height = { Value = 20f },
+                Depth = { Value = 1100f },
+                Position = { Value = new Vector3(0f, 10f, 100f) },
+                Material = { Value = WhiteMaterial() },
+            });
+            Scene.Objects.Add(new Cube3D
+            {
+                Width = { Value = ContactBoxSize.X },
+                Height = { Value = ContactBoxSize.Y },
+                Depth = { Value = ContactBoxSize.Z },
+                Position = { Value = ContactBoxCenter },
+                Material = { Value = WhiteMaterial() },
+            });
+            _resource = Scene.ToResource(_firstContext);
+            _node = new Scene3DRenderNode(_resource);
+        }
+
+        public Scene3D Scene { get; }
+
+        public Renderer3D? Renderer => _resource.Renderer;
+
+        public bool LastNodeUpdated { get; private set; }
+
+        public Frame Render(MediaTime time)
+        {
+            var context = new CompositionContext(time);
+            bool changed = false;
+            _resource.Reconcile(Scene, context, ref changed);
+            LastNodeUpdated = _node.Update(_resource);
+            using var renderer = new RenderNodeRenderer(_node, new RenderNodeRenderRequest
+            {
+                Intent = RenderIntent.Preview,
+                TargetDomain = new Rect(0, 0, _width, _height),
+                OutputScale = 1,
+                MaxWorkingScale = 1,
+                CacheOptions = RenderCacheOptions.Disabled,
+            });
+            using var raster = renderer.Rasterize();
+            Renderer3D gpu = _resource.Renderer!;
+            return new Frame(gpu.DownloadPixels(), _width, _height);
+        }
+
+        public void Dispose()
+        {
+            _node.Dispose();
+            _resource.Dispose();
+        }
+    }
+
+    private sealed class Frame(byte[] color, int width, int height)
+    {
+        public byte[] Color { get; } = color;
+        public int Width { get; } = width;
+        public int Height { get; } = height;
+
+        public Vector4 At(int x, int y)
+        {
+            int offset = (y * Width + x) * 8;
+            return new Vector4(
+                (float)BitConverter.ToHalf(Color, offset),
+                (float)BitConverter.ToHalf(Color, offset + 2),
+                (float)BitConverter.ToHalf(Color, offset + 4),
+                (float)BitConverter.ToHalf(Color, offset + 6));
+        }
+    }
+}

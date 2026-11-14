@@ -406,3 +406,412 @@ public class IpcProviderContractTests
         var received = new List<long>();
         var gate = new object();
         await using var host = new FakeHost(Frame0BadDataLengthOnceHost(received, gate));
+        // frameCount 2: frame 0 is not the last frame, so a misplaced guard *would* arm a prefetch of 1.
+        var provider = new IpcFrameProvider(host.Connection, host.Buffers, frameCount: 2, frameRate: new Rational(30, 1), sourceWidth: 1, sourceHeight: 1);
+
+        Assert.That(async () => await provider.ReadNextFrame(),
+            Throws.TypeOf<InvalidOperationException>(),
+            "frame 0's mismatched DataLength is rejected");
+
+        using Bitmap frame0 = (await provider.ReadNextFrame())!;
+        using Bitmap frame1 = (await provider.ReadNextFrame())!;
+        Assert.That(new[] { ReadFrameSignature(frame0), ReadFrameSignature(frame1) }, Is.EqualTo(new[] { 0L, 1L }));
+
+        long[] requests;
+        lock (gate)
+            requests = received.ToArray();
+        Assert.That(requests, Is.EqualTo(new[] { 0L, 0L, 1L }),
+            "a rejected frame must not have armed a prefetch (no request 1 before the retry)");
+    }
+
+    [Test]
+    public async Task ReadNextFrame_WhenPrefetchFaults_RecoversOnRetry()
+    {
+        // A faulted prefetch must not pin the provider: the read of frame 1 throws, and a retry requests it afresh.
+        await using var host = new FakeHost(PrefetchFaultsOnceHost());
+        // frameCount 2: frame 0 arms the prefetch of 1; the recovered frame 1 is last, so nothing dangles.
+        var provider = new IpcFrameProvider(host.Connection, host.Buffers, frameCount: 2, frameRate: new Rational(30, 1), sourceWidth: 1, sourceHeight: 1);
+
+        using Bitmap frame0 = (await provider.ReadNextFrame())!;
+        Assert.That(ReadFrameSignature(frame0), Is.EqualTo(0L), "frame 0 renders before the prefetch faults");
+
+        Assert.That(async () => await provider.ReadNextFrame(),
+            Throws.TypeOf<FFmpegWorkerException>(),
+            "the faulted prefetch surfaces on the read of frame 1");
+
+        using Bitmap frame1 = (await provider.ReadNextFrame())!;
+        Assert.That(ReadFrameSignature(frame1), Is.EqualTo(1L),
+            "the retry recovers because the faulted prefetch was not pinned to the provider");
+    }
+
+    // Captures every UnobservedTaskException raised on the finalizer thread while subscribed, so a test
+    // can prove a provider's Dispose drained its in-flight prefetch instead of leaking it to the GC.
+    private sealed class UnobservedTaskExceptionWatcher : IDisposable
+    {
+        private readonly List<Exception> _exceptions = [];
+        private readonly object _gate = new();
+
+        public UnobservedTaskExceptionWatcher()
+        {
+            // Unobserved tasks left by earlier tests surface on whichever GC runs next; flush them before
+            // subscribing so the watcher only reports what the provider under test leaves behind.
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            TaskScheduler.UnobservedTaskException += OnUnobserved;
+        }
+
+        private void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e)
+        {
+            lock (_gate)
+                _exceptions.Add(e.Exception);
+            // Mark observed so the process-level escalation policy can't tear down the test host.
+            e.SetObserved();
+        }
+
+        // Force two finalizer passes so any unobserved Task that the GC reclaimed has had its
+        // UnobservedTaskException raised before we inspect the captured list.
+        public Exception[] Drain()
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            lock (_gate)
+                return _exceptions.ToArray();
+        }
+
+        public void Dispose() => TaskScheduler.UnobservedTaskException -= OnUnobserved;
+    }
+
+    [Test]
+    public async Task Dispose_ObservesInFlightFaultedFramePrefetch_NoUnobservedTaskException()
+    {
+        // Dispose drops frame 1's faulted prefetch unread and must observe its fault.
+        using var watcher = new UnobservedTaskExceptionWatcher();
+        await using var host = new FakeHost(PrefetchFaultsOnceHost());
+        // frameCount 3: frame 0 arms a prefetch of frame 1, which the host faults. Frame 1 is never consumed.
+        var provider = new IpcFrameProvider(host.Connection, host.Buffers, frameCount: 3, frameRate: new Rational(30, 1), sourceWidth: 1, sourceHeight: 1);
+
+        using (Bitmap frame0 = (await provider.ReadNextFrame())!)
+            Assert.That(ReadFrameSignature(frame0), Is.EqualTo(0L), "frame 0 renders and arms the prefetch of frame 1");
+
+        // Let the prefetch actually fault before we drop it, so we exercise the faulted-task path.
+        await WaitUntil(() => provider.IsPrefetchFaultedForTest(),
+            TimeSpan.FromSeconds(5), "the in-flight frame prefetch faults");
+
+        provider.Dispose();
+        provider.Dispose(); // idempotent: a second Dispose must be a no-op.
+
+        Exception[] unobserved = watcher.Drain();
+        Assert.That(unobserved, Is.Empty,
+            "Dispose must observe the dropped faulted prefetch so no UnobservedTaskException is raised");
+    }
+
+    [Test]
+    public async Task Dispose_ObservesInFlightFaultedSamplePrefetch_NoUnobservedTaskException()
+    {
+        // Consuming chunk 0 arms a prefetch of chunk 1 (offset == sampleRate); the host faults it. We then
+        // Dispose the provider WITHOUT consuming chunk 1, so the faulted sample prefetch is dropped by
+        // Dispose. Its observing continuation must mark the fault so no UnobservedTaskException is raised,
+        // and Dispose must also free the cached chunk.
+        const long sampleRate = 4;
+        using var watcher = new UnobservedTaskExceptionWatcher();
+        await using var host = new FakeHost(SamplePrefetchFaultsOnceHost(sampleRate));
+        // sampleCount 12 == 3 chunks of 4, so chunk 1's prefetch arms after chunk 0 and is not last.
+        var provider = new IpcSampleProvider(host.Connection, host.Buffers, sampleCount: 12, sampleRate: sampleRate);
+
+        using (AudioBuffer chunk0 = (await provider.ReadNextSamples((int)sampleRate))!)
+            Assert.That(ReadSampleSignature(chunk0), Is.EqualTo(0L), "chunk 0 loads and arms the prefetch of chunk 1");
+
+        await WaitUntil(() => provider.IsPrefetchFaultedForTest(),
+            TimeSpan.FromSeconds(5), "the in-flight sample prefetch faults");
+
+        provider.Dispose();
+        provider.Dispose(); // idempotent: a second Dispose must be a no-op.
+
+        Exception[] unobserved = watcher.Drain();
+        Assert.That(unobserved, Is.Empty,
+            "Dispose must observe the dropped faulted sample prefetch so no UnobservedTaskException is raised");
+    }
+
+    [Test]
+    public void ProviderDisposalFlags_AreVolatile()
+    {
+        foreach (Type providerType in new[] { typeof(IpcFrameProvider), typeof(IpcSampleProvider) })
+        {
+            FieldInfo field = providerType.GetField("_disposed", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new AssertionException($"{providerType.Name}._disposed was not found");
+
+            Assert.That(field.GetRequiredCustomModifiers(), Does.Contain(typeof(IsVolatile)),
+                $"{providerType.Name}._disposed must remain volatile");
+        }
+    }
+
+    [Test]
+    public async Task ReadNextFrame_AfterDispose_ThrowsObjectDisposedException()
+    {
+        await using var host = new FakeHost(ServeFrame);
+        var provider = new IpcFrameProvider(host.Connection, host.Buffers, frameCount: 1, frameRate: new Rational(30, 1), sourceWidth: 1, sourceHeight: 1);
+
+        provider.Dispose();
+        Assert.That(async () => await provider.ReadNextFrame(), Throws.TypeOf<ObjectDisposedException>());
+    }
+
+    [Test]
+    public async Task ReadNextSamples_AfterDispose_ThrowsObjectDisposedException()
+    {
+        await using var host = new FakeHost(ServeSample);
+        var provider = new IpcSampleProvider(host.Connection, host.Buffers, sampleCount: 4, sampleRate: 4);
+
+        provider.Dispose();
+        Assert.That(async () => await provider.ReadNextSamples(4), Throws.TypeOf<ObjectDisposedException>());
+    }
+
+    [Test]
+    public async Task ReadNextFrame_WhenHostCancelsWithFreshId_ThrowsOperationCanceled()
+    {
+        // Regression test: a CancelEncode with a fresh id must be a cancel, not an ID mismatch, so that
+        // HandleStartAsync reports "Cancelled".
+        await using var host = new FakeHost(FreshIdCancelingHost());
+        var provider = new IpcFrameProvider(host.Connection, host.Buffers, frameCount: 100, frameRate: new Rational(30, 1), sourceWidth: 1, sourceHeight: 1);
+
+        Assert.That(async () => await provider.ReadNextFrame(),
+            Throws.TypeOf<OperationCanceledException>(),
+            "a CancelEncode with a fresh id must surface as a clean cancel, not 'Response ID mismatch'");
+    }
+
+    [Test]
+    public async Task ReadNextSamples_WhenHostCancelsWithFreshId_ThrowsOperationCanceled()
+    {
+        // Regression mirror of the frame-side test: a CancelEncode minted with a fresh id mid-encode must
+        // surface from the sample path as OperationCanceledException, not "Response ID mismatch".
+        await using var host = new FakeHost(FreshIdCancelingHost());
+        var provider = new IpcSampleProvider(host.Connection, host.Buffers, sampleCount: 48000, sampleRate: 48000);
+
+        Assert.That(async () => await provider.ReadNextSamples(1024),
+            Throws.TypeOf<OperationCanceledException>(),
+            "a CancelEncode with a fresh id must surface as a clean cancel, not 'Response ID mismatch'");
+    }
+
+    // ---- Sample-side host harness ----
+
+    // Reads the first sample (left then right float) the provider returned, interpreted as the chunk-offset signature.
+    private static long ReadSampleSignature(AudioBuffer audio)
+    {
+        byte[] buf = new byte[Stereo32BitFloatBytesPerSample];
+        BitConverter.TryWriteBytes(buf.AsSpan(0, 4), audio.GetChannelData(0)[0]);
+        BitConverter.TryWriteBytes(buf.AsSpan(4, 4), audio.GetChannelData(1)[0]);
+        return BitConverter.ToInt64(buf);
+    }
+
+    // Serves each RequestSample by writing that chunk's signature (its offset) into the
+    // requested buffer slot and replying ProvideSample with a self-consistent NumSamples/DataLength.
+    private static IpcMessage ServeSample(IpcMessage request, SharedMemoryBuffer[] buffers)
+    {
+        var payload = request.GetPayload<RequestSampleMessage>()!;
+        int numSamples = (int)payload.Length;
+        // Signature occupies the first 8 bytes (one interleaved stereo sample); requires numSamples >= 1.
+        buffers[payload.BufferIndex].Write(BitConverter.GetBytes(payload.Offset));
+
+        return IpcMessage.Create(request.Id, MessageType.ProvideSample, new ProvideSampleMessage
+        {
+            NumSamples = numSamples,
+            DataLength = numSamples * Stereo32BitFloatBytesPerSample,
+        });
+    }
+
+    // Replies to every request with one fixed ProvideSample, so a test can drive the
+    // provider's NumSamples/DataLength validation with specific values.
+    private static HostResponse MalformedSampleHost(int numSamples, int dataLength)
+    {
+        return (request, _) => IpcMessage.Create(request.Id, MessageType.ProvideSample, new ProvideSampleMessage
+        {
+            NumSamples = numSamples,
+            DataLength = dataLength,
+        });
+    }
+
+    // Answers every request with one fixed error response, so a test can prove an injected
+    // worker error surfaces as FFmpegWorkerException from the sample path (not InvalidOperationException).
+    private static HostResponse ErroringSampleHost()
+    {
+        return (request, _) => IpcMessage.CreateError(request.Id, "injected sample failure");
+    }
+
+    // Fails the first request for the second chunk (offset == sampleRate) with an error
+    // response (so the provider's prefetch task faults) and answers every other request — including the
+    // retry of that chunk — normally. Lets a test prove a faulted sample prefetch is not pinned.
+    private static HostResponse SamplePrefetchFaultsOnceHost(long sampleRate)
+    {
+        bool secondChunkFaulted = false;
+        return (request, buffers) =>
+        {
+            if (request.GetPayload<RequestSampleMessage>()!.Offset == sampleRate && !secondChunkFaulted)
+            {
+                secondChunkFaulted = true;
+                return IpcMessage.CreateError(request.Id, "injected sample prefetch failure");
+            }
+
+            return ServeSample(request, buffers);
+        };
+    }
+
+    [TestCase(1)]
+    [TestCase(6)]
+    [TestCase(8)]
+    [TestCase(12)]
+    public async Task ReadNextSamples_MovesEveryChannelAcrossChunksAndPadsTheTail(int channels)
+    {
+        var layout = AudioChannelLayout.GetDefault(channels);
+        await using var host = new FakeHost((request, buffers) =>
+        {
+            var payload = request.GetPayload<RequestSampleMessage>()!;
+            var values = new float[payload.Length * channels];
+            for (int i = 0; i < payload.Length; i++)
+                for (int ch = 0; ch < channels; ch++)
+                    values[i * channels + ch] = (payload.Offset + i) * 100 + ch + 1;
+            buffers[payload.BufferIndex].Write(MemoryMarshal.AsBytes(values.AsSpan()));
+            return IpcMessage.Create(request.Id, MessageType.ProvideSample, new ProvideSampleMessage
+            {
+                NumSamples = (int)payload.Length,
+                DataLength = values.Length * sizeof(float),
+            });
+        });
+        using var provider = new IpcSampleProvider(host.Connection, host.Buffers, 10, 4, layout);
+        Assert.That(provider.ChannelLayout, Is.EqualTo(layout));
+        for (int offset = 0; offset < 10; offset += 3)
+        {
+            using var audio = await provider.ReadNextSamples(3);
+            Assert.That(audio!.ChannelCount, Is.EqualTo(channels));
+            for (int ch = 0; ch < channels; ch++)
+                Assert.That(audio.GetChannelData(ch).ToArray(), Is.EqualTo(Enumerable.Range(offset, 3)
+                    .Select(i => i < 10 ? i * 100f + ch + 1 : 0)));
+        }
+        Assert.That(await provider.ReadNextSamples(3), Is.Null);
+    }
+
+    [TestCase(6)]
+    [TestCase(8)]
+    public async Task ReadNextSamples_RejectsStereoByteCountForMultichannelData(int channels)
+    {
+        await using var host = new FakeHost(MalformedSampleHost(numSamples: 4, dataLength: 4 * 2 * sizeof(float)));
+        using var provider = new IpcSampleProvider(host.Connection, host.Buffers, 4, 4, AudioChannelLayout.GetDefault(channels));
+        Assert.That(async () => await provider.ReadNextSamples(4), Throws.TypeOf<InvalidOperationException>());
+    }
+
+    [TestCase(8 * Stereo32BitFloatBytesPerSample)]   // oversized: would overrun the chunk
+    [TestCase(2 * Stereo32BitFloatBytesPerSample)]   // undersized vs NumSamples
+    public async Task ReadNextSamples_WhenWorkerReportsMismatchedDataLength_Throws(int dataLength)
+    {
+        // The chunk holds NumSamples * 8 bytes. A DataLength that disagrees with NumSamples must be rejected
+        // before the Read, not used as the copy length (which would over/under-run the native allocation).
+        await using var host = new FakeHost(MalformedSampleHost(numSamples: 4, dataLength));
+        var provider = new IpcSampleProvider(host.Connection, host.Buffers, sampleCount: 4, sampleRate: 4);
+
+        Assert.That(async () => await provider.ReadNextSamples(4),
+            Throws.TypeOf<InvalidOperationException>(),
+            "a DataLength that does not match NumSamples * 8 must be rejected, not used as the copy length");
+    }
+
+    [Test]
+    public async Task ReadNextSamples_WhenHostErrors_ThrowsFFmpegWorkerException()
+    {
+        // An injected worker error must surface as FFmpegWorkerException (raised by SendAndReceiveAsync),
+        // mirroring the frame-side guarantee — not be re-wrapped into InvalidOperationException.
+        await using var host = new FakeHost(ErroringSampleHost());
+        var provider = new IpcSampleProvider(host.Connection, host.Buffers, sampleCount: 4, sampleRate: 4);
+
+        Assert.That(async () => await provider.ReadNextSamples(4),
+            Throws.TypeOf<FFmpegWorkerException>(),
+            "an injected worker error must surface as FFmpegWorkerException, not InvalidOperationException");
+    }
+
+    [Test]
+    public async Task ReadNextSamples_WhenPrefetchFaults_RecoversOnRetry()
+    {
+        // A faulted sample prefetch must not pin the provider: the read of chunk 1 throws, and a retry requests it afresh.
+        const long sampleRate = 4;
+        await using var host = new FakeHost(SamplePrefetchFaultsOnceHost(sampleRate));
+        // sampleCount 12 == 3 chunks of 4, so chunk 1's prefetch arms after chunk 0 and chunk 1 is not last.
+        var provider = new IpcSampleProvider(host.Connection, host.Buffers, sampleCount: 12, sampleRate: sampleRate);
+
+        using (AudioBuffer chunk0 = (await provider.ReadNextSamples((int)sampleRate))!)
+            Assert.That(ReadSampleSignature(chunk0), Is.EqualTo(0L), "chunk 0 loads and arms the prefetch of chunk 1");
+
+        Assert.That(async () => await provider.ReadNextSamples((int)sampleRate),
+            Throws.TypeOf<FFmpegWorkerException>(),
+            "the faulted prefetch surfaces on the read that consumes chunk 1");
+
+        using AudioBuffer chunk1 = (await provider.ReadNextSamples((int)sampleRate))!;
+        Assert.That(ReadSampleSignature(chunk1), Is.EqualTo(sampleRate),
+            "the retry recovers because the faulted prefetch was not pinned to the provider");
+    }
+
+    [Test]
+    public async Task ReadNextSamples_WhenRequestStraddlesEof_ReturnsRequestedLengthWithSilenceTail()
+    {
+        // Regression test: like SampleProviderImpl, a request straddling a chunk-aligned EOF returns the requested
+        // length with the past-EOF tail silent, so the encoder's fixed-size final frame holds no stale samples.
+        const long sampleRate = 4;
+        await using var host = new FakeHost(ServeSample);
+        var provider = new IpcSampleProvider(host.Connection, host.Buffers, sampleCount: 8, sampleRate: sampleRate);
+
+        // offset 4 (chunk-aligned), length 6 -> only 4 samples remain (4..8); the last 2 must be silent.
+        using (await provider.ReadNextSamples(4))
+        {
+        }
+
+        AudioBuffer result = null!;
+        Assert.That(async () => result = (await provider.ReadNextSamples(6))!, Throws.Nothing,
+            "a request straddling EOF must zero-pad, not throw ArgumentOutOfRangeException");
+        Assert.That(await provider.ReadNextSamples(4), Is.Null, "every sample was read");
+
+        using (result)
+        {
+            Assert.That(result.SampleCount, Is.EqualTo(6),
+                "ReadNextSamples must return the requested length (zero-padded), not a clamped buffer");
+            Assert.That(ReadSampleSignature(result), Is.EqualTo(4),
+                "the real prefix is preserved (chunk-4 signature lands at sample 0)");
+
+            // The 2 samples past SampleCount (indices 4,5) must be zero-filled silence, not stale data.
+            float[] tail = [.. result.GetChannelData(0)[4..].ToArray(), .. result.GetChannelData(1)[4..].ToArray()];
+            Assert.That(tail, Has.All.EqualTo(0f),
+                "samples past the timeline end must be silence, not stale frame data");
+        }
+    }
+
+    [Test]
+    public async Task ReadNextSamples_WhenSecondChunkLoadFaultsMidSplit_DisposesSplitBufferAndDoesNotLeak()
+    {
+        // A cross-chunk read allocates its result before loading the second chunk; when that load faults, as an
+        // IPC error or cancellation mid-encode does, the result must be disposed rather than leaked.
+        const long sampleRate = 4;
+        await using var host = new FakeHost(SamplePrefetchFaultsOnceHost(sampleRate));
+        // sampleCount 12 == 3 chunks of 4; after 2 samples, a read of 4 straddles the chunk 0/1 boundary.
+        var provider = new IpcSampleProvider(host.Connection, host.Buffers, sampleCount: 12, sampleRate: sampleRate);
+        AudioBuffer? splitBuffer = null;
+        provider.CrossChunkSplitAllocatedForTest = audio => splitBuffer = audio;
+
+        try
+        {
+            using (await provider.ReadNextSamples(2))
+            {
+            }
+
+            Assert.That(async () => await provider.ReadNextSamples(4),
+                Throws.TypeOf<FFmpegWorkerException>(),
+                "the second chunk load faults mid-split, surfacing the worker error");
+
+            Assert.That(splitBuffer, Is.Not.Null,
+                "the cross-chunk split path allocated result2 before the faulting second load");
+            Assert.That(() => splitBuffer!.Clear(), Throws.TypeOf<ObjectDisposedException>(),
+                "result2 must be disposed on a mid-split fault so its native buffer is not leaked");
+        }
+        finally
+        {
+            provider.Dispose();
+        }
+    }
+}

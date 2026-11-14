@@ -343,3 +343,348 @@ public sealed class PBRAlphaCutoutTests
             return results.ToArray();
         });
 
+        Vector4 cutoff0 = ReadPixel(rendered[0], Size, 48, 64);
+        Vector4 cutoffHalf = ReadPixel(rendered[1], Size, 48, 64);
+        TestContext.Out.WriteLine($"Switched: cutoff 0 left {cutoff0}, cutoff 0.5 left {cutoffHalf}");
+        Assert.Multiple(() =>
+        {
+            Assert.That(cutoff0.Y, Is.GreaterThan(0.9f), "With cutoff 0 the transparent half is drawn opaque.");
+            Assert.That(cutoffHalf.X, Is.GreaterThan(0.9f), "With cutoff 0.5 the transparent half shows the red plane.");
+            Assert.That(cutoffHalf.Y, Is.LessThan(0.1f));
+        });
+    }
+
+    private (byte[] Pixels, int Samples) RenderHolesScene(ImageTextureSource map, float cutoff, int sampleCount)
+        => RenderInFrontOfRed(
+            new PBRMaterial { AlbedoMap = { Value = map }, AlphaCutoff = { Value = cutoff } }, sampleCount);
+
+    private (byte[] Pixels, int Samples) RenderInFrontOfRed(PBRMaterial material, int sampleCount)
+    {
+        var near = new Plane3D
+        {
+            Width = { Value = 2f },
+            Height = { Value = 2f },
+            Rotation = { Value = new Vector3(90, 0, 0) },
+            Material = { Value = material },
+        };
+        var far = new Plane3D
+        {
+            Width = { Value = 2f },
+            Height = { Value = 2f },
+            Rotation = { Value = new Vector3(90, 0, 0) },
+            Position = { Value = new Vector3(0, 0, 1) },
+            Material = { Value = new PBRMaterial { Albedo = { Value = Colors.Red } } },
+        };
+        return GpuTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            using var renderer = new Renderer3D(_context, sampleCount);
+            renderer.Initialize(Size, Size);
+            var composition = new CompositionContext(MediaTime.Zero);
+            using var cameraResource = CreateCamera(composition, front: true);
+            using var nearResource = (Object3D.Resource)near.ToResource(composition);
+            using var farResource = (Object3D.Resource)far.ToResource(composition);
+            renderer.Render(composition, cameraResource, [nearResource, farResource], [], Colors.Black, Colors.White, 1f);
+            return (renderer.DownloadPixels(), renderer.SampleCount);
+        });
+    }
+
+    private (byte[] Pixels, int Samples) RenderDiagonalEdge(ImageTextureSource map, int sampleCount)
+    {
+        var plane = new Plane3D
+        {
+            Width = { Value = 2f },
+            Height = { Value = 2f },
+            Rotation = { Value = new Vector3(90, 0, 0) },
+            Material =
+            {
+                Value = new PBRMaterial
+                {
+                    Albedo = { Value = Color.FromRgb(0, 255, 0) },
+                    AlbedoMap = { Value = map },
+                    AlphaCutoff = { Value = 0.5f },
+                },
+            },
+        };
+        return GpuTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            using var renderer = new Renderer3D(_context, sampleCount);
+            renderer.Initialize(Size, Size);
+            var composition = new CompositionContext(MediaTime.Zero);
+            using var cameraResource = CreateCamera(composition, front: true);
+            using var planeResource = (Object3D.Resource)plane.ToResource(composition);
+            renderer.Render(composition, cameraResource, [planeResource], [], Colors.White, Colors.White, 1f);
+            return (renderer.DownloadPixels(), renderer.SampleCount);
+        });
+    }
+
+    private byte[] RenderMapPlane(ImageTextureSource map)
+    {
+        var plane = new Plane3D
+        {
+            Width = { Value = 2f },
+            Height = { Value = 2f },
+            Rotation = { Value = new Vector3(90, 0, 0) },
+            Material = { Value = new PBRMaterial { AlbedoMap = { Value = map } } },
+        };
+        return RenderObjects([plane], [], new Vector3(0, 0, -CameraDistance), Vector3.Zero, -Vector3.UnitY,
+            Colors.Black, Colors.White, 1f, sampleCount: 1);
+    }
+
+    private byte[] RenderLitPlane(bool doubleSided, bool front, bool mirrored = false)
+    {
+        var plane = new Plane3D
+        {
+            Width = { Value = 2f },
+            Height = { Value = 2f },
+            Scale = { Value = new Vector3(mirrored ? -1 : 1, 1, 1) },
+            Rotation = { Value = new Vector3(90, 0, 0) },
+            Material =
+            {
+                Value = new PBRMaterial
+                {
+                    Albedo = { Value = Colors.White },
+                    Roughness = { Value = 0.8f },
+                    DoubleSided = { Value = doubleSided },
+                },
+            },
+        };
+        var light = new DirectionalLight3D
+        {
+            Direction = { Value = front ? Vector3.UnitZ : -Vector3.UnitZ },
+            Intensity = { Value = 2f },
+        };
+        Vector3 cameraPosition = new(0, 0, front ? -CameraDistance : CameraDistance);
+        return RenderObjects([plane], [light], cameraPosition, Vector3.Zero, -Vector3.UnitY,
+            new Color(255, 0, 0, 255), Colors.Black, 0f, sampleCount: 1);
+    }
+
+    private int RenderShadowCount(string lightType, ImageTextureSource map)
+    {
+        var material = new PBRMaterial
+        {
+            AlbedoMap = { Value = map },
+            AlphaCutoff = { Value = 0.5f },
+            DoubleSided = { Value = true },
+        };
+        ModelMesh mesh = CreateGroundQuad(6f, 6f, uvMax: 3f);
+        var caster = new MeshObject3D
+        {
+            Position = { Value = new Vector3(0, 3, 0) },
+            CastShadows = { Value = true },
+            Mesh = { Value = mesh },
+            Material = { Value = material },
+        };
+        var ground = new Cube3D
+        {
+            Width = { Value = 20f },
+            Height = { Value = 0.1f },
+            Depth = { Value = 20f },
+            Position = { Value = new Vector3(0, -1.05f, 0) },
+            ReceiveShadows = { Value = true },
+            Material =
+            {
+                Value = new PBRMaterial
+                {
+                    Albedo = { Value = new Color(255, 180, 180, 180) },
+                    Roughness = { Value = 0.8f },
+                },
+            },
+        };
+        Light3D light = CreateShadowLight(lightType);
+
+        byte[] shadowed = RenderObjects([ground, caster], [light], new Vector3(8, 10, 8), Vector3.Zero, Vector3.UnitY,
+            new Color(255, 40, 50, 60), Colors.White, 0.15f, sampleCount: 1, width: 600, height: 400, castShadows: true);
+        Light3D unshadowedLight = CreateShadowLight(lightType);
+        unshadowedLight.CastsShadow.Value = false;
+        byte[] lit = RenderObjects([ground, caster], [unshadowedLight], new Vector3(8, 10, 8), Vector3.Zero, Vector3.UnitY,
+            new Color(255, 40, 50, 60), Colors.White, 0.15f, sampleCount: 1, width: 600, height: 400, castShadows: false);
+        return CountDarkenedPixels(shadowed, lit, 600, 400);
+    }
+
+    private static Light3D CreateShadowLight(string lightType)
+    {
+        switch (lightType)
+        {
+            case "Directional":
+                var directional = new DirectionalLight3D();
+                directional.Direction.Value = Vector3.Normalize(new Vector3(-0.5f, -2, -0.5f));
+                directional.Intensity.Value = 2;
+                directional.CastsShadow.Value = true;
+                directional.ShadowDistance.Value = 30;
+                directional.ShadowMapSize.Value = 15;
+                return directional;
+            case "Spot":
+                var spot = new SpotLight3D();
+                spot.Position.Value = new Vector3(0, 8, 0);
+                spot.Direction.Value = new Vector3(0, -1, 0);
+                spot.Intensity.Value = 60;
+                spot.Range.Value = 30;
+                spot.InnerConeAngle.Value = 40;
+                spot.OuterConeAngle.Value = 50;
+                spot.CastsShadow.Value = true;
+                return spot;
+            default:
+                var point = new PointLight3D();
+                point.Position.Value = new Vector3(0, 8, 0);
+                point.Intensity.Value = 60;
+                point.Range.Value = 30;
+                point.CastsShadow.Value = true;
+                return point;
+        }
+    }
+
+    private static int CountDarkenedPixels(byte[] shadowed, byte[] unshadowed, int width, int height)
+    {
+        ReadOnlySpan<Half> s = MemoryMarshal.Cast<byte, Half>(shadowed);
+        ReadOnlySpan<Half> u = MemoryMarshal.Cast<byte, Half>(unshadowed);
+        int darkened = 0;
+        for (int i = 0; i < width * height; i++)
+        {
+            int o = i * 4;
+            float sl = 0.2126f * (float)s[o] + 0.7152f * (float)s[o + 1] + 0.0722f * (float)s[o + 2];
+            float ul = 0.2126f * (float)u[o] + 0.7152f * (float)u[o + 1] + 0.0722f * (float)u[o + 2];
+            if (ul - sl > 0.05f) darkened++;
+        }
+        return darkened;
+    }
+
+    private byte[] RenderObjects(
+        IReadOnlyList<Object3D> objects,
+        IReadOnlyList<Light3D> lights,
+        Vector3 cameraPosition,
+        Vector3 cameraTarget,
+        Vector3 cameraUp,
+        Color background,
+        Color ambient,
+        float ambientIntensity,
+        int sampleCount,
+        int width = Size,
+        int height = Size,
+        bool castShadows = true)
+    {
+        foreach (Light3D light in lights)
+            light.CastsShadow.Value = castShadows;
+        return GpuTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            using var renderer = new Renderer3D(_context, sampleCount);
+            renderer.Initialize(width, height);
+            var composition = new CompositionContext(MediaTime.Zero);
+            var camera = new PerspectiveCamera
+            {
+                Position = { Value = cameraPosition },
+                Target = { Value = cameraTarget },
+                Up = { Value = cameraUp },
+                FieldOfView = { Value = 45f },
+                NearPlane = { Value = 0.1f },
+                FarPlane = { Value = 100f },
+            };
+            using var cameraResource = (PerspectiveCamera.Resource)camera.ToResource(composition);
+            var objectResources = new List<Object3D.Resource>();
+            var lightResources = new List<Light3D.Resource>();
+            try
+            {
+                foreach (Object3D obj in objects)
+                    objectResources.Add((Object3D.Resource)obj.ToResource(composition));
+                foreach (Light3D light in lights)
+                    lightResources.Add((Light3D.Resource)light.ToResource(composition));
+                renderer.Render(composition, cameraResource, objectResources, lightResources, background, ambient, ambientIntensity);
+                return renderer.DownloadPixels();
+            }
+            finally
+            {
+                foreach (Object3D.Resource obj in objectResources) obj.Dispose();
+                foreach (Light3D.Resource light in lightResources) light.Dispose();
+            }
+        });
+    }
+
+    private static PerspectiveCamera.Resource CreateCamera(CompositionContext composition, bool front)
+    {
+        var camera = new PerspectiveCamera
+        {
+            Position = { Value = new Vector3(0, 0, front ? -CameraDistance : CameraDistance) },
+            Target = { Value = Vector3.Zero },
+            Up = { Value = -Vector3.UnitY },
+            FieldOfView = { Value = 45f },
+            NearPlane = { Value = 0.1f },
+            FarPlane = { Value = 100f },
+        };
+        return (PerspectiveCamera.Resource)camera.ToResource(composition);
+    }
+
+    private static ModelMesh CreateFacingCameraQuad(float width, float height, float uvMax)
+    {
+        float halfW = width / 2;
+        float halfH = height / 2;
+        var vertices = new[]
+        {
+            new Vertex3D(new Vector3(-halfW, -halfH, 0), new Vector3(0, 0, -1), new Vector2(0, 0)),
+            new Vertex3D(new Vector3(halfW, -halfH, 0), new Vector3(0, 0, -1), new Vector2(uvMax, 0)),
+            new Vertex3D(new Vector3(halfW, halfH, 0), new Vector3(0, 0, -1), new Vector2(uvMax, uvMax)),
+            new Vertex3D(new Vector3(-halfW, halfH, 0), new Vector3(0, 0, -1), new Vector2(0, uvMax)),
+        };
+        return CreateMesh(vertices, [0u, 1, 2, 0, 2, 3]);
+    }
+
+    private static ModelMesh CreateGroundQuad(float width, float depth, float uvMax)
+    {
+        float halfW = width / 2;
+        float halfD = depth / 2;
+        var vertices = new[]
+        {
+            new Vertex3D(new Vector3(-halfW, 0, halfD), new Vector3(0, -1, 0), new Vector2(0, 0)),
+            new Vertex3D(new Vector3(halfW, 0, halfD), new Vector3(0, -1, 0), new Vector2(uvMax, 0)),
+            new Vertex3D(new Vector3(halfW, 0, -halfD), new Vector3(0, -1, 0), new Vector2(uvMax, uvMax)),
+            new Vertex3D(new Vector3(-halfW, 0, -halfD), new Vector3(0, -1, 0), new Vector2(0, uvMax)),
+        };
+        return CreateMesh(vertices, [0u, 1, 2, 0, 2, 3]);
+    }
+
+    private static ModelMesh CreateMesh(Vertex3D[] vertices, uint[] indices)
+    {
+        var mesh = new ModelMesh
+        {
+            Vertices = { Value = [.. vertices] },
+            Indices = { Value = [.. indices] },
+        };
+        return mesh;
+    }
+
+    private ImageTextureSource CreateMap(
+        string name, int width, int height, (byte R, byte G, byte B, byte A)[] pixels)
+    {
+        return CreateMap(name, width, height, (x, y) => pixels[y * width + x]);
+    }
+
+    private ImageTextureSource CreateMap(
+        string name, int width, int height, Func<int, int, (byte R, byte G, byte B, byte A)> pixelAt)
+    {
+        string path = Path.Combine(_directory.FullName, name);
+        using (var bitmap = new SKBitmap(new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Unpremul)))
+        {
+            for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                {
+                    var p = pixelAt(x, y);
+                    bitmap.SetPixel(x, y, new SKColor(p.R, p.G, p.B, p.A));
+                }
+            using SKData data = bitmap.Encode(SKEncodedImageFormat.Png, 100);
+            using FileStream stream = File.Create(path);
+            data.SaveTo(stream);
+        }
+
+        var image = new ImageSource();
+        image.ReadFrom(new Uri(path));
+        return new ImageTextureSource { Source = { Value = image } };
+    }
+
+    private static Vector4 ReadPixel(byte[] pixels, int width, int x, int y)
+        => ReadColor(MemoryMarshal.Cast<byte, Half>(pixels), width, x, y);
+
+    private static Vector4 ReadColor(ReadOnlySpan<Half> values, int width, int x, int y)
+    {
+        int i = (y * width + x) * 4;
+        return new Vector4(
+            (float)values[i], (float)values[i + 1], (float)values[i + 2], (float)values[i + 3]);
+    }
+}

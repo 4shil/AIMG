@@ -451,3 +451,456 @@ public sealed class SkyboxTests
                     LightsScene = { Value = true },
                     ShowBackground = { Value = false },
                 };
+                using var backScene = new TestScene(backSkybox);
+                LookAtPane(backScene.Camera, front: false);
+                backScene.Scene.BackgroundColor.Value = background;
+                backScene.Scene.AmbientIntensity.Value = 0f;
+                var backMaterial = new TransparentMaterial
+                {
+                    Color = { Value = Colors.White },
+                    Opacity = { Value = 0.5f },
+                    Roughness = { Value = 0.05f },
+                    DoubleSided = { Value = true },
+                };
+                backScene.Scene.Objects.Add(MakeGlassPane(backMaterial));
+                Vector4 back = backScene.Render().Center;
+
+                TestContext.Out.WriteLine($"Pane orientations: front {front}, back {back}");
+                Assert.Multiple(() =>
+                {
+                    Assert.That(front.X, Is.GreaterThan(front.Z * 2f),
+                        "The front pane (normal -Z) reflects the red side.");
+                    Assert.That(back.Z, Is.GreaterThan(back.X * 2f),
+                        "The back pane (normal +Z) reflects the blue side.");
+                });
+            });
+        }));
+    }
+
+    [Test]
+    public void TransparentMaterial_RougherPaneReflectsABlurrierPicture()
+    {
+        GpuTestEnvironment.EnsureAvailable();
+        WithImage(32, 16, (_, y) => y < 8 ? SKColors.Red : SKColors.Blue, image =>
+        {
+            GpuTestEnvironment.InvokeOnRenderThread(() =>
+            {
+                var skybox = new EquirectangularSkybox
+                {
+                    Texture = { Value = image },
+                    LightsScene = { Value = true },
+                    ShowBackground = { Value = false },
+                    Intensity = { Value = 8f },
+                };
+                using var scene = new TestScene(skybox);
+                LookAtPane(scene.Camera);
+                scene.Scene.BackgroundColor.Value = Colors.Black;
+                scene.Scene.AmbientIntensity.Value = 0f;
+                scene.Scene.Objects.Add(MakeGlassPane(
+                    new TransparentMaterial
+                    {
+                        Color = { Value = Color.FromArgb(255, 0, 0, 0) },
+                        Opacity = { Value = 0.5f },
+                        Roughness = { Value = 0.1f },
+                    }, width: 0.7f, height: 3f, x: -0.45f));
+                scene.Scene.Objects.Add(MakeGlassPane(
+                    new TransparentMaterial
+                    {
+                        Color = { Value = Color.FromArgb(255, 0, 0, 0) },
+                        Opacity = { Value = 0.5f },
+                        Roughness = { Value = 0.8f },
+                    }, width: 0.7f, height: 3f, x: 0.45f));
+
+                Frame frame = scene.Render();
+                int sharpMixed = CountMixed(frame, 0, Size / 2);
+                int blurredMixed = CountMixed(frame, Size / 2, Size);
+                TestContext.Out.WriteLine(
+                    $"Roughness blur: sharp mixed {sharpMixed}, blurred mixed {blurredMixed}");
+                Assert.Multiple(() =>
+                {
+                    Assert.That(sharpMixed, Is.GreaterThan(0));
+                    Assert.That(blurredMixed, Is.GreaterThan(sharpMixed * 2),
+                        "The rougher pane must blur the reflected horizon more.");
+                });
+
+                int CountMixed(Frame rendered, int xStart, int xEnd)
+                {
+                    int mixed = 0;
+                    for (int y = 0; y < Size; y++)
+                    {
+                        for (int x = xStart; x < xEnd; x++)
+                        {
+                            Vector4 pixel = rendered.Pixel(x, y);
+                            if (MathF.Min(pixel.X, pixel.Z) > 0.02f && MathF.Max(pixel.X, pixel.Z) > 0.05f)
+                                mixed++;
+                        }
+                    }
+
+                    return mixed;
+                }
+            });
+        });
+    }
+
+    [TestCase(AntiAliasingMode.Off)]
+    [TestCase(AntiAliasingMode.Msaa4x)]
+    public void Skybox_CompositesTintedPremultipliedTextureOverTheSceneColor(AntiAliasingMode antiAliasing)
+    {
+        GpuTestEnvironment.EnsureAvailable();
+        WithImage(24, 12, (_, _) => new SKColor(255, 255, 0, 128), image =>
+        {
+            GpuTestEnvironment.InvokeOnRenderThread(() =>
+            {
+                var skybox = new EquirectangularSkybox
+                {
+                    Texture = { Value = image },
+                    Tint = { Value = Colors.Red },
+                    Intensity = { Value = 2f },
+                    Opacity = { Value = 0.5f },
+                };
+                using var scene = new TestScene(skybox, antiAliasing);
+                scene.Scene.BackgroundColor.Value = Color.FromArgb(128, 0, 0, 255);
+                float alpha = 0.5f * 128f / 255f;
+                Vector4 sky = new(2f * alpha, 0, 0, alpha);
+                AssertPixel(scene.Render().Center,
+                    sky + scene.Scene.BackgroundColor.Value.ToLinearPremultiplied() * (1f - alpha));
+            });
+        });
+    }
+
+    [Test]
+    public void OrthographicCamera_UsesAPerspectiveSkyAndFollowsCameraRotation()
+    {
+        GpuTestEnvironment.EnsureAvailable();
+        GpuTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            var skybox = new ProceduralSkybox
+            {
+                SkyColor = { Value = Colors.Red },
+                HorizonColor = { Value = Colors.Black },
+                GroundColor = { Value = Colors.Blue },
+                HorizonExponent = { Value = 1f },
+                SunIntensity = { Value = 0f },
+            };
+            using var scene = new TestScene(skybox);
+            scene.Scene.Camera.Value = new OrthographicCamera();
+            Look(scene.Camera, Vector3.UnitZ);
+            Frame horizon = scene.Render();
+            Assert.That(horizon.Pixel(Size / 2, 3).X, Is.GreaterThan(0.4f));
+            Assert.That(horizon.Pixel(Size / 2, Size - 4).Z, Is.GreaterThan(0.4f));
+            AssertPixel(horizon.Center, Colors.Black.ToLinear());
+
+            Look(scene.Camera, -Vector3.UnitY);
+            AssertPixel(scene.Render().Center, Colors.Red.ToLinear());
+        });
+    }
+
+    [Test]
+    public void Scene_SwitchesSkyboxesAndResizes()
+    {
+        IGraphicsContext context = GpuTestEnvironment.EnsureAvailable();
+        GpuTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            using (var scene = new TestScene(null))
+            {
+                scene.Scene.BackgroundColor.Value = Colors.Lime;
+                AssertPixel(scene.Render().Center, Colors.Lime.ToLinear());
+
+                ProceduralSkybox skybox = SolidSky(Colors.Red);
+                skybox.IsEnabled.Value = false;
+                scene.Scene.Skybox.Value = skybox;
+                AssertPixel(scene.Render().Center, Colors.Lime.ToLinear());
+                skybox.IsEnabled.Value = true;
+                AssertPixel(scene.Render().Center, Colors.Red.ToLinear());
+
+                scene.Scene.RenderWidth.Value = 81;
+                scene.Scene.RenderHeight.Value = 49;
+                AssertPixel(scene.Render().Pixel(79, 47), Colors.Red.ToLinear());
+
+                scene.Scene.Skybox.Value = new EquirectangularSkybox
+                {
+                    Texture = { Value = MakeDrawableTexture(Colors.Blue) },
+                };
+                AssertPixel(scene.Render().Center, Colors.Blue.ToLinear());
+                scene.Scene.Skybox.Value = skybox;
+                skybox.Opacity.Value = 0f;
+                AssertPixel(scene.Render().Center, Colors.Lime.ToLinear());
+
+                scene.Scene.Skybox.Value = new EquirectangularSkybox();
+                AssertPixel(scene.Render().Center, Colors.Lime.ToLinear(), "Missing panorama");
+                scene.Scene.Skybox.Value = new CubemapSkybox();
+                AssertPixel(scene.Render().Center, Colors.Lime.ToLinear(), "Missing cubemap");
+                scene.Scene.Skybox.Value = null;
+                AssertPixel(scene.Render().Center, Colors.Lime.ToLinear());
+                scene.Scene.Skybox.Value = SolidSky(Colors.Blue);
+                AssertPixel(scene.Render().Center, Colors.Blue.ToLinear());
+            }
+            context.WaitIdle();
+        });
+    }
+
+    private static ProceduralSkybox SolidSky(Color color)
+        => new()
+        {
+            SkyColor = { Value = color },
+            HorizonColor = { Value = color },
+            GroundColor = { Value = color },
+            SunIntensity = { Value = 0f },
+        };
+
+    [Test]
+    public void TransparentMaterial_ReflectionDoesNotDependOnTheSubdivisionOfALargePane()
+    {
+        GpuTestEnvironment.EnsureAvailable();
+        WithImage(32, 16, (_, y) => y < 8 ? SKColors.Red : SKColors.Blue, image =>
+        {
+            GpuTestEnvironment.InvokeOnRenderThread(() =>
+            {
+                Frame whole = RenderPane(segments: 1);
+                Frame subdivided = RenderPane(segments: 32);
+                float largest = 0f, red = 0f, blue = 0f;
+                for (int y = 0; y < Size; y++)
+                {
+                    for (int x = 0; x < Size; x++)
+                    {
+                        Vector4 pixel = subdivided.Pixel(x, y);
+                        largest = MathF.Max(largest, Vector4.Distance(whole.Pixel(x, y), pixel));
+                        red = MathF.Max(red, pixel.X);
+                        blue = MathF.Max(blue, pixel.Z);
+                    }
+                }
+
+                TestContext.Out.WriteLine($"Largest difference {largest}, red {red}, blue {blue}");
+                Assert.Multiple(() =>
+                {
+                    Assert.That(red, Is.GreaterThan(0.1f), "The pane reflects the upper half of the sky.");
+                    Assert.That(blue, Is.GreaterThan(0.1f), "The pane reflects the lower half of the sky.");
+                    Assert.That(largest, Is.LessThan(0.01f));
+                });
+            });
+
+            Frame RenderPane(int segments)
+            {
+                using var scene = new TestScene(new EquirectangularSkybox
+                {
+                    Texture = { Value = image },
+                    LightsScene = { Value = true },
+                    ShowBackground = { Value = false },
+                    Intensity = { Value = 8f },
+                });
+                LookAtPane(scene.Camera);
+                // Close to the pane and away from its center, the distances to its corners differ a lot.
+                scene.Camera.Position.Value = new Vector3(15f, 10f, -1.5f);
+                scene.Camera.Target.Value = new Vector3(15f, 10f, 0f);
+                scene.Scene.BackgroundColor.Value = Colors.Black;
+                scene.Scene.AmbientIntensity.Value = 0f;
+                Plane3D pane = MakeGlassPane(
+                    new TransparentMaterial
+                    {
+                        Color = { Value = Color.FromArgb(255, 0, 0, 0) },
+                        Opacity = { Value = 0.5f },
+                        Roughness = { Value = 0.1f },
+                    }, width: 40f, height: 40f);
+                pane.WidthSegments.Value = segments;
+                pane.HeightSegments.Value = segments;
+                scene.Scene.Objects.Add(pane);
+                return scene.Render();
+            }
+        });
+    }
+
+    private static void LookAtPane(Camera3D camera, bool front = true)
+    {
+        camera.Position.Value = new Vector3(0f, 0f, front ? -PaneCameraDistance : PaneCameraDistance);
+        camera.Target.Value = Vector3.Zero;
+        camera.Up.Value = -Vector3.UnitY;
+        if (camera is PerspectiveCamera perspective)
+        {
+            perspective.FieldOfView.Value = 45f;
+            perspective.NearPlane.Value = 0.1f;
+            perspective.FarPlane.Value = 100f;
+        }
+    }
+
+    private static Plane3D MakeGlassPane(
+        TransparentMaterial material, float width = 2f, float height = 2f, float x = 0f)
+        => new()
+        {
+            Width = { Value = width },
+            Height = { Value = height },
+            Position = { Value = new Vector3(x, 0f, 0f) },
+            Rotation = { Value = new Vector3(90f, 0f, 0f) },
+            Material = { Value = material },
+        };
+
+    private static DrawableTextureSource MakeDrawableTexture(Color color)
+        => new()
+        {
+            Drawable =
+            {
+                Value = new RectShape
+                {
+                    Width = { Value = 64 },
+                    Height = { Value = 32 },
+                    Fill = { Value = new SolidColorBrush(color) },
+                },
+            },
+            TextureWidth = { Value = 64 },
+            TextureHeight = { Value = 32 },
+        };
+
+    private static Cube3D MakeCube(float size, Color color)
+        => new()
+        {
+            Width = { Value = size },
+            Height = { Value = size },
+            Depth = { Value = size },
+            Material = { Value = new BasicMaterial { DiffuseColor = { Value = color } } },
+        };
+
+    private static void Look(Camera3D camera, Vector3 worldDirection, Vector3 position = default)
+    {
+        camera.Position.Value = position;
+        camera.Target.Value = position + worldDirection;
+        camera.Up.Value = MathF.Abs(worldDirection.Y) == 1f ? Vector3.UnitZ : -Vector3.UnitY;
+    }
+
+    private static void WithImage(int width, int height, Func<int, int, SKColor> color, Action<ImageTextureSource> use)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"beutl-skybox-{Guid.NewGuid():N}.png");
+        try
+        {
+            using var bitmap = new SKBitmap(width, height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
+            for (int y = 0; y < height; y++)
+            {
+                for (int x = 0; x < width; x++)
+                    bitmap.SetPixel(x, y, color(x, y));
+            }
+            using SKData data = bitmap.Encode(SKEncodedImageFormat.Png, 100);
+            using (FileStream stream = File.Create(path))
+                data.SaveTo(stream);
+
+            var image = new ImageSource();
+            image.ReadFrom(new Uri(path));
+            use(new ImageTextureSource { Source = { Value = image } });
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    private static void AssertPixel(Vector4 actual, Vector4 expected, string? label = null)
+        => Assert.That(Vector4.Distance(actual, expected), Is.LessThan(0.025f),
+            $"{label} Expected {expected}, got {actual}.");
+
+    private static Vector4 ReadPixel(ReadOnlySpan<Half> pixels, int width, int x, int y)
+    {
+        int i = (y * width + x) * 4;
+        return new Vector4((float)pixels[i], (float)pixels[i + 1], (float)pixels[i + 2], (float)pixels[i + 3]);
+    }
+
+    private sealed record Frame(Half[] Color, float[] Depth, PixelSize Size, int SampleCount)
+    {
+        public Vector4 Center => Pixel(Size.Width / 2, Size.Height / 2);
+        public Vector4 Pixel(int x, int y) => ReadPixel(Color, Size.Width, x, y);
+        public float DepthAt(int x, int y) => Depth[y * Size.Width + x];
+    }
+
+    private sealed class TestScene : IDisposable
+    {
+        private readonly CompositionContext _context = CompositionContext.Default;
+        private readonly Scene3D.Resource _resource;
+        private readonly Scene3DRenderNode _node;
+
+        public TestScene(Skybox3D? skybox, AntiAliasingMode antiAliasing = AntiAliasingMode.Off)
+        {
+            Scene = new Scene3D
+            {
+                RenderWidth = { Value = Size },
+                RenderHeight = { Value = Size },
+                Skybox = { Value = skybox },
+                AmbientIntensity = { Value = 1f },
+                AntiAliasing = { Value = antiAliasing },
+            };
+            _resource = Scene.ToResource(_context);
+            _node = new Scene3DRenderNode(_resource);
+        }
+
+        public Scene3D Scene { get; }
+
+        public Camera3D Camera => Scene.Camera.Value!;
+
+        public Frame Render()
+        {
+            bool changed = false;
+            _resource.Reconcile(Scene, _context, ref changed);
+            _node.Update(_resource);
+            var size = new PixelSize((int)_resource.RenderWidth, (int)_resource.RenderHeight);
+            using var renderer = new RenderNodeRenderer(_node, new RenderNodeRenderRequest
+            {
+                Intent = RenderIntent.Preview,
+                TargetDomain = new Rect(0, 0, size.Width, size.Height),
+                OutputScale = 1,
+                MaxWorkingScale = 1,
+                CacheOptions = RenderCacheOptions.Disabled,
+            });
+            using var raster = renderer.Rasterize();
+            var depth = new float[size.Width * size.Height];
+            Assert.That(_resource.TryCopyDepth(depth, out PixelSize actual), Is.True);
+            Assert.That(actual, Is.EqualTo(size));
+            Renderer3D gpu = _resource.Renderer!;
+            return new Frame(MemoryMarshal.Cast<byte, Half>(gpu.DownloadPixels()).ToArray(), depth, size, gpu.SampleCount);
+        }
+
+        public void Dispose()
+        {
+            _node.Dispose();
+            _resource.Dispose();
+        }
+    }
+
+    private sealed class SolidTexture : TextureSource.Resource
+    {
+        private readonly ITexture2D _texture;
+
+        public SolidTexture(IGraphicsContext context, int width, int height, Color color, TextureFormat format)
+        {
+            _texture = context.CreateTexture2D(width, height, format);
+            IsEnabled = true;
+            SetColor(color);
+        }
+
+        public override ITexture2D GetTexture(IGraphicsContext graphicsContext, float surfaceDensity = 1f)
+            => _texture;
+
+        public void SetColor(Color color)
+        {
+            int count = _texture.Width * _texture.Height;
+            if (_texture.Format == TextureFormat.BGRA8Unorm)
+            {
+                byte[] pixel = [color.B, color.G, color.R, color.A];
+                var bytes = new byte[count * 4];
+                for (int i = 0; i < count; i++)
+                    pixel.CopyTo(bytes, i * 4);
+                _texture.Upload(bytes);
+            }
+            else
+            {
+                Vector4 linear = color.ToLinearPremultiplied();
+                Half[] pixel = [(Half)linear.X, (Half)linear.Y, (Half)linear.Z, (Half)linear.W];
+                var halfs = new Half[count * 4];
+                for (int i = 0; i < count; i++)
+                    pixel.CopyTo(halfs, i * 4);
+                _texture.Upload(MemoryMarshal.AsBytes(halfs.AsSpan()));
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                _texture.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+}

@@ -438,3 +438,444 @@ public sealed class DepthOfFieldAndDepthEffectsTests
     [Test]
     public void GlslScriptEffect_AlignsDepthAfterBloomExpandsSourceFrame()
     {
+        GpuTestEnvironment.EnsureAvailable();
+        GpuTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            Scene3D scene = CreateTwoBrightCubesScene();
+            var group = (FilterEffectGroup)scene.FilterEffect.Value!;
+            // Bloom expands the source frame symmetrically around the scene while preserving depth.
+            group.Children.Add(new Bloom
+            {
+                Radius = { Value = 16f },
+                Threshold = { Value = 0.2f },
+                Intensity = { Value = 1.0f },
+                UseDepth = { Value = false },
+            });
+            group.Children.Add(new GLSLScriptEffect
+            {
+                FragmentShader =
+                {
+                    Value = """
+                        #version 450
+                        layout(location = 0) in vec2 fragCoord;
+                        layout(location = 0) out vec4 outColor;
+                        layout(set = 0, binding = 0) uniform sampler2D srcTexture;
+                        layout(set = 0, binding = 1) uniform sampler2D depthTexture;
+                        layout(push_constant) uniform PushConstants {
+                            float progress;
+                            float duration;
+                            float time;
+                            float width;
+                            float height;
+                            float scale;
+                        } pc;
+                        void main() {
+                            float d = texture(depthTexture, fragCoord).r;
+                            float nearMask = (d > 0.0 && d < 15.0) ? 1.0 : 0.0;
+                            outColor = texture(srcTexture, fragCoord) * nearMask;
+                        }
+                        """
+                }
+            });
+
+            float[] px = RenderRgbaFloat(scene);
+            // Near cube on left (~x=Size/4, y=Size/2) must stay aligned and bright; far cube on right must be masked out.
+            int centerLeftIdx = ((Size / 2) * Size + (Size / 4)) * 4;
+            Assert.That(px[centerLeftIdx], Is.GreaterThan(0.8f),
+                "Aligned depth texture after Bloom expansion should keep the near cube center unshifted.");
+            Assert.That(SumRegionLuminance(px, Size / 2 + 4, Size, 0, Size), Is.LessThan(0.1f),
+                "Far cube should stay masked out when depth is aligned to the Bloom-expanded source frame.");
+        });
+    }
+
+    [Test]
+    public void LayerDepthComposite_UsesPaintOrderAndCoverageAcrossThreeScenes()
+    {
+        GpuTestEnvironment.EnsureAvailable();
+        GpuTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            // Scene 1 (bottom): near green wall covering entire viewport (depth ~9.5).
+            Scene3D scene1 = CreateSingleCubeScene(
+                new Vector3(0, 0, 0), width: 12f, height: 12f, Colors.Lime, Colors.Transparent);
+            // Scene 2 (middle, painted ON TOP of Scene 1): far blue wall on right half (depth ~29.5), transparent elsewhere.
+            Scene3D scene2 = CreateSingleCubeScene(
+                new Vector3(6.5f, 0, 20f), width: 14f, height: 24f, Colors.Blue, Colors.Transparent);
+            // Scene 3 (top, painted ON TOP of Scene 1 & 2): small near red cube on far-left (depth ~9.5), transparent elsewhere.
+            Scene3D scene3 = CreateSingleCubeScene(
+                new Vector3(-3.0f, 0, 0), width: 1.8f, height: 4.0f, Colors.Red, Colors.Transparent);
+
+            using Scene3D.Resource res1 = scene1.ToResource(CompositionContext.Default);
+            using Scene3D.Resource res2 = scene2.ToResource(CompositionContext.Default);
+            using Scene3D.Resource res3 = scene3.ToResource(CompositionContext.Default);
+            using var maskRes = (DepthMask.Resource)new DepthMask
+            {
+                NearDistance = { Value = 0f },
+                FarDistance = { Value = 15f },
+            }.ToResource(CompositionContext.Default);
+
+            using var root = new ContainerRenderNode();
+            using (var graphics = new GraphicsContext2D(root, new Size(Size, Size)))
+            {
+                using (graphics.PushFilterEffect(maskRes))
+                using (graphics.PushLayer(new Rect(0, 0, Size, Size)))
+                {
+                    graphics.DrawDrawable(res1);
+                    graphics.DrawDrawable(res2);
+                    graphics.DrawDrawable(res3);
+                }
+            }
+
+            using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+            {
+                Intent = RenderIntent.Preview,
+                TargetDomain = new Rect(0, 0, Size, Size),
+                OutputScale = 1f,
+                MaxWorkingScale = 1f,
+                CacheOptions = RenderCacheOptions.Disabled,
+            });
+
+            float[] px = RasterizeRgbaFloat(renderer);
+            // Right half was covered in paint order by Scene 2's far cube (depth ~29.5 > 15),
+            // so DepthMask [0..15] must mask it out instead of letting hidden Scene 1's depth ~9.5 win.
+            Assert.That(SumRegionLuminance(px, Size * 3 / 4, Size - 4, Size / 4, Size * 3 / 4), Is.LessThan(0.5f),
+                "Later Scene3D painted over an earlier scene should control merged depth in paint order.");
+            // Left side (Scene 3's near red cube at depth ~9.5) must survive DepthMask [0..15].
+            Assert.That(SumRegionLuminance(px, 4, Size / 3, Size / 4, Size * 3 / 4), Is.GreaterThan(10f),
+                "Top near Scene3D should survive DepthMask after 3-scene layer depth compositing.");
+        });
+    }
+
+    [Test]
+    public void RenderCache_InvalidatesDepthlessCacheEntry_WhenDownstreamDepthEffectIsAdded()
+    {
+        GpuTestEnvironment.EnsureAvailable();
+        GpuTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            Scene3D scene = CreateTwoBrightCubesScene();
+            using Scene3D.Resource resource = scene.ToResource(CompositionContext.Default);
+            using var sceneNode = new Scene3DRenderNode(resource);
+            var mask = new DepthMask { NearDistance = { Value = 0f }, FarDistance = { Value = 15f } };
+            mask.IsEnabled.Value = false;
+            using var maskRes = (DepthMask.Resource)mask.ToResource(CompositionContext.Default);
+            using var filterNode = new FilterEffectRenderNode(maskRes);
+            filterNode.AddChild(sceneNode);
+
+            using var renderer = new RenderNodeRenderer(filterNode, new RenderNodeRenderRequest
+            {
+                Intent = RenderIntent.Preview,
+                TargetDomain = new Rect(0, 0, Size, Size),
+                OutputScale = 1f,
+                MaxWorkingScale = 1f,
+                CacheOptions = RenderCacheOptions.Enabled,
+            });
+
+            // Frame 1: DepthMask disabled -> Scene3D cached WITHOUT depth.
+            using (var first = renderer.Rasterize())
+            {
+                Assert.That(first, Is.Not.Null);
+            }
+
+            // Frame 2: Enable DepthMask -> must NOT reuse depth-less cache entry; must export depth and mask far cube.
+            mask.IsEnabled.Value = true;
+            bool changed = false;
+            maskRes.Reconcile(mask, CompositionContext.Default, ref changed);
+            filterNode.Update(maskRes);
+
+            float[] px = RasterizeRgbaFloat(renderer);
+            Assert.That(SumRegionLuminance(px, 0, Size / 2, 0, Size), Is.GreaterThan(10f));
+            Assert.That(SumRegionLuminance(px, Size / 2, Size, 0, Size), Is.LessThan(0.1f));
+        });
+    }
+
+    [Test]
+    public void TransformRenderNode_WarpsDepthWithNearestNeighbor_ForDownstreamDepthMask()
+    {
+        GpuTestEnvironment.EnsureAvailable();
+        GpuTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            // Wrap a translated Scene3D inside a parent container with DepthMask so TransformRenderNode sits
+            // between Scene3DRenderNode and FilterEffectRenderNode(DepthMask).
+            Scene3D scene = CreateTwoBrightCubesScene();
+            scene.Transform.Value = new TranslateTransform(0, 12);
+
+            var mask = new DepthMask { NearDistance = { Value = 0f }, FarDistance = { Value = 15f } };
+            using Scene3D.Resource sceneRes = scene.ToResource(CompositionContext.Default);
+            using var maskRes = (DepthMask.Resource)mask.ToResource(CompositionContext.Default);
+
+            using var root = new ContainerRenderNode();
+            using (var graphics = new GraphicsContext2D(root, new Size(Size, Size)))
+            using (graphics.PushFilterEffect(maskRes))
+            {
+                graphics.DrawDrawable(sceneRes);
+            }
+
+            using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+            {
+                Intent = RenderIntent.Preview,
+                TargetDomain = new Rect(0, 0, Size, Size),
+                OutputScale = 1f,
+                MaxWorkingScale = 1f,
+                CacheOptions = RenderCacheOptions.Disabled,
+            });
+
+            float[] px = RasterizeRgbaFloat(renderer);
+            Assert.That(SumRegionLuminance(px, 0, Size / 2, 0, Size), Is.GreaterThan(10f), "Translated near cube should survive downstream DepthMask.");
+            Assert.That(SumRegionLuminance(px, Size / 2, Size, 0, Size), Is.LessThan(0.1f), "Translated far cube should still be masked out after 2D Transform.");
+        });
+    }
+
+    private static Scene3D CreateFocusComparisonScene(bool dofEnabled, bool includeNearForeground = false)
+    {
+        var scene = new Scene3D
+        {
+            RenderWidth = { Value = Size },
+            RenderHeight = { Value = Size },
+            BackgroundColor = { Value = Colors.Black },
+            AntiAliasing = { Value = AntiAliasingMode.Off },
+            Camera =
+            {
+                Value = new PerspectiveCamera
+                {
+                    Position = { Value = new Vector3(0, 0, -10) },
+                    Target = { Value = Vector3.Zero },
+                    Up = { Value = -Vector3.UnitY },
+                    NearPlane = { Value = 1f },
+                    FarPlane = { Value = 200f },
+                    FieldOfView = { Value = 45f },
+                    DepthOfField = { Value = dofEnabled },
+                    FocusMode = { Value = CameraFocusMode.Distance },
+                    FocusDistance = { Value = 9.5f }, // right on the front face of left cube
+                    BlurRadius = { Value = 12f },
+                }
+            }
+        };
+
+        // Left: in-focus green box (front face at z = -0.5, linear depth = 9.5)
+        scene.Objects.Add(new Cube3D
+        {
+            Width = { Value = 2.0f },
+            Height = { Value = 4.0f },
+            Depth = { Value = 1.0f },
+            Position = { Value = new Vector3(-2.0f, 0, 0) },
+            Material = { Value = new UnlitMaterial { Color = { Value = Colors.Lime }, AlphaMode = { Value = AlphaMode.Opaque } } },
+        });
+
+        // Right: far blue box (front face at z = +20, linear depth = 30.0)
+        scene.Objects.Add(new Cube3D
+        {
+            Width = { Value = 6.0f },
+            Height = { Value = 12.0f },
+            Depth = { Value = 1.0f },
+            Position = { Value = new Vector3(6.0f, 0, 20.5f) },
+            Material = { Value = new UnlitMaterial { Color = { Value = Colors.Blue }, AlphaMode = { Value = AlphaMode.Opaque } } },
+        });
+
+        if (includeNearForeground)
+        {
+            // Upper-left foreground red cube at z = -5.5 (front face depth = 4.25 < FocusDistance 9.5),
+            // overlapping the upper portion of the sharp in-focus green box behind it.
+            scene.Objects.Add(new Cube3D
+            {
+                Width = { Value = 0.9f },
+                Height = { Value = 0.9f },
+                Depth = { Value = 0.5f },
+                Position = { Value = new Vector3(-0.9f, -0.75f, -5.5f) },
+                Material = { Value = new UnlitMaterial { Color = { Value = Colors.Red }, AlphaMode = { Value = AlphaMode.Opaque } } },
+            });
+        }
+
+        return scene;
+    }
+
+    private static Scene3D CreateSingleCubeScene(
+        Vector3 position, float width, float height, Color cubeColor, Color backgroundColor)
+    {
+        var scene = new Scene3D
+        {
+            RenderWidth = { Value = Size },
+            RenderHeight = { Value = Size },
+            BackgroundColor = { Value = backgroundColor },
+            AntiAliasing = { Value = AntiAliasingMode.Off },
+            Camera =
+            {
+                Value = new PerspectiveCamera
+                {
+                    Position = { Value = new Vector3(0, 0, -10) },
+                    Target = { Value = Vector3.Zero },
+                    Up = { Value = -Vector3.UnitY },
+                    NearPlane = { Value = 1f },
+                    FarPlane = { Value = 200f },
+                    FieldOfView = { Value = 45f },
+                }
+            }
+        };
+
+        scene.Objects.Add(new Cube3D
+        {
+            Width = { Value = width },
+            Height = { Value = height },
+            Depth = { Value = 1.0f },
+            Position = { Value = position },
+            Material = { Value = new UnlitMaterial { Color = { Value = cubeColor }, AlphaMode = { Value = AlphaMode.Opaque } } },
+        });
+
+        return scene;
+    }
+
+    private static Scene3D CreateTwoBrightCubesScene()
+    {
+        var scene = new Scene3D
+        {
+            RenderWidth = { Value = Size },
+            RenderHeight = { Value = Size },
+            BackgroundColor = { Value = Colors.Black },
+            AntiAliasing = { Value = AntiAliasingMode.Off },
+            Camera =
+            {
+                Value = new PerspectiveCamera
+                {
+                    Position = { Value = new Vector3(0, 0, -10) },
+                    Target = { Value = Vector3.Zero },
+                    Up = { Value = -Vector3.UnitY },
+                    NearPlane = { Value = 1f },
+                    FarPlane = { Value = 200f },
+                    FieldOfView = { Value = 45f },
+                }
+            }
+        };
+
+        // Left: near bright white cube (front face depth = 9.5)
+        scene.Objects.Add(new Cube3D
+        {
+            Width = { Value = 1.6f },
+            Height = { Value = 1.6f },
+            Depth = { Value = 1.0f },
+            Position = { Value = new Vector3(-2.0f, 0, 0) },
+            Material = { Value = new UnlitMaterial { Color = { Value = Colors.White }, AlphaMode = { Value = AlphaMode.Opaque } } },
+        });
+
+        // Right: far bright white cube (front face depth = 29.5)
+        scene.Objects.Add(new Cube3D
+        {
+            Width = { Value = 4.8f },
+            Height = { Value = 4.8f },
+            Depth = { Value = 1.0f },
+            Position = { Value = new Vector3(6.0f, 0, 20.0f) },
+            Material = { Value = new UnlitMaterial { Color = { Value = Colors.White }, AlphaMode = { Value = AlphaMode.Opaque } } },
+        });
+
+        return scene;
+    }
+
+    private static float[] RenderRgbaFloat(Scene3D scene, RenderIntent intent = RenderIntent.Preview)
+    {
+        using Scene3D.Resource resource = scene.ToResource(CompositionContext.Default);
+        using var root = new ContainerRenderNode();
+        using (var graphics = new GraphicsContext2D(root, new Size(Size, Size)))
+        {
+            graphics.DrawDrawable(resource);
+        }
+
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = intent,
+            TargetDomain = new Rect(0, 0, Size, Size),
+            OutputScale = 1f,
+            MaxWorkingScale = 1f,
+            CacheOptions = RenderCacheOptions.Disabled,
+        });
+
+        return RasterizeRgbaFloat(renderer);
+    }
+
+    private static float[] RasterizeRgbaFloat(RenderNodeRenderer renderer)
+    {
+        using var target = RenderTarget.Create(Size, Size);
+        Assert.That(target, Is.Not.Null);
+        using (var canvas = new ImmediateCanvas(target!, RenderIntent.Preview))
+        {
+            canvas.Clear();
+            renderer.Render(canvas);
+        }
+
+        var result = new float[Size * Size * 4];
+        var info = new SKImageInfo(Size, Size, SKColorType.RgbaF32, SKAlphaType.Premul, SKColorSpace.CreateSrgbLinear());
+        GCHandle handle = GCHandle.Alloc(result, GCHandleType.Pinned);
+        try
+        {
+            using SKImage snapshot = target!.Value.Snapshot();
+            Assert.That(snapshot.ReadPixels(info, handle.AddrOfPinnedObject(), Size * 4 * sizeof(float), 0, 0), Is.True);
+        }
+        finally
+        {
+            handle.Free();
+        }
+        return result;
+    }
+
+    private static float MaxChannelDiff(float[] a, float[] b, int x, int y)
+    {
+        int i = (y * Size + x) * 4;
+        return MathF.Max(
+            MathF.Abs(a[i] - b[i]),
+            MathF.Max(MathF.Abs(a[i + 1] - b[i + 1]), MathF.Abs(a[i + 2] - b[i + 2])));
+    }
+
+    private static float MeasureHorizontalSpread(float[] pixels, int xStart, int xEnd, int y, int channel)
+    {
+        // Count fractional-intensity edge pixels (between 0.05 and 0.90) indicating blur transition width.
+        float spread = 0f;
+        for (int x = xStart; x < xEnd; x++)
+        {
+            float v = pixels[(y * Size + x) * 4 + channel];
+            if (v is > 0.02f and < 0.92f)
+                spread += 1f - MathF.Abs(v * 2f - 1f);
+        }
+        return spread;
+    }
+
+    private static float SumRegionLuminance(float[] pixels, int x0, int x1, int y0, int y1)
+    {
+        float sum = 0f;
+        for (int y = y0; y < y1; y++)
+        {
+            for (int x = x0; x < x1; x++)
+            {
+                int i = (y * Size + x) * 4;
+                sum += (pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3f;
+            }
+        }
+        return sum;
+    }
+
+    private static float MaxRegionLuminance(float[] pixels, int x0, int x1, int y0, int y1)
+    {
+        float max = 0f;
+        for (int y = y0; y < y1; y++)
+        {
+            for (int x = x0; x < x1; x++)
+            {
+                int i = (y * Size + x) * 4;
+                float l = (pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3f;
+                if (l > max) max = l;
+            }
+        }
+        return max;
+    }
+
+    private static float MeanAbsDiff(float[] a, float[] b, int x0, int x1, int y0, int y1)
+    {
+        float sum = 0f;
+        int count = 0;
+        for (int y = y0; y < y1; y++)
+        {
+            for (int x = x0; x < x1; x++)
+            {
+                int i = (y * Size + x) * 4;
+                sum += MathF.Abs(a[i] - b[i]) + MathF.Abs(a[i + 1] - b[i + 1]) + MathF.Abs(a[i + 2] - b[i + 2]);
+                count += 3;
+            }
+        }
+        return count > 0 ? sum / count : 0f;
+    }
+}

@@ -370,3 +370,376 @@ public sealed class EnvironmentLightingTests
 
     [Test]
     public void LightingIntensity_DoublesTheEnvironmentLightButNotTheBackground()
+    {
+        GpuTestEnvironment.EnsureAvailable();
+        GpuTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            ProceduralSkybox skybox = SolidSky(Color.FromRgb(160, 160, 160));
+            skybox.LightsScene.Value = true;
+            using var scene = new TestScene(skybox);
+            scene.Scene.Objects.Add(new Sphere3D
+            {
+                Radius = { Value = 100f },
+                Material = { Value = Dielectric(Color.FromRgb(160, 160, 160), 0.8f) },
+            });
+            Look(scene.Camera, -Vector3.UnitZ);
+
+            Frame single = scene.Render();
+            skybox.LightingIntensity.Value = 2f;
+            Frame doubled = scene.Render();
+
+            Assert.That(Vector4.Distance(doubled.Pixel(2, 2), single.Pixel(2, 2)), Is.LessThan(0.005f),
+                "Background should not change with LightingIntensity.");
+            for (int channel = 0; channel < 3; channel++)
+            {
+                float before = single.Center[channel];
+                float after = doubled.Center[channel];
+                Assert.That(before, Is.GreaterThan(0.05f), $"channel {channel} too dark to measure");
+                Assert.That(after, Is.EqualTo(before * 2f).Within(0.04f), $"channel {channel}");
+            }
+        });
+    }
+
+    [Test]
+    public void FadingTheLightingIntensity_EndsDarkAndDoesNotCaptureAgain()
+    {
+        GpuTestEnvironment.EnsureAvailable();
+        GpuTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            ProceduralSkybox skybox = SolidSky(Colors.White);
+            skybox.LightsScene.Value = true;
+            using var scene = new TestScene(skybox, ambientIntensity: 1f);
+            scene.Scene.Objects.Add(new Sphere3D
+            {
+                Radius = { Value = 100f },
+                Material = { Value = Dielectric(Colors.White, 1f) },
+            });
+            Look(scene.Camera, -Vector3.UnitZ);
+
+            foreach (float intensity in (float[])[1f, 0.5f, 0.01f, 0f])
+            {
+                skybox.LightingIntensity.Value = intensity;
+                Assert.That(scene.Render().Center.X, Is.EqualTo(intensity).Within(0.05f));
+            }
+
+            Assert.That(scene.CaptureCount, Is.EqualTo(1));
+
+            // A change that comes together with the intensity still has to be captured.
+            skybox.LightingIntensity.Value = 1f;
+            skybox.Tint.Value = Colors.Red;
+            Vector4 tinted = scene.Render().Center;
+            Assert.That(scene.CaptureCount, Is.EqualTo(2));
+            Assert.That(tinted.Y, Is.LessThan(0.05f));
+        });
+    }
+
+    [Test]
+    public void HalfTransparentSkybox_BlendsEnvironmentWithFlatAmbient()
+    {
+        GpuTestEnvironment.EnsureAvailable();
+        GpuTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            ProceduralSkybox skybox = SolidSky(Colors.White);
+            skybox.LightsScene.Value = true;
+            skybox.ShowBackground.Value = false;
+            using var scene = new TestScene(skybox, ambientIntensity: 1f);
+            scene.Scene.AmbientColor.Value = Colors.Red;
+            scene.Scene.Objects.Add(new Sphere3D
+            {
+                Radius = { Value = 100f },
+                Material = { Value = Dielectric(Colors.White, 1f) },
+            });
+            Look(scene.Camera, -Vector3.UnitZ);
+
+            Frame full = scene.Render();
+
+            skybox.Opacity.Value = 0.5f;
+            Frame half = scene.Render();
+
+            skybox.LightsScene.Value = false;
+            Frame flat = scene.Render();
+
+            Vector4 flatColor = flat.Center;
+            Vector4 fullColor = full.Center;
+            Vector4 halfColor = half.Center;
+            Assert.That(flatColor.Y, Is.LessThan(0.05f), "flat ambient should be red");
+            Assert.That(fullColor.Y, Is.GreaterThan(0.8f), "full environment should be white");
+            Assert.That(halfColor.Y, Is.InRange(0.25f, 0.75f), $"green half {halfColor}");
+            Assert.That(halfColor.Z, Is.InRange(0.25f, 0.75f), $"blue half {halfColor}");
+            Assert.That(halfColor.Y, Is.EqualTo(fullColor.Y * 0.5f).Within(0.05f));
+        });
+    }
+
+    [Test]
+    public void SkyboxRotation_RotatesTheLighting()
+    {
+        GpuTestEnvironment.EnsureAvailable();
+        GpuTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            var skybox = new ProceduralSkybox
+            {
+                SkyColor = { Value = Colors.Red },
+                HorizonColor = { Value = Colors.Black },
+                GroundColor = { Value = Colors.Blue },
+                HorizonExponent = { Value = 1f },
+                SunIntensity = { Value = 0f },
+                LightsScene = { Value = true },
+                ShowBackground = { Value = false },
+            };
+            using var scene = new TestScene(skybox);
+            scene.Scene.Objects.Add(new Sphere3D
+            {
+                Radius = { Value = 100f },
+                Material = { Value = Metal(Colors.White, 0.04f) },
+            });
+            Look(scene.Camera, -Vector3.UnitY);
+
+            Vector4 before = scene.Render().Center;
+            Assert.That(before.X, Is.GreaterThan(before.Z * 2f), $"up should reflect red sky, got {before}");
+
+            skybox.Rotation.Value = new Vector3(180f, 0f, 0f);
+            Vector4 after = scene.Render().Center;
+            Assert.That(after.Z, Is.GreaterThan(after.X * 2f), $"rotated up should reflect blue ground, got {after}");
+        });
+    }
+
+    [Test]
+    public void Caching_MovingCameraDoesNotCaptureButChangingSkyColorDoes()
+    {
+        GpuTestEnvironment.EnsureAvailable();
+        GpuTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            ProceduralSkybox skybox = SolidSky(Colors.Red);
+            skybox.LightsScene.Value = true;
+            using var scene = new TestScene(skybox);
+            scene.Scene.Objects.Add(new Sphere3D
+            {
+                Radius = { Value = 100f },
+                Material = { Value = Dielectric(Colors.White, 0.8f) },
+            });
+            Look(scene.Camera, -Vector3.UnitZ);
+            scene.Render();
+            Assert.That(scene.CaptureCount, Is.EqualTo(1));
+
+            scene.Camera.Position.Value += new Vector3(20f, 0f, 0f);
+            scene.Render();
+            Assert.That(scene.CaptureCount, Is.EqualTo(1), "Moving the camera must not recapture.");
+
+            skybox.SkyColor.Value = Colors.Lime;
+            skybox.HorizonColor.Value = Colors.Lime;
+            skybox.GroundColor.Value = Colors.Lime;
+            scene.Render();
+            Assert.That(scene.CaptureCount, Is.EqualTo(2), "Changing the sky color must recapture.");
+        });
+    }
+
+    [Test]
+    public void Caching_ChangingDrawableBehindADrawableTextureSourceRecaptures()
+    {
+        GpuTestEnvironment.EnsureAvailable();
+        GpuTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            DrawableTextureSource texture = MakeDrawableTexture(Colors.Red);
+            var rectangle = (RectShape)texture.Drawable.Value!;
+            var skybox = new EquirectangularSkybox
+            {
+                Texture = { Value = texture },
+                LightsScene = { Value = true },
+                ShowBackground = { Value = false },
+            };
+            using var scene = new TestScene(skybox);
+            scene.Scene.Objects.Add(new Sphere3D
+            {
+                Radius = { Value = 100f },
+                Material = { Value = Dielectric(Colors.White, 1f) },
+            });
+            Look(scene.Camera, -Vector3.UnitZ);
+            scene.Render();
+            int before = scene.CaptureCount;
+            Assert.That(before, Is.GreaterThanOrEqualTo(1));
+
+            rectangle.Fill.Value = new SolidColorBrush(Colors.Lime);
+            scene.Render();
+            Assert.That(scene.CaptureCount, Is.GreaterThan(before),
+                "Changing the drawable must capture the changed environment.");
+        });
+    }
+
+    [TestCase(AntiAliasingMode.Off)]
+    [TestCase(AntiAliasingMode.Msaa4x)]
+    public void MsaaAndResize_WorkWithEnvironmentLighting(AntiAliasingMode antiAliasing)
+    {
+        GpuTestEnvironment.EnsureAvailable();
+        GpuTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            ProceduralSkybox skybox = SolidSky(Colors.White);
+            skybox.LightsScene.Value = true;
+            using var scene = new TestScene(skybox, antiAliasing: antiAliasing);
+            scene.Scene.Objects.Add(new Sphere3D
+            {
+                Radius = { Value = 100f },
+                Material = { Value = Dielectric(Colors.White, 1f) },
+            });
+            Look(scene.Camera, -Vector3.UnitZ);
+
+            Frame initial = scene.Render();
+            Assert.That(initial.Center.X, Is.GreaterThan(0.5f));
+            if (antiAliasing == AntiAliasingMode.Msaa4x)
+                Assert.That(initial.SampleCount, Is.EqualTo(4));
+
+            scene.Scene.RenderWidth.Value = 80;
+            scene.Scene.RenderHeight.Value = 48;
+            Frame resized = scene.Render();
+            Assert.That(resized.Size, Is.EqualTo(new PixelSize(80, 48)));
+            Assert.That(resized.Center.X, Is.GreaterThan(0.5f), "resized center should stay lit");
+        });
+    }
+
+    private static ProceduralSkybox SolidSky(Color color)
+        => new()
+        {
+            SkyColor = { Value = color },
+            HorizonColor = { Value = color },
+            GroundColor = { Value = color },
+            SunIntensity = { Value = 0f },
+            ShowBackground = { Value = true },
+            LightsScene = { Value = false },
+        };
+
+    private static PBRMaterial Metal(Color albedo, float roughness)
+        => new()
+        {
+            Albedo = { Value = albedo },
+            Metallic = { Value = 1f },
+            Roughness = { Value = roughness },
+        };
+
+    private static PBRMaterial Dielectric(Color albedo, float roughness)
+        => new()
+        {
+            Albedo = { Value = albedo },
+            Metallic = { Value = 0f },
+            Roughness = { Value = roughness },
+        };
+
+    private static DrawableTextureSource MakeDrawableTexture(Color color)
+        => new()
+        {
+            Drawable =
+            {
+                Value = new RectShape
+                {
+                    Width = { Value = 64 },
+                    Height = { Value = 32 },
+                    Fill = { Value = new SolidColorBrush(color) },
+                },
+            },
+            TextureWidth = { Value = 64 },
+            TextureHeight = { Value = 32 },
+        };
+
+    private static void Look(Camera3D camera, Vector3 targetDirection)
+    {
+        Vector3 direction = Vector3.Normalize(targetDirection);
+        camera.Position.Value = direction * CameraDistance;
+        camera.Target.Value = Vector3.Zero;
+        camera.Up.Value = MathF.Abs(direction.Y) > 0.9f ? Vector3.UnitZ : -Vector3.UnitY;
+    }
+
+    private static void WithImage(int width, int height, Func<int, int, SKColor> color, Action<ImageTextureSource> use)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"beutl-envlight-{Guid.NewGuid():N}.png");
+        try
+        {
+            using var bitmap = new SKBitmap(width, height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
+            for (int y = 0; y < height; y++)
+            {
+                for (int x = 0; x < width; x++)
+                    bitmap.SetPixel(x, y, color(x, y));
+            }
+            using SKData data = bitmap.Encode(SKEncodedImageFormat.Png, 100);
+            using (FileStream stream = File.Create(path))
+                data.SaveTo(stream);
+
+            var image = new ImageSource();
+            image.ReadFrom(new Uri(path));
+            use(new ImageTextureSource { Source = { Value = image } });
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    private static Vector4 ReadPixel(ReadOnlySpan<Half> pixels, int width, int x, int y)
+    {
+        int i = (y * width + x) * 4;
+        return new Vector4((float)pixels[i], (float)pixels[i + 1], (float)pixels[i + 2], (float)pixels[i + 3]);
+    }
+
+    private sealed record Frame(Half[] Color, PixelSize Size, int SampleCount)
+    {
+        public Vector4 Center => Pixel(Size.Width / 2, Size.Height / 2);
+        public Vector4 Pixel(int x, int y) => ReadPixel(Color, Size.Width, x, y);
+    }
+
+    private sealed class TestScene : IDisposable
+    {
+        private readonly CompositionContext _context = CompositionContext.Default;
+        private readonly Scene3D.Resource _resource;
+        private readonly Scene3DRenderNode _node;
+
+        public TestScene(
+            Skybox3D? skybox,
+            int width = Size,
+            int height = Size,
+            AntiAliasingMode antiAliasing = AntiAliasingMode.Off,
+            float ambientIntensity = 0f)
+        {
+            Scene = new Scene3D
+            {
+                RenderWidth = { Value = width },
+                RenderHeight = { Value = height },
+                Skybox = { Value = skybox },
+                AmbientIntensity = { Value = ambientIntensity },
+                AntiAliasing = { Value = antiAliasing },
+            };
+            _resource = Scene.ToResource(_context);
+            _node = new Scene3DRenderNode(_resource);
+        }
+
+        public Scene3D Scene { get; }
+
+        public Camera3D Camera => Scene.Camera.Value!;
+
+        public int CaptureCount => _resource.Renderer?.EnvironmentCaptureCount ?? 0;
+
+        public Frame Render()
+        {
+            bool changed = false;
+            _resource.Reconcile(Scene, _context, ref changed);
+            _node.Update(_resource);
+            var size = new PixelSize((int)_resource.RenderWidth, (int)_resource.RenderHeight);
+            using var renderer = new RenderNodeRenderer(_node, new RenderNodeRenderRequest
+            {
+                Intent = RenderIntent.Preview,
+                TargetDomain = new Rect(0, 0, size.Width, size.Height),
+                OutputScale = 1,
+                MaxWorkingScale = 1,
+                CacheOptions = RenderCacheOptions.Disabled,
+            });
+            using var raster = renderer.Rasterize();
+            var depth = new float[size.Width * size.Height];
+            Assert.That(_resource.TryCopyDepth(depth, out PixelSize actual), Is.True);
+            Assert.That(actual, Is.EqualTo(size));
+            Renderer3D gpu = _resource.Renderer!;
+            return new Frame(MemoryMarshal.Cast<byte, Half>(gpu.DownloadPixels()).ToArray(), size, gpu.SampleCount);
+        }
+
+        public void Dispose()
+        {
+            _node.Dispose();
+            _resource.Dispose();
+        }
+    }
+}
