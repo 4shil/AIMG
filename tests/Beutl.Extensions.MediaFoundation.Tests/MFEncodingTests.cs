@@ -396,3 +396,401 @@ public class MFEncodingTests
                     foreach (float value in floats)
                         signal |= Math.Abs(value) > 0.05f;
                 }
+                if (flags.HasFlag(SourceReaderFlag.EndOfStream))
+                    break;
+            }
+            Assert.That(signal, Is.True, $"{codec} must contain the input signal.");
+            long expectedSamples = (long)Math.Round((double)input.SampleCount * sampleRate / input.SampleRate);
+            // Bound native frame padding instead of allowing a fixed fraction of the clip.
+            int padding = codec switch
+            {
+                MFAudioCodec.AAC => 2 * 1024,
+                MFAudioCodec.MP3 => 2 * 1152,
+                MFAudioCodec.WMA => 2 * 2048,
+                MFAudioCodec.ALAC => 4096,
+                _ => 0,
+            };
+            // Budget three MP3 frames for priming/trimming and 5 ms for AVI timestamp rounding.
+            // Other paths permit only a single sample of resampling rounding.
+            int trimming = codec == MFAudioCodec.MP3 ? 3 * 1152
+                : Path.GetExtension(file) == ".avi" ? sampleRate / 200 : input.SampleRate == sampleRate ? 0 : 1;
+            Assert.That(sampleCount, Is.InRange(expectedSamples - trimming, expectedSamples + padding),
+                $"{codec} must preserve the input duration within codec framing and container rounding limits.");
+        });
+    }
+
+    private static byte[] CopyBuffer(IMFMediaBuffer buffer)
+    {
+        buffer.Lock(out nint data, out _, out int length);
+        try
+        {
+            byte[] result = new byte[length];
+            Marshal.Copy(data, result, 0, length);
+            return result;
+        }
+        finally
+        {
+            buffer.Unlock();
+        }
+    }
+
+    [Test]
+    public async Task Encode_DisabledVideo_DoesNotRenderFrames()
+    {
+        var controller = CreateController();
+        controller.VideoSettings.Codec.Value = MFVideoCodec.None;
+        using var frames = new FailingFrames();
+        using var samples = new TrackedSamples(44100, 44100);
+        await controller.Encode(frames, samples, CancellationToken.None);
+        using var reader = new MFDecoderInfo(new MFDecodingExtension())
+            .Open(controller.OutputFile, new MediaOptions(MediaMode.Audio));
+        Assert.That(reader, Is.Not.Null);
+        Assert.That(reader!.HasVideo, Is.False);
+    }
+
+    [Test]
+    public async Task Encode_DisabledAudio_DoesNotRequestSamples()
+    {
+        var controller = CreateController();
+        controller.AudioSettings.Codec.Value = MFAudioCodec.None;
+        using var frames = new GradientFrameProvider(1, new Rational(30, 1), 64, 48);
+        using var samples = new TrackedSamples(44100, 0);
+        await controller.Encode(frames, samples, CancellationToken.None);
+        Assert.That(samples.RequestedSamples, Is.Zero);
+        using var reader = new MFDecoderInfo(new MFDecodingExtension())
+            .Open(controller.OutputFile, new MediaOptions(MediaMode.Video));
+        Assert.That(reader, Is.Not.Null);
+        Assert.That(reader!.HasAudio, Is.False);
+    }
+
+    [TestCase(".mp4", MFVideoCodec.WMV9, MFAudioCodec.Auto)]
+    [TestCase(".wmv", MFVideoCodec.H264, MFAudioCodec.Auto)]
+    [TestCase(".wav", MFVideoCodec.Auto, MFAudioCodec.AAC)]
+    [TestCase(".mp3", MFVideoCodec.Auto, MFAudioCodec.None)]
+    [TestCase(".avi", MFVideoCodec.None, MFAudioCodec.Auto)]
+    public void Encode_InvalidCodecCombination_DoesNotTruncateExistingFile(
+        string extension, MFVideoCodec videoCodec, MFAudioCodec audioCodec)
+    {
+        var controller = CreateController(extension);
+        controller.VideoSettings.Codec.Value = videoCodec;
+        controller.AudioSettings.Codec.Value = audioCodec;
+        File.WriteAllText(controller.OutputFile, "keep existing file");
+        using var frames = new FailingFrames();
+        using var samples = new TrackedSamples(44100, 44100);
+        Assert.That(async () => await controller.Encode(frames, samples, CancellationToken.None), Throws.ArgumentException);
+        Assert.That(File.ReadAllText(controller.OutputFile), Is.EqualTo("keep existing file"));
+    }
+
+    [Test]
+    public void Encode_UnsupportedAudioRate_DoesNotTruncateExistingFile()
+    {
+        var controller = CreateController(".mp3");
+        controller.AudioSettings.SampleRate.Value = 12345;
+        File.WriteAllText(controller.OutputFile, "keep existing file");
+        using var frames = new FailingFrames();
+        using var samples = new TrackedSamples(44100, 44100);
+        Assert.That(async () => await controller.Encode(frames, samples, CancellationToken.None),
+            Throws.TypeOf<NotSupportedException>().With.Message.Contains("12345"));
+        Assert.That(File.ReadAllText(controller.OutputFile), Is.EqualTo("keep existing file"));
+    }
+
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void Encode_CancellationThrowsAndReleasesOutput(bool beforeStart, bool existingFile)
+    {
+        var controller = CreateController();
+        if (existingFile) File.WriteAllText(controller.OutputFile, "keep existing file");
+        using var cancellation = new CancellationTokenSource();
+        using var frames = new CancelAfterFirstFrameProvider(cancellation, 30, new Rational(30, 1), 64, 48);
+        using var samples = new TrackedSamples(44100, 44100);
+        if (beforeStart) cancellation.Cancel();
+
+        Assert.That(async () => await controller.Encode(frames, samples, cancellation.Token),
+            Throws.InstanceOf<OperationCanceledException>());
+        Assert.That(samples.WasDisposed, Is.False);
+        Assert.That(Directory.GetDirectories(_directory), Is.Empty);
+        if (existingFile)
+            Assert.That(File.ReadAllText(controller.OutputFile), Is.EqualTo("keep existing file"));
+        else if (beforeStart)
+            Assert.That(File.Exists(controller.OutputFile), Is.False);
+        else
+            using (File.Open(controller.OutputFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+    }
+
+    [Test]
+    public void Encode_UnsupportedVideoSize_DoesNotTruncateExistingFile()
+    {
+        var controller = CreateController();
+        controller.VideoSettings.DestinationSize.Value = new PixelSize(2, 2);
+        File.WriteAllText(controller.OutputFile, "keep existing file");
+        using var frames = new FailingFrames();
+        using var samples = new TrackedSamples(0, 0);
+        Assert.That(async () => await controller.Encode(frames, samples, CancellationToken.None),
+            Throws.TypeOf<SharpGen.Runtime.SharpGenException>());
+        Assert.That(File.ReadAllText(controller.OutputFile), Is.EqualTo("keep existing file"));
+        Assert.That(Directory.GetDirectories(_directory), Is.Empty);
+    }
+
+    [Test]
+    public void Encode_InvalidSettingsDoNotTruncateExistingFile()
+    {
+        var controller = CreateController();
+        controller.VideoSettings.DestinationSize.Value = new PixelSize(63, 48);
+        File.WriteAllText(controller.OutputFile, "keep existing file");
+        using var frames = new GradientFrameProvider(1, new Rational(30, 1), 64, 48);
+        using var samples = new TrackedSamples(0, 0);
+        Assert.That(async () => await controller.Encode(frames, samples, CancellationToken.None),
+            Throws.ArgumentException.With.Message.Contains("even"));
+        Assert.That(File.ReadAllText(controller.OutputFile), Is.EqualTo("keep existing file"));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Encode_AsynchronousProviderFailurePropagatesAndReleasesOutput(bool existingFile)
+    {
+        var controller = CreateController();
+        if (existingFile) File.WriteAllText(controller.OutputFile, "keep existing file");
+        using var frames = new FailingFrames();
+        using var samples = new TrackedSamples(44100, 44100);
+        Assert.That(async () => await controller.Encode(frames, samples, CancellationToken.None),
+            Throws.InvalidOperationException.With.Message.EqualTo("Render failed."));
+        Assert.That(frames.WasDisposed, Is.False);
+        Assert.That(samples.WasDisposed, Is.False);
+        Assert.That(Directory.GetDirectories(_directory), Is.Empty);
+        if (existingFile)
+            Assert.That(File.ReadAllText(controller.OutputFile), Is.EqualTo("keep existing file"));
+        using (File.Open(controller.OutputFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+    }
+
+    [Test]
+    public async Task A_stalled_finalize_fails_the_export_without_holding_the_media_foundation_thread()
+    {
+        using var stall = new StalledFinalize();
+        var controller = Configure(new MFEncodingController(Path.Combine(_directory, "output.avi"))
+        {
+            FinalizeStallLimit = TimeSpan.FromSeconds(1),
+            FinalizeWriter = stall.Run,
+        });
+        using var frames = new GradientFrameProvider(3, new Rational(30, 1), 64, 48);
+        using var samples = new TrackedSamples(0, 0);
+
+        Task encode = controller.Encode(frames, samples, CancellationToken.None).AsTask();
+        await stall.Entered.WaitAsync(TimeSpan.FromMinutes(1));
+
+        // Every reader waits for this thread.
+        await MFThread.Dispatcher.InvokeAsync(() => { }).WaitAsync(TimeSpan.FromSeconds(30));
+        await Assert.ThrowsAsync<TimeoutException>(() => encode);
+        Assert.That(stall.HasReturned, Is.False, "The call is given up on, not finished.");
+
+        stall.Release();
+        await WaitUntilClosed(controller.OutputFile);
+    }
+
+    [Test]
+    public async Task Cancelling_a_stalled_finalize_stops_the_export()
+    {
+        using var stall = new StalledFinalize();
+        using var cancellation = new CancellationTokenSource();
+        var controller = Configure(new MFEncodingController(Path.Combine(_directory, "output.avi"))
+        {
+            FinalizeWriter = stall.Run,
+        });
+        using var frames = new GradientFrameProvider(3, new Rational(30, 1), 64, 48);
+        using var samples = new TrackedSamples(0, 0);
+
+        Task encode = controller.Encode(frames, samples, cancellation.Token).AsTask();
+        await stall.Entered.WaitAsync(TimeSpan.FromMinutes(1));
+        cancellation.Cancel();
+
+        await Assert.CatchAsync<OperationCanceledException>(() => encode);
+        Assert.That(stall.HasReturned, Is.False, "The call is given up on, not finished.");
+
+        stall.Release();
+        await WaitUntilClosed(controller.OutputFile);
+    }
+
+    // The writer's last reference goes just after the call returns.
+    private static async Task WaitUntilClosed(string file)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using var stream = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                return;
+            }
+            catch (IOException) when (attempt < 300)
+            {
+                await Task.Delay(100);
+            }
+        }
+    }
+
+    private MFEncodingController CreateController(string extension = ".mp4")
+        => Configure(new MFEncodingController(Path.Combine(_directory, "output" + extension)));
+
+    private static MFEncodingController Configure(MFEncodingController controller)
+    {
+        controller.VideoSettings.UseHardwareAcceleration.Value = false;
+        controller.VideoSettings.SourceSize.Value = new PixelSize(64, 48);
+        controller.VideoSettings.DestinationSize.Value = new PixelSize(64, 48);
+        return controller;
+    }
+
+    private sealed class TrackedSamples(long count, int rate) : ISampleProvider
+    {
+        public AudioChannelLayout ChannelLayout => AudioChannelLayout.Stereo;
+
+        private readonly SineSampleProvider _inner = new(count, rate);
+        public long SampleCount => count;
+        public long SampleRate => rate;
+        public long RequestedSamples { get; private set; }
+        public bool WasDisposed { get; private set; }
+
+        public async ValueTask<AudioBuffer?> ReadNextSamples(int length)
+        {
+            await Task.Yield();
+            Assert.That(length, Is.InRange(1, count - RequestedSamples));
+            RequestedSamples += length;
+            return await _inner.ReadNextSamples(length);
+        }
+
+        public void Dispose() => WasDisposed = true;
+    }
+
+    // A Finalize that does not return until the test lets it.
+    private sealed class StalledFinalize : IDisposable
+    {
+        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ManualResetEventSlim _released = new();
+
+        public Task Entered => _entered.Task;
+
+        public bool HasReturned { get; private set; }
+
+        public void Run(IMFSinkWriter writer)
+        {
+            _entered.SetResult();
+            _released.Wait();
+            writer.Finalize();
+            HasReturned = true;
+        }
+
+        public void Release() => _released.Set();
+
+        // A failed test must not leave the call waiting on a disposed event.
+        public void Dispose() => Release();
+    }
+
+    private sealed class FailingFrames : IFrameProvider
+    {
+        public long FrameCount => 30;
+        public Rational FrameRate => new(30, 1);
+        public bool WasDisposed { get; private set; }
+
+        public async ValueTask<Bitmap?> ReadNextFrame()
+        {
+            await Task.Yield();
+            throw new InvalidOperationException("Render failed.");
+        }
+
+        public void Dispose() => WasDisposed = true;
+    }
+}
+
+[TestFixture]
+public class MFFinalizeWaitTests
+{
+    private static readonly TimeSpan s_limit = TimeSpan.FromMilliseconds(600);
+
+    [Test]
+    public async Task A_call_that_keeps_writing_is_waited_for()
+    {
+        var finalizing = new TaskCompletionSource();
+        long length = 0;
+        var elapsed = Stopwatch.StartNew();
+
+        await MFEncodingController.WaitForFinalize(finalizing.Task, () =>
+        {
+            if (elapsed.Elapsed >= s_limit * 3) finalizing.TrySetResult();
+            return ++length;
+        }, s_limit, CancellationToken.None);
+
+        Assert.That(finalizing.Task.IsCompleted, Is.True);
+    }
+
+    [Test]
+    public async Task A_call_that_stops_writing_is_reported()
+    {
+        var elapsed = Stopwatch.StartNew();
+
+        await Assert.ThrowsAsync<TimeoutException>(() => MFEncodingController.WaitForFinalize(
+            new TaskCompletionSource().Task, () => 0, s_limit, CancellationToken.None));
+
+        Assert.That(elapsed.Elapsed, Is.GreaterThanOrEqualTo(s_limit));
+    }
+
+    [Test]
+    public async Task A_failed_call_reports_its_failure()
+    {
+        await Assert.ThrowsAsync<InvalidOperationException>(() => MFEncodingController.WaitForFinalize(
+            Task.FromException(new InvalidOperationException()), () => 0, s_limit, CancellationToken.None));
+    }
+
+    [Test]
+    public async Task Cancelling_gives_up_on_a_call_that_stopped_writing()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.CancelAfter(s_limit);
+
+        await Assert.CatchAsync<OperationCanceledException>(() => MFEncodingController.WaitForFinalize(
+            new TaskCompletionSource().Task, () => 0, TimeSpan.FromHours(1), cancellation.Token));
+    }
+
+    [Test]
+    public async Task Cancelling_gives_up_on_a_call_that_keeps_writing()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        long length = 0;
+
+        await Assert.CatchAsync<OperationCanceledException>(() => MFEncodingController.WaitForFinalize(
+                new TaskCompletionSource().Task, () => ++length, TimeSpan.FromHours(1), cancellation.Token)
+            .WaitAsync(TimeSpan.FromSeconds(30)));
+    }
+
+    [Test]
+    public async Task Cancelling_lets_a_call_about_to_return_release_the_file()
+    {
+        var finalizing = new TaskCompletionSource();
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        _ = Task.Delay(s_limit).ContinueWith(_ => finalizing.SetResult(), TaskScheduler.Default);
+
+        await Assert.CatchAsync<OperationCanceledException>(() => MFEncodingController.WaitForFinalize(
+            finalizing.Task, () => 0, TimeSpan.FromHours(1), cancellation.Token));
+
+        Assert.That(finalizing.Task.IsCompleted, Is.True);
+    }
+}
+
+[TestFixture]
+public class MFEncodingTimestampTests
+{
+    [Test]
+    public void FractionalRateDoesNotAccumulateRoundingError()
+    {
+        Assert.That(MFEncodingController.GetTimestamp(30000, 30000, 1001), Is.EqualTo(1001L * TimeSpan.TicksPerSecond));
+        Assert.That(MFEncodingController.GetTimestamp(1, 30000, 1001), Is.EqualTo(333666));
+        Assert.That(MFEncodingController.GetTimestamp(2, 30000, 1001), Is.EqualTo(667333));
+    }
+
+    [Test]
+    public void LongTimelineDoesNotOverflowIntermediateProduct()
+    {
+        long position = 44100L * 86400 * 365;
+        Assert.That(MFEncodingController.GetTimestamp(position, 44100), Is.EqualTo(TimeSpan.TicksPerDay * 365));
+    }
+}

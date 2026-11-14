@@ -302,3 +302,307 @@ public sealed class ToolJsonFilePathsTests
         string patchPath = Path.Combine(dir, "unlock.json");
         var patch = new JsonObject
         {
+            ["Elements"] = new JsonArray(
+                new JsonObject
+                {
+                    ["Id"] = locked.Id.Value.ToString(),
+                    ["IsLocked"] = false,
+                    ["Name"] = "Tampered"
+                })
+        };
+        File.WriteAllText(patchPath, patch.ToJsonString(), Encoding.UTF8);
+
+        ToolResult<ApplyEditResponse> result = edits.ApplyEdit(
+            patchPath: patchPath,
+            schemaVersion: SchemaVersion.Current);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.False);
+            Assert.That(result.Error!.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(locked.IsLocked.Value, Is.True);
+            Assert.That(locked.Name.Value, Is.EqualTo("Locked"));
+        });
+    }
+
+    [Test]
+    public void Apply_edit_validates_exclusivity_paths_and_json_shape()
+    {
+        string dir = TestWorkspace.CreateDirectory();
+        using var session = new AgentToolkitTestSession(new Scene(640, 360, "Scene"));
+        EditTools edits = session.CreateEditTools();
+
+        string arrayPath = Path.Combine(dir, "array.json");
+        File.WriteAllText(arrayPath, "[]", Encoding.UTF8);
+
+        string malformedPath = Path.Combine(dir, "bad.json");
+        File.WriteAllText(malformedPath, "{ invalid", Encoding.UTF8);
+
+        string invalidUtf8Path = Path.Combine(dir, "invalid-utf8.json");
+        File.WriteAllBytes(invalidUtf8Path, [.. "{\"a"u8, 0xFF, .. "\":1}"u8]);
+
+        string missingPath = Path.Combine(dir, "missing.json");
+
+        ToolResult<ApplyEditResponse> none = edits.ApplyEdit(schemaVersion: SchemaVersion.Current);
+        ToolResult<ApplyEditResponse> bothInlineAndPath = edits.ApplyEdit(
+            patch: new JsonObject(),
+            patchPath: arrayPath,
+            schemaVersion: SchemaVersion.Current);
+        ToolResult<ApplyEditResponse> bothPaths = edits.ApplyEdit(
+            desiredPath: arrayPath,
+            patchPath: arrayPath,
+            schemaVersion: SchemaVersion.Current);
+        ToolResult<ApplyEditResponse> relative = edits.ApplyEdit(
+            patchPath: "patch.json",
+            schemaVersion: SchemaVersion.Current);
+        ToolResult<ApplyEditResponse> missing = edits.ApplyEdit(
+            patchPath: missingPath,
+            schemaVersion: SchemaVersion.Current);
+        ToolResult<ApplyEditResponse> directory = edits.ApplyEdit(
+            patchPath: dir,
+            schemaVersion: SchemaVersion.Current);
+        ToolResult<ApplyEditResponse> wrongRoot = edits.ApplyEdit(
+            patchPath: arrayPath,
+            schemaVersion: SchemaVersion.Current);
+        ToolResult<ApplyEditResponse> malformed = edits.ApplyEdit(
+            desiredPath: malformedPath,
+            schemaVersion: SchemaVersion.Current);
+        ToolResult<ApplyEditResponse> invalidUtf8 = edits.ApplyEdit(
+            patchPath: invalidUtf8Path,
+            schemaVersion: SchemaVersion.Current);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(none.Error?.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(bothInlineAndPath.Error?.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(bothPaths.Error?.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(relative.Error?.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(missing.Error?.Code, Is.EqualTo(ErrorCode.MediaNotFound));
+            Assert.That(directory.Error?.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(wrongRoot.Error?.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(malformed.Error?.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(invalidUtf8.Error?.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(invalidUtf8.Error?.Target, Is.EqualTo("patchPath"));
+        });
+    }
+
+    [Test]
+    public void Edit_node_graph_operations_path_applies_and_validates_like_inline_operations()
+    {
+        string dir = TestWorkspace.CreateDirectory();
+        using var scene = new NodeGraphTestScene();
+        int undoBefore = scene.Session.History.UndoCount;
+
+        NodeGraphOperation[] ops = NodeGraphTestScene.OnePass(
+            NodeGraphTestScene.TintCode,
+            new JsonObject
+            {
+                ["In.params.tint"] = "1,0.5,0.25,1",
+                ["In.params.amount"] = 0.5
+            });
+        string opsPath = Path.Combine(dir, "ops.json");
+        File.WriteAllText(
+            opsPath,
+            JsonSerializer.Serialize(ops, JsonSerializerOptions.Web),
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+
+        ToolResult<EditNodeGraphResponse> preview = scene.Tools.EditNodeGraph(
+            scene.GraphId,
+            validateOnly: true,
+            operationsPath: opsPath);
+        Assert.Multiple(() =>
+        {
+            Assert.That(preview.IsSuccess, Is.True, preview.Error?.Message);
+            Assert.That(preview.Value!.Applied, Is.False);
+            Assert.That(preview.Value.Valid, Is.True);
+            Assert.That(scene.Graph.Nodes, Is.Empty);
+        });
+
+        ToolResult<EditNodeGraphResponse> applied = scene.Tools.EditNodeGraph(
+            scene.GraphId,
+            operationsPath: opsPath);
+        Assert.That(applied.IsSuccess, Is.True, applied.Error?.Message);
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied.Value!.Applied, Is.True);
+            Assert.That(applied.Value.Created.Select(n => n.Ref), Is.EqualTo(new[] { "input", "pass", "output" }));
+            Assert.That(scene.Graph.Nodes, Has.Count.EqualTo(3));
+            Assert.That(scene.Graph.AllConnections, Has.Count.EqualTo(2));
+            Assert.That(scene.Session.History.UndoCount, Is.EqualTo(undoBefore + 1));
+        });
+
+        Assert.That(scene.Session.History.Undo(), Is.True);
+        Assert.That(scene.Graph.Nodes, Is.Empty);
+    }
+
+    [Test]
+    public void Edit_node_graph_operations_path_validates_exclusivity_missing_files_and_operation_shape()
+    {
+        string dir = TestWorkspace.CreateDirectory();
+        using var scene = new NodeGraphTestScene();
+
+        string emptyPath = Path.Combine(dir, "empty.json");
+        File.WriteAllText(emptyPath, "[]", Encoding.UTF8);
+
+        string objectRootPath = Path.Combine(dir, "object.json");
+        File.WriteAllText(objectRootPath, "{}", Encoding.UTF8);
+
+        string nullItemPath = Path.Combine(dir, "null-item.json");
+        File.WriteAllText(nullItemPath, "[null]", Encoding.UTF8);
+
+        string badFieldTypePath = Path.Combine(dir, "bad-type.json");
+        File.WriteAllText(badFieldTypePath, "[{\"op\":\"add\",\"type\":\"TimeNode\",\"position\":\"nope\"}]", Encoding.UTF8);
+
+        string unknownFieldPath = Path.Combine(dir, "unknown-field.json");
+        File.WriteAllText(unknownFieldPath, "[{\"op\":\"add\",\"ref\":\"t\",\"typ\":\"TimeNode\"}]", Encoding.UTF8);
+
+        ToolResult<EditNodeGraphResponse> empty = scene.Tools.EditNodeGraph(scene.GraphId, operationsPath: emptyPath);
+        ToolResult<EditNodeGraphResponse> neither = scene.Tools.EditNodeGraph(scene.GraphId);
+        ToolResult<EditNodeGraphResponse> both = scene.Tools.EditNodeGraph(scene.GraphId, operations: [], operationsPath: emptyPath);
+        ToolResult<EditNodeGraphResponse> relative = scene.Tools.EditNodeGraph(scene.GraphId, operationsPath: "ops.json");
+        ToolResult<EditNodeGraphResponse> missing = scene.Tools.EditNodeGraph(scene.GraphId, operationsPath: Path.Combine(dir, "missing.json"));
+        ToolResult<EditNodeGraphResponse> objectRoot = scene.Tools.EditNodeGraph(scene.GraphId, operationsPath: objectRootPath);
+        ToolResult<EditNodeGraphResponse> nullItem = scene.Tools.EditNodeGraph(scene.GraphId, operationsPath: nullItemPath);
+        ToolResult<EditNodeGraphResponse> badFieldType = scene.Tools.EditNodeGraph(scene.GraphId, operationsPath: badFieldTypePath);
+        ToolResult<EditNodeGraphResponse> unknownField = scene.Tools.EditNodeGraph(scene.GraphId, operationsPath: unknownFieldPath);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(empty.IsSuccess, Is.True, empty.Error?.Message);
+            Assert.That(empty.Value!.Applied, Is.False);
+            Assert.That(neither.Error?.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(both.Error?.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(relative.Error?.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(missing.Error?.Code, Is.EqualTo(ErrorCode.MediaNotFound));
+            Assert.That(objectRoot.Error?.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(nullItem.Error?.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(nullItem.Error?.Target, Is.EqualTo("operations[0]"));
+            Assert.That(badFieldType.Error?.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(badFieldType.Error?.Target, Is.EqualTo("operations[0]"));
+            Assert.That(unknownField.Error?.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(unknownField.Error?.Message, Does.Contain("'typ'"));
+        });
+    }
+
+    [Test]
+    public void Tool_json_files_rejects_oversized_file()
+    {
+        string dir = TestWorkspace.CreateDirectory();
+        string path = Path.Combine(dir, "oversized.json");
+        File.WriteAllText(path, "{\"data\":\"" + new string('a', 256) + "\"}", Encoding.UTF8);
+
+        ToolError error = Assert.Throws<ReconcileException>(() =>
+            ToolJsonFiles.ReadObject(path, "patchPath", maxBytes: 64))!.Error;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(error.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(error.Target, Is.EqualTo("patchPath"));
+            Assert.That(error.Message, Does.Contain("64 bytes"));
+        });
+    }
+
+    [Test]
+    public async Task Mcp_round_trip_supports_read_document_output_path_apply_edit_paths_and_edit_node_graph_operations_path()
+    {
+        string workspace = TestWorkspace.CreateDirectory();
+        await using InProcessAgentToolkitServer server = await InProcessAgentToolkitServer.StartAsync(TestWorkspace.CreateDirectory());
+        McpClient client = server.Client;
+
+        IList<McpClientTool> tools = await client.ListToolsAsync();
+        Assert.Multiple(() =>
+        {
+            JsonElement applyProps = tools.Single(t => t.Name == "apply_edit").JsonSchema.GetProperty("properties");
+            Assert.That(applyProps.TryGetProperty("desiredPath", out _), Is.True);
+            Assert.That(applyProps.TryGetProperty("patchPath", out _), Is.True);
+
+            JsonElement graphProps = tools.Single(t => t.Name == "edit_node_graph").JsonSchema.GetProperty("properties");
+            Assert.That(graphProps.TryGetProperty("operationsPath", out _), Is.True);
+
+            JsonElement readProps = tools.Single(t => t.Name == "read_document").JsonSchema.GetProperty("properties");
+            Assert.That(readProps.TryGetProperty("outputPath", out _), Is.True);
+            Assert.That(readProps.TryGetProperty("confirmOverwrite", out _), Is.True);
+        });
+
+        CallToolResult created = await client.CallToolAsync("create_project", new Dictionary<string, object?>
+        {
+            ["path"] = Path.Combine(workspace, "file-paths.bep"),
+            ["width"] = 320,
+            ["height"] = 180,
+            ["frameRate"] = 30,
+            ["duration"] = "00:00:03"
+        });
+        ToolResult<JsonObject> createResult = ToolResultReader.Read<JsonObject>(created);
+        Assert.That(createResult.IsSuccess, Is.True, createResult.Error?.Message);
+
+        string readPath = Path.Combine(workspace, "scene-read.json");
+        ToolResult<ReadDocumentResponse> read = ToolResultReader.Read<ReadDocumentResponse>(
+            await client.CallToolAsync("read_document", new Dictionary<string, object?>
+            {
+                ["outputPath"] = readPath
+            }));
+        Assert.That(read.IsSuccess, Is.True, read.Error?.Message);
+        Assert.That(read.Value!.Document, Is.Null);
+        Assert.That(File.Exists(read.Value.OutputPath!), Is.True);
+
+        string patchPath = Path.Combine(workspace, "add-graph.json");
+        var addGraphPatch = new JsonObject
+        {
+            ["Elements"] = new JsonArray(
+                new JsonObject
+                {
+                    ["$type"] = IdentityHelper.WriteDiscriminator(typeof(Element)),
+                    ["Name"] = "Layer",
+                    ["Start"] = "00:00:00",
+                    ["Length"] = "00:00:03",
+                    ["ZIndex"] = 0,
+                    ["Objects"] = new JsonArray(
+                        new JsonObject
+                        {
+                            ["$type"] = IdentityHelper.WriteDiscriminator(typeof(RectShape)),
+                            ["Width"] = 200,
+                            ["Height"] = 100,
+                            ["FilterEffect"] = new JsonObject
+                            {
+                                ["$type"] = IdentityHelper.WriteDiscriminator(typeof(NodeGraphFilterEffect))
+                            }
+                        })
+                })
+        };
+        File.WriteAllText(patchPath, addGraphPatch.ToJsonString(), Encoding.UTF8);
+
+        ToolResult<ApplyEditResponse> applied = ToolResultReader.Read<ApplyEditResponse>(
+            await client.CallToolAsync("apply_edit", new Dictionary<string, object?>
+            {
+                ["patchPath"] = patchPath,
+                ["schemaVersion"] = SchemaVersion.Current
+            }));
+        Assert.That(applied.IsSuccess, Is.True, applied.Error?.Message);
+        string graphId = applied.Value!.CreatedIds.Single(id => id.Type?.Contains("NodeGraphFilterEffect") == true).Id;
+
+        string opsPath = Path.Combine(workspace, "graph-ops.json");
+        File.WriteAllText(
+            opsPath,
+            JsonSerializer.Serialize(
+                new[]
+                {
+                    new NodeGraphOperation { Op = "add", Ref = "time", Type = "TimeNode" }
+                },
+                JsonSerializerOptions.Web),
+            Encoding.UTF8);
+
+        ToolResult<EditNodeGraphResponse> editedGraph = ToolResultReader.Read<EditNodeGraphResponse>(
+            await client.CallToolAsync("edit_node_graph", new Dictionary<string, object?>
+            {
+                ["graphId"] = graphId,
+                ["operationsPath"] = opsPath
+            }));
+
+        Assert.That(editedGraph.IsSuccess, Is.True, editedGraph.Error?.Message);
+        Assert.Multiple(() =>
+        {
+            Assert.That(editedGraph.Value!.Applied, Is.True);
+            Assert.That(editedGraph.Value.Created.Select(n => n.Ref), Is.EqualTo(new[] { "time" }));
+        });
+    }
+}

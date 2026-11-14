@@ -792,3 +792,797 @@ public sealed class WorkerAgentRuntimeBridgeTests
         var request = Turn(session, "stop background task");
         var run = bridge.RunTurnAsync(request, _timeout.Token);
         await started.Task.WaitAsync(_timeout.Token);
+        Assert.That(await bridge.StopBackgroundTaskAsync(session.ThreadId, request.TurnId, "visible-tool-id", _timeout.Token),
+            Is.EqualTo(AgentBackgroundStopResult.Requested));
+        Assert.That((await run).Status, Is.EqualTo(AgentTurnStatus.Completed));
+        Assert.That(timeline.OfType<AgentToolCallCompleted>().Single(entry => entry.ToolCallId == "visible-tool-id").Status,
+            Is.EqualTo(AgentToolStatus.Cancelled));
+        Assert.That(ReadMockLog(), Does.Contain("claude stop_task actual-task-id"));
+    }
+
+    [Test]
+    public async Task ClaudeGoesOnByItselfInATurnOfItsOwnWhenACommandItLeftRunningEnds()
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var timeline = Capture(bridge);
+        var requests = new ConcurrentQueue<AgentPermissionRequest>();
+        bridge.PermissionHandler = (request, _) =>
+        {
+            requests.Enqueue(request);
+            return Task.FromResult(AgentPermissionDecision.AllowOnce);
+        };
+        var waits = WaitForWork(bridge, work => work.WaitsForTurn);
+        var session = Session(AgentProviderKind.ClaudeCode, "claude");
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        var first = Turn(session, "leave a command running");
+        Assert.That((await bridge.RunTurnAsync(first, _timeout.Token)).Status, Is.EqualTo(AgentTurnStatus.Completed));
+        var running = timeline.OfType<AgentBackgroundWorkChanged>().Last();
+        Assert.Multiple(() =>
+        {
+            Assert.That(running.Running, Is.EqualTo(new[] { new AgentBackgroundCall(first.TurnId, "render-call") }));
+            Assert.That(running.WaitsForTurn, Is.False);
+            Assert.That(timeline.OfType<AgentToolCallCompleted>(), Is.Empty, "The command outlives its turn.");
+        });
+
+        var none = Turn(session, "") with { IsContinuation = true };
+        int before = timeline.Count;
+        Assert.That((await bridge.RunTurnAsync(none, _timeout.Token)).Status, Is.EqualTo(AgentTurnStatus.Completed));
+        Assert.That(timeline, Has.Count.EqualTo(before), "There was nothing to go on with yet.");
+
+        File.WriteAllText(Path.Combine(_directory.FullName, "claude-thinks"), "");
+        File.WriteAllText(Path.Combine(_directory.FullName, "render-done"), "");
+        await waits.WaitAsync(_timeout.Token);
+        var ended = timeline.OfType<AgentToolCallCompleted>().Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That((ended.TurnId, ended.ToolCallId, ended.Status), Is.EqualTo((first.TurnId, "render-call", AgentToolStatus.Completed)));
+            Assert.That(timeline.OfType<AgentBackgroundWorkChanged>().Select(work => work.HasWork), Is.All.True,
+                "The session is not idle between the end of the command and what the agent does then.");
+            Assert.That(ReadMockLog(), Has.None.StartsWith("claude went on"), "Its tools wait for the turn that records what they edit.");
+        });
+
+        File.WriteAllText(Path.Combine(_directory.FullName, "claude-thought"), "");
+        var idle = WaitForWork(bridge, work => !work.HasWork);
+        var next = Turn(session, "") with { IsContinuation = true };
+        Assert.That((await bridge.RunTurnAsync(next, _timeout.Token)).Status, Is.EqualTo(AgentTurnStatus.Completed));
+        Assert.That(timeline.OfType<AgentBackgroundWorkChanged>().Last().WaitsForTurn, Is.False);
+        await idle.WaitAsync(_timeout.Token);
+        var entries = timeline.Where(entry => entry.TurnId == next.TurnId).ToArray();
+        Assert.Multiple(() =>
+        {
+            Assert.That(entries.First(), Is.TypeOf<AgentTurnStarted>().With.Property(nameof(AgentTurnStarted.IsContinuation)).True);
+            Assert.That(entries.OfType<AgentUserMessage>(), Is.Empty);
+            Assert.That(entries.OfType<AgentToolCallCompleted>().Single().Outputs!.Single().Text, Is.EqualTo("Placed the render"));
+            Assert.That(entries.OfType<AgentAssistantMessageCompleted>().Single().Text, Is.EqualTo("The render is in the scene."));
+            Assert.That(requests.Single().TurnId, Is.EqualTo(next.TurnId));
+            Assert.That(entries.OfType<AgentTurnCompleted>().Single().ContextUsage?.UsedTokens, Is.EqualTo(39),
+                "The totals by model are those of the whole session.");
+            Assert.That(ReadMockLog().Count(line => line.StartsWith("claude initialize") || line.StartsWith("claude resume")), Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public async Task AClaudeTurnWaitsForTheAnswerToAMessageThatCameAsItWasAboutToEnd()
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var timeline = Capture(bridge);
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.TimelineEventReceived += entry =>
+        {
+            if (entry is AgentTurnPhaseChanged { Phase: AgentTurnPhase.RunningTool, ToolName: "Agent" })
+                File.WriteAllText(Path.Combine(_directory.FullName, "review-stopped"), "");
+            else if (entry is AgentToolCallCompleted { Status: AgentToolStatus.Cancelled })
+                stopped.TrySetResult();
+        };
+        var session = Session(AgentProviderKind.ClaudeCode, "claude");
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        var turn = Turn(session, "leave an agent working");
+        var running = bridge.RunTurnAsync(turn, _timeout.Token);
+        await stopped.Task.WaitAsync(_timeout.Token);
+        Assert.That(await bridge.SteerTurnAsync(turn with { Text = "answer after a while" }, _timeout.Token), Is.True);
+        Assert.That((await running).Status, Is.EqualTo(AgentTurnStatus.Completed));
+        Assert.That(timeline.Where(entry => entry is AgentAssistantMessageCompleted or AgentTurnCompleted).TakeLast(2).Select(entry => entry.GetType()),
+            Is.EqualTo(new[] { typeof(AgentAssistantMessageCompleted), typeof(AgentTurnCompleted) }));
+        Assert.That(timeline.OfType<AgentAssistantMessageCompleted>().Last().Text, Is.EqualTo("Single reply after thinking"));
+    }
+
+    [Test]
+    public async Task AMessageTakesWhatClaudeDoesByItself()
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var timeline = Capture(bridge);
+        bridge.PermissionHandler = (_, _) => Task.FromResult(AgentPermissionDecision.AllowOnce);
+        var waits = WaitForWork(bridge, work => work.WaitsForTurn);
+        var session = Session(AgentProviderKind.ClaudeCode, "claude");
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        await bridge.RunTurnAsync(Turn(session, "leave a command running"), _timeout.Token);
+        File.WriteAllText(Path.Combine(_directory.FullName, "render-done"), "");
+        await waits.WaitAsync(_timeout.Token);
+
+        var message = Turn(session, "say hello");
+        Assert.That((await bridge.RunTurnAsync(message, _timeout.Token)).Status, Is.EqualTo(AgentTurnStatus.Completed));
+        var entries = timeline.Where(entry => entry.TurnId == message.TurnId).ToArray();
+        Assert.Multiple(() =>
+        {
+            Assert.That(entries.OfType<AgentAssistantMessageCompleted>().Select(entry => entry.Text),
+                Does.Contain("The render is in the scene.").And.Contain("Hello again"));
+            Assert.That(entries.OfType<AgentTurnCompleted>().Count(), Is.EqualTo(1));
+            Assert.That(entries.Last(), Is.TypeOf<AgentTurnCompleted>());
+        });
+
+        var late = Turn(session, "") with { IsContinuation = true };
+        await bridge.RunTurnAsync(late, _timeout.Token);
+        Assert.That(timeline.Where(entry => entry.TurnId == late.TurnId), Is.Empty);
+    }
+
+    [Test]
+    public async Task WhatIsToDoForClaudeIsThePlanOfEachTurnThatChangesIt()
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var timeline = Capture(bridge);
+        var session = Session(AgentProviderKind.ClaudeCode, "claude");
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        async Task<string[]> RunAsync(string text)
+        {
+            var turn = Turn(session, text);
+            await bridge.RunTurnAsync(turn, _timeout.Token);
+            return [.. timeline.OfType<AgentPlanUpdated>().Where(plan => plan.TurnId == turn.TurnId)
+                .Select(plan => string.Join(", ", plan.Steps.Select(step => $"{step.Text}: {step.Status}")))];
+        }
+
+        Assert.That(await RunAsync("plan the teaser"), Is.EqualTo(new[]
+        {
+            "Cut the clips: Pending",
+            "Cut the clips: Pending, Add the title: Pending",
+            "Cut the clips: InProgress, Add the title: Pending",
+            "Cut the clips: Completed, Add the title: Pending",
+            "Cut the clips: Completed, Add the title and the date: Pending"
+        }));
+        // The CLI starts anew after a failure, and the plan goes on.
+        Assert.That(await RunAsync("limit reached"), Is.Empty);
+        Assert.That(await RunAsync("go on with the teaser"), Is.EqualTo(new[] { "Cut the clips: Completed, Add the title and the date: Completed" }));
+        Assert.That(ReadMockLog().Count(line => line.StartsWith("claude resume", StringComparison.Ordinal)), Is.EqualTo(1));
+        Assert.That(await RunAsync("change the title of the teaser"), Is.EqualTo(new[]
+        {
+            "Add the title and the date: InProgress", "Add the title and the date: Completed"
+        }));
+        // What is done by then is not a part of the next plan.
+        Assert.That(await RunAsync("plan the trailer"), Is.EqualTo(new[]
+        {
+            "Pick the music: Pending", "Pick the music: Pending, Watch the clips: InProgress", "Pick the music: Pending", ""
+        }));
+        Assert.That(await RunAsync("plan the credits"), Is.EqualTo(new[] { "List the names: Completed, Let them roll: InProgress" }));
+
+        Assert.That(timeline.Where(entry => entry is AgentToolCallStarted or AgentToolCallCompleted), Is.Empty, "The plan shows what the calls do.");
+        Assert.That(ReadMockLog().Where(line => line.StartsWith("claude todo", StringComparison.Ordinal)),
+            Is.EqualTo(Enumerable.Repeat("claude todo, hook=none", 5)), "They need no permission in the supervised mode.");
+    }
+
+    [Test]
+    public async Task AClaudeTurnGoesOnUntilItsSubagentsHaveEnded()
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var timeline = Capture(bridge);
+        var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.TimelineEventReceived += entry =>
+        {
+            if (entry is AgentTurnPhaseChanged { Phase: AgentTurnPhase.RunningTool, ToolName: "Agent" })
+                idle.TrySetResult();
+        };
+        var session = Session(AgentProviderKind.ClaudeCode, "claude");
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        var turn = Turn(session, "leave an agent working");
+        var run = bridge.RunTurnAsync(turn, _timeout.Token);
+        await idle.Task.WaitAsync(_timeout.Token);
+        Assert.That(run.IsCompleted, Is.False, "The subagent can still edit the scene and ask for approvals.");
+
+        File.WriteAllText(Path.Combine(_directory.FullName, "review-done"), "");
+        Assert.That((await run).Status, Is.EqualTo(AgentTurnStatus.Completed));
+        var completed = timeline.OfType<AgentTurnCompleted>().Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(timeline.OfType<AgentAssistantMessageCompleted>().Select(entry => entry.Text),
+                Is.EqualTo(new[] { "The reviewer is at work.", "The second shot is too long", "The review is done." }));
+            Assert.That(timeline.OfType<AgentToolCallCompleted>().Single().TurnId, Is.EqualTo(turn.TurnId));
+            Assert.That((completed.InputTokens, completed.OutputTokens), Is.EqualTo((30, 12)));
+            Assert.That(completed.DurationMs, Is.Null, "The CLI measures only its last turn.");
+            Assert.That(timeline.OfType<AgentBackgroundWorkChanged>().Where(work => work.HasWork), Is.Empty);
+        });
+    }
+
+    [Test]
+    public async Task CancellingAClaudeTurnKeepsTheSessionAndItsCommands()
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var timeline = Capture(bridge);
+        var working = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.TimelineEventReceived += entry =>
+        {
+            if (entry is AgentAssistantMessageCompleted { Text: "Working" })
+                working.TrySetResult();
+        };
+        var session = Session(AgentProviderKind.ClaudeCode, "claude");
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        var first = Turn(session, "leave a command running");
+        await bridge.RunTurnAsync(first, _timeout.Token);
+        var stopped = Turn(session, "work until interrupted");
+        var run = bridge.RunTurnAsync(stopped, _timeout.Token);
+        await working.Task.WaitAsync(_timeout.Token);
+        await bridge.CancelTurnAsync(session.ThreadId, stopped.TurnId, _timeout.Token);
+        Assert.That((await run).Status, Is.EqualTo(AgentTurnStatus.Cancelled));
+
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        Assert.That((await bridge.RunTurnAsync(Turn(session, "say hello"), _timeout.Token)).Status, Is.EqualTo(AgentTurnStatus.Completed));
+        Assert.Multiple(() =>
+        {
+            Assert.That(timeline.OfType<AgentToolCallCompleted>(), Is.Empty, "The command goes on.");
+            Assert.That(timeline.OfType<AgentTurnCancelled>().Single().TurnId, Is.EqualTo(stopped.TurnId));
+            Assert.That(ReadMockLog().Count(line => line.StartsWith("claude initialize") || line.StartsWith("claude resume")), Is.EqualTo(1));
+        });
+
+        Assert.That(await bridge.StopBackgroundTaskAsync(session.ThreadId, first.TurnId, "render-call", _timeout.Token),
+            Is.EqualTo(AgentBackgroundStopResult.Requested));
+        Assert.That(timeline.OfType<AgentToolCallCompleted>().Single().Status, Is.EqualTo(AgentToolStatus.Cancelled));
+        Assert.That(timeline.OfType<AgentBackgroundWorkChanged>().Last().Running, Is.Empty);
+    }
+
+    [Test]
+    public async Task ClaudeTakesChangedSettingsWithoutLosingItsCommandsWhichEndWithTheSession()
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var timeline = Capture(bridge);
+        var session = Session(AgentProviderKind.ClaudeCode, "claude") with { Model = "opus", ReasoningEffort = "high" };
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        var first = Turn(session, "leave a command running");
+        await bridge.RunTurnAsync(first, _timeout.Token);
+
+        var changed = session with { Model = "sonnet", ReasoningEffort = null, PermissionMode = AgentPermissionMode.AutoAcceptEdits };
+        Assert.That((await bridge.OpenSessionAsync(changed, _timeout.Token)).IsNewSession, Is.False);
+        // Full access is only for a CLI that was started with it. This one asks, and Beutl allows everything.
+        await bridge.SetPermissionModeAsync(session.ThreadId, AgentPermissionMode.FullAccess, _timeout.Token);
+        Assert.Multiple(() =>
+        {
+            Assert.That(ReadMockLog(), Does.Contain("claude set_model sonnet").And.Contain("claude set_permission_mode acceptEdits")
+                .And.Contain("claude apply_flag_settings {\"effortLevel\":null}").And.Contain("claude set_permission_mode default"));
+            Assert.That(timeline.OfType<AgentToolCallCompleted>(), Is.Empty);
+        });
+
+        await bridge.CloseSessionAsync(session.ThreadId, _timeout.Token);
+        var ended = timeline.OfType<AgentToolCallCompleted>().Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That((ended.TurnId, ended.ToolCallId, ended.Status), Is.EqualTo((first.TurnId, "render-call", AgentToolStatus.Cancelled)));
+            Assert.That(timeline.OfType<AgentBackgroundWorkChanged>().Last().HasWork, Is.False);
+            Assert.That(timeline.Last(), Is.TypeOf<AgentSessionStateChanged>());
+        });
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ClaudeForgetsWhatWasAllowedForTheSessionOnceThePermissionModeChanges(bool hasCommand)
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        bridge.PermissionHandler = (_, _) => Task.FromResult(AgentPermissionDecision.AllowAlways);
+        var waits = WaitForWork(bridge, work => work.WaitsForTurn);
+        var session = Session(AgentProviderKind.ClaudeCode, "claude") with { PermissionMode = AgentPermissionMode.Auto };
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        if (hasCommand)
+            await bridge.RunTurnAsync(Turn(session, "leave a command running"), _timeout.Token);
+        Assert.That((await bridge.RunTurnAsync(Turn(session, "exercise"), _timeout.Token)).Status, Is.EqualTo(AgentTurnStatus.Completed));
+
+        await bridge.SetPermissionModeAsync(session.ThreadId, AgentPermissionMode.AutoAcceptEdits, _timeout.Token);
+        if (hasCommand)
+        {
+            File.WriteAllText(Path.Combine(_directory.FullName, "render-done"), "");
+            await waits.WaitAsync(_timeout.Token);
+            await bridge.RunTurnAsync(Turn(session, "") with { IsContinuation = true }, _timeout.Token);
+            Assert.That(ReadMockLog(), Does.Contain("claude went on, hook=ask"), "It asks for each call, as the command keeps it from starting anew.");
+        }
+        Assert.That((await bridge.RunTurnAsync(Turn(session, "say hello"), _timeout.Token)).Status, Is.EqualTo(AgentTurnStatus.Completed));
+        Assert.That(ReadMockLog().Count(line => line.StartsWith("claude initialize") || line.StartsWith("claude resume")), Is.EqualTo(2),
+            "Only a new process forgets it.");
+    }
+
+    [Test]
+    public async Task SkipsAnUnreadableEventAndKeepsEveryThreadRunning()
+    {
+        var diagnostics = new WorkerDiagnostics();
+        await using var bridge = new WorkerAgentRuntimeBridge(logger: diagnostics);
+        var timeline = Capture(bridge);
+        var health = await bridge.PingAsync(_timeout.Token);
+        var other = Session(AgentProviderKind.Codex, "codex");
+        await bridge.OpenSessionAsync(other, _timeout.Token);
+        var waiting = WaitForDelta(bridge, "waiting");
+        var otherTurn = Turn(other, "wait");
+        var otherRun = bridge.RunTurnAsync(otherTurn, _timeout.Token);
+        await waiting.WaitAsync(_timeout.Token);
+
+        var session = Session(AgentProviderKind.ClaudeCode, "claude");
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        var result = await bridge.RunTurnAsync(Turn(session, "unknown task status"), _timeout.Token);
+        Assert.That(result.Status, Is.EqualTo(AgentTurnStatus.Completed), result.Error);
+        Assert.That(await bridge.SteerTurnAsync(otherTurn with { Text = "Focus on the opening" }, _timeout.Token), Is.True);
+        Assert.That((await otherRun).Status, Is.EqualTo(AgentTurnStatus.Completed));
+        Assert.Multiple(() =>
+        {
+            Assert.That(timeline.OfType<AgentToolCallStarted>().Single(entry => entry.ToolCallId == "future-tool").IsBackground, Is.True);
+            Assert.That(timeline.OfType<AgentToolCallCompleted>().Where(entry => entry.ToolCallId == "future-tool"), Is.Empty);
+            Assert.That(timeline.OfType<AgentAssistantMessageCompleted>().Single(entry => entry.ThreadId == session.ThreadId).Text,
+                Is.EqualTo("Single reply after thinking"));
+            Assert.That(diagnostics.Lines, Has.Some.Contains("toolCallCompleted"));
+        });
+        Assert.That((await bridge.PingAsync(_timeout.Token)).ProcessId, Is.EqualTo(health.ProcessId));
+    }
+
+    [Test]
+    public async Task LogsAnUnreadableEventByItsTypeNameOnly()
+    {
+        var diagnostics = new WorkerDiagnostics();
+        await using var bridge = new WorkerAgentRuntimeBridge(logger: diagnostics);
+        using var named = JsonDocument.Parse("""{"type":"futureEvent","text":"private prompt"}""");
+        using var shaped = JsonDocument.Parse("""{"type":{"text":"private prompt"}}""");
+
+        bridge.OnNotification("agent/event", named.RootElement);
+        bridge.OnNotification("agent/event", shaped.RootElement);
+        var error = Assert.Catch(() => AgentJson.Read<AgentTimelineEvent>(shaped.RootElement));
+        Assert.Multiple(() =>
+        {
+            Assert.That(diagnostics.Lines, Has.Exactly(2).Contains("Skipped an agent event"));
+            Assert.That(diagnostics.Lines, Has.Some.Contains("futureEvent"));
+            Assert.That(diagnostics.Lines, Has.None.Contains("private prompt"));
+            Assert.That(error!.Message, Does.Not.Contain("private prompt"));
+        });
+    }
+
+    [Test]
+    public async Task ClaudeSteersStreamingInputAndCorrelatesThinkingWithOneReply()
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var entries = Capture(bridge);
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.TimelineEventReceived += entry =>
+        {
+            if (entry is AgentReasoningDelta { Text: "Waiting for a steer" })
+                waiting.TrySetResult();
+        };
+
+        var session = Session(AgentProviderKind.ClaudeCode, "claude");
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        var turn = Turn(session, "wait to steer");
+        var running = bridge.RunTurnAsync(turn, _timeout.Token);
+        await waiting.Task.WaitAsync(_timeout.Token);
+        var models = await bridge.ListModelsAsync(DiscoveryRequest(AgentProviderKind.ClaudeCode, "claude"), _timeout.Token);
+        Assert.That(models.Single().ResolvedModelId, Is.EqualTo("claude-opus-test"));
+        Assert.That(await bridge.SteerTurnAsync(turn with { Text = "Keep only the title" }, _timeout.Token), Is.True);
+        var result = await running;
+        Assert.That(result.Status, Is.EqualTo(AgentTurnStatus.Completed), result.Error);
+        var delta = entries.OfType<AgentAssistantTextDelta>().Single();
+        var completed = entries.OfType<AgentAssistantMessageCompleted>().Single();
+        Assert.That(completed.Text, Is.EqualTo("Single reply after thinking"));
+        Assert.That(completed.MessageId, Is.EqualTo(delta.MessageId));
+        Assert.That(entries.OfType<AgentUserMessage>().Select(entry => entry.Text), Is.EqualTo(new[] { "wait to steer", "Keep only the title" }));
+        Assert.That(entries.OfType<AgentTurnCompleted>().Count(), Is.EqualTo(1));
+        Assert.That(ReadMockLog(), Does.Contain("claude steer"));
+        await bridge.CloseSessionAsync(session.ThreadId, _timeout.Token);
+    }
+
+    [Test]
+    public async Task ClaudeUsesExplicitExecutableAndTranslatesSdkStream()
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var timeline = Capture(bridge);
+        var hostRequests = new ConcurrentQueue<AgentPermissionRequest>();
+        bridge.PermissionHandler = (request, _) =>
+        {
+            hostRequests.Enqueue(request);
+            return Task.FromResult(AgentPermissionDecision.AllowOnce);
+        };
+
+        var health = await bridge.PingAsync(_timeout.Token);
+        var session = Session(AgentProviderKind.ClaudeCode, "claude") with { ReasoningEffort = "high" };
+        await Assert.ThatAsync(async () =>
+            await bridge.OpenSessionAsync(session with { ExecutablePath = health.NodeExecutablePath }, _timeout.Token),
+            Throws.TypeOf<AgentRpcException>());
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        var result = await bridge.RunTurnAsync(Turn(session, "exercise"), _timeout.Token);
+        Assert.That(result.Status, Is.EqualTo(AgentTurnStatus.Completed), result.Error);
+        Assert.Multiple(() =>
+        {
+            var streamed = timeline.OfType<AgentAssistantTextDelta>().ToArray();
+            var completed = timeline.OfType<AgentAssistantMessageCompleted>().ToArray();
+            Assert.That(streamed.Select(message => message.Text), Is.EqualTo(new[] { "hello from Claude", "more from Claude" }));
+            Assert.That(streamed.Select(message => message.MessageId), Is.Unique);
+            Assert.That(completed.Select(message => message.MessageId), Is.EqualTo(streamed.Select(message => message.MessageId)));
+            Assert.That(timeline.OfType<AgentToolCallCompleted>().Single().Outputs!.Single().Text, Is.EqualTo("created"));
+            Assert.That(hostRequests.Single().McpServerName, Is.EqualTo("beutl"));
+            Assert.That(timeline.OfType<AgentPermissionResolved>().Single().Decision, Is.EqualTo(AgentPermissionDecision.AllowOnce));
+        });
+        string? saved = timeline.OfType<AgentSessionStateChanged>().Last().ExternalSessionId;
+        Assert.That(saved, Is.Not.Null);
+
+        await bridge.CloseSessionAsync(session.ThreadId, _timeout.Token);
+        await bridge.OpenSessionAsync(session with { ExternalSessionId = saved }, _timeout.Token);
+        timeline.Clear();
+        var thinkingResult = await bridge.RunTurnAsync(Turn(session, "thinking before text"), _timeout.Token);
+        Assert.That(thinkingResult.Status, Is.EqualTo(AgentTurnStatus.Completed), thinkingResult.Error);
+        Assert.Multiple(() =>
+        {
+            var streamed = timeline.OfType<AgentAssistantTextDelta>().Single();
+            var completed = timeline.OfType<AgentAssistantMessageCompleted>().Single();
+            Assert.That(streamed.Text, Is.EqualTo("Single reply after thinking"));
+            Assert.That(completed.Text, Is.EqualTo("Single reply after thinking"));
+            Assert.That(completed.MessageId, Is.EqualTo(streamed.MessageId));
+        });
+
+        await bridge.CloseSessionAsync(session.ThreadId, _timeout.Token);
+        await bridge.OpenSessionAsync(session with { ExternalSessionId = saved }, _timeout.Token);
+        bridge.PermissionHandler = (_, _) => Task.FromResult(AgentPermissionDecision.RejectAlways);
+        var resumed = await bridge.RunTurnAsync(Turn(session, "reject"), _timeout.Token);
+        Assert.That(resumed.Status, Is.EqualTo(AgentTurnStatus.Completed), resumed.Error);
+        Assert.That(timeline.OfType<AgentToolCallCompleted>().Last().Status, Is.EqualTo(AgentToolStatus.Failed));
+        Assert.That(timeline.OfType<AgentPermissionResolved>().Last().Decision, Is.EqualTo(AgentPermissionDecision.RejectAlways));
+        Assert.That(ReadMockLog(), Does.Contain("claude initialize").And.Contain($"claude resume={saved}").And.Contain("claude effort=high"));
+    }
+
+    [TestCase(AgentPermissionMode.Auto)]
+    [TestCase(AgentPermissionMode.FullAccess)]
+    public async Task ClaudeRoundsTripsMultiSelectAndReportsSubagentAndBackgroundActivity(AgentPermissionMode mode)
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var timeline = Capture(bridge);
+        bridge.QuestionHandler = (_, _) => Task.FromResult<IReadOnlyDictionary<string, string[]>>(
+            new Dictionary<string, string[]> { ["0"] = ["Intro", "Credits", "Interview"], ["1"] = ["City at night"] });
+        var session = Session(AgentProviderKind.ClaudeCode, "claude") with { PermissionMode = mode };
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        var result = await bridge.RunTurnAsync(Turn(session, "rich interaction"), _timeout.Token);
+        Assert.That(result.Status, Is.EqualTo(AgentTurnStatus.Completed), result.Error);
+
+        var questions = timeline.OfType<AgentUserQuestionRequested>().Single().Request.Questions;
+        Assert.Multiple(() =>
+        {
+            Assert.That(questions[0].Header, Is.EqualTo("Sections"));
+            Assert.That(questions[0].MultiSelect, Is.True);
+            Assert.That(questions[0].IsOther, Is.True);
+            Assert.That(questions[0].Options![0], Is.EqualTo(new AgentQuestionOption("Intro", "Open with a title")));
+            Assert.That(questions[1].MultiSelect, Is.False);
+            Assert.That(timeline.OfType<AgentUserQuestionResolved>().Single().Answered, Is.True);
+            Assert.That(timeline.OfType<AgentComposerSuggestionsChanged>().Single().Suggestions,
+                Does.Contain(new AgentComposerSuggestion("look-chain", null, AgentComposerSuggestionKind.Skill, Source: "claude")));
+            Assert.That(timeline.OfType<AgentToolCallStarted>().Single(item => item.ToolCallId == "claude-agent").Subagent,
+                Is.EqualTo(new AgentSubagent("scene-reviewer", "Review shots")));
+            Assert.That(timeline.OfType<AgentReasoningDelta>().Single().ParentToolCallId, Is.EqualTo("claude-agent"));
+            Assert.That(timeline.OfType<AgentAssistantTextDelta>().Single().ParentToolCallId, Is.EqualTo("claude-agent"));
+            Assert.That(timeline.OfType<AgentAssistantMessageCompleted>().Single().ParentToolCallId, Is.EqualTo("claude-agent"));
+            Assert.That(timeline.OfType<AgentToolCallStarted>().Single(item => item.ToolCallId == "claude-read").ParentToolCallId, Is.EqualTo("claude-agent"));
+            Assert.That(timeline.OfType<AgentToolCallUpdated>().Single(item => item.ToolCallId == "claude-read").ParentToolCallId, Is.EqualTo("claude-agent"));
+            Assert.That(timeline.OfType<AgentToolCallCompleted>().Single(item => item.ToolCallId == "claude-read").ParentToolCallId, Is.EqualTo("claude-agent"));
+            var background = timeline.OfType<AgentToolCallStarted>().Single(item => item.IsBackground);
+            Assert.That(background.BackgroundTitle, Is.EqualTo("render-preview"));
+            Assert.That(timeline.OfType<AgentToolCallUpdated>().Single(item => item.ToolCallId == background.ToolCallId).Message, Is.EqualTo("Rendering frames"));
+            Assert.That(timeline.OfType<AgentToolCallCompleted>().Single(item => item.ToolCallId == background.ToolCallId).Outputs!.Single().Text,
+                Is.EqualTo("Rendered 12 frames"));
+        });
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task CodexRendersCollaborationAndInvokesSkillsWhenSupported(bool unsupportedSkills)
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var timeline = Capture(bridge);
+        var session = Session(AgentProviderKind.Codex, "codex") with
+        {
+            Environment = new Dictionary<string, string> { ["BEUTL_MOCK_UNSUPPORTED_SKILLS"] = unsupportedSkills ? "1" : "0" }
+        };
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        var suggestions = await bridge.ListComposerSuggestionsAsync(new(session.Provider, session.ExecutablePath, session.WorkingDirectory,
+            session.Arguments, session.Environment, session.ThreadId), _timeout.Token);
+        Assert.That(suggestions, Has.Count.EqualTo(unsupportedSkills ? 0 : 1));
+        if (!unsupportedSkills)
+            Assert.That(suggestions.Single().Name, Is.EqualTo("editing-notes"));
+        var result = await bridge.RunTurnAsync(Turn(session, "$editing-notes inspect the scene"), _timeout.Token);
+        Assert.That(result.Status, Is.EqualTo(AgentTurnStatus.Completed), result.Error);
+        Assert.Multiple(() =>
+        {
+            Assert.That(timeline.OfType<AgentToolCallStarted>().First(item => item.ToolCallId == "collab-spawn").Subagent,
+                Is.EqualTo(new AgentSubagent("reviewer", "Review the video")));
+            Assert.That(timeline.OfType<AgentToolCallStarted>().First(item => item.IsBackground).ParentToolCallId, Is.EqualTo("collab-spawn"));
+            Assert.That(timeline.OfType<AgentToolCallUpdated>().Single(item => item.ToolCallId == "child-command").ParentToolCallId, Is.EqualTo("collab-spawn"));
+            Assert.That(timeline.OfType<AgentReasoningDelta>().Single().ParentToolCallId, Is.EqualTo("collab-spawn"));
+            Assert.That(timeline.OfType<AgentAssistantMessageCompleted>().Select(item => (item.Text, item.ParentToolCallId)),
+                Is.EqualTo(new[] { ("Subagent output", "collab-spawn"), ("Main output", (string?)null) }));
+            Assert.That(timeline.OfType<AgentToolCallCompleted>().Single(item => item.ToolCallId == "collab-wait").ParentToolCallId, Is.EqualTo("collab-spawn"));
+            Assert.That(timeline.OfType<AgentToolCallCompleted>().Single(item => item.ToolCallId == "collab-spawn").Outputs!.Single().Text,
+                Is.EqualTo("Review finished"));
+        });
+    }
+
+    [Test]
+    public async Task ProvidersDiscoverCommandsAndSkillsWithoutSendingAPrompt()
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var claude = await bridge.ListComposerSuggestionsAsync(SuggestionRequest(AgentProviderKind.ClaudeCode, "claude"), _timeout.Token);
+        var codex = await bridge.ListComposerSuggestionsAsync(SuggestionRequest(AgentProviderKind.Codex, "codex"), _timeout.Token);
+        var acp = await bridge.ListComposerSuggestionsAsync(SuggestionRequest(AgentProviderKind.Acp, "acp"), _timeout.Token);
+        Assert.Multiple(() =>
+        {
+            Assert.That(claude, Is.EquivalentTo(new AgentComposerSuggestion[]
+            {
+                new("compact", "Summarize the conversation", AgentComposerSuggestionKind.Command, "<focus>", "claude"),
+                new("shot-review", "Review the timeline shots", AgentComposerSuggestionKind.Skill, "<scene>", "claude")
+            }));
+            Assert.That(codex.Single(), Is.EqualTo(new AgentComposerSuggestion("editing-notes", "Follow the scene editing guide",
+                AgentComposerSuggestionKind.Skill, Source: "repo")));
+            Assert.That(acp.Single(), Is.EqualTo(new AgentComposerSuggestion("build-plan", "Draft an edit plan",
+                AgentComposerSuggestionKind.Command, "<scene>", "acp")));
+            Assert.That(ReadMockLog(), Does.Contain("skills/list").And.Not.Contain("thread/start").And.Not.Contain("claude prompt"));
+        });
+    }
+
+    [Test]
+    public async Task AcpPreservesToolMetadataAndPublishesCommandUpdates()
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var timeline = Capture(bridge);
+        var session = Session(AgentProviderKind.Acp, "acp");
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        var result = await bridge.RunTurnAsync(Turn(session, "metadata"), _timeout.Token);
+        Assert.That(result.Status, Is.EqualTo(AgentTurnStatus.Completed), result.Error);
+        Assert.Multiple(() =>
+        {
+            var command = timeline.OfType<AgentToolCallStarted>().Single(item => item.IsBackground);
+            Assert.That(command.BackgroundTitle, Is.EqualTo("render-preview"));
+            Assert.That(command.ParentToolCallId, Is.EqualTo("coordinator"));
+            Assert.That(timeline.OfType<AgentToolCallCompleted>().Single().ParentToolCallId, Is.EqualTo("coordinator"));
+            Assert.That(timeline.OfType<AgentComposerSuggestionsChanged>().Select(item => item.Suggestions.Single().Name),
+                Is.EqualTo(new[] { "build-plan", "render" }));
+        });
+    }
+
+    [Test]
+    public async Task CodexAndClaudeDiscoverModelsWithoutSendingAPrompt()
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var codex = await bridge.ListModelsAsync(DiscoveryRequest(AgentProviderKind.Codex, "codex"), _timeout.Token);
+        var claude = await bridge.ListModelsAsync(DiscoveryRequest(AgentProviderKind.ClaudeCode, "claude"), _timeout.Token);
+
+        Assert.That(codex.Select(model => model.Id), Is.EqualTo(new[] { "gpt-6.2-sol", "gpt-6.2-astra" }));
+        Assert.That(codex[0].ShortName, Is.EqualTo("6.2 Sol"));
+        Assert.That(codex[0].DefaultReasoningEffort, Is.EqualTo("low"));
+        Assert.That(codex[0].ReasoningEfforts, Is.EqualTo(new[] { "low", "max" }));
+        Assert.That(codex[0].IsProviderDefault, Is.True);
+        Assert.That(claude.Single().ResolvedModelId, Is.EqualTo("claude-opus-test"));
+        Assert.That(claude[0].DisplayName, Is.EqualTo("Claude Opus Test"));
+        Assert.That(claude[0].ReasoningEfforts, Is.EqualTo(new[] { "low", "high" }));
+        Assert.That(ReadMockLog(), Does.Not.Contain("thread/start").And.Not.Contain("claude prompt"));
+    }
+
+    [Test]
+    public async Task AcpDiscoversGroupedOptionsAndAppliesModelAndEffortOnTheExistingSession()
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var models = await bridge.ListModelsAsync(DiscoveryRequest(AgentProviderKind.Acp, "acp"), _timeout.Token);
+        Assert.That(models.Select(model => model.Id), Is.EqualTo(new[] { "draft", "cinema" }));
+        Assert.That(models[0].IsProviderDefault, Is.True);
+        Assert.That(models[1].ReasoningEfforts, Is.EqualTo(new[] { "fast", "deep" }));
+
+        var session = Session(AgentProviderKind.Acp, "acp") with { Model = "cinema", ReasoningEffort = "deep" };
+        var opened = await bridge.OpenSessionAsync(session, _timeout.Token);
+        await bridge.OpenSessionAsync(session with { ExternalSessionId = opened.ExternalSessionId, ReasoningEffort = "fast" }, _timeout.Token);
+        var log = ReadMockLog();
+        Assert.That(log, Does.Contain("model-id=cinema").And.Contain("effort-id=deep").And.Contain("effort-id=fast"));
+        Assert.That(log.Count(line => line == "session/new"), Is.EqualTo(2));
+        Assert.That(log, Does.Not.Contain("session/load"));
+    }
+
+    [Test]
+    public async Task CrashFailsActiveTurnReapsDescendantsAndNextPingRestarts()
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var health = await bridge.PingAsync(_timeout.Token);
+        using var process = Process.GetProcessById(health.ProcessId);
+        var session = Session(AgentProviderKind.Acp, "acp");
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        var waiting = WaitForDelta(bridge, "waiting");
+        var running = bridge.RunTurnAsync(Turn(session, "crash"), _timeout.Token);
+        await waiting.WaitAsync(_timeout.Token);
+        using var provider = ReadProcess("provider");
+        using var descendant = ReadProcess("descendant");
+
+        process.Kill();
+        await Assert.ThatAsync(async () => await running, Throws.TypeOf<AgentWorkerDisconnectedException>());
+        await Task.WhenAll(provider.WaitForExitAsync(_timeout.Token), descendant.WaitForExitAsync(_timeout.Token));
+        Assert.That((await bridge.PingAsync(_timeout.Token)).ProcessId, Is.Not.EqualTo(health.ProcessId));
+    }
+
+    [TestCase(AgentProviderKind.Acp, "acp")]
+    [TestCase(AgentProviderKind.Codex, "codex")]
+    [TestCase(AgentProviderKind.ClaudeCode, "claude")]
+    public async Task FormatsMentionsAttachmentsAndLinkHintsForTheProvider(AgentProviderKind provider, string mockMode)
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var session = Session(provider, mockMode);
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        string project = Path.Combine(_directory.FullName, "demo.bproj");
+        string clip = Path.Combine(_directory.FullName, "media", "clip.mp4");
+        string pastedText = Path.Combine(_directory.FullName, "pasted-text.txt");
+        string sceneId = Guid.NewGuid().ToString("D");
+        string elementId = Guid.NewGuid().ToString("D");
+        string objectId = Guid.NewGuid().ToString("D");
+        var mentions = new AgentContextMention[]
+        {
+            new(AgentContextMentionKind.Scene, "Opening", sceneId, Detail: "1920 × 1080 · 24 fps · 6 s", Token: "@Opening"),
+            new(AgentContextMentionKind.Element, "Title", elementId,
+                Detail: "0.5–2.25 s · Layer 2", Token: "@Title", SceneId: sceneId, StartSeconds: 0.5, EndSeconds: 2.25),
+            new(AgentContextMentionKind.File, "clip.mp4", Path: clip, Detail: "media/clip.mp4", Token: "@clip.mp4"),
+            new(AgentContextMentionKind.Object, "Title text", objectId, Token: "@Title-text", SceneId: sceneId,
+                ElementId: elementId, TypeName: "Beutl.Graphics.Shapes.TextBlock")
+        };
+        var context = new AgentContextSnapshot("instance", project, "Demo", null, null, null, null, null, null, null,
+            [], [new(pastedText, "text/plain")], mentions);
+        var request = Turn(session, "Review @Opening @Title @clip.mp4 @Title-text") with { Context = context };
+        var result = await bridge.RunTurnAsync(request, _timeout.Token);
+        Assert.That(result.Status, Is.EqualTo(AgentTurnStatus.Completed), result.Error);
+
+        const string prefix = "mention-prompt=";
+        string line = ReadMockLog().Single(entry => entry.StartsWith(prefix, StringComparison.Ordinal));
+        string prompt = JsonSerializer.Deserialize<string>(line[prefix.Length..])!;
+        using var payload = JsonDocument.Parse(prompt[(prompt.LastIndexOf('\n') + 1)..]);
+        Assert.Multiple(() =>
+        {
+            Assert.That(prompt, Does.Contain("[Beutl project context]").And.Contain("Resolve @tokens using mentions")
+                .And.Contain("Read the text/plain files in attachedFiles").And.Contain("For kind: \"object\"")
+                .And.Contain("targetId is the object ID, elementId is its owning element")
+                .And.Contain("beutl://time/<seconds>").And.Contain("beutl://element/<elementId>")
+                .And.Contain("beutl://object/<objectId>").And.Contain("beutl://scene/<sceneId>")
+                .And.Contain("project-relative Markdown links"));
+            Assert.That(AgentJson.Read<AgentContextSnapshot>(payload.RootElement).Mentions, Is.EqualTo(mentions));
+            Assert.That(payload.RootElement.GetProperty("mentions")[1].GetProperty("kind").GetString(), Is.EqualTo("element"));
+            Assert.That(payload.RootElement.GetProperty("mentions")[3].GetProperty("kind").GetString(), Is.EqualTo("object"));
+            Assert.That(payload.RootElement.GetProperty("attachedFiles")[0].GetProperty("path").GetString(), Is.EqualTo(pastedText));
+        });
+    }
+
+    [TestCase(AgentProviderKind.Codex, "codex")]
+    [TestCase(AgentProviderKind.ClaudeCode, "claude")]
+    public async Task ReviewNotesAreNumberedInThePromptAndStayWithTheMessage(AgentProviderKind kind, string mockMode)
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var timeline = Capture(bridge);
+        var session = Session(kind, mockMode);
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        AgentReviewNote[] notes =
+        [
+            new(Guid.NewGuid(), 2.4, "Too close to the edge", SceneId: "scene", SceneName: "Opening",
+                Region: new(20, 30, 260, 40, [20, 30, 280, 70]), Elements: [new("title", "Title"), new("backdrop", "Backdrop", IsBehind: true)], ImagePath: "/frame.jpg"),
+            new(Guid.NewGuid(), 4, EndSeconds: 6.5, SceneId: "scene", SceneName: "Opening")
+        ];
+        var result = await bridge.RunTurnAsync(Turn(session, "phase4 handoff notes") with { Notes = notes }, _timeout.Token);
+        Assert.That(result.Status, Is.EqualTo(AgentTurnStatus.Completed), result.Error);
+
+        const string prefix = "handoff=";
+        string prompt = JsonSerializer.Deserialize<string>(
+            ReadMockLog().Single(line => line.StartsWith(prefix, StringComparison.Ordinal))[prefix.Length..])!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(prompt, Does.StartWith("phase4 handoff notes\n\n[Review notes]\n"));
+            Assert.That(prompt[(prompt.LastIndexOf('\n') + 1)..], Is.EqualTo("""
+                [{"number":1,"note":"Too close to the edge","time":2.4,"sceneId":"scene","scene":"Opening","region":{"x":20,"y":30,"width":260,"height":40},"elements":[{"id":"title","name":"Title"},{"id":"backdrop","name":"Backdrop","isBehind":true}],"image":"/frame.jpg"},{"number":2,"from":4,"to":6.5,"sceneId":"scene","scene":"Opening"}]
+                """));
+            Assert.That(AgentJson.ToElement(timeline.OfType<AgentUserMessage>().Single().Notes).GetRawText(), Is.EqualTo(AgentJson.ToElement(notes).GetRawText()));
+        });
+    }
+
+    [TestCase(AgentProviderKind.ClaudeCode, "claude")]
+    [TestCase(AgentProviderKind.Acp, "acp")]
+    public async Task AnAgentReadsTheFilesSentAlongWithoutAsking(AgentProviderKind kind, string mockMode)
+    {
+        await using var bridge = new WorkerAgentRuntimeBridge();
+        var asked = new List<string>();
+        bridge.PermissionHandler = (request, _) =>
+        {
+            asked.Add(request.ToolName);
+            return Task.FromResult(AgentPermissionDecision.RejectOnce);
+        };
+        var session = Session(kind, mockMode);
+        await bridge.OpenSessionAsync(session, _timeout.Token);
+        var result = await bridge.RunTurnAsync(Turn(session, "open /note.jpg /reference.png /secret.txt") with
+        {
+            Attachments = [new("/reference.png", "Reference", "image/png", null, true)],
+            Notes = [new(Guid.NewGuid(), 1, ImagePath: "/note.jpg"), new(Guid.NewGuid(), 2)]
+        }, _timeout.Token);
+        Assert.That(result.Status, Is.EqualTo(AgentTurnStatus.Completed), result.Error);
+        string[] reads = [.. ReadMockLog().Where(line => line.StartsWith("read ", StringComparison.Ordinal))];
+        Assert.Multiple(() =>
+        {
+            Assert.That(reads, Is.EqualTo(new[] { "read /note.jpg=allow", "read /reference.png=allow", "read /secret.txt=deny" }));
+            Assert.That(asked, Is.EqualTo(new[] { "Read" }));
+        });
+    }
+
+    private AgentSessionOpenRequest Session(AgentProviderKind provider, string mockMode)
+    {
+        string node = AgentBinaryLocator.Resolve("node", Environment.GetEnvironmentVariable("PATH"))
+            ?? throw new InvalidOperationException("The mock agent requires Node.js on PATH.");
+        string fixture = Path.Combine(TestContext.CurrentContext.TestDirectory, "Fixtures", "MockAgent.mjs");
+        return new AgentSessionOpenRequest(
+            Guid.NewGuid(), provider, node, _directory.FullName, AgentPermissionMode.Supervised,
+            [new StdioMcpServerSpec("beutl", "tool-host", ["--stdio"], new Dictionary<string, string> { ["PROFILE"] = "test" })],
+            [fixture, mockMode], new Dictionary<string, string> { ["CLAUDE_CONFIG_DIR"] = Path.Combine(_directory.FullName, "claude-config") });
+    }
+
+    private static AgentTurnRequest Turn(AgentSessionOpenRequest session, string text) => new(session.ThreadId, Guid.NewGuid(), text);
+
+    private AgentModelListRequest DiscoveryRequest(AgentProviderKind kind, string mockMode)
+    {
+        var session = Session(kind, mockMode);
+        return new AgentModelListRequest(mockMode, kind, session.ExecutablePath, session.WorkingDirectory, session.Arguments,
+            new Dictionary<string, string>(session.Environment!) { ["BEUTL_MOCK_MODEL_DISCOVERY"] = "1" });
+    }
+
+    private AgentComposerSuggestionRequest SuggestionRequest(AgentProviderKind kind, string mockMode)
+    {
+        var request = DiscoveryRequest(kind, mockMode);
+        return new AgentComposerSuggestionRequest(kind, request.ExecutablePath, request.WorkingDirectory, request.Arguments, request.Environment);
+    }
+
+    private static readonly AgentTurnCallbacks s_callbacks = new(_ => { },
+        (_, _) => Task.FromResult(AgentPermissionDecision.RejectOnce),
+        (_, _) => Task.FromResult<IReadOnlyDictionary<string, string[]>>(new Dictionary<string, string[]>()));
+
+    private static Task<AgentTurnSummary> RunTurnAsync(AgentRuntimeManager runtime, string project, Guid threadId,
+        AgentProviderDescriptor provider, string text, IReadOnlyList<McpServerSpec> mcpServers, CancellationToken cancellationToken)
+        => runtime.RunTurnAsync(project, provider, new AgentTurnRequest(threadId, Guid.NewGuid(), text), mcpServers, s_callbacks,
+            cancellationToken);
+
+    private static ConcurrentQueue<AgentTimelineEvent> Capture(IAgentRuntimeBridge bridge)
+    {
+        var entries = new ConcurrentQueue<AgentTimelineEvent>();
+        bridge.TimelineEventReceived += entries.Enqueue;
+        return entries;
+    }
+
+    private static Task WaitForWork(IAgentRuntimeBridge bridge, Func<AgentBackgroundWorkChanged, bool> matches)
+    {
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.TimelineEventReceived += entry =>
+        {
+            if (entry is AgentBackgroundWorkChanged work && matches(work))
+                completion.TrySetResult();
+        };
+        return completion.Task;
+    }
+
+    private static Task WaitForDelta(IAgentRuntimeBridge bridge, string text)
+    {
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.TimelineEventReceived += OnEvent;
+        return completion.Task;
+
+        void OnEvent(AgentTimelineEvent entry)
+        {
+            if (entry is AgentAssistantTextDelta delta && delta.Text == text)
+            {
+                bridge.TimelineEventReceived -= OnEvent;
+                completion.TrySetResult();
+            }
+        }
+    }
+
+    private string[] ReadMockLog() => File.ReadAllLines(Path.Combine(_directory.FullName, "mock-agent.log"));
+
+    private Process ReadProcess(string name)
+    {
+        string entry = ReadMockLog().Single(line => line.StartsWith(name + "=", StringComparison.Ordinal));
+        return Process.GetProcessById(int.Parse(entry.AsSpan(name.Length + 1)));
+    }
+
+    private sealed class WorkerDiagnostics : ILogger
+    {
+        public ConcurrentQueue<string> Lines { get; } = new();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => Lines.Enqueue(formatter(state, exception));
+    }
+}

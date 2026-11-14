@@ -556,3 +556,561 @@ internal sealed class RenderPipelineBenchmarkSession : IDisposable
         List<IDisposable> sceneResources)
     {
         RenderNode current = WrapShader(CreateSource(scene, s_targetDomain), BenchmarkShader.Gamma);
+        Blur blur = CreateMixedSpatialEffect();
+        FilterEffect.Resource blurResource = blur.ToResource(CompositionContext.Default);
+        sceneResources.Add(blurResource);
+        FilterEffectRenderNode blurNode = blurResource.CreateRenderNode();
+        blurNode.AddChild(current);
+        current = blurNode;
+        current = WrapShader(current, BenchmarkShader.Invert);
+        current = WrapOpacity(current, 0.8f);
+        return WrapShader(current, BenchmarkShader.ChannelRotate);
+    }
+
+    // One effect node whose group holds every blur: the recorder keeps them in one segment.
+    private static RenderNode CreateSpatialGroupChain(
+        RenderPipelineBenchmarkSceneDefinition scene,
+        List<IDisposable> sceneResources)
+    {
+        var group = new FilterEffectGroup();
+        for (int index = 0; index < scene.SemanticStageCount; index++)
+            group.Children.Add(new Blur { Sigma = { Value = new Size(2 + index, 2 + index) } });
+
+        FilterEffect.Resource resource = group.ToResource(CompositionContext.Default);
+        sceneResources.Add(resource);
+        FilterEffectRenderNode node = resource.CreateRenderNode();
+        node.AddChild(CreateSource(scene, s_targetDomain));
+        return node;
+    }
+
+    // One effect node per blur: each node records its own segment.
+    private static RenderNode CreateSpatialNodeChain(
+        RenderPipelineBenchmarkSceneDefinition scene,
+        List<IDisposable> sceneResources)
+    {
+        RenderNode current = CreateSource(scene, s_targetDomain);
+        for (int index = 0; index < scene.SemanticStageCount; index++)
+        {
+            var blur = new Blur { Sigma = { Value = new Size(2 + index, 2 + index) } };
+            FilterEffect.Resource resource = blur.ToResource(CompositionContext.Default);
+            sceneResources.Add(resource);
+            FilterEffectRenderNode node = resource.CreateRenderNode();
+            node.AddChild(current);
+            current = node;
+        }
+
+        return current;
+    }
+
+    private static RenderNode CreateCustomEffectChain(
+        RenderPipelineBenchmarkSceneDefinition scene,
+        List<IDisposable> sceneResources,
+        bool mixed)
+    {
+        FilterEffect effect = CreateCustomEffect(mixed);
+        FilterEffect.Resource resource = effect.ToResource(CompositionContext.Default);
+        sceneResources.Add(resource);
+        FilterEffectRenderNode node = resource.CreateRenderNode();
+        node.AddChild(CreateSource(scene, s_targetDomain));
+        return node;
+    }
+
+    private static FilterEffect CreateCustomEffect(bool mixed)
+    {
+        var group = new FilterEffectGroup();
+        if (mixed)
+            group.Children.Add(new Blur { Sigma = { Value = new Size(3, 3) } });
+        group.Children.Add(new LayerEffect());
+        if (mixed)
+            group.Children.Add(new Blur { Sigma = { Value = new Size(4, 4) } });
+        return group;
+    }
+
+    internal static FilterEffect CreateCustomEffectForTest(bool mixed)
+        => CreateCustomEffect(mixed);
+
+    private static Blur CreateMixedSpatialEffect()
+    {
+        var blur = new Blur();
+        blur.Sigma.Value = new Size(3, 3);
+        return blur;
+    }
+
+    private static RenderNode CreateSmallObject(RenderPipelineBenchmarkSceneDefinition scene)
+    {
+        Rect bounds = RenderPipelineBenchmarkScenes.GetDrawableBounds(scene, 0);
+        RenderNode current = WrapShader(CreateSource(scene, bounds), BenchmarkShader.Gamma);
+        current = WrapOpacity(current, 0.75f);
+        return WrapShader(current, BenchmarkShader.Invert);
+    }
+
+    private static RenderNode CreateMultipleRoots(RenderPipelineBenchmarkSceneDefinition scene)
+    {
+        var root = new ContainerRenderNode();
+        for (int index = 0; index < scene.TopLevelDrawableCount; index++)
+        {
+            Rect bounds = RenderPipelineBenchmarkScenes.GetDrawableBounds(scene, index);
+            RenderNode source = WrapShader(CreateSource(scene, bounds, index), BenchmarkShader.ChannelRotate);
+            var dependency = new BenchmarkTargetDependencyNode(bounds, index);
+            dependency.AddChild(source);
+            root.AddChild(dependency);
+        }
+        return root;
+    }
+
+    private static RenderNode CreateSource(
+        RenderPipelineBenchmarkSceneDefinition scene,
+        Rect bounds,
+        int variant = 0)
+    {
+        return new BenchmarkMaterializedSourceNode(CreateSourceTarget(scene, bounds, variant), bounds);
+    }
+
+    internal static RenderTarget CreateSourceTarget(
+        RenderPipelineBenchmarkSceneDefinition scene,
+        Rect bounds,
+        int variant)
+    {
+        var size = new PixelSize((int)bounds.Width, (int)bounds.Height);
+        RenderTarget target = RenderTarget.Create(size.Width, size.Height)
+            ?? throw new InvalidOperationException(
+                $"Could not allocate the persistent {size.Width}x{size.Height} benchmark source.");
+        using (var bitmap = new Bitmap(
+                   size.Width,
+                   size.Height,
+                   BitmapColorType.RgbaF16,
+                   BitmapAlphaType.Premul,
+                   BitmapColorSpace.LinearSrgb))
+        {
+            RenderPipelineBenchmarkSceneDefinition sourceScene = variant == 0
+                ? scene
+                : new RenderPipelineBenchmarkSceneDefinition(
+                    scene.Name + "-source-" + variant,
+                    scene.Seed + variant * 101,
+                    scene.SemanticStageCount);
+            RenderPipelineBenchmarkScenes.FillLinearPremultipliedRgba16F(
+                bitmap.GetPixelSpan<Half>(), sourceScene, size);
+            using var canvas = new ImmediateCanvas(target, RenderIntent.Preview, 1, 1, new Size(size.Width, size.Height));
+            canvas.Clear();
+            canvas.DrawBitmap(bitmap, Brushes.Resource.White, null);
+        }
+        return target;
+    }
+
+    internal static RenderNode WrapShader(RenderNode child, ShaderDescription description)
+    {
+        var node = new BenchmarkShaderNode(description);
+        node.AddChild(child);
+        return node;
+    }
+
+    private static RenderNode WrapOpacity(RenderNode child, float opacity)
+    {
+        var node = new OpacityRenderNode(opacity);
+        node.AddChild(child);
+        return node;
+    }
+
+    private sealed class DiagnosticSession : IDisposable
+    {
+        private readonly RenderPipelineBenchmarkSceneDefinition _scene;
+        private readonly RenderNode _root;
+        private readonly RenderNodeRenderer _renderer;
+        private readonly IReadOnlyList<IFrameStateConsumer> _animatedNodes;
+        private readonly IReadOnlyList<IDisposable> _sceneResources;
+        private bool _disposed;
+
+        public DiagnosticSession(RenderPipelineBenchmarkSceneDefinition scene)
+        {
+            _scene = scene;
+            var animatedNodes = new List<IFrameStateConsumer>();
+            var sceneResources = new List<IDisposable>();
+            _root = CreateScene(scene, animatedNodes, sceneResources);
+            _animatedNodes = animatedNodes.AsReadOnly();
+            _sceneResources = sceneResources.AsReadOnly();
+            _renderer = new RenderNodeRenderer(_root, CreateRendererRequest(scene));
+        }
+
+        public DiagnosticCapture Capture(int productionNextFrame)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            int[] setupFrames = GetSetupFrames(_scene);
+            RenderPipelineObservedFrame? setupOutput = null;
+            SortedDictionary<string, long>? setupCounters = null;
+            for (int index = 0; index < setupFrames.Length; index++)
+            {
+                ApplyFrameState(setupFrames[index]);
+                using RenderNodeRasterization rasterization = _renderer.Rasterize();
+                SortedDictionary<string, long> counters = CaptureCounters(setupFrames[index], "setup");
+                ValidateRequestCounters(counters);
+                if (index == setupFrames.Length - 1)
+                {
+                    setupOutput = Observe(rasterization);
+                    setupCounters = counters;
+                }
+            }
+
+            SortedDictionary<string, long> verifiedSetupCounters = setupCounters
+                ?? throw new InvalidOperationException("The untimed diagnostic setup did not render a request.");
+            ValidateSceneCounters(_scene, verifiedSetupCounters);
+
+            int firstMeasuredFrame = checked(setupFrames[^1] + 1);
+            if (productionNextFrame <= firstMeasuredFrame)
+                throw new InvalidOperationException("The production benchmark completed without a measured request.");
+
+            SortedDictionary<string, long>? measuredCounters = null;
+            RenderPipelineObservedFrame? measuredOutput = null;
+            for (int frameIndex = firstMeasuredFrame; frameIndex < productionNextFrame; frameIndex++)
+            {
+                ApplyFrameState(frameIndex);
+                using RenderNodeRasterization rasterization = _renderer.Rasterize();
+                SortedDictionary<string, long> counters = CaptureCounters(frameIndex, "measured-shape");
+                ValidateRequestCounters(counters);
+                if (frameIndex == productionNextFrame - 1)
+                {
+                    measuredOutput = Observe(rasterization);
+                    measuredCounters = counters;
+                }
+            }
+            SortedDictionary<string, long> verifiedMeasuredCounters = measuredCounters
+                ?? throw new InvalidOperationException(
+                    "The untimed diagnostic session did not replay the final measured request.");
+            ValidateSceneCounters(_scene, verifiedMeasuredCounters);
+
+            return new DiagnosticCapture(
+                setupOutput
+                    ?? throw new InvalidOperationException("The untimed diagnostic setup produced no output."),
+                measuredOutput
+                    ?? throw new InvalidOperationException("The untimed diagnostic session produced no measured output."),
+                verifiedSetupCounters,
+                verifiedMeasuredCounters,
+                RenderPipelineInternalDiagnostics.CaptureNumericProperties(
+                    _renderer,
+                    "LastExecutionStatistics"),
+                RenderPipelineInternalDiagnostics.CaptureNumericProperties(
+                    _renderer,
+                    "StructuralPlanCacheStatistics"),
+                RenderPipelineInternalDiagnostics.CaptureNumericProperties(
+                    _renderer,
+                    "ProgramCacheStatistics"),
+                RenderPipelineInternalDiagnostics.CaptureNumericProperties(
+                    _renderer,
+                    "TargetPoolStatistics"));
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+                return;
+
+            _renderer.Dispose();
+            _root.Dispose();
+            for (int index = _sceneResources.Count - 1; index >= 0; index--)
+                _sceneResources[index].Dispose();
+            _disposed = true;
+        }
+
+        private SortedDictionary<string, long> CaptureCounters(int frameIndex, string phase)
+        {
+            SortedDictionary<string, long> counters =
+                RenderPipelineInternalDiagnostics.CaptureLatestCounters(_renderer, out bool succeeded);
+            if (!succeeded)
+            {
+                throw new InvalidOperationException(
+                    $"Untimed {phase} diagnostic render {frameIndex} for '{_scene.Name}' failed.");
+            }
+            return counters;
+        }
+
+        private void ApplyFrameState(int frameIndex)
+        {
+            RenderPipelineBenchmarkFrameState state = _scene.GetFrameState(frameIndex);
+            foreach (IFrameStateConsumer node in _animatedNodes)
+                node.Apply(state);
+        }
+    }
+
+    private sealed record DiagnosticCapture(
+        RenderPipelineObservedFrame SetupOutput,
+        RenderPipelineObservedFrame MeasuredOutput,
+        SortedDictionary<string, long> SetupCounters,
+        SortedDictionary<string, long> MeasuredCounters,
+        SortedDictionary<string, long> LastExecutionStatistics,
+        SortedDictionary<string, long> StructuralPlanCacheStatistics,
+        SortedDictionary<string, long> ProgramCacheStatistics,
+        SortedDictionary<string, long> TargetPoolStatistics);
+
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+}
+
+internal interface IFrameStateConsumer
+{
+    void Apply(RenderPipelineBenchmarkFrameState state);
+}
+
+internal sealed class BenchmarkMaterializedSourceNode(
+    RenderTarget target,
+    Rect bounds) : RenderNode
+{
+    public override void Process(RenderNodeContext context)
+    {
+        RenderResource<RenderTarget> resource = context.Borrow(target);
+        context.Publish(context.MaterializedInput(MaterializedInputDescription.FromRenderTarget(
+            resource,
+            new RenderPlacement(bounds, EffectiveScale.At(1)),
+            RenderHitTestContract.OutputBounds)));
+    }
+
+    protected override void OnDispose(bool disposing)
+    {
+        if (disposing)
+            target.Dispose();
+    }
+}
+
+internal sealed class BenchmarkShaderNode(ShaderDescription description) : ContainerRenderNode
+{
+    public override void Process(RenderNodeContext context)
+    {
+        foreach (RenderFragmentHandle input in context.Inputs)
+            context.Publish(context.Shader(input, description));
+    }
+}
+
+internal sealed class BenchmarkAnimatedShaderNode : ContainerRenderNode, IFrameStateConsumer
+{
+    private float _amount = 1;
+
+    public void Apply(RenderPipelineBenchmarkFrameState state)
+    {
+        if (_amount.Equals(state.AnimatedAmount))
+            return;
+
+        _amount = state.AnimatedAmount;
+        MarkChanged();
+    }
+
+    public override void Process(RenderNodeContext context)
+    {
+        float amount = _amount;
+        ShaderDescription description = ShaderDescription.CurrentPixel(
+            "uniform float amount; half4 apply(half4 color) { "
+            + "return half4(min(color.rgb * amount, color.aaa), color.a); }",
+            bindings => bindings.Uniform("amount", amount));
+        foreach (RenderFragmentHandle input in context.Inputs)
+            context.Publish(context.Shader(input, description));
+    }
+}
+
+internal sealed class BenchmarkAnimatedBlurNode(
+    Blur effect,
+    FilterEffect.Resource resource,
+    FilterEffectRenderNode node) : IFrameStateConsumer
+{
+    private float _sigma;
+
+    public void Apply(RenderPipelineBenchmarkFrameState state)
+    {
+        float sigma = 1 + ((state.AnimatedAmount - 0.75f) * 8);
+        if (_sigma.Equals(sigma))
+            return;
+
+        _sigma = sigma;
+        effect.Sigma.Value = new Size(sigma, sigma);
+        bool versionBumped = false;
+        resource.Reconcile(effect, CompositionContext.Default, ref versionBumped);
+        if (!node.Update(resource))
+            throw new InvalidOperationException("The animated Blur resource did not publish its changed sigma.");
+    }
+}
+
+internal sealed class BenchmarkStructuralToggleNode : ContainerRenderNode, IFrameStateConsumer
+{
+    private bool _variant;
+
+    public void Apply(RenderPipelineBenchmarkFrameState state)
+    {
+        if (_variant == state.StructuralVariant)
+            return;
+
+        _variant = state.StructuralVariant;
+
+        // Without this the recording cache reuses the previous shader description and the declared structural
+        // change never reaches the output, which the scene's own animation-mode check then rejects.
+        MarkChanged();
+    }
+
+    public override void Process(RenderNodeContext context)
+    {
+        ShaderDescription description = _variant ? BenchmarkShader.ChannelRotate : BenchmarkShader.Invert;
+        foreach (RenderFragmentHandle input in context.Inputs)
+            context.Publish(context.Shader(input, description));
+    }
+}
+
+internal sealed class BenchmarkCacheBoundaryNode : ContainerRenderNode
+{
+    public override void Process(RenderNodeContext context) => context.PassThrough();
+}
+
+internal sealed class BenchmarkTargetDependencyNode(Rect bounds, int index) : ContainerRenderNode
+{
+    public override void Process(RenderNodeContext context)
+    {
+        context.PublishRange(context.Inputs);
+        TargetCommandDescription command = TargetCommandDescription.Create(
+            index,
+            static (_, _) => { },
+            TargetRegion.Region(bounds),
+            bounds,
+            RenderHitTestContract.OutputBounds);
+        context.Publish(context.TargetCommand(context.Inputs, command));
+    }
+}
+
+internal static class BenchmarkShader
+{
+    public static ShaderDescription Gamma { get; } = ShaderDescription.CurrentPixel(
+        "half4 apply(half4 color) { return half4(sqrt(max(color.rgb, half3(0))), color.a); }");
+
+    public static ShaderDescription Invert { get; } = ShaderDescription.CurrentPixel(
+        "half4 apply(half4 color) { return half4(color.a - color.rgb, color.a); }");
+
+    public static ShaderDescription ChannelRotate { get; } = ShaderDescription.CurrentPixel(
+        "half4 apply(half4 color) { return half4(color.g, color.b, color.r, color.a); }");
+
+    public static ShaderDescription WholeSourceIdentity { get; } = ShaderDescription.WholeSource(
+        "uniform shader src; half4 main(float2 coord) { return src.eval(coord); }",
+        RenderBoundsContract.Identity);
+}
+
+internal sealed record RenderPipelineObservedFrame(
+    bool IsEmpty,
+    Rect Bounds,
+    int Width,
+    int Height,
+    ulong Token,
+    ulong Checksum,
+    string Sha256,
+    double Energy);
+
+internal static class RenderPipelineInternalDiagnostics
+{
+    private const BindingFlags InstanceFlags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+    // There is no request-wide diagnostics recorder, so counters come from the component statistics
+    // the renderer publishes rather than from a per-request snapshot.
+    public static SortedDictionary<string, long> CaptureLatestCounters(object renderer, out bool succeeded)
+    {
+        SortedDictionary<string, long> result = CaptureNumericProperties(renderer, "LastExecutionStatistics");
+        foreach (KeyValuePair<string, long> pair in CaptureNumericProperties(renderer, "TargetPoolStatistics"))
+            result[$"TargetPool{pair.Key}"] = pair.Value;
+        foreach (KeyValuePair<string, long> pair in CaptureNumericProperties(renderer, "ProgramCacheStatistics"))
+            result[$"ProgramCache{pair.Key}"] = pair.Value;
+        foreach (KeyValuePair<string, long> pair in CaptureNumericProperties(renderer, "StructuralPlanCacheStatistics"))
+            result[$"StructuralPlanCache{pair.Key}"] = pair.Value;
+        succeeded = true;
+        return result;
+    }
+
+    public static SortedDictionary<string, long> CaptureNumericProperties(object owner, string propertyName)
+    {
+        object value = GetProperty(owner, propertyName);
+        var result = new SortedDictionary<string, long>(StringComparer.Ordinal);
+        foreach (PropertyInfo property in value.GetType().GetProperties(InstanceFlags).OrderBy(static x => x.Name))
+        {
+            object? propertyValue = property.GetValue(value);
+            if (TryConvertInt64(propertyValue, out long number))
+                result.Add(property.Name, number);
+        }
+        return result;
+    }
+
+    private static bool TryConvertInt64(object? value, out long result)
+    {
+        switch (value)
+        {
+            case byte item: result = item; return true;
+            case sbyte item: result = item; return true;
+            case short item: result = item; return true;
+            case ushort item: result = item; return true;
+            case int item: result = item; return true;
+            case uint item: result = item; return true;
+            case long item: result = item; return true;
+            case ulong item when item <= long.MaxValue: result = (long)item; return true;
+            default: result = 0; return false;
+        }
+    }
+
+    private static object GetProperty(object owner, string name)
+    {
+        PropertyInfo property = owner.GetType().GetProperty(name, InstanceFlags)
+            ?? throw new MissingMemberException(owner.GetType().FullName, name);
+        return property.GetValue(owner)
+            ?? throw new InvalidOperationException($"Property '{name}' unexpectedly returned null.");
+    }
+
+    private static void SetProperty(object owner, string name, object value)
+    {
+        PropertyInfo property = owner.GetType().GetProperty(name, InstanceFlags)
+            ?? throw new MissingMemberException(owner.GetType().FullName, name);
+        property.SetValue(owner, value);
+    }
+}
+
+internal sealed class RenderPipelineBenchmarkCounterRecord
+{
+    internal static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = true,
+    };
+
+    public int SchemaVersion { get; init; }
+    public string CaseName { get; init; } = string.Empty;
+
+    /// <summary>Which side of a paired run produced this record.</summary>
+    public string FusionMode { get; init; } = string.Empty;
+
+    /// <summary>The machine, device, driver and build identity this run was measured on.</summary>
+    /// <remarks>
+    /// A paired analysis refuses to accept two runs whose comparability keys differ, so this is the field that
+    /// stops drift between machines from being read as an effect. It is nullable because a benchmark must not
+    /// fail for want of a fingerprint; the analyzer then reports the run as not comparable.
+    /// </remarks>
+    public Beutl.Evidence.RenderEvidenceFingerprint? Fingerprint { get; init; }
+
+    public string? FingerprintUnavailableReason { get; init; }
+
+    public int Seed { get; init; }
+    public int Width { get; init; }
+    public int Height { get; init; }
+    public int SetupWarmupFrames { get; init; }
+    public string Lifetime { get; init; } = string.Empty;
+    public string RequestShape { get; init; } = string.Empty;
+    public int SemanticStageCount { get; init; }
+    public int TopLevelDrawableCount { get; init; }
+    public string Animation { get; init; } = string.Empty;
+    public string Barrier { get; init; } = string.Empty;
+    public bool HasStaticPrefixCache { get; init; }
+    public bool HasTargetDependencies { get; init; }
+    public string OutputSha256 { get; init; } = string.Empty;
+    public string OutputChecksum { get; init; } = string.Empty;
+    public Rect OutputBounds { get; init; }
+    public string MeasuredOutputSha256 { get; init; } = string.Empty;
+    public string MeasuredOutputChecksum { get; init; } = string.Empty;
+    public Rect MeasuredOutputBounds { get; init; }
+    public int MeasuredWidth { get; init; }
+    public int MeasuredHeight { get; init; }
+    public string ExpectedMeasuredOutputSha256 { get; init; } = string.Empty;
+    public string ExpectedMeasuredOutputChecksum { get; init; } = string.Empty;
+    public Rect ExpectedMeasuredOutputBounds { get; init; }
+    public int ExpectedMeasuredWidth { get; init; }
+    public int ExpectedMeasuredHeight { get; init; }
+    public SortedDictionary<string, long> SetupLastRequestCounters { get; init; } = new(StringComparer.Ordinal);
+    public SortedDictionary<string, long> MeasuredLastRequestCounters { get; init; } = new(StringComparer.Ordinal);
+    public SortedDictionary<string, long> LastExecutionStatistics { get; init; } = new(StringComparer.Ordinal);
+    public SortedDictionary<string, long> StructuralPlanCacheStatistics { get; init; } = new(StringComparer.Ordinal);
+    public SortedDictionary<string, long> ProgramCacheStatistics { get; init; } = new(StringComparer.Ordinal);
+    public SortedDictionary<string, long> TargetPoolStatistics { get; init; } = new(StringComparer.Ordinal);
+}
