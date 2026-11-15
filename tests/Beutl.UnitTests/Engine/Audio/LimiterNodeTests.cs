@@ -963,3 +963,968 @@ public class LimiterNodeTests
 
         using var input = CreateBuffer(2, sampleCount, (_, i) =>
         {
+            if (i >= burstStart && i < burstStart + burstLength)
+                return (i & 1) == 0 ? float.NaN : float.PositiveInfinity;
+            return 0.5f * MathF.Sin(2f * MathF.PI * 440f * i / SampleRate);
+        });
+
+        using var node = CreateNode();
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(sampleCount));
+
+        float upperBound = MathF.Pow(10f, DefaultThresholdDb / 20f) * MathF.Pow(10f, DefaultMakeupGainDb / 20f);
+        int lookaheadSamples = LookaheadSamples();
+        for (int ch = 0; ch < 2; ch++)
+        {
+            var data = output.GetChannelData(ch);
+            for (int i = 0; i < sampleCount; i++)
+            {
+                Assert.That(float.IsFinite(data[i]), Is.True,
+                    $"Channel {ch} sample {i} = {data[i]} (contiguous NaN/Inf burst must be sanitized).");
+                if (i >= lookaheadSamples)
+                    Assert.That(MathF.Abs(data[i]), Is.LessThanOrEqualTo(upperBound + 1e-3f));
+            }
+        }
+    }
+
+    [Test]
+    public void Process_NonFiniteFinalSample_IsSanitizedToZero()
+    {
+        // A non-finite value at the very last sample lands inside the lookahead window at the chunk
+        // boundary, the one position the strided test never covers. It must still be coerced.
+        const int sampleCount = 1024;
+
+        using var input = CreateBuffer(2, sampleCount, (_, i) =>
+            i == sampleCount - 1
+                ? float.NaN
+                : 0.5f * MathF.Sin(2f * MathF.PI * 440f * i / SampleRate));
+
+        using var node = CreateNode();
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(sampleCount));
+
+        for (int ch = 0; ch < 2; ch++)
+        {
+            var data = output.GetChannelData(ch);
+            for (int i = 0; i < sampleCount; i++)
+            {
+                Assert.That(float.IsFinite(data[i]), Is.True,
+                    $"Channel {ch} sample {i} = {data[i]} (non-finite final sample must be sanitized).");
+            }
+        }
+    }
+
+    [Test]
+    public void Process_ZeroSampleCountInput_ReturnsEmptyBuffer()
+    {
+        using var input = new AudioBuffer(SampleRate, 2, 0);
+        using var node = CreateNode();
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(0));
+        Assert.That(output.SampleCount, Is.EqualTo(0));
+        Assert.That(output.ChannelCount, Is.EqualTo(2));
+    }
+
+    [Test]
+    public void Process_EmptyChunkBetweenContiguousChunks_PreservesDelayState()
+    {
+        // An empty chunk between contiguous non-empty chunks must be a pure pass-through: no
+        // Reset(), no advance of _lastTimeRangeEnd, so the next non-empty chunk resumes against the
+        // previous *non-empty* chunk's end. A Reset() in the empty-chunk branch would wipe the
+        // delay line and zero the resume chunk's lookahead window.
+        const int chunkSamples = 1024;
+        int lookaheadSamples = LookaheadSamples();
+
+        using var hotInput = CreateBuffer(2, chunkSamples,
+            (_, i) => 2.0f * MathF.Sin(2f * MathF.PI * 440f * i / SampleRate));
+
+        using var node = CreateNode(releaseMs: 5000f);
+        node.AddInput(new BufferReplayNode(hotInput));
+
+        var firstCtx = CreateContext(chunkSamples, start: MediaTime.Zero);
+        using (var _ = node.Process(firstCtx)) { }
+
+        var emptyStart = firstCtx.TimeRange.Start + firstCtx.TimeRange.Duration;
+        using var emptyInput = new AudioBuffer(SampleRate, 2, 0);
+        node.RemoveInput(node.Inputs[0]);
+        node.AddInput(new BufferReplayNode(emptyInput));
+        using (var _ = node.Process(CreateContext(0, start: emptyStart))) { }
+
+        using var silence = CreateBuffer(2, chunkSamples, (_, _) => 0f);
+        node.RemoveInput(node.Inputs[0]);
+        node.AddInput(new BufferReplayNode(silence));
+
+        using var resumeOut = node.Process(CreateContext(chunkSamples, start: emptyStart));
+
+        Assert.That(HasResidual(resumeOut, lookaheadSamples, 1e-3f), Is.True,
+            "Empty chunk at the boundary should not force a reset — delay-line residual must survive.");
+    }
+
+    [Test]
+    public void Process_EmptyChunkAtDiscontinuity_DoesNotMaskFollowupReset()
+    {
+        // Complement of the test above: if the empty-chunk branch advanced _lastTimeRangeEnd, a
+        // non-empty chunk at the empty chunk's position would be misclassified as contiguous and
+        // replay stale pre-seek delay-line audio. Verify the next non-empty chunk still Reset()s
+        // against the previous non-empty chunk's end.
+        const int chunkSamples = 1024;
+
+        using var hotInput = CreateBuffer(2, chunkSamples,
+            (_, i) => 2.0f * MathF.Sin(2f * MathF.PI * 440f * i / SampleRate));
+
+        using var node = CreateNode();
+        node.AddInput(new BufferReplayNode(hotInput));
+        using (var _ = node.Process(CreateContext(chunkSamples, start: MediaTime.Zero))) { }
+
+        // Empty chunk at a position that is NOT contiguous with the first chunk.
+        using var emptyInput = new AudioBuffer(SampleRate, 2, 0);
+        node.RemoveInput(node.Inputs[0]);
+        node.AddInput(new BufferReplayNode(emptyInput));
+        using (var _ = node.Process(CreateContext(0, start: MediaTime.FromSeconds(10)))) { }
+
+        // Resume with silence at the empty chunk's position. Since the empty chunk didn't update
+        // _lastTimeRangeEnd, this Start (10s) differs from the previous non-empty end (≈0.021s),
+        // so Reset() must fire and the silent input must produce silent output.
+        using var silence = CreateBuffer(2, chunkSamples, (_, _) => 0f);
+        node.RemoveInput(node.Inputs[0]);
+        node.AddInput(new BufferReplayNode(silence));
+
+        using var resumeOut = node.Process(CreateContext(chunkSamples, start: MediaTime.FromSeconds(10)));
+
+        for (int ch = 0; ch < 2; ch++)
+        {
+            var data = resumeOut.GetChannelData(ch);
+            for (int i = 0; i < chunkSamples; i++)
+            {
+                Assert.That(MathF.Abs(data[i]), Is.LessThanOrEqualTo(1e-6f),
+                    $"Empty chunk must not silently advance _lastTimeRangeEnd — channel {ch} sample {i} = {data[i]}.");
+            }
+        }
+    }
+
+    [Test]
+    public void Dispose_IsIdempotent()
+    {
+        var node = CreateNode();
+        using var input = CreateBuffer(2, 128,
+            (_, i) => 0.5f * MathF.Sin(2f * MathF.PI * 440f * i / SampleRate));
+        node.AddInput(new BufferReplayNode(input));
+        using (var _ = node.Process(CreateContext(128))) { }
+
+        node.Dispose();
+        Assert.DoesNotThrow(() => node.Dispose(),
+            "Double Dispose() must not throw — CircularBuffer state is owned by the node.");
+    }
+
+    [Test]
+    public void Dispose_BeforeProcess_DoesNotThrow()
+    {
+        // Dispose before the first Process must not blow up — buffers were never allocated.
+        var node = CreateNode();
+        Assert.DoesNotThrow(() => node.Dispose());
+    }
+
+    [Test]
+    public void Process_AnimatedRamp_AcrossContiguousChunks_TracksCurve()
+    {
+        // The single-chunk ramp test only exercises the inner AnimationChunkSize loop. Splitting
+        // the ramp across multiple contiguous outer Process() calls verifies the curve is sampled
+        // at the correct absolute time per chunk — catching a regression where chunkRange resets to
+        // t=0 each outer call, which the single-chunk test would miss.
+        const int chunkCount = 4;
+        const int chunkSamples = SampleRate / chunkCount; // 0.25s each, 1s total ramp
+        var totalDuration = MediaTime.FromSeconds(1);
+
+        using var node = CreateNode(thresholdDb: 0f, releaseMs: 1f);
+        node.Threshold.SetKeyFrameAnimation(Ramp(0f, -20f, totalDuration));
+
+        var firstPeaks = new float[chunkCount];
+        var lastPeaks = new float[chunkCount];
+        int lookaheadSamples = LookaheadSamples();
+
+        for (int c = 0; c < chunkCount; c++)
+        {
+            using var input = CreateBuffer(1, chunkSamples,
+                (_, i) => 2.0f * MathF.Sin(2f * MathF.PI * 440f * (c * chunkSamples + i) / SampleRate));
+
+            if (node.Inputs.Count > 0)
+                node.RemoveInput(node.Inputs[0]);
+            node.AddInput(new BufferReplayNode(input));
+
+            var chunkStart = new MediaTime(totalDuration.Flicks * c / chunkCount);
+            using var output = node.Process(CreateContext(chunkSamples, start: chunkStart));
+            var data = output.GetChannelData(0);
+
+            // Sample peaks in the early and late portions of each chunk (after the lookahead
+            // delay so we read post-limit output, not the silence prefix on chunk 0).
+            int startIdx = c == 0 ? lookaheadSamples : 0;
+            int mid = chunkSamples / 2;
+            float peak1 = 0f;
+            for (int i = startIdx; i < mid; i++) peak1 = MathF.Max(peak1, MathF.Abs(data[i]));
+            float peak2 = 0f;
+            for (int i = mid; i < chunkSamples; i++) peak2 = MathF.Max(peak2, MathF.Abs(data[i]));
+            firstPeaks[c] = peak1;
+            lastPeaks[c] = peak2;
+        }
+
+        // Each successive chunk's late peak should be <= a chunk earlier (monotonic ramp down).
+        // Allow a small slack for envelope overshoot at chunk boundaries.
+        for (int c = 1; c < chunkCount; c++)
+        {
+            Assert.That(lastPeaks[c], Is.LessThanOrEqualTo(lastPeaks[c - 1] + 0.05f),
+                $"Chunk {c} late peak ({lastPeaks[c]}) should not exceed chunk {c - 1} late peak ({lastPeaks[c - 1]}).");
+        }
+
+        // Chunk 0 (≈0 dB threshold) should pass much hotter audio than chunk 3 (≈-20 dB).
+        Assert.That(firstPeaks[0], Is.GreaterThan(0.5f),
+            $"First chunk should follow the ~0 dB threshold (got peak {firstPeaks[0]}).");
+        Assert.That(lastPeaks[chunkCount - 1], Is.LessThan(0.2f),
+            $"Last chunk should follow the ~-20 dB threshold (got peak {lastPeaks[chunkCount - 1]}).");
+    }
+
+    [Test]
+    public void Process_AnimatedNonContiguousChunks_ResetsState()
+    {
+        // The static-path counterpart covers the _lastTimeRangeEnd discontinuity branch. Repeating
+        // it under animation guarantees the discontinuity check isn't gated on hasAnimation: a
+        // refactor moving Reset() into ProcessStatic would bypass it for animated properties and
+        // leak the previous segment's audio across seeks.
+        const int firstSampleCount = 1024;
+        var duration = MediaTime.FromSeconds((double)firstSampleCount / SampleRate);
+
+        using var hotInput = CreateBuffer(2, firstSampleCount,
+            (_, i) => 2.0f * MathF.Sin(2f * MathF.PI * 440f * i / SampleRate));
+
+        using var node = CreateNode();
+        node.Threshold.SetKeyFrameAnimation(Ramp(-1f, -1f, duration));
+        node.AddInput(new BufferReplayNode(hotInput));
+
+        var firstCtx = CreateContext(firstSampleCount, start: MediaTime.Zero);
+        using (var _ = node.Process(firstCtx)) { }
+
+        using var silence = CreateBuffer(2, firstSampleCount, (_, _) => 0f);
+        node.RemoveInput(node.Inputs[0]);
+        node.AddInput(new BufferReplayNode(silence));
+
+        // Jump ten seconds — must be detected as a discontinuity even on the animated path.
+        var secondCtx = CreateContext(firstSampleCount, start: MediaTime.FromSeconds(10));
+        using var secondOut = node.Process(secondCtx);
+
+        for (int ch = 0; ch < 2; ch++)
+        {
+            var data = secondOut.GetChannelData(ch);
+            for (int i = 0; i < firstSampleCount; i++)
+            {
+                Assert.That(MathF.Abs(data[i]), Is.LessThanOrEqualTo(1e-6f),
+                    $"Reset should clear delay-line state on the animated path — channel {ch} sample {i} = {data[i]}.");
+            }
+        }
+    }
+
+    [Test]
+    public void LimiterEffect_CreateNode_WiresPropertiesFromEffect()
+    {
+        var effect = new LimiterEffect();
+        var ctx = new AudioContext(SampleRate, 2);
+        var input = ctx.AddNode(new BufferReplayNode(new AudioBuffer(SampleRate, 2, 0)));
+
+        var node = (LimiterNode)effect.CreateNode(ctx, input);
+
+        Assert.That(node.Threshold, Is.SameAs(effect.Threshold));
+        Assert.That(node.Release, Is.SameAs(effect.Release));
+        Assert.That(node.Lookahead, Is.SameAs(effect.Lookahead));
+        Assert.That(node.MakeupGain, Is.SameAs(effect.MakeupGain));
+
+        Assert.That(effect.Threshold.Value, Is.EqualTo(DefaultThresholdDb));
+        Assert.That(effect.Release.Value, Is.EqualTo(DefaultReleaseMs));
+        Assert.That(effect.Lookahead.Value, Is.EqualTo(DefaultLookaheadMs));
+        Assert.That(effect.MakeupGain.Value, Is.EqualTo(DefaultMakeupGainDb));
+    }
+
+    [Test]
+    public void LimiterEffect_DefaultLookahead_IsZeroForSampleAccurateSync()
+    {
+        // The default is intentionally 0 ms so that adding the effect does not shift audio or drop
+        // boundary samples in a video editor that has no plugin-delay-compensation. Guards against
+        // an accidental revert to a non-zero default.
+        Assert.That(DefaultLookaheadMs, Is.EqualTo(0f));
+        Assert.That(new LimiterEffect().Lookahead.Value, Is.EqualTo(0f));
+    }
+
+    [TestCase(-6f, 6f)]
+    [TestCase(-6f, 12f)]
+    public void Process_LimitingWithPositiveMakeup_ReachesThresholdPlusMakeupCeiling(float thresholdDb, float makeupDb)
+    {
+        // Documented contract (LimiterEffect XML): the final peak settles at Threshold + MakeupGain
+        // dB — the limiter caps to Threshold, then makeup scales it back up. The second case pushes
+        // the ceiling above 0 dBFS on purpose. A makeup-before-limiting bug would fail the lower bound.
+        const int sampleCount = 8192;
+        float thresholdLin = MathF.Pow(10f, thresholdDb / 20f);
+        float makeupLin = MathF.Pow(10f, makeupDb / 20f);
+        float ceiling = thresholdLin * makeupLin;
+
+        using var input = CreateBuffer(2, sampleCount,
+            (_, i) => 2.0f * MathF.Sin(2f * MathF.PI * 440f * i / SampleRate));
+
+        using var node = CreateNode(thresholdDb: thresholdDb, makeupGainDb: makeupDb);
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(sampleCount));
+
+        float maxPeak = 0f;
+        for (int ch = 0; ch < 2; ch++)
+        {
+            var data = output.GetChannelData(ch);
+            for (int i = sampleCount / 2; i < sampleCount; i++)
+            {
+                maxPeak = MathF.Max(maxPeak, MathF.Abs(data[i]));
+            }
+        }
+
+        // Brick wall: never exceeds the ceiling (makeup only scales the capped signal).
+        Assert.That(maxPeak, Is.LessThanOrEqualTo(ceiling + 1e-3f),
+            $"threshold={thresholdDb}dB makeup={makeupDb}dB: {maxPeak} exceeded ceiling {ceiling}.");
+        // ...and actually reaches it (guards a makeup-before-limiting or wrong-ceiling bug).
+        Assert.That(maxPeak, Is.GreaterThan(ceiling * 0.95f),
+            $"threshold={thresholdDb}dB makeup={makeupDb}dB: {maxPeak} did not reach ceiling {ceiling}.");
+    }
+
+    [Test]
+    public void Process_ContiguousChannelCountChange_ReinitializesBuffersAndStillLimits()
+    {
+        // A channel-count change reallocates the per-channel buffers regardless of contiguity, so
+        // there's no carried-over envelope to observe. This asserts the observable contract: across
+        // shrink (stereo->mono) and grow (mono->stereo) the output adopts the new channel count,
+        // stays finite, and still limits.
+        const int chunkSamples = 1024;
+        const float thresholdDb = -6f;
+        float thresholdLin = MathF.Pow(10f, thresholdDb / 20f);
+
+        using var node = CreateNode(thresholdDb: thresholdDb, lookaheadMs: 0f);
+
+        int[] channelSequence = [2, 1, 2];
+        MediaTime start = MediaTime.Zero;
+        foreach (int channels in channelSequence)
+        {
+            using var input = CreateBuffer(channels, chunkSamples,
+                (_, i) => 2.0f * MathF.Sin(2f * MathF.PI * 440f * i / SampleRate));
+            var ctx = CreateContext(chunkSamples, start: start);
+            node.ClearInputs();
+            node.AddInput(new BufferReplayNode(input));
+            using var output = node.Process(ctx);
+
+            Assert.That(output.ChannelCount, Is.EqualTo(channels));
+            for (int ch = 0; ch < channels; ch++)
+            {
+                var data = output.GetChannelData(ch);
+                for (int i = 0; i < chunkSamples; i++)
+                {
+                    Assert.That(float.IsFinite(data[i]), Is.True,
+                        $"channels={channels} ch={ch} sample {i} must be finite.");
+                    Assert.That(MathF.Abs(data[i]), Is.LessThanOrEqualTo(thresholdLin + 1e-4f),
+                        $"channels={channels} ch={ch} sample {i} must respect threshold.");
+                }
+            }
+
+            start += ctx.TimeRange.Duration;
+        }
+    }
+
+    [Test]
+    public void Process_AnimatedLookahead_StaysFiniteAndBoundedByThreshold()
+    {
+        // Animating Lookahead varies the delay tap and window length per sample (the animated scan
+        // path). Confirm the output stays finite and within the brick-wall ceiling throughout.
+        const int sampleCount = 8192;
+        const float thresholdDb = -1f;
+        float thresholdLin = MathF.Pow(10f, thresholdDb / 20f);
+        var duration = MediaTime.FromSeconds((double)sampleCount / SampleRate);
+
+        using var input = CreateBuffer(2, sampleCount,
+            (_, i) => 2.0f * MathF.Sin(2f * MathF.PI * 440f * i / SampleRate));
+
+        using var node = CreateNode(thresholdDb: thresholdDb, lookaheadMs: 0f);
+        node.Lookahead.SetKeyFrameAnimation(Ramp(0f, MaxLookaheadMs, duration));
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(sampleCount));
+
+        for (int ch = 0; ch < 2; ch++)
+        {
+            var data = output.GetChannelData(ch);
+            for (int i = 0; i < sampleCount; i++)
+            {
+                Assert.That(float.IsFinite(data[i]), Is.True,
+                    $"animated-lookahead ch={ch} sample {i} must be finite.");
+                Assert.That(MathF.Abs(data[i]), Is.LessThanOrEqualTo(thresholdLin + 1e-3f),
+                    $"animated-lookahead ch={ch} sample {i} must respect threshold.");
+            }
+        }
+    }
+
+    [Test]
+    public void Process_MultiChannel_LinksGainAcrossAllChannels()
+    {
+        // Channel-linked detection: a peak on any single channel reduces ALL channels by the same
+        // gain (preserving inter-channel ratios). Exercises N > 2 (6-channel surround).
+        const int channels = 6;
+        const int sampleCount = 4096;
+        const int hotChannel = 3;
+        const float thresholdDb = -6f;
+        float thresholdLin = MathF.Pow(10f, thresholdDb / 20f);
+
+        using var input = CreateBuffer(channels, sampleCount, (ch, i) =>
+        {
+            float wave = MathF.Sin(2f * MathF.PI * 440f * i / SampleRate);
+            return ch == hotChannel ? 2.0f * wave : 0.1f * wave;
+        });
+
+        using var node = CreateNode(thresholdDb: thresholdDb, lookaheadMs: 0f);
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(sampleCount));
+
+        Assert.That(output.ChannelCount, Is.EqualTo(channels));
+
+        var hotIn = input.GetChannelData(hotChannel);
+        var hotOut = output.GetChannelData(hotChannel);
+        for (int i = 0; i < sampleCount; i++)
+        {
+            Assert.That(MathF.Abs(hotOut[i]), Is.LessThanOrEqualTo(thresholdLin + 1e-4f),
+                $"hot channel sample {i} must respect threshold.");
+
+            if (MathF.Abs(hotIn[i]) > 1e-6f)
+            {
+                float linkedGain = hotOut[i] / hotIn[i];
+                for (int ch = 0; ch < channels; ch++)
+                {
+                    if (ch == hotChannel) continue;
+                    var quietOut = output.GetChannelData(ch)[i];
+                    var quietIn = input.GetChannelData(ch)[i];
+                    Assert.That(quietOut, Is.EqualTo(quietIn * linkedGain).Within(1e-4f),
+                        $"channel {ch} sample {i} must share the hot channel's linked gain.");
+                }
+            }
+        }
+    }
+
+    [Test]
+    public void Process_LargeLookaheadBurst_GainRecoversAfterPeakLeavesWindow()
+    {
+        // Guards the static-path sliding-window-max (monotonic deque): after a short loud burst
+        // leaves the lookahead window, the tracked window peak must drop so the gain recovers. A
+        // deque that failed to evict the stale max would keep attenuating the trailing quiet signal.
+        const int sampleCount = 16384;
+        const int burstLen = 64;
+        const float thresholdDb = -6f;
+        const float quietAmp = 0.2f; // below thresholdLin (~0.501)
+
+        using var input = CreateBuffer(2, sampleCount, (_, i) =>
+        {
+            float wave = MathF.Sin(2f * MathF.PI * 440f * i / SampleRate);
+            return i < burstLen ? 4.0f * wave : quietAmp * wave;
+        });
+
+        using var node = CreateNode(thresholdDb: thresholdDb, releaseMs: 1f,
+            lookaheadMs: MaxLookaheadMs);
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(sampleCount));
+
+        float tailPeak = 0f;
+        for (int ch = 0; ch < 2; ch++)
+        {
+            var data = output.GetChannelData(ch);
+            for (int i = sampleCount / 2; i < sampleCount; i++)
+            {
+                tailPeak = MathF.Max(tailPeak, MathF.Abs(data[i]));
+            }
+        }
+
+        Assert.That(tailPeak, Is.GreaterThan(0.18f),
+            "Quiet tail must recover after the burst leaves the window (deque must evict the stale max).");
+        Assert.That(tailPeak, Is.LessThanOrEqualTo(quietAmp + 1e-3f),
+            "Quiet tail is below threshold and must not be amplified.");
+    }
+
+    // Step animation: holds `first` for the whole [0, boundary) range and switches to `second` from
+    // `boundary` onward. Used to drive the animated/scan path with a per-chunk-constant lookahead so it
+    // can serve as an independent oracle for the static deque path across a lookahead change.
+    private static KeyFrameAnimation<float> CreateAnimatedStep(float first, float second, MediaTime boundary)
+    {
+        var animation = new KeyFrameAnimation<float>();
+        animation.KeyFrames.Add(new KeyFrame<float> { Value = { Value = first }, KeyTime = { Value = MediaTime.Zero } });
+        animation.KeyFrames.Add(new KeyFrame<float> { Value = { Value = first }, KeyTime = { Value = boundary - MediaTime.FromTimeSpan(TimeSpan.FromTicks(1)) } });
+        animation.KeyFrames.Add(new KeyFrame<float> { Value = { Value = second }, KeyTime = { Value = boundary } });
+        return animation;
+    }
+
+    [Test]
+    public void Process_StaticLookaheadChange_RebuildsDequeToMatchScan()
+    {
+        // Exercises EnsureDeque's rebuild-from-peak-ring branch: changing a static lookahead between
+        // two contiguous chunks on a reused node forces a rebuild. Compared against an independent
+        // scan-path node fed the identical signal with a step lookahead schedule (lookA then lookB).
+        // Equal output on chunk 2 proves the rebuild reconstructs the correct window state.
+        const int chunkSamples = 2048;
+        const float thresholdDb = -6f;
+        const float releaseMs = 80f;
+        const float lookA = 3f;
+        const float lookB = MaxLookaheadMs;
+
+        static float Gen(int ch, int i)
+        {
+            float tone = MathF.Sin(2f * MathF.PI * 523f * i / SampleRate);
+            float spike = (i % 167 == 0) ? 3.0f : 0f;
+            return (1.4f * tone + spike) * (ch == 0 ? 1.0f : 0.8f);
+        }
+
+        var dur1 = MediaTime.FromSeconds((double)chunkSamples / SampleRate);
+
+        // Deque node: chunk 1 @ lookA (builds deque for A), chunk 2 @ lookB (rebuild for B).
+        using var dequeNode = CreateNode(thresholdDb: thresholdDb, releaseMs: releaseMs, lookaheadMs: lookA);
+        // Scan oracle: animated step lookahead A -> B at the chunk boundary.
+        using var scanNode = CreateNode(thresholdDb: thresholdDb, releaseMs: releaseMs, lookaheadMs: lookA);
+        scanNode.Lookahead.SetKeyFrameAnimation(CreateAnimatedStep(lookA, lookB, dur1));
+
+        // Chunk 1 (both nodes @ lookA).
+        using (var inDeque1 = CreateBuffer(2, chunkSamples, (ch, i) => Gen(ch, i)))
+        using (var inScan1 = CreateBuffer(2, chunkSamples, (ch, i) => Gen(ch, i)))
+        {
+            dequeNode.AddInput(new BufferReplayNode(inDeque1));
+            scanNode.AddInput(new BufferReplayNode(inScan1));
+            using var _d = dequeNode.Process(CreateContext(chunkSamples, start: MediaTime.Zero));
+            using var _s = scanNode.Process(CreateContext(chunkSamples, start: MediaTime.Zero));
+        }
+
+        // Switch the deque node's static lookahead to B; the scan node steps to B automatically.
+        dequeNode.Lookahead.Value = lookB;
+
+        using var inDeque2 = CreateBuffer(2, chunkSamples, (ch, i) => Gen(ch, chunkSamples + i));
+        using var inScan2 = CreateBuffer(2, chunkSamples, (ch, i) => Gen(ch, chunkSamples + i));
+        dequeNode.ClearInputs();
+        dequeNode.AddInput(new BufferReplayNode(inDeque2));
+        scanNode.ClearInputs();
+        scanNode.AddInput(new BufferReplayNode(inScan2));
+
+        using var outDeque = dequeNode.Process(CreateContext(chunkSamples, start: dur1));
+        using var outScan = scanNode.Process(CreateContext(chunkSamples, start: dur1));
+
+        for (int ch = 0; ch < 2; ch++)
+        {
+            var d = outDeque.GetChannelData(ch);
+            var s = outScan.GetChannelData(ch);
+            for (int i = 0; i < chunkSamples; i++)
+            {
+                Assert.That(d[i], Is.EqualTo(s[i]).Within(1e-6f),
+                    $"rebuild deque vs scan mismatch ch {ch} sample {i}: deque={d[i]} scan={s[i]}.");
+            }
+        }
+    }
+
+    [Test]
+    public void Process_TinyAboveThreshold_LimitsAndStaysFinite()
+    {
+        // Drives the limiting branch (windowPeak > thresholdLin) at a tiny magnitude just above the
+        // minimum threshold (-60 dB -> ~0.001 linear), confirming the gain math stays finite and capped
+        // for sub-mill scale signals (no denormal/precision blow-up).
+        const int sampleCount = 2048;
+        const float thresholdDb = MinThresholdDb; // -60 dB
+        float thresholdLin = MathF.Pow(10f, thresholdDb / 20f);  // ~0.001
+        float amp = thresholdLin * 1.1f;                          // just above threshold
+
+        using var input = CreateBuffer(2, sampleCount,
+            (_, i) => amp * MathF.Sin(2f * MathF.PI * 440f * i / SampleRate));
+
+        using var node = CreateNode(thresholdDb: thresholdDb, lookaheadMs: 0f);
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(sampleCount));
+
+        for (int ch = 0; ch < 2; ch++)
+        {
+            var data = output.GetChannelData(ch);
+            for (int i = 0; i < sampleCount; i++)
+            {
+                Assert.That(float.IsFinite(data[i]), Is.True, $"ch {ch} sample {i} must be finite.");
+                Assert.That(MathF.Abs(data[i]), Is.LessThanOrEqualTo(thresholdLin + 1e-6f),
+                    $"ch {ch} sample {i} must be capped at the tiny threshold.");
+            }
+        }
+    }
+
+    [Test]
+    public void Process_NonFiniteAnimatedParameters_AreClampedOnPerSamplePath()
+    {
+        // Mirrors the static non-finite-parameter test on the animated per-sample Derive path, with
+        // all four parameters animated to non-finite values. Release is load-bearing: without
+        // ClampFinite a NaN Release makes releaseCoef = Exp(NaN) = NaN, which poisons _currentGain
+        // through the IIR and turns the output NaN — so this fails if per-sample coercion is removed.
+        const int sampleCount = 2048;
+
+        using var input = CreateBuffer(2, sampleCount,
+            (_, i) => 2.0f * MathF.Sin(2f * MathF.PI * 440f * i / SampleRate));
+
+        using var node = new LimiterNode
+        {
+            Threshold = CreateAnimatedConstant(float.NaN),
+            Release = CreateAnimatedConstant(float.NaN),
+            Lookahead = CreateAnimatedConstant(float.PositiveInfinity),
+            MakeupGain = CreateAnimatedConstant(float.NaN),
+        };
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(sampleCount));
+
+        for (int ch = 0; ch < 2; ch++)
+        {
+            var data = output.GetChannelData(ch);
+            for (int i = 0; i < sampleCount; i++)
+            {
+                Assert.That(float.IsFinite(data[i]), Is.True,
+                    $"animated non-finite params ch {ch} sample {i} must be sanitized.");
+            }
+        }
+    }
+
+    [Test]
+    public void Process_LookaheadChangeBeforeWindowFills_RebuildsFromPartialHistory()
+    {
+        // Exercises EnsureDeque's span-clamp branch (span = last+1 < lookahead+1): a static lookahead
+        // change on a reused node whose history is shorter than the new window. Chunk 1 is only 64
+        // samples, far below the MaxLookaheadMs window (~960 @48k), so the rebuild must clamp to the
+        // available history rather than read past the written peak ring. Compared against a
+        // step-lookahead scan oracle fed the identical signal.
+        const int chunk1 = 64;
+        const int chunk2 = 2048;
+        const float thresholdDb = -6f;
+        const float releaseMs = 80f;
+        const float lookA = 1f;
+        const float lookB = MaxLookaheadMs;
+
+        static float Gen(int ch, int i)
+        {
+            float tone = MathF.Sin(2f * MathF.PI * 523f * i / SampleRate);
+            float spike = (i % 17 == 0) ? 3.0f : 0f;
+            return (1.4f * tone + spike) * (ch == 0 ? 1.0f : 0.8f);
+        }
+
+        var dur1 = MediaTime.FromSeconds((double)chunk1 / SampleRate);
+
+        using var dequeNode = CreateNode(thresholdDb: thresholdDb, releaseMs: releaseMs, lookaheadMs: lookA);
+        using var scanNode = CreateNode(thresholdDb: thresholdDb, releaseMs: releaseMs, lookaheadMs: lookA);
+        scanNode.Lookahead.SetKeyFrameAnimation(CreateAnimatedStep(lookA, lookB, dur1));
+
+        // Chunk 1: tiny history at lookA.
+        using (var inDeque1 = CreateBuffer(2, chunk1, (ch, i) => Gen(ch, i)))
+        using (var inScan1 = CreateBuffer(2, chunk1, (ch, i) => Gen(ch, i)))
+        {
+            dequeNode.AddInput(new BufferReplayNode(inDeque1));
+            scanNode.AddInput(new BufferReplayNode(inScan1));
+            using var _d = dequeNode.Process(CreateContext(chunk1, start: MediaTime.Zero));
+            using var _s = scanNode.Process(CreateContext(chunk1, start: MediaTime.Zero));
+        }
+
+        // Switch the deque node's static lookahead to the large window; the rebuild must clamp to the
+        // 64-sample history rather than over-reading the peak ring.
+        dequeNode.Lookahead.Value = lookB;
+
+        using var inDeque2 = CreateBuffer(2, chunk2, (ch, i) => Gen(ch, chunk1 + i));
+        using var inScan2 = CreateBuffer(2, chunk2, (ch, i) => Gen(ch, chunk1 + i));
+        dequeNode.ClearInputs();
+        dequeNode.AddInput(new BufferReplayNode(inDeque2));
+        scanNode.ClearInputs();
+        scanNode.AddInput(new BufferReplayNode(inScan2));
+
+        using var outDeque = dequeNode.Process(CreateContext(chunk2, start: dur1));
+        using var outScan = scanNode.Process(CreateContext(chunk2, start: dur1));
+
+        for (int ch = 0; ch < 2; ch++)
+        {
+            var d = outDeque.GetChannelData(ch);
+            var s = outScan.GetChannelData(ch);
+            for (int i = 0; i < chunk2; i++)
+            {
+                Assert.That(d[i], Is.EqualTo(s[i]).Within(1e-6f),
+                    $"partial-history rebuild mismatch ch {ch} sample {i}: deque={d[i]} scan={s[i]}.");
+            }
+        }
+    }
+
+    [Test]
+    public void Process_StaticAfterAnimatedChunk_RebuildsDequeFromInvalidation()
+    {
+        // Pins ProcessAnimated's `_dequeLookahead = -1` invalidation: a static chunk following an
+        // animated chunk on the same node must rebuild the deque from the peak ring, since the
+        // animated chunk advances the ring but never touches the deque. Sequence (all contiguous):
+        // static(L) -> animated-constant(L) -> static(L), compared against a pure-static 3-chunk
+        // reference. Without the invalidation the 3rd chunk would reuse a deque that never saw the 2nd.
+        const int chunkSamples = 2048;
+        const float thresholdDb = -6f;
+        const float releaseMs = 80f;
+        const float lookMs = MaxLookaheadMs;
+
+        static float Gen(int ch, int i)
+        {
+            float tone = MathF.Sin(2f * MathF.PI * 523f * i / SampleRate);
+            float spike = (i % 211 == 0) ? 3.0f : 0f;
+            return (1.4f * tone + spike) * (ch == 0 ? 1.0f : 0.85f);
+        }
+
+        using var node = CreateNode(thresholdDb: thresholdDb, releaseMs: releaseMs, lookaheadMs: lookMs);
+        using var reference = CreateNode(thresholdDb: thresholdDb, releaseMs: releaseMs, lookaheadMs: lookMs);
+
+        var constantAnim = new KeyFrameAnimation<float>();
+        constantAnim.KeyFrames.Add(new KeyFrame<float> { Value = { Value = lookMs }, KeyTime = { Value = MediaTime.Zero } });
+
+        MediaTime start = MediaTime.Zero;
+        for (int c = 0; c < 3; c++)
+        {
+            // Middle chunk runs the animated path on `node`, forcing _dequeLookahead = -1.
+            node.Lookahead.SetKeyFrameAnimation(c == 1 ? constantAnim : null);
+
+            using var inNode = CreateBuffer(2, chunkSamples, (ch, i) => Gen(ch, c * chunkSamples + i));
+            using var inRef = CreateBuffer(2, chunkSamples, (ch, i) => Gen(ch, c * chunkSamples + i));
+            var ctx = CreateContext(chunkSamples, start: start);
+
+            node.ClearInputs();
+            node.AddInput(new BufferReplayNode(inNode));
+            reference.ClearInputs();
+            reference.AddInput(new BufferReplayNode(inRef));
+
+            using var outNode = node.Process(ctx);
+            using var outRef = reference.Process(CreateContext(chunkSamples, start: start));
+
+            if (c == 2)
+            {
+                for (int ch = 0; ch < 2; ch++)
+                {
+                    var n = outNode.GetChannelData(ch);
+                    var r = outRef.GetChannelData(ch);
+                    for (int i = 0; i < chunkSamples; i++)
+                    {
+                        Assert.That(n[i], Is.EqualTo(r[i]).Within(1e-6f),
+                            $"post-animated static chunk diverged from pure-static reference ch {ch} sample {i}: {n[i]} vs {r[i]}.");
+                    }
+                }
+            }
+
+            start += ctx.TimeRange.Duration;
+        }
+    }
+
+    [TestCase(0f)]
+    [TestCase(0.02f)]
+    [TestCase(0.25f)]
+    [TestCase(MaxLookaheadMs)]
+    public void Process_StaticDeque_MatchesAnimatedScan_RandomizedSweep(float lookaheadMs)
+    {
+        // Property-style hardening of the deque==scan equivalence: a seeded PRNG generates a
+        // transient-rich stereo signal fed identically to the static deque path and the animated
+        // scan path across multiple contiguous chunks. Sweeps lookahead 0, sub-sample, small, and
+        // max so the relation is checked far beyond the single hand-picked signal.
+        const int chunkSamples = 1024;
+        const int chunks = 4;
+        const float thresholdDb = -6f;
+        const float releaseMs = 60f;
+        int total = chunks * chunkSamples;
+
+        var rng = new Random(98765);
+        float[,] sig = new float[2, total];
+        for (int i = 0; i < total; i++)
+        {
+            float tone = MathF.Sin(2f * MathF.PI * 440f * i / SampleRate);
+            float noise = (float)(rng.NextDouble() * 2.0 - 1.0);
+            float transient = rng.NextDouble() < 0.03 ? 3.0f * (float)(rng.NextDouble() * 2.0 - 1.0) : 0f;
+            sig[0, i] = 1.2f * tone + 0.3f * noise + transient;
+            sig[1, i] = 0.8f * (1.2f * tone + 0.3f * noise) + 0.5f * transient;
+        }
+
+        using var staticNode = CreateNode(thresholdDb: thresholdDb, releaseMs: releaseMs, lookaheadMs: lookaheadMs);
+        using var animatedNode = CreateNode(thresholdDb: thresholdDb, releaseMs: releaseMs, lookaheadMs: lookaheadMs);
+        animatedNode.Lookahead.SetKeyFrameAnimation(Ramp(lookaheadMs, lookaheadMs, MediaTime.FromSeconds((double)total / SampleRate)));
+
+        MediaTime start = MediaTime.Zero;
+        for (int c = 0; c < chunks; c++)
+        {
+            int baseIndex = c * chunkSamples;
+            using var inStatic = CreateBuffer(2, chunkSamples, (ch, i) => sig[ch, baseIndex + i]);
+            using var inAnimated = CreateBuffer(2, chunkSamples, (ch, i) => sig[ch, baseIndex + i]);
+            var ctx = CreateContext(chunkSamples, start: start);
+
+            staticNode.ClearInputs();
+            staticNode.AddInput(new BufferReplayNode(inStatic));
+            animatedNode.ClearInputs();
+            animatedNode.AddInput(new BufferReplayNode(inAnimated));
+
+            using var outStatic = staticNode.Process(ctx);
+            using var outAnimated = animatedNode.Process(CreateContext(chunkSamples, start: start));
+
+            for (int ch = 0; ch < 2; ch++)
+            {
+                var s = outStatic.GetChannelData(ch);
+                var a = outAnimated.GetChannelData(ch);
+                for (int i = 0; i < chunkSamples; i++)
+                {
+                    Assert.That(s[i], Is.EqualTo(a[i]).Within(1e-6f),
+                        $"deque vs scan mismatch lookaheadMs={lookaheadMs} chunk {c} ch {ch} sample {i}: static={s[i]} animated={a[i]}.");
+                }
+            }
+
+            start += ctx.TimeRange.Duration;
+        }
+    }
+
+    [Test]
+    public void Process_AnimatedLookahead_TakesEffect_DiffersFromFixedLookahead()
+    {
+        // The finite+bounded test can't catch a lookahead-alignment regression, since limiting is
+        // conservative enough that almost any delay stays bounded. This proves the per-sample
+        // varying delay is genuinely applied: a transient-rich signal through a ramped lookahead
+        // (0 -> max) must differ from both a fixed-0 and a fixed-max run. If the animated lookahead
+        // were ignored, it would match one of them.
+        const int sampleCount = 8192;
+        const float thresholdDb = -3f;
+        var duration = MediaTime.FromSeconds((double)sampleCount / SampleRate);
+
+        static float Gen(int ch, int i)
+        {
+            float tone = MathF.Sin(2f * MathF.PI * 330f * i / SampleRate);
+            float spike = (i % 97 == 0) ? 3.0f : 0f;
+            return 1.5f * tone + spike;
+        }
+
+        using var ramped = CreateNode(thresholdDb: thresholdDb, releaseMs: 50f, lookaheadMs: 0f, makeupGainDb: 0f);
+        ramped.Lookahead.SetKeyFrameAnimation(Ramp(0f, MaxLookaheadMs, duration));
+        using var fixed0 = CreateNode(thresholdDb: thresholdDb, releaseMs: 50f, lookaheadMs: 0f, makeupGainDb: 0f);
+        using var fixedMax = CreateNode(thresholdDb: thresholdDb, releaseMs: 50f, lookaheadMs: MaxLookaheadMs, makeupGainDb: 0f);
+
+        using var inRamp = CreateBuffer(1, sampleCount, Gen);
+        using var in0 = CreateBuffer(1, sampleCount, Gen);
+        using var inMax = CreateBuffer(1, sampleCount, Gen);
+        ramped.AddInput(new BufferReplayNode(inRamp));
+        fixed0.AddInput(new BufferReplayNode(in0));
+        fixedMax.AddInput(new BufferReplayNode(inMax));
+
+        using var outRamp = ramped.Process(CreateContext(sampleCount));
+        using var out0 = fixed0.Process(CreateContext(sampleCount));
+        using var outMax = fixedMax.Process(CreateContext(sampleCount));
+
+        var r = outRamp.GetChannelData(0);
+        var z = out0.GetChannelData(0);
+        var m = outMax.GetChannelData(0);
+
+        int diffFrom0 = 0, diffFromMax = 0;
+        for (int i = 0; i < sampleCount; i++)
+        {
+            if (MathF.Abs(r[i] - z[i]) > 1e-4f) diffFrom0++;
+            if (MathF.Abs(r[i] - m[i]) > 1e-4f) diffFromMax++;
+        }
+
+        Assert.That(diffFrom0, Is.GreaterThan(sampleCount / 20),
+            $"Ramped lookahead output is suspiciously close to fixed-0 ({diffFrom0} differing samples) — animation may be ignored.");
+        Assert.That(diffFromMax, Is.GreaterThan(sampleCount / 20),
+            $"Ramped lookahead output is suspiciously close to fixed-max ({diffFromMax} differing samples) — animation may be ignored.");
+    }
+
+    [Test]
+    public void Process_ChannelGrowWithLookahead_NewChannelDelayLineIsClean()
+    {
+        // Exact per-channel delay assertion under a non-zero lookahead. After a mono->stereo grow
+        // (which reallocates the delay lines), an impulse on both channels must re-emerge at exactly
+        // lookaheadSamples on each — proving channel-major indexing (ch*sampleCount+i) is correct on
+        // the resized buffer and the new channel's delay line starts clean.
+        const int sampleCount = 2048;
+        const float lookaheadMs = 5f;
+        int lookaheadSamples = LookaheadSamples(SampleRate, lookaheadMs);
+
+        using var node = CreateNode(thresholdDb: 0f, lookaheadMs: lookaheadMs);
+
+        // Chunk 1: mono, silent — establishes the node at one channel.
+        using (var mono = CreateBuffer(1, sampleCount, (_, _) => 0f))
+        {
+            node.AddInput(new BufferReplayNode(mono));
+            using var _ = node.Process(CreateContext(sampleCount, start: MediaTime.Zero));
+        }
+
+        // Chunk 2: grow to stereo (contiguous) with an impulse at index 0 on both channels.
+        var dur = MediaTime.FromSeconds((double)sampleCount / SampleRate);
+        using var stereo = CreateBuffer(2, sampleCount, (_, i) => i == 0 ? 0.5f : 0f);
+        node.ClearInputs();
+        node.AddInput(new BufferReplayNode(stereo));
+        using var output = node.Process(CreateContext(sampleCount, start: dur));
+
+        Assert.That(output.ChannelCount, Is.EqualTo(2));
+        for (int ch = 0; ch < 2; ch++)
+        {
+            var data = output.GetChannelData(ch);
+            for (int i = 0; i < sampleCount; i++)
+            {
+                float expected = i == lookaheadSamples ? 0.5f : 0f;
+                Assert.That(data[i], Is.EqualTo(expected).Within(1e-6f),
+                    $"grown channel {ch} sample {i}: expected {expected}, got {data[i]} (delay line not clean or mis-indexed).");
+            }
+        }
+    }
+
+    [Test]
+    public void Process_DefaultLimiter_OutputStaysBelowMasterLimiterCeiling()
+    {
+        // The always-on master limiter (Composer -> AudioMath.ApplyLimiter at 1.0 linear) must not
+        // re-limit a default-configured output: with Threshold -1 dB and 0 dB makeup the capped peak
+        // is ~0.891 < 1.0, so the master leaves the buffer bit-identical. Pins the no-double-limiting
+        // invariant behind the -1 dB default.
+        const int sampleCount = 8192;
+        using var input = CreateBuffer(2, sampleCount,
+            (_, i) => 2.0f * MathF.Sin(2f * MathF.PI * 440f * i / SampleRate));
+
+        using var node = CreateNode(
+            thresholdDb: DefaultThresholdDb,
+            releaseMs: DefaultReleaseMs,
+            lookaheadMs: DefaultLookaheadMs,
+            makeupGainDb: DefaultMakeupGainDb);
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(sampleCount));
+
+        float thresholdLin = MathF.Pow(10f, DefaultThresholdDb / 20f); // ~0.891
+        for (int ch = 0; ch < 2; ch++)
+        {
+            float[] limited = output.GetChannelData(ch).ToArray();
+
+            // Sanity: the limiter already keeps peaks at/below its own ceiling, which is < 1.0.
+            foreach (float s in limited)
+                Assert.That(MathF.Abs(s), Is.LessThanOrEqualTo(thresholdLin + 1e-3f));
+
+            // Apply the same master limiter the Composer always applies after effects.
+            float[] mastered = (float[])limited.Clone();
+            AudioMath.ApplyLimiter(mastered, 1.0f, 10.0f);
+
+            for (int i = 0; i < mastered.Length; i++)
+            {
+                Assert.That(mastered[i], Is.EqualTo(limited[i]),
+                    $"master limiter altered a default-limited sample at ch {ch} index {i} " +
+                    $"({limited[i]} -> {mastered[i]}); the default path must not double-limit.");
+            }
+        }
+    }
+
+    private static IEnumerable<TestCaseData> ParameterRanges()
+    {
+        yield return new TestCaseData(MinThresholdDb, DefaultThresholdDb, MaxThresholdDb).SetName("Threshold");
+        yield return new TestCaseData(MinReleaseMs, DefaultReleaseMs, MaxReleaseMs).SetName("Release");
+        yield return new TestCaseData(MinLookaheadMs, DefaultLookaheadMs, MaxLookaheadMs).SetName("Lookahead");
+        yield return new TestCaseData(MinMakeupGainDb, DefaultMakeupGainDb, MaxMakeupGainDb).SetName("MakeupGain");
+    }
+
+    [TestCaseSource(nameof(ParameterRanges))]
+    public void LimiterParameters_RangeIsConsistent(float min, float def, float max)
+    {
+        // The [Range] attributes and LimiterNode's per-sample clamps both read these constants, so a
+        // desync within the set would ship silently.
+        AssertRangeIsConsistent(min, def, max);
+    }
+}

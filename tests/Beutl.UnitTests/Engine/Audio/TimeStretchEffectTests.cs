@@ -426,3 +426,432 @@ public class TimeStretchEffectTests
             }
             if (speed < 100)
             {
+                for (int start = 0; start < expected; start += 240)
+                    Assert.That(Rms(output.GetChannelData(0).Slice(start, Math.Min(240, expected - start))),
+                        Is.GreaterThan(0.15), "A slowed short sound must remain audible after its original duration.");
+            }
+        });
+    }
+
+    [Test]
+    public void Flush_DrainsWithoutReadingLiveSource()
+    {
+        var source = ToneSource();
+        using var node = CreateNode(200f, source);
+        using (node.Process(Context(0, SampleRate / 2))) { }
+        int processCalls = source.Requests.Count;
+
+        using AudioBuffer tail = node.Flush(Context(SampleRate / 2, SampleRate / 2));
+
+        Assert.That(source.Requests.Count, Is.EqualTo(processCalls));
+        Assert.That(tail.GetChannelData(0).Slice(SampleRate / 4).ToArray(), Is.All.Zero);
+    }
+
+    [TestCase(50f, 9600)]
+    [TestCase(200f, 2400)]
+    public void Latency_ScalesUpstreamDelayWithoutAddingLeadingSilence(float speed, int expected)
+    {
+        using var node = CreateNode(speed, new SignalNode(SampleRate, (_, _) => 0, latency: 4800));
+
+        Assert.That(node.GetLatencySamples(SampleRate), Is.Zero);
+        Assert.That(node.GetTotalLatencySamples(SampleRate), Is.EqualTo(expected));
+        Assert.That(node.GetDrainLatencySamples(SampleRate), Is.EqualTo(expected));
+    }
+
+    [TestCase(50f, 0, 0)]
+    [TestCase(50f, 200, 400)]
+    [TestCase(100f, 200, 200)]
+    [TestCase(200f, 201, 101)]
+    [TestCase(400f, int.MaxValue, int.MaxValue)]
+    [TestCase(25f, int.MaxValue - 1, int.MaxValue)]
+    public void EffectLatency_TransformsInputBudgetAndMatchesGraph(float speed, int inputLatency, int expected)
+    {
+        var effect = new TimeStretchEffect();
+        effect.Speed.Value = speed;
+        using var context = new AudioContext(SampleRate, 2);
+        AudioNode source = context.AddNode(new SignalNode(SampleRate, (_, _) => 0, latency: inputLatency));
+        AudioNode node = effect.CreateNode(context, source);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(effect.GetLatencySamples(SampleRate, inputLatency), Is.EqualTo(expected));
+            Assert.That(node.GetTotalLatencySamples(SampleRate), Is.EqualTo(expected));
+            Assert.That(effect.GetLatencySamples(SampleRate), Is.Zero);
+            Assert.That(node.GetLatencySamples(SampleRate), Is.Zero);
+        }
+    }
+
+    [TestCase(false, 400)]
+    [TestCase(true, 800)]
+    public void EffectLatency_AnimatedSpeedUsesConservativeBoundsAndMatchesGraph(bool unknownRange, int expected)
+    {
+        var effect = new TimeStretchEffect();
+        effect.Speed.Value = 200f;
+        var animation = new KeyFrameAnimation<float>();
+        animation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = 50f } });
+        animation.KeyFrames.Add(new KeyFrame<float>
+        {
+            KeyTime = { Value = MediaTime.FromSeconds(1) },
+            Value = { Value = 200f },
+            Easing = { Value = unknownRange ? new UnknownRangeEasing() : new LinearEasing() }
+        });
+        effect.Speed.SetKeyFrameAnimation(animation);
+        using var context = new AudioContext(SampleRate, 2);
+        AudioNode source = context.AddNode(new SignalNode(SampleRate, (_, _) => 0, latency: 200));
+        AudioNode node = effect.CreateNode(context, source);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(effect.GetLatencySamples(SampleRate, 200), Is.EqualTo(expected));
+            Assert.That(node.GetTotalLatencySamples(SampleRate), Is.EqualTo(expected));
+        }
+    }
+
+    [Test]
+    public void CreateNode_ReusesTheProcessorAcrossGraphUpdates()
+    {
+        var effect = new TimeStretchEffect();
+        effect.Speed.Value = 50f;
+        var source = ToneSource();
+        using var context = new AudioContext(SampleRate, 2);
+        AudioNode node = effect.CreateNode(context, source);
+        using (node.Process(Context(0, SampleRate / 2))) { }
+
+        context.BeginUpdate(context.Nodes.ToArray());
+        AudioNode reused = effect.CreateNode(context, source);
+        context.EndUpdate();
+
+        Assert.That(reused, Is.SameAs(node));
+        Assert.That(reused, Is.TypeOf<TimeStretchNode>());
+    }
+
+    [TestCase(50f, 220d)]
+    [TestCase(200f, 880d)]
+    public void GraphUpdate_SharedSpeedPropertyKeepsBothNodeTypesAndPitchBehavior(float speed, double shiftedPitch)
+    {
+        var effect = new TimeStretchEffect();
+        effect.Speed.Value = speed;
+        using var context = new AudioContext(SampleRate, 2);
+        var source = context.AddNode(ToneSource());
+        AudioNode stretched = effect.CreateNode(context, source);
+        SpeedNode shifted = context.CreateSpeedNode(effect.Speed);
+        context.Connect(source, shifted);
+        using (stretched.Process(Context(0, SampleRate))) { }
+        using (shifted.Process(Context(0, SampleRate))) { }
+
+        context.BeginUpdate(context.Nodes.ToArray());
+        context.AddNode(source);
+        SpeedNode reusedShifted = context.CreateSpeedNode(effect.Speed);
+        context.Connect(source, reusedShifted);
+        AudioNode reusedStretched = effect.CreateNode(context, source);
+        context.EndUpdate();
+        using AudioBuffer stretchedOutput = reusedStretched.Process(Context(SampleRate, SampleRate));
+        using AudioBuffer shiftedOutput = reusedShifted.Process(Context(SampleRate, SampleRate));
+
+        Assert.That(reusedStretched, Is.SameAs(stretched).And.TypeOf<TimeStretchNode>());
+        Assert.That(reusedShifted, Is.SameAs(shifted));
+        Assert.That(EstimateFrequency(stretchedOutput.GetChannelData(0).Slice(SampleRate / 5, SampleRate / 2), SampleRate),
+            Is.EqualTo(440).Within(3));
+        Assert.That(EstimateFrequency(shiftedOutput.GetChannelData(0).Slice(SampleRate / 5, SampleRate / 2), SampleRate),
+            Is.EqualTo(shiftedPitch).Within(3));
+    }
+
+    [TestCase(50f, false, true, 0, 960)]
+    [TestCase(200f, false, true, 0, 240)]
+    [TestCase(50f, true, true, 0, 960)]
+    [TestCase(200f, true, true, 0, 240)]
+    [TestCase(50f, false, true, 200, 1360)]
+    [TestCase(50f, false, false, 200, 880)]
+    [TestCase(50f, true, true, 200, 1360)]
+    [TestCase(50f, true, false, 200, 880)]
+    [TestCase(200f, true, true, 200, 340)]
+    [TestCase(200f, true, false, 200, 580)]
+    [TestCase(50f, true, true, int.MaxValue, int.MaxValue)]
+    [TestCase(200f, true, false, int.MaxValue, int.MaxValue)]
+    public void EffectGroup_ReportsTheSameScaledLatencyAsItsGraph(
+        float speed, bool nested, bool limiterFirst, int inputLatency, int expected)
+    {
+        var limiter = new LimiterEffect();
+        limiter.Lookahead.Value = 10f;
+        var stretch = new TimeStretchEffect();
+        stretch.Speed.Value = speed;
+        var group = new AudioEffectGroup();
+        if (limiterFirst)
+            group.Children.Add(limiter);
+        if (nested)
+        {
+            var inner = new AudioEffectGroup();
+            inner.Children.Add(stretch);
+            group.Children.Add(inner);
+        }
+        else
+        {
+            group.Children.Add(stretch);
+        }
+        if (!limiterFirst)
+            group.Children.Add(limiter);
+        using var context = new AudioContext(SampleRate, 2);
+        AudioNode source = context.AddNode(new SignalNode(SampleRate, (_, _) => 0, latency: inputLatency));
+        AudioNode output = group.CreateNode(context, source);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(group.GetLatencySamples(SampleRate, inputLatency), Is.EqualTo(expected));
+            Assert.That(output.GetTotalLatencySamples(SampleRate), Is.EqualTo(expected));
+        }
+    }
+
+    [Test]
+    public void Serialization_PreservesTheEffectAndSpeedKeyframes()
+    {
+        var effect = new TimeStretchEffect();
+        effect.Speed.Value = 150f;
+        var animation = new KeyFrameAnimation<float>();
+        animation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = 50f } });
+        animation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.FromSeconds(1) }, Value = { Value = 200f } });
+        effect.Speed.SetKeyFrameAnimation(animation);
+        var group = new AudioEffectGroup();
+        group.Children.Add(effect);
+
+        var json = CoreSerializer.SerializeToJsonObject(group);
+        var restored = (AudioEffectGroup)CoreSerializer.DeserializeFromJsonObject(json, typeof(AudioEffectGroup));
+
+        Assert.That(restored.Children.Single(), Is.TypeOf<TimeStretchEffect>());
+        var restoredEffect = (TimeStretchEffect)restored.Children.Single();
+        Assert.That(restoredEffect.Speed.Value, Is.EqualTo(150f));
+        Assert.That(restoredEffect.Speed.GetKeyFrameAnimation()!.Interpolate(MediaTime.Zero), Is.EqualTo(50f));
+        Assert.That(restoredEffect.Speed.GetKeyFrameAnimation()!.Interpolate(MediaTime.FromSeconds(1)), Is.EqualTo(200f));
+    }
+
+    // Mapping each chunk to the source used to integrate the current second again, millions of evaluations for one
+    // second of audio in small chunks (#2734).
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Process_AnimatedSpeedEvaluatesItAboutTwiceForEachSample(bool useGlobalClock)
+    {
+        var easing = new CountingEasing();
+        TimeStretchEffect effect = AnimatedEffect(easing, useGlobalClock, 50f, 200f);
+        using var node = new TimeStretchNode { Speed = effect.Speed };
+        node.AddInput(ToneSource());
+
+        for (int start = 0; start < SampleRate; start += 256)
+        {
+            using AudioBuffer output = node.Process(Context(start, 256));
+        }
+
+        // Once to map to the source and once for the speed of the sample, with a few for the ends of the queries.
+        Assert.That(easing.Count, Is.LessThan(SampleRate * 3));
+    }
+
+    [TestCase(100f, 100f, 100f, false)]
+    [TestCase(50f, 50f, 50f, false)]
+    [TestCase(125f, 125f, 125f, false)]
+    [TestCase(125f, 125f, 125f, true)]
+    // Both are above what the effect allows.
+    [TestCase(500f, 800f, 400f, false)]
+    public void Process_ConstantAnimationPlaysAsItsFixedSpeed(float from, float to, float expected, bool useGlobalClock)
+    {
+        var easing = new CountingEasing();
+        TimeStretchEffect effect = AnimatedEffect(easing, useGlobalClock, from, to);
+        using var animated = new TimeStretchNode { Speed = effect.Speed };
+        animated.AddInput(ToneSource());
+        using TimeStretchNode fixedSpeed = CreateNode(expected, ToneSource());
+
+        for (int start = 0; start < SampleRate; start += 256)
+        {
+            using AudioBuffer actual = animated.Process(Context(start, 256));
+            using AudioBuffer wanted = fixedSpeed.Process(Context(start, 256));
+            Assert.That(actual.GetChannelData(0).ToArray(), Is.EqualTo(wanted.GetChannelData(0).ToArray()), $"at {start}");
+        }
+
+        Assert.That(easing.Count, Is.Zero);
+    }
+
+    [Test]
+    public void Process_ConstantAnimationAt100PercentPassesTheInputThrough()
+    {
+        TimeStretchEffect effect = AnimatedEffect(new CountingEasing(), false, 100f, 100f);
+        SignalNode source = ToneSource();
+        using var node = new TimeStretchNode { Speed = effect.Speed };
+        node.AddInput(source);
+
+        using AudioBuffer output = node.Process(Context(SampleRate, 256));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(source.Requests, Is.EqualTo(new[] { ((long)SampleRate, 256) }));
+            Assert.That(output.GetChannelData(0)[10], Is.EqualTo(Sine(SampleRate + 10, SampleRate, 440)));
+        });
+    }
+
+    // Both keyframes are over the limit, but this easing can dip from 500% to under it on the way.
+    [Test]
+    public void Process_KeyFramesClampedToOneSpeedStayAnimatedIfAnEasingCanLeaveTheClamp()
+    {
+        var easing = new CountingEasing(minimum: -0.5f);
+        TimeStretchEffect effect = AnimatedEffect(easing, false, 500f, 1000f);
+        using var node = new TimeStretchNode { Speed = effect.Speed };
+        node.AddInput(ToneSource());
+
+        using AudioBuffer output = node.Process(Context(0, 256));
+
+        Assert.That(easing.Count, Is.GreaterThan(0));
+    }
+
+    [Test]
+    public void Process_EditingAConstantAnimationToVaryMapsTheSourceAgain()
+    {
+        TimeStretchEffect effect = AnimatedEffect(new CountingEasing(), false, 50f, 50f);
+        KeyFrameAnimation<float> animation = effect.Speed.GetKeyFrameAnimation()!;
+        SignalNode source = ToneSource();
+        using var node = new TimeStretchNode { Speed = effect.Speed };
+        node.AddInput(source);
+        using (AudioBuffer before = node.Process(Context(0, SampleRate)))
+        {
+            Assert.That(source.Requests[0].Start, Is.Zero);
+        }
+
+        source.Requests.Clear();
+        ((KeyFrame<float>)animation.KeyFrames[1]).Value.Value = 200f;
+
+        using AudioBuffer after = node.Process(Context(SampleRate, SampleRate));
+
+        // The integral of 0.5 + 0.15 * t over [0, 1] is 0.575 source seconds.
+        Assert.That(source.Requests[0].Start, Is.EqualTo((long)(0.575 * SampleRate)).Within(1));
+    }
+
+    [Test]
+    public void Process_EditingAVaryingAnimationToAConstantMapsTheSourceAgain()
+    {
+        TimeStretchEffect effect = AnimatedEffect(new CountingEasing(), false, 50f, 200f);
+        KeyFrameAnimation<float> animation = effect.Speed.GetKeyFrameAnimation()!;
+        SignalNode source = ToneSource();
+        using var node = new TimeStretchNode { Speed = effect.Speed };
+        node.AddInput(source);
+        using (AudioBuffer before = node.Process(Context(0, SampleRate)))
+        {
+        }
+
+        source.Requests.Clear();
+        ((KeyFrame<float>)animation.KeyFrames[0]).Value.Value = 200f;
+
+        using AudioBuffer after = node.Process(Context(SampleRate, SampleRate));
+
+        Assert.That(source.Requests[0].Start, Is.EqualTo(2L * SampleRate).Within(1));
+    }
+
+    private static TimeStretchEffect AnimatedEffect(Easing easing, bool useGlobalClock, float from, float to)
+    {
+        var effect = new TimeStretchEffect { TimeRange = { Value = new TimeRange(MediaTime.FromSeconds(3), MediaTime.FromSeconds(60)) } };
+        var animation = new KeyFrameAnimation<float> { UseGlobalClock = { Value = useGlobalClock } };
+        MediaTime offset = useGlobalClock ? effect.TimeRange.Value.Start : MediaTime.Zero;
+        animation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = offset }, Value = { Value = from }, Easing = { Value = easing } });
+        animation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = offset + MediaTime.FromSeconds(10) }, Value = { Value = to }, Easing = { Value = easing } });
+        effect.Speed.SetKeyFrameAnimation(animation);
+        return effect;
+    }
+
+    private sealed class CountingEasing(float minimum = 0) : Easing
+    {
+        public long Count { get; private set; }
+
+        public override float Ease(float progress)
+        {
+            Count++;
+            return progress;
+        }
+
+        public override bool TryGetOutputRange(out float outputMinimum, out float outputMaximum)
+        {
+            outputMinimum = minimum;
+            outputMaximum = 1;
+            return true;
+        }
+    }
+
+    private static TimeStretchNode CreateNode(float speed, AudioNode source)
+    {
+        var effect = new TimeStretchEffect();
+        effect.Speed.Value = speed;
+        var node = new TimeStretchNode { Speed = effect.Speed };
+        node.AddInput(source);
+        return node;
+    }
+
+    private static SignalNode ToneSource()
+        => new(SampleRate, (channel, index) => (channel == 0 ? 1 : -1) * Sine(index, SampleRate, 440));
+
+    // The WSOLA source position sits three private fields below the node.
+    private static double StretcherSourcePosition(TimeStretchNode node)
+    {
+        object processing = typeof(TimeStretchNode)
+            .GetField("_processing", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(node)!;
+        object processor = processing.GetType()
+            .GetField("_processor", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(processing)!;
+        object stretcher = processor.GetType()
+            .GetField("_stretcher", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(processor)!;
+        return (double)stretcher.GetType()
+            .GetField("_sourcePosition", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(stretcher)!;
+    }
+
+    private static float Sine(long index, int sampleRate, double frequency)
+        => (float)(0.5 * Math.Sin(2 * Math.PI * frequency * index / sampleRate));
+
+    private static AudioProcessContext Context(int start, int count, int sampleRate = SampleRate)
+        => AudioTestContexts.AtSample(start, count, sampleRate);
+
+    private static double Rms(ReadOnlySpan<float> data)
+    {
+        double sum = 0;
+        foreach (float value in data)
+            sum += value * value;
+        return Math.Sqrt(sum / data.Length);
+    }
+
+    private static double WindowRms(ReadOnlySpan<float> data, double start, double duration)
+        => Rms(data.Slice((int)(start * SampleRate), (int)(duration * SampleRate)));
+
+    private static double EstimateFrequency(ReadOnlySpan<float> data, int sampleRate)
+    {
+        int crossings = 0;
+        double first = 0;
+        double last = 0;
+        for (int i = 1; i < data.Length; i++)
+        {
+            if (data[i - 1] <= 0 && data[i] > 0)
+            {
+                double position = i - 1 + -data[i - 1] / (double)(data[i] - data[i - 1]);
+                if (crossings++ == 0)
+                    first = position;
+                last = position;
+            }
+        }
+        return (crossings - 1) * sampleRate / (last - first);
+    }
+
+    private sealed class SignalNode(
+        int sampleRate, Func<int, long, float> signal, int channels = 2, long length = long.MaxValue,
+        int latency = 0) : AudioNode
+    {
+        public List<(long Start, int Count)> Requests { get; } = [];
+        public List<AudioBuffer> Buffers { get; } = [];
+
+        public override AudioBuffer Process(AudioProcessContext context)
+        {
+            long start = context.TimeRange.Start.ToSamples(sampleRate, MidpointRounding.ToZero);
+            int count = (int)Math.Min(context.GetSampleCount(), Math.Max(0, length - start));
+            Requests.Add((start, count));
+            var buffer = new AudioBuffer(sampleRate, channels, count);
+            Buffers.Add(buffer);
+            for (int channel = 0; channel < channels; channel++)
+            {
+                Span<float> data = buffer.GetChannelData(channel);
+                for (int i = 0; i < count; i++)
+                    data[i] = signal(channel, start + i);
+            }
+            return RecordProcessedOutput(buffer);
+        }
+
+        public override int GetLatencySamples(int rate) => latency;
+    }
+}

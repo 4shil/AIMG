@@ -304,3 +304,310 @@ public class NoiseReductionEffectTests
         AudioNode limited = limiter.CreateNode(context, source);
         AudioNode reduced = new NoiseReductionEffect().CreateNode(context, limited);
 
+        using (reduced.Process(Context(0, SampleRate))) { }
+        int latency = reduced.GetDrainLatencySamples(SampleRate);
+        using AudioBuffer tail = reduced.Flush(Context(SampleRate, latency));
+
+        Assert.That(latency, Is.EqualTo(480));
+        Assert.That(tail.SampleCount, Is.EqualTo(480));
+        Assert.That(tail.GetChannelData(0).ToArray(), Has.Some.Not.EqualTo(0f));
+    }
+
+    [Test]
+    public void Flush_WithoutATerminalPlaysNoAudioReadAheadOfTheLastBlock()
+    {
+        NoiseReductionNode node = CreateNode(new SignalSource(s_signal), reduction: 0);
+        using (node.Process(Context(0, SampleRate))) { }
+
+        // Nothing upstream holds a tail, so the exhausted source leaves only silence.
+        using AudioBuffer tail = node.Flush(Context(SampleRate, 480));
+
+        Assert.That(tail.GetChannelData(0).ToArray(), Is.All.EqualTo(0f));
+    }
+
+    [Test]
+    public void Flush_WithoutATerminalKeepsTheUpstreamStateIntact()
+    {
+        float[] withEffect = DrainWithoutTerminal(includeEffect: true);
+        float[] withoutEffect = DrainWithoutTerminal(includeEffect: false);
+
+        // The limiter's held 10 ms include the one-second echo, which survives only if the drain
+        // leaves the delay line upstream untouched.
+        Assert.That(withEffect, Is.EqualTo(withoutEffect));
+        Assert.That(withEffect, Has.Some.Not.EqualTo(0f));
+    }
+
+    [Test]
+    public void Flush_AfterASeekReturnsSilence()
+    {
+        NoiseReductionNode node = CreateNode(new SignalSource(s_signal), reduction: 0);
+        using (node.Process(Context(0, SampleRate))) { }
+
+        using AudioBuffer unprocessed = CreateNode(new SignalSource(s_signal)).Flush(Context(0, 480));
+        using AudioBuffer detached = node.Flush(Context(SampleRate * 2, 480));
+
+        Assert.That(unprocessed.GetChannelData(0).ToArray(), Is.All.EqualTo(0f));
+        Assert.That(detached.GetChannelData(0).ToArray(), Is.All.EqualTo(0f));
+    }
+
+    [Test]
+    public void ShrinkingTheTerminal_DiscardsAudioReadPastIt()
+    {
+        NoiseReductionNode reused = CreateNode(new SignalSource(s_signal));
+        NoiseReductionNode fresh = CreateNode(new SignalSource(s_signal));
+        MediaTime longEnd = MediaTime.FromSeconds(2);
+
+        // Processing up to one second reads a frame ahead, past this earlier end.
+        MediaTime shortEnd = AudioProcessContext.GetDurationForSampleCount(SampleRate + 400, SampleRate);
+
+        using (reused.Process(Context(0, SampleRate, longEnd))) { }
+        using AudioBuffer actual = reused.Process(Context(SampleRate, SampleRate / 2, shortEnd));
+        using AudioBuffer expected = fresh.Process(Context(SampleRate, SampleRate / 2, shortEnd));
+
+        Assert.That(actual.GetChannelData(0).ToArray(), Is.EqualTo(expected.GetChannelData(0).ToArray()));
+        Assert.That(actual.GetChannelData(0).Slice(400 + 1024).ToArray(), Is.All.EqualTo(0f),
+            "Nothing is left to play a frame after the new end.");
+    }
+
+    [Test]
+    public void ExtendingTheTerminal_PlaysTheNewlyExposedAudio()
+    {
+        NoiseReductionNode reused = CreateNode(new SignalSource(s_signal), reduction: 0);
+        MediaTime shortEnd = MediaTime.FromSeconds(1);
+        MediaTime longEnd = MediaTime.FromSeconds(2);
+
+        using (reused.Process(Context(0, SampleRate, shortEnd))) { }
+        using AudioBuffer extended = reused.Process(Context(SampleRate, SampleRate / 2, longEnd));
+
+        Assert.That(extended.GetChannelData(0).ToArray(),
+            Is.EqualTo(s_signal.AsSpan(SampleRate, SampleRate / 2).ToArray()));
+    }
+
+    [Test]
+    public void ReplacingTheUpstream_RestartsTheAnalysis()
+    {
+        float[] other = Noise(SampleRate * 8, 0.2, 22);
+        NoiseReductionNode node = CreateNode(new SignalSource(s_signal));
+        NoiseReductionNode fresh = CreateNode(new SignalSource(other));
+        using (node.Process(Context(0, SampleRate))) { }
+
+        node.RemoveInput(node.Inputs[0]);
+        node.AddInput(new SignalSource(other));
+        using AudioBuffer actual = node.Process(Context(SampleRate, SampleRate / 2));
+        using AudioBuffer expected = fresh.Process(Context(SampleRate, SampleRate / 2));
+
+        Assert.That(actual.GetChannelData(0).ToArray(), Is.EqualTo(expected.GetChannelData(0).ToArray()));
+    }
+
+    [Test]
+    public void ChangingTheSampleRate_RestartsTheAnalysis()
+    {
+        NoiseReductionNode node = CreateNode(new SignalSource(s_signal), reduction: 0);
+        using (node.Process(Context(0, SampleRate))) { }
+
+        using AudioBuffer output = node.Process(Context(0, 44100, sampleRate: 44100));
+
+        Assert.That(output.SampleRate, Is.EqualTo(44100));
+        Assert.That(output.SampleCount, Is.EqualTo(44100));
+    }
+
+    [Test]
+    public void AnimatedReduction_FollowsItsKeyframes()
+    {
+        var effect = new NoiseReductionEffect();
+        var animation = new KeyFrameAnimation<float>();
+        animation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = 0 }, Easing = { Value = new LinearEasing() } });
+        animation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.FromSeconds(1) }, Value = { Value = 0 }, Easing = { Value = new LinearEasing() } });
+        animation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.FromSeconds(1.5) }, Value = { Value = 24 }, Easing = { Value = new LinearEasing() } });
+        effect.Reduction.SetKeyFrameAnimation(animation);
+        using var context = new AudioContext(SampleRate, 2);
+        var node = (NoiseReductionNode)effect.CreateNode(context, new SignalSource(s_noise));
+
+        using AudioBuffer output = node.Process(Context(0, SampleRate * 3));
+
+        float[] left = output.GetChannelData(0).ToArray();
+        Assert.That(left.AsSpan(0, SampleRate - 1024).ToArray(), Is.EqualTo(s_noise.AsSpan(0, SampleRate - 1024).ToArray()));
+        Assert.That(Decibels(Power(left, SampleRate * 2, SampleRate * 3) / Power(s_noise, SampleRate * 2, SampleRate * 3)),
+            Is.LessThan(-20));
+    }
+
+    [Test]
+    public void Serialization_PreservesTheEffectAndItsKeyframes()
+    {
+        var effect = new NoiseReductionEffect();
+        effect.Reduction.Value = 18;
+        effect.Sensitivity.Value = 6;
+        effect.Smoothing.Value = 80;
+        effect.Adaptation.Value = 4;
+        var animation = new KeyFrameAnimation<float>();
+        animation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = 6 } });
+        animation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.FromSeconds(1) }, Value = { Value = 30 } });
+        effect.Reduction.SetKeyFrameAnimation(animation);
+        var group = new AudioEffectGroup();
+        group.Children.Add(effect);
+
+        var json = CoreSerializer.SerializeToJsonObject(group);
+        var restored = (AudioEffectGroup)CoreSerializer.DeserializeFromJsonObject(json, typeof(AudioEffectGroup));
+
+        var restoredEffect = (NoiseReductionEffect)restored.Children.Single();
+        Assert.That(restoredEffect.Reduction.Value, Is.EqualTo(18));
+        Assert.That(restoredEffect.Sensitivity.Value, Is.EqualTo(6));
+        Assert.That(restoredEffect.Smoothing.Value, Is.EqualTo(80));
+        Assert.That(restoredEffect.Adaptation.Value, Is.EqualTo(4));
+        Assert.That(restoredEffect.Reduction.GetKeyFrameAnimation()!.Interpolate(MediaTime.FromSeconds(1)), Is.EqualTo(30));
+    }
+
+    [TestCase(0f)]
+    [TestCase(12f)]
+    public void Composer_AppliesTheEffectToRealWaveAudio(float reduction)
+    {
+        WithTemporaryWave(SampleRate, SampleRate * 4, i => (s_signal[i], s_signal[i]), source =>
+        {
+            var effect = new NoiseReductionEffect();
+            effect.Reduction.Value = reduction;
+            float[] processed = ComposeSound(source, effect);
+            float[] original = ComposeSound(source, null);
+
+            if (reduction == 0)
+            {
+                Assert.That(processed, Is.EqualTo(original), "At 0 dB the effect must not delay or alter the audio.");
+            }
+            else
+            {
+                float[] bursts = ToneBursts(SampleRate * 4, 0.3f).AsSpan(SampleRate, SampleRate * 2).ToArray();
+                Assert.That(Decibels(Power(Subtract(processed, bursts), 0, SampleRate * 2)
+                                     / Power(Subtract(original, bursts), 0, SampleRate * 2)),
+                    Is.LessThan(-6));
+            }
+        });
+    }
+
+    // Composes seconds 1 to 3 of a sound that starts at 0 and plays the whole source.
+    private static float[] ComposeSound(SoundSource source, AudioEffect? effect)
+    {
+        var sound = new SourceSound
+        {
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(4)) },
+            Source = { Value = source },
+        };
+        if (effect != null)
+            sound.Effect.Value = effect;
+
+        using var resource = sound.ToResource(new CompositionContext(MediaTime.Zero) { Decoders = Beutl.UnitTests.Engine.Graphics.Rendering.TestMediaHelper.CreateRegistry() });
+        using var composer = new Composer { SampleRate = SampleRate };
+        var range = new TimeRange(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        var frame = new CompositionFrame(ImmutableArray.Create<EngineObject.Resource>(resource),
+            range, default, new CompositionEligibility([sound]));
+        using AudioBuffer? output = composer.Compose(range, frame);
+        return output!.GetChannelData(0).ToArray();
+    }
+
+    private static float[] RenderClip(AudioNode source, int duration, int window)
+    {
+        using var context = new AudioContext(SampleRate, 2);
+        context.AddNode(source);
+        AudioNode reduced = new NoiseReductionEffect().CreateNode(context, source);
+        ClipNode clip = context.CreateClipNode(MediaTime.Zero, AudioProcessContext.GetDurationForSampleCount(duration, SampleRate));
+        context.Connect(reduced, clip);
+        using AudioBuffer output = clip.Process(Context(0, window));
+        return output.GetChannelData(0).ToArray();
+    }
+
+    private static float[] RenderClipWithLimiter(bool includeEffect, int duration)
+    {
+        var source = new SignalSource(s_signal);
+        var limiter = new LimiterEffect();
+        limiter.Lookahead.Value = 10;
+        limiter.Threshold.Value = -12;
+        var effect = new NoiseReductionEffect();
+        effect.Reduction.Value = 0;
+        using var context = new AudioContext(SampleRate, 2);
+        context.AddNode(source);
+        AudioNode node = limiter.CreateNode(context, source);
+        if (includeEffect)
+            node = effect.CreateNode(context, node);
+        ClipNode clip = context.CreateClipNode(MediaTime.Zero, AudioProcessContext.GetDurationForSampleCount(duration, SampleRate));
+        context.Connect(node, clip);
+        using AudioBuffer output = clip.Process(Context(0, duration + 960));
+        return output.GetChannelData(0).ToArray();
+    }
+
+    private static float[] DrainWithoutTerminal(bool includeEffect)
+    {
+        var source = new SignalSource(s_signal);
+        var delay = new DelayEffect();
+        delay.DelayTime.Value = 1000;
+        delay.Feedback.Value = 0;
+        delay.DryMix.Value = 100;
+        delay.WetMix.Value = 100;
+
+        // A 0 dB ceiling leaves the limiter transparent, so its tail is exactly the held samples.
+        var limiter = new LimiterEffect();
+        limiter.Lookahead.Value = 10;
+        limiter.Threshold.Value = 0;
+        var effect = new NoiseReductionEffect();
+        effect.Reduction.Value = 0;
+        using var context = new AudioContext(SampleRate, 2);
+        context.AddNode(source);
+        AudioNode node = limiter.CreateNode(context, delay.CreateNode(context, source));
+        if (includeEffect)
+            node = effect.CreateNode(context, node);
+
+        using (node.Process(Context(0, SampleRate * 2))) { }
+        using AudioBuffer tail = node.Flush(Context(SampleRate * 2, 480));
+        return tail.GetChannelData(0).ToArray();
+    }
+
+    private static NoiseReductionNode CreateNode(AudioNode source, float reduction = DefaultReductionDb)
+    {
+        var effect = new NoiseReductionEffect();
+        effect.Reduction.Value = reduction;
+        var node = new NoiseReductionNode
+        {
+            Reduction = effect.Reduction,
+            Sensitivity = effect.Sensitivity,
+            Smoothing = effect.Smoothing,
+            Adaptation = effect.Adaptation
+        };
+        node.AddInput(source);
+        return node;
+    }
+
+    private static float[] Subtract(float[] first, float[] second)
+        => first.Zip(second, (a, b) => a - b).ToArray();
+
+    private static AudioProcessContext Context(int start, int count, MediaTime? end = null, int sampleRate = SampleRate)
+        => AudioTestContexts.AtSample(start, count, sampleRate, end);
+
+    // Plays a fixed buffer on both channels at absolute sample positions and silence elsewhere.
+    private sealed class SignalSource(float[] samples, int latency = 0) : AudioNode
+    {
+        public long LastReadEnd { get; private set; }
+
+        public List<long> Starts { get; } = [];
+
+        public float Gain { get; set; } = 1;
+
+        public override AudioBuffer Process(AudioProcessContext context)
+        {
+            long start = context.TimeRange.Start.ToSamples(context.SampleRate, MidpointRounding.ToZero);
+            int count = context.GetSampleCount();
+            LastReadEnd = Math.Max(LastReadEnd, start + count);
+            Starts.Add(start);
+            var buffer = new AudioBuffer(context.SampleRate, 2, count);
+            for (int channel = 0; channel < 2; channel++)
+            {
+                Span<float> data = buffer.GetChannelData(channel);
+                for (int i = 0; i < count; i++)
+                {
+                    long index = start + i;
+                    data[i] = index >= 0 && index < samples.Length ? Gain * samples[index] : 0f;
+                }
+            }
+
+            return RecordProcessedOutput(buffer);
+        }
+
+        public override int GetLatencySamples(int sampleRate) => latency;
+    }
+}

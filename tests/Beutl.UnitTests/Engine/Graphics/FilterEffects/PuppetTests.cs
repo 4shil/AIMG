@@ -310,3 +310,315 @@ public sealed class PuppetTests
             using var executor = new FilterEffectExecutor(targets, builder, RenderIntent.Preview, RenderRequestPurpose.Frame,
                 drawableBrushMaterializer: null, workingScale: 1, maxWorkingScale: 1);
             executor.Apply(context);
+            executor.Flush(false);
+
+            EffectTarget output = targets.Single();
+            using Bitmap alpha = output.RenderTarget!.SnapshotAlpha();
+            // A fractional output origin splits a source pixel between two samples with separate 8-bit alpha rounding.
+            float lineY = height / 2f + 0.5f;
+            int opacity = AlphaAt(new Point(lineX - 0.5f, lineY)) + AlphaAt(new Point(lineX + 0.5f, lineY))
+                + AlphaAt(new Point(lineX + 1.5f, lineY));
+            Assert.That(opacity, Is.EqualTo(lineAlpha).Within(2), "the thin unpinned island stays in place with its original opacity");
+            Assert.That(AlphaAt(new Point(width * 0.55f, height / 2f)), Is.EqualTo(255), "the pinned rectangle was translated");
+
+            byte AlphaAt(Point point)
+            {
+                if (!output.Placement.RasterBounds.Contains(point)) return 0;
+                Point local = point - output.Placement.RasterBounds.Position;
+                return alpha.GetRow((int)local.Y)[(int)local.X];
+            }
+        }
+    }
+
+    [TestCase(1f, RenderIntent.Preview)]
+    [TestCase(2f, RenderIntent.Delivery)]
+    public void SplitInputTranslatesTogetherAndPreservesTheHole(float scale, RenderIntent intent)
+    {
+        var bounds = new Rect(20, 30, 120, 80);
+        var left = new Rect(20, 30, 60, 80);
+        var right = new Rect(80, 30, 60, 80);
+        using var targets = new EffectTargets
+        {
+            MakeTarget(left, scale, SKColors.Red),
+            MakeTarget(right, scale, SKColors.Blue),
+        };
+        var effect = new Puppet { Pins = { Pin(new Point(0.25f, 0.25f), new Point(0.50f, 0.5f)) } };
+        using var resource = effect.ToResource(CompositionContext.Default);
+        using var context = new FilterEffectContext(bounds);
+        context.ApplyTransactional(resource);
+        using var builder = new SKImageFilterBuilder();
+        using var executor = new FilterEffectExecutor(targets, builder, intent, RenderRequestPurpose.Frame,
+            drawableBrushMaterializer: null, workingScale: scale, maxWorkingScale: scale);
+        executor.Apply(context);
+        executor.Flush(false);
+
+        EffectTarget output = targets.Single();
+        using Bitmap alpha = output.RenderTarget!.SnapshotAlpha();
+        Assert.Multiple(() =>
+        {
+            Assert.That(output.Bounds.X, Is.EqualTo(50).Within(1));
+            Assert.That(output.Bounds.Y, Is.EqualTo(50).Within(1));
+            Assert.That(AlphaAt(new Point(109.5f, 69)), Is.EqualTo(255), "left of the former seam");
+            Assert.That(AlphaAt(new Point(110.5f, 69)), Is.EqualTo(255), "right of the former seam");
+            Assert.That(AlphaAt(new Point(93, 90)), Is.Zero, "hole moved with the connected component");
+            Assert.That(AlphaAt(new Point(70, 90)), Is.InRange(100, 155), "translucent source texture");
+        });
+
+        byte AlphaAt(Point point)
+        {
+            Point local = (point - output.Placement.RasterBounds.Position) * output.Placement.Scale.Value;
+            return alpha.GetRow((int)local.Y)[(int)local.X];
+        }
+
+        static EffectTarget MakeTarget(Rect tile, float density, SKColor color)
+        {
+            var footprint = PixelRect.FromRect(tile, density);
+            using RenderTarget backing = CpuRenderTargets.Create(footprint.Width, footprint.Height);
+            SKCanvas canvas = backing.Value.Canvas;
+            canvas.Clear(color.WithAlpha(128));
+            Fill(canvas, new SKRect(0, 0, footprint.Width, 30 * density), color);
+            if (color == SKColors.Red)
+            {
+                using var clear = new SKPaint { BlendMode = SKBlendMode.Clear };
+                canvas.DrawRect(36 * density, 32 * density, 14 * density, 16 * density, clear);
+            }
+            return new EffectTarget(backing, tile, EffectiveScale.At(density), footprint);
+        }
+    }
+
+    [Test]
+    public void AnimatedDragEditsAKeyNearTheFrameInsteadOfAddingADuplicate()
+    {
+        var rate = new Rational(24);
+        MediaTime frame = MediaTime.FromFrames(7, rate);
+        MediaTime keyTime = frame + MediaTime.FromTimeSpan(TimeSpan.FromTicks(1));
+        var pin = Pin(new Point(0.25f, 0.25f), new Point(0.25f, 0.25f));
+        var key = new KeyFrame<Point>
+        {
+            KeyTime = { Value = keyTime },
+            Value = { Value = new Point(0.25f, 0.25f) },
+        };
+        pin.Position.SetKeyFrameAnimation(new KeyFrameAnimation<Point> { KeyFrames = { key } });
+        var effect = new Puppet { Pins = { pin } };
+        var host = new FrameRateRoot(rate);
+        ((IModifiableHierarchical)host).AddChild(effect);
+
+        effect.BeginEditingHandleDrag(pin.Id.Value.ToString(), new(frame) { FallbackBounds = new Rect(0, 0, 100, 100) })
+            (new Point(70, 80));
+
+        var keys = pin.Position.GetKeyFrameAnimation()!.KeyFrames;
+        Assert.Multiple(() =>
+        {
+            Assert.That(keys, Has.Count.EqualTo(1));
+            Assert.That(keys[0], Is.SameAs(key));
+            Assert.That(keys[0].KeyTime.Value, Is.EqualTo(keyTime));
+            Assert.That(key.Value.Value, Is.EqualTo(new Point(0.7f, 0.8f)));
+        });
+    }
+
+    [Test]
+    public void AnimatedDragDropsOtherKeysOnTheSameFrame()
+    {
+        var rate = new Rational(24);
+        MediaTime frame = MediaTime.FromFrames(7, rate);
+        var pin = Pin(new Point(0.25f, 0.25f), new Point(0.25f, 0.25f));
+        var key = new KeyFrame<Point>
+        {
+            KeyTime = { Value = frame },
+            Value = { Value = new Point(0.25f, 0.25f) },
+        };
+        var duplicate = new KeyFrame<Point>
+        {
+            KeyTime = { Value = frame + MediaTime.FromTimeSpan(TimeSpan.FromTicks(1)) },
+            Value = { Value = new Point(0.5f, 0.5f) },
+        };
+        pin.Position.SetKeyFrameAnimation(new KeyFrameAnimation<Point> { KeyFrames = { key, duplicate } });
+        var effect = new Puppet { Pins = { pin } };
+        var host = new FrameRateRoot(rate);
+        ((IModifiableHierarchical)host).AddChild(effect);
+
+        effect.BeginEditingHandleDrag(pin.Id.Value.ToString(), new(frame) { FallbackBounds = new Rect(0, 0, 100, 100) })
+            (new Point(70, 80));
+
+        var keys = pin.Position.GetKeyFrameAnimation()!.KeyFrames;
+        Assert.Multiple(() =>
+        {
+            Assert.That(keys, Has.Count.EqualTo(1));
+            Assert.That(keys[0], Is.SameAs(key));
+            Assert.That(key.Value.Value, Is.EqualTo(new Point(0.7f, 0.8f)));
+        });
+    }
+
+    [Test]
+    public void PinIdsRestPositionsAndIndependentKeysRoundTrip()
+    {
+        var effect = new Puppet
+        {
+            Pins = { Pin(new Point(.2f, .4f), new Point(.25f, .4f)), Pin(new Point(.7f, .6f), new Point(.8f, .6f)) }
+        };
+        PuppetPin animated = effect.Pins[1];
+        animated.Position.SetKeyFrameAnimation(new KeyFrameAnimation<Point>
+        {
+            KeyFrames = { new KeyFrame<Point> { KeyTime = { Value = MediaTime.FromSeconds(1) }, Value = { Value = new Point(1.2f, .6f) } } }
+        });
+        var restored = (Puppet)CoreSerializer.DeserializeFromJsonObject(CoreSerializer.SerializeToJsonObject(effect), typeof(Puppet));
+        Assert.Multiple(() =>
+        {
+            Assert.That(restored.Pins.Select(pin => pin.Id.Value), Is.EqualTo(effect.Pins.Select(pin => pin.Id.Value)));
+            Assert.That(restored.Pins[0].Position.Value, Is.EqualTo(effect.Pins[0].Position.Value));
+            Assert.That(restored.Pins[0].Position.GetKeyFrameAnimation(), Is.Null);
+            Assert.That(restored.Pins[1].RestPosition.Value, Is.EqualTo(animated.RestPosition.Value));
+            Assert.That(restored.Pins[1].Position.GetKeyFrameAnimation()!.KeyFrames.Single().Value,
+                Is.EqualTo(new Point(1.2f, .6f)));
+        });
+    }
+
+    [Test]
+    public void AddingOnDeformedImageAttachesToTheUndeformedTexture()
+    {
+        var size = new Size(100, 100);
+        using RenderTarget input = CpuRenderTargets.Create(100, 100);
+        input.Value.Canvas.Clear(SKColors.Orange);
+        var bounds = new Rect(20, 30, size.Width, size.Height);
+        using var target = new EffectTarget(input, bounds);
+        Point[] rest = [new(0.5f, 0.25f)];
+        var (mesh, deformer) = new PuppetMeshCache().GetOrCreate(target, rest)!.Value;
+        Vector2[] deformed = deformer.Deform(size, [new Point(0.7f, 0.05f)]);
+        var placement = new Puppet.PinPlacement(bounds, mesh, deformed);
+
+        PuppetPin pin = placement.CreatePin(new Point(80, 60))!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(pin.RestPosition.Value.X, Is.EqualTo(0.4f).Within(0.001));
+            Assert.That(pin.RestPosition.Value.Y, Is.EqualTo(0.5f).Within(0.001));
+            Assert.That(pin.Position.Value, Is.EqualTo(new Point(0.6f, 0.3f)));
+            Assert.That(placement.CreatePin(new Point(90, 35)), Is.Null, "existing pin at its displaced position");
+        });
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void AnalysisMaskUsesSemanticBoundsWithFractionalOriginAndRasterApron(bool vulkan)
+    {
+        if (vulkan)
+        {
+            VulkanTestEnvironment.EnsureAvailable();
+            VulkanTestEnvironment.InvokeOnRenderThread(() =>
+                Verify((width, height) => RenderTarget.Create(width, height)!));
+        }
+        else
+        {
+            Verify(CpuRenderTargets.Create);
+        }
+
+        static void Verify(Func<int, int, RenderTarget> createTarget)
+        {
+            var bounds = new Rect(13.25f, -4.25f, 80, 60);
+            const float density = 2;
+            PixelRect pixels = PixelRect.FromRect(bounds, density);
+            const int apron = 6;
+            var footprint = new PixelRect(pixels.X - apron, pixels.Y - apron,
+                pixels.Width + apron * 2, pixels.Height + apron * 2);
+            using RenderTarget input = createTarget(footprint.Width, footprint.Height);
+            using var target = new EffectTarget(input, bounds, EffectiveScale.At(density), footprint);
+            Point origin = (bounds.Position - target.Placement.RasterBounds.Position) * density;
+            SKCanvas canvas = input.Value.Canvas;
+            canvas.Clear(SKColors.Transparent);
+            Fill(canvas, new SKRect(0, 0, 3, footprint.Height), SKColors.Magenta);
+            Fill(canvas, InRaster(6, 12, 26, 35), new SKColor(30, 210, 255, 80));
+            using (var clear = new SKPaint { BlendMode = SKBlendMode.Clear })
+                canvas.DrawRect(InRaster(13, 19, 19, 27), clear);
+
+            var (mesh, _) = new PuppetMeshCache().GetOrCreate(target, [])!.Value;
+            Assert.Multiple(() =>
+            {
+                Assert.That(mesh.Rest.Min(vertex => vertex.X), Is.EqualTo(6).Within(0.75));
+                Assert.That(mesh.Rest.Max(vertex => vertex.X), Is.EqualTo(26).Within(0.75));
+                Assert.That(mesh.Rest.Min(vertex => vertex.Y), Is.EqualTo(12).Within(0.75));
+                Assert.That(mesh.Rest.Max(vertex => vertex.Y), Is.EqualTo(35).Within(0.75));
+                Assert.That(mesh.TryMapToRest(mesh.Rest, new Vector2(8, 14), out _), Is.True);
+                Assert.That(mesh.TryMapToRest(mesh.Rest, new Vector2(16, 23), out _), Is.False, "hole");
+            });
+
+            SKRect InRaster(float left, float top, float right, float bottom)
+                => new(origin.X + left * density, origin.Y + top * density,
+                    origin.X + right * density, origin.Y + bottom * density);
+        }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Prepared1080pMeshSurvivesPositionChangesAndTracksAlphaChanges(bool vulkan)
+    {
+        if (vulkan)
+        {
+            VulkanTestEnvironment.EnsureAvailable();
+            VulkanTestEnvironment.InvokeOnRenderThread(() => MeasureMeshReuse(
+                (width, height) => RenderTarget.Create(width, height)!, "Vulkan"));
+        }
+        else
+        {
+            MeasureMeshReuse(CpuRenderTargets.Create, "CPU");
+        }
+    }
+
+    private static void MeasureMeshReuse(Func<int, int, RenderTarget> createTarget, string backend)
+    {
+        const int width = 1920;
+        const int height = 1080;
+        var size = new Size(width, height);
+        using RenderTarget input = createTarget(width, height);
+        SKCanvas canvas = input.Value.Canvas;
+        canvas.Clear(SKColors.Transparent);
+        using var paint = new SKPaint { Color = SKColors.OrangeRed, IsAntialias = true };
+        canvas.DrawOval(new SKRect(100, 120, 1800, 970), paint);
+        Point[] anchors = [new(.2f, .5f), new(.5f, .2f), new(.8f, .55f)];
+        using var target = new EffectTarget(input, new Rect(size));
+        var cache = new PuppetMeshCache();
+
+        var watch = Stopwatch.StartNew();
+        var first = cache.GetOrCreate(target, anchors)!.Value;
+        TimeSpan build = watch.Elapsed;
+        first.Deformer.Deform(size, [anchors[0], anchors[1], new(.8f, .66f)]);
+        var frameTimes = new List<double>();
+        for (int i = 0; i < 16; i++)
+        {
+            Point[] destinations = [anchors[0], anchors[1], new(.8f + i * .002f, .66f)];
+            watch.Restart();
+            var next = cache.GetOrCreate(target, anchors)!.Value;
+            Vector2[] warped = next.Deformer.Deform(size, destinations);
+            frameTimes.Add(watch.Elapsed.TotalMilliseconds);
+            Assert.That(next.Mesh, Is.SameAs(first.Mesh));
+            Assert.That(warped[next.Mesh.PinVertices[2]], Is.EqualTo(PuppetMesh.ToLocal(size, destinations[2])));
+        }
+
+        using (var clear = new SKPaint { BlendMode = SKBlendMode.Clear })
+            canvas.DrawRect(new SKRect(870, 430, 1100, 660), clear);
+        Assert.That(cache.GetOrCreate(target, anchors)!.Value.Mesh, Is.Not.SameAs(first.Mesh));
+        frameTimes.Sort();
+        TestContext.Progress.WriteLine($"Puppet 1080p {backend}, {first.Mesh.Rest.Length} vertices, first mesh {build.TotalMilliseconds:F1} ms,"
+            + $" warmed mask and solve p95 {frameTimes[^1]:F1} ms");
+    }
+
+    private sealed class FrameRateRoot(Rational rate) : Hierarchical, IHierarchicalRoot, IFrameRateSource
+    {
+        public event EventHandler<IHierarchical>? DescendantAttached;
+
+        public event EventHandler<IHierarchical>? DescendantDetached;
+
+        public Rational GetFrameRate() => rate;
+
+        public void OnDescendantAttached(IHierarchical descendant) => DescendantAttached?.Invoke(this, descendant);
+
+        public void OnDescendantDetached(IHierarchical descendant) => DescendantDetached?.Invoke(this, descendant);
+    }
+
+    private static PuppetPin Pin(Point rest, Point position)
+        => new() { RestPosition = { Value = rest }, Position = { Value = position } };
+
+    private static void Fill(SKCanvas canvas, SKRect bounds, SKColor color)
+    {
+        using var paint = new SKPaint { Color = color };
+        canvas.DrawRect(bounds, paint);
+    }
+}

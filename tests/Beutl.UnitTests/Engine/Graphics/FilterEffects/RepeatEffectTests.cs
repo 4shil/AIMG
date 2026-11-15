@@ -552,3 +552,558 @@ public sealed class RepeatEffectTests
             half.Fill.Value = new SolidColorBrush(color);
             half.Transform.Value = new TranslateTransform(x, 0);
             group.Children.Add(half);
+        }
+
+        return group;
+    }
+
+    private static readonly string s_frameRow =
+        new([.. Enumerable.Range(0, 1920).Select(static x => x % 200 < 60 ? 'R' : x % 200 < 120 ? 'B' : '.')]);
+
+    private static string FrameRow(byte[][] rows) => Across(rows, 620, [.. Enumerable.Range(0, 1920)]);
+
+    private static RepeatEffect WideGrid(int count) => new()
+    {
+        Columns = { Value = count },
+        Rows = { Value = count },
+        Spacing = { Value = new Size(80, 120) },
+    };
+
+    [TestCase(10)]
+    [TestCase(30)]
+    [TestCase(60)]
+    [TestCase(82)]
+    [TestCase(100)]
+    [TestCase(400)]
+    public void A_wide_grid_stays_sharp_in_the_frame(int count)
+    {
+        byte[][] rows = RenderInFrame(WideGrid(count));
+
+        Assert.That(FrameRow(rows), Is.EqualTo(s_frameRow));
+    }
+
+    // The pieces repeat around the group's middle as the one picture they make.
+    [TestCase(10)]
+    [TestCase(30)]
+    [TestCase(60)]
+    [TestCase(100)]
+    public void A_wide_grid_of_a_group_stays_sharp_in_the_frame(int count)
+    {
+        byte[][] rows = RenderInFrame(WideGrid(count), Halves());
+
+        Assert.That(FrameRow(rows), Is.EqualTo(s_frameRow));
+    }
+
+    [Test]
+    public void Drawing_part_of_a_group_s_grid_gives_the_same_pixels()
+    {
+        var region = new PixelRect(300, 500, 700, 300);
+        byte[][] whole = RenderInFrame(WideGrid(10), Halves(), linear: true);
+
+        byte[][] part = RenderInFrame(WideGrid(10), Halves(), region.ToRect(1), linear: true);
+
+        // The part's images have other sizes than the whole's. SwiftShader rounds the positions a copy samples at
+        // differently with them, which can move a pixel by a step.
+        (int Difference, int X, int Y) largest = default;
+        for (int y = region.Y; y < region.Bottom; y++)
+            for (int x = region.X * 4; x < region.Right * 4; x++)
+            {
+                int difference = Math.Abs(part[y][x] - whole[y][x]);
+                if (difference > largest.Difference)
+                    largest = (difference, x / 4, y);
+            }
+        Assert.Multiple(() =>
+        {
+            Assert.That(Across(part, 620, 459, 460, 519, 520), Is.EqualTo("RBB."));
+            Assert.That(largest.Difference, Is.LessThanOrEqualTo(2), $"at ({largest.X}, {largest.Y})");
+        });
+    }
+
+    // The effects one effect records run in one segment, where the grid makes only what the filter after it reads.
+    [TestCase(30)]
+    [TestCase(100)]
+    public void A_wide_grid_of_a_group_stays_sharp_under_a_filter_in_the_same_effect(int count)
+    {
+        using FilterEffect.Resource grid = WideGrid(count).ToResource(CompositionContext.Default);
+        using FilterEffect.Resource shadow = new DropShadow
+        {
+            Position = { Value = new Point(10, 10) },
+            Sigma = { Value = new Size(4, 4) },
+            Color = { Value = Colors.Black },
+        }.ToResource(CompositionContext.Default);
+
+        byte[][] rows = RenderInFrame(new EffectItemSuffixCallbackFilterEffect((context, _) =>
+        {
+            context.Apply(grid);
+            context.Apply(shadow);
+        }), Halves());
+
+        Assert.That(Across(rows, 620, 1000, 1059, 1060, 1119), Is.EqualTo("RRBB"));
+    }
+
+    // A tiled crop reads only its rectangle but fills all of what it gets, so the grid before it is made whole. The
+    // cell it keeps is one period of the grid, so the tiles give back the grid's own pattern.
+    [Test]
+    public void A_tiled_crop_after_a_group_s_grid_in_the_same_effect_still_fills_the_frame()
+    {
+        using FilterEffect.Resource grid = WideGrid(10).ToResource(CompositionContext.Default);
+
+        byte[][] rows = RenderInFrame(new EffectItemSuffixCallbackFilterEffect((context, _) =>
+        {
+            context.Apply(grid);
+            Rect bounds = context.Bounds;
+            context.Crop(new Rect(bounds.X + 800, bounds.Y + 1000, 200, 200), GradientSpreadMethod.Repeat);
+        }), Halves());
+
+        Assert.That(FrameRow(rows), Is.EqualTo(s_frameRow));
+    }
+
+    // A tiling crop draws a group's children into one before it, and two children that each fit a buffer can be too wide
+    // together. The merge lowers its density rather than dropping the group, as a flush does (#4088). Each child is
+    // 0.6 of the device's limit wide, which is 8192 px on CI's SwiftShader and 16384 px on MoltenVK.
+    [Test]
+    public void A_tiled_crop_over_a_group_wider_than_a_buffer_still_fills_the_frame()
+    {
+        int width = VulkanTestEnvironment.InvokeOnRenderThread(
+            static () => BufferDimensionBudget.Resolve(BufferBudgetScope.Allocation).MaxDimension * 6 / 10);
+        var group = new DrawableGroup();
+        foreach (float x in new[] { -width / 2f, width / 2f })
+        {
+            var half = new RectShape { Width = { Value = width }, Height = { Value = 100 } };
+            half.Fill.Value = new SolidColorBrush(Colors.Red);
+            half.Transform.Value = new TranslateTransform(x, 0);
+            group.Children.Add(half);
+        }
+
+        byte[][] rows = RenderInFrame(new EffectItemSuffixCallbackFilterEffect((context, _) =>
+        {
+            Rect bounds = context.Bounds;
+            context.Crop(new Rect(bounds.X, bounds.Y, 50, 50), GradientSpreadMethod.Repeat);
+        }), group);
+
+        Assert.That(Across(rows, 540, 0, 960, 1919), Is.EqualTo("RRR"));
+    }
+
+    // An effect whose bounds are known only when it runs keeps the effects after it in its segment.
+    [TestCase(30)]
+    [TestCase(100)]
+    public void A_wide_grid_after_an_effect_of_unknown_bounds_stays_sharp_in_the_frame(int count)
+    {
+        using FilterEffect.Resource grid = WideGrid(count).ToResource(CompositionContext.Default);
+
+        byte[][] rows = RenderInFrame(new EffectItemSuffixCallbackFilterEffect((context, _) =>
+        {
+            context.CustomEffect(0, static (_, _) => { }, static (_, _) => Rect.Invalid);
+            context.Apply(grid);
+        }));
+
+        Assert.That(FrameRow(rows), Is.EqualTo(s_frameRow));
+    }
+
+    // An effect that reaches the composition target runs with the effects after it as work on the target.
+    [TestCase(30)]
+    [TestCase(100)]
+    public void A_wide_grid_after_an_effect_on_the_target_stays_sharp_in_the_frame(int count)
+    {
+        using FilterEffect.Resource grid = WideGrid(count).ToResource(CompositionContext.Default);
+
+        byte[][] rows = RenderInFrame(new EffectItemSuffixCallbackFilterEffect((context, _) =>
+        {
+            context.TargetEffect(0, static (_, _, _) => { });
+            context.Apply(grid);
+        }, declaresTargetAccess: true));
+
+        Assert.That(FrameRow(rows), Is.EqualTo(s_frameRow));
+    }
+
+    private static DropShadow Shadow() => new()
+    {
+        Position = { Value = new Point(10, 10) },
+        Sigma = { Value = new Size(4, 4) },
+        Color = { Value = Colors.Black },
+    };
+
+    // A Skia filter after the grid makes only what the frame shows, so 16384 pixels across the whole grid set no limit.
+    [TestCase(30)]
+    [TestCase(82)]
+    [TestCase(100)]
+    public void A_wide_grid_stays_sharp_under_a_filter_after_it(int count)
+    {
+        var group = new FilterEffectGroup();
+        group.Children.Add(WideGrid(count));
+        group.Children.Add(Shadow());
+
+        byte[][] rows = RenderInFrame(group);
+
+        // The shadow falls in the gaps, and the copies stay as they are over it.
+        Assert.That(Across(rows, 620, 1000, 1059, 1060, 1119), Is.EqualTo("RRBB"));
+    }
+
+    // Several pictures reach the filter, which then runs as an effect over all of them.
+    [TestCase(false)]
+    [TestCase(true)]
+    public void A_wide_grid_of_pieces_stays_sharp_under_a_filter_after_it(bool group)
+    {
+        var effects = new FilterEffectGroup();
+        if (!group)
+            effects.Children.Add(new SplitEffect { HorizontalDivisions = { Value = 2 }, VerticalDivisions = { Value = 1 } });
+        effects.Children.Add(WideGrid(100));
+        effects.Children.Add(Shadow());
+
+        byte[][] rows = RenderInFrame(effects, group ? Halves() : null);
+
+        Assert.That(Across(rows, 620, 1000, 1059, 1060, 1119), Is.EqualTo("RRBB"));
+    }
+
+    // Scaled up, the copies do not land on whole pixels of the frame as they are drawn, so the filter makes a value of
+    // what the frame shows instead of drawing straight into it. A grid too wide for one buffer then gives the pixels of
+    // one that fits.
+    [Test]
+    public void A_wide_grid_scaled_up_under_a_filter_after_it_draws_like_a_small_one()
+    {
+        byte[][] small = RenderScaledUp(10);
+
+        byte[][] wide = RenderScaledUp(100);
+
+        // Twice as large around the picture's middle, the copy at x = 1000 covers 1040 to 1280, and the rows of copies
+        // from y = 600 are from 660.
+        (int Difference, int X, int Y) largest = default;
+        for (int y = 600; y < 900; y++)
+            for (int x = 900 * 4; x < 1500 * 4; x++)
+            {
+                int difference = Math.Abs(wide[y][x] - small[y][x]);
+                if (difference > largest.Difference)
+                    largest = (difference, x / 4, y);
+            }
+        Assert.That(largest.Difference, Is.LessThanOrEqualTo(2), $"at ({largest.X}, {largest.Y})");
+
+        static byte[][] RenderScaledUp(int count)
+        {
+            RectShape picture = Picture();
+            picture.Width.Value = 120;
+            picture.Height.Value = 80;
+            picture.Transform.Value = new ScaleTransform(new Vector(100, 100), 200);
+            var effects = new FilterEffectGroup();
+            effects.Children.Add(WideGrid(count));
+            effects.Children.Add(Shadow());
+            return RenderInFrame(effects, picture, linear: true);
+        }
+    }
+
+    // Once the cache keeps the filter, it makes the filter's value instead of drawing it straight into the frame. That
+    // value holds what the frame shows, at the density the cache's entry names, and comes back on the next frame. A node
+    // of its own makes the picture, so that no transform above the filter keeps the cache away.
+    [Test]
+    public void A_wide_grid_stays_sharp_under_a_cached_filter_after_it()
+    {
+        var frame = new Rect(0, 0, 1920, 1080);
+        bool cached = false;
+        List<string> rows = VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            using FilterEffect.Resource grid = WideGrid(100).ToResource(CompositionContext.Default);
+            using FilterEffect.Resource shadow = Shadow().ToResource(CompositionContext.Default);
+            var gridNode = new FilterEffectRenderNode(grid);
+            gridNode.AddChild(new PictureSourceNode());
+            using var shadowNode = new FilterEffectRenderNode(shadow);
+            shadowNode.AddChild(gridNode);
+            using var renderer = new RenderNodeRenderer(shadowNode, new RenderNodeRenderRequest
+            {
+                Intent = RenderIntent.Preview,
+                Purpose = RenderRequestPurpose.Frame,
+                TargetDomain = frame,
+                OutputScale = 1,
+                // The default rules keep nothing larger than a million pixels.
+                CacheOptions = new RenderCacheOptions(true, RenderCacheRules.Create(1920 * 1080, 1)),
+            });
+
+            var result = new List<string>();
+            for (int index = 0; index < 3; index++)
+            {
+                using RenderNodeRasterization raster = renderer.Rasterize();
+                Assert.That(raster.Bounds, Is.EqualTo(frame));
+                using Bitmap bytes = raster.Bitmap!.Convert(BitmapColorType.Bgra8888, BitmapAlphaType.Unpremul, BitmapColorSpace.Srgb);
+                byte[][] frameRows = [.. Enumerable.Range(0, bytes.Height).Select(y => bytes.GetRow(y).ToArray())];
+                result.Add(Across(frameRows, 620, 1000, 1059, 1060, 1119));
+                // The next frame stores the filter's value, and the last one takes it back.
+                if (index == 0)
+                    shadowNode.Cache.RecordStableRequests();
+            }
+
+            cached = shadowNode.Cache.IsCached;
+            return result;
+        });
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(cached, Is.True, "the filter has to reach the cache");
+            Assert.That(rows, Is.All.EqualTo("RRBB"));
+        });
+    }
+
+    // The picture RenderInFrame draws: red from x = 900 to 960 and blue to 1020, from y = 500 to 580.
+    private sealed class PictureSourceNode : RenderNode
+    {
+        private static readonly Rect s_picture = new(900, 500, 120, 80);
+
+        public override void Process(RenderNodeContext context)
+            => context.Publish(context.OpaqueSource(OpaqueRenderDescription.Create(
+                (Red: Colors.Red, Blue: Colors.Blue),
+                static (session, colors) =>
+                {
+                    using OpaqueRenderOutput output = session.CreateOutput(s_picture);
+                    output.Canvas.Use(canvas =>
+                    {
+                        using (canvas.PushClip(new Rect(900, 500, 60, 80)))
+                            canvas.Clear(colors.Red);
+                        using (canvas.PushClip(new Rect(960, 500, 60, 80)))
+                            canvas.Clear(colors.Blue);
+                    });
+                    session.Publish(output);
+                },
+                OpaqueRenderBoundsContract.Source(s_picture),
+                RenderHitTestContract.OutputBounds,
+                RenderValueCardinality.Single,
+                RenderScaleContract.MaterializeAtWorkingScale)));
+    }
+
+    [TestCase(30)]
+    [TestCase(100)]
+    public void A_wide_grid_stays_sharp_under_a_shader_graph_after_it(int count)
+    {
+        var group = new FilterEffectGroup();
+        group.Children.Add(WideGrid(count));
+        group.Children.Add(new Sharpen { Amount = { Value = 10 }, Radius = { Value = 2 } });
+
+        byte[][] rows = RenderInFrame(group);
+
+        Assert.That(Across(rows, 620, 1000, 1059, 1060, 1119, 1200, 1259, 1260, 1319), Is.EqualTo("RRBBRRBB"));
+    }
+
+    // A radial blur and light rays read between each point and the grid's middle, which is the frame's here, so the copies
+    // outside the frame add nothing to it, and a grid too wide for one buffer has to draw like one that fits.
+    [TestCase(RadialBlurMode.Zoom)]
+    [TestCase(RadialBlurMode.Spin)]
+    public void A_wide_grid_under_a_radial_blur_draws_like_a_small_one(RadialBlurMode mode)
+        => AssertAWideGridDrawsLikeASmallOne(() => new RadialBlur
+        {
+            Mode = { Value = mode },
+            // A spin of 4 degrees keeps what the corners of the frame read on the small grid.
+            Amount = { Value = mode == RadialBlurMode.Spin ? 4 : 10 },
+        });
+
+    [Test]
+    public void A_wide_grid_under_light_rays_draws_like_a_small_one()
+        => AssertAWideGridDrawsLikeASmallOne(() => new LightRays { Threshold = { Value = 0.1f } });
+
+    private static void AssertAWideGridDrawsLikeASmallOne(Func<FilterEffect> effect)
+    {
+        byte[][] small = RenderUnder(10);
+
+        byte[][] wide = RenderUnder(100);
+
+        (int Difference, int X, int Y) largest = default;
+        for (int y = 0; y < wide.Length; y++)
+            for (int x = 0; x < wide[y].Length; x++)
+            {
+                int difference = Math.Abs(wide[y][x] - small[y][x]);
+                if (difference > largest.Difference)
+                    largest = (difference, x / 4, y);
+            }
+        Assert.That(largest.Difference, Is.LessThanOrEqualTo(2), $"at ({largest.X}, {largest.Y})");
+
+        byte[][] RenderUnder(int count)
+        {
+            var effects = new FilterEffectGroup();
+            effects.Children.Add(WideGrid(count));
+            effects.Children.Add(effect());
+            return RenderInFrame(effects, linear: true);
+        }
+    }
+
+    [TestCase(30)]
+    [TestCase(60)]
+    [TestCase(100)]
+    public void A_wide_grid_of_a_split_picture_stays_sharp_under_a_shader_graph_after_it(int count)
+    {
+        var group = new FilterEffectGroup();
+        group.Children.Add(new SplitEffect { HorizontalDivisions = { Value = 2 }, VerticalDivisions = { Value = 1 } });
+        group.Children.Add(WideGrid(count));
+        group.Children.Add(new Sharpen { Amount = { Value = 10 }, Radius = { Value = 2 } });
+
+        byte[][] rows = RenderInFrame(group);
+
+        Assert.That(Across(rows, 620, 1000, 1059, 1060, 1119, 1200, 1259, 1260, 1319), Is.EqualTo("RRBBRRBB"));
+    }
+
+    [TestCase(30)]
+    [TestCase(60)]
+    [TestCase(100)]
+    public void A_wide_grid_of_a_group_stays_sharp_under_a_shader_graph_after_it(int count)
+    {
+        var group = new FilterEffectGroup();
+        group.Children.Add(WideGrid(count));
+        group.Children.Add(new Sharpen { Amount = { Value = 10 }, Radius = { Value = 2 } });
+
+        byte[][] rows = RenderInFrame(group, Halves());
+
+        Assert.That(Across(rows, 620, 1000, 1059, 1060, 1119, 1200, 1259, 1260, 1319), Is.EqualTo("RRBBRRBB"));
+    }
+
+    // The graph runs over each piece's grid, and sharpens only where red meets blue within a piece. The region starts and
+    // ends 2 pixels past such a meeting, so a part that leaves out what the graph reads around those pixels differs.
+    [TestCase(false, 262)]
+    [TestCase(true, 232)]
+    public void Drawing_part_of_a_grid_of_pieces_under_a_shader_graph_gives_the_same_pixels(bool group, int left)
+    {
+        var region = new PixelRect(left, 500, 600, 300);
+        byte[][] whole = RenderPiecesUnderAGraph(group, null);
+
+        byte[][] part = RenderPiecesUnderAGraph(group, region.ToRect(1));
+
+        (int Difference, int X, int Y) largest = default;
+        for (int y = region.Y; y < region.Bottom; y++)
+            for (int x = region.X * 4; x < region.Right * 4; x++)
+            {
+                int difference = Math.Abs(part[y][x] - whole[y][x]);
+                if (difference > largest.Difference)
+                    largest = (difference, x / 4, y);
+            }
+        Assert.That(largest.Difference, Is.LessThanOrEqualTo(2), $"at ({largest.X}, {largest.Y})");
+    }
+
+    // The split cuts the picture in three, so the middle piece has red and blue. The group has two pictures that are each
+    // red on the left and blue on the right.
+    private static byte[][] RenderPiecesUnderAGraph(bool group, Rect? region)
+    {
+        var effects = new FilterEffectGroup();
+        DrawableGroup? pieces = null;
+        if (group)
+        {
+            pieces = new DrawableGroup();
+            foreach (float x in new[] { -30f, 30f })
+            {
+                RectShape piece = Picture();
+                piece.Width.Value = 60;
+                piece.Height.Value = 80;
+                piece.Transform.Value = new TranslateTransform(x, 0);
+                pieces.Children.Add(piece);
+            }
+        }
+        else
+        {
+            effects.Children.Add(new SplitEffect { HorizontalDivisions = { Value = 3 }, VerticalDivisions = { Value = 1 } });
+        }
+
+        effects.Children.Add(WideGrid(10));
+        effects.Children.Add(new Sharpen { Amount = { Value = 100 }, Radius = { Value = 4 } });
+        return RenderInFrame(effects, pieces, region, linear: true);
+    }
+
+    // A full frame of red and blue, which meet in the middle of each copy. An even count puts a join in the middle of
+    // the frame, so half of the frame is the blue end of one copy and the rest the red start of the next.
+    [TestCase(4)]
+    [TestCase(10)]
+    public void A_picture_as_large_as_the_frame_stays_sharp_up_to_its_edges(int count)
+    {
+        RectShape picture = Picture();
+        picture.Width.Value = 1920;
+        picture.Height.Value = 1080;
+
+        byte[][] rows = Render(picture, new RepeatEffect { Columns = { Value = count }, Rows = { Value = count } }, frame: new PixelSize(1920, 1080));
+
+        int[] alphas = [.. Enumerable.Range(0, 1920).Select(x => (int)rows[270][x * 4 + 3])];
+        Assert.Multiple(() =>
+        {
+            Assert.That(Across(rows, 270, 0, 1, 958, 959, 960, 961, 1918, 1919), Is.EqualTo("BBBBRRRR"));
+            Assert.That(alphas, Is.All.EqualTo(255));
+        });
+    }
+
+    [Test]
+    public void An_effect_before_it_is_repeated_with_the_picture()
+    {
+        var group = new FilterEffectGroup();
+        group.Children.Add(new TransformEffect { Transform = { Value = new RotationTransform(90) } });
+        group.Children.Add(new RepeatEffect { Columns = { Value = 3 }, Rows = { Value = 1 } });
+
+        byte[][] rows = Render(Picture(), group);
+
+        // Each copy is on its side, 20 wide and 40 tall with red on top: 70 to 130 across, 30 to 70 down.
+        Assert.Multiple(() =>
+        {
+            Assert.That(Across(rows, 40, 65, 75, 95, 125, 135), Is.EqualTo(".RRR."));
+            Assert.That(Across(rows, 60, 65, 75, 95, 125, 135), Is.EqualTo(".BBB."));
+        });
+    }
+
+    [Test]
+    public void An_effect_after_it_takes_the_grid_as_one_picture()
+    {
+        var group = new FilterEffectGroup();
+        group.Children.Add(new RepeatEffect { Columns = { Value = 3 }, Rows = { Value = 1 } });
+        group.Children.Add(new TransformEffect { Transform = { Value = new RotationTransform(90) } });
+
+        byte[][] rows = Render(Picture(), group);
+
+        // The grid of 120 x 20 is on its side as a whole: one column from 90 to 110, with each copy 40 tall.
+        Assert.Multiple(() =>
+        {
+            Assert.That(Across(rows, 45, 85, 95, 105, 115), Is.EqualTo(".RR."));
+            Assert.That(Down(rows, 100, 5, 15, 25, 35, 45, 55, 65, 75, 85, 95), Is.EqualTo("RBBRRBBRRB"));
+        });
+    }
+
+    [Test]
+    public void The_bounds_cover_the_copies_and_the_gaps_and_do_not_follow_the_offset()
+    {
+        Rect Grid(Point offset)
+        {
+            using var resource = new RepeatEffect.Resource { Columns = 3, Rows = 2, Spacing = new Size(10, 5), Offset = offset };
+            using var context = new FilterEffectContext(s_bounds);
+            context.ApplyTransactional(resource);
+            return context.Bounds;
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(Grid(default), Is.EqualTo(new Rect(-100, -12.5f, 320, 125)));
+            Assert.That(Grid(new Point(37, -12)), Is.EqualTo(new Rect(-100, -12.5f, 320, 125)));
+        });
+    }
+
+    [Test]
+    public void Counts_and_spacing_stay_in_range()
+    {
+        var effect = new RepeatEffect { Columns = { Value = 0 }, Rows = { Value = 1000 }, Spacing = { Value = new Size(-10, -10) } };
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(effect.Columns.Value, Is.EqualTo(1));
+            Assert.That(effect.Rows.Value, Is.EqualTo(400));
+            Assert.That(effect.Spacing.Value, Is.EqualTo(new Size(0, 0)));
+        });
+    }
+
+    [TestCase(float.NaN, 0f, 0f, 0f)]
+    [TestCase(0f, float.PositiveInfinity, 0f, 0f)]
+    [TestCase(0f, 0f, float.NaN, 0f)]
+    [TestCase(0f, 0f, 0f, float.NegativeInfinity)]
+    public void A_value_that_is_not_finite_records_nothing(float spacingX, float spacingY, float offsetX, float offsetY)
+    {
+        using var resource = new RepeatEffect.Resource
+        {
+            Columns = 3,
+            Rows = 3,
+            Spacing = new Size(spacingX, spacingY),
+            Offset = new Point(offsetX, offsetY),
+        };
+        using var context = new FilterEffectContext(s_bounds);
+        context.ApplyTransactional(resource);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(context.GetOrderedItems(), Is.Empty);
+            Assert.That(context.Bounds, Is.EqualTo(s_bounds));
+        });
+    }
+}

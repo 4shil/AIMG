@@ -605,3 +605,611 @@ public sealed class DeviceBufferBudgetTests
         }
     }
 
+    [Test]
+    public void ACallerSuppliedAllocatorThatDeclines_SurfacesAsADeclineNotABudgetRefusal()
+    {
+        // Within the engine ceiling and past what a sub-ceiling device could attach, so the allocator's own
+        // refusal is the only one left to report.
+        var declined = new PixelSize(BufferDimensionBudget.EngineCeiling.MaxDimension, 1);
+        var factory = new DecliningTargetFactory();
+        using var registry = new RenderTargetPool(factory);
+        using RenderTargetLeaseSession delivery = registry.BeginSession(RenderIntent.Delivery);
+
+        InvalidOperationException? refusal = Assert.Throws<RenderTargetAllocationException>(
+            () => delivery.Acquire(declined));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                factory.Calls,
+                Is.EqualTo(1),
+                "the allocator decides what it can make; a device budget must not pre-empt it");
+            Assert.That(refusal!.Message, Does.Contain("could not allocate"));
+            Assert.That(refusal.Message, Does.Not.Contain("can attach"));
+        });
+    }
+
+    [Test]
+    public void ABudgetTakenBeforeTheFirstDevice_MeasuresAgainstTheDeviceTheAllocationWillBuild()
+    {
+        var pastTheDevice = new PixelSize(DeviceBudget + 1, 1);
+        Mock<IGraphicsContext> device = MockAttaching(DeviceBudget);
+
+        (bool pinnedNothing, bool refuses, int budget) = WithAllocationDevice(device.Object, () =>
+            RenderThread.Dispatcher.Invoke(() =>
+            {
+                // Nothing installed is the state this case is about, and the suite cannot assume it: any
+                // earlier test may have left a real device behind. Standing in for the installed state is
+                // what makes the fixture reach the un-pinned branch on every machine.
+                InstalledGraphics live = GraphicsContextFactory.ExchangeInstalledGraphics(
+                    new InstalledGraphics(null, null, null, FailedToInitialize: false));
+                try
+                {
+                    using var pool = new RenderTargetPool(factory: null);
+                    using RenderTargetLeaseSession request = pool.BeginSession(RenderIntent.Preview);
+                    bool absent = GraphicsContextFactory.SharedContext is null;
+                    bool refused = pool.ExceedsBufferBudget(request, pastTheDevice, out int resolved);
+                    return (absent, refused, resolved);
+                }
+                finally
+                {
+                    GraphicsContextFactory.ExchangeInstalledGraphics(live);
+                }
+            }));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(pinnedNothing, Is.True, "the fixture must open the request with no context installed");
+            Assert.That(
+                budget,
+                Is.EqualTo(DeviceBudget),
+                "the engine ceiling here would let through an attachment the device about to be built cannot make");
+            Assert.That(refuses, Is.True);
+            AssertNeverAttached(device);
+        });
+    }
+
+    [Test]
+    public void ARootSurfacePastTheDevicesLimit_IsRefusedBeforeItReachesTheAllocator()
+    {
+        Mock<IGraphicsContext> device = MockAttaching(DeviceBudget);
+
+        Exception? refusal = WithAllocationDevice(device.Object, () =>
+        {
+            try
+            {
+                // Within the engine ceiling and past what this device can attach, so only the device's own
+                // limit is left to refuse it.
+                using var renderer = new Renderer(DeviceBudget + 1, 1, RenderIntent.Delivery);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                // The construction runs through Dispatcher.Invoke, which reports whatever it caught as the
+                // aggregate of a faulted task.
+                return ex is AggregateException aggregate ? aggregate.Flatten().InnerException : ex;
+            }
+        });
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                refusal,
+                Is.InstanceOf<InvalidOperationException>()
+                    .With.Message.Contains(DeviceBudget.ToString()),
+                "the root surface must report the limit it could not fit, as a pooled refusal does");
+            AssertNeverAttached(device);
+        });
+    }
+
+    [Test]
+    public void ADirectCreatePastTheDevicesLimit_IsRefusedBeforeItReachesTheAllocator()
+    {
+        Mock<IGraphicsContext> device = MockAttaching(DeviceBudget);
+
+        // Within the engine ceiling and past what this device can attach, so only the device's own limit is
+        // left to refuse it. The render thread is what makes the factory attach rather than raster.
+        RenderTarget? created = WithAllocationDevice(
+            device.Object,
+            () => RenderThread.Dispatcher.Invoke(() => RenderTarget.Create(DeviceBudget + 1, 1)));
+        created?.Dispose();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(created, Is.Null, "a refused allocation must not hand back a target");
+            AssertNeverAttached(device);
+        });
+    }
+
+    [Test]
+    public void ARootSurfaceAllocationFailure_ReportsItsSizeAndPreservesTheBackendReason()
+    {
+        Mock<IGraphicsContext> device = MockAttaching(DeviceBudget);
+        var reason = new InvalidOperationException("The device ran out of memory.");
+        device.Setup(c => c.CreateTexture2D(4, 4, TextureFormat.RGBA16Float)).Throws(reason);
+
+        Exception? failure = Assert.Catch(() => WithAllocationDevice(device.Object, () =>
+        {
+            using var renderer = new Renderer(4, 4, RenderIntent.Delivery);
+            return 0;
+        }));
+        RenderTargetAllocationException? allocation = ExceptionHelpers.Find<RenderTargetAllocationException>(failure!);
+        Assert.That(allocation, Is.Not.Null);
+        Assert.Multiple(() =>
+        {
+            Assert.That(allocation!.DeviceSize, Is.EqualTo(new PixelSize(4, 4)));
+            Assert.That(allocation.MaxDimension, Is.Null);
+            Assert.That(allocation.InnerException, Is.SameAs(reason));
+        });
+    }
+
+    // Why a direct Create made nothing travels with the allocation error, so a failure in CI names it (#3285).
+    [TestCase(false)]
+    [TestCase(true)]
+    public void AnAllocationError_CarriesWhyTheTargetWasNotMade(bool wrapDeclined)
+    {
+        Mock<IGraphicsContext> device = MockAttaching(DeviceBudget);
+        var failure = new InvalidOperationException("The device ran out of memory.");
+        if (wrapDeclined)
+        {
+            var texture = new Mock<ITexture2D>();
+            texture.Setup(t => t.CreateSkiaSurface()).Returns((SKSurface)null!);
+            device.Setup(c => c.CreateTexture2D(4, 4, TextureFormat.RGBA16Float)).Returns(texture.Object);
+        }
+        else
+        {
+            device.Setup(c => c.CreateTexture2D(4, 4, TextureFormat.RGBA16Float)).Throws(failure);
+        }
+
+        Exception? reason = WithAllocationDevice(device.Object, () => RenderThread.Dispatcher.Invoke(() =>
+        {
+            using RenderTarget? created = RenderTarget.Create(4, 4);
+            return RenderTargetPool.CreateAllocationFailure(new PixelSize(4, 4)).InnerException;
+        }));
+
+        Assert.That(reason, wrapDeclined ? Has.Message.Contains("Skia made no surface") : Is.SameAs(failure));
+    }
+
+    [Test]
+    public void ADirectCreateOffTheRenderThread_IsStillAllocatedPastTheDevicesLimit()
+    {
+        Assert.That(
+            RenderThread.Dispatcher.CheckAccess(),
+            Is.False,
+            "the case only arises off the render thread");
+        Mock<IGraphicsContext> device = MockAttaching(DeviceBudget);
+
+        RenderTarget? created = WithAllocationDevice(
+            device.Object,
+            () => RenderTarget.Create(DeviceBudget + 1, 1));
+
+        using (created)
+        {
+            Assert.Multiple(() =>
+            {
+                Assert.That(created, Is.Not.Null, "a CPU raster answers to no device's attachment limit");
+                Assert.That(created!.Width, Is.EqualTo(DeviceBudget + 1));
+                AssertNeverAttached(device);
+            });
+        }
+    }
+
+    [Test]
+    public void RootSurfacePreValidation_FollowsTheDeviceRatherThanTheEngineCeiling()
+    {
+        // 4K at 4x is 15360x8640: inside the engine ceiling, past a device that tops out at 8192.
+        var frame = new PixelSize(3840, 2160);
+        Mock<IGraphicsContext> device = MockAttaching(DeviceBudget);
+
+        (bool supersampleFitsCeiling,
+            bool supersampleFitsDevice,
+            bool saveFrameFitsCeiling,
+            bool saveFrameFitsDevice) = WithInstalledDevice(device.Object, () =>
+            RenderThread.Dispatcher.Invoke(() => (
+                ExportSupersampling.FitsBufferLimit(frame, 4, BufferDimensionBudget.EngineCeiling),
+                ExportSupersampling.FitsBufferLimit(frame, 4, PredictedBudget()),
+                SaveFrameScale.FitsBufferLimit(frame, 4f, BufferDimensionBudget.EngineCeiling),
+                SaveFrameScale.FitsBufferLimit(frame, 4f, PredictedBudget()))));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                supersampleFitsCeiling,
+                Is.True,
+                "the fixture must clear the engine ceiling, or the two budgets are indistinguishable");
+            Assert.That(saveFrameFitsCeiling, Is.True);
+            Assert.That(supersampleFitsDevice, Is.False);
+            Assert.That(saveFrameFitsDevice, Is.False);
+        });
+    }
+
+    [Test]
+    public void RootSurfacePreValidation_FollowsTheDeviceFromOffTheRenderDispatcher()
+    {
+        // 4K at 4x is 15360x8640: inside the engine ceiling, past a device that tops out at 8192.
+        var frame = new PixelSize(3840, 2160);
+        Mock<IGraphicsContext> device = MockAttaching(DeviceBudget);
+
+        (int allocationLimit, int predicted, bool supersampleFits, bool saveFrameFits) =
+            WithInstalledDevice(device.Object, () => (
+                BufferDimensionBudget.Resolve(BufferBudgetScope.Allocation).MaxDimension,
+                BufferDimensionBudget.Resolve(BufferBudgetScope.Prediction).MaxDimension,
+                ExportSupersampling.FitsBufferLimit(frame, 4, PredictedBudget()),
+                SaveFrameScale.FitsBufferLimit(frame, 4f, PredictedBudget())));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(Dispatcher.Current, Is.Null, "the fixture must ask from where the dialogs ask");
+            Assert.That(
+                allocationLimit,
+                Is.EqualTo(BufferDimensionBudget.EngineCeiling.MaxDimension),
+                "a buffer allocated here is rastered on the CPU, so the device must still not bound it");
+            Assert.That(
+                predicted,
+                Is.EqualTo(DeviceBudget),
+                "what the render thread will resolve is a different question, and the device answers it");
+            Assert.That(supersampleFits, Is.False);
+            Assert.That(saveFrameFits, Is.False);
+            AssertNeverAttached(device);
+        });
+    }
+
+    [Test]
+    public void APredictedBudget_AnswersWhatTheRenderThreadResolvesForItsOwnAllocation()
+    {
+        Mock<IGraphicsContext> device = MockAttaching(DeviceBudget);
+
+        (int predictedOffIt, int resolvedOnIt) = WithInstalledDevice(device.Object, () => (
+            BufferDimensionBudget.Resolve(BufferBudgetScope.Prediction).MaxDimension,
+            RenderThread.Dispatcher.Invoke(
+                () => BufferDimensionBudget.Resolve(BufferBudgetScope.Allocation).MaxDimension)));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                RenderThread.Dispatcher.CheckAccess(),
+                Is.False,
+                "the prediction must be taken from off the render thread");
+            Assert.That(resolvedOnIt, Is.EqualTo(DeviceBudget));
+            Assert.That(predictedOffIt, Is.EqualTo(resolvedOnIt));
+            AssertNeverAttached(device);
+        });
+    }
+
+    [Test]
+    public void APredictedBudget_BoundsAnUnbuiltDeviceByTheEngineCeiling()
+    {
+        Mock<IGraphicsContext> pastTheCeiling = MockAttaching(BufferDimensionBudget.EngineCeiling.MaxDimension * 2);
+
+        int withoutADevice = WithInstalledDevice(
+            device: null,
+            () => PredictedBudget().MaxDimension);
+        int withARoomierDevice = WithInstalledDevice(
+            pastTheCeiling.Object,
+            () => PredictedBudget().MaxDimension);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                withoutADevice,
+                Is.EqualTo(BufferDimensionBudget.EngineCeiling.MaxDimension),
+                "nothing is built to measure, so the answer is the bound every measurement satisfies");
+            Assert.That(
+                withARoomierDevice,
+                Is.EqualTo(BufferDimensionBudget.EngineCeiling.MaxDimension),
+                "and a device that attaches more is still held to the engine's own ceiling");
+            AssertNeverAttached(pastTheCeiling);
+        });
+    }
+
+    [Test]
+    public void AParticleUnionPastTheDeviceLimit_IsClippedRatherThanLeftForThePoolToRefuse()
+    {
+        int underTheEngineCeiling = WidestParticleAllocation(device: null, ParticleUnionWidth);
+        int onASubCeilingDevice = WidestParticleAllocation(
+            ContextAttaching(DeviceBudget),
+            ParticleUnionWidth);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                underTheEngineCeiling,
+                Is.GreaterThan(DeviceBudget).And.LessThan(BufferDimensionBudget.EngineCeiling.MaxDimension),
+                "the fixture must produce a union the engine ceiling admits and the device cannot attach");
+            Assert.That(
+                onASubCeilingDevice,
+                Is.LessThanOrEqualTo(DeviceBudget),
+                "a union the pool would refuse has to be clipped to its owning target while recording, or "
+                + "the emitter drops out of a preview and fails a delivery render");
+        });
+    }
+
+    [Test]
+    public void ADeviceClampedEffectItem_IsNeverKeyedOnThePlannedDensity()
+    {
+        float plannedDensity = BufferDimensionBudget.EngineCeiling
+            .ClampWorkingScaleToExactFootprint(s_overBudgetDomain, 1f);
+        FilterEffect effect = CreateDeviceClampedCustomEffect();
+        var effectNode = new FilterEffectRenderNode(effect.ToResource(CompositionContext.Default));
+        using var pipeline = ScaleRecordingTestHelper.Pipeline(
+            ScaleRecordingTestHelper.Source(EffectiveScale.At(1), s_overBudgetDomain),
+            effectNode);
+        for (int i = 0; i < RenderNodeCache.StableRequestCount; i++)
+            RenderNodeCacheLifecycle.Create(effectNode).CompleteSuccessfully(advanceWarmup: true);
+
+        RenderCacheDecision[] segmentDecisions = ResolveEffectSegmentDecisions(pipeline);
+        using var renderer = new RenderNodeRenderer(pipeline, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            CacheOptions = RenderCacheOptions.Enabled,
+            OutputScale = 1,
+            MaxWorkingScale = 1,
+            TargetDomain = s_overBudgetDomain,
+            Purpose = RenderRequestPurpose.Frame,
+        }, new RecordingCpuTargetFactory());
+
+        using RenderNodeRasterization first = renderer.Rasterize();
+        using RenderNodeRasterization second = renderer.Rasterize();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(plannedDensity, Is.EqualTo(1f),
+                "the fixture must plan at a density the engine ceiling leaves alone");
+            Assert.That(s_lastPublishedDensity, Is.LessThan(plannedDensity),
+                "the fixture must publish a target the device clamped below the planned density");
+            Assert.That(segmentDecisions, Is.Not.Empty,
+                "the fixture must reach the cache candidate whose key the clamped density would break");
+            Assert.That(
+                segmentDecisions,
+                Has.All.Property(nameof(RenderCacheDecision.Kind))
+                    .EqualTo(RenderCacheResolutionKind.Bypass));
+            Assert.That(first.IsEmpty, Is.False);
+            Assert.That(second.IsEmpty, Is.False);
+            Assert.That(effectNode.Cache.IsCached, Is.False,
+                "pixels that exist only at the clamped density must not be stored under the planned key");
+            Assert.That(
+                second.Bitmap!.GetPixelSpan().SequenceEqual(first.Bitmap!.GetPixelSpan()),
+                Is.True,
+                "the repeated frame must recompute the segment rather than reuse a mismatched entry");
+        });
+    }
+
+    /// <summary>
+    /// Every cache decision covering a filter-effect segment that materializes through the effect-item path.
+    /// </summary>
+    private static RenderCacheDecision[] ResolveEffectSegmentDecisions(RenderNode node)
+    {
+        using var request = new RenderRequest(new RenderRequestOptions(
+            RenderIntent.Preview,
+            RenderRequestPurpose.Frame,
+            targetDomain: s_overBudgetDomain,
+            outputScale: 1,
+            maxWorkingScale: 1,
+            cachePolicy: RenderCacheOptions.Enabled));
+        RecordedRenderGraph graph = new RenderRequestRecorder(request).Record(node);
+        var compiler = new RenderRequestCompiler(
+            renderCacheContext: new RenderCacheResolutionContext(
+                RenderCacheFormatIdentity.LinearPremultipliedRgba16Float,
+                new RenderCacheDeviceContextIdentity("device", "context")));
+        using CompiledRenderRequest compiled = compiler.Compile(request, graph);
+        Dictionary<RenderFragmentId, RenderFragmentReference> references = graph.Fragments.ToDictionary(
+            static fragment => fragment.Id!.Value,
+            static fragment => fragment);
+        return [.. compiled.CacheResolution.Decisions.Where(decision =>
+            references.TryGetValue(decision.Candidate.FragmentId, out RenderFragmentReference? reference)
+            && reference.Kind == RenderFragmentKind.FilterEffectSegment
+            && !FilterEffectSegmentDirectReplaySupport.CanMaterialize(reference))];
+    }
+    private static RenderRequest CreateOverBudgetRequest(RenderIntent intent)
+        => new(new RenderRequestOptions(
+            intent,
+            RenderRequestPurpose.Frame,
+            targetDomain: s_overBudgetDomain,
+            requestedRegion: s_overBudgetDomain,
+            outputScale: 1,
+            maxWorkingScale: 1,
+            cachePolicy: RenderCacheOptions.Disabled));
+
+    private static CompiledRenderRequest CompileOverBudgetRequest(RenderRequest request, RenderNode node)
+        => new RenderRequestCompiler().Compile(request, new RenderRequestRecorder(request).Record(node));
+
+    /// <summary>
+    /// The widest buffer a particle emitter asks for when one particle sits <paramref name="unionWidth"/>
+    /// logical pixels away, with <paramref name="device"/> installed as the shared context.
+    /// </summary>
+    /// <remarks>The pool refuses this allocation on a real device, so the clip decision is read from the request;
+    /// the strict device fails any query beyond its limit and whether it renders 3D.</remarks>
+    private static int WidestParticleAllocation(IGraphicsContext? device, float unionWidth)
+    {
+        var emitter = new ParticleEmitter
+        {
+            Seed = { Value = 7 },
+            EmissionRate = { Value = 4 },
+            Lifetime = { Value = 1.2f },
+            MaxParticles = { Value = 8 },
+            Speed = { Value = 0 },
+            SpeedRandom = { Value = 0 },
+            Gravity = { Value = 0 },
+            Spread = { Value = 0 },
+            ParticleSize = { Value = 40 },
+            ParticleColor = { Value = Colors.OrangeRed },
+            // An effect that may read its input anywhere needs the whole union, which a frame alone would only
+            // draw the visible part of.
+            FilterEffect =
+            {
+                Value = new SKSLScriptEffect
+                {
+                    Script =
+                    {
+                        Value = "uniform shader src;\nhalf4 main(float2 c) { return src.eval(c + float2(1.0, 0.0)); }",
+                    },
+                },
+            },
+        };
+        using ParticleEmitter.Resource resource = emitter.ToResource(
+            new CompositionContext(MediaTime.FromSeconds(1)));
+
+        // The simulator owns the buffer the render node reads, so poking it here is how a fixture reaches a
+        // single distant particle the emitter's own properties can only produce for all of them.
+        Span<Particle> particles = MemoryMarshal.AsMemory(resource.GetAliveParticles()).Span;
+        Assert.That(particles.Length, Is.GreaterThan(1),
+            "the fixture must emit several particles so one can be singled out");
+        particles[0].X = unionWidth;
+
+        using var root = new DrawableRenderNode(resource);
+        using (var recording = new GraphicsContext2D(root, s_particleFrame, outputScale: 1))
+            resource.Render(recording);
+
+        var factory = new RecordingCpuTargetFactory();
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = new Rect(default, s_particleFrame),
+            OutputScale = 1,
+            MaxWorkingScale = 1,
+            CacheOptions = RenderCacheOptions.Disabled,
+            Purpose = RenderRequestPurpose.Frame,
+        }, factory);
+        using var destination = new CpuRenderTarget(
+            new PixelSize((int)s_particleFrame.Width, (int)s_particleFrame.Height));
+        using var canvas = new ImmediateCanvas(destination, RenderIntent.Preview, logicalSize: s_particleFrame);
+
+        WithInstalledDevice<object?>(device, () =>
+        {
+            renderer.Render(canvas);
+            return null;
+        });
+
+        Assert.That(factory.Requests, Is.Not.Empty, "the fixture must reach the particle layer allocation");
+        return factory.Requests.Max(static size => size.Width);
+    }
+
+    /// <summary>The budget the export and save-frame dialogs pre-validate against.</summary>
+    private static BufferDimensionBudget PredictedBudget()
+        => BufferDimensionBudget.Resolve(BufferBudgetScope.Prediction);
+
+    private static IGraphicsContext ContextAttaching(int maxAttachmentDimension)
+        => MockAttaching(maxAttachmentDimension).Object;
+
+    private static Mock<IGraphicsContext> MockAttaching(int maxAttachmentDimension)
+    {
+        var context = new Mock<IGraphicsContext>(MockBehavior.Strict);
+        context.SetupGet(c => c.MaxAttachmentDimension).Returns(maxAttachmentDimension);
+        // Every production backend renders 3D; the renderer reads this, and the 3D extent limits beside it,
+        // when it settles each request. The cube limit is a real device's, so it constrains nothing here.
+        context.SetupGet(c => c.Supports3DRendering).Returns(true);
+        context.SetupGet(c => c.MaxCubeFaceDimension).Returns(8192);
+        return context;
+    }
+
+    /// <summary>Runs <paramref name="body"/> with <paramref name="device"/> installed as the shared context.</summary>
+    /// <remarks>A caller that cannot build a device reads the installed one; standing in for it forces a
+    /// sub-ceiling device on any GPU.</remarks>
+    private static T WithInstalledDevice<T>(IGraphicsContext? device, Func<T> body)
+    {
+        InstalledGraphics previous = GraphicsContextFactory.ExchangeInstalledGraphics(
+            new InstalledGraphics(device, null, null, FailedToInitialize: false));
+        try
+        {
+            return body();
+        }
+        finally
+        {
+            GraphicsContextFactory.ExchangeInstalledGraphics(previous);
+        }
+    }
+
+    /// <summary>Runs <paramref name="body"/> with <paramref name="device"/> as the context an allocation builds.</summary>
+    private static T WithAllocationDevice<T>(IGraphicsContext device, Func<T> body)
+    {
+        Func<IGraphicsContext?> previous = RenderTarget.ExchangeAllocationContext(() => device);
+        try
+        {
+            return body();
+        }
+        finally
+        {
+            RenderTarget.ExchangeAllocationContext(previous);
+        }
+    }
+
+    private static void AssertNeverAttached(Mock<IGraphicsContext> device)
+        => device.Verify(
+            c => c.CreateTexture2D(It.IsAny<int>(), It.IsAny<int>(), It.IsAny<TextureFormat>()),
+            Times.Never,
+            "an attachment the device cannot make must never reach the allocator");
+
+    private sealed class OverBudgetSourceNode : RenderNode
+    {
+        public int ExecuteCalls { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            context.Publish(context.OpaqueSource(OpaqueRenderDescription.Create<Action<OpaqueRenderSession>>(
+                session =>
+                {
+                    ExecuteCalls++;
+                    using OpaqueRenderOutput output = session.CreateOutput(s_overBudgetDomain);
+                    output.Canvas.Use(canvas => canvas.Clear(Color.FromArgb(255, 100, 149, 237)));
+                    session.Publish(output);
+                },
+                static (session, execute) => execute(session),
+                OpaqueRenderBoundsContract.Source(s_overBudgetDomain),
+                RenderHitTestContract.OutputBounds,
+                RenderValueCardinality.Single,
+                RenderScaleContract.MaterializeAtWorkingScale)));
+        }
+    }
+
+    private sealed class DecliningTargetFactory : IRenderTargetFactory
+    {
+        public int Calls { get; private set; }
+
+        public RenderTarget? Create(RenderTargetAllocationDescriptor allocation)
+        {
+            Calls++;
+            return null;
+        }
+    }
+
+    private sealed class RecordingCpuTargetFactory : IRenderTargetFactory
+    {
+        public List<PixelSize> Requests { get; } = [];
+
+        public RenderTarget Create(RenderTargetAllocationDescriptor allocation)
+        {
+            Requests.Add(allocation.DeviceSize);
+            return new CpuRenderTarget(allocation.DeviceSize);
+        }
+    }
+
+    /// <summary>
+    /// An effect item that publishes at the density a device attaching <see cref="DeviceBudget"/> would have
+    /// allocated, which is what <c>CustomFilterEffectContext.CreateTarget</c> hands back on such a device.
+    /// </summary>
+    private static FilterEffect CreateDeviceClampedCustomEffect()
+        => new EffectItemSuffixCallbackFilterEffect(static (context, _) => context.CustomEffect(
+            0,
+            static (_, execution) => execution.ForEach((_, source) =>
+            {
+                float density = BufferDimensionBudget.Named(DeviceBudget).ClampWorkingScale(
+                    new Rect(default, source.Bounds.Size), execution.WorkingScale);
+                (int width, int height) = CustomFilterEffectContext.DeviceBufferSize(
+                    source.Bounds,
+                    density);
+                using RenderTarget backing = new CpuRenderTarget(new PixelSize(width, height));
+                var replacement = new EffectTarget(
+                    backing,
+                    source.Bounds,
+                    EffectiveScale.At(density));
+                using (ImmediateCanvas canvas = execution.Open(replacement))
+                {
+                    canvas.Clear();
+                    source.Draw(canvas);
+                }
+
+                s_lastPublishedDensity = density;
+                return replacement;
+            }),
+            static (_, bounds) => bounds));
+}
