@@ -448,3 +448,454 @@ public sealed class ProjectIdleUnloaderTests
         Func<ProjectService.ProjectCloseContext, CancellationToken, Task>? veto = null;
         try
         {
+            (ProjectSession background, _, _) = await LoadBackgroundAndForegroundAsync("veto");
+            veto = (context, _) => ReferenceEquals(context.Session, background)
+                ? throw new ProjectCloseAbortedException("Vetoed.")
+                : Task.CompletedTask;
+            TestShell.Project.ClosingPreparing += veto;
+            SessionActivityTracker activity = Activity(background);
+            long idleSince = activity.LastIdleSince;
+            using var unloader = CreateUnloader(new EditorConfig());
+
+            await SweepAsync(unloader, Due(idleSince, s_timeout));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(Registry.Sessions, Does.Contain(background));
+                Assert.That(TestShell.Editor.HasInactiveTabs(background.Project), Is.True);
+                Assert.That(activity.LastIdleSince, Is.GreaterThan(idleSince));
+            });
+        }
+        finally
+        {
+            if (veto is not null)
+                TestShell.Project.ClosingPreparing -= veto;
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Work_that_starts_after_the_check_keeps_the_project_loaded()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            (ProjectSession background, _, _) = await LoadBackgroundAndForegroundAsync(
+                "late-work", edit: MediaTime.FromSeconds(43));
+            SessionActivityTracker activity = Activity(background);
+            using var unloader = CreateUnloader(new EditorConfig());
+
+            // The unload is saving the edits when an agent starts on the project.
+            unloader.Sweep(Due(activity.LastIdleSince, s_timeout));
+            using (activity.Begin(SessionActivityKind.AgentThread))
+            {
+                await unloader.WhenUnloadsCompleteAsync();
+                HeadlessTestHelpers.Settle();
+
+                Assert.That(Registry.Sessions, Does.Contain(background));
+                Assert.That(TestShell.Editor.HasInactiveTabs(background.Project), Is.True);
+            }
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Work_that_starts_while_the_close_runs_keeps_the_project_loaded()
+    {
+        await TestReset.ResetShellAsync();
+        Func<ProjectService.ProjectCloseContext, CancellationToken, Task>? startWork = null;
+        IDisposable? work = null;
+        try
+        {
+            (ProjectSession background, _, _) = await LoadBackgroundAndForegroundAsync("work-during-close");
+            SessionActivityTracker activity = Activity(background);
+            var editor = (EditViewModel)TestShell.Editor.WorkspaceFor(background).TabItems.Single().Context.Value;
+            startWork = (context, _) =>
+            {
+                if (ReferenceEquals(context.Session, background))
+                    work ??= activity.Begin(SessionActivityKind.ToolWork);
+                return Task.CompletedTask;
+            };
+            TestShell.Project.ClosingPreparing += startWork;
+            using var unloader = CreateUnloader(new EditorConfig());
+
+            await SweepAsync(unloader, Due(activity.LastIdleSince, s_timeout));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(work, Is.Not.Null, "The close ran its handlers.");
+                Assert.That(Registry.Sessions, Does.Contain(background));
+                Assert.That(background.Project.HierarchicalParent, Is.SameAs(BeutlApplication.Current));
+                Assert.That(TestShell.Editor.HasInactiveTabs(background.Project), Is.True);
+                Assert.That(editor.IsDisposingOrDisposed, Is.False);
+            });
+        }
+        finally
+        {
+            if (startWork is not null)
+                TestShell.Project.ClosingPreparing -= startWork;
+            work?.Dispose();
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    // The unload gives up before the close retires the project's version control, so the project it leaves loaded is
+    // still tracked and its version control still works.
+    [AvaloniaTest]
+    public async Task An_unload_aborted_by_work_started_during_the_close_keeps_version_control()
+    {
+        Func<ProjectService.ProjectCloseContext, CancellationToken, Task>? startWork = null;
+        IDisposable? work = null;
+        await using RealGitScope git = await RealGitScope.StartAsync(autoCommitOnClose: false);
+        try
+        {
+            Project tracked = await git.CreateProjectAsync("idle-unload-version-control", "idle-unload-version-control");
+            string trackedFile = tracked.Uri!.LocalPath;
+            string foreground = await CreateClosedProjectAsync("version-control-foreground");
+            await TestShell.Project.OpenProject(foreground);
+            HeadlessTestHelpers.Settle();
+            ProjectSession background = Registry.Find(trackedFile)!;
+            Assert.That(background, Is.Not.Null.And.Not.SameAs(Registry.ActiveSession.Value));
+            await HeadlessTestHelpers.WaitUntilAsync(
+                () => TestShell.Project.CurrentTransition is null && Registry.Sessions.All(s => !Activity(s).HasActiveLeases),
+                message: "The loaded projects did not settle.");
+            var coordinator = (VersionControlCoordinator)TestShell.Editor.WorkspaceFor(background).VersionControl!;
+            Assert.That(coordinator.IsTracked.Value, Is.True);
+
+            SessionActivityTracker activity = Activity(background);
+            startWork = (context, _) =>
+            {
+                if (ReferenceEquals(context.Session, background))
+                    work ??= activity.Begin(SessionActivityKind.ToolWork);
+                return Task.CompletedTask;
+            };
+            TestShell.Project.ClosingPreparing += startWork;
+            using var unloader = CreateUnloader(new EditorConfig());
+
+            await SweepAsync(unloader, Due(activity.LastIdleSince, s_timeout));
+            work?.Dispose();
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(work, Is.Not.Null, "The close ran its handlers.");
+                Assert.That(Registry.Sessions, Does.Contain(background));
+                Assert.That(coordinator.TrackedProject, Is.SameAs(background.Project));
+                Assert.That(coordinator.IsTracked.Value, Is.True, "The aborted close kept version control.");
+                Assert.That(coordinator.CurrentService, Is.Not.Null);
+            });
+            IReadOnlyList<CommitInfo> history = await coordinator.CurrentService!.GetHistoryAsync(0, 10, CancellationToken.None);
+            Assert.That(history, Is.Not.Empty, "The repository still answers.");
+        }
+        finally
+        {
+            if (startWork is not null)
+                TestShell.Project.ClosingPreparing -= startWork;
+            work?.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_foreground_project_switch_interrupts_an_idle_unload_before_finalizing()
+    {
+        await TestReset.ResetShellAsync();
+        (ProjectSession background, _, _) = await LoadBackgroundAndForegroundAsync("yield-switch");
+        string thirdFile = await CreateClosedProjectAsync("yield-switch-third");
+        SessionActivityTracker activity = Activity(background);
+
+        var unloadEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var neverRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool handlerCancelled = false;
+        Func<ProjectService.ProjectCloseContext, CancellationToken, Task> holdUnload = async (context, ct) =>
+        {
+            if (ReferenceEquals(context.Session, background))
+            {
+                unloadEntered.TrySetResult();
+                try
+                {
+                    await neverRelease.Task.WaitAsync(ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    handlerCancelled = true;
+                    throw;
+                }
+            }
+        };
+
+        TestShell.Project.ClosingPreparing += holdUnload;
+        using var unloader = CreateUnloader(new EditorConfig());
+        try
+        {
+            unloader.Sweep(Due(activity.LastIdleSince, s_timeout));
+            await unloadEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            // Opening another project must interrupt the background idle unload rather than waiting on it.
+            await TestShell.Project.OpenProject(thirdFile).WaitAsync(TimeSpan.FromSeconds(10));
+            await unloader.WhenUnloadsCompleteAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(handlerCancelled, Is.True, "The foreground switch should cancel the yielding idle unload.");
+                Assert.That(TestShell.Project.CurrentProject.Value?.Uri?.LocalPath, Is.EqualTo(thirdFile));
+                Assert.That(Registry.Sessions, Does.Contain(background), "The yielded background project remains loaded.");
+            });
+        }
+        finally
+        {
+            neverRelease.TrySetResult();
+            TestShell.Project.ClosingPreparing -= holdUnload;
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    // An unload never asks the user anything: when the project cannot be saved for its close snapshot, the unload
+    // gives up and keeps the project loaded and tracked, and the failure is shown once; a retry that fails for another
+    // reason is shown again (#4845).
+    [AvaloniaTest]
+    public async Task An_unload_whose_close_snapshot_cannot_be_saved_keeps_the_project_without_prompting()
+    {
+        await using RealGitScope git = await RealGitScope.StartAsync(autoCommitOnClose: true);
+        Project tracked = await git.CreateProjectAsync("idle-unload-snapshot", "idle-unload-snapshot");
+        string trackedFile = tracked.Uri!.LocalPath;
+        string foreground = await CreateClosedProjectAsync("snapshot-foreground");
+        await TestShell.Project.OpenProject(foreground);
+        HeadlessTestHelpers.Settle();
+        ProjectSession background = Registry.Find(trackedFile)!;
+        Assert.That(background, Is.Not.Null.And.Not.SameAs(Registry.ActiveSession.Value));
+        await HeadlessTestHelpers.WaitUntilAsync(
+            () => TestShell.Project.CurrentTransition is null && Registry.Sessions.All(s => !Activity(s).HasActiveLeases),
+            message: "The loaded projects did not settle.");
+        var coordinator = (VersionControlCoordinator)TestShell.Editor.WorkspaceFor(background).VersionControl!;
+        Assert.That(coordinator.IsTracked.Value, Is.True);
+        int prompts = 0;
+        coordinator.ConfirmCloseWithoutSnapshotAsync = (_, _) =>
+        {
+            prompts++;
+            return Task.FromResult(true);
+        };
+
+        SessionActivityTracker activity = Activity(background);
+        using var notifications = new NotificationCapture(TestShell.Notifications);
+        using var unloader = CreateUnloader(new EditorConfig());
+        int attempts = 0;
+        string reason = "Injected close-snapshot save failure.";
+        using (StorageWriteTransaction.InjectFaultsForTesting((step, path) =>
+               {
+                   if (step == StorageWriteStep.Replace && path == trackedFile)
+                   {
+                       Interlocked.Increment(ref attempts);
+                       throw new IOException(reason);
+                   }
+               }))
+        {
+            await SweepAsync(unloader, Due(activity.LastIdleSince, s_timeout));
+            Assert.That((prompts, attempts, notifications.All.Count), Is.EqualTo((0, 1, 1)),
+                "The unload asks nothing and shows the failure.");
+
+            await SweepAsync(unloader, Due(activity.LastIdleSince, TimeSpan.FromDays(1)));
+            Assert.That((prompts, attempts, notifications.All.Count), Is.EqualTo((0, 1, 1)),
+                "Nothing changed, so the unload is not tried again.");
+
+            activity.Begin(SessionActivityKind.Output).Dispose();
+            await SweepAsync(unloader, Due(activity.LastIdleSince, s_timeout));
+            Assert.That((prompts, attempts, notifications.All.Count), Is.EqualTo((0, 2, 1)),
+                "Work ran, so the unload is tried again, and the same failure is not shown again.");
+
+            reason = "Another injected close-snapshot save failure.";
+            activity.Begin(SessionActivityKind.Output).Dispose();
+            await SweepAsync(unloader, Due(activity.LastIdleSince, s_timeout));
+            Assert.That((prompts, attempts, notifications.All.Count), Is.EqualTo((0, 3, 2)), "A new reason is shown.");
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(Registry.Sessions, Does.Contain(background));
+            Assert.That(TestShell.Editor.HasInactiveTabs(background.Project), Is.True);
+            Assert.That(coordinator.TrackedProject, Is.SameAs(background.Project));
+            Assert.That(coordinator.IsTracked.Value, Is.True, "The aborted close kept version control.");
+            Assert.That(coordinator.CurrentService, Is.Not.Null);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task A_project_activated_while_it_is_saved_for_the_unload_stays_loaded()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            (ProjectSession background, _, string file) = await LoadBackgroundAndForegroundAsync(
+                "activated", edit: MediaTime.FromSeconds(44));
+            using var unloader = CreateUnloader(new EditorConfig());
+
+            unloader.Sweep(Due(Activity(background).LastIdleSince, s_timeout));
+            ProjectSession? activated = await TestShell.Project.EnsureSessionAsync(file);
+            await unloader.WhenUnloadsCompleteAsync();
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(activated, Is.SameAs(background));
+                Assert.That(Registry.ActiveSession.Value, Is.SameAs(background));
+                Assert.That(Registry.Sessions, Does.Contain(background));
+            });
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_second_sweep_does_not_start_a_second_unload()
+    {
+        await TestReset.ResetShellAsync();
+        Func<ProjectService.ProjectCloseContext, CancellationToken, Task>? count = null;
+        try
+        {
+            (ProjectSession background, _, _) = await LoadBackgroundAndForegroundAsync(
+                "twice", edit: MediaTime.FromSeconds(45));
+            int closes = 0;
+            count = (context, _) =>
+            {
+                if (ReferenceEquals(context.Session, background))
+                    closes++;
+                return Task.CompletedTask;
+            };
+            TestShell.Project.ClosingPreparing += count;
+            using var unloader = CreateUnloader(new EditorConfig());
+            long due = Due(Activity(background).LastIdleSince, s_timeout);
+
+            unloader.Sweep(due);
+            unloader.Sweep(due);
+            await unloader.WhenUnloadsCompleteAsync();
+            HeadlessTestHelpers.Settle();
+
+            Assert.That(closes, Is.EqualTo(1));
+            Assert.That(Registry.Sessions, Does.Not.Contain(background));
+        }
+        finally
+        {
+            if (count is not null)
+                TestShell.Project.ClosingPreparing -= count;
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_disposed_unloader_unloads_nothing()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            (ProjectSession background, _, _) = await LoadBackgroundAndForegroundAsync("disposed");
+            var unloader = new ProjectIdleUnloader(
+                TestShell.Project, TestShell.Editor, new EditorConfig(), sweepInterval: TimeSpan.FromMilliseconds(1));
+            unloader.Dispose();
+
+            await SweepAsync(unloader, Due(Activity(background).LastIdleSince, TimeSpan.FromDays(1)));
+
+            Assert.That(Registry.Sessions, Does.Contain(background));
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    // Shutdown suspends unloading while it closes every project, and a refused close lets it go on.
+    [AvaloniaTest]
+    public async Task A_suspended_unloader_unloads_nothing_until_it_is_resumed()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            (ProjectSession background, ProjectSession foreground, _) = await LoadBackgroundAndForegroundAsync("suspended");
+            using var unloader = CreateUnloader(new EditorConfig());
+            long due = Due(Activity(background).LastIdleSince, s_timeout);
+            IDisposable suspension = unloader.Suspend();
+
+            await SweepAsync(unloader, due);
+            Assert.That(Registry.Sessions, Does.Contain(background));
+
+            suspension.Dispose();
+            suspension.Dispose();
+            await SweepAsync(unloader, due);
+            Assert.That(Registry.Sessions, Is.EqualTo(new[] { foreground }));
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    private static ProjectIdleUnloader CreateUnloader(EditorConfig config)
+        => new(TestShell.Project, TestShell.Editor, config);
+
+    private static SessionActivityTracker Activity(ProjectSession session)
+        => TestShell.Editor.WorkspaceFor(session).Activity;
+
+    private static async Task SweepAsync(ProjectIdleUnloader unloader, long nowTicks)
+    {
+        unloader.Sweep(nowTicks);
+        await unloader.WhenUnloadsCompleteAsync();
+        HeadlessTestHelpers.Settle();
+    }
+
+    // The first timestamp at which a session idle since idleSince has been idle for span.
+    private static long Due(long idleSince, TimeSpan span)
+    {
+        TimeProvider time = TimeProvider.System;
+        long due = idleSince + (long)((decimal)span.Ticks * time.TimestampFrequency / TimeSpan.TicksPerSecond);
+        while (time.GetElapsedTime(idleSince, due) < span)
+            due++;
+        while (time.GetElapsedTime(idleSince, due - 1) >= span)
+            due--;
+        return due;
+    }
+
+    // Loads a project in the background, with its scene edited to the duration edit when one is given, and makes
+    // another project the active one. Returns both sessions and the file of the background one.
+    private static async Task<(ProjectSession Background, ProjectSession Foreground, string File)> LoadBackgroundAndForegroundAsync(
+        string name, MediaTime? edit = null)
+    {
+        string background = await CreateClosedProjectAsync($"{name}-background");
+        string foreground = await CreateClosedProjectAsync($"{name}-foreground");
+        await TestShell.Project.OpenProject(background);
+        HeadlessTestHelpers.Settle();
+        ProjectSession backgroundSession = Registry.ActiveSession.Value!;
+        if (edit is { } duration)
+        {
+            var editor = (EditViewModel)TestShell.Editor.SelectedTabItem.Value!.Context.Value;
+            editor.Scene.Duration.Value = duration;
+            editor.HistoryManager.Commit();
+            Assert.That(editor.HasUnsavedSceneChanges, Is.True);
+        }
+
+        await TestShell.Project.OpenProject(foreground);
+        HeadlessTestHelpers.Settle();
+        ProjectSession foregroundSession = Registry.ActiveSession.Value!;
+        Assert.That(Registry.Sessions, Is.EqualTo(new[] { backgroundSession, foregroundSession }));
+        // The version control of the project just activated starts in the background; no sweep runs during it.
+        await HeadlessTestHelpers.WaitUntilAsync(
+            () => TestShell.Project.CurrentTransition is null && Registry.Sessions.All(s => !Activity(s).HasActiveLeases),
+            message: "The loaded projects did not settle.");
+        return (backgroundSession, foregroundSession, background);
+    }
+
+    // Writes a project to disk and leaves no session loaded for it.
+    private static async Task<string> CreateClosedProjectAsync(string name)
+    {
+        Project project = (await TestShell.Project.CreateProject(
+            320, 180, new Rational(30), 44100, name, TestShell.NewWorkspace($"idle-unload-{name}")))!;
+        HeadlessTestHelpers.Settle();
+        string file = project.Uri!.LocalPath;
+        Assert.That(await TestShell.Project.TryCloseProjectAsync(project, ProjectService.ProjectCloseIntent.SaveChanges), Is.True);
+        HeadlessTestHelpers.Settle();
+        return file;
+    }
+}

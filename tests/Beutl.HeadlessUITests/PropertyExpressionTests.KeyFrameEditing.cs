@@ -274,3 +274,280 @@ public partial class PropertyExpressionTests
         var menus = new List<PropertyEditorMenu>();
         var rows = new StackPanel { Spacing = 8, Margin = new Thickness(16) };
         try
+        {
+            foreach (var state in states)
+            {
+                var scope = new KeyFrameEditScope(0, state.OnKey ? 2 : 1);
+                scopes.Add(scope);
+                if (!state.Expression) scope.Shape.Width.Expression = null;
+                if (!state.Animation) scope.Shape.Width.SetKeyFrameAnimation(null);
+                var menu = new PropertyEditorMenu { DataContext = scope.WidthModel };
+                menus.Add(menu);
+                rows.Children.Add(new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Children = { menu, new TextBlock { Text = $"Keys: {state.Animation}, expression: {state.Expression}, on key: {state.OnKey}", VerticalAlignment = VerticalAlignment.Center } }
+                });
+            }
+            using var host = new ControlHost(new Window
+            {
+                Content = rows,
+                Width = 460,
+                Height = 240,
+                RequestedThemeVariant = light ? ThemeVariant.Light : ThemeVariant.Dark
+            });
+            for (int i = 0; i < states.Length; i++)
+            {
+                var state = states[i];
+                AssertMenuIcon(menus[i], state.Animation, state.Expression, state.OnKey);
+            }
+            HeadlessCapture.SaveIfRequested(host.Window, nameof(PropertyExpressionTests), $"animation-expression-icons-{light}");
+
+            scopes[0].Time.Value = MediaTime.FromSeconds(2);
+            AssertMenuIcon(menus[0], animation: true, expression: true, onKey: true);
+            scopes[0].Shape.Width.Expression = null;
+            AssertMenuIcon(menus[0], animation: true, expression: false, onKey: true);
+        }
+        finally
+        {
+            foreach (var scope in scopes) scope.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public void A_combined_editor_in_a_group_uses_the_same_animation_and_expression_badge()
+    {
+        using var scope = new KeyFrameEditScope(0, 1);
+        var contexts = new List<IPropertyEditorContext>();
+        PropertyEditorResolver.CreateContexts(PropertyAdapterFactory.CreateAdapters(scope.Shape),
+            [PropertyEditorExtension.Instance], PropertyEditorSurface.Panel, contexts.Add);
+        using var combined = contexts.OfType<SizeRow>().First();
+        foreach (IPropertyEditorContext context in contexts)
+            if (!ReferenceEquals(context, combined)) context.Dispose();
+        combined.Accept(scope.Services);
+        Assert.That(combined.SetExpression("new Size(Time * 10, Time * 20)", out string? error), Is.True, error);
+        Assert.Multiple(() =>
+        {
+            Assert.That(scope.Shape.Width.GetKeyFrameAnimation(), Is.SameAs(scope.WidthAnimation));
+            Assert.That(scope.Shape.Height.GetKeyFrameAnimation(), Is.SameAs(scope.HeightAnimation));
+        });
+        using var group = new PropertyEditorGroupContext([combined], "Size", isFirst: true);
+        using var host = new ControlHost(new PropertyEditorGroup { DataContext = group }, width: 500, height: 120);
+        PropertyEditorMenu menu = host.Window.GetVisualDescendants().OfType<PropertyEditorMenu>().Single(x => x.IsEffectivelyVisible);
+        AssertMenuIcon(menu, animation: true, expression: true, onKey: false);
+        var editor = host.Window.GetVisualDescendants().OfType<Vector2Editor<float>>().Single();
+        Assert.That((editor.FirstValue, editor.SecondValue), Is.EqualTo((10f, 20f)));
+        TextBox[] boxes = editor.GetVisualDescendants().OfType<TextBox>().ToArray();
+        Assert.That((boxes[0].Text, boxes[1].Text), Is.EqualTo(("10", "20")));
+        boxes[0].Focus();
+        HeadlessTestHelpers.Render();
+        Assert.That((boxes[0].Text, boxes[1].Text), Is.EqualTo(("300", "20")),
+            "Focusing a combined box shows what the keyframes make before the expression.");
+        boxes[1].Focus();
+        HeadlessTestHelpers.Render();
+        Assert.That((boxes[0].Text, boxes[1].Text), Is.EqualTo(("10", "200")));
+        scope.Time.Value = MediaTime.FromSeconds(2);
+        AssertMenuIcon(menu, animation: true, expression: true, onKey: true);
+        HeadlessCapture.SaveIfRequested(host.Window, nameof(PropertyExpressionTests), "combined-animation-expression");
+    }
+
+    [AvaloniaTest]
+    public void Editing_an_expression_from_the_menu_keeps_the_existing_animation()
+    {
+        using var scope = new KeyFrameEditScope(0, 1);
+        scope.Shape.Height.Expression = null;
+        scope.History.Commit();
+        int before = scope.History.UndoCount;
+
+        var menu = new PropertyEditorMenu { DataContext = scope.HeightModel, VerticalAlignment = VerticalAlignment.Top };
+        using var host = new ControlHost(menu, width: 640, height: 480);
+        try
+        {
+            menu.EnsureMenuInitialized();
+            Button button = menu.GetVisualDescendants().OfType<Button>().First();
+            var contextMenu = (FAMenuFlyout)button.ContextFlyout!;
+            contextMenu.Items.OfType<FAMenuFlyoutItem>().Single(item => item.Name == "editExpressionItem")
+                .RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+            HeadlessTestHelpers.Render();
+
+            var popup = ExpressionEditors(host.Window).Single();
+            var presenter = (ExpressionEditorFlyoutPresenter)popup.Child!;
+            presenter.GetVisualDescendants().OfType<TextBox>().Single(text => text.Name == "ExpressionTextBox")
+                .Text = "Value + 25";
+            presenter.GetVisualDescendants().OfType<Button>().Single(accept => accept.Name == "AcceptButton")
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            HeadlessTestHelpers.Render();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(popup.IsOpen, Is.False);
+                Assert.That(scope.Shape.Height.HasExpression, Is.True);
+                Assert.That(scope.Shape.Height.Expression!.ExpressionString, Is.EqualTo("Value + 25"));
+                Assert.That(scope.Shape.Height.GetKeyFrameAnimation(), Is.SameAs(scope.HeightAnimation));
+                Assert.That(scope.HeightAnimation.KeyFrames, Has.Count.EqualTo(3));
+                Assert.That(scope.HeightEditor.Value, Is.EqualTo(225f));
+                Assert.That(scope.History.UndoCount, Is.EqualTo(before + 1));
+            });
+
+            AssertMenuIcon(menu, animation: true, expression: true, onKey: false);
+
+            scope.History.Undo();
+            HeadlessTestHelpers.Render();
+            Assert.Multiple(() =>
+            {
+                Assert.That(scope.Shape.Height.HasExpression, Is.False);
+                Assert.That(scope.Shape.Height.GetKeyFrameAnimation(), Is.SameAs(scope.HeightAnimation));
+                Assert.That(scope.HeightAnimation.KeyFrames, Has.Count.EqualTo(3));
+                Assert.That(scope.HeightEditor.Value, Is.EqualTo(200f));
+            });
+        }
+        finally
+        {
+            foreach (var popup in host.Window.OpenedPopups.ToArray())
+                popup.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Clicking_the_diamond_with_animation_and_expression_inserts_and_removes_keyframes()
+    {
+        using var scope = new KeyFrameEditScope(0, 1);
+        var menu = new PropertyEditorMenu { DataContext = scope.WidthModel, VerticalAlignment = VerticalAlignment.Top };
+        using var host = new ControlHost(menu, width: 640, height: 480);
+        try
+        {
+            Button button = menu.GetVisualDescendants().OfType<Button>().First();
+            AssertMenuIcon(menu, animation: true, expression: true, onKey: false);
+            Assert.That(scope.WidthAnimation.KeyFrames, Has.Count.EqualTo(3));
+
+            // Off a keyframe: clicking the diamond inserts a keyframe instead of opening the expression popup.
+            HeadlessTestHelpers.Click(button);
+            Assert.Multiple(() =>
+            {
+                Assert.That(ExpressionEditors(host.Window), Is.Empty);
+                Assert.That(scope.WidthAnimation.KeyFrames, Has.Count.EqualTo(4));
+                Assert.That(scope.WidthAnimation.KeyFrames.Select(k => k.KeyTime.Value), Does.Contain(MediaTime.FromSeconds(1)));
+                Assert.That(scope.Shape.Width.HasExpression, Is.True);
+                Assert.That(scope.Shape.Width.Expression!.ExpressionString, Is.EqualTo("Value + 50"));
+            });
+            AssertMenuIcon(menu, animation: true, expression: true, onKey: true);
+
+            // On a keyframe: clicking the filled diamond removes that keyframe instead of opening the expression popup.
+            HeadlessTestHelpers.Click(button);
+            Assert.Multiple(() =>
+            {
+                Assert.That(ExpressionEditors(host.Window), Is.Empty);
+                Assert.That(scope.WidthAnimation.KeyFrames, Has.Count.EqualTo(3));
+                Assert.That(scope.WidthAnimation.KeyFrames.Select(k => k.KeyTime.Value), Does.Not.Contain(MediaTime.FromSeconds(1)));
+                Assert.That(scope.Shape.Width.HasExpression, Is.True);
+                Assert.That(scope.Shape.Width.Expression!.ExpressionString, Is.EqualTo("Value + 50"));
+            });
+            AssertMenuIcon(menu, animation: true, expression: true, onKey: false);
+        }
+        finally
+        {
+            foreach (var popup in host.Window.OpenedPopups.ToArray())
+                popup.Close();
+        }
+    }
+
+    private static void AssertMenuIcon(PropertyEditorMenu menu, bool animation, bool expression, bool onKey)
+    {
+        FluentIcon icon = menu.GetVisualDescendants().OfType<FluentIcon>().Single(x => x.Name == "symbolIcon");
+        FluentIcon badge = menu.GetVisualDescendants().OfType<FluentIcon>().Single(x => x.Name == "expressionBadge");
+        Button button = menu.GetVisualDescendants().OfType<Button>().First();
+        Assert.Multiple(() =>
+        {
+            Assert.That(icon.Icon, Is.EqualTo(animation ? Icon.Diamond : expression ? Icon.MathFormula : Icon.MoreVertical));
+            Assert.That(icon.IconVariant, Is.EqualTo(onKey ? IconVariant.Filled : IconVariant.Regular));
+            Assert.That(badge.IsVisible, Is.EqualTo(animation && expression));
+            Assert.That(badge.Icon, Is.EqualTo(Icon.MathFormula));
+            Assert.That(button.Bounds.Size, Is.EqualTo(new Avalonia.Size(24, 24)));
+            string? tip = ToolTip.GetTip(menu) as string;
+            if (animation) Assert.That(tip, Does.Contain(MessageStrings.AnimationIsEnabled));
+            if (expression) Assert.That(tip, Does.Contain(MessageStrings.ExpressionIsSet));
+            if (animation || expression)
+            {
+                Assert.That(menu.TryFindResource(animation ? "SystemFillColorCaution" : "SystemFillColorSuccess", menu.ActualThemeVariant, out object? fill), Is.True);
+                Assert.That(((Avalonia.Media.ISolidColorBrush)icon.Foreground!).Color, Is.EqualTo(fill));
+            }
+            if (animation && expression)
+            {
+                Assert.That(menu.TryFindResource("SystemFillColorSuccess", menu.ActualThemeVariant, out object? fill), Is.True);
+                Assert.That(((Avalonia.Media.ISolidColorBrush)badge.Foreground!).Color, Is.EqualTo(fill));
+                Assert.That(badge.IsHitTestVisible, Is.False);
+            }
+        });
+    }
+
+    private sealed class KeyFrameEditScope : IDisposable
+    {
+        private readonly PropertyEditorTestHost.HistoryScope _history;
+
+        public KeyFrameEditScope(double start, double localTime, string expression = "Value + 50")
+        {
+            ((IModifiableHierarchical)new ComponentTestRoot()).AddChild(Shape);
+            Shape.IsTimeAnchor.Value = true;
+            Shape.TimeRange.Value = new TimeRange(MediaTime.FromSeconds(start), MediaTime.FromSeconds(10));
+            Shape.Width.Value = 200;
+            Shape.Height.Value = 100;
+            WidthAnimation = CreateAnimation(200, 400, 600);
+            HeightAnimation = CreateAnimation(100, 300, 500);
+            Shape.Width.SetKeyFrameAnimation(WidthAnimation);
+            Shape.Height.SetKeyFrameAnimation(HeightAnimation);
+            Shape.Width.Expression = new StringExpression<float>(expression);
+            Time = new ReactivePropertySlim<MediaTime>(MediaTime.FromSeconds(start + localTime));
+            var clock = new Mock<IEditorClock>();
+            clock.SetupGet(x => x.CurrentTime).Returns(Time);
+            _history = new PropertyEditorTestHost.HistoryScope(Shape);
+            Services = new PropertyEditorTestHost.ServiceVisitor((typeof(HistoryManager), History), (typeof(IEditorClock), clock.Object));
+            (var widthModel, Control widthControl) = PropertyEditorTestHost.CreateControl(PropertyAdapterFactory.CreateAdapter(Shape.Width, Shape));
+            (var heightModel, Control heightControl) = PropertyEditorTestHost.CreateControl(PropertyAdapterFactory.CreateAdapter(Shape.Height, Shape));
+            WidthModel = (NumberEditorViewModel<float>)widthModel;
+            HeightModel = (NumberEditorViewModel<float>)heightModel;
+            WidthEditor = (NumberSliderEditor<float>)widthControl;
+            HeightEditor = (NumberSliderEditor<float>)heightControl;
+            WidthModel.Accept(Services);
+            HeightModel.Accept(Services);
+        }
+
+        public RectShape Shape { get; } = new();
+        public KeyFrameAnimation<float> WidthAnimation { get; }
+        public KeyFrameAnimation<float> HeightAnimation { get; }
+        public ReactivePropertySlim<MediaTime> Time { get; }
+        public PropertyEditorTestHost.ServiceVisitor Services { get; }
+        public NumberEditorViewModel<float> WidthModel { get; }
+        public NumberEditorViewModel<float> HeightModel { get; }
+        public NumberSliderEditor<float> WidthEditor { get; }
+        public NumberSliderEditor<float> HeightEditor { get; }
+        public HistoryManager History => _history.History;
+
+        private static KeyFrameAnimation<float> CreateAnimation(params float[] values)
+        {
+            var animation = new KeyFrameAnimation<float>();
+            for (int i = 0; i < values.Length; i++)
+                animation.KeyFrames.Add(new KeyFrame<float>
+                {
+                    KeyTime = { Value = MediaTime.FromSeconds(i * 2) },
+                    Value = { Value = values[i] },
+                    Easing = { Value = new LinearEasing() }
+                });
+            return animation;
+        }
+
+        public ControlHost Show()
+            => new(new Border
+            {
+                Focusable = true,
+                Child = new StackPanel { Children = { WidthEditor, HeightEditor } }
+            }, width: 500, height: 100);
+
+        public void Dispose()
+        {
+            WidthModel.Dispose();
+            HeightModel.Dispose();
+            Time.Dispose();
+            _history.Dispose();
+        }
+    }
+}

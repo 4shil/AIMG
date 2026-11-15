@@ -710,3 +710,715 @@ public class ProjectSessionActivationTests
     }
 
     [AvaloniaTest]
+    public async Task Closing_a_session_a_running_switch_deactivates_does_not_cancel_another_open()
+    {
+        await TestReset.ResetShellAsync();
+        var deactivating = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ProjectSession? closing = null;
+        Func<ProjectService.ProjectCloseContext, CancellationToken, Task> hold = (context, _) =>
+        {
+            if (context.Kind != ProjectService.ProjectCloseKind.Deactivate || !ReferenceEquals(context.Session, closing))
+                return Task.CompletedTask;
+            deactivating.TrySetResult();
+            return release.Task;
+        };
+        try
+        {
+            string a = await CreateClosedProjectAsync("switch-closed");
+            string b = await CreateClosedProjectAsync("switch-target");
+            string c = await CreateClosedProjectAsync("switch-later");
+            await TestShell.Project.OpenProject(a);
+            closing = Registry.ActiveSession.Value!;
+            TestShell.Project.ClosingPreparing += hold;
+
+            Task switching = TestShell.Project.OpenProject(b);
+            await deactivating.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // Both requested while A is still the active session, which the running switch is deactivating.
+            Task<ProjectSession?> later = TestShell.Project.EnsureSessionAsync(c);
+            Task<bool> close = TestShell.Project.TryCloseProjectAsync(
+                closing.Project, ProjectService.ProjectCloseIntent.DiscardChanges);
+            release.TrySetResult();
+            await switching.WaitAsync(TimeSpan.FromSeconds(10));
+            bool closed = await close.WaitAsync(TimeSpan.FromSeconds(10));
+            ProjectSession? laterSession = await later.WaitAsync(TimeSpan.FromSeconds(10));
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(closed, Is.True);
+                Assert.That(Registry.Sessions, Does.Not.Contain(closing));
+                Assert.That(laterSession, Is.Not.Null, "Closing a session that was becoming inactive canceled the open.");
+                Assert.That(Registry.ActiveSession.Value, Is.SameAs(laterSession));
+            });
+        }
+        finally
+        {
+            release.TrySetResult();
+            TestShell.Project.ClosingPreparing -= hold;
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    // A project requested after the close began keeps its open request when the close takes the transition; the
+    // close supersedes only the requests made before it.
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task A_newer_open_survives_a_close_transition(bool closeByProject)
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            string current = await CreateClosedProjectAsync("close-current");
+            string newer = await CreateClosedProjectAsync("close-newer");
+            await TestShell.Project.OpenProject(current);
+            HeadlessTestHelpers.Settle();
+            ProjectSession closing = Registry.ActiveSession.Value!;
+            Assert.That(closing.FilePath, Is.EqualTo(current));
+
+            (Task holding, TaskCompletionSource release) = await HoldTransitionAsync();
+            Task<bool>? closingByProject = null;
+            try
+            {
+                Task close;
+                if (closeByProject)
+                {
+                    closingByProject = TestShell.Project.TryCloseProjectAsync(
+                        closing.Project, ProjectService.ProjectCloseIntent.DiscardChanges);
+                    close = closingByProject;
+                }
+                else
+                {
+                    close = TestShell.Project.CloseProjectAsync();
+                }
+
+                Task<ProjectSession?> open = TestShell.Project.EnsureSessionAsync(newer);
+                release.TrySetResult();
+                await holding.WaitAsync(TimeSpan.FromSeconds(10));
+                await close.WaitAsync(TimeSpan.FromSeconds(15));
+                ProjectSession? opened = await open.WaitAsync(TimeSpan.FromSeconds(15));
+                HeadlessTestHelpers.Settle();
+
+                Assert.Multiple(() =>
+                {
+                    Assert.That(closingByProject is null || closingByProject.Result, Is.True);
+                    Assert.That(opened, Is.Not.Null);
+                    Assert.That(Registry.Sessions, Does.Not.Contain(closing));
+                    Assert.That(Registry.ActiveSession.Value, Is.SameAs(opened));
+                });
+            }
+            finally
+            {
+                release.TrySetResult();
+            }
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_project_loaded_in_the_background_shows_its_notices_when_it_first_becomes_active()
+    {
+        await TestReset.ResetShellAsync();
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? holdFile = null;
+        Func<string, Task> hold = file =>
+        {
+            if (file != holdFile) return Task.CompletedTask;
+            held.TrySetResult();
+            return release.Task;
+        };
+        try
+        {
+            (string legacy, _) = LegacyNodeTreeNoticeTests.WriteLegacyProject();
+            string current = await CreateClosedProjectAsync("notice-current");
+            string newer = await CreateClosedProjectAsync("notice-newer");
+            using var notifications = new NotificationCapture(TestShell.Notifications);
+            int Notices() => notifications.All.Count(n => n.Title == Beutl.Language.MessageStrings.UnmigratedNodeTreeTitle);
+            await TestShell.Project.OpenProject(current);
+            holdFile = current;
+            TestShell.Project.Opening += hold;
+            Task running = TestShell.Project.OpenProject(current);
+            await held.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Task<ProjectSession?> background = TestShell.Project.EnsureSessionAsync(legacy);
+            Task<ProjectSession?> foreground = TestShell.Project.EnsureSessionAsync(newer);
+            release.TrySetResult();
+            await running.WaitAsync(TimeSpan.FromSeconds(10));
+            ProjectSession legacySession = (await background.WaitAsync(TimeSpan.FromSeconds(10)))!;
+            await foreground.WaitAsync(TimeSpan.FromSeconds(10));
+            HeadlessTestHelpers.Settle();
+            Assert.That(Registry.ActiveSession.Value, Is.Not.SameAs(legacySession));
+            Assert.That(Notices(), Is.Zero, "The project is not shown yet.");
+
+            await TestShell.Project.EnsureSessionAsync(legacy);
+            HeadlessTestHelpers.Settle();
+            Assert.That(Notices(), Is.EqualTo(1));
+
+            await TestShell.Project.EnsureSessionAsync(newer);
+            await TestShell.Project.EnsureSessionAsync(legacy);
+            HeadlessTestHelpers.Settle();
+            Assert.That(Notices(), Is.EqualTo(1), "A session shows its notices once.");
+        }
+        finally
+        {
+            release.TrySetResult();
+            TestShell.Project.Opening -= hold;
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_project_loaded_in_the_background_becomes_active_when_the_newer_request_fails()
+    {
+        await TestReset.ResetShellAsync();
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? holdFile = null;
+        Func<string, Task> hold = file =>
+        {
+            if (file != holdFile) return Task.CompletedTask;
+            held.TrySetResult();
+            return release.Task;
+        };
+        try
+        {
+            string current = await CreateClosedProjectAsync("deferred-current");
+            string older = await CreateClosedProjectAsync("deferred-older");
+            string newer = Path.Combine(TestShell.NewWorkspace("deferred-broken"), "broken.bep");
+            File.WriteAllText(newer, "{ invalid json");
+            await TestShell.Project.OpenProject(current);
+            holdFile = current;
+            TestShell.Project.Opening += hold;
+            Task running = TestShell.Project.OpenProject(current);
+            await held.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Task<ProjectSession?> olderOpen = TestShell.Project.EnsureSessionAsync(older);
+            Task<ProjectSession?> newerOpen = TestShell.Project.EnsureSessionAsync(newer);
+            release.TrySetResult();
+            await running.WaitAsync(TimeSpan.FromSeconds(10));
+            ProjectSession? olderSession = await olderOpen.WaitAsync(TimeSpan.FromSeconds(10));
+            ProjectSession? newerSession = await newerOpen.WaitAsync(TimeSpan.FromSeconds(10));
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(newerSession, Is.Null);
+                Assert.That(olderSession, Is.Not.Null);
+                Assert.That(Registry.ActiveSession.Value, Is.SameAs(olderSession),
+                    "The project requested before the one that failed becomes active.");
+            });
+        }
+        finally
+        {
+            release.TrySetResult();
+            TestShell.Project.Opening -= hold;
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task An_inactive_close_aborted_after_its_handlers_keeps_the_tabs_and_unsaved_edits()
+    {
+        await TestReset.ResetShellAsync();
+        using var cancellation = new CancellationTokenSource();
+        Func<ProjectService.ProjectCloseContext, CancellationToken, Task> cancelAfterHandlers = (_, _) =>
+        {
+            cancellation.Cancel();
+            return Task.CompletedTask;
+        };
+        try
+        {
+            string first = await CreateClosedProjectAsync("abort-background");
+            string second = await CreateClosedProjectAsync("abort-foreground");
+            await TestShell.Project.OpenProject(first);
+            HeadlessTestHelpers.Settle();
+            ProjectSession background = Registry.ActiveSession.Value!;
+            var editor = (EditViewModel)TestShell.Editor.SelectedTabItem.Value!.Context.Value;
+            Scene scene = background.Project.Items.OfType<Scene>().Single();
+            scene.Duration.Value = MediaTime.FromSeconds(37);
+            editor.HistoryManager.Commit();
+            await TestShell.Project.OpenProject(second);
+            HeadlessTestHelpers.Settle();
+            TestShell.Project.Closing += cancelAfterHandlers;
+
+            Exception? failure = null;
+            try
+            {
+                await TestShell.Project.TryCloseProjectAsync(
+                    background.Project, ProjectService.ProjectCloseIntent.DiscardChanges, cancellation.Token);
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+
+            HeadlessTestHelpers.Settle();
+            Assert.That(failure, Is.InstanceOf<OperationCanceledException>());
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(Registry.Sessions, Does.Contain(background));
+                Assert.That(TestShell.Editor.HasInactiveTabs(background.Project), Is.True);
+                Assert.That(editor.IsDisposingOrDisposed, Is.False);
+                Assert.That(editor.HasUnsavedSceneChanges, Is.True);
+                Assert.That(editor.HistoryManager.CanUndo, Is.True);
+            });
+        }
+        finally
+        {
+            TestShell.Project.Closing -= cancelAfterHandlers;
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_failed_save_vetoes_closing_an_inactive_session_and_keeps_its_tabs()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            string first = await CreateClosedProjectAsync("veto-background");
+            string second = await CreateClosedProjectAsync("veto-foreground");
+            await TestShell.Project.OpenProject(first);
+            HeadlessTestHelpers.Settle();
+            ProjectSession background = Registry.ActiveSession.Value!;
+            var editor = (EditViewModel)TestShell.Editor.SelectedTabItem.Value!.Context.Value;
+            background.Project.Items.OfType<Scene>().Single().Duration.Value = MediaTime.FromSeconds(19);
+            editor.HistoryManager.Commit();
+            await TestShell.Project.OpenProject(second);
+            HeadlessTestHelpers.Settle();
+
+            bool closed;
+            using var notifications = new NotificationCapture(TestShell.Notifications);
+            using (StorageWriteTransaction.InjectFaultsForTesting((_, _) => throw new IOException("Injected save failure.")))
+            {
+                closed = await TestShell.Project.TryCloseProjectAsync(
+                    background.Project, ProjectService.ProjectCloseIntent.SaveChanges);
+            }
+
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(closed, Is.False);
+                Assert.That(Registry.Sessions, Does.Contain(background));
+                Assert.That(TestShell.Editor.HasInactiveTabs(background.Project), Is.True);
+                Assert.That(editor.IsDisposingOrDisposed, Is.False);
+                Assert.That(editor.HasUnsavedSceneChanges, Is.True);
+                // The project is in the background, so the notice names it (#4920).
+                Assert.That(notifications.All.Where(n => n.Type == NotificationType.Error).Select(n => n.Title),
+                    Is.EqualTo(new[] { Path.GetFileNameWithoutExtension(first) }));
+            });
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    // A close the user asked for asks, naming the project, whether to go on without the edits a failed save kept (#4920).
+    [AvaloniaTest]
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task A_failed_save_asks_whether_to_close_a_background_project_without_saving(bool accept)
+    {
+        await TestReset.ResetShellAsync();
+        var asked = new List<string>();
+        using IDisposable answer = AnswerCloseWithoutSaving(accept, asked);
+        try
+        {
+            (ProjectSession background, EditViewModel editor) = await OpenEditedProjectAsync("unsaved-background");
+            await TestShell.Project.OpenProject(await CreateClosedProjectAsync("unsaved-foreground"));
+            HeadlessTestHelpers.Settle();
+
+            bool closed;
+            using (StorageWriteTransaction.InjectFaultsForTesting((_, _) => throw new IOException("Injected save failure.")))
+            {
+                closed = await TestShell.Project.TryCloseProjectAsync(
+                    background.Project, ProjectService.ProjectCloseIntent.SaveChanges);
+            }
+
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(asked, Is.EqualTo(new[] { background.FilePath }));
+                Assert.That(closed, Is.EqualTo(accept));
+                Assert.That(Registry.Sessions.Contains(background), Is.EqualTo(!accept));
+                Assert.That(editor.IsDisposingOrDisposed, Is.EqualTo(accept));
+            });
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    // Quitting closes every project the same way, the one on screen last.
+    [AvaloniaTest]
+    public async Task A_quit_can_close_the_projects_that_cannot_be_saved_without_saving_them()
+    {
+        await TestReset.ResetShellAsync();
+        var asked = new List<string>();
+        using IDisposable answer = AnswerCloseWithoutSaving(true, asked);
+        try
+        {
+            (ProjectSession background, _) = await OpenEditedProjectAsync("quit-background");
+            (ProjectSession foreground, _) = await OpenEditedProjectAsync("quit-foreground");
+
+            using (StorageWriteTransaction.InjectFaultsForTesting((_, _) => throw new IOException("Injected save failure.")))
+            {
+                await TestShell.Project.CloseAllProjectsAsync();
+            }
+
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(asked, Is.EqualTo(new[] { background.FilePath, foreground.FilePath }));
+                Assert.That(Registry.Sessions, Is.Empty);
+            });
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    // An idle unload is no close the user asked for: it asks nothing and keeps the edits.
+    [AvaloniaTest]
+    public async Task An_automatic_close_never_asks_to_close_without_saving()
+    {
+        await TestReset.ResetShellAsync();
+        var asked = new List<string>();
+        using IDisposable answer = AnswerCloseWithoutSaving(true, asked);
+        try
+        {
+            (ProjectSession background, EditViewModel editor) = await OpenEditedProjectAsync("automatic-background");
+            await TestShell.Project.OpenProject(await CreateClosedProjectAsync("automatic-foreground"));
+            HeadlessTestHelpers.Settle();
+
+            bool closed;
+            using (StorageWriteTransaction.InjectFaultsForTesting((_, _) => throw new IOException("Injected save failure.")))
+            {
+                closed = await TestShell.Project.TryCloseUnattendedAsync(
+                    background.Project, new ProjectService.UnattendedClose(_ => false));
+            }
+
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(asked, Is.Empty);
+                Assert.That(closed, Is.False);
+                Assert.That(Registry.Sessions, Does.Contain(background));
+                Assert.That(editor.HasUnsavedSceneChanges, Is.True);
+            });
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_deactivation_vetoed_after_the_tabs_were_put_aside_puts_them_back()
+    {
+        await TestReset.ResetShellAsync();
+        // Runs after the editor host, which subscribed first and has put the tabs aside by now.
+        Func<ProjectService.ProjectCloseContext, CancellationToken, Task> veto = (context, _) =>
+            context.Kind == ProjectService.ProjectCloseKind.Deactivate
+                ? throw new ProjectCloseAbortedException("Vetoed.")
+                : Task.CompletedTask;
+        try
+        {
+            string first = await CreateClosedProjectAsync("late-veto");
+            string second = await CreateClosedProjectAsync("late-veto-target");
+            await TestShell.Project.OpenProject(first);
+            HeadlessTestHelpers.Settle();
+            ProjectSession active = Registry.ActiveSession.Value!;
+            EditorTabItem[] tabs = [.. TestShell.Editor.TabItems];
+            EditorTabItem selected = TestShell.Editor.SelectedTabItem.Value!;
+            TestShell.Project.Closing += veto;
+
+            await TestShell.Project.OpenProject(second);
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(Registry.ActiveSession.Value, Is.SameAs(active));
+                Assert.That(Registry.Sessions, Is.EqualTo(new[] { active }));
+                Assert.That(TestShell.Editor.TabItems, Is.EqualTo(tabs));
+                Assert.That(TestShell.Editor.SelectedTabItem.Value, Is.SameAs(selected));
+                Assert.That(TestShell.Editor.HasInactiveTabs(active.Project), Is.False);
+            });
+        }
+        finally
+        {
+            TestShell.Project.Closing -= veto;
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Returning_to_a_project_closes_the_tab_of_a_scene_removed_while_it_was_inactive()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            string first = await CreateClosedProjectAsync("removed-scene", extraScene: true);
+            string second = await CreateClosedProjectAsync("removed-scene-other");
+            await TestShell.Project.OpenProject(first);
+            HeadlessTestHelpers.Settle();
+            Project project = TestShell.Project.CurrentProject.Value!;
+            Scene kept = project.Items.OfType<Scene>().First(s => Path.GetFileName(s.Uri!.LocalPath) != "extra.scene");
+            Scene removed = project.Items.OfType<Scene>().Single(s => Path.GetFileName(s.Uri!.LocalPath) == "extra.scene");
+            TestShell.Editor.ActivateTabItem(kept);
+            TestShell.Editor.ActivateTabItem(removed);
+            HeadlessTestHelpers.Settle();
+            Assert.That(TestShell.Editor.TryGetTabItem(removed, out EditorTabItem? removedTab), Is.True);
+            var removedEditor = (EditViewModel)removedTab!.Context.Value;
+            await TestShell.Project.OpenProject(second);
+            HeadlessTestHelpers.Settle();
+            project.Items.Remove(removed);
+
+            await TestShell.Project.OpenProject(first);
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(TestShell.Editor.TabItems.Select(t => t.Context.Value.Object), Is.EqualTo(new[] { kept }));
+                Assert.That(removedEditor.IsDisposingOrDisposed, Is.True);
+                // The selected scene is gone, so the project shows the scene it has.
+                Assert.That(TestShell.Editor.SelectedTabItem.Value?.Context.Value?.Object, Is.SameAs(kept));
+            });
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    // An editor's notice outlives a switch, so its action brings its own project back instead of opening a second
+    // editor for the scene among the active project's tabs (#4888).
+    [AvaloniaTest]
+    public async Task A_notice_of_a_project_in_the_background_shows_its_scene_in_that_project()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            string first = await CreateClosedProjectAsync("notice-owner");
+            string second = await CreateClosedProjectAsync("notice-other");
+            using var notifications = new NotificationCapture(TestShell.Notifications);
+            await TestShell.Project.OpenProject(first);
+            HeadlessTestHelpers.Settle();
+            ProjectSession owner = Registry.ActiveSession.Value!;
+            EditorTabItem tab = TestShell.Editor.SelectedTabItem.Value!;
+            var editor = (EditViewModel)tab.Context.Value;
+            Scene scene = editor.Scene;
+            string missing = Path.Combine(TestShell.NewWorkspace("notice-media"), "missing.png");
+            using (editor.HistoryManager.SuppressRecording())
+            {
+                var element = new Element { Length = { Value = MediaTime.FromSeconds(3) } };
+                element.Objects.Add(new SourceImage { Source = { Value = ImageSource.Open(missing) } });
+                scene.Children.Add(element);
+            }
+
+            editor.NotifyMissingMedia();
+            await editor.WaitForMissingMediaAsync();
+            Notification warning = notifications.All.Single(n => n.Title == Beutl.Language.MissingMediaStrings.Title);
+            await TestShell.Project.OpenProject(second);
+            HeadlessTestHelpers.Settle();
+            ProjectSession other = Registry.ActiveSession.Value!;
+
+            warning.Actions![0].Callback();
+            await HeadlessTestHelpers.WaitUntilAsync(() => editor.FindToolTab<MissingMediaViewModel>() is not null,
+                message: "The repair tool did not open.");
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(Registry.ActiveSession.Value, Is.SameAs(owner));
+                Assert.That(TestShell.Editor.SelectedTabItem.Value, Is.SameAs(tab));
+                Assert.That(TestShell.Editor.TabItems.Count(item => ReferenceEquals(item.Context.Value?.Object, scene)), Is.EqualTo(1));
+                Assert.That(TestShell.Editor.TryGetInactiveTabs(other.Project, out EditorService.InactiveTabSet? aside), Is.True);
+                Assert.That((aside?.Items ?? []).Select(item => item.Context.Value?.Object), Has.None.SameAs(scene));
+            });
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    // A late continuation of an editor put aside, such as the repair tool's scan, cannot open its scene among the tabs
+    // of the active project (#4888).
+    [AvaloniaTest]
+    public async Task A_scene_of_a_project_in_the_background_does_not_open_among_the_active_tabs()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            string first = await CreateClosedProjectAsync("aside-scene");
+            string second = await CreateClosedProjectAsync("aside-active");
+            await TestShell.Project.OpenProject(first);
+            HeadlessTestHelpers.Settle();
+            Scene scene = TestShell.Project.CurrentProject.Value!.Items.OfType<Scene>().Single();
+            await TestShell.Project.OpenProject(second);
+            HeadlessTestHelpers.Settle();
+            EditorTabItem[] tabs = [.. TestShell.Editor.TabItems];
+            EditorTabItem? selected = TestShell.Editor.SelectedTabItem.Value;
+
+            TestShell.Editor.ActivateTabItem(scene);
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(TestShell.Editor.TabItems, Is.EqualTo(tabs));
+                Assert.That(TestShell.Editor.SelectedTabItem.Value, Is.SameAs(selected));
+            });
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    // Added to the active project, the scene would be a second model of its file, and the last save would win.
+    [AvaloniaTest]
+    public async Task Opening_the_file_of_a_scene_in_the_background_shows_it_in_its_own_project()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            string first = await CreateClosedProjectAsync("open-file-owner");
+            string second = await CreateClosedProjectAsync("open-file-other");
+            await TestShell.Project.OpenProject(first);
+            HeadlessTestHelpers.Settle();
+            ProjectSession owner = Registry.ActiveSession.Value!;
+            EditorTabItem tab = TestShell.Editor.SelectedTabItem.Value!;
+            var editor = (EditViewModel)tab.Context.Value;
+            Scene scene = editor.Scene;
+            scene.Duration.Value = MediaTime.FromSeconds(73);
+            editor.HistoryManager.Commit();
+            await TestShell.Project.OpenProject(second);
+            HeadlessTestHelpers.Settle();
+            Project other = TestShell.Project.CurrentProject.Value!;
+            ProjectItem[] otherItems = [.. other.Items];
+            string otherFile = File.ReadAllText(second);
+
+            TestShell.MainViewModel.MenuBar.OpenFileCore(scene.Uri!.LocalPath);
+            HeadlessTestHelpers.Settle();
+            Assert.That(other.Items, Is.EqualTo(otherItems), "Nothing was added to the project shown before.");
+            await HeadlessTestHelpers.WaitUntilAsync(
+                () => TestShell.Project.CurrentTransition is null
+                      && ReferenceEquals(TestShell.Editor.SelectedTabItem.Value, tab),
+                message: "The scene was not shown in its own project.");
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(Registry.ActiveSession.Value, Is.SameAs(owner));
+                Assert.That(tab.Context.Value, Is.SameAs(editor), "The editor that holds the unsaved edit is shown.");
+                Assert.That(editor.Scene.Duration.Value, Is.EqualTo(MediaTime.FromSeconds(73)));
+                Assert.That(TestShell.Editor.TabItems.Count(item => ReferenceEquals(item.Context.Value?.Object, scene)),
+                    Is.EqualTo(1));
+                Assert.That(File.ReadAllText(second), Is.EqualTo(otherFile));
+            });
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    // Keeps the window's transition busy until the returned source is set, so requests made meanwhile queue behind it.
+    private static async Task<(Task Holding, TaskCompletionSource Release)> HoldTransitionAsync()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task holding = TestShell.Project.RunExclusiveOfTransitionsAsync(async () =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+        });
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        return (holding, release);
+    }
+
+    // Answers the editor's question whether to close a project without saving, and records which project it named.
+    private static IDisposable AnswerCloseWithoutSaving(bool accept, List<string> asked)
+    {
+        EditorHostViewModel host = TestShell.MainViewModel.EditorHost;
+        Func<string, CancellationToken, Task<bool>> previous = host.ConfirmCloseWithoutSavingAsync;
+        host.ConfirmCloseWithoutSavingAsync = (project, _) =>
+        {
+            asked.Add(project);
+            return Task.FromResult(accept);
+        };
+        return System.Reactive.Disposables.Disposable.Create(() => host.ConfirmCloseWithoutSavingAsync = previous);
+    }
+
+    // Opens a project written to disk and gives its scene an edit that is not saved yet.
+    private static async Task<(ProjectSession Session, EditViewModel Editor)> OpenEditedProjectAsync(string name)
+    {
+        await TestShell.Project.OpenProject(await CreateClosedProjectAsync(name));
+        HeadlessTestHelpers.Settle();
+        ProjectSession session = Registry.ActiveSession.Value!;
+        var editor = (EditViewModel)TestShell.Editor.SelectedTabItem.Value!.Context.Value;
+        session.Project.Items.OfType<Scene>().Single().Duration.Value = MediaTime.FromSeconds(19);
+        editor.HistoryManager.Commit();
+        return (session, editor);
+    }
+
+    // Writes a project to disk and leaves no session loaded for it.
+    // A project that was opened is in the recent files as well as the recent projects. Picked from the recent files, it
+    // opens as a project; read as a scene, it failed with an error and opened nothing.
+    [AvaloniaTest]
+    public async Task A_project_picked_from_the_recent_files_opens_as_a_project()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            string file = await CreateClosedProjectAsync("recent-file");
+            Assert.That(TestShell.Configuration.ViewConfig.RecentFiles, Does.Contain(file));
+            Assert.That(TestShell.Project.CurrentProject.Value, Is.Null);
+
+            await TestShell.MainViewModel.MenuBar.OpenRecentFileCoreAsync(file);
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(TestShell.Project.CurrentProject.Value?.Uri?.LocalPath, Is.EqualTo(file));
+                Assert.That(Registry.ActiveSession.Value?.Project, Is.SameAs(TestShell.Project.CurrentProject.Value));
+                Assert.That(TestShell.Configuration.ViewConfig.RecentProjects[0], Is.EqualTo(file));
+            });
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    private static async Task<string> CreateClosedProjectAsync(string name, bool extraScene = false)
+    {
+        Project project = (await TestShell.Project.CreateProject(
+            320, 180, new Rational(30), 44100, name, TestShell.NewWorkspace($"session-activation-{name}")))!;
+        if (extraScene)
+        {
+            Scene scene = project.Items.OfType<Scene>().Single();
+            var extra = new Scene(320, 180, "extra")
+            {
+                Uri = new Uri(Path.Combine(Path.GetDirectoryName(scene.Uri!.LocalPath)!, "extra.scene")),
+            };
+            CoreSerializer.StoreToUri(extra, extra.Uri);
+            project.Items.Add(extra);
+            CoreSerializer.StoreToUri(project, project.Uri!);
+        }
+
+        HeadlessTestHelpers.Settle();
+        string file = project.Uri!.LocalPath;
+        Assert.That(await TestShell.Project.TryCloseProjectAsync(project, ProjectService.ProjectCloseIntent.SaveChanges), Is.True);
+        HeadlessTestHelpers.Settle();
+        return file;
+    }
+}

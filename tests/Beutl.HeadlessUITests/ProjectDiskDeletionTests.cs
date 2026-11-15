@@ -519,3 +519,524 @@ public class ProjectDiskDeletionTests
     }
 
     [AvaloniaTest]
+    public async Task A_slow_recent_file_does_not_hold_the_gate_or_the_workspace()
+    {
+        await TestReset.ResetShellAsync();
+        (string projectFile, string sceneFile) = await CreateClosedProjectAsync("slow-recent", NewWorkspace("slow-recent"));
+        var checkStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCheck = new ManualResetEventSlim();
+        var deletion = new ProjectDiskDeletion(TestShell.Project, TestShell.Editor)
+        {
+            ConfirmAsync = _ => Task.FromResult(FAContentDialogResult.Primary),
+            // Stands in for a recent file on a disconnected network share.
+            RecentFileExists = path =>
+            {
+                checkStarted.TrySetResult();
+                releaseCheck.Wait(TimeSpan.FromSeconds(30));
+                return File.Exists(path);
+            },
+        };
+        Task deleting = deletion.DeleteAsync(projectFile);
+        try
+        {
+            await checkStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            bool workspaceFree;
+            using (IDisposable? output = TestShell.Editor.ActiveWorkspace.Value.TryBeginOutputOperation())
+            {
+                workspaceFree = output is not null;
+            }
+
+            Task change = TestShell.Project.RunExclusiveOfTransitionsAsync(() => Task.CompletedTask);
+            bool gateFree = await Task.WhenAny(change, Task.Delay(TimeSpan.FromSeconds(5))) == change;
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(Directory.Exists(Path.GetDirectoryName(projectFile)), Is.False);
+                Assert.That(workspaceFree, Is.True, "The workspace must be free while recent files are checked.");
+                Assert.That(gateFree, Is.True, "The transition gate must be free while recent files are checked.");
+            });
+        }
+        finally
+        {
+            releaseCheck.Set();
+            await deleting.WaitAsync(TimeSpan.FromSeconds(30));
+            releaseCheck.Dispose();
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(TestShell.Configuration.ViewConfig.RecentFiles, Does.Not.Contain(projectFile));
+            Assert.That(TestShell.Configuration.ViewConfig.RecentFiles, Does.Not.Contain(sceneFile));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Keeps_a_recent_entry_listed_again_while_the_check_runs()
+    {
+        await TestReset.ResetShellAsync();
+        ViewConfig viewConfig = TestShell.Configuration.ViewConfig;
+        (string projectFile, _) = await CreateClosedProjectAsync("recreated", NewWorkspace("recreated"));
+        var checkStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCheck = new ManualResetEventSlim();
+        var deletion = new ProjectDiskDeletion(TestShell.Project, TestShell.Editor)
+        {
+            ConfirmAsync = _ => Task.FromResult(FAContentDialogResult.Primary),
+            RecentFileExists = path =>
+            {
+                // Answers for the deleted project file before a new one appears at the same path.
+                bool exists = File.Exists(path);
+                if (path == projectFile)
+                {
+                    checkStarted.TrySetResult();
+                    releaseCheck.Wait(TimeSpan.FromSeconds(30));
+                }
+
+                return exists;
+            },
+        };
+        Task deleting = deletion.DeleteAsync(projectFile);
+        try
+        {
+            await checkStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            // A project is created again at the deleted path while the check still runs.
+            CreateFile(projectFile, "{}");
+            viewConfig.UpdateRecentFile(projectFile);
+            viewConfig.UpdateRecentProject(projectFile);
+        }
+        finally
+        {
+            releaseCheck.Set();
+            await deleting.WaitAsync(TimeSpan.FromSeconds(30));
+            releaseCheck.Dispose();
+        }
+
+        try
+        {
+            Assert.Multiple(() =>
+            {
+                Assert.That(viewConfig.RecentProjects, Does.Contain(projectFile));
+                Assert.That(viewConfig.RecentFiles, Does.Contain(projectFile));
+            });
+        }
+        finally
+        {
+            viewConfig.RecentFiles.Remove(projectFile);
+            viewConfig.RecentProjects.Remove(projectFile);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_file_is_not_opened_while_a_deletion_holds_the_workspace()
+    {
+        await TestReset.ResetShellAsync();
+        (_, string sceneFile) = await CreateClosedProjectAsync("reopened-scene", NewWorkspace("open-during-delete"));
+        using var notifications = new NotificationCapture(TestShell.Notifications);
+        // The deletion runs off the UI thread while it holds this reservation, so the start page can
+        // still ask to open a scene from the folder being deleted.
+        IDisposable deletion = TestShell.Editor.ActiveWorkspace.Value.TryBeginWorktreeMutation()!;
+        try
+        {
+            TestShell.MainViewModel.MenuBar.OpenFileCore(sceneFile);
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(TestShell.Editor.TabItems.Select(tab => tab.FilePath.Value), Does.Not.Contain(sceneFile));
+                Assert.That(
+                    notifications.All.Select(notification => notification.Message),
+                    Does.Contain(MessageStrings.ProjectFilesBeingChanged));
+            });
+
+            deletion.Dispose();
+            TestShell.MainViewModel.MenuBar.OpenFileCore(sceneFile);
+            HeadlessTestHelpers.Settle();
+
+            Assert.That(TestShell.Editor.TabItems.Select(tab => tab.FilePath.Value), Does.Contain(sceneFile));
+        }
+        finally
+        {
+            deletion.Dispose();
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_file_open_holds_off_a_worktree_mutation_until_it_is_done()
+    {
+        await TestReset.ResetShellAsync();
+        (_, string sceneFile) = await CreateClosedProjectAsync("read-lease", NewWorkspace("read-lease"));
+        bool? mutationAdmittedDuringOpen = null;
+        // The tab is added from inside the open, after the file was read.
+        void OnTabsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+        {
+            using IDisposable? mutation = TestShell.Editor.ActiveWorkspace.Value.TryBeginWorktreeMutation();
+            mutationAdmittedDuringOpen ??= mutation is not null;
+        }
+
+        var tabs = (INotifyCollectionChanged)TestShell.Editor.TabItems;
+        tabs.CollectionChanged += OnTabsChanged;
+        try
+        {
+            TestShell.MainViewModel.MenuBar.OpenFileCore(sceneFile);
+            HeadlessTestHelpers.Settle();
+        }
+        finally
+        {
+            tabs.CollectionChanged -= OnTabsChanged;
+        }
+
+        try
+        {
+            using IDisposable? afterOpen = TestShell.Editor.ActiveWorkspace.Value.TryBeginWorktreeMutation();
+            Assert.Multiple(() =>
+            {
+                Assert.That(mutationAdmittedDuringOpen, Is.False);
+                Assert.That(afterOpen, Is.Not.Null, "The open must release the workspace when it is done.");
+            });
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_scene_is_not_created_while_a_deletion_holds_the_workspace()
+    {
+        await TestReset.ResetShellAsync();
+        await TestShell.CreateProjectAsync("scene-during-delete-project");
+        string location = NewWorkspace("scene-during-delete");
+        string sceneFile = Path.Combine(location, "created", "created.scene");
+        var dialog = new CreateNewSceneViewModel(TestShell.Project, TestShell.Editor);
+        dialog.Location.Value = location;
+        dialog.Name.Value = "created";
+        await dialog.Checking;
+        using var notifications = new NotificationCapture(TestShell.Notifications);
+        IDisposable deletion = TestShell.Editor.ActiveWorkspace.Value.TryBeginWorktreeMutation()!;
+        bool? mutationAdmittedDuringCreate = null;
+        void OnTabsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+        {
+            using IDisposable? mutation = TestShell.Editor.ActiveWorkspace.Value.TryBeginWorktreeMutation();
+            mutationAdmittedDuringCreate ??= mutation is not null;
+        }
+
+        var tabs = (INotifyCollectionChanged)TestShell.Editor.TabItems;
+        try
+        {
+            await dialog.Create.ExecuteAsync();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(Path.Exists(Path.GetDirectoryName(sceneFile)), Is.False);
+                Assert.That(TestShell.Editor.TabItems.Select(tab => tab.FilePath.Value), Does.Not.Contain(sceneFile));
+                Assert.That(
+                    notifications.All.Select(notification => notification.Message),
+                    Does.Contain(MessageStrings.ProjectFilesBeingChanged));
+            });
+
+            deletion.Dispose();
+            tabs.CollectionChanged += OnTabsChanged;
+            await dialog.Create.ExecuteAsync();
+            tabs.CollectionChanged -= OnTabsChanged;
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(File.Exists(sceneFile), Is.True);
+                Assert.That(TestShell.Editor.TabItems.Select(tab => tab.FilePath.Value), Does.Contain(sceneFile));
+                Assert.That(mutationAdmittedDuringCreate, Is.False, "The creation must hold mutations off.");
+            });
+        }
+        finally
+        {
+            tabs.CollectionChanged -= OnTabsChanged;
+            deletion.Dispose();
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Reports_a_project_file_that_is_already_gone()
+    {
+        using var notifications = new NotificationCapture(TestShell.Notifications);
+        var shown = new List<FAContentDialog>();
+        string missing = Path.Combine(NewWorkspace("missing"), "missing", "missing.bep");
+
+        await CreateDeletion(shown).DeleteAsync(missing);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(shown, Is.Empty);
+            Assert.That(
+                notifications.All.Select(notification => notification.Message),
+                Does.Contain(MessageStrings.FileDoesNotExist));
+        });
+    }
+
+    [Test]
+    public void Keeps_a_renamed_project_folder()
+    {
+        string workspace = NewWorkspace("renamed");
+        string projectFile = CreateFile(Path.Combine(workspace, "Wedding", "Project1.bep"), "{}");
+
+        ProjectDiskDeletionTarget? target = ProjectDiskDeletion.Resolve(projectFile, []);
+
+        Assert.That(target, Is.EqualTo(new ProjectDiskDeletionTarget(projectFile, projectFile, IsFolder: false)));
+    }
+
+    [Test]
+    public void Keeps_a_folder_that_holds_another_project()
+    {
+        string workspace = NewWorkspace("nested");
+        string projectFile = CreateFile(Path.Combine(workspace, "outer", "outer.bep"), "{}");
+        CreateFile(Path.Combine(workspace, "outer", "copies", "copy", "COPY.BEP"), "{}");
+
+        ProjectDiskDeletionTarget? target = ProjectDiskDeletion.Resolve(projectFile, []);
+
+        Assert.That(target?.IsFolder, Is.False);
+    }
+
+    [Test]
+    public void Keeps_a_folder_it_cannot_list_completely()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("Denying a folder listing takes an ACL change on Windows.");
+            return;
+        }
+
+        string workspace = NewWorkspace("unlistable");
+        string projectFile = CreateFile(Path.Combine(workspace, "guarded", "guarded.bep"), "{}");
+        string locked = Path.Combine(workspace, "guarded", "locked");
+        // The subfolder it cannot list holds another project.
+        CreateFile(Path.Combine(locked, "inner", "inner.bep"), "{}");
+        File.SetUnixFileMode(locked, UnixFileMode.None);
+        try
+        {
+            try
+            {
+                _ = Directory.GetFileSystemEntries(locked);
+                Assert.Ignore("This process can list a folder it has no permission to list.");
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+
+            Assert.That(ProjectDiskDeletion.Resolve(projectFile, [])?.IsFolder, Is.False);
+        }
+        finally
+        {
+            File.SetUnixFileMode(locked, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [Test]
+    public void Keeps_a_folder_that_holds_or_is_a_protected_folder()
+    {
+        string workspace = NewWorkspace("protected");
+        string folder = Path.Combine(workspace, "home");
+        string projectFile = CreateFile(Path.Combine(folder, "home.bep"), "{}");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ProjectDiskDeletion.Resolve(projectFile, [folder])?.IsFolder, Is.False);
+            Assert.That(
+                ProjectDiskDeletion.Resolve(projectFile, [Path.Combine(folder, "Documents")])?.IsFolder,
+                Is.False);
+            // A project folder inside a protected folder is still the project's own.
+            Assert.That(ProjectDiskDeletion.Resolve(projectFile, [workspace])?.IsFolder, Is.True);
+        });
+    }
+
+    [Test]
+    public void Protects_the_folders_the_user_and_Beutl_keep()
+    {
+        IReadOnlyList<string> folders = ProjectDiskDeletion.GetProtectedFolders();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(folders, Does.Contain(Path.GetFullPath(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile))));
+            Assert.That(folders, Does.Contain(Path.GetFullPath(Path.GetTempPath())));
+            Assert.That(folders, Does.Contain(Path.GetFullPath(BeutlEnvironment.GetHomeDirectoryPath())));
+        });
+    }
+
+    [Test]
+    public void Deletion_does_not_follow_links_out_of_the_project_folder()
+    {
+        string workspace = NewWorkspace("links");
+        string projectFile = CreateFile(Path.Combine(workspace, "linked", "linked.bep"), "{}");
+        string folder = Path.GetDirectoryName(projectFile)!;
+        string outside = Path.Combine(workspace, "outside");
+        string otherProject = CreateFile(Path.Combine(outside, "other", "other.bep"), "{}");
+        File.SetAttributes(otherProject, FileAttributes.ReadOnly);
+        try
+        {
+            Directory.CreateSymbolicLink(Path.Combine(folder, "media"), outside);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Assert.Ignore($"Symbolic links cannot be created here: {ex.Message}");
+        }
+
+        try
+        {
+            ProjectDiskDeletionTarget? target = ProjectDiskDeletion.Resolve(projectFile, []);
+            Assert.That(target, Is.EqualTo(new ProjectDiskDeletionTarget(projectFile, folder, IsFolder: true)));
+
+            ProjectDiskDeletion.Delete(target!);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(Directory.Exists(folder), Is.False);
+                Assert.That(File.Exists(otherProject), Is.True);
+                Assert.That(File.GetAttributes(otherProject).HasFlag(FileAttributes.ReadOnly), Is.True);
+            });
+        }
+        finally
+        {
+            File.SetAttributes(otherProject, FileAttributes.Normal);
+        }
+    }
+
+    [Test]
+    public void Keeps_a_project_whose_folder_is_a_link()
+    {
+        string workspace = NewWorkspace("linked-folder");
+        string real = Path.Combine(workspace, "real");
+        CreateFile(Path.Combine(real, "alias.bep"), "{}");
+        string alias = Path.Combine(workspace, "alias");
+        try
+        {
+            Directory.CreateSymbolicLink(alias, real);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Assert.Ignore($"Symbolic links cannot be created here: {ex.Message}");
+        }
+
+        string projectFile = Path.Combine(alias, "alias.bep");
+
+        Assert.That(ProjectDiskDeletion.Resolve(projectFile, [])?.IsFolder, Is.False);
+    }
+
+    [Test]
+    public void Keeps_the_folder_around_a_linked_project_file()
+    {
+        string workspace = NewWorkspace("linked-file");
+        string realProject = CreateFile(Path.Combine(workspace, "real", "real.bep"), "{}");
+        string folder = Path.Combine(workspace, "shortcut");
+        string unrelated = CreateFile(Path.Combine(folder, "notes.txt"), "keep");
+        string projectFile = Path.Combine(folder, "shortcut.bep");
+        try
+        {
+            File.CreateSymbolicLink(projectFile, realProject);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Assert.Ignore($"Symbolic links cannot be created here: {ex.Message}");
+        }
+
+        ProjectDiskDeletionTarget? target = ProjectDiskDeletion.Resolve(projectFile, []);
+        Assert.That(target, Is.EqualTo(new ProjectDiskDeletionTarget(projectFile, projectFile, IsFolder: false)));
+
+        ProjectDiskDeletion.Delete(target!);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(File.Exists(unrelated), Is.True);
+            Assert.That(File.Exists(realProject), Is.True);
+            Assert.That(Path.Exists(projectFile), Is.False);
+        });
+    }
+
+    [Test]
+    public void Deletes_read_only_folders_and_files()
+    {
+        string workspace = NewWorkspace("read-only");
+        string projectFile = CreateFile(Path.Combine(workspace, "locked", "locked.bep"), "{}");
+        string folder = Path.GetDirectoryName(projectFile)!;
+        string lockedFolder = Path.Combine(folder, "pack");
+        CreateFile(Path.Combine(lockedFolder, "pack-1.idx"), "index");
+        File.SetAttributes(projectFile, FileAttributes.ReadOnly);
+        File.SetAttributes(Path.Combine(lockedFolder, "pack-1.idx"), FileAttributes.ReadOnly);
+        File.SetAttributes(lockedFolder, FileAttributes.Directory | FileAttributes.ReadOnly);
+        try
+        {
+            ProjectDiskDeletion.Delete(new ProjectDiskDeletionTarget(projectFile, folder, IsFolder: true));
+
+            Assert.That(Directory.Exists(folder), Is.False);
+        }
+        finally
+        {
+            // Leave nothing the isolated home's cleanup cannot remove.
+            if (Directory.Exists(lockedFolder))
+            {
+                File.SetAttributes(lockedFolder, FileAttributes.Directory);
+            }
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Deletion_waits_for_a_running_transition_without_cancelling_a_pending_open()
+    {
+        await TestReset.ResetShellAsync();
+        (string nextProject, _) = await CreateClosedProjectAsync("next", NewWorkspace("pending-open"));
+        await TestShell.Project.CreateProject(320, 180, new Rational(30), 44100, "closing", NewWorkspace("closing"));
+        HeadlessTestHelpers.Settle();
+        var closingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseClosing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var changeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseChange = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Func<ProjectService.ProjectCloseContext, CancellationToken, Task> blockingClosing = async (_, _) =>
+        {
+            closingStarted.TrySetResult();
+            await releaseClosing.Task;
+        };
+        TestShell.Project.Closing += blockingClosing;
+        try
+        {
+            Task closing = TestShell.Project.CloseProjectAsync();
+            await closingStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // Requested while the close is still running, before the change below. Which of the two
+            // runs first is not fixed, only that neither runs inside the other.
+            Task opening = TestShell.Project.OpenProject(nextProject);
+            bool? openedBeforeChange = null;
+            bool? openedDuringChange = null;
+            Task change = TestShell.Project.RunExclusiveOfTransitionsAsync(async () =>
+            {
+                openedBeforeChange = opening.IsCompleted;
+                changeStarted.TrySetResult();
+                await releaseChange.Task;
+                openedDuringChange = opening.IsCompleted != openedBeforeChange;
+            });
+            await Task.Delay(100);
+            HeadlessTestHelpers.Settle();
+            Assert.That(changeStarted.Task.IsCompleted, Is.False, "The change must wait for the running close.");
+
+            releaseClosing.TrySetResult();
+            await closing.WaitAsync(TimeSpan.FromSeconds(5));
+            await changeStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            // Give the open every chance to run while the change still holds the gate.
+            await Task.Delay(100);
+            HeadlessTestHelpers.Settle();
+
+            releaseChange.TrySetResult();
+            await change.WaitAsync(TimeSpan.FromSeconds(5));
+            await opening.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Multiple(() =>
+            {
+                Assert.That(openedDuringChange, Is.False, "The open must not run inside the change.");
+                Assert.That(TestShell.Project.CurrentProject.Value?.Uri?.LocalPath, Is.EqualTo(nextProject));
+            });
+        }
+        finally
+        {
+            // Both hold the transition gate; a failed assertion must not leave the reset waiting.
+            releaseClosing.TrySetResult();
+            releaseChange.TrySetResult();
+            TestShell.Project.Closing -= blockingClosing;
+            await TestReset.ResetShellAsync();
+        }
+    }
+}
