@@ -539,3 +539,545 @@ public sealed class SceneInputPickingTests
             HeadlessTestHelpers.Render(5);
             Assert.That(Selection(editor).IsSelectingLinkTarget.Value, Is.False, "No rows to click are left.");
         }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    // An agent can let the value of one input follow another input.
+    [AvaloniaTest]
+    public async Task A_connection_in_another_input_shows_its_row_whose_menu_unlinks_it()
+    {
+        (_, Scene scene, EditViewModel editor) =
+            await TestShell.OpenNewSceneAsync("scene-input-other-input", duration: MediaTime.FromSeconds(6));
+        var shape = new RectShape { Opacity = { Value = 40 } };
+        await TestShell.AddElementAsync(editor, () => shape, MediaTime.Zero, MediaTime.FromSeconds(5));
+        SceneInput[] inputs =
+            [.. Enumerable.Range(0, 20).Select(_ => SceneInputOperations.Create(scene, [shape.Opacity], MediaTime.Zero))];
+        SceneInput followed = inputs[0];
+        ((RectShape)followed.Holder.Value!).Opacity.Value = 25;
+        SceneInput follower = inputs[^1];
+        var value = (IExpressionProperty<float>)follower.GetValueProperties().Single();
+        value.Expression = new ReferenceExpression<float>(followed.Holder.Value!.Id.Value, nameof(RectShape.Opacity));
+        editor.HistoryManager.Commit("test setup");
+        var window = new Window
+        {
+            Content = new EditView { DataContext = editor },
+            Width = 1280,
+            Height = 900,
+        };
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render(5);
+            editor.DockHost.OpenToolTab(new SceneSettingsTabViewModel(editor));
+            HeadlessTestHelpers.Render(5);
+            SceneSettingsTabView view = Visible<SceneSettingsTabView>(window);
+            ScrollViewer scroll = view.FindControl<ScrollViewer>("SettingsScrollViewer")!;
+            SceneInputItemView followerRow = await SceneInputRowOfAsync(view, follower);
+            Popup popup = await OpenConnectionsPopupAsync(window, view, followed);
+            Assert.That(IsInView(), Is.False, "The row of the first input is far above.");
+
+            HeadlessTestHelpers.Click(popup.Child!.GetVisualDescendants().OfType<Button>()
+                .Single(button => button.Name == "entryButton"));
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+            {
+                HeadlessTestHelpers.Render();
+                return !popup.IsOpen && IsInView();
+            }, message: "The row of the other input did not come into view.");
+
+            Button menuButton = MenuButtonOf(MenuOf(followerRow));
+            HeadlessTestHelpers.Click(menuButton);
+            HeadlessTestHelpers.Render(2);
+            FAMenuFlyoutItem unlink = ((FAMenuFlyout)menuButton.ContextFlyout!).Items.OfType<FAMenuFlyoutItem>()
+                .Single(item => item.Name == "unlinkSceneInputItem");
+            Assert.That(unlink.IsVisible, Is.True);
+            HeadlessTestHelpers.Click(unlink);
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(value.HasExpression, Is.False);
+                Assert.That(value.Value, Is.EqualTo(25f));
+            });
+
+            bool IsInView()
+            {
+                double top = followerRow.TranslatePoint(default, scroll)!.Value.Y;
+                return top >= 0 && top + followerRow.Bounds.Height <= scroll.Viewport.Height + 0.001;
+            }
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_second_press_on_plus_ends_picking()
+    {
+        using PickingHost host = await PickingHost.OpenAsync();
+        IPropertyLinkSelection selection = Selection(host.Editor);
+
+        await ClickAddInputAsync(host);
+        RevealHost propertyPrompt = GetPrompt(host.PropertyView);
+        RevealHost settingsPrompt = GetPrompt(host.SettingsView);
+        Assert.Multiple(() =>
+        {
+            Assert.That(selection.IsSelectingLinkTarget.Value, Is.True);
+            Assert.That(propertyPrompt.IsOpen, Is.True);
+            Assert.That(settingsPrompt.IsOpen, Is.True);
+        });
+
+        await ClickAddInputAsync(host);
+        Assert.Multiple(() =>
+        {
+            Assert.That(selection.IsSelectingLinkTarget.Value, Is.False);
+            Assert.That(selection.Picker, Is.Null);
+            Assert.That(propertyPrompt.IsOpen, Is.False);
+            Assert.That(settingsPrompt.IsOpen, Is.False);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Link_to_another_property_still_ends_on_a_click_or_a_press_beside_the_rows()
+    {
+        using PickingHost host = await PickingHost.OpenAsync();
+        var holder = (PickingHolder)host.SourceObject;
+        IPropertyLinkSelection selection = Selection(host.Editor);
+        int before = host.Editor.HistoryManager.UndoCount;
+
+        await StartLinkAsync(host, holder.Number);
+        FinishFade(host.PropertyWindow);
+        RevealHost prompt = GetPrompt(host.PropertyView);
+        Assert.Multiple(() =>
+        {
+            Assert.That(selection.IsSelectingLinkTarget.Value, Is.True);
+            Assert.That(prompt.IsOpen, Is.True);
+            Assert.That(PromptText(prompt), Is.EqualTo(Strings.LinkToAnotherProperty_Prompt));
+            Assert.That(DoneButton(prompt).IsVisible, Is.False, "Link to Another Property has no Done button.");
+            Assert.That(RowWrapperOf(host.PropertyView, holder.Number).Editor.Opacity, Is.EqualTo(1),
+                "The source row does not fade.");
+            Assert.That(RowWrapperOf(host.PropertyView, holder.Color).Editor.Opacity,
+                Is.EqualTo(0.4).Within(0.01), "A row of another type fades.");
+            Assert.That(RowWrapperOf(host.PropertyView, holder.Other).Editor.Opacity, Is.EqualTo(1));
+        });
+
+        await ClickRowAsync(host, holder.Other);
+        Assert.Multiple(() =>
+        {
+            Assert.That(selection.IsSelectingLinkTarget.Value, Is.False, "One click ends the link selection.");
+            Assert.That(holder.Number.Evaluate(new EvaluationContext(MediaTime.Zero)), Is.EqualTo(holder.Other.Value));
+            Assert.That(host.Editor.HistoryManager.UndoCount, Is.EqualTo(before + 1));
+            Assert.That(prompt.IsOpen, Is.False);
+        });
+
+        await StartLinkAsync(host, holder.Number);
+        EngineObjectPropertyView objectView = host.PropertyView.GetVisualDescendants().OfType<EngineObjectPropertyView>()
+            .First(view => view.DataContext is EngineObjectPropertyViewModel model
+                && ReferenceEquals(model.Model, holder));
+        Grid header = objectView.FindControl<Grid>("headerPanel")!;
+        header.BringIntoView();
+        HeadlessTestHelpers.Render(3);
+        await RevealHostTests.UntilSettled(host.PropertyView);
+        HeadlessTestHelpers.Click(header);
+        HeadlessTestHelpers.Settle();
+        Assert.Multiple(() =>
+        {
+            Assert.That(selection.IsSelectingLinkTarget.Value, Is.False, "A press beside the rows ends it.");
+            Assert.That(prompt.IsOpen, Is.False);
+            Assert.That(host.Editor.HistoryManager.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Captures_show_picking_prompts_connecting_rows_popup_and_empty_list_in_light_and_dark()
+    {
+        foreach ((ThemeVariant theme, string name) in new[]
+                 {
+                     (ThemeVariant.Light, "light"),
+                     (ThemeVariant.Dark, "dark"),
+                 })
+        {
+            using (PickingHost host = await PickingHost.OpenAsync(
+                       () => new RectShape { Fill = { Value = new SolidColorBrush(Colors.White) } },
+                       () => new RectShape { Fill = { Value = new SolidColorBrush(Colors.Blue) } },
+                       theme))
+            {
+                var sourceShape = (RectShape)host.SourceObject;
+                var otherShape = (RectShape)host.OtherObject!;
+                var otherBrush = (SolidColorBrush)otherShape.Fill.Value!;
+                SceneInput colorInput = await CreateInputAsync(host, [otherBrush.Color], "Title Color");
+
+                await ClickAddInputAsync(host);
+                await RevealHostTests.UntilSettled(host.SettingsView);
+                HeadlessTestHelpers.Render(3);
+                HeadlessCapture.SaveIfRequested(
+                    host.SettingsWindow, nameof(SceneInputPickingTests), $"{name}-list-with-prompt");
+
+                await ClickRowAsync(host, sourceShape.Opacity);
+                BrushEditor fillEditor = host.PropertyView.GetVisualDescendants().OfType<BrushEditor>()
+                    .Single(editor => editor.DataContext is PropertyEditorViewModel model
+                        && model.EngineProperties.Any(property => ReferenceEquals(property, sourceShape.Fill)));
+                ToggleButton expand = fillEditor.FindControl<ToggleButton>("expandToggle")!;
+                expand.BringIntoView();
+                HeadlessTestHelpers.Render(3);
+                await RevealHostTests.UntilSettled(host.PropertyView);
+                HeadlessTestHelpers.Click(expand);
+                await RevealHostTests.UntilSettled(host.PropertyView);
+                FrameClock.SkipMotion(host.PropertyWindow);
+                HeadlessTestHelpers.Render(3);
+                HeadlessCapture.SaveIfRequested(
+                    host.PropertyWindow, nameof(SceneInputPickingTests), $"{name}-property-picking-new");
+
+                RevealHost prompt = GetPrompt(host.PropertyView);
+                HeadlessTestHelpers.Click(DoneButton(prompt));
+                await HeadlessTestHelpers.WaitUntilAsync(
+                    () => !Selection(host.Editor).IsSelectingLinkTarget.Value,
+                    message: "Done did not end picking.");
+                await SettleBothAsync(host);
+
+                Popup popup = await OpenConnectionsPopupAsync(host, colorInput);
+                HeadlessTestHelpers.Render(3);
+                HeadlessCapture.SaveIfRequested(
+                    popup.Child!, nameof(SceneInputPickingTests), $"{name}-connections-popup");
+                await ClickConnectPropertiesAsync(host, popup);
+                FinishFade(host.PropertyWindow);
+                HeadlessTestHelpers.Render(3);
+                HeadlessCapture.SaveIfRequested(
+                    host.PropertyWindow, nameof(SceneInputPickingTests), $"{name}-property-connecting");
+
+                PressEscape(host.PropertyWindow);
+                await SettleBothAsync(host);
+
+                while (host.Scene.Inputs.Count > 0)
+                    host.Scene.Inputs.Remove(host.Scene.Inputs[^1]);
+                await RevealHostTests.UntilSettled(host.SettingsView);
+                HeadlessTestHelpers.Render(3);
+                HeadlessCapture.SaveIfRequested(
+                    host.SettingsWindow, nameof(SceneInputPickingTests), $"{name}-empty-list");
+            }
+        }
+    }
+
+    private static async Task ClickAddInputAsync(PickingHost host)
+    {
+        Button button = host.SettingsView.FindControl<Button>("AddInputButton")!;
+        button.BringIntoView();
+        HeadlessTestHelpers.Render(2);
+        await RevealHostTests.UntilSettled(host.SettingsView);
+        HeadlessTestHelpers.Click(button);
+        await SettleBothAsync(host);
+    }
+
+    private static async Task ClickAddInputDockedAsync(Window window)
+    {
+        SceneSettingsTabView settingsView = Visible<SceneSettingsTabView>(window);
+        Button button = settingsView.FindControl<Button>("AddInputButton")!;
+        button.BringIntoView();
+        HeadlessTestHelpers.Render(3);
+        await RevealHostTests.UntilSettled(settingsView);
+        HeadlessTestHelpers.Click(button);
+        HeadlessTestHelpers.Render(5);
+        await HeadlessTestHelpers.WaitUntilAsync(() =>
+        {
+            HeadlessTestHelpers.Render();
+            return Selection(((EditViewModel)((EditView)window.Content!).DataContext!)).IsSelectingLinkTarget.Value;
+        }, message: "The + button did not start picking.");
+    }
+
+    private static async Task ClickRowAsync(PickingHost host, IProperty property)
+    {
+        PropertyEditor row = await ScrollToRowAsync(host.PropertyView, property);
+        await RevealHostTests.UntilSettled(host.PropertyView);
+        HeadlessTestHelpers.Click(row);
+        HeadlessTestHelpers.Settle();
+        await SettleBothAsync(host);
+    }
+
+    private static async Task SettleBothAsync(PickingHost host)
+    {
+        await RevealHostTests.UntilSettled(host.PropertyView);
+        await RevealHostTests.UntilSettled(host.SettingsView);
+        HeadlessTestHelpers.Render(2);
+    }
+
+    private static async Task StartLinkAsync(PickingHost host, IProperty property)
+    {
+        PropertyEditor row = await ScrollToRowAsync(host.PropertyView, property);
+        PropertyEditorMenu menu = MenuOf(row);
+        Button menuButton = MenuButtonOf(menu);
+        await RevealHostTests.UntilSettled(host.PropertyView);
+        HeadlessTestHelpers.Click(menuButton);
+        HeadlessTestHelpers.Render(2);
+        var flyout = (FAMenuFlyout)menuButton.ContextFlyout!;
+        FAMenuFlyoutItem item = flyout.Items.OfType<FAMenuFlyoutItem>()
+            .Single(candidate => candidate.Name == "linkToAnotherPropertyItem");
+        Assert.Multiple(() =>
+        {
+            Assert.That(flyout.IsOpen, Is.True);
+            Assert.That(item.IsVisible, Is.True);
+        });
+        HeadlessTestHelpers.Click(item);
+        if (flyout.IsOpen) flyout.Hide();
+        await SettleBothAsync(host);
+    }
+
+    private static Task<Popup> OpenConnectionsPopupAsync(PickingHost host, SceneInput input)
+        => OpenConnectionsPopupAsync(host.SettingsWindow, host.SettingsView, input);
+
+    private static async Task<Popup> OpenConnectionsPopupAsync(Window window, SceneSettingsTabView view, SceneInput input)
+    {
+        SceneInputItemView row = await SceneInputRowOfAsync(view, input);
+        await RevealHostTests.UntilSettled(view);
+        PropertyEditorMenu menu = MenuOf(row);
+        Button menuButton = MenuButtonOf(menu);
+        HeadlessTestHelpers.Click(menuButton);
+        HeadlessTestHelpers.Render(2);
+        var flyout = (FAMenuFlyout)menuButton.ContextFlyout!;
+        FAMenuFlyoutItem connected = flyout.Items.OfType<FAMenuFlyoutItem>()
+            .Single(item => item.Name == "showConnectedPropertiesItem");
+        Assert.Multiple(() =>
+        {
+            Assert.That(flyout.IsOpen, Is.True);
+            Assert.That(connected.IsVisible, Is.True);
+        });
+        HeadlessTestHelpers.Click(connected);
+        if (flyout.IsOpen) flyout.Hide();
+        Popup? popup = null;
+        await HeadlessTestHelpers.WaitUntilAsync(() =>
+        {
+            HeadlessTestHelpers.Render();
+            popup = window.OpenedPopups.FirstOrDefault(open =>
+                open.IsOpen
+                && open.Child?.GetVisualDescendants().OfType<SceneInputConnectionsView>().Any() == true);
+            return popup is not null;
+        }, message: "The connections popup did not open.");
+        HeadlessTestHelpers.Render(3);
+        return popup!;
+    }
+
+    private static async Task ClickConnectPropertiesAsync(PickingHost host, Popup popup)
+    {
+        await ClickConnectPropertiesAsync(host.Editor, popup);
+        await SettleBothAsync(host);
+    }
+
+    private static async Task ClickConnectPropertiesAsync(EditViewModel editor, Popup popup)
+    {
+        SceneInputConnectionsView view = popup.Child!.GetVisualDescendants()
+            .OfType<SceneInputConnectionsView>().Single();
+        Button connect = view.GetVisualDescendants().OfType<Button>()
+            .Single(button => button.Name == "connectButton");
+        Assert.That(connect.IsEffectivelyVisible, Is.True);
+        HeadlessTestHelpers.Click(connect);
+        await HeadlessTestHelpers.WaitUntilAsync(
+            () => !popup.IsOpen && Selection(editor).IsSelectingLinkTarget.Value,
+            message: "Connect Properties did not close the popup and start picking.");
+    }
+
+    private static async Task<SceneInputItemView> SceneInputRowOfAsync(SceneSettingsTabView settingsView, SceneInput input)
+    {
+        SceneInputItemView? row = null;
+        await HeadlessTestHelpers.WaitUntilAsync(() =>
+        {
+            HeadlessTestHelpers.Render();
+            row = settingsView.GetVisualDescendants().OfType<SceneInputItemView>()
+                .FirstOrDefault(view => view.DataContext is SceneInputItemViewModel item
+                    && ReferenceEquals(item.Input, input)
+                    && view.IsEffectivelyVisible
+                    && view.Bounds.Width > 0);
+            return row is not null;
+        }, message: $"The row of {input.Name.Value} did not appear.");
+        row!.BringIntoView();
+        HeadlessTestHelpers.Render(3);
+        return row;
+    }
+
+    private static async Task<SceneInput> CreateInputAsync(
+        PickingHost host, IReadOnlyList<IProperty> properties, string? name = null)
+    {
+        SceneInput input = SceneInputOperations.Create(host.Scene, properties, MediaTime.Zero);
+        if (name is not null) input.Name.Value = name;
+        SceneInputOperations.Link(input, properties);
+        host.Editor.HistoryManager.Commit("test setup");
+        HeadlessTestHelpers.Settle();
+        await RevealHostTests.UntilSettled(host.PropertyView);
+        await RevealHostTests.UntilSettled(host.SettingsView);
+        HeadlessTestHelpers.Render(3);
+        return input;
+    }
+
+    private static RevealHost GetPrompt(Control view) => view.FindControl<RevealHost>("linkSelectionPrompt")!;
+
+    private static string? PromptText(RevealHost prompt)
+        => prompt.GetVisualDescendants().OfType<TextBlock>()
+            .Single(text => text.Name == "promptText").Text;
+
+    private static Button DoneButton(RevealHost prompt)
+        => prompt.GetVisualDescendants().OfType<Button>()
+            .Single(button => button.Name == "doneButton");
+
+    private static PropertyEditorViewModel ModelOf(PropertyLinkRow row)
+        => (PropertyEditorViewModel)row.Editor.DataContext!;
+
+    private static void FinishFade(Window window)
+    {
+        FrameClock.SkipMotion(window);
+        HeadlessTestHelpers.Render(2);
+    }
+
+    private static T Visible<T>(Visual scope) where T : Control
+        => scope.GetVisualDescendants().OfType<T>()
+            .Single(control => control.IsEffectivelyVisible && control.Bounds.Width > 0);
+
+    private static IToolContext? FrontTool(BeutlToolDockable tool)
+        => ((tool.Owner as IDock)?.ActiveDockable as BeutlToolDockable)?.ToolContext;
+
+    [SuppressResourceClassGeneration]
+    public sealed class PickingHolder : EngineObject
+    {
+        public PickingHolder()
+        {
+            ScanProperties<PickingHolder>();
+        }
+
+        public IExpressionProperty<float> Number { get; } = Property.CreateAnimatable(10f);
+
+        public IExpressionProperty<float> Other { get; } = Property.CreateAnimatable(20f);
+
+        public IExpressionProperty<Color> Color { get; } = Property.CreateAnimatable(Colors.White);
+    }
+
+    private sealed class PickingHost : IDisposable
+    {
+        private readonly IDisposable _followSelection;
+
+        private PickingHost(
+            Project project, Scene scene, EditViewModel editor, Element sourceElement, Element? otherElement,
+            Window propertyWindow, ElementPropertyTabViewModel propertyTab, ElementPropertyTabView propertyView,
+            Window settingsWindow, SceneSettingsTabViewModel settingsTab, SceneSettingsTabView settingsView,
+            IDisposable followSelection)
+        {
+            Project = project;
+            Scene = scene;
+            Editor = editor;
+            SourceElement = sourceElement;
+            OtherElement = otherElement;
+            PropertyWindow = propertyWindow;
+            PropertyTab = propertyTab;
+            PropertyView = propertyView;
+            SettingsWindow = settingsWindow;
+            SettingsTab = settingsTab;
+            SettingsView = settingsView;
+            _followSelection = followSelection;
+        }
+
+        public Project Project { get; }
+        public Scene Scene { get; }
+        public EditViewModel Editor { get; }
+        public Element SourceElement { get; }
+        public Element? OtherElement { get; }
+        public EngineObject SourceObject => SourceElement.Objects[0];
+        public EngineObject? OtherObject => OtherElement?.Objects[0];
+        public Window PropertyWindow { get; }
+        public ElementPropertyTabViewModel PropertyTab { get; }
+        public ElementPropertyTabView PropertyView { get; }
+        public Window SettingsWindow { get; }
+        public SceneSettingsTabViewModel SettingsTab { get; }
+        public SceneSettingsTabView SettingsView { get; }
+
+        public static async Task<PickingHost> OpenAsync(
+            Func<EngineObject>? createSource = null, Func<EngineObject>? createOther = null,
+            ThemeVariant? theme = null)
+        {
+            (Project project, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync(
+                $"scene-input-picking-{Guid.NewGuid():N}", duration: MediaTime.FromSeconds(6));
+            Element sourceElement = (await TestShell.AddElementAsync(
+                    editor, createSource ?? (() => new PickingHolder()),
+                    MediaTime.Zero, MediaTime.FromSeconds(5), layer: 0))
+                .Elements.Single();
+            sourceElement.Name.Value = "Source";
+            Element? otherElement = null;
+            if (createOther is not null)
+            {
+                otherElement = (await TestShell.AddElementAsync(
+                        editor, createOther, MediaTime.Zero, MediaTime.FromSeconds(5), layer: 1))
+                    .Elements.Single();
+                otherElement.Name.Value = "Other";
+            }
+
+            editor.HistoryManager.Commit("test setup");
+            HeadlessTestHelpers.Settle();
+            IEditorSelection selection = editor.GetRequiredService<IEditorSelection>();
+            selection.Select(sourceElement);
+            HeadlessTestHelpers.Settle();
+
+            var propertyTab = new ElementPropertyTabViewModel(editor) { ShowsAllProperties = { Value = true } };
+            propertyTab.Element.Value = sourceElement;
+            var propertyView = new ElementPropertyTabView { DataContext = propertyTab };
+            var settingsTab = new SceneSettingsTabViewModel(editor);
+            var settingsView = new SceneSettingsTabView { DataContext = settingsTab };
+            var propertyWindow = new Window
+            {
+                Content = propertyView,
+                Width = 720,
+                Height = 860,
+                RequestedThemeVariant = theme ?? ThemeVariant.Light,
+            };
+            var settingsWindow = new Window
+            {
+                Content = settingsView,
+                Width = 560,
+                Height = 1000,
+                RequestedThemeVariant = theme ?? ThemeVariant.Light,
+            };
+            try
+            {
+                propertyWindow.Show();
+                settingsWindow.Show();
+                if (HeadlessCapture.IsRequested)
+                {
+                    propertyWindow.SetRenderScaling(1.5);
+                    settingsWindow.SetRenderScaling(1.5);
+                }
+
+                HeadlessTestHelpers.Render(3);
+                IDisposable follow = selection.SelectedObject.Subscribe(selected =>
+                {
+                    if (selected is Element element)
+                        propertyTab.Element.Value = element;
+                });
+                return new(
+                    project, scene, editor, sourceElement, otherElement,
+                    propertyWindow, propertyTab, propertyView,
+                    settingsWindow, settingsTab, settingsView, follow);
+            }
+            catch
+            {
+                propertyWindow.Close();
+                settingsWindow.Close();
+                propertyTab.Dispose();
+                settingsTab.Dispose();
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            foreach (Popup popup in SettingsWindow.OpenedPopups.ToArray())
+                popup.Close();
+            foreach (Popup popup in PropertyWindow.OpenedPopups.ToArray())
+                popup.Close();
+            PropertyWindow.Close();
+            SettingsWindow.Close();
+            _followSelection.Dispose();
+            PropertyTab.Dispose();
+            SettingsTab.Dispose();
+        }
+    }
+}

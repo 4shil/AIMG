@@ -329,3 +329,335 @@ public sealed partial class SettingsSyncOutputPresetsTests
         second.Remove(second.Find("Web"));
         await second.SyncAsync();
         await first.SyncAsync();
+        first.Rename(first.Find("Mobile"), "Phone");
+        await first.SyncAsync();
+        await second.SyncAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(CloudPresets().Select(pair => pair.Key),
+                Is.EquivalentTo(new[] { "preset/Fancy", "preset/Phone", "preset/Archive" }));
+            Assert.That(CloudPresets()["preset/Fancy"]!["Extension"]!.GetValue<string>(), Is.EqualTo(NotInstalled));
+            Assert.That(first.UserEntries(), Is.EqualTo(new[] { ("Fancy", "fancy"), ("Phone", "mobile"), ("Archive", "archive") }));
+            Assert.That(first.FileEntries()[1]!["Json"]!["DestinationFile"]!.GetValue<string>(), Is.EqualTo(@"C:\first\fancy.mov"));
+            Assert.That(second.UserEntries(), Is.EquivalentTo(new[] { ("Fancy", "fancy"), ("Phone", "mobile"), ("Archive", "archive") }));
+            Assert.That(second.FileEntries().Single(entry => entry!["Name"]!.GetValue<string>() == "Fancy")!["Extension"]!.GetValue<string>(),
+                Is.EqualTo(NotInstalled));
+            Assert.That(second.UserPresets, Is.EquivalentTo(new[] { ("Phone", "mobile"), ("Archive", "archive") }));
+            Assert.That(first.Outbox, Is.Empty);
+            Assert.That(second.Outbox, Is.Empty);
+        });
+    }
+
+    // A PC's platform presets are its own. A preset of the user's with a platform preset's name comes down beside the
+    // platform preset, and its removal takes only itself away.
+    [Test]
+    public async Task An_apply_never_removes_or_duplicates_a_platform_preset()
+    {
+        string platformName = Strings.Preset_YouTube_1080p60;
+        PresetProcess first = Launch("PC-1", Entry(platformName, "mine"), Entry("Web", "web"));
+        await first.Service.EnableAsync(SettingsSyncEnableChoice.ReplaceCloud);
+        PresetProcess second = Launch("PC-2");
+        await second.Service.EnableAsync(SettingsSyncEnableChoice.UseCloud);
+        // A value that would make a platform preset is not one this build keeps.
+        _server.Update(Account, OutputPresets, content =>
+        {
+            JsonObject evil = Entry("Evil", "evil", presetKey: "Platform.Evil");
+            evil.Remove("Name");
+            content["presets"]!["preset/Evil"] = evil;
+        });
+        await second.SyncAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(first.PlatformPresets, Is.EqualTo(new[] { "platform-PC-1" }));
+            Assert.That(second.PlatformPresets, Is.EqualTo(new[] { "platform-PC-2" }));
+            Assert.That(second.UserPresets, Is.EqualTo(new[] { (platformName, "mine"), ("Web", "web") }));
+            Assert.That(second.Presets.Items.Select(item => item.PresetKey), Has.None.EqualTo("Platform.Evil"));
+            Assert.That(_server.Read(Account, OutputPresets)!["presets"]!.AsObject().Select(pair => pair.Key),
+                Is.EquivalentTo(new[] { "preset/" + platformName, "preset/Web", "preset/Evil" }));
+        });
+
+        first.Remove(first.Presets.Items.Single(item => item.PresetKey == null && item.Name.Value == platformName));
+        await first.SyncAsync();
+        await second.SyncAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(second.PlatformPresets, Is.EqualTo(new[] { "platform-PC-2" }));
+            Assert.That(second.UserPresets, Is.EqualTo(new[] { ("Web", "web") }));
+            Assert.That(second.FileEntries().Count(entry => entry!["PresetKey"]?.GetValue<string>() == PlatformKey), Is.EqualTo(1));
+        });
+    }
+
+    // Loading the presets asks FFmpeg for its codecs and resolves their extensions, so a cycle at startup must not be
+    // what loads them: until something shows them, sync works on the file.
+    [Test]
+    public async Task Until_something_shows_the_presets_sync_works_on_the_file_without_loading_them()
+    {
+        PresetProcess first = Launch("PC-1", Entry("Web", "first"), Entry("Mobile", "mobile"));
+        await first.Service.EnableAsync(SettingsSyncEnableChoice.ReplaceCloud);
+        PresetProcess second = Launch("PC-2", loaded: false,
+            Entry("Web", "second", destinationFile: "/home/me/web.mp4"), Entry("Archive", "archive"));
+        JsonNode platform = second.FileEntries()[0]!.DeepClone();
+
+        await second.Service.EnableAsync(SettingsSyncEnableChoice.UseCloud);
+        first.Remove(first.Find("Mobile"));
+        await first.SyncAsync();
+        await second.SyncAsync();
+        await first.SyncAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(second.Loads, Is.Zero);
+            Assert.That(second.UserEntries(), Is.EquivalentTo(new[] { ("Web", "first"), ("Archive", "archive") }));
+            Assert.That(second.FileEntries()[1]!["Json"]!["DestinationFile"]!.GetValue<string>(), Is.EqualTo("/home/me/web.mp4"));
+            Assert.That(JsonNode.DeepEquals(second.FileEntries()[0], platform), Is.True, "The platform preset is untouched.");
+            Assert.That(first.UserPresets, Is.EquivalentTo(new[] { ("Web", "first"), ("Archive", "archive") }));
+            Assert.That(second.Outbox, Is.Empty);
+        });
+
+        // The Output tab opens: the presets load from the file, and an edit of them is recorded from then on.
+        second.Load();
+        Assert.That(second.UserPresets, Is.EquivalentTo(new[] { ("Web", "first"), ("Archive", "archive") }));
+        second.Rename(second.Find("Archive"), "Master");
+        Assert.That(
+            second.Outbox.Select(entry => (entry.Key, entry.Removed)),
+            Is.EquivalentTo(new[] { ("preset/Archive", true), ("preset/Master", false) }));
+        await second.SyncAsync();
+        await first.SyncAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(second.Loads, Is.EqualTo(1));
+            Assert.That(first.UserPresets, Is.EquivalentTo(new[] { ("Web", "first"), ("Master", "archive") }));
+        });
+    }
+
+    // A home that never loaded its presets has not matched an old file's platform presets by name yet, and has not
+    // made the presets a home starts with. Both happen in the load, which therefore comes before the first sync.
+    [Test]
+    public async Task A_home_that_never_loaded_its_presets_loads_them_before_it_syncs()
+    {
+        PresetProcess process = Launch("PC-1", loaded: false, namesMatched: false, Entry("Web", "web"));
+
+        await process.Service.EnableAsync(SettingsSyncEnableChoice.ReplaceCloud);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(process.Loads, Is.EqualTo(1));
+            Assert.That(process.Preferences.Get(OutputPresetService.PlatformPresetNamesMatchedKey, false), Is.True);
+            Assert.That(CloudPresets().Select(pair => pair.Key), Is.EqualTo(new[] { "preset/Web" }));
+        });
+    }
+
+    // Turned on without the presets of this environment, the next cycle would take them for removed on another
+    // environment and remove them from the file once it can be read again.
+    [Test]
+    public void Turning_sync_on_fails_while_the_file_cannot_be_read()
+    {
+        PresetProcess process = Launch("PC-1", loaded: false, Entry("Web", "web"));
+        File.WriteAllText(process.PresetsPath, "{ this is not the presets file");
+
+        Assert.ThrowsAsync<SettingsSyncException>(() => process.Service.EnableAsync(SettingsSyncEnableChoice.ReplaceCloud));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(process.Status.Kind, Is.EqualTo(SettingsSyncStatusKind.Off));
+            Assert.That(_server.Read(Account, OutputPresets), Is.Null);
+            Assert.That(File.ReadAllText(process.PresetsPath), Is.EqualTo("{ this is not the presets file"));
+        });
+    }
+
+    // "Convert to preset" as the view does it, on a real output: AddItem and then SaveItems. The preset it makes has
+    // the output's destination file, which stays on this PC.
+    [AvaloniaTest]
+    public async Task Convert_to_preset_is_recorded_without_the_destination_file()
+    {
+        EditViewModel editor = (await TestShell.OpenNewSceneAsync("settings-sync-presets", 1920, 1080)).Editor;
+        using var output = new OutputViewModel(editor);
+        string destination = Path.Combine(Path.GetDirectoryName(editor.Scene.Uri!.LocalPath)!, "converted.mp4");
+        output.DestinationFile.Value = destination;
+        output.SelectedEncoder.Value = new TestEncoder();
+        PresetProcess process = Launch("PC-1");
+        await process.Service.EnableAsync(SettingsSyncEnableChoice.ReplaceCloud);
+
+        process.Presets.AddItem(output, "Scene (Preset)");
+        process.Presets.SaveItems();
+        Assert.That(process.Outbox.Select(entry => entry.Key), Is.EqualTo(new[] { "preset/Scene (Preset)" }));
+        await process.SyncAsync();
+
+        JsonObject synced = CloudPresets()["preset/Scene (Preset)"]!["Json"]!.AsObject();
+        Assert.Multiple(() =>
+        {
+            Assert.That(process.Presets.Items[^1].Json["DestinationFile"]!.GetValue<string>(), Is.EqualTo(destination));
+            Assert.That(synced.ContainsKey("DestinationFile"), Is.False);
+            Assert.That(synced.ContainsKey("SelectedEncoder"), Is.True);
+            Assert.That(_server.Read(Account, OutputPresets)!.ToJsonString(), Does.Not.Contain("converted.mp4"));
+            Assert.That(process.Outbox, Is.Empty);
+        });
+    }
+
+    // A store on a scratch file that sync works on without loading a service, for tests that only need the document.
+    internal static OutputPresetSyncStore NewFileStore()
+    {
+        string path = Path.Combine(BeutlHomeIsolation.CurrentHome!, $"output-presets-{Guid.NewGuid():N}.json");
+        var preferences = new MemoryPreferences();
+        preferences.Set(OutputPresetService.PlatformPresetNamesMatchedKey, true);
+        return new OutputPresetSyncStore(path, preferences, () => new OutputPresetService(path, preferences));
+    }
+
+    private static JsonObject Entry(
+        string name, string marker, string? destinationFile = null, string? presetKey = null, string? extension = null)
+    {
+        var json = new JsonObject { ["Name"] = "Profile", ["Marker"] = marker };
+        if (destinationFile != null)
+            json["DestinationFile"] = destinationFile;
+
+        var entry = new JsonObject { ["Extension"] = extension ?? s_sceneOutput, ["Json"] = json, ["Name"] = name };
+        if (presetKey != null)
+            entry["PresetKey"] = presetKey;
+
+        return entry;
+    }
+
+    private static string Marker(OutputPresetItem item) => item.Json["Marker"]!.GetValue<string>();
+
+    private PresetProcess Launch(string machineName, params JsonObject[] entries)
+        => Launch(machineName, loaded: true, namesMatched: true, entries);
+
+    private PresetProcess Launch(string machineName, bool loaded, params JsonObject[] entries)
+        => Launch(machineName, loaded, namesMatched: true, entries);
+
+    // A process on a new home, whose file has the home's platform preset and then the entries.
+    private PresetProcess Launch(string machineName, bool loaded, bool namesMatched, params JsonObject[] entries)
+    {
+        string home = Path.Combine(BeutlHomeIsolation.CurrentHome!, $"settings-sync-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(home);
+        JsonObject platform = Entry(Strings.Preset_YouTube_1080p60, "platform-" + machineName, presetKey: PlatformKey);
+        new JsonArray([platform, .. entries]).JsonSave(Path.Combine(home, OutputPresetService.FileName));
+        var process = new PresetProcess(_server, home, machineName, loaded, namesMatched);
+        _processes.Add(process);
+        process.Process.SignIn(Account);
+        return process;
+    }
+
+    private JsonObject CloudPresets() => _server.Read(Account, OutputPresets)!["presets"]!.AsObject();
+
+    private int Puts() => _server.Requests.Count(request => request == $"PUT {OutputPresets}");
+
+    // A test process that also syncs the output presets of its home. The presets load when the process starts, as
+    // after the Output tab was shown, or when Load is called.
+    private sealed class PresetProcess : IDisposable
+    {
+        private OutputPresetService? _presets;
+
+        public PresetProcess(FakeSettingsSyncServer server, string home, string machineName, bool loaded, bool namesMatched)
+        {
+            Home = home;
+            PresetsPath = Path.Combine(home, OutputPresetService.FileName);
+            if (namesMatched)
+                Preferences.Set(OutputPresetService.PlatformPresetNamesMatchedKey, true);
+
+            Store = new OutputPresetSyncStore(PresetsPath, Preferences, Load);
+            if (loaded)
+                Load();
+
+            Process = new SettingsSyncTestProcess(server, home, machineName, additionalDocuments:
+            [
+                new SettingsSyncOutputPresetsDocument(Store),
+            ]);
+        }
+
+        public string Home { get; }
+
+        public string PresetsPath { get; }
+
+        public MemoryPreferences Preferences { get; } = new();
+
+        public OutputPresetSyncStore Store { get; }
+
+        public SettingsSyncTestProcess Process { get; }
+
+        // How many times the presets were loaded.
+        public int Loads { get; private set; }
+
+        public OutputPresetService Presets => _presets ?? throw new InvalidOperationException("The presets are not loaded.");
+
+        public SettingsSyncService Service => Process.Service;
+
+        public SettingsSyncStatus Status => Process.Status;
+
+        public IReadOnlyList<SettingsSyncOutboxEntry> Outbox => Process.Outbox;
+
+        // The user's presets in the list, each with what tells it apart.
+        public (string Name, string Marker)[] UserPresets
+            => [.. Presets.Items.Where(item => item.PresetKey == null).Select(item => (item.Name.Value, Marker(item)))];
+
+        // The platform presets in the list that these tests wrote, by what tells them apart. The load may add others.
+        public string[] PlatformPresets
+            => [.. Presets.Items.Where(item => item.PresetKey == PlatformKey).Select(Marker)];
+
+        public Task SyncAsync() => Process.SyncAsync();
+
+        // Loads the presets as the app does when something shows them: once, and the store goes through them from then.
+        public OutputPresetService Load()
+        {
+            if (_presets is null)
+            {
+                Loads++;
+                _presets = new OutputPresetService(PresetsPath, Preferences);
+                Store.Attach(_presets);
+            }
+
+            return _presets;
+        }
+
+        public OutputPresetItem Find(string name) => Presets.Items.First(item => item.PresetKey == null && item.Name.Value == name);
+
+        // The three edits of the view: each changes Items and then saves.
+        public void Add(string name, string marker, string? destinationFile = null)
+        {
+            JsonObject entry = Entry(name, marker, destinationFile);
+            Presets.Items.Add(new OutputPresetItem(
+                SceneOutputExtension.Instance, (JsonObject)entry["Json"]!.DeepClone(), name));
+            Presets.SaveItems();
+        }
+
+        public void Rename(OutputPresetItem item, string name)
+        {
+            item.Name.Value = name;
+            Presets.SaveItems();
+        }
+
+        public void Remove(OutputPresetItem item)
+        {
+            Presets.Items.Remove(item);
+            Presets.SaveItems();
+        }
+
+        // The file's entries as they are on disk.
+        public JsonArray FileEntries() => JsonNode.Parse(File.ReadAllText(PresetsPath))!.AsArray();
+
+        // The entries of the file that are the user's, each with what tells it apart.
+        public (string Name, string Marker)[] UserEntries()
+            =>
+            [
+                .. FileEntries().Where(entry => entry!["PresetKey"] is null)
+                    .Select(entry => (entry!["Name"]!.GetValue<string>(), entry["Json"]!["Marker"]!.GetValue<string>())),
+            ];
+
+        public void Dispose() => Process.Dispose();
+    }
+
+    // A home's preferences in memory.
+    internal sealed class MemoryPreferences : IPreferences
+    {
+        private readonly Dictionary<string, object?> _values = [];
+
+        public void Set<T>(string key, T value) => _values[key] = value;
+
+        public T Get<T>(string key, T defaultValue)
+            => _values.TryGetValue(key, out object? value) && value is T typed ? typed : defaultValue;
+    }
+}

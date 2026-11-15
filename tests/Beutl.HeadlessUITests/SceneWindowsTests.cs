@@ -354,3 +354,360 @@ public sealed class SceneWindowsTests
         {
             Assert.That((window.IsVisible, shown), Is.EqualTo((true, (bool?)true)));
             Assert.That(window.View.EditorArea.DataContext, Is.SameAs(editor));
+            Assert.That(setup.Editors.SelectedTabItem.Value, Is.SameAs(setup.TabOf(first)));
+        }
+    }
+
+    // A version-control operation closes the project and opens it again in one transition, as a rename does. The window waits
+    // for the editor of the new model.
+    [AvaloniaTest]
+    public async Task The_window_waits_for_the_new_editor_when_its_project_is_opened_again([Values] bool rename)
+    {
+        await using Setup setup = await Setup.StartAsync(2);
+        Scene first = setup.Scenes[0], second = setup.Scenes[1];
+        setup.Editors.ActivateTabItem(first);
+        EditViewModel old = setup.EditorOf(second);
+        setup.Detach(second);
+        SceneWindow window = setup.WindowOf(second);
+
+        if (rename)
+        {
+            setup.Main.SceneDiskRename.PromptNewNameAsync = _ => Task.FromResult<string?>("renamed");
+            await setup.Main.RenameSceneTabAsync(setup.TabOf(second)).WaitAsync(s_timeout);
+        }
+        else
+        {
+            await using ProjectService.ProjectTransitionScope transition
+                = await setup.Main.ProjectService.BeginRenameTransitionAsync(this);
+            await transition.HoldOpeningsAsync();
+            Assert.That(transition.TryKeepFile(setup.ProjectFile), Is.True);
+            ProjectSession session = setup.Main.ProjectService.Sessions.Find(setup.ProjectFile)!;
+            await transition.CloseSessionAsync(session, ProjectService.ProjectCloseIntent.SaveChanges);
+            HeadlessTestHelpers.Settle();
+            Assert.That(window.IsVisible, Is.True, "It closed while the project was closed.");
+            await transition.OpenProjectAsync(setup.ProjectFile);
+        }
+
+        HeadlessTestHelpers.Settle();
+        SceneInItsOwnWindow scene = setup.Editors.DetachedScenes.Single();
+        var editor = (EditViewModel)scene.Tab.Value!.Context.Value;
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(window.IsVisible, Is.True);
+            Assert.That(scene.Window, Is.SameAs(window));
+            Assert.That(editor, Is.Not.SameAs(old));
+            Assert.That(Path.GetFileNameWithoutExtension(editor.Scene.Uri!.LocalPath), Is.EqualTo(rename ? "renamed" : "second"));
+            Assert.That(window.View.EditorArea.DataContext, Is.SameAs(editor));
+            Assert.That(setup.Editors.SelectedTabItem.Value?.Context.Value.Object, Is.Not.SameAs(editor.Scene));
+            Assert.That(IEditorWindowHost.Find(editor), Is.SameAs(window));
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task What_the_editor_shows_goes_to_the_scene_window()
+    {
+        await using Setup setup = await Setup.StartAsync(2);
+        Scene first = setup.Scenes[0], second = setup.Scenes[1];
+        EditViewModel editor = setup.EditorOf(second);
+        setup.Editors.ActivateTabItem(second);
+        HeadlessTestHelpers.Settle();
+        BeutlDockFactory factory = editor.DockHost.Factory;
+        BeutlToolDockable tool = factory.EnumerateTools().First();
+        factory.FloatDockable(tool);
+        HeadlessTestHelpers.Settle();
+        var floating = (Window)factory.FindRoot(tool, _ => true)!.Window!.Host!;
+        Assert.That(floating.Owner, Is.SameAs(setup.MainWindow));
+
+        await RunAsync(Entry(setup.Main.Commands, Strings.Scene, Strings.OpenInOwnWindow));
+        SceneWindow window = setup.WindowOf(second);
+        HeadlessTestHelpers.Settle();
+        Assert.That(setup.Editors.SelectedTabItem.Value, Is.SameAs(setup.TabOf(first)));
+
+        editor.GetRequiredService<INotificationService>().ShowInformation("In the scene window", "message");
+        Task<FAContentDialogResult> asked = new FAContentDialog { Title = "Asked", CloseButtonText = "Close" }.ShowForEditorAsync(editor);
+        FAContentDialog dialog = await DialogOnAsync<FAContentDialog>(window);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(DialogsOn(setup.MainWindow), Is.Empty);
+            Assert.That(NotificationsIn(window.View), Does.Contain("In the scene window"));
+            Assert.That(NotificationsIn(setup.MainView), Does.Not.Contain("In the scene window"));
+            Assert.That((floating.Owner, floating.IsVisible), Is.EqualTo(((WindowBase?)window, true)), "The floating tool window stays behind.");
+        }
+
+        dialog.Hide();
+        await asked.WaitAsync(s_timeout);
+        // Dock can give a tool floated next the first floating window as its owner.
+        BeutlToolDockable another = factory.EnumerateTools().First(other => other != tool);
+        factory.FloatDockable(another);
+        HeadlessTestHelpers.Settle();
+        var floatedThere = (Window)factory.FindRoot(another, _ => true)!.Window!.Host!;
+        Assert.That(floatedThere.IsVisible, Is.True);
+
+        window.Close();
+        HeadlessTestHelpers.Settle();
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((floating.Owner, floating.IsVisible), Is.EqualTo(((WindowBase?)setup.MainWindow, true)));
+            Assert.That(floatedThere.IsVisible, Is.True, "A floating tool window was left hidden.");
+        }
+
+        ((IHostWindow)floatedThere).Exit();
+        ((IHostWindow)floating).Exit();
+        HeadlessTestHelpers.Settle();
+    }
+
+    // A scene the main window showed before it went to a window of its own: the first tool floated there belongs to that window.
+    [AvaloniaTest]
+    public async Task A_tool_floated_in_the_scene_window_belongs_to_it()
+    {
+        await using Setup setup = await Setup.StartAsync(2);
+        Scene first = setup.Scenes[0], second = setup.Scenes[1];
+        setup.Editors.ActivateTabItem(second);
+        HeadlessTestHelpers.Settle();
+        setup.Editors.ActivateTabItem(first);
+        HeadlessTestHelpers.Settle();
+        setup.Detach(second);
+        SceneWindow window = setup.WindowOf(second);
+        BeutlDockFactory factory = setup.EditorOf(second).DockHost.Factory;
+        BeutlToolDockable tool = factory.EnumerateTools().First();
+
+        factory.FloatDockable(tool);
+        HeadlessTestHelpers.Settle();
+
+        var floating = (Window)factory.FindRoot(tool, _ => true)!.Window!.Host!;
+        Assert.That((floating.Owner, floating.IsVisible), Is.EqualTo(((WindowBase?)window, true)));
+        ((IHostWindow)floating).Exit();
+        HeadlessTestHelpers.Settle();
+    }
+
+    // A dock layout applied in the window of a scene leaves the project list of the main window as it is. That window has no
+    // list beside its editor, so the agent layout halves it between the agent and the preview.
+    [AvaloniaTest]
+    public async Task A_layout_in_the_scene_window_leaves_the_project_list_alone()
+    {
+        await using Setup setup = await Setup.StartAsync(2);
+        Scene second = setup.Scenes[1];
+        setup.Editors.ActivateTabItem(setup.Scenes[0]);
+        setup.Detach(second);
+        setup.Main.ProjectList.IsExpanded.Value = false;
+        BuiltInDockLayout withList = BuiltInDockLayouts.All.First(BuiltInDockLayouts.ShowsProjectList);
+
+        setup.ViewModelOf(second).Commands.MenuBar.ApplyBuiltInDockLayout.Execute(
+            new BuiltInDockLayoutItem(withList, BuiltInDockLayouts.GetDisplayName(withList)));
+        HeadlessTestHelpers.Settle();
+
+        Assert.That(setup.Main.ProjectList.IsExpanded.Value, Is.False);
+        Assert.That(setup.EditorOf(second).DockHost.CaptureLayout().ContainsKey(DockLayoutProjectList.Key), Is.False);
+        Assert.That(withList, Is.EqualTo(BuiltInDockLayout.Agent));
+        Assert.That(setup.EditorOf(second).DockHost.Factory.GetAnchoredDock(DockAnchor.Left)!.Proportion, Is.EqualTo(0.5));
+    }
+
+    [AvaloniaTest]
+    public async Task One_player_plays_at_a_time_between_the_main_window_and_the_scene_window()
+    {
+        await using Setup setup = await Setup.StartAsync(2);
+        Scene first = setup.Scenes[0], second = setup.Scenes[1];
+        setup.Editors.ActivateTabItem(first);
+        setup.Detach(second);
+        PlayerViewModel playing = setup.EditorOf(first).Player, starting = setup.EditorOf(second).Player;
+        var playback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        PlaybackOf(playing) = playback.Task;
+        playing.IsPlaying.Value = true;
+
+        starting.ShuttleForward();
+        await HeadlessTestHelpers.WaitUntilAsync(() => !playing.IsPlaying.Value, s_timeout, "The main window plays on.");
+
+        playback.TrySetResult();
+        await playing.Pause().WaitAsync(s_timeout);
+        await starting.Pause().WaitAsync(s_timeout);
+    }
+
+    private static void Press(Window window, string id)
+    {
+        KeyGesture gesture = GetCommandGestureExtension.GetKeyGesture(typeof(MainViewExtension), id)!;
+        window.KeyPress(gesture.Key, (RawInputModifiers)gesture.KeyModifiers, PhysicalKey.None, null);
+        HeadlessTestHelpers.Settle();
+    }
+
+    private static void Edit(EditViewModel editor, int seconds)
+    {
+        editor.Scene.Duration.Value = MediaTime.FromSeconds(seconds);
+        editor.HistoryManager.Commit();
+    }
+
+    private static MediaTime ReadDuration(Scene scene) => TwoMainWindows.ReadDuration(scene);
+
+    private static string?[] NotificationsIn(INotificationHost view)
+        => [.. view.NotificationPanel.Children.Concat(view.HiddenNotificationPanel.Children).OfType<FAInfoBar>().Select(static bar => bar.Title)];
+
+    private static string?[] MessagesIn(INotificationHost view)
+        => [.. view.NotificationPanel.Children.Concat(view.HiddenNotificationPanel.Children).OfType<FAInfoBar>().Select(static bar => bar.Message)];
+
+    private static MainMenuItem Entry(WindowCommands commands, params string[] headers)
+    {
+        IReadOnlyList<MainMenuItem> items = commands.MenuItems;
+        foreach (string header in headers[..^1])
+            items = items.Single(item => item.Header == header).Items!;
+        return items.Single(item => item.Header == headers[^1]);
+    }
+
+    private static Task RunAsync(MainMenuItem entry)
+    {
+        HeadlessTestHelpers.Settle();
+        Assert.That(entry.Command!.CanExecute(entry.CommandParameter), Is.True, entry.Header);
+        return MenuBarViewModel.ExecuteCommandAsync(entry.Command!);
+    }
+
+    private static bool IsListedAsEnabled(ICommandWindow window, string id)
+    {
+        window.Commands.CommandPalette.Open();
+        try
+        {
+            return window.Commands.CommandPalette.FilteredCommands.Single(item => item.Command.Id == id).IsEnabled;
+        }
+        finally
+        {
+            window.Commands.CommandPalette.Close();
+        }
+    }
+
+    private static FAContentDialog[] DialogsOn(Window window) => [.. window.GetVisualDescendants().OfType<FAContentDialog>()];
+
+    private static async Task<TDialog> DialogOnAsync<TDialog>(Window window)
+        where TDialog : FAContentDialog
+    {
+        TDialog? dialog = null;
+        await HeadlessTestHelpers.WaitUntilAsync(() =>
+        {
+            HeadlessTestHelpers.Render();
+            dialog = DialogsOn(window).OfType<TDialog>().SingleOrDefault();
+            return dialog is not null && !dialog.IsAnimating(Visual.OpacityProperty);
+        }, s_timeout, $"{typeof(TDialog).Name} did not open on the window.");
+        return dialog!;
+    }
+
+    private static void Confirm(FAContentDialog dialog)
+        => HeadlessTestHelpers.Click(dialog.GetVisualDescendants().OfType<Button>().Single(button => button.Name == "PrimaryButton"));
+
+    private static string CreatePicture(Project project)
+    {
+        const string Png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        string path = Path.Combine(Path.GetDirectoryName(project.Uri!.LocalPath)!, "picture.png");
+        File.WriteAllBytes(path, Convert.FromBase64String(Png));
+        return path;
+    }
+
+    private static IStorageFile PickedFile(string path)
+    {
+        var file = new Mock<IStorageFile>();
+        file.SetupGet(item => item.Path).Returns(new Uri(path));
+        return file.Object;
+    }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_playbackTask")]
+    private static extern ref Task PlaybackOf(PlayerViewModel player);
+
+    // A main window as App makes it, with a project of several scenes open in it.
+    private sealed class Setup : IAsyncDisposable
+    {
+        private Setup(ShownMainWindows windows, string projectFile)
+        {
+            Windows = windows;
+            ProjectFile = projectFile;
+        }
+
+        public ShownMainWindows Windows { get; }
+
+        public MainViewModel Main => Windows[0];
+
+        public Window MainWindow => Windows.WindowOf(Main);
+
+        public MainView MainView => MainWindows.FindMainView(MainWindow)!;
+
+        public EditorService Editors => Main.EditorService;
+
+        public string ProjectFile { get; }
+
+        public Project Project => Main.ProjectService.CurrentProject.Value!;
+
+        public Scene[] Scenes => [.. Project.Items.OfType<Scene>()];
+
+        // Called with each window of a scene once it is made.
+        public Action<SceneWindow>? CreatingSceneWindow
+        {
+            get => Windows.SceneWindowCreated;
+            set => Windows.SceneWindowCreated = value;
+        }
+
+        public static async Task<Setup> StartAsync(int scenes, int windows = 1)
+        {
+            ShownMainWindows shown = await ShownMainWindows.StartAsync(windows, withViews: true, withKeys: true);
+            string file = WriteProject(scenes);
+            await TwoMainWindows.OpenProjectAsync(shown[0], file);
+            return new Setup(shown, file);
+        }
+
+        // Scenes named first, second, third and so on.
+        private static string WriteProject(int count)
+        {
+            string folder = Path.Combine(TestShell.NewWorkspace($"scene-windows-{Guid.NewGuid():N}"), "scene-windows");
+            string[] names = ["first", "second", "third", "fourth"];
+            var project = new Project { Uri = UriHelper.CreateFromPath(Path.Combine(folder, "scene-windows.bep")) };
+            foreach (string name in names[..count])
+            {
+                var scene = new Scene(64, 64, name)
+                {
+                    Uri = UriHelper.CreateFromPath(Path.Combine(folder, name, $"{name}.scene")),
+                    Duration = { Value = MediaTime.FromSeconds(30) },
+                };
+                CoreSerializer.StoreToUri(scene, scene.Uri);
+                project.Items.Add(scene);
+            }
+
+            CoreSerializer.StoreToUri(project, project.Uri);
+            return project.Uri.LocalPath;
+        }
+
+        public EditorTabItem TabOf(Scene scene) => Editors.TabItems.Single(tab => tab.Context.Value?.Object == scene);
+
+        public EditViewModel EditorOf(Scene scene) => (EditViewModel)TabOf(scene).Context.Value;
+
+        public SceneInItsOwnWindow Detach(Scene scene)
+        {
+            SceneInItsOwnWindow detached = Editors.Detach(TabOf(scene))!;
+            Assert.That(detached, Is.Not.Null);
+            HeadlessTestHelpers.Settle();
+            return detached;
+        }
+
+        public SceneWindow WindowOf(Scene scene)
+            => (SceneWindow)Editors.DetachedScenes.Single(detached => detached.Tab.Value?.Context.Value?.Object == scene).Window!;
+
+        public SceneWindowViewModel ViewModelOf(Scene scene) => (SceneWindowViewModel)WindowOf(scene).DataContext!;
+
+        // Opens the scene list of the title bar, and returns the button of scene's row that opens it in its own window.
+        public async Task<Button> OpenSceneListAsync(Scene scene)
+        {
+            TitleBreadcrumbBar bar = MainView.TitleBreadcrumbBar;
+            Button fileButton = bar.FindControl<Button>("FileButton")!;
+            if (fileButton.Flyout is { IsOpen: false } flyout)
+                flyout.ShowAt(fileButton);
+
+            EditorTabItem tab = TabOf(scene);
+            Button? button = null;
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+            {
+                HeadlessTestHelpers.Render();
+                button = MainWindow.GetVisualDescendants().OfType<Button>()
+                    .FirstOrDefault(item => item.Name == "OpenInOwnWindowButton" && ReferenceEquals(item.DataContext, tab));
+                return button is not null;
+            }, s_timeout, "The scene list has no row for the scene.");
+            return button!;
+        }
+
+        public ListBox SceneList()
+            => MainWindow.GetVisualDescendants().OfType<ListBox>().Single(list => ReferenceEquals(list.ItemsSource, Editors.TabItems));
+
+        public ValueTask DisposeAsync() => Windows.DisposeAsync();
+    }
+}

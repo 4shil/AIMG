@@ -376,3 +376,382 @@ public sealed class SessionScopedEditorServicesTests
                 Assert.That(TestShell.Editor.ProjectAssets, Is.SameAs(secondWorkspace.ProjectAssets));
             });
 
+            // A project in the background can still be checked for unused assets.
+            Beutl.Editor.ProjectAssetPreview preview = await firstWorkspace.ProjectAssets!.PreviewAsync(firstSession.Project, CancellationToken.None);
+            Assert.That(preview, Is.Not.Null);
+
+            Assert.That(await TestShell.Project.TryCloseProjectAsync(secondSession.Project, ProjectService.ProjectCloseIntent.SaveChanges), Is.True);
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(Registry.ActiveSession.Value, Is.Null);
+                Assert.That(pickers.IsAvailable(PaletteScope.Project), Is.False, "Without an active project there are no project palettes.");
+                Assert.That(secondWorkspace.ProjectAssets!.CurrentProject.Value, Is.Null);
+            });
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Each_project_is_tracked_by_its_own_coordinator_until_it_closes()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            VersionControlCoordinators versionControl = TestShell.MainViewModel.VersionControl;
+            string first = await CreateClosedProjectAsync("coordinator-per-project-background");
+            string second = await CreateClosedProjectAsync("coordinator-per-project-foreground");
+            VersionControlCoordinator standby = versionControl.Current;
+            Assert.That(standby.TrackedProject, Is.Null);
+
+            (ProjectSession background, EditViewModel backgroundEditor, ProjectSession foreground, EditViewModel foregroundEditor)
+                = await OpenTwoProjectsAsync(first, second);
+            VersionControlCoordinator backgroundCoordinator = (VersionControlCoordinator)TestShell.Editor.WorkspaceFor(background).VersionControl!;
+            VersionControlCoordinator foregroundCoordinator = versionControl.Current;
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(backgroundCoordinator, Is.SameAs(standby), "The coordinator that waited claimed the first project.");
+                Assert.That(foregroundCoordinator, Is.Not.SameAs(backgroundCoordinator));
+                Assert.That(backgroundCoordinator.TrackedProject, Is.SameAs(background.Project));
+                Assert.That(foregroundCoordinator.TrackedProject, Is.SameAs(foreground.Project));
+                Assert.That(versionControl.Active.Value, Is.SameAs(foregroundCoordinator));
+                Assert.That(backgroundEditor.GetService(typeof(IProjectVersionControlCoordinator)), Is.SameAs(backgroundCoordinator));
+                Assert.That(foregroundEditor.GetService(typeof(IProjectVersionControlCoordinator)), Is.SameAs(foregroundCoordinator));
+                Assert.That(versionControl.All, Has.Count.EqualTo(3), "Two projects and the coordinator waiting for the next one.");
+            });
+
+            Func<CancellationToken, Task<GitIdentity?>> requestIdentity = _ => Task.FromResult<GitIdentity?>(null);
+            versionControl.RequestIdentityAsync = requestIdentity;
+            Assert.That(versionControl.All.Select(c => c.RequestIdentityAsync), Is.All.SameAs(requestIdentity));
+
+            Assert.That(await TestShell.Project.TryCloseProjectAsync(background.Project, ProjectService.ProjectCloseIntent.SaveChanges), Is.True);
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(backgroundCoordinator.TrackedProject, Is.Null);
+                Assert.That(versionControl.All, Does.Not.Contain(backgroundCoordinator));
+                Assert.That(versionControl.Current, Is.SameAs(foregroundCoordinator));
+                Assert.That(foregroundCoordinator.TrackedProject, Is.SameAs(foreground.Project));
+            });
+
+            // A project opened later is claimed by a coordinator that asks for the identity the same way.
+            Assert.That(versionControl.All.Last().RequestIdentityAsync, Is.SameAs(requestIdentity));
+        }
+        finally
+        {
+            TestShell.MainViewModel.VersionControl.RequestIdentityAsync = null;
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task The_workspace_of_a_closed_project_is_let_go()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            (ProjectSession background, _, ProjectSession foreground, _) = await OpenTwoProjectsAsync("workspace-release");
+            EditorWorkspace backgroundWorkspace = TestShell.Editor.WorkspaceFor(background);
+            Assert.That(TestShell.Editor.Workspaces, Does.Contain(backgroundWorkspace));
+
+            Assert.That(await TestShell.Project.TryCloseProjectAsync(background.Project, ProjectService.ProjectCloseIntent.SaveChanges), Is.True);
+            HeadlessTestHelpers.Settle();
+            // Released once nothing holds it, the next time the active project changes.
+            Assert.That(await TestShell.Project.TryCloseProjectAsync(foreground.Project, ProjectService.ProjectCloseIntent.SaveChanges), Is.True);
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(backgroundWorkspace.Project.Value, Is.Null);
+                Assert.That(backgroundWorkspace.IsIdle, Is.True);
+                Assert.That(TestShell.Editor.Workspaces, Does.Not.Contain(backgroundWorkspace));
+                Assert.That(TestShell.Editor.ActiveWorkspace.Value, Is.SameAs(TestShell.Editor.ShellWorkspace));
+            });
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Outputs_of_every_project_are_counted_as_running()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            (ProjectSession background, EditViewModel backgroundEditor, _, _) = await OpenTwoProjectsAsync("running-outputs");
+            EditorWorkspace backgroundWorkspace = TestShell.Editor.WorkspaceFor(background);
+            var outputContext = new StubOutputContext(backgroundEditor.Scene);
+            using var output = new OutputProfileItem(
+                outputContext, backgroundEditor, backgroundWorkspace);
+            Assert.That(output.TryStart(out Task? execution), Is.True);
+            await outputContext.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            try
+            {
+                Assert.Multiple(() =>
+                {
+                    Assert.That(backgroundWorkspace.Activity.CountOf(SessionActivityKind.Output), Is.Positive);
+                    Assert.That(TestShell.Editor.ActiveWorkspace.Value.Activity.CountOf(SessionActivityKind.Output), Is.Zero);
+                    Assert.That(TestShell.Editor.RunningOutputs.Value, Is.EqualTo(new[] { output }));
+                });
+                using IDisposable? mutation = TestShell.Editor.ActiveWorkspace.Value.TryBeginWorktreeMutation();
+                Assert.That(mutation, Is.Not.Null, "The background export does not hold the active project's files.");
+            }
+            finally
+            {
+                outputContext.Finish();
+                await execution!.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            Assert.That(TestShell.Editor.RunningOutputs.Value, Is.Empty);
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Eviction_keeps_the_proxies_of_every_loaded_project()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            (ProjectSession background, EditViewModel backgroundEditor, ProjectSession foreground, EditViewModel foregroundEditor)
+                = await OpenTwoProjectsAsync("proxy-sources");
+            string backgroundMedia = AddImage(backgroundEditor.Scene, background.FilePath!);
+            string foregroundMedia = AddImage(foregroundEditor.Scene, foreground.FilePath!);
+            string directory = TestShell.NewWorkspace("proxy-sources-store");
+            var config = new GlobalConfiguration();
+            config.ProxyStoreConfig.StoreRootPath.Value = Path.Combine(directory, "proxy-store");
+            await using var proxy = new ProxyMediaServices(config, TestShell.Notifications, new Beutl.Media.Decoding.DecoderRegistry(config.ExtensionConfig));
+
+            IReadOnlySet<string> sources = proxy.CollectOpenProjectSources();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(sources, Does.Contain(Path.GetFullPath(foregroundMedia)));
+                Assert.That(sources, Does.Contain(Path.GetFullPath(backgroundMedia)), "A project in the background keeps its proxies too.");
+            });
+
+            // A project that closes no longer protects its sources.
+            Assert.That(await TestShell.Project.TryCloseProjectAsync(background.Project, ProjectService.ProjectCloseIntent.DiscardChanges), Is.True);
+            HeadlessTestHelpers.Settle();
+            Assert.That(proxy.CollectOpenProjectSources(), Does.Not.Contain(Path.GetFullPath(backgroundMedia)));
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    private static string AddImage(Scene scene, string projectFile)
+    {
+        string media = Path.Combine(Path.GetDirectoryName(projectFile)!, $"media-{Guid.NewGuid():N}.png");
+        File.WriteAllBytes(media, [0]);
+        var source = new ImageSource();
+        source.ReadFrom(new Uri(media));
+        var element = new Element();
+        element.Objects.Add(new SourceImage { Source = { Value = source } });
+        scene.Children.Add(element);
+        return media;
+    }
+
+    [AvaloniaTest]
+    public void A_project_loaded_before_the_editor_service_joins_the_overlap_ledger()
+    {
+        var registry = new ProjectSessionRegistry(new BeutlApplication());
+        string file = Path.Combine(TestShell.NewWorkspace("preloaded-project-ledger"), "background.bep");
+        var project = new Project { Uri = UriHelper.CreateFromPath(file) };
+        registry.Add(project, TestShell.FontManager.Fork());
+
+        var editors = new EditorService(
+            new Beutl.Api.Services.ExtensionProvider(new ExtensionConfig()), (_, _) => { }, TestShell.CreateEditorServices(), registry);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(registry.ActiveSession.Value, Is.Null, "the project stays loaded in the background");
+            Assert.That(
+                registry.Ledger.Workspaces.Any(workspace => workspace.IsAt(file)),
+                Is.True,
+                "a project loaded before the editor service is still in the ledger the overlap checks read");
+            Assert.That(editors.Workspaces.Any(workspace => workspace.IsAt(file)), Is.True);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Closing_the_only_project_lets_its_workspace_go()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            string file = await CreateClosedProjectAsync("only-project-release");
+            await TestShell.Project.OpenProject(file);
+            HeadlessTestHelpers.Settle();
+            EditorWorkspace workspace = TestShell.Editor.WorkspaceFor(Registry.ActiveSession.Value!);
+
+            Assert.That(await TestShell.Project.TryCloseProjectAsync(
+                workspace.Project.Value!, ProjectService.ProjectCloseIntent.SaveChanges), Is.True);
+            HeadlessTestHelpers.Settle();
+
+            Assert.That(TestShell.Editor.Workspaces, Does.Not.Contain(workspace));
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_project_being_created_is_tracked_by_the_coordinator_that_prepared_it()
+    {
+        await TestReset.ResetShellAsync();
+        VersionControlCoordinators versionControl = TestShell.MainViewModel.VersionControl;
+        try
+        {
+            string other = await CreateClosedProjectAsync("creation-other");
+            VersionControlCoordinator creator = versionControl.Current;
+            INewProjectVersionControlSetup setup = versionControl.BeginNewProject();
+            try
+            {
+                // Another project activates while the creation still prepares its project.
+                await TestShell.Project.OpenProject(other);
+                HeadlessTestHelpers.Settle();
+                Assert.Multiple(() =>
+                {
+                    Assert.That(creator.TrackedProject, Is.Null, "The preparing coordinator waits for its project.");
+                    Assert.That(versionControl.Current.TrackedProject, Is.SameAs(TestShell.Project.CurrentProject.Value));
+                });
+
+                Project created = (await TestShell.Project.CreateProject(
+                    320, 180, new Rational(30), 44100, "creation-created", TestShell.NewWorkspace("creation-created")))!;
+                HeadlessTestHelpers.Settle();
+                Assert.That(creator.TrackedProject, Is.SameAs(created));
+            }
+            finally
+            {
+                await setup.DisposeAsync();
+            }
+
+            HeadlessTestHelpers.Settle();
+            Assert.That(versionControl.All, Does.Contain(creator));
+
+            // A creation that ends without its project lets the preparing coordinator go.
+            VersionControlCoordinator unused = versionControl.All.Single(c => c.TrackedProject is null);
+            await versionControl.BeginNewProject().DisposeAsync();
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(versionControl.All, Does.Not.Contain(unused));
+                Assert.That(versionControl.All.Count(c => c.TrackedProject is null), Is.EqualTo(1));
+            });
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    // Opens a project, then a second one, each showing its scene. The first one goes to the background.
+    private static async Task<(ProjectSession Background, EditViewModel BackgroundEditor, ProjectSession Foreground, EditViewModel ForegroundEditor)>
+        OpenTwoProjectsAsync(string name)
+        => await OpenTwoProjectsAsync(
+            await CreateClosedProjectAsync($"{name}-background"),
+            await CreateClosedProjectAsync($"{name}-foreground"));
+
+    private static async Task<(ProjectSession Background, EditViewModel BackgroundEditor, ProjectSession Foreground, EditViewModel ForegroundEditor)>
+        OpenTwoProjectsAsync(string first, string second)
+    {
+        await TestShell.Project.OpenProject(first);
+        HeadlessTestHelpers.Settle();
+        ProjectSession background = Registry.ActiveSession.Value!;
+        var backgroundEditor = (EditViewModel)TestShell.Editor.SelectedTabItem.Value!.Context.Value;
+        await TestShell.Project.OpenProject(second);
+        HeadlessTestHelpers.Settle();
+        ProjectSession foreground = Registry.ActiveSession.Value!;
+        var foregroundEditor = (EditViewModel)TestShell.Editor.SelectedTabItem.Value!.Context.Value;
+        return (background, backgroundEditor, foreground, foregroundEditor);
+    }
+
+    private static async Task<string> CreateClosedProjectAsync(string name)
+    {
+        Project project = (await TestShell.Project.CreateProject(
+            320, 180, new Rational(30), 44100, name, TestShell.NewWorkspace($"session-scoped-{name}")))!;
+        HeadlessTestHelpers.Settle();
+        string file = project.Uri!.LocalPath;
+        Assert.That(await TestShell.Project.TryCloseProjectAsync(project, ProjectService.ProjectCloseIntent.SaveChanges), Is.True);
+        HeadlessTestHelpers.Settle();
+        return file;
+    }
+
+    private sealed class StubOutputContext(CoreObject obj) : IOutputContext
+    {
+        private readonly TaskCompletionSource _finish = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public int DisposeCalls { get; private set; }
+
+        public TaskCompletionSource Started { get; } = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public OutputExtension Extension => throw new NotSupportedException();
+
+        public CoreObject Object { get; } = obj;
+
+        public IReactiveProperty<string> Name { get; } = new ReactivePropertySlim<string>("Output");
+
+        public async Task RunAsync(CancellationToken cancellationToken)
+        {
+            Started.TrySetResult();
+            await _finish.Task.WaitAsync(cancellationToken);
+        }
+
+        public void Finish() => _finish.TrySetResult();
+
+        public void Dispose()
+        {
+            DisposeCalls++;
+        }
+
+        public void WriteToJson(System.Text.Json.Nodes.JsonObject json)
+        {
+        }
+
+        public void ReadFromJson(System.Text.Json.Nodes.JsonObject json)
+        {
+        }
+    }
+
+    private sealed class StubEditorContext : IEditorContext
+    {
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        public CoreObject Object { get; } = new Scene { Uri = new Uri("file:///scene.scene") };
+
+        public EditorExtension Extension => Beutl.Services.PrimitiveImpls.SceneEditorExtension.Instance;
+
+        public IReactiveProperty<bool> IsEnabled { get; } = new ReactivePropertySlim<bool>(true);
+
+        public object? GetService(Type serviceType) => null;
+
+        public T? FindToolTab<T>(Func<T, bool> condition)
+            where T : IToolContext
+            => default;
+
+        public T? FindToolTab<T>()
+            where T : IToolContext
+            => default;
+
+        public bool OpenToolTab(IToolContext item) => false;
+
+        public void CloseToolTab(IToolContext item)
+        {
+        }
+    }
+}
