@@ -378,3 +378,383 @@ public class ElementTransitionTimelineTests
             window.MouseDown(press, MouseButton.Left);
             window.MouseMove(release, RawInputModifiers.LeftMouseButton);
             HeadlessTestHelpers.Settle(2);
+            double previewWidth = enterPart.Bounds.Width;
+            MediaTime durationDuringDrag = incoming.Model.EnterTransition.Value!.Duration.Value;
+            // The span grows to 0.75 s with the cut a third of the way in, so both halves of the ramp
+            // change their slope while the pointer moves, not only the dragged one.
+            TransitionPartLayout incomingDuringDrag = incoming.EnterTransitionPart.Value;
+            TransitionPartLayout outgoingDuringDrag = outgoing.ExitTransitionPart.Value;
+            window.MouseUp(release, MouseButton.Left);
+            HeadlessTestHelpers.Settle(3);
+            HeadlessTestHelpers.Render(3);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(previewWidth, Is.EqualTo(quarter * 2).Within(0.5));
+                Assert.That(durationDuringDrag, Is.EqualTo(MediaTime.FromSeconds(0.25)), "the drag previews without editing");
+                Assert.That(incomingDuringDrag.StartFraction, Is.EqualTo(1d / 3).Within(1e-6));
+                Assert.That(incomingDuringDrag.EndFraction, Is.EqualTo(1).Within(1e-6));
+                Assert.That(outgoingDuringDrag.StartFraction, Is.Zero);
+                Assert.That(outgoingDuringDrag.EndFraction, Is.EqualTo(1d / 3).Within(1e-6));
+                Assert.That(incoming.Model.EnterTransition.Value!.Duration.Value, Is.EqualTo(MediaTime.FromSeconds(0.5)));
+                Assert.That(outgoing.Model.ExitTransition.Value!.Duration.Value, Is.EqualTo(MediaTime.FromSeconds(0.25)));
+                Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(undoCount + 1));
+                Assert.That(incoming.Model.Start.Value, Is.EqualTo(MediaTime.FromSeconds(2)), "the handle must not move the clip");
+                Assert.That(enterPart.Bounds.Width, Is.EqualTo(quarter * 2).Within(0.5));
+            });
+
+            // The side that decides how the boundary blends also decides the curve both halves follow.
+            var easing = new CubicEaseInOut();
+            incoming.Model.EnterTransition.Value!.Easing.Value = easing;
+            HeadlessTestHelpers.Settle(3);
+            HeadlessTestHelpers.Render(3);
+            Assert.Multiple(() =>
+            {
+                Assert.That(enterPart.GetVisualDescendants().OfType<TransitionRamp>().Single().Easing, Is.SameAs(easing));
+                Assert.That(exitPart.GetVisualDescendants().OfType<TransitionRamp>().Single().Easing, Is.SameAs(easing));
+            });
+        }
+        finally
+        {
+            TestShell.Configuration.EditorConfig.IsTimelineSnapEnabled.Value = originalSnap;
+            TimelineTestHost.Close(view, window);
+        }
+    }
+
+    // 0.25 s is seven and a half frames at 30 fps, so snapping the duration on a press without a drag
+    // would change it. The element's name runs past the handle, which must stay above it.
+    [AvaloniaTest]
+    public async Task PressingAHandleWithoutDragging_LeavesTheDurationAlone()
+    {
+        Window? window = null;
+        TimelineTabView? view = null;
+        try
+        {
+            (EditViewModel editor, _, ElementViewModel incoming) = await OpenCut();
+            incoming.Model.Name.Value = "An element name long enough to run past the transition handle";
+            (view, window) = Show(incoming);
+            incoming.ApplyTransition(ElementEdge.Start, typeof(CrossDissolveTransition));
+            HeadlessTestHelpers.Settle(3);
+            HeadlessTestHelpers.Render(5);
+            int undoCount = editor.HistoryManager.UndoCount;
+            Border handle = FindElementView(view, incoming).FindControl<Border>("enterTransitionHandle")!;
+            Point press = handle.TranslatePoint(new Point(handle.Bounds.Width / 2, handle.Bounds.Height / 2), window)!.Value;
+            TimelineTestHost.WaitForHitTest(window, handle, press);
+
+            window.MouseMove(press);
+            window.MouseDown(press, MouseButton.Left);
+            window.MouseUp(press, MouseButton.Left);
+            HeadlessTestHelpers.Settle(3);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(incoming.Model.EnterTransition.Value!.Duration.Value, Is.EqualTo(MediaTime.FromSeconds(0.25)));
+                Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(undoCount));
+            });
+        }
+        finally
+        {
+            TimelineTestHost.Close(view, window);
+        }
+    }
+
+    // A disabled transition draws no ramp, but it can still be opened, edited and removed.
+    [AvaloniaTest]
+    public async Task ADisabledTransition_StaysEditableAndRemovable()
+    {
+        Window? window = null;
+        TimelineTabView? view = null;
+        try
+        {
+            (EditViewModel editor, _, ElementViewModel incoming) = await OpenCut();
+            (view, window) = Show(incoming);
+            var transition = new FadeTransition { IsEnabled = { Value = false } };
+            incoming.Model.EnterTransition.Value = transition;
+            HeadlessTestHelpers.Settle(3);
+
+            bool partVisible = incoming.EnterTransitionPart.Value.IsVisible;
+            Type? type = incoming.GetTransitionType(ElementEdge.Start);
+            incoming.EditTransition(ElementEdge.Start);
+            object? edited = TransitionTabOf(editor).Transition.Value;
+            TransitionTabOf(editor).ChangeType(null);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(partVisible, Is.False);
+                Assert.That(type, Is.EqualTo(typeof(FadeTransition)));
+                Assert.That(edited, Is.SameAs(transition));
+                Assert.That(incoming.Model.EnterTransition.Value, Is.Null);
+            });
+        }
+        finally
+        {
+            TimelineTestHost.Close(view, window);
+        }
+    }
+
+    // The transition editor follows the lock of the element that owns the transition.
+    [AvaloniaTest]
+    public async Task TheTransitionOfALockedElement_OpensReadOnly()
+    {
+        Window? window = null;
+        TimelineTabView? view = null;
+        try
+        {
+            (EditViewModel editor, ElementViewModel outgoing, ElementViewModel incoming) = await OpenCut();
+            (view, window) = Show(incoming);
+            incoming.ApplyTransition(ElementEdge.Start, typeof(CrossDissolveTransition));
+            HeadlessTestHelpers.Settle(3);
+
+            incoming.EditTransition(ElementEdge.Start);
+            PropertyEditorViewModel unlocked = EditorOf(editor);
+            bool readOnlyWhileUnlocked = !unlocked.CanEdit.Value;
+            bool typeEditableWhileUnlocked = TransitionTabOf(editor).CanEdit.Value;
+            incoming.Model.IsLocked.Value = true;
+            HeadlessTestHelpers.Settle(3);
+            bool readOnlyOnceLocked = !unlocked.CanEdit.Value;
+            bool typeEditableOnceLocked = TransitionTabOf(editor).CanEdit.Value;
+            // From the outgoing side the tool shows the locked incoming side, which decides the boundary.
+            outgoing.EditTransition(ElementEdge.End);
+            bool typeEditableFromOutgoing = TransitionTabOf(editor).CanEdit.Value;
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(readOnlyWhileUnlocked, Is.False);
+                Assert.That(typeEditableWhileUnlocked, Is.True);
+                Assert.That(readOnlyOnceLocked, Is.True);
+                Assert.That(typeEditableOnceLocked, Is.False);
+                Assert.That(typeEditableFromOutgoing, Is.False);
+            });
+        }
+        finally
+        {
+            TimelineTestHost.Close(view, window);
+        }
+
+        static PropertyEditorViewModel EditorOf(EditViewModel editor)
+            => TransitionTabOf(editor).Properties.Value!.Properties
+                .OfType<EasingEditorViewModel<Easing>>()
+                .Single();
+    }
+
+    // A clip that overlaps another on its layer is drawn above it; a transition dropped on it goes to it,
+    // not to the clip beneath.
+    [AvaloniaTest]
+    public async Task ATransitionDroppedOnOverlappingClips_GoesToTheClipUnderThePointer()
+    {
+        Window? window = null;
+        TimelineTabView? view = null;
+        try
+        {
+            (EditViewModel editor, ElementViewModel outgoing, _) = await OpenCut();
+            Element over = editor.Scene.Children.Last();
+            var shape = new RectShape();
+            var top = new Element { Start = { Value = MediaTime.FromSeconds(0.5) }, Length = { Value = MediaTime.FromSeconds(1) }, ZIndex = { Value = 0 } };
+            top.Objects.Add(shape);
+            editor.Scene.Children.Add(top);
+            HeadlessTestHelpers.Settle(3);
+            ElementViewModel topViewModel = outgoing.Timeline.GetViewModelFor(top)!;
+            (view, window) = Show(topViewModel);
+            Border border = FindElementView(view, topViewModel).FindControl<Border>("border")!;
+            Point point = new(3, border.Bounds.Height / 2);
+            using var transfer = new DataTransfer();
+            transfer.Add(DataTransferItem.Create(BeutlDataFormats.ClipTransition, TypeFormat.ToString(typeof(FadeTransition))));
+
+            border.RaiseEvent(new DragEventArgs(DragDrop.DropEvent, transfer, border, point, KeyModifiers.None));
+            HeadlessTestHelpers.Settle(3);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(top.EnterTransition.Value, Is.TypeOf<FadeTransition>());
+                Assert.That(outgoing.Model.EnterTransition.Value, Is.Null);
+                Assert.That(outgoing.Model.ExitTransition.Value, Is.Null);
+                Assert.That(over.EnterTransition.Value, Is.Null);
+            });
+        }
+        finally
+        {
+            TimelineTestHost.Close(view, window);
+        }
+    }
+
+    // A clip the compact layer draws, or one the timeline has not reached yet, has no ElementView under the
+    // pointer. The drop then looks for the clip at that row and time, and gives it a view model if it has none.
+    [AvaloniaTest]
+    public async Task ATransitionDroppedOutsideAnElementView_GoesToTheClipAtThatRowAndTime()
+    {
+        Window? window = null;
+        TimelineTabView? view = null;
+        try
+        {
+            (EditViewModel editor, ElementViewModel outgoing, _) = await OpenCut();
+            TimelineTabViewModel timeline = outgoing.Timeline;
+            (view, window) = Show(outgoing);
+            var added = new Element { Start = { Value = MediaTime.FromSeconds(6) }, Length = { Value = MediaTime.FromSeconds(1) }, ZIndex = { Value = 0 } };
+            added.Objects.Add(new RectShape());
+            editor.Scene.Children.Add(added);
+            Assert.That(timeline.FindViewModelFor(added), Is.Null);
+
+            Panel panel = view.FindControl<Panel>("TimelinePanel")!;
+            float scale = timeline.Options.Value.Scale;
+            double y = timeline.CalculateLayerTop(0) + FrameNumberHelper.LayerHeight / 2;
+            using var transfer = new DataTransfer();
+            transfer.Add(DataTransferItem.Create(BeutlDataFormats.ClipTransition, TypeFormat.ToString(typeof(FadeTransition))));
+            void Drop(double seconds) => panel.RaiseEvent(new DragEventArgs(
+                DragDrop.DropEvent, transfer, panel, new Point(MediaTime.FromSeconds(seconds).TimeToPixel(scale), y), KeyModifiers.None));
+
+            Drop(8);
+            Assert.That(added.EnterTransition.Value, Is.Null, "No clip is at that time.");
+
+            Drop(6.25);
+            HeadlessTestHelpers.Settle(3);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(added.EnterTransition.Value, Is.TypeOf<FadeTransition>());
+                Assert.That(timeline.FindViewModelFor(added), Is.Not.Null);
+            });
+        }
+        finally
+        {
+            TimelineTestHost.Close(view, window);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task DoubleClickingTheCut_AddsTheDefaultTransition_ThenEditsIt()
+    {
+        Window? window = null;
+        TimelineTabView? view = null;
+        try
+        {
+            (EditViewModel editor, ElementViewModel outgoing, ElementViewModel incoming) = await OpenCut();
+            (view, window) = Show(incoming);
+            Border border = FindElementView(view, incoming).FindControl<Border>("border")!;
+            string name = incoming.Model.Name.Value;
+
+            Point edge = border.TranslatePoint(new Point(3, border.Bounds.Height / 2), window)!.Value;
+            await DoubleClick(window, edge);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(incoming.Model.EnterTransition.Value, Is.TypeOf<CrossDissolveTransition>());
+                Assert.That(incoming.Model.EnterTransition.Value?.Duration.Value, Is.EqualTo(MediaTime.FromSeconds(0.25)));
+                Assert.That(outgoing.Model.ExitTransition.Value?.Duration.Value, Is.EqualTo(MediaTime.FromSeconds(0.25)));
+                Assert.That(incoming.Model.Name.Value, Is.EqualTo(name));
+            });
+
+            await DoubleClick(window, edge);
+            TransitionTabViewModel? tab = editor.FindToolTab<TransitionTabViewModel>();
+            Assert.Multiple(() =>
+            {
+                Assert.That(tab?.Transition.Value, Is.SameAs(incoming.Model.EnterTransition.Value));
+                Assert.That(tab?.Properties.Value?.Properties,
+                    Has.Some.TypeOf<EasingEditorViewModel<Easing>>());
+            });
+        }
+        finally
+        {
+            TimelineTestHost.Close(view, window);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task DoubleClickingAnEdgeWithNothingBeside_StillRenames()
+    {
+        Window? window = null;
+        TimelineTabView? view = null;
+        try
+        {
+            (_, _, ElementViewModel incoming) = await OpenCut();
+            (view, window) = Show(incoming);
+            ElementView element = FindElementView(view, incoming);
+            Border border = element.FindControl<Border>("border")!;
+
+            Point edge = border.TranslatePoint(new Point(border.Bounds.Width - 3, border.Bounds.Height / 2), window)!.Value;
+            await DoubleClick(window, edge);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(incoming.Model.ExitTransition.Value, Is.Null);
+                Assert.That(element.FindControl<TextBox>("textBox")!.IsVisible, Is.True);
+            });
+        }
+        finally
+        {
+            TimelineTestHost.Close(view, window);
+        }
+    }
+
+    // The transition tool, which the timeline opens on a transition.
+    private static TransitionTabViewModel TransitionTabOf(EditViewModel editor)
+    {
+        TransitionTabViewModel? tab = editor.FindToolTab<TransitionTabViewModel>();
+        Assert.That(tab, Is.Not.Null);
+        return tab!;
+    }
+
+    // Clicks once and lets the double-click window (500 ms by default) pass first. The first press on an
+    // element selects it, which on a cold run can take longer than that window, and after an earlier
+    // double-click the presses would count as a third and fourth click.
+    private static async Task DoubleClick(Window window, Point point)
+    {
+        window.MouseMove(point);
+        window.MouseDown(point, MouseButton.Left);
+        window.MouseUp(point, MouseButton.Left);
+        HeadlessTestHelpers.Settle(4);
+        await Task.Delay(1000);
+
+        window.MouseDown(point, MouseButton.Left);
+        window.MouseUp(point, MouseButton.Left);
+        window.MouseDown(point, MouseButton.Left);
+        window.MouseUp(point, MouseButton.Left);
+        HeadlessTestHelpers.Settle(4);
+    }
+
+    private static async Task<LibraryItemPickerFlyoutPresenter> OpenTypePicker(TransitionTabView view, Window window)
+    {
+        view.FindControl<DropDownPickerEditor>("typeEditor")!
+            .RaiseEvent(new RoutedEventArgs(DropDownPickerEditor.DropDownClickEvent));
+        LibraryItemPickerFlyoutPresenter? picker = null;
+        await HeadlessTestHelpers.WaitUntilAsync(() =>
+        {
+            HeadlessTestHelpers.Render(2);
+            picker = window.GetVisualDescendants().OfType<LibraryItemPickerFlyoutPresenter>().SingleOrDefault();
+            return picker != null;
+        });
+        HeadlessTestHelpers.Render(3);
+        return picker!;
+    }
+
+    // Two rectangles on layer 0 meeting at two seconds.
+    private static async Task<(EditViewModel Editor, ElementViewModel Outgoing, ElementViewModel Incoming)> OpenCut()
+    {
+        (EditViewModel editor, TimelineTabViewModel timeline) = await TimelineTestHost.OpenTimelineAsync(
+            $"element-transition-{Guid.NewGuid():N}",
+            [
+                new(MediaTime.Zero, MediaTime.FromSeconds(2), 0, new ElementSource.EngineObject(() => new RectShape())),
+                new(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3), 0, new ElementSource.EngineObject(() => new RectShape())),
+            ]);
+        Element outgoing = editor.Scene.Children.Single(model => model.Start.Value == MediaTime.Zero);
+        Element incoming = editor.Scene.Children.Single(model => model.Start.Value == MediaTime.FromSeconds(2));
+        editor.HistoryManager.Commit();
+        return (editor, timeline.GetViewModelFor(outgoing)!, timeline.GetViewModelFor(incoming)!);
+    }
+
+    private static (TimelineTabView View, Window Window) Show(ElementViewModel element)
+    {
+        var view = new TimelineTabView { DataContext = element.Timeline };
+        var window = new Window { Content = view, Width = 1200, Height = 420 };
+        window.Show();
+        HeadlessTestHelpers.Render(5);
+        return (view, window);
+    }
+
+    private static ElementView FindElementView(TimelineTabView view, ElementViewModel element)
+    {
+        return view.GetVisualDescendants().OfType<ElementView>()
+            .Single(v => ReferenceEquals(v.DataContext, element));
+    }
+}
+
+public sealed partial class UnregisteredPickerTransition : ClipTransition;

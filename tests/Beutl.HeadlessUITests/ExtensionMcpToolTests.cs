@@ -307,3 +307,312 @@ public sealed class ExtensionMcpToolTests
         var provider = new ExtensionProvider(TestShell.Configuration.ExtensionConfig);
         provider.AddExtensions(-45004, [Packaged("Test.Shared", new ToolExtension(
             [
+                new McpToolDefinition("undo", "Looks like a built-in tool."),
+                new McpToolDefinition("shared", "First provider.")
+            ],
+            _ => new(McpToolResult.Text("first"))))]);
+        provider.AddExtensions(-45005, [Packaged("Test.Shared", new ToolExtension(
+            [
+                new McpToolDefinition("shared", "Second provider."),
+                new McpToolDefinition("reserved", "Declares the routing argument.", Schema(
+                    """{"type":"object","properties":{"instanceId":{"type":"string"}}}"""))
+            ],
+            _ => new(McpToolResult.Text("second"))))]);
+        provider.AddExtensions(-45010, [Packaged("Test.Other", new ToolExtension(
+            [new McpToolDefinition("shared", "Another package's tool of the same name.")],
+            _ => new(McpToolResult.Text("other"))))]);
+        await using AgentHostEndpoint host = CreateHost(new EditorService(provider, TestShell.MainViewModel.AppServices, TestShell.Sessions), directory, Token);
+        try
+        {
+            await host.StartAsync();
+            await using McpClient client = await ConnectAsync(host);
+            IList<McpClientTool> tools = await client.ListToolsAsync();
+            CallToolResult shared = await client.CallToolAsync("Test.Shared.shared");
+            CallToolResult other = await client.CallToolAsync("Test.Other.shared");
+            CallToolResult undo = await client.CallToolAsync("undo");
+            CallToolResult prefixedUndo = await client.CallToolAsync("Test.Shared.undo");
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(tools.Count(tool => tool.Name == "undo"), Is.EqualTo(1));
+                Assert.That(tools.Single(tool => tool.Name == "undo").Description, Is.Not.EqualTo("Looks like a built-in tool."));
+                Assert.That(tools.Single(tool => tool.Name == "Test.Shared.undo").Description, Is.EqualTo("Looks like a built-in tool."));
+                Assert.That(tools.Single(tool => tool.Name == "Test.Shared.shared").Description, Is.EqualTo("First provider."));
+                Assert.That(tools.Select(tool => tool.Name), Does.Not.Contain("Test.Shared.reserved"));
+                Assert.That(Text(shared), Is.EqualTo("first"));
+                Assert.That(Text(other), Is.EqualTo("other"));
+                Assert.That(Text(undo), Does.Not.Contain("first"));
+                Assert.That(Text(prefixedUndo), Is.EqualTo("first"));
+            });
+
+            // Unloading the winner hands "Test.Shared.shared" to the other provider: same name, new
+            // definition, so the registry's tools version must still advance.
+            var registry = new AgentHostInstanceRegistry(directory);
+            long before = registry.Read().Single().ToolsVersion;
+            await provider.RemoveExtensions(-45004).DrainAsync();
+            IList<McpClientTool> replaced = await client.ListToolsAsync();
+            Assert.Multiple(() =>
+            {
+                Assert.That(replaced.Single(tool => tool.Name == "Test.Shared.shared").Description, Is.EqualTo("Second provider."));
+                Assert.That(registry.Read().Single().ToolsVersion, Is.EqualTo(before + 1));
+            });
+        }
+        finally
+        {
+            await host.StopAsync();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Get_started_describes_the_extensions_that_offer_tools()
+    {
+        await TestReset.ResetShellAsync();
+        string directory = CreateDirectory("beutl-extension-mcp-tests-");
+        var provider = new ExtensionProvider(TestShell.Configuration.ExtensionConfig);
+        provider.AddExtensions(-45011, [Packaged("Test.Voice", new ToolExtension(
+            [new McpToolDefinition("speak", "Speaks the text."), new McpToolDefinition("list_voices", "Lists voices.")],
+            _ => new(McpToolResult.Text("ok")),
+            "Synthesizes speech and writes WAV audio and WebVTT cue timings."))]);
+        await using AgentHostEndpoint host = CreateHost(new EditorService(provider, TestShell.MainViewModel.AppServices, TestShell.Sessions), directory, Token);
+        try
+        {
+            await host.StartAsync();
+            await using McpClient client = await ConnectAsync(host);
+
+            JsonNode guide = JsonNode.Parse(Text(await client.CallToolAsync("get_started")))!["value"]!;
+            JsonNode extension = guide["extensions"]!.AsArray().Single()!;
+            Assert.Multiple(() =>
+            {
+                Assert.That(extension["extension"]!.GetValue<string>(), Is.EqualTo("Test.Voice"));
+                Assert.That(extension["capabilities"]!.GetValue<string>(),
+                    Is.EqualTo("Synthesizes speech and writes WAV audio and WebVTT cue timings."));
+                Assert.That(extension["tools"]!.AsArray().Select(tool => tool!.GetValue<string>()),
+                    Is.EqualTo(new[] { "Test.Voice.speak", "Test.Voice.list_voices" }));
+            });
+
+            // The answer follows packages that come and go.
+            await provider.RemoveExtensions(-45011).DrainAsync();
+            Assert.That(JsonNode.Parse(Text(await client.CallToolAsync("get_started")))!["value"]!.AsObject().ContainsKey("extensions"), Is.False);
+        }
+        finally
+        {
+            await host.StopAsync();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    // The installed server runs a tool of an extension itself, with no editor, and sends it to a running Beutl, which has the
+    // same tool with its editor, when the call names the instance. Both list it under the prefix, so it is listed once.
+    [AvaloniaTest]
+    public async Task The_installed_server_runs_a_tool_headlessly_and_hands_a_call_that_names_an_instance_to_the_editor()
+    {
+        await TestReset.ResetShellAsync();
+        string directory = CreateDirectory("beutl-extension-mcp-tests-");
+        ExtensionProvider provider = TestShell.Extensions;
+        var editor = new EditorService(provider, TestShell.MainViewModel.AppServices, TestShell.Sessions);
+        Scene scene = OpenScene(editor, directory, "headless-scene");
+        var calls = new List<(string Name, object? Editor, bool UiThread)>();
+        ToolExtension Create() => new(
+            [new McpToolDefinition("where", "Names the edited object.")],
+            call =>
+            {
+                calls.Add((call.Name, call.EditorContext?.Object, Dispatcher.UIThread.CheckAccess()));
+                return new(McpToolResult.Text(call.EditorContext is null ? "headless" : "editor"));
+            },
+            "Tells where it runs.");
+        provider.AddExtensions(-45012, [Packaged("Test.Where", Create())]);
+        await using AgentHostEndpoint host = CreateHost(editor, directory, Token);
+        var headlessProvider = new ExtensionProvider(TestShell.Configuration.ExtensionConfig);
+        headlessProvider.AddExtensions(-45013, [Packaged("Test.Where", Create())]);
+        var headlessTools = new HeadlessExtensionTools(new ExtensionToolCatalog(
+            headlessProvider,
+            new HeadlessExtensionToolRunner(new HeadlessExtensionServices(headlessProvider, TestShell.Components)),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance));
+        HostApplicationBuilder builder = Host.CreateApplicationBuilder();
+        builder.Logging.ClearProviders();
+        builder.Services.AddAgentToolkitServer(directory);
+        builder.Services.AddSingleton(headlessTools);
+        builder.Services.AddSingleton(new LiveMcpBroker(new AgentHostInstanceRegistry(directory), () => Token));
+        var clientToServer = new Pipe();
+        var serverToClient = new Pipe();
+        builder.Services.AddMcpServer()
+            .WithStreamServerTransport(clientToServer.Reader.AsStream(), serverToClient.Writer.AsStream())
+            .WithAgentToolkitTools();
+        using IHost server = builder.Build();
+        try
+        {
+            await host.StartAsync();
+            await server.StartAsync();
+            await using McpClient client = await McpClient.CreateAsync(
+                new StreamClientTransport(clientToServer.Writer.AsStream(), serverToClient.Reader.AsStream()));
+
+            IList<McpClientTool> tools = await client.ListToolsAsync();
+            CallToolResult headless = await client.CallToolAsync("Test.Where.where");
+            CallToolResult live = await client.CallToolAsync(
+                "Test.Where.where", new Dictionary<string, object?> { ["instanceId"] = host.InstanceId });
+
+            Assert.Multiple(() =>
+            {
+                McpClientTool listed = tools.Single(tool => tool.Name == "Test.Where.where");
+                // Neither host lists the bare name, and the one tool is not listed twice or as live only.
+                Assert.That(tools.Select(tool => tool.Name), Does.Not.Contain("where"));
+                Assert.That(listed.Description, Does.Not.StartWith("Live only"));
+                Assert.That(listed.JsonSchema.GetProperty("properties").TryGetProperty("instanceId", out _), Is.True);
+                Assert.That(Text(headless), Is.EqualTo("headless"));
+                Assert.That(Text(live), Is.EqualTo("editor"));
+                Assert.That(calls, Has.Count.EqualTo(2));
+                Assert.That(calls[0], Is.EqualTo(("where", (object?)null, false)));
+                Assert.That(calls[1], Is.EqualTo(("where", (object?)scene, true)));
+            });
+        }
+        finally
+        {
+            await host.StopAsync();
+            await server.StopAsync();
+            await headlessTools.DisposeAsync();
+            await provider.RemoveExtensions(-45012).DrainAsync();
+            await editor.CloseTabItem(editor.SelectedTabItem.Value!, saveChanges: false);
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Extension_results_and_failures_reach_the_agent()
+    {
+        await TestReset.ResetShellAsync();
+        string directory = CreateDirectory("beutl-extension-mcp-tests-");
+        var provider = new ExtensionProvider(TestShell.Configuration.ExtensionConfig);
+        byte[] png = [0x89, 0x50, 0x4E, 0x47];
+        provider.AddExtensions(-45006, [Packaged("Test.Results", new ToolExtension(
+            [
+                new McpToolDefinition("image", "Returns an image."),
+                new McpToolDefinition("reject", "Reports an error."),
+                new McpToolDefinition("throw", "Throws.")
+            ],
+            call => call.Name switch
+            {
+                "image" => new(McpToolResult.Image(png, "image/png")),
+                "reject" => new(McpToolResult.Error("bad input")),
+                _ => throw new InvalidOperationException("boom")
+            }))]);
+        await using AgentHostEndpoint host = CreateHost(new EditorService(provider, TestShell.MainViewModel.AppServices, TestShell.Sessions), directory, Token);
+        try
+        {
+            await host.StartAsync();
+            await using McpClient client = await ConnectAsync(host);
+            CallToolResult image = await client.CallToolAsync("Test.Results.image");
+            CallToolResult rejected = await client.CallToolAsync("Test.Results.reject");
+            CallToolResult thrown = await client.CallToolAsync("Test.Results.throw");
+
+            Assert.Multiple(() =>
+            {
+                ImageContentBlock block = image.Content.OfType<ImageContentBlock>().Single();
+                Assert.That(block.MimeType, Is.EqualTo("image/png"));
+                Assert.That(block.DecodedData.ToArray(), Is.EqualTo(png));
+                Assert.That(rejected.IsError, Is.True);
+                Assert.That(Text(rejected), Is.EqualTo("bad input"));
+                Assert.That(thrown.IsError, Is.True);
+                Assert.That(ErrorCodeOf(thrown), Is.EqualTo(ErrorCode.ExtensionToolFailed));
+                Assert.That(Text(thrown), Does.Contain("boom"));
+            });
+        }
+        finally
+        {
+            await host.StopAsync();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Removed_extension_can_unload_while_its_tool_snapshot_is_retained()
+    {
+        var (catalog, tool, assembly) = CreateRetiredCollectibleCatalog();
+        for (int i = 0; i < 20 && assembly.IsAlive; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            await Task.Delay(10);
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(assembly.IsAlive, Is.False);
+            Assert.That(catalog.Tools, Is.Empty);
+            // Not from a package, so the extension's own name is the prefix.
+            Assert.That(tool.ProtocolTool.Name, Is.EqualTo("CollectibleTool.test.collectible"));
+        });
+        catalog.Dispose();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (ExtensionToolCatalog Catalog, ExtensionTool Tool, WeakReference Assembly) CreateRetiredCollectibleCatalog()
+    {
+        AssemblyBuilder assembly = AssemblyBuilder.DefineDynamicAssembly(
+            new AssemblyName("McpToolCollectible" + Guid.NewGuid().ToString("N")), AssemblyBuilderAccess.RunAndCollect);
+        Type type = assembly.DefineDynamicModule("McpTool")
+            .DefineType("CollectibleTool", TypeAttributes.Public, typeof(CollectibleToolExtensionBase)).CreateType()!;
+        var provider = new ExtensionProvider(TestShell.Configuration.ExtensionConfig);
+        provider.AddExtensions(-45007, [(Extension)Activator.CreateInstance(type)!]);
+        var catalog = CreateCatalog(new EditorService(provider, TestShell.MainViewModel.AppServices, TestShell.Sessions));
+        ExtensionTool tool = catalog.Tools.Single();
+        provider.RemoveExtensions(-45007).DrainAsync().AsTask().GetAwaiter().GetResult();
+        return (catalog, tool, new WeakReference(type.Assembly));
+    }
+
+    public class CollectibleToolExtensionBase : McpToolExtension
+    {
+        public override IReadOnlyList<McpToolDefinition> Tools =>
+            [new McpToolDefinition("test.collectible", "Lives in a collectible assembly.")];
+
+        public override ValueTask<McpToolResult> InvokeAsync(McpToolCall call, CancellationToken cancellationToken)
+            => new(McpToolResult.Text("collectible"));
+    }
+
+    // The extension as if a package with the ID held it, whose prefix its tool names then get.
+    private static ToolExtension Packaged(string packageId, ToolExtension extension)
+    {
+        ExtensionGuard.SetPackage(extension, new LocalPackage { Name = packageId });
+        return extension;
+    }
+
+    private static ExtensionToolCatalog CreateCatalog(EditorService editor)
+        => new(
+            editor.ExtensionProvider,
+            new EditorExtensionToolRunner(editor, new EditorContextServices(editor, editor.ExtensionProvider)),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+
+    private sealed class ToolExtension(
+        IReadOnlyList<McpToolDefinition> tools,
+        Func<McpToolCall, ValueTask<McpToolResult>> invoke,
+        string? capabilities = null) : McpToolExtension
+    {
+        public override IReadOnlyList<McpToolDefinition> Tools => tools;
+
+        public override string? Capabilities => capabilities;
+
+        public override ValueTask<McpToolResult> InvokeAsync(McpToolCall call, CancellationToken cancellationToken)
+            => invoke(call);
+    }
+
+    private sealed class ThrowingToolList : IReadOnlyList<McpToolDefinition>
+    {
+        public int Count => 1;
+
+        public McpToolDefinition this[int index] => throw new InvalidOperationException("broken list");
+
+        public IEnumerator<McpToolDefinition> GetEnumerator() => throw new InvalidOperationException("broken list");
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    private static JsonElement Schema(string json) => JsonDocument.Parse(json).RootElement;
+
+    private static string Text(CallToolResult result)
+        => string.Join("\n", result.Content.OfType<TextContentBlock>().Select(block => block.Text));
+
+    private static string? ErrorCodeOf(CallToolResult result)
+        => JsonNode.Parse(Text(result))?["error"]?["code"]?.GetValue<string>();
+
+}

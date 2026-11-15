@@ -258,3 +258,264 @@ public class FileBrowserWatchingTests
         }
         finally { browser.Dispose(); Directory.Delete(root, true); }
     }
+
+    [AvaloniaTest]
+    [TestCase("removed")]
+    [TestCase("removed.belm")]
+    public async Task Home_watcher_notifications_reconcile_favorites_project_entries_and_media(string removedName)
+    {
+        string root = Directory.CreateTempSubdirectory("beutl-browser-home-reconcile-").FullName;
+        string kept = Path.Combine(root, "keep.png");
+        string added = Path.Combine(root, "added.png");
+        string removedDirectory = Directory.CreateDirectory(Path.Combine(root, removedName)).FullName;
+        string removedMedia = Path.Combine(removedDirectory, "removed.png");
+        WriteImage(kept, SKColors.Red);
+        WriteImage(removedMedia, SKColors.Blue);
+        var context = TestShell.CreateEditorContextMock();
+        context.Setup(x => x.GetService(typeof(Scene))).Returns(new Scene { Uri = new Uri(Path.Combine(root, "main.scene")) });
+        using var startup = new PausedWatcher(enableNativeWatcher: false);
+        using var browser = new FileBrowserTabViewModel(context.Object, null, startup.Service);
+        browser.AddPathsToFavorites([kept, removedDirectory]);
+        try
+        {
+            await startup.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await HeadlessTestHelpers.WaitUntilAsync(() => !browser.IsLoadingMediaFiles.Value);
+            var collections = new[] { browser.FavoriteItems, browser.ProjectDirectoryItems, browser.MediaFileItems };
+            var retained = collections.Select(items => items.Single(item => item.FullPath == kept)).ToArray();
+            await HeadlessTestHelpers.WaitUntilAsync(() => retained.All(item => item.Thumbnail.Value is not null));
+            var thumbnails = retained.Select(item => item.Thumbnail.Value).ToArray();
+            foreach (var item in retained.Concat(collections.SelectMany(items => items
+                         .Where(item => item.FullPath == removedDirectory || item.FullPath == removedMedia))))
+            {
+                browser.SelectedItems.Add(item);
+            }
+
+            Directory.Delete(removedDirectory, recursive: true);
+            WriteImage(added, SKColors.Green);
+            startup.Service.NotifyPathChanged(removedDirectory);
+            HeadlessTestHelpers.Settle();
+            await HeadlessTestHelpers.WaitUntilAsync(() => !browser.IsLoadingMediaFiles.Value);
+
+            Assert.That(browser.ProjectDirectoryItems.Select(item => item.FullPath), Is.EqualTo(new[] { added, kept }));
+            Assert.That(browser.MediaFileItems.Select(item => item.FullPath), Is.EquivalentTo(new[] { added, kept }));
+            Assert.That(browser.FavoriteItems.All(item => item.FullPath != removedDirectory), Is.True);
+            for (int i = 0; i < collections.Length; i++)
+            {
+                Assert.That(collections[i].Single(item => item.FullPath == kept), Is.SameAs(retained[i]));
+                Assert.That(retained[i].Thumbnail.Value, Is.SameAs(thumbnails[i]));
+            }
+            Assert.That(browser.SelectedItems, Is.EqualTo(retained));
+        }
+        finally
+        {
+            browser.Dispose();
+            browser.ToggleFavorite(kept);
+            browser.ToggleFavorite(removedDirectory);
+            Directory.Delete(root, true);
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(FileBrowserViewMode.Icon, false)]
+    [TestCase(FileBrowserViewMode.Tree, false)]
+    [TestCase(FileBrowserViewMode.Icon, true)]
+    [TestCase(FileBrowserViewMode.Tree, true)]
+    public async Task Removing_the_watched_root_clears_the_listing_and_selection(FileBrowserViewMode mode, bool notifyWatcher)
+    {
+        string scratch = Directory.CreateTempSubdirectory("beutl-browser-deleted-root-").FullName;
+        string root = Directory.CreateDirectory(Path.Combine(scratch, "watched")).FullName;
+        File.WriteAllText(Path.Combine(root, "file.txt"), "selected");
+        using var startup = new PausedWatcher(enableNativeWatcher: false);
+        using var browser = new FileBrowserTabViewModel(TestShell.CreateEditorContextMock().Object, null, startup.Service);
+        var window = new Window { Content = new FileBrowserTabView { DataContext = browser }, Width = 480, Height = 400 };
+        try
+        {
+            browser.ViewMode.Value = mode;
+            browser.RootPath.Value = root;
+            var watcher = await startup.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var items = mode == FileBrowserViewMode.Tree ? browser.TreeRootItems : browser.Items;
+            browser.SelectedItems.Add(items.Single());
+            window.Show();
+            HeadlessTestHelpers.Render();
+            Directory.Delete(root, recursive: true);
+            if (notifyWatcher)
+            {
+                var delivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                startup.Service.Changed += () => delivered.SetResult();
+                startup.Service.OnWatcherError(watcher, new ErrorEventArgs(new DirectoryNotFoundException(root)));
+                startup.Resume();
+                await delivered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            else
+            {
+                startup.Resume();
+            }
+
+            await HeadlessTestHelpers.WaitUntilAsync(() => items.Count == 0);
+            Assert.That(browser.SelectedItems, Is.Empty);
+            Assert.That(browser.RootPath.Value, Is.EqualTo(root));
+            HeadlessTestHelpers.Render();
+            HeadlessCapture.SaveIfRequested(window, nameof(FileBrowserWatchingTests), $"deleted-root-{mode}");
+        }
+        finally { startup.Resume(); window.Close(); browser.Dispose(); Directory.Delete(scratch, true); }
+    }
+
+    [AvaloniaTest]
+    public async Task Unreadable_directory_does_not_skip_catchup_of_its_readable_sibling()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("This test uses Unix directory permissions.");
+            return;
+        }
+        string root = Directory.CreateTempSubdirectory("beutl-browser-unreadable-").FullName;
+        string blocked = Directory.CreateDirectory(Path.Combine(root, "a-blocked")).FullName;
+        string readable = Directory.CreateDirectory(Path.Combine(root, "b-readable")).FullName;
+        string added = Path.Combine(readable, "arrived.txt");
+        File.WriteAllText(Path.Combine(readable, "keep.txt"), "keep");
+        UnixFileMode permissions = File.GetUnixFileMode(blocked);
+        // Linux reports an Error for an unreadable inotify child and rearms the watcher. This test
+        // isolates entry catch-up; native watching and error recovery are covered separately.
+        using var startup = new PausedWatcher(enableNativeWatcher: false);
+        using var browser = new FileBrowserTabViewModel(TestShell.CreateEditorContextMock().Object, null, startup.Service);
+        try
+        {
+            File.SetUnixFileMode(blocked, UnixFileMode.None);
+            try
+            {
+                new DirectoryInfo(blocked).EnumerateFileSystemInfos().Any();
+                Assert.Ignore("This account can read directories without permission bits.");
+            }
+            catch (UnauthorizedAccessException) { }
+            browser.ViewMode.Value = FileBrowserViewMode.Tree;
+            browser.RootPath.Value = root;
+            await startup.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var sibling = browser.TreeRootItems.Single(item => item.FullPath == readable);
+            sibling.IsExpanded.Value = true;
+            var keptChild = sibling.Children!.Single();
+            browser.SelectedItems.Add(keptChild);
+            File.WriteAllText(added, "arrived");
+            startup.Resume();
+            await HeadlessTestHelpers.WaitUntilAsync(() => sibling.Children!.Any(item => item.FullPath == added));
+            Assert.That(browser.TreeRootItems.Single(item => item.FullPath == readable), Is.SameAs(sibling));
+            Assert.That(sibling.IsExpanded.Value, Is.True);
+            Assert.That(sibling.Children, Does.Contain(keptChild));
+            Assert.That(browser.SelectedItems, Does.Contain(keptChild));
+        }
+        finally
+        {
+            startup.Resume();
+            File.SetUnixFileMode(blocked, permissions);
+            browser.Dispose();
+            Directory.Delete(root, true);
+        }
+    }
+
+    private static void WriteImage(string path, SKColor color)
+    {
+        using var bitmap = new SKBitmap(2, 2);
+        bitmap.Erase(color);
+        using var image = SKImage.FromBitmap(bitmap);
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        File.WriteAllBytes(path, data.ToArray());
+    }
+
+    private sealed class PausedWatcher : IDisposable
+    {
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<FileSystemWatcher> Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public DirectoryWatcherService Service { get; }
+
+        public PausedWatcher(bool enableNativeWatcher = true)
+        {
+            Service = new DirectoryWatcherService(TimeSpan.Zero, action => Dispatcher.UIThread.Post(action), watcher =>
+            {
+                Entered.TrySetResult(watcher);
+                if (!_release.Task.Wait(TimeSpan.FromSeconds(10)))
+                    throw new TimeoutException("The test did not release watcher startup.");
+                if (enableNativeWatcher) watcher.EnableRaisingEvents = true;
+            });
+        }
+
+        public void Resume() => _release.TrySetResult();
+        public void Dispose() { Resume(); Service.Dispose(); }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Slow_start_keeps_the_UI_responsive_and_cannot_restore_an_old_folder(bool close)
+    {
+        string root = Directory.CreateTempSubdirectory("beutl-browser-slow-watch-").FullName;
+        string next = Directory.CreateDirectory(Path.Combine(root, "Pictures")).FullName;
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new ConcurrentQueue<FileSystemWatcher>();
+        var watcher = new DirectoryWatcherService(TimeSpan.Zero,
+            action => Dispatcher.UIThread.Post(action), instance =>
+            {
+                started.Enqueue(instance);
+                if (started.Count == 1)
+                {
+                    entered.SetResult();
+                    try
+                    {
+                        if (!release.Wait(TimeSpan.FromSeconds(5)))
+                            throw new TimeoutException("The UI did not release watcher startup.");
+                        instance.EnableRaisingEvents = true;
+                    }
+                    finally { finished.SetResult(); }
+                }
+                else
+                {
+                    instance.EnableRaisingEvents = true;
+                }
+            });
+        var browser = new FileBrowserTabViewModel(TestShell.CreateEditorContextMock().Object, null, watcher);
+        var window = new Window
+        {
+            Content = new FileBrowserTabView { DataContext = browser },
+            Width = 480,
+            Height = 400
+        };
+        try
+        {
+            browser.RootPath.Value = root;
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            window.Show();
+            HeadlessTestHelpers.Render();
+            Assert.That(finished.Task.IsCompleted, Is.False, "Rendering must run while watcher startup is still blocked.");
+            browser.RootPath.Value = next;
+            if (close) browser.Dispose();
+            Assert.That(finished.Task.IsCompleted, Is.False, "Navigation and closing must not wait for startup either.");
+
+            // This change precedes startup of the destination watcher and must be caught up.
+            string added = Path.Combine(next, "arrived.txt");
+            File.WriteAllText(added, "arrived");
+            release.Set();
+            await finished.Task;
+            if (close)
+            {
+                await watcher.WatchAsync(next);
+                Assert.That(watcher.IsWatching, Is.False);
+                await HeadlessTestHelpers.WaitUntilAsync(() => !started.First().EnableRaisingEvents);
+                Assert.That(started, Has.Count.EqualTo(1));
+            }
+            else
+            {
+                await HeadlessTestHelpers.WaitUntilAsync(() => browser.Items.Any(item => item.FullPath == added));
+                Assert.That(started.Last().Path, Is.EqualTo(FilePathComparison.ResolveCanonicalPath(next)));
+                Assert.That(browser.RootPath.Value, Is.EqualTo(next));
+            }
+        }
+        finally
+        {
+            release.Set();
+            await finished.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            window.Close();
+            browser.Dispose();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+}

@@ -530,3 +530,536 @@ public sealed partial class ElementPanelTests
         HeadlessTestHelpers.Click(unlock);
         Assert.That(panel.Element.IsLocked.Value, Is.False);
     }
+
+    [AvaloniaTest]
+    public async Task The_time_line_goes_to_the_keyframe_that_is_clicked_and_follows_a_drag()
+    {
+        using Panel_ panel = await Panel_.OpenAsync(() => new RectShape(), start: 1);
+        var shape = (RectShape)panel.Object;
+        Animate(shape.Width, (0, 10), (0.7, 60));
+        Animate(shape.Height, (1.5, 10));
+        await HeadlessTestHelpers.WaitUntilAsync(() => panel.Tab.Head.Value!.TimeLine.Times.Value.Count == 3);
+        HeadlessTestHelpers.Render(2);
+        ElementTimeLine line = panel.View.GetVisualDescendants().OfType<ElementTimeLine>().Single();
+        Assert.That(line.Times, Is.EqualTo(new[] { 0, 0.7, 1.5 }.Select(MediaTime.FromSeconds)));
+
+        // Three pixels beside the diamond still go to it, not to the time below the pointer.
+        Point key = line.TranslatePoint(new Point((line.Bounds.Width * 0.7 / 2) + 3, line.Bounds.Height / 2), panel.Window)!.Value;
+        panel.Window.MouseDown(key, MouseButton.Left);
+        Assert.That(panel.Clock.CurrentTime.Value, Is.EqualTo(MediaTime.FromSeconds(1.7)));
+
+        Rational rate = panel.Element.FindHierarchicalParent<Scene>().GetFrameRate();
+        Drag(0.37);
+        Assert.That(panel.Clock.CurrentTime.Value, Is.EqualTo(MediaTime.FromSeconds(1.74).RoundToFrame(rate, MidpointRounding.AwayFromZero)));
+        Drag(1);
+        Assert.That(panel.Clock.CurrentTime.Value, Is.EqualTo(MediaTime.FromSeconds(3) - MediaTime.FromFrames(1, rate)),
+            "The element is no longer there at its end.");
+        panel.Window.MouseUp(key, MouseButton.Left);
+
+        panel.Window.MouseMove(HeadlessTestHelpers.Center(panel.Field(shape.Height), panel.Window));
+        HeadlessTestHelpers.Render(2);
+        Assert.That(line.PointedTimes, Is.EqualTo(new[] { MediaTime.FromSeconds(1.5) }), "Only the keys of the field under the pointer stay in color.");
+
+        // Where the width has one already.
+        ((KeyFrameAnimation<float>)shape.Height.GetPropertyAnimation()!).KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.FromSeconds(0.7) } }, out _);
+        HeadlessTestHelpers.Render(2);
+        Assert.That(line.PointedTimes, Is.EqualTo(new[] { MediaTime.FromSeconds(0.7), MediaTime.FromSeconds(1.5) }));
+
+        void Drag(double part)
+            => panel.Window.MouseMove(line.TranslatePoint(new Point(line.Bounds.Width * part, 5), panel.Window)!.Value);
+    }
+
+    [AvaloniaTest]
+    public async Task Every_property_is_one_page_further_and_can_be_searched()
+    {
+        using Panel_ panel = await Panel_.OpenAsync(() => new RectShape());
+        PropertyEditorMenu menu = panel.Field(((RectShape)panel.Object).Width).GetVisualDescendants().OfType<PropertyEditorMenu>().Single();
+        FAMenuFlyoutItem all = menu.FindMenuItem("allPropertiesItem")!;
+        all.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+        await HeadlessTestHelpers.WaitUntilAsync(() =>
+        {
+            HeadlessTestHelpers.Render();
+            return panel.View.GetVisualDescendants().OfType<EngineObjectPropertyView>().Any(view => view.IsEffectivelyVisible);
+        });
+        Assert.That(panel.Tab.ShowsAllProperties.Value, Is.True);
+        await panel.RestAsync();
+
+        EngineObjectPropertyView list = panel.View.GetVisualDescendants().OfType<EngineObjectPropertyView>().Single();
+        int rows = VisibleRows(list);
+        panel.View.FindControl<TextBox>("searchBox")!.Text = GraphicsStrings.Opacity;
+        HeadlessTestHelpers.Render(2);
+        Assert.That(VisibleRows(list), Is.EqualTo(1).And.LessThan(rows));
+
+        panel.Tab.Element.Value = null;
+        HeadlessTestHelpers.Render(2);
+        panel.Tab.Element.Value = panel.Element;
+        await panel.RestAsync();
+        list = panel.View.GetVisualDescendants().OfType<EngineObjectPropertyView>().Single();
+        Assert.That(VisibleRows(list), Is.EqualTo(1), "The rows of a newly shown element are searched as well.");
+
+        panel.View.FindControl<TextBox>("searchBox")!.Text = GraphicsStrings.Scale;
+        HeadlessTestHelpers.Render(2);
+        Assert.That(VisibleRows(list), Is.EqualTo(1), "The scale is inside the row of the transform.");
+
+        panel.View.FindControl<TextBox>("searchBox")!.Text = "no such property";
+        HeadlessTestHelpers.Render(2);
+        Assert.That(panel.View.FindControl<Avalonia.Controls.TextBlock>("nothingFound")!.IsVisible, Is.True);
+
+        HeadlessTestHelpers.Click(panel.View.FindControl<Button>("backButton")!);
+        Assert.Multiple(() =>
+        {
+            Assert.That(panel.Tab.ShowsAllProperties.Value, Is.False);
+            Assert.That(panel.View.FindControl<TextBox>("searchBox")!.Text, Is.Null.Or.Empty);
+        });
+
+        static int VisibleRows(EngineObjectPropertyView view)
+            => Enumerable.Range(0, view.propertiesList.ItemCount).Count(i => view.propertiesList.ContainerFromIndex(i)?.IsVisible == true);
+    }
+
+    [AvaloniaTest]
+    public async Task An_edited_property_is_found_in_its_row_and_one_the_panel_leaves_out_in_the_list()
+    {
+        var blur = new Blur();
+        using Panel_ panel = await Panel_.OpenAsync(() => new RectShape
+        {
+            FilterEffect = { Value = new FilterEffectGroup { Children = { new FilterEffectGroup { Children = { blur } } } } },
+        });
+        IPropertyEditorContext? revealed = null;
+        using IDisposable subscription = panel.Tab.RevealRequested.Subscribe(request => revealed = request.Property);
+
+        Assert.That(panel.Tab.Reveal(blur, nameof(Blur.Sigma)), Is.True);
+        var row = (FilterEffectEditorViewModel)panel.EffectRows[0].DataContext!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(row.IsExpanded.Value, Is.True, "The rows on the way to the property open.");
+            Assert.That((revealed as PropertyEditorViewModel)?.PropertyAdapter.GetEngineProperty(), Is.SameAs(blur.Sigma));
+            Assert.That(panel.Tab.ShowsAllProperties.Value, Is.False);
+        });
+
+        Assert.That(panel.Tab.Reveal(panel.Transforms[0], nameof(TranslateTransform.Y)), Is.True);
+        Assert.That(revealed, Is.SameAs(panel.Placement.Fields[1]));
+    }
+
+    [AvaloniaTest]
+    public async Task The_movement_window_changes_how_a_value_gets_from_key_to_key()
+    {
+        using Panel_ panel = await Panel_.OpenAsync(() => new RectShape(), start: 1);
+        var shape = (RectShape)panel.Object;
+        KeyFrameAnimation<float> animation = Animate(shape.Width, (0, 10), (0.5, 60), (1.5, 90));
+        panel.History.Commit("test setup");
+        panel.Clock.Seek(MediaTime.FromSeconds(1.2));
+        HeadlessTestHelpers.Render(3);
+        using var movement = new MovementViewModel(panel.Editor(shape.Width));
+        Assert.Multiple(() =>
+        {
+            Assert.That(movement.Position.Value, Is.EqualTo("1 / 2"));
+            Assert.That(movement.HasPrevious.Value, Is.False);
+            Assert.That(movement.Length.Value, Is.EqualTo(string.Format(Strings.PropertyPanel_Seconds, "0.50")));
+            Assert.That(((PropertyEditorViewModel<float>)movement.Start.Value!).GetEditingValue(), Is.EqualTo(10));
+            Assert.That(((PropertyEditorViewModel<float>)movement.End.Value!).GetEditingValue(), Is.EqualTo(60));
+        });
+
+        // The end of a part is the start of the next one, which the window does not go on to when it has been played.
+        await movement.PlayAsync();
+        Assert.That((movement.Position.Value, panel.Clock.CurrentTime.Value), Is.EqualTo(("1 / 2", MediaTime.FromSeconds(1.2))));
+
+        movement.GoToNext();
+        Assert.That(movement.Position.Value, Is.EqualTo("2 / 2"));
+        MovementKind smooth = MovementKind.All.Single(kind => kind.Easing is CubicEaseInOut);
+        movement.SetEasing(smooth);
+        Assert.Multiple(() =>
+        {
+            Assert.That(animation.KeyFrames[2].Easing.Value, Is.InstanceOf<CubicEaseInOut>().And.Not.SameAs(smooth.Easing));
+            Assert.That(animation.KeyFrames[1].Easing.Value, Is.Not.InstanceOf<CubicEaseInOut>());
+        });
+
+        ((PropertyEditorViewModel<float>)movement.End.Value!).SetValue(90, 120);
+        Assert.That(((KeyFrame<float>)animation.KeyFrames[2]).Value.Value, Is.EqualTo(120));
+        panel.History.Undo();
+        panel.History.Undo();
+        Assert.That(animation.KeyFrames[2].Easing.Value, Is.Not.InstanceOf<CubicEaseInOut>());
+
+        bool ended = false;
+        movement.Ended += (_, _) => ended = true;
+        movement.Remove();
+        Assert.Multiple(() =>
+        {
+            Assert.That(shape.Width.GetPropertyAnimation(), Is.Null);
+            Assert.That(shape.Width.Value, Is.EqualTo(90), "The value stays where the movement ended.");
+            Assert.That(ended, Is.True);
+        });
+        panel.History.Undo();
+        Assert.That(shape.Width.GetPropertyAnimation(), Is.SameAs(animation));
+    }
+
+    // A keyframe does not know what its value is for.
+    [AvaloniaTest]
+    public async Task The_values_of_a_movement_have_the_steps_and_the_unit_of_the_property()
+    {
+        using Panel_ panel = await Panel_.OpenAsync(() => new RectShape { FilterEffect = { Value = new Bloom() } });
+        IExpressionProperty<float> intensity = ((Bloom)((RectShape)panel.Object).FilterEffect.Value!).Intensity;
+        Animate(intensity, (0, 0), (1, 1));
+        ((FilterEffectEditorViewModel)panel.EffectRows[0].DataContext!).IsExpanded.Value = true;
+        HeadlessTestHelpers.Render(4);
+        PropertyEditorViewModel field = panel.Editor(intensity);
+        using var movement = new MovementViewModel(field);
+        var end = (PropertyEditorViewModel)movement.End.Value!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(end.PropertyAdapter.GetAttributes().OfType<NumberStepAttribute>().Single().SmallChange, Is.EqualTo(0.01));
+            Assert.That(end.UnitSymbol, Is.EqualTo(field.UnitSymbol));
+            Assert.That(end.HeaderWithoutUnit, Is.EqualTo(Strings.Movement_End));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task The_movement_button_of_a_color_opens_its_own_window_alone_which_is_dim_while_the_element_is_locked()
+    {
+        using Panel_ panel = await Panel_.OpenAsync(() => new RectShape { FilterEffect = { Value = new DropShadow() } });
+        IExpressionProperty<Color> color = ((DropShadow)((RectShape)panel.Object).FilterEffect.Value!).Color;
+        Animate(color, (0, Colors.Red), (1, Colors.Blue));
+        ((FilterEffectEditorViewModel)panel.EffectRows[0].DataContext!).IsExpanded.Value = true;
+        HeadlessTestHelpers.Render(4);
+        HeadlessTestHelpers.Click(panel.Field(color).GetVisualDescendants().OfType<MovementButton>().Single());
+        HeadlessTestHelpers.Render(4);
+        MovementView window = panel.Window.GetVisualDescendants().OfType<MovementView>().Single();
+        Assert.That(panel.Window.GetVisualDescendants().OfType<DraggablePickerFlyoutPresenter>(), Is.Empty);
+
+        PropertyFieldsPanel values = window.GetVisualDescendants().OfType<PropertyFieldsPanel>().Single();
+        Assert.That(values.IsEffectivelyEnabled, Is.True);
+        panel.Element.IsLocked.Value = true;
+        HeadlessTestHelpers.Render(2);
+        Assert.That(values.IsEffectivelyEnabled, Is.False);
+    }
+
+    [AvaloniaTest]
+    public async Task A_movement_is_played_alone_while_the_timeline_loops_another_range()
+    {
+        using Panel_ panel = await Panel_.OpenAsync(() => new RectShape());
+        var shape = (RectShape)panel.Object;
+        Animate(shape.Width, (1, 10), (1.4, 60));
+        panel.EditorContext.FindToolTab<TimelineTabViewModel>()!.FrameSelection.Value = new(MediaTime.Zero, MediaTime.FromSeconds(0.4));
+        panel.EditorContext.Player.IsLoopEnabled.Value = true;
+        using var movement = new MovementViewModel(panel.Editor(shape.Width));
+        var shown = new List<MediaTime>();
+        using IDisposable subscription = panel.Clock.CurrentTime.Subscribe(shown.Add);
+        await movement.PlayAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.Multiple(() =>
+        {
+            // Between where the playhead was and where it goes back to.
+            Assert.That(shown.Skip(1).SkipLast(1), Has.All.InRange(MediaTime.FromSeconds(1), MediaTime.FromSeconds(1.5)));
+            Assert.That(panel.Clock.CurrentTime.Value, Is.EqualTo(MediaTime.Zero));
+        });
+    }
+
+    // A player that still renders its last frame keeps the window's playing waiting.
+    [AvaloniaTest]
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task A_movement_is_not_played_on_once_its_window_is_closed(bool closesBeforeItStarts)
+    {
+        using Panel_ panel = await Panel_.OpenAsync(() => new RectShape());
+        var shape = (RectShape)panel.Object;
+        Animate(shape.Width, (1, 10), (3, 60));
+        IPreviewPlayer player = panel.EditorContext.Player;
+        var movement = new MovementViewModel(panel.Editor(shape.Width));
+        var shown = new List<MediaTime>();
+        using IDisposable subscription = panel.Clock.CurrentTime.Subscribe(shown.Add);
+        if (closesBeforeItStarts) player.Play();
+        Task playing = movement.PlayAsync();
+        if (!closesBeforeItStarts)
+            await HeadlessTestHelpers.WaitUntilAsync(() => panel.Clock.CurrentTime.Value > MediaTime.FromSeconds(1));
+
+        movement.Dispose();
+        await playing.WaitAsync(TimeSpan.FromSeconds(20));
+        await HeadlessTestHelpers.WaitUntilAsync(() => !player.IsPlaying.Value);
+        HeadlessTestHelpers.Settle(4);
+        Assert.Multiple(() =>
+        {
+            Assert.That(shown, Has.All.LessThan(MediaTime.FromSeconds(closesBeforeItStarts ? 1 : 3)));
+            Assert.That(panel.Clock.CurrentTime.Value, Is.LessThan(MediaTime.FromSeconds(1)), "The playhead goes back to where it was.");
+        });
+    }
+
+    // The frame at the end of the scene is not shown, and one before it can be left out by a slow render.
+    [AvaloniaTest]
+    [TestCase(2)]
+    [TestCase(1)]
+    public async Task A_movement_at_the_end_of_the_scene_or_behind_it_goes_back_to_where_the_playhead_was(double end)
+    {
+        using Panel_ panel = await Panel_.OpenAsync(() => new RectShape());
+        var shape = (RectShape)panel.Object;
+        panel.EditorContext.Scene.Duration.Value = MediaTime.FromSeconds(end);
+        Animate(shape.Width, (1.6, 10), (2, 60));
+        using var movement = new MovementViewModel(panel.Editor(shape.Width));
+        await movement.PlayAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.That((panel.EditorContext.Player.IsPlaying.Value, panel.Clock.CurrentTime.Value), Is.EqualTo((false, MediaTime.Zero)));
+    }
+
+    [AvaloniaTest]
+    public async Task A_movement_that_is_played_again_on_the_way_goes_back_to_where_the_playhead_was_at_first()
+    {
+        using Panel_ panel = await Panel_.OpenAsync(() => new RectShape());
+        var shape = (RectShape)panel.Object;
+        Animate(shape.Width, (1, 10), (1.8, 60));
+        using var movement = new MovementViewModel(panel.Editor(shape.Width));
+        Task first = movement.PlayAsync();
+        await HeadlessTestHelpers.WaitUntilAsync(() => panel.Clock.CurrentTime.Value > MediaTime.FromSeconds(1));
+        await movement.PlayAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.That((first.IsCompletedSuccessfully, panel.Clock.CurrentTime.Value), Is.EqualTo((true, MediaTime.Zero)));
+    }
+
+    [AvaloniaTest]
+    public async Task A_player_that_does_not_play_leaves_the_playhead_where_it_was()
+    {
+        using Panel_ panel = await Panel_.OpenAsync(() => new RectShape());
+        var shape = (RectShape)panel.Object;
+        Animate(shape.Width, (1, 10), (1.8, 60));
+        using var movement = new MovementViewModel(panel.Editor(shape.Width));
+        panel.EditorContext.IsEnabled.Value = false;
+        await movement.PlayAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.That(panel.Clock.CurrentTime.Value, Is.EqualTo(MediaTime.Zero));
+    }
+
+    [AvaloniaTest]
+    public async Task A_movement_is_seen_however_long_its_first_frame_takes()
+    {
+        using Panel_ panel = await Panel_.OpenAsync(() => new RectShape());
+        var shape = (RectShape)panel.Object;
+        Animate(shape.Width, (1, 10), (1.4, 60));
+        var gate = new GatedDrawable();
+        await TestShell.AddElementAsync(panel.EditorContext, () => gate, MediaTime.Zero, MediaTime.FromSeconds(2), 1);
+        using var movement = new MovementViewModel(panel.Editor(shape.Width));
+        var shown = new List<MediaTime>();
+        using IDisposable subscription = panel.Clock.CurrentTime.Subscribe(shown.Add);
+        Task arrival = gate.Close();
+        Task playing;
+        try
+        {
+            playing = movement.PlayAsync();
+            await arrival.WaitAsync(TimeSpan.FromSeconds(20));
+            await Task.Delay(800);
+        }
+        finally
+        {
+            gate.Open();
+        }
+
+        await playing.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.That(shown, Has.Some.InRange(MediaTime.FromSeconds(1.1), MediaTime.FromSeconds(1.4)));
+    }
+
+    [AvaloniaTest]
+    public async Task The_part_of_a_movement_follows_a_move_of_the_element()
+    {
+        using Panel_ panel = await Panel_.OpenAsync(() => new RectShape(), start: 1);
+        var shape = (RectShape)panel.Object;
+        Animate(shape.Width, (0, 10), (1, 60));
+        panel.Clock.Seek(MediaTime.FromSeconds(1.5));
+        var parts = new List<bool?>();
+        using IDisposable subscription = MovementPart.Observe(panel.Editor(shape.Width)).Subscribe(part => parts.Add(part?.HoldsPlayhead));
+        panel.Element.Start.Value = MediaTime.FromSeconds(5);
+        HeadlessTestHelpers.Settle();
+        Assert.That((parts[0], parts[^1]), Is.EqualTo(((bool?)true, (bool?)false)));
+    }
+
+    [AvaloniaTest]
+    public async Task Fields_share_a_row_only_while_the_panel_is_wide_enough()
+    {
+        using Panel_ panel = await Panel_.OpenAsync(() => new RectShape());
+        var shape = (RectShape)panel.Object;
+        Assert.That(Top(shape.Width), Is.EqualTo(Top(shape.Height)));
+
+        panel.Window.Width = 280;
+        HeadlessTestHelpers.Render(4);
+        Assert.That(Top(shape.Width), Is.LessThan(Top(shape.Height)));
+
+        double Top(IProperty property) => panel.Field(property).TranslatePoint(default, panel.View)!.Value.Y;
+    }
+
+    [AvaloniaTest]
+    public async Task No_tooltip_of_the_panel_names_the_type_of_a_value()
+    {
+        using Panel_ panel = await Panel_.OpenAsync(() => new TextBlock
+        {
+            FilterEffect = { Value = new FilterEffectGroup { Children = { new DropShadow() } } },
+        });
+        ((FilterEffectEditorViewModel)panel.EffectRows[0].DataContext!).IsExpanded.Value = true;
+        HeadlessTestHelpers.Render(4);
+
+        string type = string.Format(Strings.PropertyHover_Type, "");
+        string[] tips = [.. panel.View.GetVisualDescendants().OfType<Control>().Select(ToolTip.GetTip).OfType<string>()];
+        Assert.Multiple(() =>
+        {
+            Assert.That(tips, Is.Not.Empty);
+            Assert.That(tips.Where(tip => tip.Contains(type)), Is.Empty);
+        });
+    }
+
+    // By the name and the kind of the value alone, so that a field stays where it is while its value changes.
+    [AvaloniaTest]
+    public async Task A_name_too_long_for_half_a_row_gets_a_whole_one_and_a_pair_stays_together()
+    {
+        using Panel_ panel = await Panel_.OpenAsync(() => new ParticleEmitter());
+        var emitter = (ParticleEmitter)panel.Object;
+        IProperty[] order = [.. emitter.GetDisplayProperties()];
+        Assert.Multiple(() =>
+        {
+            Assert.That(order.Where(property => HasField(property) && panel.Field(property).IsNameCut).Select(property => property.Name),
+                Is.Empty);
+            Assert.That(Bounds(emitter.EmitterWidth).Y, Is.EqualTo(Bounds(emitter.EmitterHeight).Y));
+            Assert.That(Bounds(emitter.EmitterWidth).X, Is.LessThan(Bounds(emitter.EmitterHeight).X));
+            Assert.That(Bounds(emitter.TurbulenceStrength).Width, Is.GreaterThan(Bounds(emitter.EmitterWidth).Width * 2));
+        });
+
+        Avalonia.Rect before = Bounds(emitter.EmitterWidth);
+        emitter.EmitterWidth.Value = 123456.75f;
+        HeadlessTestHelpers.Render(3);
+        Assert.That(Bounds(emitter.EmitterWidth), Is.EqualTo(before));
+
+        bool HasField(IProperty property)
+            => panel.Tab.Items[0].Fields.Find(emitter, property.Name) is PropertyEditorViewModel viewModel
+               && panel.View.GetVisualDescendants().OfType<PropertyEditor>().Any(editor => editor.DataContext == viewModel);
+
+        Avalonia.Rect Bounds(IProperty property)
+        {
+            PropertyEditor field = panel.Field(property);
+            return new Avalonia.Rect(field.TranslatePoint(default, panel.View)!.Value, field.Bounds.Size);
+        }
+    }
+
+    private static float[] Values(KeyFrameAnimation<float> animation)
+        => [.. animation.KeyFrames.Cast<KeyFrame<float>>().Select(key => key.Value.Value)];
+
+    private static KeyFrameAnimation<T> Animate<T>(IExpressionProperty<T> property, params (double Time, T Value)[] keys)
+    {
+        var animation = new KeyFrameAnimation<T>();
+        foreach ((double time, T value) in keys)
+        {
+            animation.KeyFrames.Add(new KeyFrame<T>
+            {
+                KeyTime = { Value = MediaTime.FromSeconds(time) },
+                Value = { Value = value },
+            });
+        }
+
+        ((IAnimatablePropertyAdapter)PropertyAdapters.PropertyAdapterFactory.CreateAdapter(property, property.GetOwnerObject()!))
+            .Animation = animation;
+        return animation;
+    }
+
+    // The property tab showing the panel of an element, or of several, two seconds long each.
+    private sealed class Panel_ : IDisposable
+    {
+        private Panel_(EditViewModel editor, Element[] elements, ElementPropertyTabViewModel tab)
+        {
+            EditorContext = editor;
+            Elements = elements;
+            Tab = tab;
+            View = new ElementPropertyTabView { DataContext = tab };
+            Window = new Window { Content = View, Width = 400, Height = 1000 };
+            Window.Show();
+            HeadlessTestHelpers.Render(4);
+        }
+
+        public EditViewModel EditorContext { get; }
+
+        public Element[] Elements { get; }
+
+        public Element Element => Elements[0];
+
+        // The object the panel shows: the element's, or the copy that stands for those of several.
+        public EngineObject Object => Tab.DisplayedElement.Value!.Objects[0];
+
+        public ElementPropertyTabViewModel Tab { get; }
+
+        public ElementPropertyTabView View { get; }
+
+        public Window Window { get; }
+
+        public HistoryManager History => EditorContext.HistoryManager;
+
+        public IEditorClock Clock => (IEditorClock)EditorContext.GetService(typeof(IEditorClock))!;
+
+        public ICoreList<Transform> Transforms => ((TransformGroup)((Drawable)Object).Transform.Value!).Children;
+
+        public IReadOnlyList<PropertySectionViewModel> Sections => Tab.Items[0].Fields.Sections;
+
+        public PlacementSectionViewModel Placement => Sections.OfType<PlacementSectionViewModel>().Single();
+
+        public ObjectRow[] EffectRows
+            => [.. View.GetVisualDescendants().OfType<ObjectListSection>().Single().GetVisualDescendants().OfType<ObjectRow>()];
+
+        public static Task<Panel_> OpenAsync(Func<EngineObject> create, double start) => OpenAsync([create], start);
+
+        public static Task<Panel_> OpenAsync(params Func<EngineObject>[] creates) => OpenAsync(creates, 0);
+
+        private static async Task<Panel_> OpenAsync(Func<EngineObject>[] creates, double start)
+        {
+            await TestReset.ResetShellAsync();
+            (_, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("element-panel");
+            for (int i = 0; i < creates.Length; i++)
+                await TestShell.AddElementAsync(editor, creates[i], MediaTime.FromSeconds(start), MediaTime.FromSeconds(2), i);
+
+            Element[] elements = [.. scene.Children.OrderBy(element => element.ZIndex.Value)];
+            var selection = (IEditorSelection)editor.GetService(typeof(IEditorSelection))!;
+            selection.Select(elements[0]);
+            foreach (Element element in elements.Skip(1))
+                selection.SelectedElements.Add(element);
+
+            var tab = new ElementPropertyTabViewModel(editor);
+            tab.Element.Value = elements[0];
+            HeadlessTestHelpers.Settle();
+            return new Panel_(editor, elements, tab);
+        }
+
+        public IEnumerable<string> FieldNames(int section)
+            => ((FieldsSectionViewModel)Sections[section]).Fields.Cast<PropertyEditorViewModel>().Select(field => field.HeaderWithoutUnit);
+
+        // The control of the field that edits property.
+        public PropertyEditor Field(IProperty property) => Field(Editor(property));
+
+        public PropertyEditorViewModel Editor(IProperty property)
+            => (PropertyEditorViewModel)Tab.Items[0].Fields.Find(property.GetOwnerObject()!, property.Name)!;
+
+        public void Type(IProperty property, string text) => Type(Editor(property), text);
+
+        // Types text into a field as the user does: a click on the field, the text, and Enter.
+        public void Type(PropertyEditorViewModel viewModel, string text)
+        {
+            PropertyEditor field = Field(viewModel);
+            HeadlessTestHelpers.Click(field);
+            TextBox box = field.GetVisualDescendants().OfType<TextBox>().First();
+            Assert.That(box.IsKeyboardFocusWithin, Is.True, "A click on the field edits its value.");
+            box.SelectAll();
+            Window.KeyTextInput(text);
+            Window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+            HeadlessTestHelpers.Render(2);
+            Assert.Multiple(() =>
+            {
+                Assert.That(box.IsKeyboardFocusWithin, Is.False, "Enter ends the edit.");
+                Assert.That(History.HasPendingOperations, Is.False, "Enter makes the edit a step of the history.");
+            });
+        }
+
+        // Until the fields have moved to where they belong, as a click goes to where one is drawn.
+        public async Task RestAsync()
+        {
+            for (int i = 0; i < 25; i++)
+            {
+                HeadlessTestHelpers.Render();
+                await Task.Delay(20);
+            }
+        }
+
+        public void Dispose()
+        {
+            Window.Close();
+            Tab.Dispose();
+        }
+
+        private PropertyEditor Field(PropertyEditorViewModel viewModel)
+            => View.GetVisualDescendants().OfType<PropertyEditor>()
+                .First(editor => ReferenceEquals(editor.DataContext, viewModel) && editor.IsEffectivelyVisible);
+    }
+}

@@ -879,3 +879,884 @@ public class ExportTests
                 Assert.That(context.RunCount, Is.Zero);
                 Assert.That(item.IsRunning.Value, Is.False);
                 Assert.That(editor.IsEnabled.Value, Is.True);
+            });
+        }
+        finally
+        {
+            item.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task OutputProfileItem_releases_the_lease_after_a_synchronous_context_failure()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-sync-failure");
+        var expected = new InvalidOperationException("synchronous failure");
+        var context = new TestOutputContext("export-sync-failure.scene")
+        {
+            SynchronousFailure = expected
+        };
+
+        await AssertContextFailureReleasesLease(editor, context, expected);
+    }
+
+    [AvaloniaTest]
+    public async Task OutputProfileItem_releases_the_lease_after_a_faulted_context_task()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-async-failure");
+        var expected = new InvalidOperationException("asynchronous failure");
+        var context = new TestOutputContext("export-async-failure.scene")
+        {
+            AsynchronousFailure = expected
+        };
+
+        await AssertContextFailureReleasesLease(editor, context, expected);
+    }
+
+    [AvaloniaTest]
+    public async Task OutputProfileItem_cancel_keeps_the_lease_until_context_returns()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-cancel-active");
+        var context = new TestOutputContext("export-cancel-active.scene")
+        {
+            IgnoreCancellation = true
+        };
+        var item = new OutputProfileItem(context, editor, TestShell.Editor.ActiveWorkspace.Value);
+        Task execution = StartOutput(item);
+
+        try
+        {
+            await context.Started.WaitAsync(TimeSpan.FromSeconds(5));
+            item.Cancel();
+
+            Assert.That(execution.IsCompleted, Is.False);
+            AssertWorkspaceMutationBlocked();
+
+            context.Finish();
+            await execution.WaitAsync(TimeSpan.FromSeconds(5));
+            AssertWorkspaceMutationAvailable();
+        }
+        finally
+        {
+            context.Finish();
+            await execution.WaitAsync(TimeSpan.FromSeconds(5));
+            item.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task OutputProfileItem_cooperative_cancellation_cancels_the_execution_task()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-cooperative-cancel");
+        var context = new TestOutputContext("export-cooperative-cancel.scene");
+        var item = new OutputProfileItem(context, editor, TestShell.Editor.ActiveWorkspace.Value);
+        Task execution = StartOutput(item);
+
+        try
+        {
+            await context.Started.WaitAsync(TimeSpan.FromSeconds(5));
+            item.Cancel();
+
+            try
+            {
+                await execution.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            Assert.That(execution.IsCanceled, Is.True);
+            AssertWorkspaceMutationAvailable();
+        }
+        finally
+        {
+            context.Finish();
+            item.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task OutputProfileItem_concurrent_starts_share_one_execution()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-double-start");
+        var context = new TestOutputContext("export-double-start.scene");
+        var item = new OutputProfileItem(context, editor, TestShell.Editor.ActiveWorkspace.Value);
+
+        bool firstStarted = item.TryStart(out Task? first);
+        bool secondStarted = item.TryStart(out Task? second);
+        try
+        {
+            await context.Started.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Multiple(() =>
+            {
+                Assert.That(firstStarted, Is.True);
+                Assert.That(secondStarted, Is.True);
+                Assert.That(second, Is.SameAs(first));
+                Assert.That(context.RunCount, Is.EqualTo(1));
+            });
+
+            context.Finish();
+            await Task.WhenAll(first!, second!).WaitAsync(TimeSpan.FromSeconds(5));
+            AssertWorkspaceMutationAvailable();
+        }
+        finally
+        {
+            context.Finish();
+            await first!.WaitAsync(TimeSpan.FromSeconds(5));
+            item.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task OutputProfileItems_hold_the_workspace_until_all_executions_finish()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-overlapping-profiles");
+        var firstContext = new TestOutputContext("export-overlapping-profiles-first.scene");
+        var secondContext = new TestOutputContext("export-overlapping-profiles-second.scene");
+        var firstItem = new OutputProfileItem(firstContext, editor, TestShell.Editor.ActiveWorkspace.Value);
+        var secondItem = new OutputProfileItem(secondContext, editor, TestShell.Editor.ActiveWorkspace.Value);
+        Task firstExecution = StartOutput(firstItem);
+        Task secondExecution = StartOutput(secondItem);
+
+        try
+        {
+            await Task.WhenAll(firstContext.Started, secondContext.Started)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            AssertWorkspaceMutationBlocked();
+
+            firstContext.Finish();
+            await firstExecution.WaitAsync(TimeSpan.FromSeconds(5));
+
+            AssertWorkspaceMutationBlocked();
+
+            secondContext.Finish();
+            await secondExecution.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.That(editor.IsEnabled.Value, Is.True);
+            AssertWorkspaceMutationAvailable();
+        }
+        finally
+        {
+            firstContext.Finish();
+            secondContext.Finish();
+            await Task.WhenAll(firstExecution, secondExecution).WaitAsync(TimeSpan.FromSeconds(5));
+            firstItem.Dispose();
+            secondItem.Dispose();
+        }
+    }
+
+    // Two profiles of one scene can still export at the same time when they write different files.
+    [AvaloniaTest]
+    public async Task OutputProfileItems_writing_different_destinations_start_together()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-two-destinations");
+        string workspace = TestShell.NewWorkspace("export-two-destinations");
+        var firstContext = new TestOutputContext("export-two-destinations-first.scene")
+        {
+            Destination = Path.Combine(workspace, "first.held")
+        };
+        var secondContext = new TestOutputContext("export-two-destinations-second.scene")
+        {
+            Destination = Path.Combine(workspace, "second.held")
+        };
+        var firstItem = new OutputProfileItem(firstContext, editor, TestShell.Editor.ActiveWorkspace.Value);
+        var secondItem = new OutputProfileItem(secondContext, editor, TestShell.Editor.ActiveWorkspace.Value);
+        Task firstExecution = StartOutput(firstItem);
+        Task secondExecution = StartOutput(secondItem);
+
+        try
+        {
+            await Task.WhenAll(firstContext.Started, secondContext.Started)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(firstContext.RunCount, Is.EqualTo(1));
+                Assert.That(secondContext.RunCount, Is.EqualTo(1));
+                Assert.That(firstItem.IsRunning.Value, Is.True);
+                Assert.That(secondItem.IsRunning.Value, Is.True);
+            });
+        }
+        finally
+        {
+            firstContext.Finish();
+            secondContext.Finish();
+            await Task.WhenAll(firstExecution, secondExecution).WaitAsync(TimeSpan.FromSeconds(5));
+            firstItem.Dispose();
+            secondItem.Dispose();
+        }
+    }
+
+    // Closing the scene or the Output tab leaves an export running. Opening it again must not let a second export
+    // write the same file; the run that still owns the file can be stopped from the title bar.
+    [AvaloniaTest]
+    public async Task A_restored_profile_cannot_start_while_its_destination_is_still_being_written()
+    {
+        await TestReset.ResetShellAsync();
+        (_, Scene scene, EditViewModel editor) =
+            await TestShell.OpenNewSceneAsync("export-restored-running", duration: MediaTime.FromSeconds(1));
+        string destination = Path.Combine(Path.GetDirectoryName(scene.Uri!.LocalPath)!, "out.held");
+        const int packageId = 774510;
+        var encoder = new HeldEncoder();
+        TestShell.Extensions.AddExtensions(packageId, [encoder]);
+        OutputProfileItem? first = null;
+        OutputTabViewModel? reopened = null;
+        Task? execution = null;
+        Task? refusedExecution = null;
+        try
+        {
+            using (var tab = new OutputTabViewModel(editor))
+            {
+                var output = (OutputViewModel)tab.Items.Single().Context;
+                output.DestinationFile.Value = destination;
+                output.SelectedEncoder.Value = encoder;
+                tab.Save();
+                first = tab.Items.Single();
+                Assert.That(first.TryStart(out execution), Is.True);
+            }
+
+            await encoder.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            using var notifications = new NotificationCapture(TestShell.Notifications);
+            reopened = new OutputTabViewModel(editor);
+            OutputProfileItem restored = reopened.Items.Single();
+            var restoredOutput = (OutputViewModel)restored.Context;
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(restored, Is.Not.SameAs(first));
+                Assert.That(restoredOutput.DestinationFile.Value, Is.EqualTo(destination));
+            });
+
+            bool started = restored.TryStart(out refusedExecution);
+            Assert.Multiple(() =>
+            {
+                Assert.That(started, Is.False);
+                Assert.That(refusedExecution, Is.Null);
+                Assert.That(restored.IsRunning.Value, Is.False);
+                Assert.That(
+                    Messages(notifications, NotificationType.Warning),
+                    Is.EqualTo(new[]
+                    {
+                        string.Format(CultureInfo.CurrentCulture, Strings.Output_DestinationBusy, destination)
+                    }));
+            });
+
+            HeadlessTestHelpers.Settle();
+            TestShell.MainViewModel.Status.RunningOutputs.Single().Stop();
+            await Task.WhenAny(execution!).WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(execution!.IsCanceled, Is.True);
+                Assert.That(first!.IsRunning.Value, Is.False);
+                Assert.That(TestShell.Editor.RunningOutputs.Value, Is.Empty);
+            });
+        }
+        finally
+        {
+            if (refusedExecution is { IsCompleted: false })
+            {
+                ((IRunningOutput?)reopened?.Items.SingleOrDefault())?.StopWithItsRun();
+                await Task.WhenAny(refusedExecution).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+
+            reopened?.Dispose();
+            if (execution is { IsCompleted: false })
+            {
+                ((IRunningOutput?)first)?.StopWithItsRun();
+                await Task.WhenAny(execution).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+
+            TestShell.Extensions.RemoveExtensions(packageId);
+        }
+    }
+
+    // An export an agent runs is tracked beside the profiles, so a profile must keep off the file it writes.
+    [AvaloniaTest]
+    public async Task A_profile_cannot_start_while_an_agent_export_writes_the_destination()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-agent-destination");
+        string destination = Path.Combine(TestShell.NewWorkspace("export-agent-destination"), "out.held");
+        var agent = new TestRunningOutput("out.held") { DestinationFile = destination };
+        using IDisposable tracking = TestShell.Editor.TrackRunningOutputOfAnyProject(agent);
+        var context = new TestOutputContext("export-agent-destination.scene") { Destination = destination };
+        var item = new OutputProfileItem(context, editor, TestShell.Editor.ActiveWorkspace.Value);
+        using var notifications = new NotificationCapture(TestShell.Notifications);
+
+        bool started = item.TryStart(out Task? execution);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(started, Is.False);
+            Assert.That(execution, Is.Null);
+            Assert.That(context.RunCount, Is.Zero);
+            Assert.That(
+                Messages(notifications, NotificationType.Warning),
+                Is.EqualTo(new[]
+                {
+                    string.Format(CultureInfo.CurrentCulture, Strings.Output_DestinationBusy, destination)
+                }));
+        });
+        item.Dispose();
+    }
+
+    // Case-only destination names are one file on a volume that ignores case, and two files on one that does not.
+    [AvaloniaTest]
+    public async Task Destination_comparison_follows_the_volume_case_rules()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-case-destination");
+        string directory = TestShell.NewWorkspace("export-case-destination");
+        string lower = Path.Combine(directory, "out.held");
+        string upper = Path.Combine(directory, "OUT.held");
+        bool ignoresCase = VolumeIgnoresCase(directory);
+        var agent = new TestRunningOutput("out.held") { DestinationFile = upper };
+        using IDisposable tracking = TestShell.Editor.TrackRunningOutputOfAnyProject(agent);
+        var context = new TestOutputContext("export-case-destination.scene") { Destination = lower };
+        var item = new OutputProfileItem(context, editor, TestShell.Editor.ActiveWorkspace.Value);
+        using var notifications = new NotificationCapture(TestShell.Notifications);
+
+        bool started = item.TryStart(out Task? execution);
+        try
+        {
+            Assert.Multiple(() =>
+            {
+                Assert.That(started, Is.EqualTo(!ignoresCase),
+                    ignoresCase
+                        ? "the volume ignores case, so the destinations are one file"
+                        : "the volume distinguishes case, so the destinations are two files");
+                Assert.That(execution is null, Is.EqualTo(ignoresCase));
+            });
+        }
+        finally
+        {
+            context.Finish();
+            if (execution is not null)
+                await execution.WaitAsync(TimeSpan.FromSeconds(5));
+            item.Dispose();
+        }
+    }
+
+    private static bool VolumeIgnoresCase(string directory)
+    {
+        string name = $"case-probe-{Guid.NewGuid():N}";
+        string probe = Path.Combine(directory, name);
+        File.WriteAllText(probe, string.Empty);
+        try
+        {
+            return File.Exists(Path.Combine(directory, name.ToUpperInvariant()));
+        }
+        finally
+        {
+            File.Delete(probe);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task OutputProfileItem_dispose_during_execution_waits_for_context_completion()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-dispose-active");
+        var context = new TestOutputContext("export-dispose-active.scene")
+        {
+            IgnoreCancellation = true
+        };
+        var item = new OutputProfileItem(context, editor, TestShell.Editor.ActiveWorkspace.Value);
+        Task execution = StartOutput(item);
+
+        try
+        {
+            await context.Started.WaitAsync(TimeSpan.FromSeconds(5));
+            item.Dispose();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(context.DisposeCount, Is.Zero);
+                Assert.That(execution.IsCompleted, Is.False);
+            });
+            AssertWorkspaceMutationBlocked();
+
+            context.Finish();
+            await execution.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.That(context.DisposeCount, Is.EqualTo(1));
+            AssertWorkspaceMutationAvailable();
+        }
+        finally
+        {
+            context.Finish();
+            await execution.WaitAsync(TimeSpan.FromSeconds(5));
+            item.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task OutputProfileItem_holds_admission_through_deferred_context_disposal()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-deferred-dispose-lease");
+        var disposeStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDispose = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var context = new TestOutputContext("export-deferred-dispose-lease.scene")
+        {
+            DisposeStarted = disposeStarted,
+            DisposeRelease = releaseDispose.Task
+        };
+        var item = new OutputProfileItem(context, editor, TestShell.Editor.ActiveWorkspace.Value);
+        Task execution = StartOutput(item);
+
+        try
+        {
+            await context.Started.WaitAsync(TimeSpan.FromSeconds(5));
+            item.Dispose();
+            Task observeBlockedDisposal = Task.Run(async () =>
+            {
+                await disposeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                try
+                {
+                    Assert.Multiple(() =>
+                    {
+                        Assert.That(execution.IsCompleted, Is.False);
+                        Assert.That(item.IsRunning.Value, Is.True);
+                        Assert.That(CanBeginWorkspaceMutation(), Is.False);
+                        Assert.That(context.DisposeCount, Is.EqualTo(1));
+                    });
+                }
+                finally
+                {
+                    releaseDispose.TrySetResult();
+                }
+            });
+            context.Finish();
+            await observeBlockedDisposal.WaitAsync(TimeSpan.FromSeconds(5));
+            await execution.WaitAsync(TimeSpan.FromSeconds(5));
+            AssertWorkspaceMutationAvailable();
+        }
+        finally
+        {
+            releaseDispose.TrySetResult();
+            context.Finish();
+            await execution.WaitAsync(TimeSpan.FromSeconds(5));
+            item.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task OutputProfileItem_honors_disposal_requested_by_running_state_observer()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-running-observer-dispose");
+        var disposeStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDispose = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var context = new TestOutputContext("export-running-observer-dispose.scene")
+        {
+            DisposeStarted = disposeStarted,
+            DisposeRelease = releaseDispose.Task,
+        };
+        var item = new OutputProfileItem(context, editor, TestShell.Editor.ActiveWorkspace.Value);
+        bool observedRunning = false;
+        using IDisposable subscription = item.IsRunning.Subscribe(isRunning =>
+        {
+            if (isRunning)
+            {
+                observedRunning = true;
+            }
+            else if (observedRunning)
+            {
+                item.Dispose();
+            }
+        });
+        Task execution = StartOutput(item);
+
+        try
+        {
+            await context.Started.WaitAsync(TimeSpan.FromSeconds(5));
+            // Context disposal blocks the UI thread until released. Observe it from another
+            // thread so the release does not depend on that same UI thread resuming.
+            Task observeBlockedDisposal = Task.Run(async () =>
+            {
+                try
+                {
+                    await disposeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Multiple(() =>
+                    {
+                        Assert.That(execution.IsCompleted, Is.False);
+                        Assert.That(CanBeginWorkspaceMutation(), Is.False);
+                    });
+                }
+                finally
+                {
+                    releaseDispose.TrySetResult();
+                }
+            });
+            context.Finish();
+            await observeBlockedDisposal.WaitAsync(TimeSpan.FromSeconds(5));
+            await execution.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(context.DisposeCount, Is.EqualTo(1));
+                Assert.Throws<ObjectDisposedException>(() => item.TryStart(out _));
+            });
+            AssertWorkspaceMutationAvailable();
+        }
+        finally
+        {
+            releaseDispose.TrySetResult();
+            context.Finish();
+            await execution.WaitAsync(TimeSpan.FromSeconds(5));
+            item.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task OutputProfileItem_completes_and_releases_the_lease_when_context_disposal_fails()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-dispose-failure");
+        var expected = new InvalidOperationException("dispose failure");
+        var context = new TestOutputContext("export-dispose-failure.scene")
+        {
+            DisposeFailure = expected
+        };
+        var item = new OutputProfileItem(context, editor, TestShell.Editor.ActiveWorkspace.Value);
+        Task execution = StartOutput(item);
+        await context.Started.WaitAsync(TimeSpan.FromSeconds(5));
+
+        item.Dispose();
+        context.Finish();
+        Exception? actual = null;
+        try
+        {
+            await execution.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        catch (Exception ex)
+        {
+            actual = ex;
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(actual, Is.SameAs(expected));
+            Assert.That(context.DisposeCount, Is.EqualTo(1));
+            Assert.That(editor.IsEnabled.Value, Is.True);
+        });
+        AssertWorkspaceMutationAvailable();
+    }
+
+    [AvaloniaTest]
+    public async Task OutputTabViewModel_remove_item_refuses_active_execution()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-remove-active");
+        var viewModel = new OutputTabViewModel(editor);
+        var context = new TestOutputContext("export-remove-active.scene");
+        var item = new OutputProfileItem(context, editor, TestShell.Editor.ActiveWorkspace.Value);
+        viewModel.Items.Add(item);
+        viewModel.SelectedItem.Value = item;
+        Task execution = StartOutput(item);
+        using var notifications = new NotificationCapture(TestShell.Notifications);
+
+        try
+        {
+            await context.Started.WaitAsync(TimeSpan.FromSeconds(5));
+            viewModel.RemoveItem(item);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(viewModel.Items, Does.Contain(item));
+                Assert.That(viewModel.SelectedItem.Value, Is.SameAs(item));
+                Assert.That(context.DisposeCount, Is.Zero);
+                Assert.That(Messages(notifications, NotificationType.Warning), Does.Contain(Strings.Output_ProfileRunning));
+            });
+            AssertWorkspaceMutationBlocked();
+
+            context.Finish();
+            await execution.WaitAsync(TimeSpan.FromSeconds(5));
+            viewModel.RemoveItem(item);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(viewModel.Items, Does.Not.Contain(item));
+                Assert.That(context.DisposeCount, Is.EqualTo(1));
+            });
+            AssertWorkspaceMutationAvailable();
+        }
+        finally
+        {
+            context.Finish();
+            await execution.WaitAsync(TimeSpan.FromSeconds(5));
+            viewModel.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task OutputTabViewModel_removes_and_reselects_before_plugin_disposal_failure()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-remove-dispose-failure");
+        var viewModel = new OutputTabViewModel(editor);
+        var expected = new InvalidOperationException("profile dispose failed");
+        var failingContext = new TestOutputContext("export-remove-dispose-failure.scene")
+        {
+            DisposeFailure = expected
+        };
+        var nextContext = new TestOutputContext("export-remove-dispose-next.scene");
+        var failingItem = new OutputProfileItem(failingContext, editor, TestShell.Editor.ActiveWorkspace.Value);
+        var nextItem = new OutputProfileItem(nextContext, editor, TestShell.Editor.ActiveWorkspace.Value);
+        viewModel.Items.Add(failingItem);
+        viewModel.Items.Add(nextItem);
+        viewModel.SelectedItem.Value = failingItem;
+        using var notifications = new NotificationCapture(TestShell.Notifications);
+
+        try
+        {
+            Assert.DoesNotThrow(() => viewModel.RemoveItem(failingItem));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(viewModel.Items, Does.Not.Contain(failingItem));
+                Assert.That(viewModel.SelectedItem.Value, Is.SameAs(nextItem));
+                Assert.That(failingContext.DisposeCount, Is.EqualTo(1));
+                Assert.That(Messages(notifications, NotificationType.Error), Does.Contain(expected.Message));
+                Assert.Throws<ObjectDisposedException>(() => failingItem.TryStart(out _));
+            });
+        }
+        finally
+        {
+            nextItem.Dispose();
+            viewModel.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task OutputTabViewModel_finishes_removal_when_a_collection_observer_throws()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-remove-observer-failure");
+        var viewModel = new OutputTabViewModel(editor);
+        var removedContext = new TestOutputContext("export-remove-observer-failure.scene");
+        var nextContext = new TestOutputContext("export-remove-observer-next.scene");
+        var removedItem = new OutputProfileItem(removedContext, editor, TestShell.Editor.ActiveWorkspace.Value);
+        var nextItem = new OutputProfileItem(nextContext, editor, TestShell.Editor.ActiveWorkspace.Value);
+        viewModel.Items.Add(removedItem);
+        viewModel.Items.Add(nextItem);
+        viewModel.SelectedItem.Value = removedItem;
+        var expected = new InvalidOperationException("collection observer failed");
+        NotifyCollectionChangedEventHandler observer = (_, args) =>
+        {
+            if (args.Action == NotifyCollectionChangedAction.Remove)
+            {
+                throw expected;
+            }
+        };
+        viewModel.Items.CollectionChanged += observer;
+
+        try
+        {
+            Assert.That(
+                Assert.Throws<InvalidOperationException>(() => viewModel.RemoveItem(removedItem)),
+                Is.SameAs(expected));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(viewModel.Items, Does.Not.Contain(removedItem));
+                Assert.That(viewModel.SelectedItem.Value, Is.SameAs(nextItem));
+                Assert.That(removedContext.DisposeCount, Is.EqualTo(1));
+                Assert.Throws<ObjectDisposedException>(() => removedItem.TryStart(out _));
+            });
+        }
+        finally
+        {
+            viewModel.Items.CollectionChanged -= observer;
+            nextItem.Dispose();
+            viewModel.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task OutputProfileItem_dispose_and_completion_race_disposes_once()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-dispose-race");
+        var context = new TestOutputContext("export-dispose-race.scene");
+        var item = new OutputProfileItem(context, editor, TestShell.Editor.ActiveWorkspace.Value);
+        using var gate = new ManualResetEventSlim();
+        Task execution = StartOutput(item);
+        await context.Started.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Task disposeTask = Task.Run(() =>
+        {
+            gate.Wait();
+            item.Dispose();
+        });
+        Task finishTask = Task.Run(() =>
+        {
+            gate.Wait();
+            context.Finish();
+        });
+
+        gate.Set();
+        await Task.WhenAll(disposeTask, finishTask, execution).WaitAsync(TimeSpan.FromSeconds(5));
+        item.Dispose();
+        context.Finish();
+
+        Assert.That(context.DisposeCount, Is.EqualTo(1));
+        AssertWorkspaceMutationAvailable();
+    }
+
+    [AvaloniaTest]
+    public async Task OutputProfileItem_dispose_when_idle_is_immediate_and_idempotent()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-dispose-idle");
+        var context = new TestOutputContext("export-dispose-idle.scene");
+        var item = new OutputProfileItem(context, editor, TestShell.Editor.ActiveWorkspace.Value);
+
+        item.Dispose();
+        item.Dispose();
+
+        Assert.That(context.DisposeCount, Is.EqualTo(1));
+        AssertWorkspaceMutationAvailable();
+    }
+
+    [AvaloniaTest]
+    public async Task OutputTab_creates_a_profile_scoped_control_and_controller()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await OpenEditorWithRectangle("export-profile-controls");
+        var extension = new RecordingOutputExtension();
+        var firstContext = new TestOutputContext("export-profile-controls-first.scene")
+        {
+            Extension = extension
+        };
+        var secondContext = new TestOutputContext("export-profile-controls-second.scene")
+        {
+            Extension = extension
+        };
+        var firstItem = new OutputProfileItem(firstContext, editor, TestShell.Editor.ActiveWorkspace.Value);
+        var secondItem = new OutputProfileItem(secondContext, editor, TestShell.Editor.ActiveWorkspace.Value);
+        var outputTab = new OutputTabView();
+        ContentControl contentControl = outputTab.FindControl<ContentControl>("contentControl")!;
+
+        try
+        {
+            Control firstControl = contentControl.ContentTemplate!.Build(firstItem)!;
+            Control secondControl = contentControl.ContentTemplate.Build(secondItem)!;
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(firstControl, Is.Not.SameAs(secondControl));
+                Assert.That(firstControl.DataContext, Is.SameAs(firstContext));
+                Assert.That(secondControl.DataContext, Is.SameAs(secondContext));
+                Assert.That(extension.Contexts, Is.EqualTo(new[] { firstContext, secondContext }));
+                Assert.That(extension.Controllers, Is.EqualTo(new[] { firstItem, secondItem }));
+            });
+        }
+        finally
+        {
+            firstItem.Dispose();
+            secondItem.Dispose();
+        }
+    }
+
+    private static async Task AssertContextFailureReleasesLease(
+        EditViewModel editor,
+        TestOutputContext context,
+        Exception expected)
+    {
+        var item = new OutputProfileItem(context, editor, TestShell.Editor.ActiveWorkspace.Value);
+        Exception? actual = null;
+        try
+        {
+            await StartOutput(item);
+        }
+        catch (Exception ex)
+        {
+            actual = ex;
+        }
+
+        try
+        {
+            Assert.Multiple(() =>
+            {
+                Assert.That(actual, Is.SameAs(expected));
+                Assert.That(context.RunCount, Is.EqualTo(1));
+                Assert.That(item.IsRunning.Value, Is.False);
+                Assert.That(editor.IsEnabled.Value, Is.True);
+            });
+            AssertWorkspaceMutationAvailable();
+        }
+        finally
+        {
+            item.Dispose();
+        }
+    }
+
+    private static Task StartOutput(OutputProfileItem item)
+    {
+        Assert.That(item.TryStart(out Task? execution), Is.True);
+        Assert.That(execution, Is.Not.Null);
+        return execution!;
+    }
+
+    private static bool CanBeginWorkspaceMutation()
+    {
+        using IDisposable? operation = TestShell.Editor.ActiveWorkspace.Value.TryBeginWorktreeMutation();
+        return operation is not null;
+    }
+
+    private static void AssertWorkspaceMutationBlocked()
+    {
+        Assert.That(CanBeginWorkspaceMutation(), Is.False);
+    }
+
+    private static void AssertWorkspaceMutationAvailable()
+    {
+        Assert.That(CanBeginWorkspaceMutation(), Is.True);
+    }
+
+    private sealed class RecordingOutputExtension : OutputExtension
+    {
+        public List<IOutputContext> Contexts { get; } = [];
+
+        public List<IOutputExecutionController> Controllers { get; } = [];
+
+        public override bool TryCreateControl(
+            IEditorContext editorContext,
+            IOutputContext context,
+            IOutputExecutionController execution,
+            [NotNullWhen(true)] out Control? control)
+        {
+            Contexts.Add(context);
+            Controllers.Add(execution);
+            control = new Border();
+            return true;
+        }
+
+        public override bool TryCreateContext(
+            IEditorContext editorContext,
+            [NotNullWhen(true)] out IOutputContext? context)
+        {
+            context = null;
+            return false;
+        }
+
+        public override bool IsSupported(Type type) => true;
+    }
+
+    // A full FFmpeg export is not tested here: the GPL worker is not deployed to this output, and its IPC does
+    // not run under the headless dispatcher.
+}

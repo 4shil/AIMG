@@ -392,3 +392,398 @@ public sealed class EditorServiceTests
         if (!shown)
             TestShell.Editor.ActivateTabItem(first);
         HeadlessTestHelpers.Settle();
+
+        Assert.That(
+            await TestShell.Editor.RemoveSceneFromProjectAsync(TestShell.Project, project, second, CancellationToken.None),
+            Is.EqualTo(SceneRemovalResult.Removed));
+        await HeadlessTestHelpers.WaitUntilAsync(() => tab.Context.Value is null, message: "The tab stayed open.");
+
+        EditorTabItem left = TestShell.Editor.TabItems.Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(left.Context.Value.Object, Is.SameAs(first));
+            Assert.That(TestShell.Editor.SelectedTabItem.Value, Is.SameAs(left));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task A_scene_stays_open_with_its_history_when_its_removal_cannot_be_saved()
+    {
+        (Project project, _, Scene second, EditorTabItem tab) = await OpenTwoScenesAsync("KeptScene");
+        var editor = (EditViewModel)tab.Context.Value;
+        editor.HistoryManager.ExecuteInTransaction(() => second.Duration.Value = MediaTime.FromSeconds(7), "Edit");
+        Assert.That(await editor.SaveAsync(), Is.True);
+
+        using (StorageWriteTransaction.InjectFaultsForTesting((step, path) =>
+               {
+                   if (step == StorageWriteStep.Replace && path == project.Uri!.LocalPath)
+                       throw new IOException("The project cannot be written.");
+               }))
+        {
+            await Assert.CatchAsync<IOException>(async () => await TestShell.Editor.RemoveSceneFromProjectAsync(
+                TestShell.Project, project, second, CancellationToken.None));
+        }
+
+        // The tab would close once the write has ended.
+        using (await TestShell.Editor.BeginProjectFileWriteAsync(CancellationToken.None))
+            HeadlessTestHelpers.Settle();
+        await Task.Delay(100);
+        HeadlessTestHelpers.Settle();
+        Assert.Multiple(() =>
+        {
+            Assert.That(project.Items, Does.Contain(second));
+            Assert.That(TestShell.Editor.SelectedTabItem.Value, Is.SameAs(tab));
+            Assert.That(tab.Context.Value, Is.SameAs(editor));
+            Assert.That(editor.HistoryManager.CanUndo, Is.True);
+        });
+    }
+
+    // A project with two scenes, of which the second one is on screen in the tab returned.
+    private static async Task<(Project Project, Scene First, Scene Second, EditorTabItem Tab)> OpenTwoScenesAsync(string name)
+    {
+        (Project project, Scene first, _) = await TestShell.OpenNewSceneAsync(name);
+        Scene second = ProjectOperations.AddScene(project,
+            new SceneCreateOptions(640, 480, TimeSpan.Zero, TimeSpan.FromSeconds(5), "Second"));
+        ProjectOperations.Save(project);
+        TestShell.Editor.ActivateTabItem(second);
+        HeadlessTestHelpers.Settle();
+        return (project, first, second, TestShell.Editor.SelectedTabItem.Value!);
+    }
+
+    [Test]
+    public void SuspendEditors_keeps_editors_disabled_until_the_outermost_handle_is_disposed()
+    {
+        var editorService = new EditorService(new ExtensionProvider(new Beutl.Configuration.ExtensionConfig()), (_, _) => { }, TestShell.CreateEditorServices(), TestShell.Sessions);
+        var context = new StubEditorContext();
+        editorService.TabItems.Add(new EditorTabItem(context));
+
+        using (IDisposable outer = editorService.SuspendEditors())
+        {
+            Assert.That(context.IsEnabled.Value, Is.False);
+
+            // A transition suspends around its pre-transition save, which suspends again; the inner
+            // handle must not re-enable the editor while the transition is still running.
+            using (IDisposable inner = editorService.SuspendEditors())
+            {
+                Assert.That(context.IsEnabled.Value, Is.False);
+            }
+
+            Assert.That(context.IsEnabled.Value, Is.False);
+        }
+
+        Assert.That(context.IsEnabled.Value, Is.True);
+    }
+
+    [AvaloniaTest]
+    public async Task SuspendEditors_restores_an_editor_whose_tab_was_put_aside_during_the_suspension()
+    {
+        var editorService = new EditorService(new ExtensionProvider(new Beutl.Configuration.ExtensionConfig()), (_, _) => { }, TestShell.CreateEditorServices(), TestShell.Sessions);
+        var context = new StubEditorContext();
+        var tab = new EditorTabItem(context);
+        editorService.TabItems.Add(tab);
+        var project = new Project();
+
+        // Deactivating a tracked project with auto-commit on close suspends its editors, then puts their tabs aside.
+        IDisposable suspension = editorService.SuspendEditors();
+        await editorService.PutTabsAsideAsync(project);
+        suspension.Dispose();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(editorService.TryTakeInactiveTabs(project, out EditorService.InactiveTabSet? tabs), Is.True);
+            Assert.That(tabs!.Items, Is.EqualTo(new[] { tab }));
+            Assert.That(context.IsEnabled.Value, Is.True);
+        });
+    }
+
+    [Test]
+    public void SuspendEditors_supports_out_of_order_disposal()
+    {
+        var editorService = new EditorService(new ExtensionProvider(new Beutl.Configuration.ExtensionConfig()), (_, _) => { }, TestShell.CreateEditorServices(), TestShell.Sessions);
+        var context = new StubEditorContext();
+        editorService.TabItems.Add(new EditorTabItem(context));
+
+        IDisposable first = editorService.SuspendEditors();
+        IDisposable second = editorService.SuspendEditors();
+
+        first.Dispose();
+        Assert.That(context.IsEnabled.Value, Is.False);
+
+        second.Dispose();
+        Assert.That(context.IsEnabled.Value, Is.True);
+    }
+
+    [Test]
+    public void SuspendEditors_releases_every_context_when_one_restore_observer_fails()
+    {
+        var editorService = new EditorService(new ExtensionProvider(new Beutl.Configuration.ExtensionConfig()), (_, _) => { }, TestShell.CreateEditorServices(), TestShell.Sessions);
+        var first = new StubEditorContext();
+        var second = new StubEditorContext();
+        editorService.TabItems.Add(new EditorTabItem(first));
+        editorService.TabItems.Add(new EditorTabItem(second));
+        IDisposable suspension = editorService.SuspendEditors();
+        using IDisposable subscription = first.IsEnabled.Subscribe(value =>
+        {
+            if (value)
+            {
+                throw new InvalidOperationException("restore observer failed");
+            }
+        });
+
+        Assert.Throws<AggregateException>(suspension.Dispose);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(first.IsEnabled.Value, Is.True);
+            Assert.That(second.IsEnabled.Value, Is.True);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Output_and_save_suspensions_restore_the_editor_only_after_both_finish()
+    {
+        var serializationStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        using var allowSerialization = new ManualResetEventSlim();
+        var editorService = new EditorService(
+            new ExtensionProvider(new Beutl.Configuration.ExtensionConfig()),
+            (_, _) =>
+            {
+                serializationStarted.TrySetResult();
+                allowSerialization.Wait();
+            }, TestShell.CreateEditorServices(), TestShell.Sessions);
+        var project = new Project { Uri = new Uri("file:///project.bep") };
+        var context = new StubEditorContext();
+        editorService.TabItems.Add(new EditorTabItem(context));
+        var outputContext = new StubOutputContext(context.Object);
+        using var output = new OutputProfileItem(outputContext, context, editorService.ActiveWorkspace.Value);
+        Assert.That(output.TryStart(out Task? execution), Is.True);
+        await outputContext.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Task<bool> save = editorService.SaveProjectFilesAsync(project, CancellationToken.None);
+
+        try
+        {
+            await serializationStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.That(context.IsEnabled.Value, Is.False);
+
+            outputContext.Finish();
+            await execution!.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.That(
+                context.IsEnabled.Value,
+                Is.False,
+                "The save still owns the shared editor suspension.");
+
+            allowSerialization.Set();
+            Assert.That(await save.WaitAsync(TimeSpan.FromSeconds(5)), Is.True);
+            Assert.That(context.IsEnabled.Value, Is.True);
+        }
+        finally
+        {
+            outputContext.Finish();
+            allowSerialization.Set();
+            await execution!.WaitAsync(TimeSpan.FromSeconds(5));
+            await save.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Test]
+    public async Task Output_dispose_defers_workspace_release_until_execution_finishes()
+    {
+        var editorService = new EditorService(new ExtensionProvider(new Beutl.Configuration.ExtensionConfig()), (_, _) => { }, TestShell.CreateEditorServices(), TestShell.Sessions);
+        var context = new StubEditorContext();
+        editorService.TabItems.Add(new EditorTabItem(context));
+        var outputContext = new StubOutputContext(context.Object);
+        var output = new OutputProfileItem(outputContext, context, editorService.ActiveWorkspace.Value);
+        Assert.That(output.TryStart(out Task? execution), Is.True);
+        await outputContext.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        output.Dispose();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(editorService.ActiveWorkspace.Value.TryBeginWorktreeMutation(), Is.Null);
+            // The export renders a snapshot, so it holds the workspace but leaves the editor enabled.
+            Assert.That(context.IsEnabled.Value, Is.True);
+            Assert.That(outputContext.DisposeCalls, Is.Zero);
+        });
+
+        outputContext.Finish();
+        await execution!.WaitAsync(TimeSpan.FromSeconds(5));
+
+        using IDisposable? mutation = editorService.ActiveWorkspace.Value.TryBeginWorktreeMutation();
+        Assert.Multiple(() =>
+        {
+            Assert.That(mutation, Is.Not.Null);
+            Assert.That(context.IsEnabled.Value, Is.True);
+            Assert.That(outputContext.DisposeCalls, Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public async Task Running_outputs_list_a_profile_only_while_it_runs()
+    {
+        var editorService = new EditorService(new ExtensionProvider(new Beutl.Configuration.ExtensionConfig()), (_, _) => { }, TestShell.CreateEditorServices(), TestShell.Sessions);
+        var context = new StubEditorContext();
+        editorService.TabItems.Add(new EditorTabItem(context));
+        var outputContext = new StubOutputContext(context.Object);
+        using var output = new OutputProfileItem(outputContext, context, editorService.ActiveWorkspace.Value);
+        Assert.That(editorService.RunningOutputs.Value, Is.Empty);
+
+        Assert.That(output.TryStart(out Task? execution), Is.True);
+        await outputContext.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.That(editorService.RunningOutputs.Value, Is.EqualTo(new[] { output }));
+
+        outputContext.Finish();
+        await execution!.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.That(editorService.RunningOutputs.Value, Is.Empty);
+    }
+
+    [Test]
+    public void Output_started_during_a_worktree_mutation_is_rejected_without_leaking_a_lease()
+    {
+        var editorService = new EditorService(new ExtensionProvider(new Beutl.Configuration.ExtensionConfig()), (_, _) => { }, TestShell.CreateEditorServices(), TestShell.Sessions);
+        var context = new StubEditorContext();
+        editorService.TabItems.Add(new EditorTabItem(context));
+        var outputContext = new StubOutputContext(context.Object);
+        using var output = new OutputProfileItem(outputContext, context, editorService.ActiveWorkspace.Value);
+
+        using (IDisposable mutation = editorService.ActiveWorkspace.Value.TryBeginWorktreeMutation()!)
+        {
+            Assert.Multiple(() =>
+            {
+                Assert.That(output.TryStart(out Task? execution), Is.False);
+                Assert.That(execution, Is.Null);
+                Assert.That(context.IsEnabled.Value, Is.True);
+            });
+        }
+
+        using IDisposable? nextMutation = editorService.ActiveWorkspace.Value.TryBeginWorktreeMutation();
+        Assert.That(nextMutation, Is.Not.Null);
+    }
+
+    private sealed class ForeignLease : IProjectFileWriteLease
+    {
+        public void Dispose()
+        {
+        }
+    }
+
+    private sealed class BlockingClipboardService(
+        TaskCompletionSource pasteStarted,
+        Task releasePaste) : IElementClipboardService
+    {
+        public int CutCalls { get; private set; }
+
+        public int PasteCalls { get; private set; }
+
+        public (MediaTime Frame, int Layer) PastedAt { get; private set; }
+
+        public Task<bool> CopyAsync(IReadOnlyList<Element> elements)
+        {
+            return Task.FromResult(true);
+        }
+
+        public async Task<bool> CutAsync(
+            Scene scene,
+            IReadOnlyList<Element> elements,
+            bool ripple = false)
+        {
+            CutCalls++;
+            pasteStarted.TrySetResult();
+            await releasePaste;
+            return true;
+        }
+
+        public async Task<ElementPasteOutcome> PasteAsync(
+            Scene scene,
+            MediaTime clickedFrame,
+            int clickedLayer)
+        {
+            PasteCalls++;
+            PastedAt = (clickedFrame, clickedLayer);
+            pasteStarted.TrySetResult();
+            await releasePaste;
+            return new ElementPasteOutcome(true, default, 0, null);
+        }
+    }
+
+    private class StubEditorContext : IEditorContext
+    {
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        public CoreObject Object { get; } = new Scene { Uri = new Uri("file:///scene.scene") };
+
+        public EditorExtension Extension => SceneEditorExtension.Instance;
+
+        public IReactiveProperty<bool> IsEnabled { get; } = new ReactivePropertySlim<bool>(true);
+
+        public object? GetService(Type serviceType) => serviceType == typeof(Beutl.Services.INotificationService) ? TestShell.Notifications : serviceType == typeof(Beutl.Media.FontManager) ? TestShell.FontManager : serviceType == typeof(Beutl.Media.Decoding.DecoderRegistry) ? TestShell.Decoders : serviceType == typeof(Beutl.Configuration.GlobalConfiguration) ? TestShell.Configuration : null;
+
+        public T? FindToolTab<T>(Func<T, bool> condition)
+            where T : IToolContext
+            => default;
+
+        public T? FindToolTab<T>()
+            where T : IToolContext
+            => default;
+
+        public bool OpenToolTab(IToolContext item) => false;
+
+        public void CloseToolTab(IToolContext item)
+        {
+        }
+    }
+
+    private sealed class SavableEditorContext(bool saveSucceeds) : StubEditorContext, ISavableEditorContext
+    {
+        public int SaveCalls { get; private set; }
+
+        public bool WasEnabledDuringSave { get; private set; }
+
+        public ValueTask<bool> SaveAsync()
+        {
+            SaveCalls++;
+            WasEnabledDuringSave = IsEnabled.Value;
+            return ValueTask.FromResult(saveSucceeds);
+        }
+    }
+
+    private sealed class StubOutputContext(CoreObject obj) : IOutputContext
+    {
+        private readonly TaskCompletionSource _finish = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public int DisposeCalls { get; private set; }
+
+        public TaskCompletionSource Started { get; } = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public OutputExtension Extension => throw new NotSupportedException();
+
+        public CoreObject Object { get; } = obj;
+
+        public IReactiveProperty<string> Name { get; } = new ReactivePropertySlim<string>("Output");
+
+        public async Task RunAsync(CancellationToken cancellationToken)
+        {
+            Started.TrySetResult();
+            await _finish.Task.WaitAsync(cancellationToken);
+        }
+
+        public void Finish() => _finish.TrySetResult();
+
+        public void Dispose()
+        {
+            DisposeCalls++;
+        }
+
+        public void WriteToJson(System.Text.Json.Nodes.JsonObject json)
+        {
+        }
+
+        public void ReadFromJson(System.Text.Json.Nodes.JsonObject json)
+        {
+        }
+    }
+}

@@ -275,3 +275,280 @@ public class EditorProjectSessionGatewayTests
         EditorProjectSessionGateway gateway = CreateGateway();
         ProjectSessionResult opened = await ShowAndAttachAsync(gateway, first);
         string second = Path.Combine(TestShell.NewWorkspace("gateway-create-unrelated-new"), "other.bep");
+        Task<ProjectSessionResult> creating;
+        bool writtenWhileTheActiveProjectSaves = false;
+        using (IProjectFileWriteLease activeWrite = await TestShell.Editor.BeginProjectFileWriteAsync(CancellationToken.None))
+        {
+            creating = gateway.CreateProjectAsync(new ProjectCreateOptions(
+                second, 640, 360, new Rational(30), TimeSpan.FromSeconds(4))).AsTask();
+            for (int i = 0; i < 500 && !writtenWhileTheActiveProjectSaves; i++)
+            {
+                await Task.Delay(10);
+                writtenWhileTheActiveProjectSaves = File.Exists(second);
+            }
+        }
+
+        ProjectSessionResult created = await creating.WaitAsync(TimeSpan.FromSeconds(10));
+        HeadlessTestHelpers.Settle();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(writtenWhileTheActiveProjectSaves, Is.True);
+            Assert.That(BeutlApplication.Current.ActiveProject.Value, Is.SameAs(opened.Project));
+            Assert.That(BeutlApplication.Current.Projects, Is.EqualTo(new[] { opened.Project, created.Project }));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task CreateProject_rejects_the_path_of_a_project_loaded_in_the_background()
+    {
+        await TestReset.ResetShellAsync();
+        string background = CreateProjectFilesOnDisk("gateway-create-background", TimeSpan.FromSeconds(4));
+        string active = CreateProjectFilesOnDisk("gateway-create-active", TimeSpan.FromSeconds(4));
+        EditorProjectSessionGateway gateway = CreateGateway();
+        await ShowAndAttachAsync(gateway, active);
+        ProjectSessionResult loaded = await gateway.OpenProjectAsync(background);
+        HeadlessTestHelpers.Settle();
+        string contents = File.ReadAllText(background);
+
+        ReconcileException? rejection = await Assert.CatchAsync<ReconcileException>(async () =>
+            await gateway.CreateProjectAsync(new ProjectCreateOptions(
+                background, 320, 180, new Rational(24), TimeSpan.FromSeconds(2))));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rejection!.Error.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(File.ReadAllText(background), Is.EqualTo(contents));
+            Assert.That(TestShell.Project.Sessions.Find(background)?.Project, Is.SameAs(loaded.Project));
+            Assert.That(TestShell.Project.CurrentProject.Value!.Uri!.LocalPath, Is.EqualTo(active));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task CreateProject_rejects_recreating_the_already_open_project()
+    {
+        await TestReset.ResetShellAsync();
+        string openPath = CreateProjectFilesOnDisk("gateway-create-samepath", TimeSpan.FromSeconds(4));
+        EditorProjectSessionGateway gateway = CreateGateway();
+        Project openedProject = (await ShowAndAttachAsync(gateway, openPath)).Project;
+
+        ReconcileException? rejection = await Assert.CatchAsync<ReconcileException>(async () =>
+            await gateway.CreateProjectAsync(new ProjectCreateOptions(
+                openPath, 640, 360, new Rational(30), TimeSpan.FromSeconds(4))));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rejection!.Error.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            // The open project must not have been replaced on disk or in memory by the create.
+            Assert.That(BeutlApplication.Current.ActiveProject.Value, Is.SameAs(openedProject));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task AddScene_adds_saves_without_selecting_the_scene()
+    {
+        await TestReset.ResetShellAsync();
+        string projectFile = CreateProjectFilesOnDisk("gateway-addscene", TimeSpan.FromSeconds(4));
+        EditorProjectSessionGateway gateway = CreateGateway();
+        ProjectSessionResult opened = await ShowAndAttachAsync(gateway, projectFile);
+        var selectedTab = TestShell.Editor.SelectedTabItem.Value;
+
+        ProjectSceneResult added = await gateway.AddSceneAsync(opened.Session, new SceneCreateOptions(
+            320, 180, TimeSpan.Zero, TimeSpan.FromSeconds(2), "second-scene"));
+        HeadlessTestHelpers.Settle();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(added.Project.Items.OfType<Scene>().Count(), Is.EqualTo(2));
+            Assert.That(File.Exists(added.Scene.Uri!.LocalPath), Is.True);
+            Assert.That(TestShell.Editor.SelectedTabItem.Value, Is.SameAs(selectedTab));
+            Assert.That(added.Session.Root, Is.SameAs(added.Scene));
+        });
+    }
+
+    // add_scene writes the new scene and the project file alone, so a scene whose file changed on disk since the project
+    // read it, as an agent's own tools change it, keeps the change (#5488).
+    [AvaloniaTest]
+    public async Task AddScene_leaves_the_files_of_the_other_scenes_as_they_are_on_disk()
+    {
+        await TestReset.ResetShellAsync();
+        string projectFile = CreateProjectFilesOnDisk("gateway-addscene-disk", TimeSpan.FromSeconds(4));
+        EditorProjectSessionGateway gateway = CreateGateway();
+        ProjectSessionResult opened = await ShowAndAttachAsync(gateway, projectFile);
+        var existing = (Scene)opened.Session.Root;
+        Scene written = CoreSerializer.RestoreFromUri<Scene>(existing.Uri!);
+        written.Name.Value = "written-on-disk";
+        CoreSerializer.StoreToUri(written, written.Uri!);
+
+        await gateway.AddSceneAsync(opened.Session, new SceneCreateOptions(
+            320, 180, TimeSpan.Zero, TimeSpan.FromSeconds(2), "second-scene"));
+        HeadlessTestHelpers.Settle();
+
+        Assert.That(CoreSerializer.RestoreFromUri<Scene>(existing.Uri!).Name.Value, Is.EqualTo("written-on-disk"));
+    }
+
+    [AvaloniaTest]
+    public async Task AddScene_rejects_a_session_whose_scene_left_the_open_project()
+    {
+        await TestReset.ResetShellAsync();
+        string firstProject = CreateProjectFilesOnDisk("gateway-stale-first", TimeSpan.FromSeconds(4));
+        string secondProject = CreateProjectFilesOnDisk("gateway-stale-second", TimeSpan.FromSeconds(4));
+        EditorProjectSessionGateway gateway = CreateGateway();
+        ProjectSessionResult opened = await gateway.OpenProjectAsync(firstProject);
+        HeadlessTestHelpers.Settle();
+
+        // Swap the open project out from under the captured session: its Root scene is no longer in
+        // the live project, so add_scene must refuse rather than mutate a document the client is not
+        // editing.
+        TestShell.Project.CloseAllProjectsOrThrow();
+        await TestShell.Project.OpenProject(secondProject);
+        HeadlessTestHelpers.Settle();
+
+        SessionUnavailableException? rejection = await Assert.CatchAsync<SessionUnavailableException>(async () =>
+            await gateway.AddSceneAsync(opened.Session, new SceneCreateOptions(
+                320, 180, TimeSpan.Zero, TimeSpan.FromSeconds(2), "orphan-scene")));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rejection, Is.Not.Null);
+            Assert.That(BeutlApplication.Current.ActiveProject.Value!.Uri!.LocalPath, Is.EqualTo(secondProject));
+            // The swapped-in project keeps its single original scene; the rejected add left nothing behind.
+            Assert.That(BeutlApplication.Current.ActiveProject.Value!.Items.OfType<Scene>().Count(), Is.EqualTo(1));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task AddScene_rolls_back_the_live_scene_when_the_save_fails()
+    {
+        await TestReset.ResetShellAsync();
+        string projectPath = CreateProjectFilesOnDisk("addscene-rollback", TimeSpan.FromSeconds(4));
+        EditorProjectSessionGateway gateway = CreateGateway();
+        ProjectSessionResult opened = await ShowAndAttachAsync(gateway, projectPath);
+        string[] originalSceneUris = BeutlApplication.Current.ActiveProject.Value!.Items.OfType<Scene>()
+            .Select(s => s.Uri!.LocalPath)
+            .ToArray();
+
+        // A directory occupying the project file path makes the project file write throw after the
+        // scene was added to the live project.
+        File.Delete(projectPath);
+        Directory.CreateDirectory(projectPath);
+
+        Exception? failure = await Assert.CatchAsync<Exception>(async () =>
+            await gateway.AddSceneAsync(opened.Session, new SceneCreateOptions(
+                320, 180, TimeSpan.Zero, TimeSpan.FromSeconds(2), "second-scene")));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(failure, Is.Not.Null);
+            Assert.That(BeutlApplication.Current.ActiveProject.Value!.Items.OfType<Scene>().Count(), Is.EqualTo(1));
+            Assert.That(
+                BeutlApplication.Current.ActiveProject.Value!.Items.OfType<Scene>().Select(s => s.Uri!.LocalPath),
+                Is.EqualTo(originalSceneUris));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task AddScene_saves_a_project_opened_from_any_folder()
+    {
+        await TestReset.ResetShellAsync();
+        string outsideDir = Path.Combine(Path.GetTempPath(), "beutl-outside-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(outsideDir);
+        try
+        {
+            string outsideProject = Path.Combine(outsideDir, "outside.bep");
+            Project project = ProjectOperations.CreateProject(new ProjectCreateOptions(
+                outsideProject, 640, 360, new Rational(30), TimeSpan.FromSeconds(4)));
+            ProjectOperations.Save(project);
+            EditorProjectSessionGateway gateway = CreateGateway();
+            ProjectSessionResult opened = await gateway.OpenProjectAsync(outsideProject);
+            HeadlessTestHelpers.Settle();
+
+            ProjectSceneResult added = await gateway.AddSceneAsync(opened.Session, new SceneCreateOptions(
+                320, 180, TimeSpan.Zero, TimeSpan.FromSeconds(2), "second-scene"));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(added.Project.Items.OfType<Scene>().Count(), Is.EqualTo(2));
+                Assert.That(FilePathComparison.IsSameOrDescendant(outsideDir, added.Scene.Uri!.LocalPath), Is.True);
+                Assert.That(File.Exists(added.Scene.Uri.LocalPath), Is.True);
+            });
+        }
+        finally
+        {
+            TestFolders.Delete(outsideDir);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task AddScene_adds_a_scene_to_a_background_project_without_showing_it()
+    {
+        await TestReset.ResetShellAsync();
+        string shownFile = CreateProjectFilesOnDisk("gateway-addscene-shown", TimeSpan.FromSeconds(4));
+        string backgroundFile = CreateProjectFilesOnDisk("gateway-addscene-background", TimeSpan.FromSeconds(4));
+        EditorProjectSessionGateway gateway = CreateGateway();
+        ProjectSessionResult shown = await ShowAndAttachAsync(gateway, shownFile);
+        ProjectSessionResult background = await gateway.OpenProjectAsync(backgroundFile);
+        HeadlessTestHelpers.Settle();
+        EditorTabItem[] tabs = [.. TestShell.Editor.TabItems];
+
+        ProjectSceneResult added = await gateway.AddSceneAsync(background.Session, new SceneCreateOptions(
+            320, 180, TimeSpan.Zero, TimeSpan.FromSeconds(2), "background-scene"));
+        HeadlessTestHelpers.Settle();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(added.Project, Is.SameAs(background.Project));
+            Assert.That(background.Project.Items.OfType<Scene>().Count(), Is.EqualTo(2));
+            Assert.That(File.Exists(added.Scene.Uri!.LocalPath), Is.True);
+            Assert.That(File.ReadAllText(backgroundFile), Does.Contain(Path.GetFileName(added.Scene.Uri.LocalPath)));
+            Assert.That(TestShell.Project.CurrentProject.Value, Is.SameAs(shown.Project));
+            Assert.That(TestShell.Editor.TabItems, Is.EqualTo(tabs));
+            Assert.That(added.Session.Root, Is.SameAs(added.Scene));
+            Assert.That(AsideEditorOf(background.Project, added.Scene).Scene, Is.SameAs(added.Scene));
+        });
+    }
+
+    // Copies of a project share their scenes' IDs. A call reaches the copy in the project of the Agent tab thread that makes
+    // it, then the one in the shown project, and is refused otherwise rather than editing a copy nobody meant.
+    [AvaloniaTest]
+    public async Task ResolveScene_picks_the_threads_project_then_the_shown_one_for_a_shared_scene_id()
+    {
+        await TestReset.ResetShellAsync();
+        string original = CreateProjectFilesOnDisk("gateway-shared-original", TimeSpan.FromSeconds(4));
+        string copy = TwoMainWindows.CopyProject(original, "gateway-shared-copy");
+        string other = CreateProjectFilesOnDisk("gateway-shared-other", TimeSpan.FromSeconds(4));
+        EditorProjectSessionGateway gateway = CreateGateway();
+        var shownScene = (Scene)(await ShowAndAttachAsync(gateway, original)).Session.Root;
+        var copiedScene = (Scene)(await gateway.OpenProjectAsync(copy)).Session.Root;
+        HeadlessTestHelpers.Settle();
+        Guid shared = shownScene.Id.Value;
+        Assume.That(copiedScene.Id.Value, Is.EqualTo(shared));
+        Assume.That(copiedScene, Is.Not.SameAs(shownScene));
+
+        var tracker = new AgentTurnHistoryTracker();
+        using var history = new HistoryManager(new OperationSequenceGenerator());
+        Guid thread = Guid.NewGuid();
+        Assert.That(tracker.TryBegin(thread, Guid.NewGuid(), history, copy), Is.Not.Null);
+        CoreObject? fromThread = null;
+        await tracker.RunRequestAsync(thread, () =>
+        {
+            fromThread = gateway.ResolveScene(shared).Root;
+            return Task.CompletedTask;
+        });
+        CoreObject fromClient = gateway.ResolveScene(shared).Root;
+
+        // Neither copy is shown now, and a call from no thread names neither.
+        await TestShell.Project.OpenProject(other);
+        HeadlessTestHelpers.Settle();
+        ReconcileException? ambiguous = Assert.Throws<ReconcileException>(() => gateway.ResolveScene(shared));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(fromThread, Is.SameAs(copiedScene));
+            Assert.That(fromClient, Is.SameAs(shownScene));
+            Assert.That(ambiguous!.Error.Code, Is.EqualTo(ErrorCode.ValidationRejected));
+            Assert.That(ambiguous.Error.Message, Does.Contain(original).And.Contain(copy));
+            Assert.That(TestShell.Project.CurrentProject.Value!.Uri!.LocalPath, Is.EqualTo(other));
+        });
+    }
+}
