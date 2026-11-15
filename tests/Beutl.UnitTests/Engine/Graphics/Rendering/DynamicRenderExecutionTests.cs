@@ -296,3 +296,301 @@ public sealed class DynamicRenderExecutionTests
         })));
         root.AddChild(new RectangleRenderNode(new Rect(0, 0, 4, 4), Brushes.Resource.Lime, null));
         using var renderer = Renderer(root);
+        using var target = new CpuRenderTarget(new PixelSize(32, 24));
+        using var canvas = new ImmediateCanvas(target, RenderIntent.Delivery, logicalSize: Domain.Size);
+        renderer.Render(canvas);
+        using var result = target.AcquireImage();
+        using var bitmap = SKBitmap.FromImage(result.Image);
+        Assert.That(bitmap.GetPixel(15, 12).Alpha, Is.Zero);
+        Assert.That(bitmap.GetPixel(1, 1).Green, Is.GreaterThan(240));
+        Assert.That(() => captured!.Capture(), Throws.TypeOf<ObjectDisposedException>());
+    }
+
+    [TestCase(0.25f, true)]
+    [TestCase(0.5f, false)]
+    public void PreviewFrame_ReportsWorkingScaleClampForTargetEffect(float imageScale, bool expectClamp)
+    {
+        float effectDensity = 0;
+        var effect = new EffectItemSuffixCallbackFilterEffect((context, _) =>
+            context.TargetEffect(0, (_, execution, _) => effectDensity = execution.WorkingScale),
+            declaresTargetAccess: true);
+        var source = new ImageSource();
+        source.ReadFrom(TestMediaHelper.CreateTestImageUri(64, 48));
+        using var image = source.ToResource(CompositionContext.Default);
+        using var pipeline = ScaleRecordingTestHelper.Pipeline(
+            new ImageSourceRenderNode(image, Brushes.Resource.White, null),
+            new TransformRenderNode(Matrix.CreateScale(imageScale, imageScale), TransformOperator.Prepend),
+            new FilterEffectRenderNode(effect.ToResource(CompositionContext.Default)));
+        using var renderer = Renderer(pipeline, intent: RenderIntent.Preview);
+        RenderNodeRenderRequest request = renderer.DefaultRequest with { MaxWorkingScale = 2 };
+        using var target = new CpuRenderTarget(32, 24);
+        using var canvas = new ImmediateCanvas(target, RenderIntent.Preview, 1, 2);
+
+        PreviewRenderDiagnostics diagnostics = renderer.RenderWithDiagnostics(canvas, request, default);
+
+        Assert.That(effectDensity, Is.EqualTo(2));
+        Assert.That(diagnostics.IsWorkingScaleClamped, Is.EqualTo(expectClamp));
+    }
+
+    [Test]
+    public void CaughtDependencyFailureStillFailsTheDeliveryRequest()
+    {
+        using var child = Effect(context => context.CustomEffect(0,
+            static (_, _) => throw new InvalidOperationException("dependency failed")));
+        using var root = Effect(context => context.CustomEffect(0, (_, execution) =>
+        {
+            try { using var result = execution.ExecutionContext!.RenderDependency(child, "failure", Domain); }
+            catch (InvalidOperationException) { }
+        }));
+        using var renderer = Renderer(root);
+        using var target = new CpuRenderTarget(new PixelSize(32, 24));
+        using var canvas = new ImmediateCanvas(target, RenderIntent.Delivery, logicalSize: Domain.Size);
+        Assert.That(() => renderer.Render(canvas), Throws.Exception.With.Message.Contains("dependency failed"));
+    }
+
+    [Test]
+    public void UnplannedRendererLaunchRemainsForbidden()
+    {
+        using var child = new RectangleRenderNode(Domain, Brushes.Resource.Red, null);
+        using var nested = Renderer(child);
+        using var root = Effect(context => context.CustomEffect(0, (_, _) =>
+            Assert.That(() => nested.Rasterize(), Throws.InvalidOperationException.With.Message.Contains("cannot be launched"))));
+        using var renderer = Renderer(root);
+        using var result = renderer.Rasterize();
+    }
+
+    [Test]
+    public void EqualIdentitiesFromDifferentEffectsDoNotShareDependencies()
+    {
+        using var red = new RectangleRenderNode(Domain, Brushes.Resource.Red, null);
+        using var lime = new RectangleRenderNode(Domain, Brushes.Resource.Lime, null);
+        var seen = new List<SKColor>();
+        void Sample(CustomFilterEffectContext execution, RenderNode content)
+        {
+            using var image = execution.ExecutionContext!.RenderDependency(content, "shared", Domain);
+            using var pixels = SKBitmap.FromImage(image.Image);
+            seen.Add(pixels.GetPixel(16, 12));
+        }
+
+        using var root = Effect(context =>
+        {
+            context.CustomEffect(0, (_, execution) => Sample(execution, red));
+            context.CustomEffect(0, (_, execution) => Sample(execution, lime));
+        });
+        using var renderer = Renderer(root);
+        using var output = renderer.Rasterize();
+        Assert.That(seen, Has.Count.EqualTo(2));
+        Assert.That(seen[0].Red, Is.GreaterThan(240));
+        Assert.That(seen[1].Green, Is.GreaterThan(240), "another effect's dependency must not be reused");
+    }
+
+    [Test]
+    public void AnInnerEffectMayReuseAnOuterEffectsIdentity()
+    {
+        int innerCalls = 0;
+        using var leaf = new RectangleRenderNode(Domain, Brushes.Resource.Red, null);
+        using var inner = Effect(context => context.CustomEffect(0, (_, execution) =>
+        {
+            using var image = execution.ExecutionContext!.RenderDependency(leaf, "shared", Domain);
+            innerCalls++;
+        }));
+        using var root = Effect(context => context.CustomEffect(0, (_, execution) =>
+        {
+            using var image = execution.ExecutionContext!.RenderDependency(inner, "shared", Domain);
+        }));
+        using var renderer = Renderer(root);
+        Assert.That(() => { using var output = renderer.Rasterize(); }, Throws.Nothing);
+        Assert.That(innerCalls, Is.EqualTo(1));
+    }
+
+    // Extensions that drew a drawable onto an effect canvas move to RenderDependency.
+    [Test]
+    public void EffectCanvasesDrawDrawablesThroughRenderDependencies()
+    {
+        var shape = new Beutl.Graphics.Shapes.RectShape
+        {
+            Width = { Value = 8 },
+            Height = { Value = 8 },
+            Fill = { Value = new SolidColorBrush(Colors.White) },
+        };
+        using var drawable = shape.ToResource(CompositionContext.Default);
+        bool rendered = false;
+        using var root = Effect(context => context.CustomEffect(0, (_, execution) =>
+        {
+            using (ImmediateCanvas canvas = execution.Open(execution.Targets[0]))
+            {
+                Assert.That(() => canvas.DrawDrawable(drawable),
+                    Throws.InvalidOperationException.With.Message.Contains("cannot be launched"));
+            }
+            using var node = new DrawableRenderNode(drawable);
+            using (var graphics = new GraphicsContext2D(node, Domain.Size)) drawable.Render(graphics);
+            using var image = execution.ExecutionContext!.RenderDependency(node, "drawable", Domain);
+            rendered = image.Image.Width > 0;
+        }));
+        using var renderer = Renderer(root);
+        using var result = renderer.Rasterize();
+        Assert.That(rendered, Is.True);
+    }
+
+    [Test]
+    public void TargetCommandInputImageSurvivesTheCommandWhenItsLeaseEscapes()
+    {
+        RenderTargetImageLease? retained = null;
+        using var source = Effect(context => context.CustomEffect(0, (_, execution) =>
+            retained = execution.Targets[0].RenderTarget!.AcquireImage()));
+        var effect = new EffectItemSuffixCallbackFilterEffect((context, _) =>
+            context.TargetEffect(0, static (_, _, _) => { }), declaresTargetAccess: true);
+        using var root = new FilterEffectRenderNode(effect.ToResource(CompositionContext.Default));
+        root.AddChild(source);
+        using var renderer = Renderer(root);
+        try
+        {
+            using var result = renderer.Rasterize();
+            Assert.That(retained, Is.Not.Null);
+            Assert.That(retained!.Image.Handle, Is.Not.EqualTo(IntPtr.Zero));
+            using var pixels = SKBitmap.FromImage(retained.Image);
+            Assert.That(pixels.GetPixel(0, 0), Is.EqualTo(SKColors.Blue));
+        }
+        finally { retained?.Dispose(); }
+    }
+
+    [TestCase(RenderIntent.Preview)]
+    [TestCase(RenderIntent.Delivery)]
+    public void DependencyAllocationFailureFollowsTheRequestIntent(RenderIntent intent)
+    {
+        var childDomain = new Rect(0, 0, 17, 13);
+        using var child = new RectangleRenderNode(childDomain, Brushes.Resource.Red, null);
+        using var root = new ContainerRenderNode();
+        root.AddChild(Effect(context => context.CustomEffect(0, (_, execution) =>
+        {
+            using var image = execution.ExecutionContext!.RenderDependency(child, "unavailable", childDomain);
+        })));
+        root.AddChild(new RectangleRenderNode(new Rect(0, 0, 4, 4), Brushes.Resource.Lime, null));
+        var factory = new CountingFactory { RejectedSize = new PixelSize(17, 13) };
+        using var renderer = Renderer(root, factory, intent);
+        using var target = new CpuRenderTarget(new PixelSize(32, 24));
+        using var canvas = new ImmediateCanvas(target, intent, logicalSize: Domain.Size);
+        if (intent == RenderIntent.Delivery)
+            Assert.That(() => renderer.Render(canvas), Throws.Exception);
+        else
+        {
+            renderer.Render(canvas);
+            using var image = target.AcquireImage();
+            using var pixels = SKBitmap.FromImage(image.Image);
+            Assert.That(pixels.GetPixel(1, 1), Is.EqualTo(SKColors.Lime));
+            Assert.That(pixels.GetPixel(20, 20).Alpha, Is.Zero);
+        }
+        Assert.That(factory.Sizes, Does.Contain(new PixelSize(17, 13)));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void CallbackAndDependenciesUseTheDensityAfterRuntimeExpansion(bool continuation)
+    {
+        using var target = new CpuRenderTarget(new PixelSize(8, 8));
+        using var targets = new EffectTargets { new(target, new Rect(0, 0, 8, 8)) };
+        using var builder = new SKImageFilterBuilder();
+        var execution = new RenderExecutionContext((_, _, _, _, scale) =>
+        {
+            Assert.That(scale, Is.EqualTo(0.5f));
+            return target.AcquireImage();
+        }, 1, 1);
+        using var program = new FilterEffectContext(new Rect(0, 0, 8, 8));
+        if (continuation)
+            program.ContinuationEffect(0, static (_, context, suffix) => suffix.ApplyTo(context.Targets));
+        program.CustomEffect(0, static (_, context) => context.Targets[0].Bounds = new Rect(0, 0, 128, 8));
+        int calls = 0;
+        program.CustomEffect(0, (_, context) =>
+        {
+            calls++;
+            Assert.That(context.WorkingScale, Is.EqualTo(0.5f));
+            Assert.That(context.ExecutionContext!.WorkingScale, Is.EqualTo(context.WorkingScale));
+            using var child = new ContainerRenderNode();
+            using var image = context.ExecutionContext.RenderDependency(child, "density", Domain);
+        });
+        using var executor = new FilterEffectExecutor(
+            targets,
+            builder,
+            new(RenderIntent.Delivery, RenderRequestPurpose.Frame)
+            {
+                OutputScale = 1,
+                WorkingScale = 1,
+                MaxWorkingScale = 1,
+                DeviceGridOffset = default(Vector),
+                Budget = BufferDimensionBudget.Named(64),
+            })
+        { ExecutionContext = execution };
+        executor.Apply(program);
+        Assert.That(calls, Is.EqualTo(1));
+    }
+
+    [Test]
+    public void EvaluatedInputsCacheByLayoutAndShareTheCurrentDependencyAllocator()
+    {
+        int calls = 0;
+        var shape = FilterEffectInputTests.Rectangle();
+        var chain = new FilterEffectGroup();
+        chain.Children.Add(new EffectItemSuffixCallbackFilterEffect((context, _) =>
+            context.CustomEffect(0, (_, _) => calls++)));
+        chain.Children.Add(new SampleInputEffect { Offsets = [0] });
+        shape.FilterEffect.Value = chain;
+        using var source = shape.ToResource(new CompositionContext(MediaTime.FromSeconds(1)));
+        var sample = ((SampleInputEffect.Resource)((FilterEffectGroup.Resource)source.FilterEffect!).Children[1]).Samples.Single();
+        var domain = new Rect(0, 0, 96, 64);
+        using var root = Effect(context => context.CustomEffect(0, (_, execution) =>
+        {
+            using var first = execution.ExecutionContext!.RenderDependency(sample, domain.Size, domain);
+            using var second = execution.ExecutionContext.RenderDependency(sample, domain.Size, domain);
+            using var pixels = SKBitmap.FromImage(first.Image);
+            Assert.That(pixels.GetPixel(48, 32).Alpha, Is.EqualTo(255));
+            Assert.That(second.Image.Width, Is.EqualTo(96));
+            using var resized = execution.ExecutionContext.RenderDependency(sample, new Size(64, 64), domain);
+            using var resizedPixels = SKBitmap.FromImage(resized.Image);
+            Assert.That(resizedPixels.GetPixel(32, 32).Alpha, Is.EqualTo(255));
+            Assert.That(resizedPixels.GetPixel(48, 32).Alpha, Is.Zero,
+                "A different layout must not reuse pixels aligned to the first canvas.");
+        }));
+        var factory = new CountingFactory();
+        using var renderer = Renderer(root, factory);
+        using var output = renderer.Rasterize();
+        Assert.That(calls, Is.EqualTo(2));
+        Assert.That(factory.Sizes, Does.Contain(new PixelSize(96, 64)));
+    }
+
+    // A standalone root is never split, so declaring both capabilities only satisfies the record-time check.
+    private static FilterEffectRenderNode Effect(Action<FilterEffectContext> record)
+    {
+        var effect = new EffectItemSuffixCallbackFilterEffect((context, _) => record(context),
+            declaresContinuation: true, declaresTargetAccess: true);
+        var node = new FilterEffectRenderNode(effect.ToResource(CompositionContext.Default));
+        node.AddChild(new RectangleRenderNode(Domain, Brushes.Resource.Blue, null));
+        return node;
+    }
+
+    private static RenderNodeRenderer Renderer(RenderNode root, IRenderTargetFactory? factory = null, RenderIntent intent = RenderIntent.Delivery)
+        => new(root, new RenderNodeRenderRequest
+        {
+            Intent = intent,
+            Purpose = RenderRequestPurpose.Frame,
+            TargetDomain = Domain,
+            MaxWorkingScale = 1,
+            CacheOptions = RenderCacheOptions.Disabled,
+        }, factory ?? new CpuRenderTargetFactory(), RenderProgramCaches.Create());
+
+    private sealed class ScaledFilterNode(FilterEffect.Resource resource, float density = 0.5f) : FilterEffectRenderNode(resource)
+    {
+        protected override RenderScaleContract? GetWorkingScaleContract()
+            => RenderScaleContract.Custom(density, static (value, _) => value);
+    }
+
+    private sealed class CountingFactory : IRenderTargetFactory
+    {
+        public PixelSize? RejectedSize { get; init; }
+        public List<PixelSize> Sizes { get; } = [];
+        public RenderTarget? Create(RenderTargetAllocationDescriptor allocation)
+        {
+            Sizes.Add(allocation.DeviceSize);
+            return allocation.DeviceSize == RejectedSize ? null : new CpuRenderTarget(allocation.DeviceSize);
+        }
+    }
+}

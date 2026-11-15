@@ -1133,3 +1133,1138 @@ public sealed class RenderCacheResolutionTests
                 outputScale: 1,
                 maxWorkingScale: maxWorkingScale,
                 cacheBoundaries: ImmutableHashSet<RenderFragmentReference>.Empty).Demands;
+
+        float expected = BufferDimensionBudget.EngineCeiling.ClampWorkingScale(
+            bounds, MathF.Min(1_000_000, maxWorkingScale));
+        PixelRect allocated = PixelRect.FromRect(bounds, demands[layer].Value);
+        Assert.Multiple(() =>
+        {
+            Assert.That(demands[layer], Is.EqualTo(EffectiveScale.At(expected)));
+            Assert.That(demands[leaf], Is.EqualTo(EffectiveScale.At(expected)));
+            Assert.That(allocated.Width, Is.LessThanOrEqualTo(BufferDimensionBudget.EngineCeiling.MaxDimension));
+            Assert.That(allocated.Height, Is.LessThanOrEqualTo(BufferDimensionBudget.EngineCeiling.MaxDimension));
+        });
+    }
+
+    [Test]
+    public void MaterializationDemands_PreviewDropEligibleTracksEffectOnlyConsumers()
+    {
+        RenderFragmentReference effectOnlySource = Pure();
+        RenderFragmentReference sharedSource = Pure();
+        RenderFragmentReference shaderForEffectOnly = Shader(
+            effectOnlySource,
+            ShaderDescription.CurrentPixel("half4 apply(half4 color) { return color; }"));
+        RenderFragmentReference shaderForShared = Shader(
+            sharedSource,
+            ShaderDescription.CurrentPixel("half4 apply(half4 color) { return color; }"));
+        RenderFragmentReference nonEffectConsumer = Pure([sharedSource]);
+
+        RenderMaterializationDemandResolution resolution = ResolveSyntheticDemands(
+            [shaderForEffectOnly, shaderForShared, nonEffectConsumer],
+            outputScale: 1,
+            maxWorkingScale: float.PositiveInfinity,
+            cacheBoundaries: ImmutableHashSet<RenderFragmentReference>.Empty);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(resolution.PreviewDropEligibleMaterializations, Does.Contain(effectOnlySource));
+            Assert.That(resolution.PreviewDropEligibleMaterializations, Does.Not.Contain(sharedSource));
+            Assert.That(resolution.PreviewDropEligibleMaterializations, Does.Not.Contain(shaderForEffectOnly));
+            Assert.That(resolution.PreviewDropEligibleMaterializations, Does.Not.Contain(shaderForShared));
+        });
+    }
+
+    private static RenderMaterializationDemandResolution ResolveSyntheticDemands(
+        IReadOnlyList<RenderFragmentReference> roots,
+        float outputScale,
+        float maxWorkingScale,
+        IReadOnlySet<RenderFragmentReference> cacheBoundaries)
+    {
+        var builder = new RecordedRenderGraphBuilder(new RenderRequestId(1));
+        var visited = new HashSet<RenderFragmentReference>(ReferenceEqualityComparer.Instance);
+
+        void Visit(RenderFragmentReference fragment)
+        {
+            if (!visited.Add(fragment))
+                return;
+
+            foreach (RenderFragmentReference input in fragment.Inputs)
+                Visit(input);
+
+            builder.AddFragment(fragment);
+        }
+
+        foreach (RenderFragmentReference root in roots)
+        {
+            Visit(root);
+            builder.PublishRoot(root.Id!.Value);
+        }
+
+        return RenderMaterializationDemandResolver.Resolve(
+            roots,
+            outputScale,
+            maxWorkingScale,
+            cacheBoundaries,
+            builder.Build());
+    }
+
+    [Test]
+    public void ContributeValuesCache_DelegatesDensityAndFootprintToLargeLayerInput()
+    {
+        var inputBounds = new Rect(0, 0, 64, 1);
+        var layerDomain = new Rect(0, 0, 10_000, 1);
+        var requestedRegion = new Rect(0, 0, 1, 1);
+        const float outputScale = 2;
+        float expectedDensity = BufferDimensionBudget.EngineCeiling.ClampWorkingScale(layerDomain, outputScale);
+        RenderFragmentReference leaf = Pure(bounds: inputBounds);
+        var layer = new RenderFragmentReference(
+            RenderFragmentKind.Layer,
+            inputBounds,
+            EffectiveScale.Unbounded,
+            RenderValueCardinality.Single,
+            contributesValuesToTarget: false,
+            canBeUsedAsValueInput: true,
+            hasTargetEffects: true,
+            hasOpaqueExternalWork: false,
+            [leaf],
+            new LayerRenderFragmentPayload(layerDomain),
+            RenderFragmentHitTest.None);
+        var contributing = new RenderFragmentReference(
+            RenderFragmentKind.ContributeValues,
+            inputBounds,
+            EffectiveScale.Unbounded,
+            RenderValueCardinality.Single,
+            contributesValuesToTarget: true,
+            canBeUsedAsValueInput: true,
+            hasTargetEffects: true,
+            hasOpaqueExternalWork: false,
+            [layer],
+            payload: null,
+            RenderFragmentHitTest.Bounds);
+        using Scenario scenario = Build(
+            [leaf, layer, contributing],
+            [contributing],
+            [(contributing, "contributing")],
+            requestedRegion,
+            outputScale,
+            cacheRules: new RenderCacheRules(MaxPixels: 1_000, MinPixels: 1));
+
+        RenderCachePlanningResult planning = ResolvePlanning(scenario);
+        IReadOnlyDictionary<RenderFragmentReference, EffectiveScale> demands =
+            planning.MaterializationDemands;
+        RenderCacheDecision decision = GetDecision(
+            planning.Resolution,
+            scenario.Candidate(contributing));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(demands[contributing], Is.EqualTo(EffectiveScale.At(expectedDensity)));
+            Assert.That(demands[layer], Is.EqualTo(EffectiveScale.At(expectedDensity)));
+            Assert.That(
+                (long)PixelRect.FromRect(layerDomain, expectedDensity).Width,
+                Is.GreaterThan(1_000));
+            Assert.That(decision.Kind, Is.EqualTo(RenderCacheResolutionKind.Bypass));
+        });
+    }
+
+    [Test]
+    public void FullHashCollision_NeverSubstitutesAnUnequalEntry()
+    {
+        using Scenario first = SingleCandidate(candidateKey: new CollidingKey("first"));
+        RenderCacheResolution cold = Resolve(first);
+        RenderCacheEntry wrong = new(GetMissCaptures(cold).Single().Identity!, new object());
+        using Scenario second = SingleCandidate(candidateKey: new CollidingKey("second"));
+
+        RenderCacheResolution resolution = Resolve(second, new CollisionLookup(wrong));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(wrong.Identity.GetHashCode(),
+                Is.EqualTo(GetMissCaptures(resolution).Single().Identity!.GetHashCode()));
+            Assert.That(GetHits(resolution), Is.Empty);
+            Assert.That(resolution.MissCaptureCount, Is.EqualTo(1));
+            Assert.That(GetMissCaptures(resolution).Single().Identity, Is.Not.EqualTo(wrong.Identity));
+        });
+    }
+
+    [Test]
+    public void FusionMode_IsPartOfRenderOutputCacheIdentity()
+    {
+        var lookup = new RecordingLookup();
+        RenderOutputCacheIdentity enabledIdentity;
+        using (Scenario enabled = SingleCandidate(fusionMode: FusionMode.Enabled))
+        {
+            RenderCacheResolution cold = Resolve(enabled, lookup);
+            RenderCacheDecision capture = GetMissCaptures(cold).Single();
+            enabledIdentity = capture.Identity!;
+            lookup.Add(capture);
+        }
+
+        using Scenario disabled = SingleCandidate(fusionMode: FusionMode.Disabled);
+        RenderCacheResolution resolution = Resolve(disabled, lookup);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(GetHits(resolution), Is.Empty);
+            Assert.That(resolution.MissCaptureCount, Is.EqualTo(1));
+            Assert.That(GetMissCaptures(resolution).Single().Identity, Is.Not.EqualTo(enabledIdentity));
+        });
+    }
+
+    [Test]
+    public void MissCapture_RetainsProducerIdentitySemanticDagAndTokenTopology()
+    {
+        RenderFragmentReference source = Pure();
+        RenderFragmentReference command = Boundary(RenderFragmentKind.TargetCommand, source);
+        using Scenario scenario = Build(
+            [source, command],
+            [command],
+            [(source, "source")]);
+        TargetDependencyPlan before = TargetDependencyLowerer.Lower([command], rootDomain: null);
+
+        RenderCacheResolution resolution = Resolve(scenario);
+        TargetDependencyPlan after = TargetDependencyLowerer.Lower([command], rootDomain: null);
+        RenderCacheDecision capture = GetMissCaptures(resolution).Single();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(capture.Candidate.FragmentId, Is.EqualTo(source.Id!.Value));
+            Assert.That(capture.Identity, Is.SameAs(resolution.Decisions.Single().Identity));
+            Assert.That(scenario.Graph.GetFragment(capture.Candidate.FragmentId), Is.SameAs(source));
+            Assert.That(command.Inputs.Single(), Is.SameAs(source));
+            Assert.That(after.Steps, Is.EqualTo(before.Steps));
+            Assert.That(after.Scopes, Is.EqualTo(before.Scopes));
+        });
+    }
+
+    [Test]
+    public void CandidatesThatCanNeitherCaptureNorHit_AllBypassWithoutAFinalSweep()
+    {
+        RenderFragmentReference first = Pure();
+        RenderFragmentReference second = Pure();
+        using Scenario scenario = Build(
+            [first, second],
+            [first, second],
+            [(first, "first"), (second, "second")],
+            cacheRules: RenderCacheRules.Create(maxPixels: 1, minPixels: 1));
+        var resolver = new RenderCacheResolver();
+
+        RenderCachePlanningResult planning = resolver.Resolve(
+            scenario.Request,
+            scenario.Graph,
+            scenario.Regions,
+            RenderRequestCompiler.ResolveRoots(scenario.Graph),
+            s_context,
+            lookup: null);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                planning.Resolution.Decisions.Select(static decision => decision.Kind),
+                Is.EqualTo(new[] { RenderCacheResolutionKind.Bypass, RenderCacheResolutionKind.Bypass }));
+            Assert.That(
+                planning.Resolution.Decisions.Select(static decision => decision.Candidate),
+                Is.EqualTo(scenario.Graph.CacheCandidates));
+            Assert.That(planning.MaterializationDemands.Keys, Is.EquivalentTo(new[] { first, second }));
+            Assert.That(resolver.FinalResolutionCount, Is.Zero);
+        });
+    }
+
+    [Test]
+    public void CandidatesThatCanCapture_StillTakeTheFinalSweep()
+    {
+        RenderFragmentReference first = Pure();
+        RenderFragmentReference second = Pure();
+        using Scenario scenario = Build(
+            [first, second],
+            [first, second],
+            [(first, "first"), (second, "second")]);
+        var resolver = new RenderCacheResolver();
+
+        RenderCachePlanningResult planning = resolver.Resolve(
+            scenario.Request,
+            scenario.Graph,
+            scenario.Regions,
+            RenderRequestCompiler.ResolveRoots(scenario.Graph),
+            s_context,
+            lookup: null);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                planning.Resolution.Decisions.Select(static decision => decision.Kind),
+                Is.EqualTo(new[] { RenderCacheResolutionKind.MissCapture, RenderCacheResolutionKind.MissCapture }));
+            Assert.That(resolver.FinalResolutionCount, Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public void LookupOnlyCandidatesThatMiss_AllBypassWithoutAFinalSweep()
+    {
+        RenderFragmentReference first = Pure();
+        RenderFragmentReference second = Pure();
+        using Scenario scenario = Build(
+            [first, second],
+            [first, second],
+            [(first, "first"), (second, "second")]);
+        var lookupOnly = new RenderCacheResolutionContext(
+            RenderCacheFormatIdentity.LinearPremultipliedRgba16Float,
+            new RenderCacheDeviceContextIdentity("device-a", "context-a"),
+            allowPersistentLookup: true,
+            allowCapturePublication: false);
+        var lookup = new RecordingLookup();
+        var resolver = new RenderCacheResolver();
+
+        RenderCachePlanningResult planning = resolver.Resolve(
+            scenario.Request,
+            scenario.Graph,
+            scenario.Regions,
+            RenderRequestCompiler.ResolveRoots(scenario.Graph),
+            lookupOnly,
+            lookup);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                planning.Resolution.Decisions.Select(static decision => decision.Kind),
+                Is.EqualTo(new[] { RenderCacheResolutionKind.Bypass, RenderCacheResolutionKind.Bypass }));
+            Assert.That(lookup.RequestedKeys, Is.EqualTo(new object[] { "first", "second" }));
+            Assert.That(resolver.FinalResolutionCount, Is.Zero);
+        });
+    }
+
+    [Test]
+    public void LookupOnlyCandidatesThatHit_StillTakeTheFinalSweep()
+    {
+        RenderFragmentReference first = Pure();
+        RenderFragmentReference second = Pure();
+        using Scenario scenario = Build(
+            [first, second],
+            [first, second],
+            [(first, "first"), (second, "second")]);
+        var lookupOnly = new RenderCacheResolutionContext(
+            RenderCacheFormatIdentity.LinearPremultipliedRgba16Float,
+            new RenderCacheDeviceContextIdentity("device-a", "context-a"),
+            allowPersistentLookup: true,
+            allowCapturePublication: false);
+        var lookup = new RecordingLookup();
+        lookup.AddRange(GetMissCaptures(Resolve(scenario)));
+        var resolver = new RenderCacheResolver();
+
+        RenderCachePlanningResult planning = resolver.Resolve(
+            scenario.Request,
+            scenario.Graph,
+            scenario.Regions,
+            RenderRequestCompiler.ResolveRoots(scenario.Graph),
+            lookupOnly,
+            lookup);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                planning.Resolution.Decisions.Select(static decision => decision.Kind),
+                Is.EqualTo(new[] { RenderCacheResolutionKind.Hit, RenderCacheResolutionKind.Hit }));
+            Assert.That(resolver.FinalResolutionCount, Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public void Resolve_BeforeRegionDiscovery_IsRejected()
+    {
+        RenderFragmentReference source = Pure();
+        using Scenario scenario = Build(
+            [source],
+            [source],
+            [(source, "source")],
+            stopAtMetadata: true);
+
+        Assert.That(
+            () => new RenderCacheResolver().Resolve(
+                scenario.Request,
+                scenario.Graph,
+                scenario.Regions,
+                RenderRequestCompiler.ResolveRoots(scenario.Graph),
+                s_context,
+                lookup: null),
+            Throws.InvalidOperationException);
+    }
+
+    private static Scenario ShaderCandidate(ShaderDescription description)
+    {
+        RenderFragmentReference source = Pure();
+        var shader = new RenderFragmentReference(
+            RenderFragmentKind.Shader,
+            s_bounds,
+            EffectiveScale.Unbounded,
+            RenderValueCardinality.Single,
+            contributesValuesToTarget: true,
+            canBeUsedAsValueInput: true,
+            hasTargetEffects: false,
+            hasOpaqueExternalWork: false,
+            [source],
+            new ShaderRenderFragmentPayload(description),
+            RenderFragmentHitTest.Bounds);
+        return Build(
+            [source, shader],
+            [shader],
+            [(shader, "shader")]);
+    }
+
+    private static Scenario ShaderFanOut(
+        ShaderDescription sharedDescription,
+        bool widenSiblingRequirement)
+    {
+        RenderFragmentReference source = Pure();
+        RenderFragmentReference shared = Shader(source, sharedDescription);
+        RenderFragmentReference candidate = Shader(
+            shared,
+            ShaderDescription.CurrentPixel("half4 apply(half4 color) { return color; }"));
+        RenderBoundsContract siblingBounds = widenSiblingRequirement
+            ? RenderBoundsContract.Create(
+                static input => input,
+                static requested => requested.Inflate(new Thickness(8)))
+            : RenderBoundsContract.Create(
+                static input => input,
+                static requested => requested);
+        RenderFragmentReference sibling = Shader(
+            shared,
+            ShaderDescription.WholeSource(
+                "uniform shader src; half4 main(float2 coord) { return src.eval(coord); }",
+                siblingBounds));
+
+        return Build(
+            [source, shared, candidate, sibling],
+            [candidate, sibling],
+            [(candidate, "fanout-candidate")],
+            requestedRegion: new Rect(16, 16, 16, 16),
+            names: new Dictionary<string, RenderFragmentReference>
+            {
+                ["candidate"] = candidate,
+                ["shared"] = shared,
+            });
+    }
+
+    private static Scenario ExternalReusableShaderFanOut(bool widenSiblingRequirement)
+    {
+        RenderFragmentReference source = Pure();
+        RenderFragmentReference producer = Shader(
+            source,
+            ShaderDescription.CurrentPixel("half4 apply(half4 color) { return color; }"));
+        RenderFragmentReference candidate = Shader(
+            producer,
+            ShaderDescription.CurrentPixel("half4 apply(half4 color) { return color; }"));
+        RenderBoundsContract siblingBounds = widenSiblingRequirement
+            ? RenderBoundsContract.Create(
+                static input => input,
+                static requested => requested.Inflate(new Thickness(8)))
+            : RenderBoundsContract.Create(
+                static input => input,
+                static requested => requested);
+        ShaderDescription siblingDescription = ShaderDescription.WholeSource(
+            "uniform shader src; uniform float amount; "
+            + "half4 main(float2 coord) { return src.eval(coord) * amount; }",
+            siblingBounds,
+            bindings => bindings.Uniform(
+                "amount",
+                1f,
+                static (writer, value, context) => writer.Set(value + context.InputBounds.Width)));
+        RenderFragmentReference sibling = Shader(producer, siblingDescription);
+
+        return Build(
+            [source, producer, candidate, sibling],
+            [candidate, sibling],
+            [(candidate, "binder-free-candidate")],
+            requestedRegion: new Rect(16, 16, 16, 16),
+            names: new Dictionary<string, RenderFragmentReference>
+            {
+                ["candidate"] = candidate,
+                ["producer"] = producer,
+            });
+    }
+
+    private static RenderFragmentReference Shader(
+        RenderFragmentReference input,
+        ShaderDescription description)
+        => new(
+            RenderFragmentKind.Shader,
+            description.Bounds.TransformBounds(input.Bounds),
+            input.EffectiveScale,
+            RenderValueCardinality.Single,
+            contributesValuesToTarget: true,
+            canBeUsedAsValueInput: true,
+            hasTargetEffects: false,
+            hasOpaqueExternalWork: false,
+            [input],
+            new ShaderRenderFragmentPayload(description),
+            RenderFragmentHitTest.Bounds);
+
+    private static Scenario OpacityMaskCandidate(float outputScale)
+    {
+        RenderFragmentReference primary = Pure(scale: EffectiveScale.At(0.5f));
+        RenderFragmentReference dependency = Pure();
+        var opacityMask = new RenderFragmentReference(
+            RenderFragmentKind.OpacityMask,
+            s_bounds,
+            EffectiveScale.At(0.5f),
+            RenderValueCardinality.Single,
+            contributesValuesToTarget: true,
+            canBeUsedAsValueInput: true,
+            hasTargetEffects: false,
+            hasOpaqueExternalWork: false,
+            [primary, dependency],
+            payload: null,
+            RenderFragmentHitTest.Bounds);
+        return Build(
+            [primary, dependency, opacityMask],
+            [opacityMask],
+            [(opacityMask, "mask")],
+            outputScale: outputScale,
+            names: new Dictionary<string, RenderFragmentReference>
+            {
+                ["dependency"] = dependency,
+            });
+    }
+
+    private static RenderFragmentReference ValueReplayMap(
+        RenderFragmentReference input,
+        EffectiveScale scale,
+        string key,
+        Rect? bounds = null,
+        RenderBoundsContract? boundsContract = null,
+        RenderScaleContract? scaleContract = null)
+    {
+        TargetScopeDescription description = TargetScopeDescription.CreateValueReplayMap(
+            key,
+            static (session, replayKey) => session.Canvas.Use(_ => session.ReplayInput()),
+            boundsContract ?? RenderBoundsContract.Identity,
+            RenderHitTestContract.AnyInput,
+            scaleContract ?? RenderScaleContract.PreserveInputSupply,
+            deviceGridSensitivity: RenderDeviceGridSensitivity.Insensitive,
+            deviceGridMapping: RenderDeviceGridMapping.Preserved);
+        return new RenderFragmentReference(
+            RenderFragmentKind.TargetScope,
+            bounds ?? input.Bounds,
+            scale,
+            RenderValueCardinality.Single,
+            contributesValuesToTarget: true,
+            canBeUsedAsValueInput: true,
+            hasTargetEffects: true,
+            hasOpaqueExternalWork: false,
+            [input],
+            new TargetScopeRenderFragmentPayload(description),
+            RenderFragmentHitTest.Bounds);
+    }
+
+    private static RenderFragmentReference AuthoredTargetScope(
+        RenderFragmentReference input,
+        RenderScaleContract scale,
+        RenderScopeTransformSpace transformSpace)
+    {
+        TargetScopeDescription description = TargetScopeDescription.Create(
+            (byte)0,
+            static (session, _) => session.ReplayInput(),
+            RenderBoundsContract.Identity,
+            RenderHitTestContract.AnyInput,
+            scale,
+            RenderDeviceGridSensitivity.Insensitive,
+            RenderDeviceGridMapping.Remapped,
+            transformSpace);
+        return new RenderFragmentReference(
+            RenderFragmentKind.TargetScope,
+            input.Bounds,
+            EffectiveScale.Unbounded,
+            RenderValueCardinality.Single,
+            contributesValuesToTarget: true,
+            canBeUsedAsValueInput: false,
+            hasTargetEffects: true,
+            hasOpaqueExternalWork: false,
+            [input],
+            new TargetScopeRenderFragmentPayload(description),
+            RenderFragmentHitTest.Bounds);
+    }
+
+    private static RenderFragmentReference RawTargetScope(
+        RenderFragmentReference input,
+        RenderScaleContract scale)
+    {
+        RawTargetScopeDescription description = RawTargetScopeDescription.CreateRequestLocal(
+            static session => session.ReplayInput(),
+            RenderBoundsContract.Identity,
+            RenderHitTestContract.AnyInput,
+            scale);
+        return new RenderFragmentReference(
+            RenderFragmentKind.RawTargetScope,
+            input.Bounds,
+            EffectiveScale.Unbounded,
+            RenderValueCardinality.Single,
+            contributesValuesToTarget: true,
+            canBeUsedAsValueInput: false,
+            hasTargetEffects: true,
+            hasOpaqueExternalWork: true,
+            [input],
+            new RawTargetScopeRenderFragmentPayload(description),
+            RenderFragmentHitTest.Bounds);
+    }
+
+    private static EffectiveScale ReduceSupplyByFour(EffectiveScale inputSupply)
+        => inputSupply.IsUnbounded ? EffectiveScale.Unbounded : EffectiveScale.At(inputSupply.Value / 4);
+
+    private static EffectiveScale QuadrupleDemand(EffectiveScale outputDemand)
+        => EffectiveScale.At(outputDemand.Value * 4);
+
+    private static EffectiveScale ScaleDemandByOneMillion(EffectiveScale outputDemand)
+        => EffectiveScale.At(outputDemand.Value * 1_000_000);
+
+    private static RenderRequest NewRequest()
+        => new(new RenderRequestOptions(
+            RenderIntent.Preview,
+            RenderRequestPurpose.Frame,
+            cachePolicy: RenderCacheOptions.Enabled,
+            targetDomain: s_bounds));
+
+    private static RenderNodeRenderer CreateFrameRenderer(RenderNode node)
+        => new(node, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = s_bounds,
+            OutputScale = 1,
+            MaxWorkingScale = 1,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Enabled,
+            Purpose = RenderRequestPurpose.Frame,
+        });
+
+    private static Scenario SingleCandidate(
+        Rect? requestedRegion = null,
+        float outputScale = 1,
+        RenderRequestPurpose purpose = RenderRequestPurpose.Frame,
+        Rect? bounds = null,
+        object? candidateKey = null,
+        FusionMode fusionMode = FusionMode.Enabled)
+    {
+        RenderFragmentReference source = Pure(bounds: bounds);
+        return Build(
+            [source],
+            [source],
+            [(source, candidateKey ?? "source")],
+            requestedRegion,
+            outputScale,
+            purpose,
+            fusionMode: fusionMode);
+    }
+
+    private static void AssertMiss(
+        Scenario scenario,
+        RenderCacheResolutionContext context,
+        IRenderCacheLookup lookup)
+    {
+        using (scenario)
+        {
+            RenderCacheResolution resolution = Resolve(scenario, lookup, context);
+            Assert.That(GetHits(resolution), Is.Empty);
+            Assert.That(resolution.MissCaptureCount, Is.EqualTo(1));
+        }
+    }
+
+    private static RenderCacheDecision[] GetHits(RenderCacheResolution resolution)
+        => [.. resolution.Decisions.Where(static decision => decision.Kind == RenderCacheResolutionKind.Hit)];
+
+    private static RenderCacheDecision GetDecision(
+        RenderCacheResolution resolution,
+        RenderCacheCandidateId candidateId)
+        => resolution.Decisions[checked((int)candidateId.Value - 1)];
+
+    private static RenderCacheDecision[] GetMissCaptures(RenderCacheResolution resolution)
+        => [.. resolution.Decisions.Where(
+            static decision => decision.Kind == RenderCacheResolutionKind.MissCapture)];
+
+    private static RenderCacheResolution Resolve(
+        Scenario scenario,
+        IRenderCacheLookup? lookup = null,
+        RenderCacheResolutionContext? context = null)
+        => ResolvePlanning(scenario, lookup, context).Resolution;
+
+    private static RenderCachePlanningResult ResolvePlanning(
+        Scenario scenario,
+        IRenderCacheLookup? lookup = null,
+        RenderCacheResolutionContext? context = null)
+        => new RenderCacheResolver().Resolve(
+            scenario.Request,
+            scenario.Graph,
+            scenario.Regions,
+            RenderRequestCompiler.ResolveRoots(scenario.Graph),
+            context ?? s_context,
+            lookup);
+
+    private static Scenario Build(
+        IReadOnlyList<RenderFragmentReference> references,
+        IReadOnlyList<RenderFragmentReference> roots,
+        IReadOnlyList<(RenderFragmentReference Reference, object Key)> candidates,
+        Rect? requestedRegion = null,
+        float outputScale = 1,
+        RenderRequestPurpose purpose = RenderRequestPurpose.Frame,
+        IReadOnlyDictionary<string, RenderFragmentReference>? names = null,
+        bool stopAtMetadata = false,
+        float maxWorkingScale = float.PositiveInfinity,
+        RenderCacheRules? cacheRules = null,
+        FusionMode fusionMode = FusionMode.Enabled)
+    {
+        var options = new RenderRequestOptions(
+            RenderIntent.Preview,
+            purpose,
+            targetDomain: s_bounds,
+            requestedRegion: requestedRegion,
+            outputScale: outputScale,
+            maxWorkingScale: maxWorkingScale,
+            cachePolicy: new RenderCacheOptions(
+                IsEnabled: true,
+                cacheRules ?? RenderCacheRules.Default),
+            fusionMode: fusionMode);
+        var request = new RenderRequest(options);
+        var builder = new RecordedRenderGraphBuilder(request.Id);
+        foreach (RenderFragmentReference reference in references)
+            builder.AddFragment(reference);
+
+        var candidateIds = new Dictionary<RenderFragmentReference, RenderCacheCandidateId>(
+            ReferenceEqualityComparer.Instance);
+        foreach ((RenderFragmentReference reference, object key) in candidates)
+        {
+            candidateIds.Add(
+                reference,
+                builder.AddCacheCandidate(reference.Id!.Value, key));
+        }
+        foreach (RenderFragmentReference root in roots)
+            builder.PublishRoot(root.Id!.Value);
+
+        RecordedRenderGraph graph = builder.Build();
+        request.TransitionTo(RenderRequestState.Recording);
+        request.TransitionTo(RenderRequestState.Recorded);
+        _ = TargetDependencyLowerer.Lower([.. roots], options.TargetDomain);
+        request.TransitionTo(RenderRequestState.TargetDependenciesLowered);
+        request.TransitionTo(RenderRequestState.MetadataResolved);
+        RegionAnalysis regions = new RegionAnalyzer().Analyze(options, roots);
+        if (!stopAtMetadata)
+            request.TransitionTo(RenderRequestState.RegionsResolved);
+
+        return new Scenario(request, graph, regions, candidateIds, names);
+    }
+
+    private static RenderFragmentReference Pure(
+        IReadOnlyList<RenderFragmentReference>? inputs = null,
+        object? payload = null,
+        Rect? bounds = null,
+        EffectiveScale? scale = null)
+    {
+        inputs ??= [];
+        return new RenderFragmentReference(
+            RenderFragmentKind.ContributeValues,
+            bounds ?? s_bounds,
+            scale ?? EffectiveScale.Unbounded,
+            RenderValueCardinality.Single,
+            contributesValuesToTarget: true,
+            canBeUsedAsValueInput: true,
+            hasTargetEffects: inputs.Any(static item => item.HasTargetEffects),
+            hasOpaqueExternalWork: inputs.Any(static item => item.HasOpaqueExternalWork),
+            [.. inputs],
+            payload,
+            RenderFragmentHitTest.Bounds);
+    }
+
+    private static RenderFragmentReference FixedScaleMap(
+        RenderFragmentReference input,
+        float authoredScale,
+        float resolvedScale)
+    {
+        OpaqueRenderDescription description = OpaqueRenderDescription.CreateRequestLocal(
+            static _ => { },
+            OpaqueRenderBoundsContract.Map(RenderBoundsContract.Identity),
+            RenderHitTestContract.AnyInput,
+            RenderValueCardinality.Single,
+            RenderScaleContract.Custom(
+                new FixedScaleResolver(authoredScale).Resolve));
+        return new RenderFragmentReference(
+            RenderFragmentKind.OpaqueMap,
+            s_bounds,
+            EffectiveScale.At(resolvedScale),
+            RenderValueCardinality.Single,
+            contributesValuesToTarget: true,
+            canBeUsedAsValueInput: true,
+            hasTargetEffects: false,
+            hasOpaqueExternalWork: true,
+            [input],
+            new OpaqueRenderFragmentPayload(
+                OpaqueRenderTopology.Map,
+                description,
+                [RenderInputReadback.None]),
+            RenderFragmentHitTest.Bounds);
+    }
+
+    private static RenderFragmentReference Boundary(
+        RenderFragmentKind kind,
+        RenderFragmentReference child)
+    {
+        object payload;
+        RenderValueCardinality cardinality;
+        bool contributes;
+        bool canBeUsed;
+        IReadOnlyList<RenderFragmentReference> inputs;
+        switch (kind)
+        {
+            case RenderFragmentKind.TargetCommand:
+                payload = new TargetCommandRenderFragmentPayload(
+                    TargetCommandDescription.Create(
+                        "command",
+                        static (_, _) => { },
+                        TargetRegion.Region(s_bounds),
+                        Rect.Empty,
+                        RenderHitTestContract.None),
+                    []);
+                cardinality = RenderValueCardinality.None;
+                contributes = false;
+                canBeUsed = false;
+                inputs = [child];
+                break;
+            case RenderFragmentKind.RawTargetScope:
+                payload = new RawTargetScopeRenderFragmentPayload(
+                    RawTargetScopeDescription.CreateRequestLocal(
+                        static _ => { },
+                        RenderBoundsContract.Identity,
+                        RenderHitTestContract.AnyInput,
+                        RenderScaleContract.PreserveInputSupply));
+                cardinality = RenderValueCardinality.Single;
+                contributes = true;
+                canBeUsed = false;
+                inputs = [child];
+                break;
+            case RenderFragmentKind.TargetCapture:
+                payload = new TargetCaptureRenderFragmentPayload(
+                    TargetCaptureDescription.Create(
+                        TargetRegion.Region(s_bounds),
+                        s_bounds,
+                        RenderHitTestContract.None,
+                        TargetCaptureScaleContract.MaterializeAtWorkingScale));
+                cardinality = RenderValueCardinality.Single;
+                contributes = false;
+                canBeUsed = true;
+                inputs = [];
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(kind));
+        }
+
+        return new RenderFragmentReference(
+            kind,
+            kind == RenderFragmentKind.TargetCommand ? Rect.Empty : s_bounds,
+            kind == RenderFragmentKind.TargetCommand ? EffectiveScale.Unbounded : EffectiveScale.At(1),
+            cardinality,
+            contributes,
+            canBeUsed,
+            hasTargetEffects: true,
+            hasOpaqueExternalWork: kind == RenderFragmentKind.RawTargetScope,
+            [.. inputs],
+            payload,
+            RenderFragmentHitTest.None);
+    }
+
+    private sealed class Scenario : IDisposable
+    {
+        private readonly IReadOnlyDictionary<RenderFragmentReference, RenderCacheCandidateId> _candidateIds;
+        private readonly IReadOnlyDictionary<string, RenderFragmentReference>? _names;
+
+        public Scenario(
+            RenderRequest request,
+            RecordedRenderGraph graph,
+            RegionAnalysis regions,
+            IReadOnlyDictionary<RenderFragmentReference, RenderCacheCandidateId> candidateIds,
+            IReadOnlyDictionary<string, RenderFragmentReference>? names)
+        {
+            Request = request;
+            Graph = graph;
+            Regions = regions;
+            _candidateIds = candidateIds;
+            _names = names;
+        }
+
+        public RenderRequest Request { get; }
+
+        public RecordedRenderGraph Graph { get; }
+
+        public RegionAnalysis Regions { get; }
+
+        public RenderCacheCandidateId Candidate(RenderFragmentReference reference)
+            => _candidateIds[reference];
+
+        public RenderCacheCandidateId Candidate(string name)
+            => Candidate(_names![name]);
+
+        public RenderFragmentReference Named(string name)
+            => _names![name];
+
+        public void Dispose() => Request.Dispose();
+    }
+
+    private sealed class RecordingLookup : IRenderCacheLookup
+    {
+        private readonly List<RenderCacheEntry> _entries = [];
+
+        public List<object> RequestedKeys { get; } = [];
+
+        public void Add(RenderCacheDecision capture)
+        {
+            Assert.That(capture.Kind, Is.EqualTo(RenderCacheResolutionKind.MissCapture));
+            _entries.Add(new RenderCacheEntry(capture.Identity!, new object()));
+        }
+
+        public void AddRange(IEnumerable<RenderCacheDecision> captures)
+        {
+            foreach (RenderCacheDecision capture in captures)
+                Add(capture);
+        }
+
+        public bool TryGet(
+            RenderCacheCandidate candidate,
+            RenderOutputCacheIdentity identity,
+            out RenderCacheEntry? entry)
+        {
+            RequestedKeys.Add(candidate.CacheKey);
+            entry = _entries.FirstOrDefault(item => item.Identity.Equals(identity));
+            return entry is not null;
+        }
+    }
+
+    private sealed class CollisionLookup(RenderCacheEntry entry) : IRenderCacheLookup
+    {
+        public bool TryGet(
+            RenderCacheCandidate candidate,
+            RenderOutputCacheIdentity identity,
+            out RenderCacheEntry? result)
+        {
+            result = entry;
+            return true;
+        }
+    }
+
+    private sealed class FirstIdentityOnlyLookup : IRenderCacheLookup
+    {
+        private RenderOutputCacheIdentity? _firstIdentity;
+
+        public bool TryGet(
+            RenderCacheCandidate candidate,
+            RenderOutputCacheIdentity identity,
+            out RenderCacheEntry? result)
+        {
+            if (_firstIdentity is null)
+            {
+                _firstIdentity = identity;
+                result = new RenderCacheEntry(identity, new object());
+                return true;
+            }
+
+            if (_firstIdentity.Equals(identity))
+            {
+                result = new RenderCacheEntry(identity, new object());
+                return true;
+            }
+
+            result = null;
+            return false;
+        }
+    }
+
+    private sealed class DelayedIdentityHitLookup(IReadOnlyDictionary<object, int> hitThresholds)
+        : IRenderCacheLookup
+    {
+        private readonly Dictionary<object, List<RenderOutputCacheIdentity>> _identities = [];
+
+        public bool TryGet(
+            RenderCacheCandidate candidate,
+            RenderOutputCacheIdentity identity,
+            out RenderCacheEntry? result)
+        {
+            if (!_identities.TryGetValue(candidate.CacheKey, out var identities))
+            {
+                identities = [];
+                _identities.Add(candidate.CacheKey, identities);
+            }
+
+            int identityIndex = identities.FindIndex(item => item.Equals(identity));
+            if (identityIndex < 0)
+            {
+                identities.Add(identity);
+                identityIndex = identities.Count - 1;
+            }
+
+            bool hit = identityIndex + 1 >= hitThresholds[candidate.CacheKey];
+            result = hit
+                ? new RenderCacheEntry(identity, new object())
+                : null;
+            return hit;
+        }
+    }
+
+    private sealed record RuntimeValue(int Value);
+
+    private sealed record FixedScaleResolver(float Scale)
+    {
+        public float Resolve(RenderScaleContext _) => Scale;
+    }
+
+    private sealed record CollidingKey(string Value)
+    {
+        public override int GetHashCode() => 7;
+    }
+
+    private sealed class PreparationCountingNode : RenderNode
+    {
+        public int PrepareCount { get; private set; }
+
+        public override void PrepareForRequest(RenderNodePreparation preparation) => PrepareCount++;
+
+        public override void Process(RenderNodeContext context)
+        {
+            context.Publish(context.OpaqueSource(OpaqueRenderDescription.Create(
+                "prepared",
+                static (_, _) => { },
+                OpaqueRenderBoundsContract.Source(s_bounds),
+                RenderHitTestContract.OutputBounds,
+                RenderValueCardinality.Single,
+                RenderScaleContract.MaterializeAtWorkingScale)));
+        }
+    }
+
+    private sealed class FailsWhileSetNode : RenderNode
+    {
+        public const string Message = "The recording failed.";
+
+        private bool _fail;
+
+        public bool Fail
+        {
+            get => _fail;
+            set
+            {
+                _fail = value;
+                MarkChanged();
+            }
+        }
+
+        public override void Process(RenderNodeContext context)
+        {
+            if (Fail)
+                throw new InvalidOperationException(Message);
+
+            context.Publish(context.OpaqueSource(OpaqueRenderDescription.Create(
+                "recorded",
+                static (_, _) => { },
+                OpaqueRenderBoundsContract.Source(s_bounds),
+                RenderHitTestContract.OutputBounds,
+                RenderValueCardinality.Single,
+                RenderScaleContract.MaterializeAtWorkingScale)));
+        }
+    }
+
+    private sealed class RecordsWithExplicitInputsNode(RenderNode child) : RenderNode
+    {
+        public override void Process(RenderNodeContext context)
+            => context.PublishRange(context.RecordNode(child, []));
+    }
+
+    private sealed class CacheableNode(bool disableCache) : RenderNode
+    {
+        private static readonly RenderResourceSlot<ExecutionProbe> s_probeSlot = new();
+        private readonly ExecutionProbe _probe = new();
+
+        public int ExecuteCount => _probe.Count;
+
+        public override void Process(RenderNodeContext context)
+        {
+            if (disableCache)
+                context.DisableRenderCache();
+
+            RenderResource<ExecutionProbe> probe = context.Borrow(_probe);
+            OpaqueRenderDescription description = OpaqueRenderDescription.Create(
+                "stable",
+                static (session, _) => session.UseResource(
+                    s_probeSlot,
+                    static probe => probe.Record()),
+                OpaqueRenderBoundsContract.Source(s_bounds),
+                RenderHitTestContract.OutputBounds,
+                RenderValueCardinality.Single,
+                RenderScaleContract.MaterializeAtWorkingScale,
+                resources: [s_probeSlot.Bind(probe)]);
+            context.Publish(context.OpaqueSource(description));
+        }
+    }
+
+    private sealed class SolidCacheNode(bool throwOnExecute = false, bool disableCache = false) : RenderNode
+    {
+        private static readonly RenderResourceSlot<Brush.Resource> s_fillSlot = new();
+
+        public override void Process(RenderNodeContext context)
+        {
+            if (disableCache) context.DisableRenderCache();
+            Brush.Resource fill = Brushes.Resource.Red;
+            RenderResource<Brush.Resource> fillResource = context.Borrow(fill);
+            RenderResource<SolidCacheProbe> probeResource = context.Borrow(_probe);
+            OpaqueRenderDescription description = OpaqueRenderDescription.Create(
+                throwOnExecute,
+                static (session, shouldThrow) =>
+                    session.UseResource(s_probeSlot, probe =>
+                    {
+                        probe.Record();
+                        if (shouldThrow)
+                            throw new InvalidOperationException("injected execution failure");
+
+                        session.UseResource(s_fillSlot, currentFill =>
+                        {
+                            using OpaqueRenderOutput output = session.CreateOutput(s_bounds);
+                            output.Canvas.Use(canvas => canvas.DrawRectangle(s_bounds, currentFill, pen: null));
+                            session.Publish(output);
+                        });
+                    }),
+                OpaqueRenderBoundsContract.Source(s_bounds),
+                RenderHitTestContract.OutputBounds,
+                RenderValueCardinality.Single,
+                RenderScaleContract.MaterializeAtWorkingScale,
+                resources: [s_fillSlot.Bind(fillResource), s_probeSlot.Bind(probeResource)]);
+            context.Publish(context.OpaqueSource(description));
+        }
+
+        private static readonly RenderResourceSlot<SolidCacheProbe> s_probeSlot = new();
+        private readonly SolidCacheProbe _probe = new();
+
+        public int ExecuteCount => _probe.Count;
+
+        public Action? OnExecute
+        {
+            get => _probe.OnExecute;
+            set => _probe.OnExecute = value;
+        }
+
+    }
+
+    private sealed class SolidCacheProbe
+    {
+        public int Count { get; private set; }
+
+        public Action? OnExecute { get; set; }
+
+        public void Record()
+        {
+            Count++;
+            OnExecute?.Invoke();
+        }
+    }
+}
+
+internal sealed partial class OptOutNodeDrawable(Func<RenderNode> createNode) : Drawable
+{
+    private void RenderContent(GraphicsContext2D context)
+        => context.DrawNode(0, _ => createNode(), static (_, _) => false);
+
+    public new partial class Resource
+    {
+        protected override Size MeasureCore(Size availableSize) => new(64, 64);
+
+        protected override void OnDraw(GraphicsContext2D context) => RequireOriginal().RenderContent(context);
+    }
+}

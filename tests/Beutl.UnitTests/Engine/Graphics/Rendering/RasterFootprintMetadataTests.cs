@@ -397,3 +397,402 @@ public sealed class RasterFootprintMetadataTests
             EffectiveScale.At(density),
             deviceBounds,
             deviceGridOffset);
+        Rect initialRasterBounds = deviceBounds.ToRect(density).Translate(-deviceGridOffset);
+        var translation = new Vector(3.25f, -1.5f);
+
+        target.Bounds = target.Bounds.Translate(translation);
+        using EffectTarget clone = target.Clone();
+        using var targets = new EffectTargets { target.Clone() };
+        using EffectTargets clonedTargets = targets.Clone();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(target.Placement.DeviceBounds, Is.EqualTo(deviceBounds));
+            Assert.That(target.Allocation.DeviceGridOffset, Is.EqualTo(deviceGridOffset));
+            Assert.That(target.Placement.RasterBounds, Is.EqualTo(initialRasterBounds.Translate(translation)));
+            Assert.That(target.Placement.RasterBounds.Size, Is.EqualTo(initialRasterBounds.Size));
+            Assert.That(clone.Placement.DeviceBounds, Is.EqualTo(deviceBounds));
+            Assert.That(clone.Allocation.DeviceGridOffset, Is.EqualTo(deviceGridOffset));
+            Assert.That(clone.Bounds, Is.EqualTo(target.Bounds));
+            Assert.That(clone.Placement.RasterBounds, Is.EqualTo(target.Placement.RasterBounds));
+            Assert.That(clonedTargets[0].Placement.DeviceBounds, Is.EqualTo(deviceBounds));
+            Assert.That(clonedTargets[0].Allocation.DeviceGridOffset, Is.EqualTo(deviceGridOffset));
+            Assert.That(clonedTargets[0].Placement.RasterBounds, Is.EqualTo(target.Placement.RasterBounds));
+        });
+    }
+
+    [Test]
+    public void DeviceBufferSize_RemainsIndependentFromCanonicalDeviceOrigin()
+    {
+        const float density = 2;
+        var bounds = new Rect(10.25f, 20.25f, 8, 6);
+
+        PixelRect actual = CustomFilterEffectContext.DeviceBufferBounds(bounds, density);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(actual, Is.EqualTo(PixelRect.FromRect(bounds, density)));
+            Assert.That(actual.Size, Is.EqualTo(new PixelSize(17, 13)));
+            Assert.That(
+                CustomFilterEffectContext.DeviceBufferSize(bounds, density),
+                Is.EqualTo((16, 12)));
+        });
+    }
+
+    [Test]
+    public void ResolveTargetDensity_UsesEffectItemLocalDimensions()
+    {
+        var sourceBounds = new Rect(0, 0, 1, 1);
+        var gridOffset = new Vector(0.5f, 0);
+        PixelRect sourceDeviceBounds = PixelRect.FromRect(
+            sourceBounds.Translate(gridOffset),
+            1);
+        using RenderTarget backing = RenderTarget.CreateNull(
+            sourceDeviceBounds.Width,
+            sourceDeviceBounds.Height);
+        using var source = new EffectTarget(
+            backing,
+            sourceBounds,
+            EffectiveScale.At(1),
+            sourceDeviceBounds,
+            gridOffset);
+        using var targets = new EffectTargets { source.Clone() };
+        var context = new CustomFilterEffectContext(
+            targets,
+            new(RenderIntent.Preview, RenderRequestPurpose.Frame)
+            {
+                Budget = BufferDimensionBudget.EngineCeiling,
+            });
+        var requestedBounds = new Rect(
+            0,
+            0,
+            BufferDimensionBudget.EngineCeiling.MaxDimension,
+            1);
+
+        float density = context.ResolveTargetDensity(requestedBounds);
+        (int width, int height) = CustomFilterEffectContext.DeviceBufferSize(
+            requestedBounds,
+            density);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(density, Is.EqualTo(1));
+            Assert.That(width, Is.LessThanOrEqualTo(BufferDimensionBudget.EngineCeiling.MaxDimension));
+            Assert.That(height, Is.LessThanOrEqualTo(BufferDimensionBudget.EngineCeiling.MaxDimension));
+        });
+    }
+
+    [Test]
+    public void CustomFilterContext_AllowsInputsFromDifferentDeviceGrids()
+    {
+        var bounds = new Rect(0, 0, 8, 6);
+        var firstOffset = new Vector(0.25f, 0);
+        var secondOffset = new Vector(0.75f, 0);
+        var ambientOffset = new Vector(0.5f, 0.5f);
+        PixelRect firstDeviceBounds = PixelRect.FromRect(bounds.Translate(firstOffset), 1);
+        PixelRect secondDeviceBounds = PixelRect.FromRect(bounds.Translate(secondOffset), 1);
+        using RenderTarget firstBacking = RenderTarget.CreateNull(
+            firstDeviceBounds.Width,
+            firstDeviceBounds.Height);
+        using RenderTarget secondBacking = RenderTarget.CreateNull(
+            secondDeviceBounds.Width,
+            secondDeviceBounds.Height);
+        using var targets = new EffectTargets
+        {
+            new EffectTarget(
+                firstBacking,
+                bounds,
+                EffectiveScale.At(1),
+                firstDeviceBounds,
+                firstOffset),
+            new EffectTarget(
+                secondBacking,
+                bounds,
+                EffectiveScale.At(1),
+                secondDeviceBounds,
+                secondOffset),
+        };
+
+        var context = new CustomFilterEffectContext(
+            targets,
+            new(RenderIntent.Preview, RenderRequestPurpose.Frame)
+            {
+                DeviceGridOffset = ambientOffset,
+            });
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(context.DeviceGridOffset, Is.EqualTo(ambientOffset));
+            Assert.That(context.Targets[0].Allocation.DeviceGridOffset, Is.EqualTo(firstOffset));
+            Assert.That(context.Targets[1].Allocation.DeviceGridOffset, Is.EqualTo(secondOffset));
+        });
+    }
+
+    [Test]
+    public void CustomFilterContext_WrapsReplacementOnTheSourceDeviceGrid()
+    {
+        var bounds = new Rect(10, 12, 8, 6);
+        var gridOffset = new Vector(0.25f, 0.75f);
+        PixelRect deviceBounds = PixelRect.FromRect(bounds.Translate(gridOffset), 1);
+        using RenderTarget sourceBacking = RenderTarget.CreateNull(
+            deviceBounds.Width,
+            deviceBounds.Height);
+        using var source = new EffectTarget(
+            sourceBacking,
+            bounds,
+            EffectiveScale.At(1),
+            deviceBounds,
+            gridOffset);
+        using var targets = new EffectTargets { source.Clone() };
+        var context = new CustomFilterEffectContext(
+            targets,
+            new(RenderIntent.Preview, RenderRequestPurpose.Frame));
+        using RenderTarget replacementBacking = RenderTarget.CreateNull(
+            deviceBounds.Width,
+            deviceBounds.Height);
+
+        using EffectTarget replacement = context.CreateReplacement(
+            source,
+            replacementBacking);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(replacement.Allocation.DeviceGridOffset, Is.EqualTo(gridOffset));
+            Assert.That(replacement.Placement.DeviceBounds, Is.EqualTo(deviceBounds));
+            Assert.That(replacement.Placement.RasterBounds, Is.EqualTo(source.Placement.RasterBounds));
+            Assert.That(replacement.Bounds, Is.EqualTo(source.Bounds));
+        });
+    }
+
+    [Test]
+    public void CustomFilterContext_ScopesGpuBackedMappedInputShader()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            var bounds = new Rect(0, 0, 8, 6);
+            PixelRect deviceBounds = PixelRect.FromRect(bounds, 1);
+            using RenderTarget sourceBacking = RenderTarget.Create(deviceBounds.Width, deviceBounds.Height)
+                ?? throw new AssertionException("Vulkan did not create the mapped-input source target.");
+            using RenderTarget destinationBacking = RenderTarget.Create(deviceBounds.Width, deviceBounds.Height)
+                ?? throw new AssertionException("Vulkan did not create the mapped-input destination target.");
+            using var source = new EffectTarget(
+                sourceBacking,
+                bounds,
+                EffectiveScale.At(1),
+                deviceBounds);
+            using var destination = new EffectTarget(
+                destinationBacking,
+                bounds,
+                EffectiveScale.At(1),
+                deviceBounds);
+            using var targets = new EffectTargets { source.Clone() };
+            var context = new CustomFilterEffectContext(
+                targets,
+                new(RenderIntent.Preview, RenderRequestPurpose.Frame));
+            int[] callbackEntries = [0];
+
+            bool rendered = context.UseMappedInputShader(
+                source,
+                destination,
+                callbackEntries,
+                static (entries, shader) =>
+                {
+                    entries[0]++;
+                    using SKShader remapped = shader.WithLocalMatrix(SKMatrix.Identity);
+                    Assert.That(remapped, Is.Not.Null);
+                },
+                SKShaderTileMode.Repeat,
+                SKShaderTileMode.Mirror);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(callbackEntries[0], Is.EqualTo(1));
+                Assert.That(rendered, Is.True, "A successful readback must report that the callback ran.");
+            });
+
+            Assert.Multiple(() =>
+            {
+                Assert.Throws<ArgumentOutOfRangeException>(() => context.UseMappedInputShader(
+                    source,
+                    destination,
+                    0,
+                    static (_, _) => { },
+                    (SKShaderTileMode)(-1)));
+                Assert.Throws<ArgumentOutOfRangeException>(() => context.UseMappedInputShader(
+                    source,
+                    destination,
+                    0,
+                    static (_, _) => { },
+                    y: (SKShaderTileMode)(-1)));
+            });
+        });
+    }
+
+    [Test]
+    public void SkslShaderBuilder_RejectsCrossOwnerAndDisposedOwnerUse()
+    {
+        const string source = "half4 main(float2 coord) { return half4(1); }";
+        using SKSLShader first = SKSLShader.Create(source);
+        using SKSLShader second = SKSLShader.Create(source);
+        using SKSLShaderBuilder secondBuilder = second.CreateBuilder();
+        using var targets = new EffectTargets();
+        var context = new CustomFilterEffectContext(
+            targets,
+            new(RenderIntent.Preview, RenderRequestPurpose.Frame));
+        using var emptyTarget = new EffectTarget();
+
+        Assert.That(
+            () => first.RenderToTarget(context, secondBuilder, emptyTarget),
+            Throws.ArgumentException.With.Property("ParamName").EqualTo("builder"));
+
+        using SKSLShader disposedOwner = SKSLShader.Create(source);
+        using SKSLShaderBuilder disposedOwnerBuilder = disposedOwner.CreateBuilder();
+        disposedOwner.Dispose();
+
+        Assert.That(
+            () => disposedOwnerBuilder.Build(),
+            Throws.TypeOf<ObjectDisposedException>());
+    }
+
+    [Test]
+    public void CustomFilterContext_ReplacementFootprintFailureNamesPublicArgument()
+    {
+        var bounds = new Rect(10, 12, 8, 6);
+        PixelRect deviceBounds = PixelRect.FromRect(bounds, 1);
+        using RenderTarget sourceBacking = RenderTarget.CreateNull(
+            deviceBounds.Width,
+            deviceBounds.Height);
+        using var source = new EffectTarget(
+            sourceBacking,
+            bounds,
+            EffectiveScale.At(1),
+            deviceBounds);
+        using var targets = new EffectTargets { source.Clone() };
+        var context = new CustomFilterEffectContext(
+            targets,
+            new(RenderIntent.Preview, RenderRequestPurpose.Frame));
+        using RenderTarget wrongSize = RenderTarget.CreateNull(
+            deviceBounds.Width + 1,
+            deviceBounds.Height);
+
+        ArgumentException exception = Assert.Throws<ArgumentException>(
+            () => context.CreateReplacement(source, wrongSize))!;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(exception.ParamName, Is.EqualTo("renderTarget"));
+            Assert.That(exception.Message, Does.Contain("footprint"));
+            Assert.That(exception.Message, Does.Contain($"{deviceBounds.Width}x{deviceBounds.Height}"));
+        });
+    }
+
+    [Test]
+    public void MeasureAlphaBounds_IgnoresNonFiniteAndNonPositiveAlpha()
+    {
+        using var bitmap = new Bitmap(
+            6,
+            1,
+            BitmapColorType.RgbaF16,
+            BitmapAlphaType.Premul,
+            BitmapColorSpace.LinearSrgb);
+        Span<ushort> pixels = bitmap.GetPixelSpan<ushort>();
+        float[] alphaValues = [float.NegativeInfinity, -1, 0, float.NaN, float.PositiveInfinity, 0.5f];
+        for (int x = 0; x < alphaValues.Length; x++)
+        {
+            pixels[(x * 4) + 3] = BitConverter.HalfToUInt16Bits((Half)alphaValues[x]);
+        }
+
+        Assert.That(MeasureAlphaBounds(bitmap), Is.EqualTo(new PixelRect(5, 0, 1, 1)));
+    }
+
+    // EffectTarget.Draw picks the nearest-sampled point blit only while this gate holds, so the gate
+    // has to reject anything the blit would silently snap: a fractional destination or a scaled one.
+    [Test]
+    public void CanBlitLossless_AcceptsOnlyADestinationOnExactDevicePixels()
+    {
+        var dest = new Rect(0, 0, 12, 10);
+        var sourceSize = new PixelSize(12, 10);
+        using RenderTarget target = RenderTarget.CreateNull(40, 40);
+        using var canvas = new ImmediateCanvas(target, RenderIntent.Preview, 1f, logicalSize: new Size(40, 40));
+
+        bool aligned;
+        bool fractional;
+        bool scaled;
+        using (canvas.PushTransform(Matrix.CreateTranslation(new Vector(5, 7))))
+        {
+            aligned = canvas.CanBlitLossless(dest, sourceSize);
+        }
+
+        using (canvas.PushTransform(Matrix.CreateTranslation(new Vector(5.5f, 7.5f))))
+        {
+            fractional = canvas.CanBlitLossless(dest, sourceSize);
+        }
+
+        using (canvas.PushTransform(Matrix.CreateScale(1.5f, 1.5f)))
+        {
+            scaled = canvas.CanBlitLossless(dest, sourceSize);
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(aligned, Is.True, "an integral translation lands the buffer on device pixels");
+            Assert.That(fractional, Is.False, "a fractional translation would snap the buffer to the grid");
+            Assert.That(scaled, Is.False, "a scaled destination no longer matches the buffer's extent");
+        });
+    }
+
+    [Test]
+    public void CanBlitLossless_OnAGuardedCallbackCanvas_IsRefused()
+    {
+        const float density = 1;
+        var bounds = new Rect(0, 0, 8, 6);
+        PixelRect deviceBounds = PixelRect.FromRect(bounds, density);
+        var token = new RenderExecutionSessionToken();
+        using RenderTarget target = RenderTarget.CreateNull(deviceBounds.Width, deviceBounds.Height);
+        var canvas = new RenderCallbackCanvas(
+            token,
+            density,
+            bounds,
+            deviceBounds,
+            () => new ImmediateCanvas(target, RenderIntent.Preview, density, logicalSize: bounds.Size),
+            CallbackCanvasCapability.Draw);
+
+        try
+        {
+            canvas.Use(guarded => Assert.That(
+                () => guarded.CanBlitLossless(bounds, deviceBounds.Size),
+                Throws.InstanceOf<InvalidOperationException>()
+                    .With.Message.Contains("render targets are not available")));
+        }
+        finally
+        {
+            token.Complete();
+        }
+    }
+
+    private static PixelRect MeasureAlphaBounds(Bitmap bitmap)
+    {
+        ReadOnlySpan<ushort> pixels = bitmap.GetPixelSpan<ushort>();
+        int left = bitmap.Width;
+        int top = bitmap.Height;
+        int right = 0;
+        int bottom = 0;
+        for (int y = 0; y < bitmap.Height; y++)
+        {
+            for (int x = 0; x < bitmap.Width; x++)
+            {
+                int offset = ((y * bitmap.Width) + x) * 4;
+                float alpha = (float)BitConverter.UInt16BitsToHalf(pixels[offset + 3]);
+                if (!float.IsFinite(alpha) || alpha <= 0)
+                    continue;
+                left = Math.Min(left, x);
+                top = Math.Min(top, y);
+                right = Math.Max(right, x + 1);
+                bottom = Math.Max(bottom, y + 1);
+            }
+        }
+
+        return new PixelRect(left, top, right - left, bottom - top);
+    }
+}

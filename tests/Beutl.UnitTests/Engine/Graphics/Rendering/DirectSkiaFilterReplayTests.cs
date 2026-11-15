@@ -544,3 +544,549 @@ public sealed class DirectSkiaFilterReplayTests
         using ImageSource.Resource source = CreatePatternImageSourceResource();
         using FilterEffectRenderNode actualNode = CreateDeepAlternatingBlurCopyChain(
             source,
+            synchronizeSource: false,
+            () => actualCopyCount++);
+        using FilterEffectRenderNode referenceNode = CreateDeepAlternatingBlurCopyChain(
+            source,
+            synchronizeSource: true,
+            () => referenceCopyCount++);
+        using RenderNodeRenderer actualRenderer = CreateRenderer(
+            actualNode,
+            maxWorkingDensity: 1,
+            requestedRegion: s_deepTargetDomain,
+            targetDomain: s_deepTargetDomain);
+        using RenderNodeRenderer referenceRenderer = CreateRenderer(
+            referenceNode,
+            maxWorkingDensity: 1,
+            requestedRegion: s_deepTargetDomain,
+            targetDomain: s_deepTargetDomain);
+
+        var actualFlushes = new List<ImmediateCanvasFlushKind>();
+        var referenceFlushes = new List<ImmediateCanvasFlushKind>();
+        using RenderNodeRasterization actual = RasterizeWithObservedFlushes(actualRenderer, actualFlushes);
+        using RenderNodeRasterization expected = RasterizeWithObservedFlushes(referenceRenderer, referenceFlushes);
+
+        AssertMatchingRgbaF16Rasterization(
+            actual,
+            expected,
+            "Removing synchronous source waits from a deep known-bounds custom chain must not change its pixels.");
+        Assert.Multiple(() =>
+        {
+            Assert.That(actualCopyCount, Is.EqualTo(DeepAlternatingPairCount));
+            Assert.That(referenceCopyCount, Is.EqualTo(DeepAlternatingPairCount));
+            Assert.That(actual.Bitmap!.GetPixelSpan().ToArray(), Has.Some.Not.Zero);
+            Assert.That(
+                referenceFlushes.Count(static item => item == ImmediateCanvasFlushKind.PrepareForSampling),
+                Is.EqualTo(
+                    actualFlushes.Count(static item => item == ImmediateCanvasFlushKind.PrepareForSampling)
+                    + DeepAlternatingPairCount),
+                "The control must synchronously sample once at every custom-copy boundary.");
+            Assert.That(
+                actualRenderer.LastExecutionStatistics.IntermediateTargetAcquisitions,
+                Is.GreaterThan(0),
+                "Each custom-copy boundary must remain materialized.");
+            Assert.That(
+                actualRenderer.LastExecutionStatistics.IntermediateTargetAcquisitions,
+                Is.EqualTo(referenceRenderer.LastExecutionStatistics.IntermediateTargetAcquisitions));
+            Assert.That(actualRenderer.TargetPoolStatistics.LeasedTargets, Is.Zero);
+            Assert.That(referenceRenderer.TargetPoolStatistics.LeasedTargets, Is.Zero);
+        });
+    }
+
+    [Test]
+    public void DeepAlternatingBuiltInBlurAndCombiningCopy_PartialRequestedRegionMatchesExplicitlySynchronizedControlExactly()
+    {
+        var requestedRegion = new Rect(53, 31, 191, 113);
+        int actualCopyCount = 0;
+        int referenceCopyCount = 0;
+        using ImageSource.Resource source = CreatePatternImageSourceResource();
+        using FilterEffectRenderNode actualNode = CreateDeepAlternatingBlurCopyChain(
+            source,
+            synchronizeSource: false,
+            () => actualCopyCount++);
+        using FilterEffectRenderNode referenceNode = CreateDeepAlternatingBlurCopyChain(
+            source,
+            synchronizeSource: true,
+            () => referenceCopyCount++);
+        using RenderNodeRenderer actualRenderer = CreateRenderer(
+            actualNode,
+            maxWorkingDensity: 1,
+            requestedRegion: requestedRegion,
+            targetDomain: s_deepTargetDomain);
+        using RenderNodeRenderer referenceRenderer = CreateRenderer(
+            referenceNode,
+            maxWorkingDensity: 1,
+            requestedRegion: requestedRegion,
+            targetDomain: s_deepTargetDomain);
+
+        var actualFlushes = new List<ImmediateCanvasFlushKind>();
+        var referenceFlushes = new List<ImmediateCanvasFlushKind>();
+        using RenderNodeRasterization actual = RasterizeWithObservedFlushes(actualRenderer, actualFlushes);
+        using RenderNodeRasterization expected = RasterizeWithObservedFlushes(referenceRenderer, referenceFlushes);
+
+        AssertMatchingRgbaF16Rasterization(
+            actual,
+            expected,
+            "Removing synchronous source waits from a partial deep known-bounds custom request must not change its pixels.");
+        Assert.Multiple(() =>
+        {
+            Assert.That(actual.Bounds, Is.EqualTo(requestedRegion));
+            Assert.That(actualCopyCount, Is.EqualTo(DeepAlternatingPairCount));
+            Assert.That(referenceCopyCount, Is.EqualTo(DeepAlternatingPairCount));
+            Assert.That(actual.Bitmap!.GetPixelSpan().ToArray(), Has.Some.Not.Zero);
+            Assert.That(
+                referenceFlushes.Count(static item => item == ImmediateCanvasFlushKind.PrepareForSampling),
+                Is.EqualTo(
+                    actualFlushes.Count(static item => item == ImmediateCanvasFlushKind.PrepareForSampling)
+                    + DeepAlternatingPairCount),
+                "The cropped control must synchronously sample once at every custom-copy boundary.");
+            Assert.That(
+                actualRenderer.LastExecutionStatistics.IntermediateTargetAcquisitions,
+                Is.EqualTo(referenceRenderer.LastExecutionStatistics.IntermediateTargetAcquisitions));
+            Assert.That(actualRenderer.TargetPoolStatistics.LeasedTargets, Is.Zero);
+            Assert.That(referenceRenderer.TargetPoolStatistics.LeasedTargets, Is.Zero);
+        });
+    }
+
+    private static FilterEffectRenderNode CreateFilterNode(FilterEffect effect)
+    {
+        var node = new FilterEffectRenderNode(effect.ToResource(CompositionContext.Default));
+        node.AddChild(CreateSource());
+        return node;
+    }
+
+    private static FilterEffectRenderNode CreateSerialBlurNodes()
+    {
+        RenderNode current = CreateSource();
+        FilterEffectRenderNode? outer = null;
+        foreach (float sigma in s_blurSigmas)
+        {
+            outer = new FilterEffectRenderNode(
+                CreateBlur(sigma).ToResource(CompositionContext.Default));
+            outer.AddChild(current);
+            current = outer;
+        }
+
+        return outer!;
+    }
+
+    private static FilterEffectRenderNode CreateDynamicCustomBlurChain(
+        int outputCount,
+        FilterEffect blur,
+        Action callback)
+    {
+        var custom = new FilterEffectRenderNode(
+            CreateRuntimeCardinalityCustomEffect(outputCount, callback)
+                .ToResource(CompositionContext.Default));
+        custom.AddChild(CreateSource());
+
+        var outer = new FilterEffectRenderNode(
+            blur.ToResource(CompositionContext.Default));
+        outer.AddChild(custom);
+        return outer;
+    }
+
+    private static FilterEffectRenderNode CreateDeepAlternatingBlurCopyChain(
+        ImageSource.Resource source,
+        bool synchronizeSource,
+        Action copyCallback)
+    {
+        RenderNode current = new ImageSourceRenderNode(source, Brushes.Resource.White, null);
+        FilterEffectRenderNode? outer = null;
+        for (int i = 0; i < DeepAlternatingPairCount; i++)
+        {
+            outer = WrapFilter(current, CreateBlur(DeepAlternatingBlurSigma));
+            current = outer;
+
+            outer = WrapFilter(current, CreateCombiningCopyCustomEffect(
+                synchronizeSource,
+                copyCallback));
+            current = outer;
+        }
+
+        return outer!;
+    }
+
+    private static FilterEffectRenderNode WrapFilter(RenderNode input, FilterEffect effect)
+    {
+        var node = new FilterEffectRenderNode(effect.ToResource(CompositionContext.Default));
+        node.AddChild(input);
+        return node;
+    }
+
+    private static EllipseRenderNode CreateSource()
+        => new(s_sourceBounds, Brushes.Resource.White, null);
+
+    private static FilterEffectGroup CreateBlurGroup()
+    {
+        var group = new FilterEffectGroup();
+        foreach (float sigma in s_blurSigmas)
+            group.Children.Add(CreateBlur(sigma));
+        return group;
+    }
+
+    private static Rect GetBlurChainBounds()
+        => GetBlurChainBounds(s_sourceBounds);
+
+    private static Rect GetBlurChainBounds(Rect sourceBounds)
+        => sourceBounds.Inflate(new Thickness(s_blurSigmas.Sum() * 3));
+
+    private static Blur CreateBlur(float sigma)
+    {
+        var blur = new Blur();
+        blur.Sigma.Value = new Size(sigma, sigma);
+        return blur;
+    }
+
+    private static RenderNodeRenderer CreateRenderer(
+        RenderNode node,
+        float outputDensity = 1,
+        float maxWorkingDensity = 4,
+        Rect? requestedRegion = null,
+        RenderCacheOptions? cacheOptions = null,
+        Rect? targetDomain = null)
+        => new(node, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            OutputScale = outputDensity,
+            MaxWorkingScale = maxWorkingDensity,
+            TargetDomain = targetDomain,
+            RequestedRegion = requestedRegion,
+            CacheOptions = cacheOptions ?? RenderCacheOptions.Disabled,
+            Purpose = RenderRequestPurpose.Frame,
+        }, new CpuRenderTargetFactory());
+
+    private static void AssertMatchingRgbaF16Rasterization(
+        RenderNodeRasterization actual,
+        RenderNodeRasterization expected,
+        string message)
+    {
+        Assert.Multiple(() =>
+        {
+            Assert.That(actual.Bounds, Is.EqualTo(expected.Bounds));
+            Assert.That(actual.Bitmap, Is.Not.Null);
+            Assert.That(expected.Bitmap, Is.Not.Null);
+            Assert.That(actual.Bitmap!.ColorType, Is.EqualTo(BitmapColorType.RgbaF16));
+            Assert.That(expected.Bitmap!.ColorType, Is.EqualTo(BitmapColorType.RgbaF16));
+            Assert.That(actual.Bitmap.Width, Is.EqualTo(expected.Bitmap.Width));
+            Assert.That(actual.Bitmap.Height, Is.EqualTo(expected.Bitmap.Height));
+            Assert.That(
+                actual.Bitmap.GetPixelSpan().SequenceEqual(expected.Bitmap.GetPixelSpan()),
+                Is.True,
+                $"{message} {DescribePixelDifference(actual.Bitmap, expected.Bitmap)}");
+        });
+    }
+
+    private static RenderNodeRasterization RasterizeWithObservedFlushes(
+        RenderNodeRenderer renderer,
+        ICollection<ImmediateCanvasFlushKind> flushes)
+    {
+        using (ImmediateCanvas.ObserveFlushes(flushes.Add))
+            return renderer.Rasterize();
+    }
+
+    private static string DescribePixelDifference(Bitmap actual, Bitmap expected)
+    {
+        ReadOnlySpan<ushort> actualChannels = actual.GetPixelSpan<ushort>();
+        ReadOnlySpan<ushort> expectedChannels = expected.GetPixelSpan<ushort>();
+        int differingChannels = 0;
+        int differingPixels = 0;
+        int maximumBitDelta = 0;
+        for (int i = 0; i < actualChannels.Length; i += 4)
+        {
+            bool pixelDiffers = false;
+            for (int channel = 0; channel < 4; channel++)
+            {
+                int delta = Math.Abs(actualChannels[i + channel] - expectedChannels[i + channel]);
+                if (delta == 0)
+                    continue;
+
+                differingChannels++;
+                pixelDiffers = true;
+                maximumBitDelta = Math.Max(maximumBitDelta, delta);
+            }
+
+            if (pixelDiffers)
+                differingPixels++;
+        }
+
+        return $"Differing RGBAF16 channels: {differingChannels}; pixels: {differingPixels}; maximum half-bit delta: {maximumBitDelta}.";
+    }
+
+    private static RenderNodeRasterization RasterizeMaterializedBlurPrefixTail(
+        float prefixSigma,
+        float tailSigma)
+    {
+        using var prefix = new FilterEffectRenderNode(
+            CreatePublicSkiaBlurEffect(prefixSigma).ToResource(CompositionContext.Default));
+        prefix.AddChild(CreateSource());
+        using var tail = new FilterEffectRenderNode(
+            CreateBlur(tailSigma).ToResource(CompositionContext.Default));
+        tail.AddChild(prefix);
+        using RenderNodeRenderer renderer = CreateRenderer(tail);
+        return renderer.Rasterize();
+    }
+
+    private static Bitmap ExtractGlobalRegion(
+        Bitmap complete,
+        Rect completeBounds,
+        Rect requestedRegion)
+    {
+        PixelRect completePixels = PixelRect.FromRect(completeBounds, 1);
+        PixelRect requestedPixels = PixelRect.FromRect(requestedRegion, 1);
+        return complete.ExtractSubset(new PixelRect(
+            requestedPixels.X - completePixels.X,
+            requestedPixels.Y - completePixels.Y,
+            requestedPixels.Width,
+            requestedPixels.Height));
+    }
+
+    // layerBounds bounds the filter layer to the source, the input a filter effect receives; Skia sizes an
+    // unbounded layer differently between versions.
+    private static Bitmap RenderNestedSkiaReference(
+        Rect outputBounds,
+        Rect? layerBounds,
+        Action<ImmediateCanvas> draw)
+    {
+        PixelRect deviceBounds = PixelRect.FromRect(outputBounds, 1);
+        using RenderTarget target = new CpuRenderTarget(deviceBounds.Size);
+        using var canvas = new ImmediateCanvas(
+            target,
+            RenderIntent.Preview,
+            density: 1,
+            maxWorkingScale: 4,
+            logicalSize: deviceBounds.ToRect(1).Size);
+        canvas.Clear();
+
+        using SKImageFilter inner = SKImageFilter.CreateBlur(
+            s_blurSigmas[0],
+            s_blurSigmas[0]);
+        using SKImageFilter middle = SKImageFilter.CreateBlur(
+            s_blurSigmas[1],
+            s_blurSigmas[1],
+            inner);
+        using SKImageFilter outer = SKImageFilter.CreateBlur(
+            s_blurSigmas[2],
+            s_blurSigmas[2],
+            middle);
+        using var paint = new SKPaint { ImageFilter = outer };
+        Rect rasterBounds = deviceBounds.ToRect(1);
+        using (canvas.PushTransform(Matrix.CreateTranslation(-rasterBounds.X, -rasterBounds.Y)))
+        using (canvas.PushBlendMode(BlendMode.SrcOver))
+        using (canvas.PushTransform(Matrix.Identity))
+        using (canvas.PushPaint(paint, layerBounds))
+        {
+            draw(canvas);
+        }
+
+        return target.Snapshot();
+    }
+
+    private static ImageSource.Resource CreateImageSourceResource()
+    {
+        var source = new ImageSource();
+        source.ReadFrom(TestMediaHelper.CreateTestImageUri(40, 32, Colors.White));
+        return source.ToResource(CompositionContext.Default);
+    }
+
+    private static ImageSource.Resource CreatePatternImageSourceResource()
+    {
+        using var bitmap = new Bitmap(
+            s_deepPatternSize.Width,
+            s_deepPatternSize.Height,
+            BitmapColorType.Bgra8888,
+            BitmapAlphaType.Premul,
+            BitmapColorSpace.Srgb);
+        Span<Bgra8888> pixels = bitmap.GetPixelSpan<Bgra8888>();
+        for (int y = 0; y < bitmap.Height; y++)
+        {
+            for (int x = 0; x < bitmap.Width; x++)
+            {
+                uint value = MixPatternCoordinates((uint)x, (uint)y);
+                pixels[(y * bitmap.Width) + x] = new Bgra8888(
+                    (byte)value,
+                    (byte)(value >> 8),
+                    (byte)(value >> 16),
+                    byte.MaxValue);
+            }
+        }
+
+        using var stream = new MemoryStream();
+        bitmap.Save(stream, EncodedImageFormat.Png);
+        var source = new ImageSource();
+        source.ReadFrom(UriHelper.CreateBase64DataUri("image/png", stream.ToArray()));
+        return source.ToResource(CompositionContext.Default);
+    }
+
+    private static uint MixPatternCoordinates(uint x, uint y)
+    {
+        uint value = 20_040_719u ^ (x * 0x9e37_79b9u) ^ (y * 0x85eb_ca6bu);
+        value ^= value >> 16;
+        value *= 0x7feb_352du;
+        value ^= value >> 15;
+        value *= 0x846c_a68bu;
+        return value ^ (value >> 16);
+    }
+
+    private sealed class FixedWorkingScaleFilterRenderNode(
+        FilterEffect.Resource effect,
+        float workingDensity) : FilterEffectRenderNode(effect)
+    {
+        private readonly RenderScaleContract _scale = RenderScaleContract.Custom(
+            _ => workingDensity);
+
+        protected override RenderScaleContract? GetWorkingScaleContract() => _scale;
+    }
+
+    private sealed class CacheableEllipseSourceNode : RenderNode
+    {
+        private static readonly RenderResourceSlot<Brush.Resource> s_fillSlot = new();
+        private static readonly RenderResourceSlot<ExecutionProbe> s_probeSlot = new();
+        private readonly ExecutionProbe _probe = new();
+
+        public int ExecuteCount => _probe.Count;
+
+        public override void Process(RenderNodeContext context)
+        {
+            Brush.Resource fillResource = Brushes.Resource.White;
+            RenderResource<Brush.Resource> fill = context.Borrow(fillResource);
+            RenderResource<ExecutionProbe> probe = context.Borrow(_probe);
+            OpaqueRenderDescription description = OpaqueRenderDescription.Create(
+                "cacheable-ellipse",
+                static (session, _) => session.UseResource(s_probeSlot, currentProbe =>
+                {
+                    currentProbe.Record();
+                    session.UseResource(s_fillSlot, currentFill =>
+                    {
+                        using OpaqueRenderOutput output = session.CreateOutput(s_sourceBounds);
+                        output.Canvas.Use(canvas =>
+                            canvas.DrawEllipse(s_sourceBounds, currentFill, null));
+                        session.Publish(output);
+                    });
+                }),
+                OpaqueRenderBoundsContract.Source(s_sourceBounds),
+                RenderHitTestContract.OutputBounds,
+                RenderValueCardinality.Single,
+                RenderScaleContract.MaterializeAtWorkingScale,
+                resources: [s_fillSlot.Bind(fill), s_probeSlot.Bind(probe)]);
+            context.Publish(context.OpaqueSource(description));
+        }
+    }
+
+    private sealed class TwoValueExpansionNode : RenderNode
+    {
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle seed = context.OpaqueSource(
+                OpaqueRenderDescription.CreateRequestLocal(
+                    static session =>
+                    {
+                        using OpaqueRenderOutput output = session.CreateOutput(s_sourceBounds);
+                        output.Canvas.Use(canvas => canvas.Clear(Colors.Transparent));
+                        session.Publish(output);
+                    },
+                    OpaqueRenderBoundsContract.Source(s_sourceBounds),
+                    RenderHitTestContract.OutputBounds,
+                    RenderValueCardinality.Single,
+                    RenderScaleContract.MaterializeAtWorkingScale));
+            RenderFragmentHandle expanded = context.OpaqueExpand(
+                [seed],
+                OpaqueRenderDescription.CreateRequestLocal(
+                    static session =>
+                    {
+                        using OpaqueRenderOutput red = session.CreateOutput(session.OutputBounds);
+                        red.Canvas.Use(canvas => canvas.Clear(Colors.Red));
+                        session.Publish(red);
+
+                        using OpaqueRenderOutput blue = session.CreateOutput(session.OutputBounds);
+                        blue.Canvas.Use(canvas => canvas.Clear(Colors.Blue));
+                        session.Publish(blue);
+                    },
+                    OpaqueRenderBoundsContract.FullInputs(static inputs => inputs.Single()),
+                    RenderHitTestContract.AnyInput,
+                    RenderValueCardinality.Exactly(2),
+                    RenderScaleContract.MaterializeAtWorkingScale));
+            context.Publish(expanded);
+        }
+    }
+
+    private static FilterEffect CreateCallbackCustomEffect(Action callback)
+        => new EffectItemSuffixCallbackFilterEffect((context, _) => context.CustomEffect(
+            0,
+            (_, _) => callback(),
+            static (_, bounds) => bounds));
+
+    private static FilterEffect CreateRuntimeCardinalityCustomEffect(int outputCount, Action callback)
+        => new EffectItemSuffixCallbackFilterEffect((context, _) => context.CustomEffect(
+            (OutputCount: outputCount, Callback: callback),
+            static (state, execution) =>
+            {
+                state.Callback();
+                switch (state.OutputCount)
+                {
+                    case 0:
+                        while (execution.Targets.Count > 0)
+                        {
+                            int index = execution.Targets.Count - 1;
+                            execution.Targets[index].Dispose();
+                            execution.Targets.RemoveAt(index);
+                        }
+
+                        break;
+                    case 1:
+                        break;
+                    case 2:
+                        execution.Targets.Add(execution.Targets.Single().Clone());
+                        break;
+                    default:
+                        throw new ArgumentOutOfRangeException(
+                            nameof(state.OutputCount),
+                            state.OutputCount,
+                            "The test effect supports zero, one, or two outputs.");
+                }
+            },
+            static (_, bounds) => bounds));
+
+    private static FilterEffect CreateCombiningCopyCustomEffect(bool synchronizeSource, Action callback)
+        => new EffectItemSuffixCallbackFilterEffect((context, _) => context.CustomEffect(
+            0,
+            (_, execution) =>
+            {
+                callback();
+                Rect combinedBounds = execution.Targets.CalculateBounds();
+                EffectTarget combined = execution.CreateTarget(combinedBounds);
+                using (ImmediateCanvas canvas = execution.Open(combined))
+                {
+                    canvas.Clear();
+                    foreach (EffectTarget source in execution.Targets)
+                    {
+                        if (synchronizeSource)
+                        {
+                            using Bitmap snapshot = source.RenderTarget!.Snapshot();
+                        }
+
+                        using (canvas.PushTransform(Matrix.CreateTranslation(
+                                   source.Bounds.Position - combinedBounds.Position)))
+                        {
+                            source.Draw(canvas);
+                        }
+                    }
+                }
+
+                for (int i = execution.Targets.Count - 1; i >= 0; i--)
+                {
+                    execution.Targets[i].Dispose();
+                    execution.Targets.RemoveAt(i);
+                }
+
+                execution.Targets.Add(combined);
+            },
+            static (_, bounds) => bounds));
+
+    private static FilterEffect CreatePublicSkiaBlurEffect(float sigma = 2)
+        => new EffectItemSuffixCallbackFilterEffect((context, _) => context.AppendSkiaFilter(
+            new Size(sigma, sigma),
+            static (sigma, input, _) => SKImageFilter.CreateBlur(sigma.Width, sigma.Height, input),
+            static (sigma, bounds) => bounds.Inflate(new Thickness(sigma.Width * 3, sigma.Height * 3)),
+            static (sigma, region) => region.Inflate(new Thickness(sigma.Width * 3, sigma.Height * 3))));
+}

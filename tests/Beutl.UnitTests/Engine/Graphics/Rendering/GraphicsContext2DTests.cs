@@ -396,3 +396,401 @@ public class GraphicsContext2DTests
         using (context.Push())
         using (context.Push())
         {
+            context.DrawEllipse(new Rect(0, 0, 20, 20), fill, null);
+        }
+    }
+
+    private static void RecordNestedRectangle(ContainerRenderNode root, Size size, Rect rect)
+    {
+        using var context = new GraphicsContext2D(root, size);
+        using (context.Push())
+        using (context.Push())
+        {
+            context.DrawRectangle(rect, Brushes.Resource.White, null);
+        }
+    }
+
+    [Test]
+    public void Clear_ShouldCreateClearRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+
+        context.Clear();
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<ClearRenderNode>());
+    }
+
+    private sealed class TrackingRenderNode : RenderNode
+    {
+        public override void Process(RenderNodeContext context)
+        {
+            context.PassThrough();
+        }
+    }
+
+    private sealed class ReleaseThenThrowRenderNode : RenderNode
+    {
+        public bool Released { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            ObjectDisposedException.ThrowIf(Released, this);
+            context.PassThrough();
+        }
+
+        protected override void OnDispose(bool disposing)
+        {
+            Released = true;
+            throw new InvalidOperationException("resource release failed");
+        }
+    }
+
+    private sealed class ThrowOnceDisposeRenderNode(Exception failure) : RenderNode
+    {
+        public int DisposeCalls { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            context.PassThrough();
+        }
+
+        protected override void OnDispose(bool disposing)
+        {
+            DisposeCalls++;
+            if (disposing && DisposeCalls == 1)
+                throw failure;
+        }
+    }
+
+    [Test]
+    public void ClearWithColor_ShouldCreateClearRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+
+        context.Clear(Colors.White);
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<ClearRenderNode>());
+        Assert.That(((ClearRenderNode)node.Children[0]).Color, Is.EqualTo(Colors.White));
+    }
+
+    [Test]
+    public void Clear_KeepsItsNodeAndMarksAChangeOnlyWhenTheColorChanges()
+    {
+        using var root = new ContainerRenderNode();
+        Record(root, static context => context.Clear());
+        var clear = (ClearRenderNode)root.Children[0];
+        long recorded = root.ChangeVersion;
+
+        Record(root, static context => context.Clear());
+        Assert.Multiple(() =>
+        {
+            Assert.That(root.Children[0], Is.SameAs(clear));
+            Assert.That(clear.IsDisposed, Is.False);
+            Assert.That(root.ChangeVersion, Is.EqualTo(recorded));
+        });
+
+        Record(root, static context => context.Clear(Colors.White));
+        Assert.Multiple(() =>
+        {
+            Assert.That(root.Children[0], Is.SameAs(clear));
+            Assert.That(clear.Color, Is.EqualTo(Colors.White));
+            Assert.That(root.ChangeVersion, Is.GreaterThan(recorded));
+        });
+
+        static void Record(ContainerRenderNode root, Action<GraphicsContext2D> draw)
+        {
+            using var context = new GraphicsContext2D(root);
+            draw(context);
+        }
+    }
+
+    [Test]
+    public void DrawImageSource_ShouldCreateImageSourceRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+
+        var imageUri = TestMediaHelper.CreateTestImageUri(100, 100, Colors.White);
+        var imageSource = new ImageSource();
+        imageSource.ReadFrom(imageUri);
+        using var imageResource = imageSource.ToResource(new CompositionContext(MediaTime.Zero) { Decoders = _decoders });
+
+        context.DrawImageSource(imageResource, Brushes.Resource.White, null);
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<ImageSourceRenderNode>());
+    }
+
+    [Test]
+    public void DrawVideoSource_ShouldCreateVideoSourceRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+
+        var videoPath = TestMediaHelper.CreateTestVideoFile(100, 100, new Rational(30), 300);
+        var videoSource = new VideoSource();
+        videoSource.ReadFrom(new Uri(videoPath));
+        using var videoResource = videoSource.ToResource(new CompositionContext(MediaTime.Zero) { Decoders = _decoders });
+
+        context.DrawVideoSource(videoResource, 0, Brushes.Resource.White, null);
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<VideoSourceRenderNode>());
+    }
+
+    [Test]
+    public void DrawEllipse_ShouldCreateEllipseRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+
+        context.DrawEllipse(new Rect(0, 0, 100, 100), Brushes.Resource.White, null);
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<EllipseRenderNode>());
+    }
+
+    [Test]
+    public void DrawGeometry_ShouldCreateGeometryRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+        var geometry = new EllipseGeometry();
+        geometry.Width.Value = 100;
+        geometry.Height.Value = 100;
+        var resource = geometry.ToResource(new CompositionContext(MediaTime.Zero) { Decoders = _decoders });
+
+        context.DrawGeometry(resource, Brushes.Resource.White, null);
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<GeometryRenderNode>());
+    }
+
+    [Test]
+    public void DrawRectangle_ShouldCreateRectangleRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+
+        context.DrawRectangle(new Rect(0, 0, 100, 100), Brushes.Resource.White, null);
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<RectangleRenderNode>());
+    }
+
+    [Test]
+    public void DrawDrawable_ShouldCreateDrawableRenderNode()
+    {
+        var drawable = new RectShape();
+        using var resource = drawable.ToResource(new CompositionContext(MediaTime.Zero) { Decoders = _decoders });
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+
+        context.DrawDrawable(resource);
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<DrawableRenderNode>());
+    }
+
+    [Test]
+    public void DrawNode_ShouldAddPassedNodeDirectly()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+        var child = new ContainerRenderNode();
+
+        context.DrawNode(child);
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.EqualTo(child));
+    }
+
+    [Test]
+    public void DrawBackdrop_ShouldCreateDrawBackdropRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+        var backdrop = new Mock<IBackdrop>();
+
+        context.DrawBackdrop(backdrop.Object);
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<DrawBackdropRenderNode>());
+    }
+
+    [Test]
+    public void Snapshot_ShouldCreateSnapshotBackdropRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+
+        _ = context.Snapshot();
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<SnapshotBackdropRenderNode>());
+    }
+
+    [Test]
+    public void Push_ShouldCreatePushRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+
+        context.Push().Dispose();
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<PushRenderNode>());
+    }
+
+    [Test]
+    public void PushLayer_ShouldCreateLayerRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+
+        context.PushLayer().Dispose();
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<LayerRenderNode>());
+    }
+
+    [Test]
+    public void PushBlendMode_ShouldCreateBlendModeRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+
+        context.PushBlendMode(BlendMode.Clear).Dispose();
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<BlendModeRenderNode>());
+    }
+
+    [Test]
+    public void PushClip_ShouldCreateRectClipRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+
+        context.PushClip(new Rect(0, 0, 100, 100)).Dispose();
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<RectClipRenderNode>());
+    }
+
+    [Test]
+    public void PushClipGeometry_ShouldCreateGeometryClipRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+        var geometry = new EllipseGeometry();
+        geometry.Width.Value = 100;
+        geometry.Height.Value = 100;
+        var resource = geometry.ToResource(new CompositionContext(MediaTime.Zero) { Decoders = _decoders });
+
+        context.PushClip(resource).Dispose();
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<GeometryClipRenderNode>());
+    }
+
+    [Test]
+    public void PushOpacity_ShouldCreateOpacityRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+
+        context.PushOpacity(0.5f).Dispose();
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<OpacityRenderNode>());
+    }
+
+    [Test]
+    public void PushFilterEffect_ShouldCreateFilterEffectRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+        var effect = new Blur();
+        var resource = effect.ToResource(new CompositionContext(MediaTime.Zero) { Decoders = _decoders });
+
+        context.PushFilterEffect(resource).Dispose();
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<FilterEffectRenderNode>());
+    }
+
+    [Test]
+    public void PushOpacityMask_ShouldCreateOpacityMaskRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+        var mask = Brushes.Resource.White;
+
+        context.PushOpacityMask(mask, new Rect(0, 0, 100, 100)).Dispose();
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<OpacityMaskRenderNode>());
+    }
+
+    [Test]
+    public void PushTransform_ShouldCreateTransformRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+        var transform = new RotationTransform();
+        var resource = transform.ToResource(new CompositionContext(MediaTime.Zero) { Decoders = _decoders });
+
+        context.PushTransform(resource).Dispose();
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<TransformRenderNode>());
+    }
+
+    [Test]
+    public void PushMatrixTransform_ShouldCreateTransformRenderNode()
+    {
+        using var node = new ContainerRenderNode();
+        using var context = new GraphicsContext2D(node, new Size(1920, 1080));
+        var matrix = Matrix.CreateRotation(45);
+
+        context.PushTransform(matrix).Dispose();
+
+        Assert.That(node.Children, Is.Not.Empty);
+        Assert.That(node.Children[0], Is.InstanceOf<TransformRenderNode>());
+    }
+}
+
+internal sealed partial class PartialFailureDrawable : Drawable
+{
+    private readonly RenderNode _child;
+    private readonly Exception _failure;
+
+    public PartialFailureDrawable(RenderNode child, Exception failure)
+    {
+        _child = child;
+        _failure = failure;
+    }
+
+    private void RenderContent(GraphicsContext2D context)
+    {
+        context.DrawNode(_child);
+        throw _failure;
+    }
+
+    public new partial class Resource
+    {
+        protected override void RenderCore(GraphicsContext2D context) => RequireOriginal().RenderContent(context);
+
+        protected override Size MeasureCore(Size availableSize)
+            => Size.Empty;
+
+        protected override void OnDraw(GraphicsContext2D context)
+        {
+        }
+    }
+}

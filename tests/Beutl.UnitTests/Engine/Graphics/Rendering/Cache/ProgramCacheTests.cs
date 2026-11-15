@@ -385,3 +385,390 @@ public sealed class ProgramCacheTests
                    static factory => factory()))
         {
             program = lease.Program;
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(cache.SynchronizeContext("device-a", "context-a"), Is.Zero);
+            Assert.That(cache.SynchronizeContext("device-a", "context-b"), Is.EqualTo(1));
+            Assert.That(program.DisposeCount, Is.EqualTo(1));
+            Assert.That(cache.Statistics.RetainedPrograms, Is.Zero);
+        });
+    }
+
+    [Test]
+    public void GetOrCreate_ContextCompileContract_IsPartOfTheFullKey()
+    {
+        using var cache = CreateCache(maxRetainedBytes: 128);
+        ShaderProgramIdentity identity = Identity(SourceA);
+        ProgramCacheContextKey[] contexts =
+        [
+            Context("device-a", "context-a", capability: "skia-v1", options: "default"),
+            Context("device-b", "context-a", capability: "skia-v1", options: "default"),
+            Context("device-a", "context-b", capability: "skia-v1", options: "default"),
+            Context("device-a", "context-a", capability: "skia-v2", options: "default"),
+            Context("device-a", "context-a", capability: "skia-v1", options: "optimized"),
+        ];
+        int nextId = 0;
+
+        foreach (ProgramCacheContextKey context in contexts)
+        {
+            using ProgramCacheLease<FakeProgram> lease = cache.GetOrCreate(
+                identity,
+                context,
+                () => new FakeProgram(++nextId, 8),
+                static factory => factory());
+            Assert.That(lease.IsCacheHit, Is.False);
+        }
+
+        using ProgramCacheLease<FakeProgram> warmed = cache.GetOrCreate(
+            identity,
+            Context("device-a", "context-a", capability: "skia-v1", options: "default"),
+            () => new FakeProgram(++nextId, 8),
+            static factory => factory());
+        Assert.Multiple(() =>
+        {
+            Assert.That(warmed.IsCacheHit, Is.True);
+            Assert.That(cache.Statistics.Misses, Is.EqualTo(contexts.Length));
+            Assert.That(cache.Statistics.Creations, Is.EqualTo(contexts.Length));
+        });
+    }
+
+    [Test]
+    public void ByteBudget_EvictsLeastRecentlyUsedAvailableProgram()
+    {
+        using var cache = CreateCache(maxRetainedBytes: 20);
+        ProgramCacheContextKey context = Context("device-a", "context-a");
+        ShaderProgramIdentity a = Identity(SourceA + "// a");
+        ShaderProgramIdentity b = Identity(SourceA + "// b");
+        ShaderProgramIdentity c = Identity(SourceA + "// c");
+        int nextId = 0;
+
+        FakeProgram programA = AcquireAndReturn(a);
+        FakeProgram programB = AcquireAndReturn(b);
+        Assert.That(AcquireAndReturn(a), Is.SameAs(programA), "A is now the most recently used entry");
+        _ = AcquireAndReturn(c);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(programA.DisposeCount, Is.Zero);
+            Assert.That(programB.DisposeCount, Is.EqualTo(1), "B is the least recently used available entry");
+            Assert.That(cache.Statistics.RetainedPrograms, Is.EqualTo(2));
+            Assert.That(cache.Statistics.RetainedBytes, Is.EqualTo(20));
+            Assert.That(cache.Statistics.Evictions, Is.EqualTo(1));
+        });
+
+        using ProgramCacheLease<FakeProgram> recreatedB = cache.GetOrCreate(
+            b,
+            context,
+            () => new FakeProgram(++nextId, 10),
+            static factory => factory());
+        Assert.Multiple(() =>
+        {
+            Assert.That(recreatedB.IsCacheHit, Is.False);
+            Assert.That(recreatedB.Program, Is.Not.SameAs(programB));
+        });
+
+        FakeProgram AcquireAndReturn(ShaderProgramIdentity identity)
+        {
+            using ProgramCacheLease<FakeProgram> lease = cache.GetOrCreate(
+                identity,
+                context,
+                () => new FakeProgram(++nextId, 10),
+                static factory => factory());
+            return lease.Program;
+        }
+    }
+
+    [Test]
+    public void ByteBudget_TrimsAnAvailableProgramAfterAConcurrentLeaseReturns()
+    {
+        using var cache = CreateCache(maxRetainedBytes: 16);
+        ProgramCacheContextKey context = Context("device-a", "context-a");
+        ProgramCacheLease<FakeProgram> first = cache.GetOrCreate(
+            Identity(SourceA),
+            context,
+            () => new FakeProgram(1, 16),
+            static factory => factory());
+        ProgramCacheLease<FakeProgram> second = cache.GetOrCreate(
+            Identity(SourceB),
+            context,
+            () => new FakeProgram(2, 16),
+            static factory => factory());
+        FakeProgram firstProgram = first.Program;
+        FakeProgram secondProgram = second.Program;
+
+        Assert.That(cache.Statistics.RetainedBytes, Is.EqualTo(32));
+        second.Dispose();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(firstProgram.DisposeCount, Is.Zero);
+            Assert.That(secondProgram.DisposeCount, Is.EqualTo(1));
+            Assert.That(cache.Statistics.RetainedPrograms, Is.EqualTo(1));
+            Assert.That(cache.Statistics.RetainedBytes, Is.EqualTo(16));
+        });
+        first.Dispose();
+    }
+
+    [Test]
+    public void ByteBudget_EvictionCleanupFailureIsNotRethrownByLaterCalls()
+    {
+        var failure = new InvalidOperationException("evicted-program-dispose");
+        var cache = CreateCache(maxRetainedBytes: 8);
+        ProgramCacheContextKey context = Context("device-a", "context-a");
+        var evicted = new FakeProgram(1, 8, failure);
+        var retained = new FakeProgram(2, 8);
+        using (cache.GetOrCreate(Identity(SourceA), context, () => evicted, static factory => factory()))
+        {
+        }
+
+        Assert.DoesNotThrow(() =>
+        {
+            using ProgramCacheLease<FakeProgram> lease = cache.GetOrCreate(
+                Identity(SourceB),
+                context,
+                () => retained,
+                static factory => factory());
+        });
+
+        Assert.DoesNotThrow(cache.Dispose);
+        Assert.Multiple(() =>
+        {
+            Assert.That(evicted.DisposeCount, Is.EqualTo(1));
+            Assert.That(retained.DisposeCount, Is.EqualTo(1));
+            Assert.That(cache.Statistics.RetainedPrograms, Is.Zero);
+        });
+    }
+
+    [Test]
+    public void OversizedProgram_IsNotRetainedAndNeverBecomesAWarmedHit()
+    {
+        using var cache = CreateCache(maxRetainedBytes: 8);
+        ShaderProgramIdentity identity = Identity(SourceA);
+        ProgramCacheContextKey context = Context("device-a", "context-a");
+        var programs = new List<FakeProgram>();
+
+        for (int i = 0; i < 2; i++)
+        {
+            using ProgramCacheLease<FakeProgram> lease = cache.GetOrCreate(identity, context, Create, static factory => factory());
+            Assert.That(lease.IsCacheHit, Is.False);
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(programs, Has.All.Matches<FakeProgram>(static program => program is { DisposeCount: 1 }));
+            Assert.That(cache.Statistics.Misses, Is.EqualTo(2));
+            Assert.That(cache.Statistics.Creations, Is.EqualTo(2));
+            Assert.That(cache.Statistics.RetainedPrograms, Is.Zero);
+            Assert.That(cache.Statistics.RetainedBytes, Is.Zero);
+        });
+
+        FakeProgram Create()
+        {
+            var program = new FakeProgram(programs.Count + 1, 9);
+            programs.Add(program);
+            return program;
+        }
+    }
+
+    [Test]
+    public void EvictContext_RemovesOnlyMatchingEntries()
+    {
+        using var cache = CreateCache(maxRetainedBytes: 128);
+        ShaderProgramIdentity identity = Identity(SourceA);
+        ProgramCacheContextKey a1 = Context("device-a", "context-1");
+        ProgramCacheContextKey a2 = Context("device-a", "context-2");
+        ProgramCacheContextKey b1 = Context("device-b", "context-1");
+        int nextId = 0;
+
+        FakeProgram programA1 = AcquireAndReturn(a1);
+        FakeProgram programA2 = AcquireAndReturn(a2);
+        FakeProgram programB1 = AcquireAndReturn(b1);
+
+        Assert.That(cache.EvictContext("device-a", "context-1"), Is.EqualTo(1));
+        Assert.Multiple(() =>
+        {
+            Assert.That(programA1.DisposeCount, Is.EqualTo(1));
+            Assert.That(programA2.DisposeCount, Is.Zero);
+            Assert.That(programB1.DisposeCount, Is.Zero);
+        });
+
+        Assert.That(cache.EvictContext("device-a", "context-2"), Is.EqualTo(1));
+        Assert.Multiple(() =>
+        {
+            Assert.That(programA2.DisposeCount, Is.EqualTo(1));
+            Assert.That(programB1.DisposeCount, Is.Zero);
+            Assert.That(cache.Statistics.RetainedPrograms, Is.EqualTo(1));
+        });
+
+        using ProgramCacheLease<FakeProgram> warmB = cache.GetOrCreate(
+            identity,
+            b1,
+            () => new FakeProgram(++nextId, 8),
+            static factory => factory());
+        Assert.That(warmB.Program, Is.SameAs(programB1));
+
+        FakeProgram AcquireAndReturn(ProgramCacheContextKey context)
+        {
+            using ProgramCacheLease<FakeProgram> lease = cache.GetOrCreate(
+                identity,
+                context,
+                () => new FakeProgram(++nextId, 8),
+                static factory => factory());
+            return lease.Program;
+        }
+    }
+
+    [Test]
+    public void EvictContext_WhileLeased_DefersDisposalAndMakesLaterLookupMiss()
+    {
+        using var cache = CreateCache(maxRetainedBytes: 64);
+        ShaderProgramIdentity identity = Identity(SourceA);
+        ProgramCacheContextKey context = Context("device-a", "context-a");
+        int nextId = 0;
+        ProgramCacheLease<FakeProgram> outer = cache.GetOrCreate(
+            identity,
+            context,
+            () => new FakeProgram(++nextId, 16),
+            static factory => factory());
+        FakeProgram invalidated = outer.Program;
+
+        Assert.That(cache.EvictContext("device-a", "context-a"), Is.EqualTo(1));
+        Assert.Multiple(() =>
+        {
+            Assert.That(invalidated.DisposeCount, Is.Zero,
+                "context eviction cannot dispose an immutable program while its lease is still executing");
+            Assert.That(cache.Statistics.RetainedPrograms, Is.Zero);
+        });
+
+        FakeProgram replacementProgram;
+        using (ProgramCacheLease<FakeProgram> replacement = cache.GetOrCreate(
+                   identity,
+                   context,
+                   () => new FakeProgram(++nextId, 16),
+                   static factory => factory()))
+        {
+            replacementProgram = replacement.Program;
+            Assert.Multiple(() =>
+            {
+                Assert.That(replacement.IsCacheHit, Is.False);
+                Assert.That(replacement.Program, Is.Not.SameAs(invalidated));
+            });
+        }
+
+        outer.Dispose();
+        Assert.Multiple(() =>
+        {
+            Assert.That(invalidated.DisposeCount, Is.EqualTo(1));
+            Assert.That(cache.Statistics.Misses, Is.EqualTo(2));
+            Assert.That(cache.Statistics.Creations, Is.EqualTo(2));
+        });
+        using ProgramCacheLease<FakeProgram> warmed = cache.GetOrCreate(
+            identity,
+            context,
+            () => new FakeProgram(++nextId, 16),
+            static factory => factory());
+        Assert.That(warmed.Program, Is.SameAs(replacementProgram));
+    }
+
+    [Test]
+    public void RetainedSizeFailure_DisposesTheCreatedProgramAndPreservesTheFailure()
+    {
+        var failure = new InvalidOperationException("retained-size");
+        using var cache = new ProgramCache<FakeProgram>(
+            _ => throw failure,
+            maxRetainedBytes: 64);
+        var program = new FakeProgram(1, 16);
+
+        InvalidOperationException? actual = Assert.Throws<InvalidOperationException>(() =>
+            cache.GetOrCreate(
+                Identity(SourceA),
+                Context("device-a", "context-a"),
+                () => program,
+                static factory => factory()));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(actual, Is.SameAs(failure));
+            Assert.That(program.DisposeCount, Is.EqualTo(1));
+            Assert.That(cache.Statistics.Creations, Is.EqualTo(1));
+            Assert.That(cache.Statistics.RetainedPrograms, Is.Zero);
+        });
+    }
+
+    [Test]
+    public void Dispose_WithActiveLease_DefersItsProgramAndRejectsLaterLookup()
+    {
+        var cache = CreateCache(maxRetainedBytes: 64);
+        ShaderProgramIdentity identity = Identity(SourceA);
+        ProgramCacheContextKey context = Context("device-a", "context-a");
+        ProgramCacheLease<FakeProgram> lease = cache.GetOrCreate(
+            identity,
+            context,
+            () => new FakeProgram(1, 16),
+            static factory => factory());
+        FakeProgram program = lease.Program;
+
+        cache.Dispose();
+        Assert.Multiple(() =>
+        {
+            Assert.That(program.DisposeCount, Is.Zero);
+            Assert.That(cache.Statistics.RetainedPrograms, Is.Zero);
+            Assert.Throws<ObjectDisposedException>(() => cache.GetOrCreate(
+                identity,
+                context,
+                () => new FakeProgram(2, 16),
+                static factory => factory()));
+        });
+
+        lease.Dispose();
+        cache.Dispose();
+        Assert.That(program.DisposeCount, Is.EqualTo(1));
+    }
+
+    private static ProgramCache<FakeProgram> CreateCache(long maxRetainedBytes)
+        => new(
+            static program => program.RetainedBytes,
+            maxRetainedBytes);
+
+    private static ProgramCacheContextKey Context(
+        object device,
+        object context,
+        object? capability = null,
+        object? options = null)
+        => new(
+            device,
+            context,
+            capability ?? "skia-default",
+            options ?? "default");
+
+    private static ShaderProgramIdentity Identity(
+        string source,
+        ImmutableArray<SkslMergedBindingLayout> bindings = default)
+        => ShaderProgramIdentity.CreateSksl(
+            source,
+            bindings.IsDefault ? [] : bindings,
+            SkslBackendBudget.Unlimited);
+
+    private sealed class FakeProgram(
+        int id,
+        long retainedBytes,
+        Exception? disposeFailure = null) : IDisposable
+    {
+        public int Id { get; } = id;
+
+        public long RetainedBytes { get; } = retainedBytes;
+
+        public int DisposeCount { get; private set; }
+
+        public void Dispose()
+        {
+            DisposeCount++;
+            if (disposeFailure is not null)
+                throw disposeFailure;
+        }
+
+        public override string ToString() => $"FakeProgram {Id}";
+    }
+}

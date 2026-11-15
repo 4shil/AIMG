@@ -392,3 +392,398 @@ public sealed class StructuralAndProgramCacheTests
     public void NestedRequestAddedOrRemoved_ReusesUnchangedAncestorPlans(bool initiallyIncluded)
     {
         using var cache = new StructuralPlanCache();
+        using var leaf = new ParameterShaderNode();
+        using var child = new OptionalNestedParentNode(leaf) { IncludeChild = initiallyIncluded };
+        using var parent = new NestedParentNode(child);
+        using var root = new NestedParentNode(parent);
+        using CompiledRenderRequest first = Compile(cache, root);
+        StructuralPlanCacheStatistics before = cache.Statistics;
+
+        child.IncludeChild = !initiallyIncluded;
+        using CompiledRenderRequest second = Compile(cache, root);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(second.ExecutionPlan, Is.SameAs(first.ExecutionPlan));
+            Assert.That(second.NestedRequests.Single().ExecutionPlan,
+                Is.SameAs(first.NestedRequests.Single().ExecutionPlan));
+            Assert.That(second.NestedRequests.Single().NestedRequests.Single().ExecutionPlan,
+                Is.SameAs(first.NestedRequests.Single().NestedRequests.Single().ExecutionPlan));
+            Assert.That(cache.Statistics.Hits - before.Hits, Is.EqualTo(3));
+            Assert.That(cache.Statistics.Compilations - before.Compilations,
+                Is.EqualTo(initiallyIncluded ? 0 : 1));
+            Assert.That(cache.Statistics.Replacements, Is.Zero);
+            Assert.That(cache.Statistics.RetainedPlans, Is.EqualTo(initiallyIncluded ? 3 : 4));
+            Assert.That(second.NestedRequests.Single().NestedRequests.Single().NestedRequests,
+                Has.Length.EqualTo(initiallyIncluded ? 0 : 1));
+        });
+    }
+
+    [Test]
+    public void TargetLayerScope_EmptyRegionClass_CompilesOneReplacement()
+    {
+        using var cache = new StructuralPlanCache();
+        using var node = new MutableTargetLayerScopeNode();
+
+        using (Compile(cache, node))
+        {
+        }
+
+        node.Region = TargetRegion.Region(new Rect(0, 0, 8, 8));
+        using (Compile(cache, node))
+        {
+        }
+        using (Compile(cache, node))
+        {
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(cache.Statistics.Compilations, Is.EqualTo(2));
+            Assert.That(cache.Statistics.Misses, Is.EqualTo(2));
+            Assert.That(cache.Statistics.Replacements, Is.EqualTo(1));
+            Assert.That(cache.Statistics.Hits, Is.EqualTo(1));
+        });
+    }
+
+    private static ExecutionIslandPlan GetOrCompile(
+        StructuralPlanCache cache,
+        StructuralPlanIdentity identity,
+        RecordedRenderGraph graph)
+    {
+        return cache.GetOrCompile(
+            identity,
+            graph,
+            static graph => new ExecutionIslandPlanner().Plan(
+                graph,
+                RenderRequestCompiler.ResolveRoots(graph),
+                new RenderCacheResolution([]),
+                FusionMode.Enabled,
+                SkslBackendBudget.Unlimited));
+    }
+
+    private static ExecutionIslandPlan GetOrCompileMatching(
+        StructuralPlanCache cache,
+        RenderRequest request,
+        RecordedRenderGraph graph,
+        RenderCacheResolution resolution)
+        => cache.GetOrCompile(
+            request.Options.PlanIdentity,
+            graph,
+            SkslBackendBudget.Unlimited,
+            resolution,
+            (Graph: graph, Resolution: resolution),
+            static state => new ExecutionIslandPlanner().Plan(
+                state.Graph,
+                RenderRequestCompiler.ResolveRoots(state.Graph),
+                state.Resolution,
+                FusionMode.Enabled,
+                SkslBackendBudget.Unlimited));
+
+    private static void AssertOpacityEligibilityChangeReplacesStructuralPlan(
+        Rect changedInputBounds,
+        Rect changedOpacityBounds,
+        EffectiveScale changedInputScale,
+        EffectiveScale changedOpacityScale)
+    {
+        var eligibleBounds = new Rect(2, 3, 12, 8);
+        using var cache = new StructuralPlanCache();
+        using RenderRequest eligibleRequest = CreateRequest(FusionMode.Enabled);
+        using RenderRequest changedRequest = CreateRequest(FusionMode.Enabled);
+        RecordedRenderGraph eligibleGraph = CreateOpacityGraph(
+            eligibleRequest.Id,
+            eligibleBounds,
+            eligibleBounds,
+            EffectiveScale.Unbounded,
+            EffectiveScale.Unbounded);
+        RecordedRenderGraph changedGraph = CreateOpacityGraph(
+            changedRequest.Id,
+            changedInputBounds,
+            changedOpacityBounds,
+            changedInputScale,
+            changedOpacityScale);
+        StructuralPlanIdentity eligibleIdentity = StructuralPlanIdentity.Create(
+            eligibleRequest.Options.PlanIdentity,
+            eligibleGraph,
+            SkslBackendBudget.Unlimited,
+            new RenderCacheResolution([]));
+        StructuralPlanIdentity changedIdentity = StructuralPlanIdentity.Create(
+            changedRequest.Options.PlanIdentity,
+            changedGraph,
+            SkslBackendBudget.Unlimited,
+            new RenderCacheResolution([]));
+        _ = GetOrCompile(cache, eligibleIdentity, eligibleGraph);
+        _ = GetOrCompile(cache, changedIdentity, changedGraph);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(eligibleIdentity, Is.Not.EqualTo(changedIdentity));
+            Assert.That(cache.Statistics.Compilations, Is.EqualTo(2));
+            Assert.That(cache.Statistics.Misses, Is.EqualTo(2));
+            Assert.That(cache.Statistics.Replacements, Is.EqualTo(1));
+            Assert.That(cache.Statistics.Hits, Is.Zero);
+        });
+    }
+
+    private static RecordedRenderGraph CreateOpacityGraph(
+        RenderRequestId requestId,
+        Rect inputBounds,
+        Rect opacityBounds,
+        EffectiveScale inputScale,
+        EffectiveScale opacityScale)
+    {
+        var input = new RenderFragmentReference(
+            RenderFragmentKind.ContributeValues,
+            inputBounds,
+            inputScale,
+            RenderValueCardinality.Single,
+            contributesValuesToTarget: true,
+            canBeUsedAsValueInput: true,
+            hasTargetEffects: false,
+            hasOpaqueExternalWork: false,
+            [],
+            payload: null,
+            RenderFragmentHitTest.Bounds);
+        var opacity = new RenderFragmentReference(
+            RenderFragmentKind.Opacity,
+            opacityBounds,
+            opacityScale,
+            RenderValueCardinality.Single,
+            contributesValuesToTarget: true,
+            canBeUsedAsValueInput: true,
+            hasTargetEffects: false,
+            hasOpaqueExternalWork: false,
+            [input],
+            new OpacityRenderFragmentPayload(
+                0.625f,
+                OpacityRenderNode.CreateFusionDescription(0.625f)),
+            RenderFragmentHitTest.Bounds);
+        var builder = new RecordedRenderGraphBuilder(requestId);
+        foreach (RenderFragmentReference reference in new[] { input, opacity })
+            builder.AddFragment(reference);
+
+        builder.PublishRoot(opacity.Id!.Value);
+        return builder.Build();
+    }
+
+    private static CompiledRenderRequest Compile(
+        StructuralPlanCache cache,
+        RenderNode node,
+        FusionMode fusionMode = FusionMode.Enabled)
+    {
+        RenderRequest request = CreateRequest(fusionMode);
+        try
+        {
+            RecordedRenderGraph graph = new RenderRequestRecorder(request).Record(node);
+            return new RenderRequestCompiler(cache).Compile(request, graph);
+        }
+        catch
+        {
+            request.Dispose();
+            throw;
+        }
+    }
+
+    private static RenderRequest CreateRequest(FusionMode fusionMode)
+        => new(new RenderRequestOptions(
+            RenderIntent.Preview,
+            RenderRequestPurpose.Auxiliary,
+            outputScale: 1,
+            maxWorkingScale: 1,
+            cachePolicy: RenderCacheOptions.Disabled,
+            fusionMode: fusionMode));
+
+    // Each setter raises HasChanges because its value reaches the recording.
+    private sealed class ParameterShaderNode : RenderNode
+    {
+        private Rect _bounds = new(2, 3, 12, 8);
+        private float _value = 0.25f;
+        private int _structuralVariant;
+
+        public Rect Bounds
+        {
+            get => _bounds;
+            set => SetRecordedField(ref _bounds, value);
+        }
+
+        public float Value
+        {
+            get => _value;
+            set => SetRecordedField(ref _value, value);
+        }
+
+        public int StructuralVariant
+        {
+            get => _structuralVariant;
+            set => SetRecordedField(ref _structuralVariant, value);
+        }
+
+        private void SetRecordedField<T>(ref T field, T value)
+        {
+            if (EqualityComparer<T>.Default.Equals(field, value))
+                return;
+
+            field = value;
+            MarkChanged();
+        }
+
+        public override void Process(RenderNodeContext context)
+        {
+            OpaqueRenderDescription source = OpaqueRenderDescription.Create(
+                ("source-frame", Value),
+                static (_, _) => { },
+                OpaqueRenderBoundsContract.Source(Bounds),
+                RenderHitTestContract.OutputBounds,
+                RenderValueCardinality.Single,
+                RenderScaleContract.MaterializeAtWorkingScale);
+            RenderFragmentHandle input = context.OpaqueSource(source);
+            string shaderSource = StructuralVariant == 0 ? FirstSource : SecondSource;
+            ShaderDescription description = ShaderDescription.CurrentPixel(
+                shaderSource,
+                bindings => bindings.Uniform("gain", Value));
+            context.Publish(context.Shader(input, description));
+        }
+    }
+
+    private sealed class EmptyNode : RenderNode
+    {
+        public override void Process(RenderNodeContext context)
+        {
+        }
+    }
+
+    private sealed class NestedParentNode(RenderNode child) : RenderNode
+    {
+        public override void Process(RenderNodeContext context)
+            => _ = context.RecordNestedTargetAtScale(child, new Rect(0, 0, 8, 8), 1);
+    }
+
+    private sealed class OptionalNestedParentNode(RenderNode child) : RenderNode
+    {
+        private bool _includeChild;
+
+        public bool IncludeChild
+        {
+            get => _includeChild;
+            set
+            {
+                if (_includeChild == value)
+                    return;
+                _includeChild = value;
+                MarkChanged();
+            }
+        }
+
+        public override void Process(RenderNodeContext context)
+        {
+            if (IncludeChild)
+                _ = context.RecordNestedTargetAtScale(child, new Rect(0, 0, 8, 8), 1);
+        }
+    }
+
+    private sealed class MutableTargetLayerScopeNode : RenderNode
+    {
+        private TargetRegion _region = TargetRegion.Empty;
+
+        public TargetRegion Region
+        {
+            get => _region;
+            set
+            {
+                if (_region.Equals(value))
+                    return;
+
+                _region = value;
+                MarkChanged();
+            }
+        }
+
+        public override void Process(RenderNodeContext context)
+            => context.Publish(context.TargetLayerScope([], Region));
+    }
+
+    private sealed class MutableTargetCommandReadbackNode : RenderNode
+    {
+        private static readonly Rect s_bounds = new(0, 0, 8, 8);
+        private bool _readFirstInput = true;
+
+        public bool ReadFirstInput
+        {
+            get => _readFirstInput;
+            set
+            {
+                if (_readFirstInput == value)
+                    return;
+
+                _readFirstInput = value;
+                MarkChanged();
+            }
+        }
+
+        public int[] SnapshotCounts { get; } = new int[2];
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle first = context.OpaqueSource(CreateSource());
+            RenderFragmentHandle second = context.OpaqueSource(CreateSource());
+            int selectedInput = ReadFirstInput ? 0 : 1;
+            RenderFragmentHandle command = context.TargetCommand(
+                [first, second],
+                TargetCommandDescription.CreateRequestLocal(
+                    session => session.Inputs[selectedInput].UseSnapshot(
+                        _ => SnapshotCounts[selectedInput]++),
+                    TargetRegion.Empty,
+                    Rect.Empty,
+                    RenderHitTestContract.None,
+                    inputReadbacks: ReadFirstInput
+                        ? [RenderInputReadback.All, RenderInputReadback.None]
+                        : [RenderInputReadback.None, RenderInputReadback.All]));
+            context.PublishRange([first, second, command]);
+        }
+
+        private static OpaqueRenderDescription CreateSource()
+            => OpaqueRenderDescription.CreateRequestLocal(
+                session =>
+                {
+                    using OpaqueRenderOutput output = session.CreateOutput(session.OutputBounds);
+                    session.Publish(output);
+                },
+                OpaqueRenderBoundsContract.Source(s_bounds),
+                RenderHitTestContract.OutputBounds,
+                RenderValueCardinality.Single,
+                RenderScaleContract.MaterializeAtWorkingScale);
+    }
+
+    private sealed class ExecutableParameterShaderNode(RenderTarget source) : RenderNode
+    {
+        private float _value;
+
+        public float Value
+        {
+            get => _value;
+            set
+            {
+                if (_value.Equals(value))
+                    return;
+
+                _value = value;
+                MarkChanged();
+            }
+        }
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderResource<RenderTarget> target = context.Borrow(
+                source);
+            RenderFragmentHandle input = context.MaterializedInput(
+                MaterializedInputDescription.FromRenderTarget(
+                    target,
+                    new RenderPlacement(new Rect(0, 0, 8, 8), EffectiveScale.At(1), new PixelRect(0, 0, 8, 8), default),
+                    RenderHitTestContract.OutputBounds));
+            ShaderDescription shader = ShaderDescription.CurrentPixel(
+                FirstSource,
+                bindings => bindings.Uniform("gain", Value));
+            context.Publish(context.Shader(input, shader));
+        }
+    }
+}
