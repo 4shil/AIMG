@@ -309,3 +309,315 @@ public sealed class MainWindowsTests
                 .. new AgentHostInstanceRegistry(
                         AgentHostInstanceRegistry.GetDefaultDirectory(BeutlEnvironment.GetHomeDirectoryPath()))
                     .Read().Select(registration => (registration.InstanceId, registration.EndpointUri)),
+            ];
+    }
+
+    // The startup tasks run once, with the first window.
+    [AvaloniaTest]
+    public async Task A_window_opened_later_knows_in_which_mode_the_extensions_were_started()
+    {
+        await using ShownMainWindows windows = await ShownMainWindows.StartAsync(1);
+        Task<bool> restricted = Task.FromResult(true);
+        SetRestrictedMode(windows.Runtime, restricted);
+
+        MainViewModel later = windows.Open();
+
+        Assert.That(later.EditorService.ExtensionStartupRestrictedMode, Is.SameAs(restricted));
+    }
+
+    [AvaloniaTest]
+    public async Task Each_window_keeps_the_system_awake_while_it_exports()
+    {
+        int requests = 0;
+        var done = new List<EditorService>();
+        await using ShownMainWindows windows = await ShownMainWindows.StartAsync(2, keepAwake: editors =>
+        {
+            var blocker = new OutputSleepBlocker(
+                editors.RunningOutputs,
+                () =>
+                {
+                    Interlocked.Increment(ref requests);
+                    return Task.FromResult(Disposable.Create(() => Interlocked.Decrement(ref requests)));
+                },
+                releaseDelay: TimeSpan.Zero);
+            return Disposable.Create(() =>
+            {
+                done.Add(editors);
+                blocker.Dispose();
+            });
+        });
+        OutputProfileItem first = windows.StartExport(windows[0], "intro"), second = windows.StartExport(windows[1], "outro");
+        await WaitForRequestsAsync(2);
+
+        first.Cancel();
+        await WaitForRequestsAsync(1);
+        Assert.That(second.IsRunning.Value, Is.True);
+
+        // One that closes while it exports lets go as well, and no longer follows its exports.
+        Assert.That(done, Is.Empty);
+        AskAboutExports(windows).Answer(FAContentDialogResult.Primary);
+        await windows.CloseAsync(windows[1]);
+        await WaitForRequestsAsync(0);
+        Assert.That(done, Is.EqualTo(new[] { windows[1].EditorService }));
+
+        Task WaitForRequestsAsync(int count)
+            => HeadlessTestHelpers.WaitUntilAsync(() => Volatile.Read(ref requests) == count, s_timeout,
+                $"There are {requests} requests and not {count}.");
+    }
+
+    [AvaloniaTest]
+    public async Task A_package_link_opens_in_the_window_used_last()
+    {
+        await using ShownMainWindows windows = await ShownMainWindows.StartAsync(2);
+        using var handler = new StoreHandler(TestStore.CreatePackageResponse("Beutl.Sample"), TestStore.CreateReleaseResponse("1.2.3"));
+        using var http = new HttpClient(handler);
+        await using var store = new BeutlApiApplication(http, new ExtensionProvider(TestShell.Configuration.ExtensionConfig),
+            TestShell.Configuration.ViewConfig, TestShell.Configuration.UpdateConfig);
+        var link = new PackageInstallRequest("Beutl.Sample", "1.2.3");
+        Window first = windows.WindowOf(windows[0]), second = windows.WindowOf(windows[1]);
+
+        windows.Use(windows[0]);
+        first.WindowState = WindowState.Minimized;
+        await OpenAsync();
+        ExtensionsPage page = first.OwnedWindows.OfType<ExtensionsPage>().Single();
+        Assert.That(first.WindowState, Is.EqualTo(WindowState.Normal));
+        Assert.That(second.OwnedWindows, Is.Empty);
+
+        // The page that the user is in belongs to the first window, so the link stays there.
+        await OpenAsync();
+        Assert.That(first.OwnedWindows, Is.EqualTo(new[] { page }));
+
+        windows.Use(windows[1]);
+        await OpenAsync();
+        Assert.That(second.OwnedWindows.OfType<ExtensionsPage>().ToArray(), Has.Length.EqualTo(1));
+        Assert.That(first.OwnedWindows, Is.EqualTo(new[] { page }));
+
+        async Task OpenAsync()
+        {
+            await windows.Windows.OpenLinkAsync(link, store, CancellationToken.None).WaitAsync(s_timeout);
+            HeadlessTestHelpers.Render(2);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_repository_link_opens_in_the_window_used_last_and_ends_with_it()
+    {
+        await using ShownMainWindows windows = await ShownMainWindows.StartAsync(2);
+        windows.Use(windows[0]);
+
+        // Nobody has the repository yet, so it asks where to clone it.
+        Task link = windows.Windows.OpenLinkAsync(
+            new RepositoryOpenRequest(Guid.NewGuid(), null), windows.Runtime.ApiApplication, CancellationToken.None);
+        await HeadlessTestHelpers.WaitUntilAsync(() =>
+        {
+            HeadlessTestHelpers.Render();
+            return ShowsCloneDialog(windows[0]);
+        }, s_timeout);
+
+        Assert.That(ShowsCloneDialog(windows[1]), Is.False);
+        Assert.That(link.IsCompleted, Is.False);
+
+        // The links after it wait for it, and nobody can answer it in a window that has closed.
+        await windows.CloseAsync(windows[0]);
+        await link.WaitAsync(s_timeout);
+
+        bool ShowsCloneDialog(MainViewModel window)
+            => windows.WindowOf(window).GetVisualDescendants().OfType<CloneRepositoryDialog>().Any();
+    }
+
+    [AvaloniaTest]
+    public async Task A_project_that_another_window_has_is_shown_over_there()
+    {
+        await using ShownMainWindows windows = await ShownMainWindows.StartAsync(2);
+        (MainViewModel holder, MainViewModel asking) = (windows[0], windows[1]);
+        string background = TwoMainWindows.WriteProject("background"), shown = TwoMainWindows.WriteProject("shown"),
+            opening = TwoMainWindows.WriteProject("opening"), own = TwoMainWindows.WriteProject("own");
+        await TwoMainWindows.OpenProjectAsync(holder, background);
+        await TwoMainWindows.OpenProjectAsync(holder, shown);
+        await TwoMainWindows.OpenProjectAsync(asking, own);
+        windows.Use(asking);
+        windows.WindowOf(holder).WindowState = WindowState.Minimized;
+
+        await AskAsync(background);
+        await AssertShownAsync(background);
+        Assert.That(windows.WindowOf(holder).WindowState, Is.EqualTo(WindowState.Normal));
+
+        // One that the other window is about to open.
+        windows.Use(asking);
+        var held = new TwoMainWindows.HeldOpening(holder.ProjectService, opening);
+        await held.Begun.WaitAsync(s_timeout);
+        await AskAsync(opening);
+        Assert.That(windows.Runtime.LastUsedWindow, Is.SameAs(holder));
+        await held.ReleaseAsync();
+        await AssertShownAsync(opening);
+
+        async Task AskAsync(string file)
+        {
+            Assert.That(await asking.ProjectService.EnsureSessionAsync(file).WaitAsync(s_timeout), Is.Null);
+            await HeadlessTestHelpers.WaitUntilAsync(
+                () => ReferenceEquals(windows.Runtime.LastUsedWindow, holder), s_timeout);
+        }
+
+        async Task AssertShownAsync(string file)
+        {
+            await HeadlessTestHelpers.WaitUntilAsync(
+                () => holder.ProjectService.Sessions.ActiveSession.Value?.IsAt(file) == true, s_timeout, $"{file} is not shown.");
+            Assert.Multiple(() =>
+            {
+                Assert.That(windows.Lifetime.MainWindow, Is.SameAs(windows.WindowOf(holder)), file);
+                Assert.That(asking.ProjectService.Sessions.ActiveSession.Value?.IsAt(own), Is.True, file);
+                Assert.That(asking.ProjectService.Sessions.Sessions, Has.Count.EqualTo(1), file);
+            });
+        }
+    }
+
+    // Beutl can run for days with other windows open, so nothing that they share may keep one that has closed.
+    [AvaloniaTest]
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task A_window_that_has_closed_can_be_collected(bool closesFirst)
+    {
+        await using ShownMainWindows windows = await ShownMainWindows.StartAsync(2, withViews: true, asInApp: true);
+        foreach (TutorialDefinition tutorial in new DefaultTutorialExtension(windows.Tutorials).GetTutorials())
+            windows.Tutorials.Register(tutorial);
+        (int closed, int left) = closesFirst ? (0, 1) : (1, 0);
+        await TwoMainWindows.OpenProjectAsync(windows[left], TwoMainWindows.WriteProject("left"));
+
+        WeakReference[] gone = await UseAndCloseAsync(windows, closed);
+
+        await HeadlessTestHelpers.WaitUntilAsync(() =>
+        {
+            HeadlessTestHelpers.Render();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            return gone.All(static reference => !reference.IsAlive);
+        }, s_timeout, "Something still holds the window.");
+
+        // In a method of its own, which keeps nothing of the window in a local of the test.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static async Task<WeakReference[]> UseAndCloseAsync(ShownMainWindows windows, int index)
+        {
+            MainViewModel viewModel = windows[index];
+            windows.Use(viewModel);
+            await TwoMainWindows.OpenProjectAsync(viewModel, TwoMainWindows.WriteProject("background"));
+            await TwoMainWindows.OpenProjectAsync(viewModel, TwoMainWindows.WriteProject("closed"));
+            HeadlessTestHelpers.Render(2);
+            TwoMainWindows.Edit(viewModel, 41);
+            FloatTool(TwoMainWindows.EditorOf(viewModel));
+            await viewModel.AgentHostEndpoint.StartAsync().WaitAsync(s_timeout);
+            Task asking = await ShowWhatLastsAsync(windows, viewModel);
+            WeakReference[] references =
+            [
+                new(viewModel), new(windows.WindowOf(viewModel)), new(viewModel.EditorService), new(TwoMainWindows.EditorOf(viewModel)),
+            ];
+
+            await windows.CloseAsync(viewModel);
+            await asking.WaitAsync(s_timeout);
+            windows.Forget(viewModel);
+            return references;
+        }
+
+        // Notifications that stay, a question that nobody answers, and a tutorial.
+        static async Task<Task> ShowWhatLastsAsync(ShownMainWindows windows, MainViewModel viewModel)
+        {
+            EditViewModel editor = TwoMainWindows.EditorOf(viewModel);
+            (string Title, IServiceProvider Services)[] notifications =
+                [("application", windows.Runtime.AppServices), ("window", viewModel.Services), ("editor", editor)];
+            foreach ((string title, IServiceProvider services) in notifications)
+            {
+                services.GetRequiredService<INotificationService>().ShowInformation(
+                    title, "", expiration: Timeout.InfiniteTimeSpan, actions: [new("Open", () => _ = viewModel)]);
+            }
+
+            await windows.Tutorials.StartTutorial(TimelineBasicsTutorial.TutorialId).WaitAsync(s_timeout);
+            Task asking = new SceneDiskRename(viewModel.ProjectService, viewModel.EditorService)
+                .RenameAsync(viewModel.ProjectService.CurrentProject.Value, editor.Scene);
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+            {
+                HeadlessTestHelpers.Render();
+                return notifications.All(notification => windows.NotificationsIn(viewModel).Contains(notification.Title))
+                       && windows.WindowOf(viewModel).GetVisualDescendants().OfType<FAContentDialog>().Any();
+            }, s_timeout, "Not everything shows in the window.");
+            Assert.That(windows.Tutorials.GetCurrentState(), Is.Not.Null);
+            return asking;
+        }
+    }
+
+    private static async Task ExportAsync(EditViewModel editor)
+    {
+        string destination = Path.Combine(Path.GetDirectoryName(editor.Scene.Uri!.LocalPath)!, "movie.mp4");
+        using var output = new OutputViewModel(editor);
+        output.DestinationFile.Value = destination;
+        output.SelectedEncoder.Value = new TestEncoder(encode: static (controller, _) =>
+        {
+            File.WriteAllText(controller.OutputFile, "exported");
+            return Task.CompletedTask;
+        });
+        HeadlessTestHelpers.Settle();
+        await output.RunAsync(CancellationToken.None).WaitAsync(s_timeout);
+        Assert.That(File.ReadAllText(destination), Is.EqualTo("exported"));
+    }
+
+    // The first tool of the editor, in a window of its own.
+    private static Window FloatTool(EditViewModel editor)
+    {
+        BeutlDockFactory factory = editor.DockHost.Factory;
+        BeutlToolDockable tool = factory.EnumerateTools().First();
+        factory.SplitToWindow((IDock)tool.Owner!, tool, 20, 20, 500, 400, null);
+        HeadlessTestHelpers.Render(2);
+        return (Window)factory.FindRoot(tool, _ => true)!.Window!.Host!;
+    }
+
+    private static void AssertRefusesToOpen(ShownMainWindows windows)
+    {
+        int made = windows.Made.Count, shown = windows.Lifetime.Windows.Count, inLedger = CountInLedger();
+        Assert.Multiple(() =>
+        {
+            Assert.That(windows.Windows.TryOpen(out MainViewModel? opened), Is.False);
+            Assert.That(opened, Is.Null);
+            Assert.That(windows.Made, Has.Count.EqualTo(made));
+            Assert.That(windows.Lifetime.Windows, Has.Count.EqualTo(shown));
+            Assert.That(CountInLedger(), Is.EqualTo(inLedger), "No view model either.");
+        });
+
+        int CountInLedger()
+            => windows.Runtime.LoadedProjects.GetServicesOfOthers(TestShell.Project.Sessions).Count();
+    }
+
+    // Answers, in every window, the question whether to go on although exports run.
+    private static Question AskAboutExports(ShownMainWindows windows)
+    {
+        var question = new Question();
+        foreach (Window window in windows.Lifetime.Windows)
+        {
+            if (window.DataContext is MainViewModel viewModel)
+                viewModel.ExitPrompt.ConfirmAsync = (_, _) => question.AskAsync();
+        }
+
+        return question;
+    }
+
+    private sealed class Question
+    {
+        private readonly TaskCompletionSource _asked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<FAContentDialogResult> _answer = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task Asked => _asked.Task;
+
+        public Task<FAContentDialogResult> AskAsync()
+        {
+            _asked.TrySetResult();
+            return _answer.Task;
+        }
+
+        public void Answer(FAContentDialogResult answer) => _answer.SetResult(answer);
+    }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "set_ExtensionStartupRestrictedMode")]
+    private static extern void SetRestrictedMode(AppRuntime runtime, Task<bool> restricted);
+
+    // A session holds a project that is in a file; nothing has to be there.
+    private static Project NewProject()
+        => new() { Uri = Beutl.Serialization.UriHelper.CreateFromPath(Path.Combine(Path.GetTempPath(), $"beutl-session-{Guid.NewGuid():N}.bep")) };
+}

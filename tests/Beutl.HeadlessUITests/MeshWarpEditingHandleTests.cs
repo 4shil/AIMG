@@ -359,3 +359,365 @@ public sealed class MeshWarpEditingHandleTests
             {
                 Assert.That(preview.Editor.Player.ShownEditingStage.Value, Is.Null);
                 Assert.That(alpha[0], Is.Zero, "the shift moves the picture off the first point");
+                Assert.That(alpha[1], Is.GreaterThan(200), "the shift moves the picture onto the second point");
+                Assert.That(RevealMotion.GetIsShown(hint), Is.False);
+            });
+        }
+    }
+
+    // The clean output is for watching: the frame-only view, the presentation window and the mobile preview keep
+    // the effects that the stage hides in the editor (#4892).
+    [AvaloniaTest]
+    public async Task CleanOutputAndFrameOnlyViewKeepTheEffectsAfterTheSelectedWarp()
+    {
+        var effect = new MeshWarp { Rows = { Value = 1 }, Columns = { Value = 1 } };
+        var shift = new TransformEffect { Transform = { Value = new TranslateTransform(80, 0) } };
+        using var preview = await Open(effect, afterWarp: shift);
+        PlayerViewModel player = preview.Editor.Player;
+        var toFrame = preview.Player.transformHandlesOverlay.UserMatrix;
+        Point[] probes = [toFrame.Transform(new Point(20, Height / 2f)), toFrame.Transform(new Point(Width + 40, Height / 2f))];
+
+        // The presentation window and the mobile preview hold the clean output this way.
+        using (player.AcquireCleanPreview())
+        {
+            await preview.Render();
+            Assert.That(player.ShownEditingStage.Value, Is.SameAs(effect), "the editor still shows the stage");
+            AssertShifted(player.CleanPreviewImage.Value, "clean output");
+        }
+
+        player.SetFrameOnlyView(true);
+        await preview.Render();
+        Assert.That(player.ShownEditingStage.Value, Is.Null, "the frame-only view has no handles to stage");
+        AssertShifted(player.ShownPreviewImage.Value, "frame-only view");
+
+        player.SetFrameOnlyView(false);
+        await preview.Render();
+        Assert.That(player.ShownEditingStage.Value, Is.SameAs(effect), "leaving the view brings the stage back");
+
+        void AssertShifted(Ref<Beutl.Media.Bitmap>? image, string shown)
+        {
+            using Ref<Beutl.Media.Bitmap>? frame = image?.TryClone();
+            Assert.That(frame, Is.Not.Null, shown);
+            byte[] alpha = preview.AlphaAt(frame!.Value, probes);
+            Assert.Multiple(() =>
+            {
+                Assert.That(alpha[0], Is.Zero, $"{shown}: the shift moves the picture off the first point");
+                Assert.That(alpha[1], Is.GreaterThan(200), $"{shown}: the shift moves the picture onto the second point");
+            });
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task OnionSkinSamplesAlsoHideTheEffectsAfterTheSelectedWarp()
+    {
+        var config = TestShell.Configuration.EditorConfig;
+        var saved = (config.IsOnionSkinEnabled.Value, config.OnionSkinPrevCount.Value, config.OnionSkinNextCount.Value,
+            config.OnionSkinPrevOpacity.Value);
+        config.IsOnionSkinEnabled.Value = true;
+        config.OnionSkinPrevCount.Value = 1;
+        config.OnionSkinNextCount.Value = 0;
+        config.OnionSkinPrevOpacity.Value = 0.5f;
+        try
+        {
+            var effect = new MeshWarp { Rows = { Value = 1 }, Columns = { Value = 1 } };
+            var shift = new TransformEffect { Transform = { Value = new TranslateTransform(80, 0) } };
+            using var preview = await Open(effect, afterWarp: shift, time: MediaTime.FromFrames(1, new Rational(24)));
+            var toFrame = preview.Player.transformHandlesOverlay.UserMatrix;
+            // Only the shifted picture covers this point, so the previous frame drawn with the shift would show on it.
+            byte[] alpha = await preview.ShownAlpha(toFrame.Transform(new Point(Width + 40, Height / 2f)));
+            Assert.Multiple(() =>
+            {
+                Assert.That(preview.Editor.Player.ShownEditingStage.Value, Is.SameAs(effect));
+                Assert.That(alpha[0], Is.Zero);
+            });
+        }
+        finally
+        {
+            (config.IsOnionSkinEnabled.Value, config.OnionSkinPrevCount.Value, config.OnionSkinNextCount.Value,
+                config.OnionSkinPrevOpacity.Value) = saved;
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task SeekingBackToEarlierFrameKeepsItsOwnCapturedInputBounds()
+    {
+        TestGpu.RequireAnyDevice();
+        (_, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("mesh-warp-cached-time", frameRate: 24);
+        var effect = new MeshWarp { Rows = { Value = 1 }, Columns = { Value = 1 } };
+        var shape = new RectShape { Height = { Value = 120 } };
+        shape.Width.SetKeyFrameAnimation(new KeyFrameAnimation<float>
+        {
+            KeyFrames =
+            {
+                new KeyFrame<float> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = 160 } },
+                new KeyFrame<float> { KeyTime = { Value = MediaTime.FromSeconds(1) }, Value = { Value = 320 } },
+            },
+        });
+        ((FilterEffectGroup)shape.FilterEffect.Value!).Children.Add(effect);
+        await TestShell.AddElementAsync(editor, () => shape, MediaTime.Zero, MediaTime.FromSeconds(4));
+
+        editor.GetRequiredService<IEditorSelection>().Select(effect);
+        var player = new PlayerView { DataContext = editor.Player };
+        var window = new Window { Content = player, Width = 900, Height = 640 };
+        using var preview = new Preview(editor, player, window, Inspector: null);
+        window.Show();
+        HeadlessTestHelpers.Render();
+        editor.Player.IsMoveMode.Value = true;
+
+        MediaTime t0 = MediaTime.Zero;
+        MediaTime t1 = MediaTime.FromSeconds(1);
+
+        editor.GetRequiredService<IEditorClock>().Seek(t0);
+        await preview.Render();
+        AssertPoint(effect.GetEditingHandles(new(t0))[1].Position, new Point(160, 0));
+
+        editor.GetRequiredService<IEditorClock>().Seek(t1);
+        await preview.Render();
+        AssertPoint(effect.GetEditingHandles(new(t1))[1].Position, new Point(320, 0));
+
+        // Even without triggering a fresh preview render (as on a cached frame), handles at t0 keep t0's bounds.
+        AssertPoint(effect.GetEditingHandles(new(t0))[1].Position, new Point(160, 0));
+    }
+
+    [AvaloniaTest]
+    public async Task TimeRemappedDrawableKeysCapturedInputBoundsByDisplayedSceneTime()
+    {
+        TestGpu.RequireAnyDevice();
+        (_, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("mesh-warp-time-controller", frameRate: 24);
+        var effect = new MeshWarp { Rows = { Value = 1 }, Columns = { Value = 1 } };
+        effect.Mesh.Value = effect.Mesh.Value.WithPoint(0, new Point(-0.5f, 0));
+        var shape = new RectShape
+        {
+            Width = { Value = 200 },
+            Height = { Value = 120 },
+            FilterEffect = { Value = new FilterEffectGroup { Children = { effect } } },
+        };
+        await TestShell.AddElementAsync(editor, () => shape, MediaTime.Zero, MediaTime.FromSeconds(4));
+        Element element = scene.Children.Single();
+        element.AddObject(new DrawableTimeController
+        {
+            OffsetPosition = { Value = MediaTime.FromSeconds(1) },
+        });
+
+        editor.GetRequiredService<IEditorSelection>().Select(effect);
+        var player = new PlayerView { DataContext = editor.Player };
+        var window = new Window { Content = player, Width = 900, Height = 640 };
+        using var preview = new Preview(editor, player, window, Inspector: null);
+        window.Show();
+        HeadlessTestHelpers.Render();
+        editor.Player.IsMoveMode.Value = true;
+
+        MediaTime sceneTime = MediaTime.Zero;
+        editor.GetRequiredService<IEditorClock>().Seek(sceneTime);
+        await preview.Render();
+
+        // Pass an intentionally shifted/warped fallbackBounds: lookup must hit the pre-warp input bounds keyed by sceneTime.
+        var postWarpFallback = new Beutl.Graphics.Rect(-100, 0, 300, 120);
+        IReadOnlyList<EditingHandle> handles = effect.GetEditingHandles(new(sceneTime) { FallbackBounds = postWarpFallback });
+        AssertPoint(handles[0].Position, new Point(-100, 0));
+        AssertPoint(handles[1].Position, new Point(200, 0));
+    }
+
+    [AvaloniaTest]
+    public async Task TimeRemappedAnimatedMeshUsesRemappedClockForHandlesEditsAndReset()
+    {
+        TestGpu.RequireAnyDevice();
+        (_, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("mesh-warp-time-remapped-anim", frameRate: 24);
+        var effect = new MeshWarp { Rows = { Value = 1 }, Columns = { Value = 1 } };
+        MeshWarpGrid key0Grid = MeshWarpGrid.CreateIdentity(1, 1).WithPoint(0, new Point(-0.25f, 0));
+        MeshWarpGrid key1Grid = MeshWarpGrid.CreateIdentity(1, 1).WithPoint(0, new Point(-0.5f, 0));
+        var key0 = new KeyFrame<MeshWarpGrid> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = key0Grid } };
+        var key1 = new KeyFrame<MeshWarpGrid> { KeyTime = { Value = MediaTime.FromSeconds(1) }, Value = { Value = key1Grid } };
+        effect.Mesh.SetKeyFrameAnimation(new KeyFrameAnimation<MeshWarpGrid> { KeyFrames = { key0, key1 } });
+
+        var shape = new RectShape
+        {
+            Width = { Value = 200 },
+            Height = { Value = 120 },
+            FilterEffect = { Value = new FilterEffectGroup { Children = { effect } } },
+        };
+        await TestShell.AddElementAsync(editor, () => shape, MediaTime.Zero, MediaTime.FromSeconds(4));
+        Element element = scene.Children.Single();
+        element.AddObject(new DrawableTimeController
+        {
+            OffsetPosition = { Value = MediaTime.FromSeconds(1) },
+        });
+
+        editor.GetRequiredService<IEditorSelection>().Select(effect);
+        var player = new PlayerView { DataContext = editor.Player };
+        var window = new Window { Content = player, Width = 900, Height = 640 };
+        using var preview = new Preview(editor, player, window, Inspector: null);
+        window.Show();
+        HeadlessTestHelpers.Render();
+        editor.Player.IsMoveMode.Value = true;
+
+        MediaTime sceneTime = MediaTime.Zero;
+        editor.GetRequiredService<IEditorClock>().Seek(sceneTime);
+        await preview.Render();
+
+        // Scene time 0s renders remapped time 1s (-0.5 * 200 = -100), not 0s (-0.25 * 200 = -50).
+        IReadOnlyList<EditingHandle> handles = effect.GetEditingHandles(new(sceneTime));
+        IReadOnlyList<EditingGuideLine> guides = effect.GetEditingGuides(new(sceneTime));
+        AssertPoint(handles[0].Position, new Point(-100, 0));
+        AssertPoint(guides[0].Start, new Point(-100, 0));
+
+        // Dragging at scene time 0s must modify the 1s keyframe and leave the 0s keyframe untouched.
+        Point from = handles[0].Position;
+        Point to = new(-140, 24);
+        preview.Press(from);
+        preview.Move(to);
+        preview.Release(to);
+        AssertPoint(key0.Value.Value!.Points[0], key0Grid.Points[0]);
+        AssertPoint(key1.Value.Value!.Points[0], new Point(-0.7f, 0.2f));
+
+        // ResetMesh at scene time 0s must reset the 1s keyframe and keep the 0s keyframe intact.
+        effect.ResetMesh(sceneTime);
+        AssertPoint(key0.Value.Value!.Points[0], key0Grid.Points[0]);
+        AssertPoint(key1.Value.Value!.Points[0], new Point(0, 0));
+    }
+
+    private static async Task<Preview> Open(MeshWarp effect, bool showInspector = false, bool rotate = false,
+        FilterEffect? beforeWarp = null, MediaTime start = default, MediaTime time = default, FilterEffect? afterWarp = null)
+    {
+        TestGpu.RequireAnyDevice();
+        (_, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("mesh-warp", frameRate: 24);
+        var shape = new RectShape { Width = { Value = Width }, Height = { Value = Height } };
+        var effects = (FilterEffectGroup)shape.FilterEffect.Value!;
+        if (beforeWarp is not null) effects.Children.Add(beforeWarp);
+        effects.Children.Add(effect);
+        if (afterWarp is not null) effects.Children.Add(afterWarp);
+        if (rotate)
+        {
+            var transforms = (TransformGroup)shape.Transform.Value!;
+            transforms.Children.Add(new ScaleTransform(100, 90));
+            transforms.Children.Add(new RotationTransform(23));
+        }
+
+        await TestShell.AddElementAsync(editor, () => shape, start, MediaTime.FromSeconds(4));
+        Element element = scene.Children.Single();
+        editor.GetRequiredService<IEditorSelection>().Select(showInspector ? element : effect);
+        editor.GetRequiredService<IEditorClock>().Seek(time);
+        var player = new PlayerView { DataContext = editor.Player };
+        ElementPropertyTabViewModel? inspector = null;
+        Control content = player;
+        if (showInspector)
+        {
+            inspector = new ElementPropertyTabViewModel(editor) { ShowsAllProperties = { Value = true } };
+            inspector.Element.Value = element;
+            Grid.SetColumn(player, 1);
+            content = new Grid
+            {
+                ColumnDefinitions = new ColumnDefinitions("360,*"),
+                Children = { new ElementPropertyTabView { DataContext = inspector }, player }
+            };
+        }
+
+        var window = new Window { Content = content, Width = showInspector ? 1260 : 900, Height = 640 };
+        var preview = new Preview(editor, player, window, inspector);
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            editor.Player.IsMoveMode.Value = true;
+            await preview.Render();
+            return preview;
+        }
+        catch
+        {
+            preview.Dispose();
+            throw;
+        }
+    }
+
+    private static void Click(Window window, Control control)
+    {
+        AvaPoint point = control.TranslatePoint(new AvaPoint(control.Bounds.Width / 2, control.Bounds.Height / 2), window)!.Value;
+        window.MouseDown(point, MouseButton.Left);
+        window.MouseUp(point, MouseButton.Left);
+    }
+
+    private static Rgb StrongestBlue(WriteableBitmap frame, AvaPoint point)
+    {
+        Rgb strongest = default;
+        for (int y = -1; y <= 1; y++)
+        {
+            for (int x = -1; x <= 1; x++)
+            {
+                Rgb pixel = Pixel(frame, new AvaPoint(point.X + x, point.Y + y));
+                if (pixel.B - pixel.R > strongest.B - strongest.R) strongest = pixel;
+            }
+        }
+
+        return strongest;
+    }
+
+    private static Rgb Pixel(WriteableBitmap frame, AvaPoint point)
+        => HeadlessTestHelpers.ReadPixel(frame, new PixelPoint((int)point.X, (int)point.Y));
+
+    private static void AssertPoint(Point actual, Point expected)
+    {
+        Assert.That(actual.X, Is.EqualTo(expected.X).Within(0.01));
+        Assert.That(actual.Y, Is.EqualTo(expected.Y).Within(0.01));
+    }
+
+    private sealed record Preview(EditViewModel Editor, PlayerView Player, Window Window, ElementPropertyTabViewModel? Inspector) : IDisposable
+    {
+        public async Task Render()
+        {
+            var rendered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using IDisposable subscription = Editor.Player.AfterRendered.Take(1).Subscribe(_ => rendered.TrySetResult());
+            Editor.Player.QueuePreviewRender();
+            await rendered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            HeadlessTestHelpers.Render(3);
+        }
+
+        public AvaPoint ToPreview(Point local)
+        {
+            TransformHandlesOverlay overlay = Player.transformHandlesOverlay;
+            Point frame = overlay.UserMatrix.Transform(local);
+            return overlay.Viewport!.ToPreview(new AvaPoint(frame.X, frame.Y));
+        }
+
+        public AvaPoint ToWindow(Point local) => Player.image.TranslatePoint(ToPreview(local), Window)!.Value;
+
+        // The alpha of the shown preview frame at each point in frame pixels, once the player shows its latest frame.
+        public async Task<byte[]> ShownAlpha(params Point[] framePoints)
+        {
+            var view = (Beutl.Controls.BitmapView)Player.image;
+            Ref<Beutl.Media.Bitmap>? frame = null;
+            await HeadlessTestHelpers.WaitUntilAsync(() => ReferenceEquals(view.Source, Editor.Player.EditorPreviewImage.Value)
+                && (frame = view.Source?.TryClone()) is not null, message: "The latest preview frame should be shown.");
+            using (frame)
+                return AlphaAt(frame!.Value, framePoints);
+        }
+
+        public byte[] AlphaAt(Beutl.Media.Bitmap frame, params Point[] framePoints)
+        {
+            using Beutl.Media.Bitmap alpha = frame.Convert(Beutl.Media.BitmapColorType.Alpha8);
+            var size = Editor.Scene.FrameSize.Value;
+            var values = new byte[framePoints.Length];
+            for (int i = 0; i < values.Length; i++)
+            {
+                int x = (int)(framePoints[i].X * alpha.Width / size.Width);
+                int y = (int)(framePoints[i].Y * alpha.Height / size.Height);
+                values[i] = alpha.GetPixelSpan()[y * alpha.RowBytes + x];
+            }
+
+            return values;
+        }
+
+        public void Press(Point point) => Window.MouseDown(ToWindow(point), MouseButton.Left);
+
+        public void Move(Point point) => Window.MouseMove(ToWindow(point), RawInputModifiers.LeftMouseButton);
+
+        public void Release(Point point) => Window.MouseUp(ToWindow(point), MouseButton.Left);
+
+        public void Escape() => Window.KeyPress(Key.Escape, RawInputModifiers.LeftMouseButton, PhysicalKey.Escape, null);
+
+        public void Dispose()
+        {
+            Window.Close();
+            Inspector?.Dispose();
+        }
+    }
+}

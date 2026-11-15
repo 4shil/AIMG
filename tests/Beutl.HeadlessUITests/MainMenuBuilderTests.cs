@@ -430,3 +430,436 @@ public sealed class MainMenuBuilderTests
 
             (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("scene-menu-commands", reset: false);
             ICommand toggleMarker = entries.Single(item => Equals(item.Header, Strings.ToggleMarker)).Command!;
+            ICommand toggleLoop = nativeEntries.Single(item => item.Header == Strings.ToggleLoop).Command!;
+            await MenuBarViewModel.ExecuteCommandAsync(toggleMarker);
+            await MenuBarViewModel.ExecuteCommandAsync(toggleLoop);
+            Assert.Multiple(() =>
+            {
+                Assert.That(editor.Scene.Markers, Has.Count.EqualTo(1));
+                Assert.That(editor.Player.IsLoopEnabled.Value, Is.True);
+            });
+        }
+        finally
+        {
+            macWindow.DataContext = view.DataContext = null;
+            macWindow.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Scene_menu_commands_are_disabled_while_the_editor_is_suspended()
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("scene-menu-suspension");
+        MainViewModel viewModel = TestShell.MainViewModel;
+        var view = new MainView { DataContext = viewModel };
+        var macWindow = new MacWindow { DataContext = viewModel };
+        var window = new Window { Width = 1000, Height = 680 };
+        try
+        {
+            window.Show();
+            window.Content = view;
+            Menu menu = view.FindControl<Menu>("MenuBar")!;
+            menu.IsVisible = true;
+            MenuItem scene = menu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, Strings.Scene));
+            MenuItem[] sections = [.. scene.Items.OfType<MenuItem>()
+                .Where(item => Equals(item.Header, Strings.Markers) || Equals(item.Header, Strings.Playback))];
+            NativeMenu nativeScene = NativeMenu.GetMenu(macWindow)!.Items.OfType<NativeMenuItem>()
+                .Single(item => item.Header == Strings.Scene).Menu!;
+            NativeMenuItem[] nativeEntries = [.. nativeScene.Items.OfType<NativeMenuItem>()
+                .Where(item => item.Header == Strings.Markers || item.Header == Strings.Playback)
+                .SelectMany(item => item.Menu!.Items.OfType<NativeMenuItem>())
+                .Where(item => item is not NativeMenuItemSeparator)];
+            var marker = (AsyncReactiveCommand)sections.SelectMany(item => item.Items.OfType<MenuItem>())
+                .Single(item => Equals(item.Header, Strings.ToggleMarker)).Command!;
+            NativeMenuItem nativeMarker = nativeEntries.Single(item => item.Header == Strings.ToggleMarker);
+
+            HeadlessTestHelpers.Settle();
+            Assert.That(nativeMarker.IsEnabled, Is.True);
+            using (TestShell.Editor.SuspendEditors())
+            {
+                Assert.That(editor.IsEnabled.Value, Is.False);
+                // Run the command directly to exercise the guard even if a menu still shows its old state.
+                await marker.ExecuteAsync();
+                HeadlessTestHelpers.Settle();
+                using (Assert.EnterMultipleScope())
+                {
+                    Assert.That(editor.Scene.Markers, Is.Empty);
+                    Assert.That(nativeEntries.Select(item => item.IsEnabled), Is.All.False);
+                    scene.Open();
+                    foreach (MenuItem section in sections)
+                    {
+                        section.Open();
+                        HeadlessTestHelpers.Render();
+                        Assert.That(section.Items.OfType<MenuItem>().Select(item => item.IsEffectivelyEnabled), Is.All.False);
+                        section.Close();
+                    }
+                }
+            }
+
+            HeadlessTestHelpers.Settle();
+            Assert.That(nativeMarker.IsEnabled, Is.True);
+        }
+        finally
+        {
+            macWindow.DataContext = view.DataContext = null;
+            macWindow.Close();
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task The_main_dialog_blocks_native_scene_commands()
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("scene-menu-modal");
+        MainViewModel viewModel = TestShell.MainViewModel;
+        var macWindow = new MacWindow { Width = 1000, Height = 680 };
+        // Attach the view model after opening the test host to skip the app's startup work.
+        macWindow.Show();
+        try
+        {
+            macWindow.DataContext = viewModel;
+            NativeMenu scene = NativeMenu.GetMenu(macWindow)!.Items.OfType<NativeMenuItem>()
+                .Single(item => item.Header == Strings.Scene).Menu!;
+            NativeMenuItem marker = FindEntry(Strings.Markers, Strings.ToggleMarker);
+            NativeMenuItem loop = FindEntry(Strings.Playback, Strings.ToggleLoop);
+            HeadlessTestHelpers.Settle();
+            Assert.That(new[] { marker, loop }.Select(item => item.IsEnabled), Is.All.True);
+
+            Task dialogTask = viewModel.MenuBar.NewScene.ExecuteAsync();
+            try
+            {
+                HeadlessTestHelpers.Render(3);
+                if (dialogTask.IsFaulted)
+                    await dialogTask;
+                Assert.That(FocusedEditCommand.IsDialogOpen(macWindow), Is.True);
+                Assert.That(editor.IsEnabled.Value, Is.True);
+
+                ((INativeMenuItemExporterEventsImplBridge)marker).RaiseClicked();
+                ((INativeMenuItemExporterEventsImplBridge)loop).RaiseClicked();
+                HeadlessTestHelpers.Settle();
+                Assert.Multiple(() =>
+                {
+                    Assert.That(editor.Scene.Markers, Is.Empty);
+                    Assert.That(editor.Player.IsLoopEnabled.Value, Is.False);
+                });
+            }
+            finally
+            {
+                foreach (CreateNewScene dialog in macWindow.GetVisualDescendants().OfType<CreateNewScene>().ToArray())
+                    dialog.Hide();
+                HeadlessTestHelpers.Settle();
+                await dialogTask;
+            }
+
+            Assert.That(FocusedEditCommand.IsDialogOpen(macWindow), Is.False);
+            ((INativeMenuItemExporterEventsImplBridge)marker).RaiseClicked();
+            ((INativeMenuItemExporterEventsImplBridge)loop).RaiseClicked();
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(editor.Scene.Markers, Has.Count.EqualTo(1));
+                Assert.That(editor.Player.IsLoopEnabled.Value, Is.True);
+            });
+
+            NativeMenuItem FindEntry(string group, string header) => scene.Items.OfType<NativeMenuItem>()
+                .Single(item => item.Header == group).Menu!.Items.OfType<NativeMenuItem>().Single(item => item.Header == header);
+        }
+        finally
+        {
+            macWindow.DataContext = null;
+            macWindow.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Menus_expose_the_expected_edit_and_window_commands()
+    {
+        await TestReset.ResetShellAsync();
+        MainViewModel viewModel = TestShell.MainViewModel;
+        MenuBarViewModel menuBar = viewModel.MenuBar;
+        var view = new MainView { DataContext = viewModel };
+        var macWindow = new MacWindow { DataContext = viewModel };
+        try
+        {
+            HeadlessTestHelpers.Settle();
+            IList<NativeMenuItemBase> native = NativeMenu.GetMenu(macWindow)!.Items;
+            ItemCollection inWindow = view.FindControl<Menu>("MenuBar")!.Items;
+
+            Assert.Multiple(() =>
+            {
+                foreach ((string header, ICommand command, StandardEditAction action) in new (string, ICommand, StandardEditAction)[]
+                {
+                    (Strings.Cut, menuBar.CutLayer, StandardEditAction.Cut),
+                    (Strings.Copy, menuBar.CopyLayer, StandardEditAction.Copy),
+                    (Strings.Paste, menuBar.PasteLayer, StandardEditAction.Paste),
+                    (Strings.SelectAll, menuBar.SelectAll, StandardEditAction.SelectAll),
+                })
+                {
+                    NativeMenuItem entry = NativeEntry(native, Strings.Edit, header);
+                    Assert.That(((FocusedEditCommand)entry.Command!).Fallback, Is.SameAs(command));
+                    Assert.That(entry.Gesture, Is.EqualTo(FocusedEditCommand.GetKeyGesture(action)));
+                }
+
+                Assert.That(((FocusedEditCommand)NativeEntry(native, Strings.Edit, Strings.Undo).Command!).Fallback, Is.SameAs(menuBar.Undo));
+                Assert.That(((FocusedEditCommand)NativeEntry(native, Strings.Edit, Strings.Redo).Command!).Fallback, Is.SameAs(menuBar.Redo));
+                NativeMenuItem delete = NativeEntry(native, Strings.Edit, Strings.Delete);
+                Assert.That(((FocusedEditCommand)delete.Command!).Fallback, Is.SameAs(menuBar.DeleteLayer));
+                Assert.That(delete.Gesture, Is.Null);
+                Assert.That(native.OfType<NativeMenuItem>().Single(item => item.Header == Strings.Scene).Menu!.Items
+                    .OfType<NativeMenuItem>().Select(item => item.Header), Does.Not.Contain(Strings.Element));
+                Assert.That(NativeEntry(native, Strings.View, Strings.ToggleFullScreen).Command, Is.SameAs(menuBar.ToggleFullScreen));
+                Assert.That(NativeEntry(native, Strings.Window, Strings.MinimizeWindow).Command, Is.SameAs(menuBar.MinimizeWindow));
+                Assert.That(NativeEntry(native, Strings.Window, Strings.ZoomWindow).Command, Is.SameAs(menuBar.ZoomWindow));
+                Assert.That(NativeEntry(native, Strings.File, Strings.CloseTab).Command, Is.SameAs(menuBar.CloseTab));
+
+                MenuItem[] tops = [.. inWindow.OfType<MenuItem>()];
+                Assert.That(tops.Select(item => item.Header), Does.Not.Contain(Strings.Window));
+                MenuItem[] editItems = [.. tops.Single(item => Equals(item.Header, Strings.Edit)).Items.OfType<MenuItem>()];
+                Assert.That(editItems.Select(item => item.Header), Is.EqualTo(new[]
+                {
+                    Strings.Undo, Strings.Redo, Strings.Cut, Strings.Copy, Strings.Paste, Strings.Delete, Strings.SelectAll
+                }));
+                Assert.That(editItems[0].Command, Is.SameAs(menuBar.Undo));
+                Assert.That(editItems[1].Command, Is.SameAs(menuBar.Redo));
+                Assert.That(editItems.Skip(2).Select(item => ((FocusedEditCommand)item.Command!).Fallback), Is.EqualTo(new ICommand[]
+                {
+                    menuBar.CutLayer, menuBar.CopyLayer, menuBar.PasteLayer, menuBar.DeleteLayer, menuBar.SelectAll
+                }));
+                Assert.That(editItems.All(item => item.HotKey is null), Is.True);
+                MenuItem fullScreen = tops.Single(item => Equals(item.Header, Strings.View)).Items.OfType<MenuItem>()
+                    .Single(item => Equals(item.Header, Strings.ToggleFullScreen));
+                Assert.That(fullScreen.Command, Is.SameAs(menuBar.ToggleFullScreen));
+
+                MenuItem newScene = tops.Single(item => Equals(item.Header, Strings.Scene)).Items.OfType<MenuItem>()
+                    .Single(item => Equals(item.Header, Strings.CreateNewSceneMenu));
+                Assert.That(tops.Single(item => Equals(item.Header, Strings.Scene)).Items.OfType<MenuItem>()
+                    .Select(item => item.Header), Does.Not.Contain(Strings.Element));
+                NativeMenuItem nativeNewScene = NativeEntry(native, Strings.Scene, Strings.CreateNewSceneMenu);
+                KeyGesture gesture = GetCommandGestureExtension.GetKeyGesture(typeof(MainViewExtension), "main.createNewFile")!;
+                Assert.That(gesture, Is.Not.Null);
+                Assert.That(newScene.Command, Is.SameAs(menuBar.NewScene));
+                Assert.That(newScene.InputGesture, Is.EqualTo(gesture));
+                Assert.That(nativeNewScene.Command, Is.SameAs(menuBar.NewScene));
+                Assert.That(nativeNewScene.Gesture, Is.EqualTo(gesture));
+            });
+        }
+        finally
+        {
+            macWindow.DataContext = null;
+            macWindow.Close();
+            view.DataContext = null;
+        }
+
+        static NativeMenuItem NativeEntry(IEnumerable<NativeMenuItemBase> menus, string top, string entry)
+            => menus.OfType<NativeMenuItem>().Single(item => item.Header == top).Menu!.Items.OfType<NativeMenuItem>()
+                .Single(item => item.Header == entry);
+    }
+
+    // The window's menu is built with what keeps an entry's state with the focus.
+    [AvaloniaTest]
+    public async Task An_edit_entry_follows_a_focused_text_box_when_no_scene_is_open()
+    {
+        await TestReset.ResetShellAsync();
+        var macWindow = new MacWindow { DataContext = TestShell.MainViewModel };
+        var main = (MainView)macWindow.Content!;
+        var box = new TextBox();
+        ((Grid)main.Content!).Children.Add(box);
+        macWindow.Show();
+        try
+        {
+            HeadlessTestHelpers.Render(2);
+            NativeMenuItem copy = NativeMenu.GetMenu(macWindow)!.Items.OfType<NativeMenuItem>().Single(item => item.Header == Strings.Edit)
+                .Menu!.Items.OfType<NativeMenuItem>().Single(item => item.Header == Strings.Copy);
+
+            main.Focus();
+            HeadlessTestHelpers.Settle();
+            Assert.That(copy.IsEnabled, Is.False);
+
+            box.Focus();
+            HeadlessTestHelpers.Settle();
+            Assert.That(copy.IsEnabled, Is.True);
+
+            main.Focus();
+            HeadlessTestHelpers.Settle();
+            Assert.That(copy.IsEnabled, Is.False);
+        }
+        finally
+        {
+            macWindow.DataContext = null;
+            macWindow.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Native_delete_targets_the_focused_text_box_or_the_selected_element()
+    {
+        (_, var scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("native-delete-menu");
+        await TestShell.AddElementAsync(editor, () => new RectShape(), MediaTime.Zero, MediaTime.FromSeconds(1));
+        Element element = scene.Children.Single();
+        ((IEditorSelection)editor.GetService(typeof(IEditorSelection))!).Select(element);
+
+        var box = new TextBox { Text = "Selection" };
+        var button = new Button { Content = "Timeline" };
+        var window = new Window { Content = new StackPanel { Children = { box, button } } };
+        var menu = new NativeMenu();
+        using var subscriptions = new CompositeDisposable();
+        MainMenuBuilder.AddMenus(menu, TestShell.MainViewModel.MenuItems, window, subscriptions);
+        NativeMenuItem deleteItem = menu.Items.OfType<NativeMenuItem>().Single(item => item.Header == Strings.Edit).Menu!.Items
+            .OfType<NativeMenuItem>().Single(item => item.Header == Strings.Delete);
+        ICommand delete = deleteItem.Command!;
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            Assert.That(box.Focus(), Is.True);
+            box.SelectAll();
+            delete.Execute(null);
+            Assert.Multiple(() =>
+            {
+                Assert.That(box.Text, Is.Empty);
+                Assert.That(scene.Children, Does.Contain(element));
+            });
+
+            Assert.That(button.Focus(), Is.True);
+            using (TestShell.Editor.SuspendEditors())
+            {
+                HeadlessTestHelpers.Settle();
+                Assert.That(deleteItem.IsEnabled, Is.False);
+                delete.Execute(null);
+                HeadlessTestHelpers.Settle();
+                Assert.That(scene.Children, Does.Contain(element));
+            }
+
+            HeadlessTestHelpers.Settle();
+            Assert.That(deleteItem.IsEnabled, Is.True);
+            delete.Execute(null);
+            await HeadlessTestHelpers.WaitUntilAsync(() => !scene.Children.Contains(element));
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    // Both menus show the key the key map gives a command, when the commands are registered after the menus are built and
+    // when the key map moves it, and an edit entry hands on the key it shows (#4053).
+    [AvaloniaTest]
+    public async Task Both_menus_follow_commands_registered_after_them_and_the_key_map()
+    {
+        await TestReset.ResetShellAsync();
+        MainViewModel viewModel = TestShell.MainViewModel;
+        Func<ContextCommandManager?>? previous = AppHelper.GetContextCommandManager;
+        var commands = new ContextCommandManager(new ContextCommandSettingsStore(new JsonObject(), persist: false), new NotificationService());
+        AppHelper.GetContextCommandManager = () => commands;
+        var view = new MainView { DataContext = viewModel };
+        var macWindow = new MacWindow { DataContext = viewModel };
+        try
+        {
+            HeadlessTestHelpers.Settle();
+            MenuItem edit = view.FindControl<Menu>("MenuBar")!.Items.OfType<MenuItem>().Single(item => Equals(item.Header, Strings.Edit));
+            MenuItem undo = edit.Items.OfType<MenuItem>().Single(item => Equals(item.Header, Strings.Undo));
+            MenuItem copy = edit.Items.OfType<MenuItem>().Single(item => Equals(item.Header, Strings.Copy));
+            NativeMenu nativeEdit = NativeMenu.GetMenu(macWindow)!.Items.OfType<NativeMenuItem>()
+                .Single(item => item.Header == Strings.Edit).Menu!;
+            NativeMenuItem nativeUndo = nativeEdit.Items.OfType<NativeMenuItem>().Single(item => item.Header == Strings.Undo);
+            NativeMenuItem nativeCopy = nativeEdit.Items.OfType<NativeMenuItem>().Single(item => item.Header == Strings.Copy);
+            MenuItem marker = view.FindControl<Menu>("MenuBar")!.Items.OfType<MenuItem>().Single(item => Equals(item.Header, Strings.Scene))
+                .Items.OfType<MenuItem>().Single(item => Equals(item.Header, Strings.Markers))
+                .Items.OfType<MenuItem>().Single(item => Equals(item.Header, Strings.ToggleMarker));
+            NativeMenuItem nativeMarker = NativeMenu.GetMenu(macWindow)!.Items.OfType<NativeMenuItem>().Single(item => item.Header == Strings.Scene)
+                .Menu!.Items.OfType<NativeMenuItem>().Single(item => item.Header == Strings.Markers)
+                .Menu!.Items.OfType<NativeMenuItem>().Single(item => item.Header == Strings.ToggleMarker);
+            Assert.That(nativeUndo.Gesture, Is.Null, "No command is registered yet.");
+            Assert.That(copy.InputGesture, Is.Null, "No timeline command is registered yet.");
+            Assert.That(marker.InputGesture, Is.Null, "No scene command is registered yet.");
+
+            commands.Register(MainViewExtension.Instance);
+            commands.Register(SceneEditorExtension.Instance);
+            commands.Register(TimelineTabExtension.Instance);
+            HeadlessTestHelpers.Settle();
+            ContextCommandEntry entry = commands.GetDefinitions<MainViewExtension>().Single(command => command.Definition.Id == "main.undo");
+            ContextCommandEntry markerEntry = commands.GetDefinitions<SceneEditorExtension>()
+                .Single(command => command.Definition.Id == "editor.toggleMarker");
+            ContextCommandEntry copyEntry = commands.GetDefinitions<TimelineTabExtension>()
+                .Single(command => command.Definition.Id == "timeline.copy");
+            KeyGesture? registered = ContextCommandManager.CurrentGestures(entry).First();
+            Assert.Multiple(() =>
+            {
+                Assert.That(registered, Is.Not.Null);
+                Assert.That(undo.InputGesture, Is.EqualTo(registered));
+                Assert.That(nativeUndo.Gesture, Is.EqualTo(registered));
+                Assert.That(copy.InputGesture, Is.EqualTo(ContextCommandManager.CurrentGestures(copyEntry).First()));
+                Assert.That(marker.InputGesture, Is.EqualTo(ContextCommandManager.CurrentGestures(markerEntry).First()));
+                Assert.That(nativeMarker.Gesture, Is.Null);
+            });
+
+            var moved = new KeyGesture(Key.U, KeyModifiers.Alt | KeyModifiers.Shift);
+            commands.ChangeKeyGesture(entry, moved, ContextCommandManager.CurrentPlatform);
+            var copyMoved = new KeyGesture(Key.F9);
+            commands.ChangeKeyGesture(copyEntry, copyMoved, ContextCommandManager.CurrentPlatform);
+            var markerMoved = new KeyGesture(Key.M, KeyModifiers.Control | KeyModifiers.Shift);
+            commands.ChangeKeyGesture(markerEntry, markerMoved, ContextCommandManager.CurrentPlatform);
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(undo.InputGesture, Is.EqualTo(moved));
+                Assert.That(nativeUndo.Gesture, Is.EqualTo(moved));
+                Assert.That(((FocusedEditCommand)nativeUndo.Command!).ShownGesture, Is.EqualTo(moved));
+                Assert.That(copy.InputGesture, Is.EqualTo(copyMoved));
+                Assert.That(copy.HotKey, Is.Null);
+                Assert.That(nativeCopy.Gesture, Is.EqualTo(FocusedEditCommand.GetKeyGesture(StandardEditAction.Copy)));
+                Assert.That(marker.InputGesture, Is.EqualTo(markerMoved));
+                Assert.That(nativeMarker.Gesture, Is.Null, "AppKit must leave this key with the focused control.");
+            });
+        }
+        finally
+        {
+            AppHelper.GetContextCommandManager = previous;
+            macWindow.DataContext = null;
+            macWindow.Close();
+            view.DataContext = null;
+        }
+    }
+
+    private static IEnumerable<MainMenuItem> Entries(IEnumerable<MainMenuItem> items)
+        => items.SelectMany(item => Entries(item.Items ?? []).Prepend(item));
+
+    // Entries in depth-first order.
+    private static IEnumerable<(string? Header, ICommand? Command)> Describe(IEnumerable<MainMenuItem> items, bool inWindow)
+        => items.Where(item => inWindow ? !item.IsInNativeMenuOnly : !item.IsInWindowOnly).SelectMany(item =>
+            Describe(item.Items ?? [], inWindow).Prepend((item.Header, item.Command)));
+
+    private static IEnumerable<(string? Header, ICommand? Command)> Describe(IEnumerable items)
+        => items.Cast<object>().SelectMany(item => item switch
+        {
+            MenuItem m => Describe(m.Items).Prepend(((string?)m.Header, Unwrap(m.Command))),
+            NativeMenuItemSeparator => [(null, null)],
+            NativeMenuItem n => Describe(n.Menu?.Items ?? []).Prepend((n.Header, Unwrap(n.Command))),
+            _ => [(null, null)]
+        });
+
+    private static ICommand? Unwrap(ICommand? command) => command switch
+    {
+        FocusedEditCommand edit => edit.Fallback,
+        MainMenuBuilder.DialogGuardedCommand guarded => guarded.InnerCommand,
+        _ => command
+    };
+
+    private sealed class SampleToolWindowExtension : ToolWindowExtension
+    {
+        public override string DisplayName => "Sample tool window";
+
+        public override bool TryCreateContent([NotNullWhen(true)] out Window? window)
+        {
+            window = null;
+            return false;
+        }
+
+        public override bool TryCreateContext([NotNullWhen(true)] out IToolWindowContext? context)
+        {
+            context = null;
+            return false;
+        }
+    }
+}

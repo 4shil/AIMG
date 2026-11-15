@@ -280,3 +280,286 @@ public partial class MissingMediaTests
             Assert.Multiple(() =>
             {
                 Assert.That(enabled, Is.True);
+                Assert.That(busy, Is.False);
+                Assert.That(rowsLeft, Is.False);
+                Assert.That(completed, Is.False);
+                Assert.That(closable, Is.True);
+                Assert.That(canceledByClosing, Is.False);
+            });
+        }
+        finally { await TestReset.ResetShellAsync(); }
+    }
+
+    [AvaloniaTest]
+    public async Task Saving_replaces_changed_element_files_only_after_writing_them_all()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            var editor = await CreateEditorAsync();
+            string image = Path.Combine(NewDirectory(), "image.png"); File.WriteAllBytes(image, s_png);
+            var elements = new List<Element>();
+            using (editor.HistoryManager.SuppressRecording())
+            {
+                for (int i = 0; i < 64; i++) elements.Add(AddImage(editor.Scene, image, $"Clip {i}"));
+            }
+            Assert.That(await editor.SaveAsync(), Is.True);
+            using (editor.HistoryManager.SuppressRecording())
+            {
+                foreach (Element element in elements) element.Name.Value += " renamed";
+            }
+
+            string folder = Path.GetDirectoryName(editor.Scene.Uri!.LocalPath)!;
+            int? writtenAtFirstReplacement = null;
+            using (StorageWriteTransaction.InjectFaultsForTesting((step, target) =>
+                   {
+                       if (step == StorageWriteStep.Replace && target.EndsWith(".belm", StringComparison.Ordinal))
+                           writtenAtFirstReplacement ??= Directory.GetFiles(folder, "*.tmp").Length;
+                   }))
+            {
+                Assert.That(await editor.SaveAsync(), Is.True);
+            }
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(writtenAtFirstReplacement, Is.EqualTo(64));
+                Assert.That(Directory.GetFiles(folder, "*.tmp"), Is.Empty);
+                Assert.That(CoreSerializer.RestoreFromUri<Element>(elements[63].Uri!).Name.Value, Is.EqualTo("Clip 63 renamed"));
+            });
+        }
+        finally { await TestReset.ResetShellAsync(); }
+    }
+
+    [AvaloniaTest]
+    public async Task Refreshing_the_repair_tab_does_not_walk_the_scene_again()
+    {
+        await TestReset.ResetShellAsync();
+        try
+        {
+            var editor = await CreateEditorAsync();
+            string path = Path.Combine(NewDirectory(), "image.png"); File.WriteAllBytes(path, s_png);
+            using (editor.HistoryManager.SuppressRecording())
+            {
+                for (int i = 0; i < 1000; i++) AddImage(editor.Scene, path);
+            }
+            await editor.OpenMissingMediaAsync();
+            var tool = editor.FindToolTab<MissingMediaViewModel>()!;
+
+            // A walk of these elements allocates about 10 MiB on this thread.
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            await editor.OpenMissingMediaAsync(refresh: true);
+            long afterOpen = GC.GetAllocatedBytesForCurrentThread();
+            // The references are gathered before the first await.
+            Task rows = tool.RefreshRowsAsync();
+            long afterRows = GC.GetAllocatedBytesForCurrentThread();
+            await rows;
+            Assert.Multiple(() =>
+            {
+                Assert.That(afterOpen - before, Is.LessThan(5 * 1024 * 1024));
+                Assert.That(afterRows - afterOpen, Is.LessThan(5 * 1024 * 1024));
+            });
+        }
+        finally { await TestReset.ResetShellAsync(); }
+    }
+
+    [AvaloniaTest]
+    public void Saving_a_scene_with_no_temporary_storage_resolves_no_paths()
+    {
+        string directory = NewDirectory();
+        var scene = new Scene { Uri = new Uri(Path.Combine(directory, "main.scene")) };
+        for (int i = 0; i < 1000; i++) AddImage(scene, Path.Combine(directory, "image.png"));
+
+        // Resolving the paths of these elements and their sources allocates about 40 MiB.
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        _ = new UnsavedSceneStorage.SaveRelocation(scene, scene.Uri);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.That(allocated, Is.LessThan(5 * 1024 * 1024));
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    public async Task Applying_a_font_copies_complementary_faces(bool selectImage, bool waitForCandidates)
+    {
+        await TestReset.ResetShellAsync(); var editor = await CreateEditorAsync();
+        string directory = NewDirectory(); var files = new List<string>();
+        foreach (string name in new[] { "ProjectFontSecondFixture.ttf", "ProjectFontMediumFixture.ttf" })
+        {
+            string path = Path.Combine(directory, name); File.WriteAllBytes(path, RelinkFont(name)); files.Add(path);
+        }
+        using (editor.HistoryManager.SuppressRecording())
+        {
+            var element = AddImage(editor.Scene, Path.Combine(directory, "unused.png")); element.Objects.Clear();
+            element.Objects.Add(new Beutl.Graphics.Shapes.TextBlock
+            {
+                FontFamily = { Value = new FontFamily("Relink") },
+                FontWeight = { Value = FontWeight.Medium }
+            });
+            if (selectImage) AddImage(editor.Scene, Path.Combine(directory, "missing.png"));
+        }
+        try
+        {
+            using var vm = new MissingMediaViewModel(editor);
+            await vm.SetReplacementAsync(vm.Rows.Single(row => row.Media.Kind == MissingMediaKind.Font), files[0]);
+            if (selectImage)
+            {
+                string image = Path.Combine(NewDirectory(), "image.png"); File.WriteAllBytes(image, s_png);
+                await vm.SetReplacementAsync(vm.Rows.Single(row => row.Media.Kind == MissingMediaKind.Image), image);
+            }
+            // The UI's immediate Apply path does not wait for candidate discovery.
+            if (waitForCandidates)
+                await vm.WaitForCandidatesAsync();
+            Assert.That(await vm.ApplyAsync(), Is.True, vm.Error.Value);
+            Assert.That(vm.Rows, Is.Empty);
+            Assert.That(((FontManager)editor.GetService(typeof(FontManager))!).GetTypefaces(new FontFamily("Relink")).Select(face => face.Weight),
+                Is.EquivalentTo(new[] { FontWeight.Regular, FontWeight.Medium }));
+            string projectPath = editor.Scene.FindHierarchicalParent<Project>()!.Uri!.LocalPath;
+            string bundled = Path.Combine(Path.GetDirectoryName(projectPath)!, "resources", "fonts");
+            Assert.That(Directory.GetFiles(bundled), Has.Length.EqualTo(2));
+            await TestReset.ResetShellAsync(); await TestShell.Project.OpenProject(projectPath);
+            Assert.That(TestShell.Project.ProjectFonts!.GetTypefaces(new FontFamily("Relink")).Select(face => face.Weight),
+                Is.EquivalentTo(new[] { FontWeight.Regular, FontWeight.Medium }));
+        }
+        finally { await TestReset.ResetShellAsync(); }
+    }
+
+    [AvaloniaTest]
+    public async Task Font_candidates_in_sibling_directories_keep_complementary_faces_after_apply()
+    {
+        await TestReset.ResetShellAsync(); var editor = await CreateEditorAsync();
+        string directory = NewDirectory(); var files = new List<string>();
+        foreach (string name in new[] { "ProjectFontSecondFixture.ttf", "ProjectFontMediumFixture.ttf" })
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(directory,
+                name == "ProjectFontSecondFixture.ttf" ? "a-regular" : "b-medium")).FullName;
+            string path = Path.Combine(folder, name); File.WriteAllBytes(path, RelinkFont(name)); files.Add(path);
+        }
+        using (editor.HistoryManager.SuppressRecording())
+        {
+            var element = AddImage(editor.Scene, Path.Combine(directory, "unused.png")); element.Objects.Clear();
+            element.Objects.Add(new Beutl.Graphics.Shapes.TextBlock
+            {
+                FontFamily = { Value = new FontFamily("Relink") },
+                FontWeight = { Value = FontWeight.Medium }
+            });
+            AddImage(editor.Scene, Path.Combine(directory, "old", "seed.png"));
+        }
+        string image = Path.Combine(directory, "seed.png"); File.WriteAllBytes(image, s_png);
+        try
+        {
+            using var vm = new MissingMediaViewModel(editor);
+            await vm.SetReplacementAsync(vm.Rows.Single(row => row.Media.Kind == MissingMediaKind.Image), image);
+            await vm.WaitForCandidatesAsync();
+            var font = vm.Rows.Single(row => row.Media.Kind == MissingMediaKind.Font);
+            Assert.That(font.FontReplacementFiles, Is.EquivalentTo(files));
+            vm.UseCandidate(font);
+            Assert.That(await vm.ApplyAsync(), Is.True, vm.Error.Value);
+            string projectPath = editor.Scene.FindHierarchicalParent<Project>()!.Uri!.LocalPath;
+            string bundled = Path.Combine(Path.GetDirectoryName(projectPath)!, "resources", "fonts");
+            Assert.That(Directory.GetFiles(bundled), Has.Length.EqualTo(2));
+            await TestReset.ResetShellAsync(); await TestShell.Project.OpenProject(projectPath);
+            Assert.That(TestShell.Project.ProjectFonts!.GetTypefaces(new FontFamily("Relink")).Select(face => face.Weight),
+                Is.EquivalentTo(new[] { FontWeight.Regular, FontWeight.Medium }));
+        }
+        finally { await TestReset.ResetShellAsync(); }
+    }
+
+    [AvaloniaTest]
+    public async Task A_previous_folder_search_cannot_replace_a_new_manual_choice()
+    {
+        await TestReset.ResetShellAsync(); var editor = await CreateEditorAsync();
+        string directory = NewDirectory();
+        using (editor.HistoryManager.SuppressRecording())
+        {
+            AddImage(editor.Scene, Path.Combine(directory, "old", "seed.png"));
+            AddImage(editor.Scene, Path.Combine(directory, "old", "other.png"));
+        }
+        foreach (string name in new[] { "seed.png", "old-candidate.png", "chosen.png" }) File.WriteAllBytes(Path.Combine(directory, name), s_png);
+        var matches = new TaskCompletionSource<IReadOnlyDictionary<MissingMedia, IReadOnlyList<string>>>();
+        var started = new TaskCompletionSource(); var canceled = new TaskCompletionSource();
+        try
+        {
+            using var vm = new MissingMediaViewModel(editor);
+            vm.FindCandidateMatches = (_, _, token) => { token.Register(() => canceled.TrySetResult()); started.TrySetResult(); return matches.Task; };
+            await vm.SetReplacementAsync(vm.Rows.Single(row => row.Name == "seed.png"), Path.Combine(directory, "seed.png"));
+            await started.Task;
+            var row = vm.Rows.Single(item => item.Name == "other.png");
+            Task selection = vm.SetReplacementAsync(row, Path.Combine(directory, "chosen.png"));
+            Assert.That(canceled.Task.IsCompleted, Is.True);
+            matches.SetResult(new Dictionary<MissingMedia, IReadOnlyList<string>> { [row.Media] = [Path.Combine(directory, "old-candidate.png")] });
+            await selection; await vm.WaitForCandidatesAsync();
+            Assert.That(row.CandidatePath.Value, Is.Null);
+            vm.UseAllCandidates();
+            Assert.That(row.ReplacementPath.Value, Is.EqualTo(Path.Combine(directory, "chosen.png")));
+        }
+        finally { await TestReset.ResetShellAsync(); }
+    }
+
+    [AvaloniaTest]
+    public async Task User_dismissed_warnings_stay_closed_until_the_scene_is_healthy_again()
+    {
+        await TestReset.ResetShellAsync(); var editor = await CreateEditorAsync();
+        var handler = new CaptureNotificationHandler();
+        using var notifications = new NotificationCapture(TestShell.Notifications, handler.Show);
+        try
+        {
+            string directory = NewDirectory(); var first = AddImage(editor.Scene, Path.Combine(directory, "first.png"));
+            editor.HistoryManager.Commit(); await editor.WaitForMissingMediaAsync();
+            handler.Notifications.Single().OnClose!();
+            first.Name.Value = "Offline clip"; editor.HistoryManager.Commit(); await editor.WaitForMissingMediaAsync();
+            var second = AddImage(editor.Scene, Path.Combine(directory, "second.png"));
+            editor.HistoryManager.Commit(); await editor.WaitForMissingMediaAsync();
+            Assert.That(handler.Notifications, Has.Count.EqualTo(1));
+            string valid = Path.Combine(directory, "valid.png"); File.WriteAllBytes(valid, s_png);
+            foreach (var element in new[] { first, second }) ((SourceImage)element.Objects.Single()).Source.Value = ImageSource.Open(valid);
+            editor.HistoryManager.Commit(); await editor.WaitForMissingMediaAsync();
+            AddImage(editor.Scene, Path.Combine(directory, "new-missing.png"));
+            editor.HistoryManager.Commit(); await editor.WaitForMissingMediaAsync();
+            Assert.That(handler.Notifications, Has.Count.EqualTo(2));
+        }
+        finally { await TestReset.ResetShellAsync(); }
+    }
+
+    [AvaloniaTest]
+    [TestCase("texture.png")]
+    [TestCase("surface.mtl")]
+    public async Task Models_with_missing_optional_bundle_members_remain_repairable(string missingFile)
+    {
+        string directory = NewDirectory(); string path = Path.Combine(directory, "model.obj");
+        File.WriteAllBytes(Path.Combine(directory, "texture.png"), s_png);
+        File.WriteAllText(Path.Combine(directory, "surface.mtl"), "newmtl surface\nmap_Kd texture.png\n");
+        File.WriteAllText(path, "mtllib surface.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl surface\nf 1 2 3\n");
+        var source = new ModelSource(); source.ReadFrom(new Uri(path));
+        var scene = new Scene(); var element = AddImage(scene, Path.Combine(directory, "unused.png"));
+        element.Objects.Clear(); element.Objects.Add(new Model3D { Source = { Value = source } });
+        var service = new MissingMediaService(TestShell.FontManager, TestShell.Decoders); await service.UpdateFingerprintsAsync(scene);
+        Assert.That(scene.MediaFingerprints[new Uri(path).AbsoluteUri].Dependencies!.Keys, Does.Contain(missingFile));
+        File.Delete(Path.Combine(directory, missingFile));
+        source.ReadFrom(new Uri(path)); Assert.That(source.MeshCount, Is.EqualTo(1));
+        await service.UpdateFingerprintsAsync(scene);
+        Assert.That(scene.MediaFingerprints[new Uri(path).AbsoluteUri].Dependencies!.Keys, Does.Contain(missingFile));
+        Assert.That((await service.FindMissingAsync(scene)).Any(item => item.Kind == MissingMediaKind.Model), Is.True);
+    }
+
+    // Applying a repair holds its tab open through the dock, so the tab cannot be closed mid-repair.
+    [AvaloniaTest]
+    public async Task The_dock_keeps_the_repair_tab_open_until_released()
+    {
+        await TestReset.ResetShellAsync();
+        var editor = await CreateEditorAsync();
+        try
+        {
+            var tab = new MissingMediaViewModel(editor, []);
+            Assert.That(editor.OpenToolTab(tab), Is.True);
+            var dock = (IToolDockHost)editor.GetService(typeof(IToolDockHost))!;
+            BeutlToolDockable dockable = editor.DockHost.Factory.EnumerateTools().Single(tool => tool.ToolContext == tab);
+            using (dock.KeepOpen(tab))
+                Assert.That(dockable.CanClose, Is.False);
+            Assert.That(dockable.CanClose, Is.True);
+            using var closed = new MissingMediaViewModel(editor, []);
+            Assert.DoesNotThrow(() => dock.KeepOpen(closed).Dispose());
+        }
+        finally { await TestReset.ResetShellAsync(); }
+    }
+}

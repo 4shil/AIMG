@@ -602,3 +602,607 @@ public sealed class MobilePreviewTests
         Assert.That((int)pixel.Red, Is.EqualTo((int)expected.Red).Within(red == 0 ? 0 : 1));
         Assert.That((int)pixel.Green, Is.EqualTo((int)expected.Green).Within(green == 0 ? 0 : 1));
         Assert.That((int)pixel.Blue, Is.EqualTo((int)expected.Blue).Within(blue == 0 ? 0 : 1));
+    }
+
+    [Test]
+    public void Fit_to_display_desaturates_colors_outside_srgb_at_their_luminance()
+    {
+        // BT.2020's green at 35%, below the roll-off, which sRGB needs negative red and blue for.
+        using var bitmap = LinearFrame(-0.2057f, 0.3965f, -0.0352f);
+        using var clipped = SdrBitmap(bitmap, UIToneMappingOperator.None, 0);
+        using var fitted = SdrBitmap(bitmap, UIToneMappingOperator.FitToDisplay, 0);
+
+        // Clipping the negative channels leaves sRGB's own green, a fifth brighter than the color.
+        SKColor green = clipped.GetPixel(16, 16);
+        Assert.That(green.Red, Is.EqualTo(0));
+        Assert.That(green.Green, Is.EqualTo(169).Within(2));
+        Assert.That(green.Blue, Is.EqualTo(0));
+        Assert.That(Luminance(green), Is.EqualTo(0.284).Within(0.005));
+
+        // Moving toward the gray of the color's luminance keeps that luminance and the hue, a bluer green than
+        // sRGB's, and stops where red reaches zero.
+        SKColor pixel = fitted.GetPixel(16, 16);
+        Assert.That(pixel.Red, Is.EqualTo(0));
+        Assert.That(pixel.Green, Is.EqualTo(154).Within(2));
+        Assert.That(pixel.Blue, Is.EqualTo(85).Within(2));
+        Assert.That(Luminance(pixel), Is.EqualTo(0.237).Within(0.005));
+    }
+
+    [Test]
+    public void Fit_to_display_fits_bright_colors_outside_srgb_on_both_counts()
+    {
+        // BT.2020's red at reference white: brighter than sRGB's red and outside sRGB.
+        using var bitmap = LinearFrame(1.6605f, -0.1246f, -0.0182f);
+        using var clipped = SdrBitmap(bitmap, UIToneMappingOperator.None, 0);
+        using var fitted = SdrBitmap(bitmap, UIToneMappingOperator.FitToDisplay, 0);
+
+        SKColor red = clipped.GetPixel(16, 16);
+        Assert.That((red.Red, red.Green, red.Blue), Is.EqualTo(((byte)255, (byte)0, (byte)0)));
+
+        // It moves into sRGB first, where its blue is 6% of its red, and then rolls off below 1.0 with that ratio.
+        SKColor pixel = fitted.GetPixel(16, 16);
+        Assert.That(pixel.Red, Is.EqualTo(237).Within(2));
+        Assert.That(pixel.Green, Is.EqualTo(0));
+        Assert.That(pixel.Blue, Is.EqualTo(63).Within(2));
+    }
+
+    [AvaloniaTest]
+    public void Mobile_sdr_colors_match_the_editor_surface()
+    {
+        using var bitmap = Ref<Bitmap>.Create(new Bitmap(32, 32, BitmapColorType.RgbaF16,
+            BitmapAlphaType.Premul, BitmapColorSpace.LinearSrgb));
+        bitmap.Value.GetPixelSpan<RgbaF16>().Fill(new RgbaF16((Half)4, (Half)4, (Half)4, (Half)1));
+        var image = new Beutl.Controls.BitmapView { Source = bitmap, ToneMapping = UIToneMappingOperator.Reinhard };
+        var window = new Window { Content = image, Width = 64, Height = 64 };
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            using var screen = window.CaptureRenderedFrame()!;
+            using var preview = SdrBitmap(bitmap.Value, UIToneMappingOperator.Reinhard, 0);
+            var expected = HeadlessTestHelpers.ReadPixel(screen, new Avalonia.PixelPoint(32, 32));
+            SKColor actual = preview.GetPixel(16, 16);
+            Assert.That((int)actual.Red, Is.EqualTo(expected.R).Within(3));
+            Assert.That((int)actual.Green, Is.EqualTo(expected.G).Within(3));
+            Assert.That((int)actual.Blue, Is.EqualTo(expected.B).Within(3));
+        }
+        finally { image.Source = null; window.Close(); }
+    }
+
+    [AvaloniaTest]
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task Presentation_and_mobile_outputs_have_independent_lifetimes(bool closePresentationFirst)
+    {
+        await using var host = await RelayHost.StartAsync();
+        TestGpu.RequireAnyDevice();
+        var (_, _, editor) = await TestShell.OpenNewSceneAsync("mobile-preview", 320, 240);
+        var owner = new Window { Content = new EditView { DataContext = editor }, Width = 1100, Height = 800 };
+        var presentation = new PresentationWindow(editor.Player);
+        MobilePreviewTabViewModel? mobile = null;
+        try
+        {
+            await TestShell.AddElementAsync(editor, () => new RectShape
+            {
+                Width = { Value = 60 },
+                Height = { Value = 50 },
+                Fill = { Value = new SolidColorBrush(Colors.Red) }
+            }, MediaTime.Zero, MediaTime.FromSeconds(10));
+            editor.GetRequiredService<IEditorSelection>().Select(editor.Scene.Children.Last());
+            owner.Show();
+            HeadlessTestHelpers.Render();
+            var playerView = owner.GetVisualDescendants().OfType<PlayerView>().Single();
+            void OpenMobile()
+            {
+                var button = playerView.GetVisualDescendants().OfType<Button>()
+                    .Single(button => AutomationProperties.GetName(button) == Beutl.Language.Strings.PresentationWindow);
+                button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                HeadlessTestHelpers.Render();
+                var popup = owner.OpenedPopups.Single(popup => popup.Child is FAMenuFlyoutPresenter);
+                HeadlessCapture.SaveIfRequested(owner, nameof(MobilePreviewTests), "projection-menu");
+                var item = ((FAMenuFlyoutPresenter)popup.Child!).Items.OfType<FAMenuFlyoutItem>()
+                    .Single(item => item.Text == Beutl.Language.Strings.MobilePreview);
+                item.RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+                popup.IsOpen = false;
+            }
+            OpenMobile();
+            mobile = editor.FindToolTab<MobilePreviewTabViewModel>()!;
+            Assert.That(mobile, Is.Not.Null);
+            Assert.That(mobile.Extension.Header, Is.Null);
+            HeadlessTestHelpers.Render();
+            MobilePreviewTabView View() => owner.GetVisualDescendants().OfType<MobilePreviewTabView>().Single();
+            void AssertPage(string name)
+            {
+                foreach (string page in new[] { "StartPage", "ConnectionPage", "DetailsPage" })
+                    Assert.That(View().FindControl<ScrollViewer>(page)!.IsEffectivelyVisible, Is.EqualTo(page == name), page);
+            }
+            void Capture(string name)
+            {
+                HeadlessCapture.SaveIfRequested(owner, nameof(MobilePreviewTests), name);
+                if (!HeadlessCapture.IsRequested || !closePresentationFirst) return;
+                var theme = owner.RequestedThemeVariant;
+                owner.RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Dark;
+                HeadlessTestHelpers.Render();
+                HeadlessCapture.SaveIfRequested(owner, nameof(MobilePreviewTests), name + "-dark");
+                owner.RequestedThemeVariant = theme;
+                HeadlessTestHelpers.Render();
+            }
+            AssertPage("StartPage");
+            Capture("desktop-ready");
+            var start = View().FindControl<Button>("StartButton")!;
+            var icon = View().FindControl<FluentIcons.Avalonia.Fluent.FluentIcon>("StartIcon")!;
+            var progress = View().FindControl<Beutl.Controls.ProgressRing>("StartProgress")!;
+            var buttonSize = start.Bounds.Size;
+            mobile.IsBusy.Value = true;
+            await Task.Delay(250);
+            HeadlessTestHelpers.Render();
+            Assert.That(start.IsEnabled, Is.False);
+            Assert.That(icon.IsEffectivelyVisible, Is.False);
+            Assert.That(progress.IsEffectivelyVisible && progress.IsIndeterminate, Is.True);
+            Assert.That(start.Bounds.Size, Is.EqualTo(buttonSize));
+            Capture("desktop-starting");
+            mobile.IsBusy.Value = false;
+            HeadlessTestHelpers.Render();
+            Assert.That(start.IsEnabled && icon.IsEffectivelyVisible, Is.True);
+            Assert.That(progress.IsEffectivelyVisible, Is.False);
+            presentation.ShowOnScreen(owner, null, false);
+            OpenMobile();
+            Assert.That(editor.FindToolTab<MobilePreviewTabViewModel>(), Is.SameAs(mobile));
+            Assert.That(editor.DockHost.Factory.EnumerateTools().Count(t => t.ToolContext is MobilePreviewTabViewModel), Is.EqualTo(1));
+            await mobile.StartSharingAsync(host.Session);
+            var server = mobile.Server!;
+            var socket = await host.AcceptAsync();
+            HeadlessTestHelpers.Render();
+            AssertPage("ConnectionPage");
+            Assert.That(View().FindControl<Button>("DetailsButton")!.IsEffectivelyVisible, Is.False);
+            Capture("desktop-waiting");
+            await Roster(socket, ["one"]);
+            // The server roster changes before the UI-thread callback switches the page.
+            await HeadlessTestHelpers.WaitUntilAsync(() => mobile.ShowDetails.Value);
+            HeadlessTestHelpers.Settle();
+            AssertPage("DetailsPage");
+            Assert.That(View().FindControl<Button>("DetailsButton")!.IsEffectivelyVisible, Is.False);
+            editor.Player.QueuePreviewRender();
+            RenderThreadDrain.Drain(TimeSpan.FromSeconds(60));
+            using var cleanFrame = editor.Player.GetCleanPreviewFrame().Image!;
+            using var clean = SdrBitmap(cleanFrame.Value, UIToneMappingOperator.None, 0);
+            Assert.That(clean.Pixels.Count(p => p.Red > 200 && p.Green < 60 && p.Blue < 60), Is.GreaterThan(0));
+            Assert.That(clean.Pixels.Count(p => p.Red > 240 && p.Green > 240 && p.Blue > 240), Is.Zero);
+            Capture("desktop-sharing");
+            Assert.That(editor.OpenToolTab(new PreviewSettingsTabViewModel(editor)), Is.True);
+            HeadlessTestHelpers.Render();
+            Assert.That(mobile.Server, Is.SameAs(server), "Selecting another tool must keep sharing alive.");
+            OpenMobile();
+            HeadlessTestHelpers.Render();
+            AssertPage("DetailsPage");
+            View().FindControl<Button>("AddDeviceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            HeadlessTestHelpers.Render();
+            AssertPage("ConnectionPage");
+            Assert.That(View().FindControl<Button>("DetailsButton")!.IsEffectivelyVisible, Is.True);
+            Assert.That(View().FindControl<Image>("QrImage")!.Source, Is.SameAs(mobile.QrImage.Value));
+
+            await Roster(socket, [], ["one"]);
+            await HeadlessTestHelpers.WaitUntilAsync(() => server.GetClients().Length == 0);
+            HeadlessTestHelpers.Settle();
+            AssertPage("ConnectionPage");
+            View().FindControl<Button>("DetailsButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            HeadlessTestHelpers.Render();
+            AssertPage("DetailsPage");
+            Capture("desktop-offline-device");
+            await Roster(socket, ["one"]);
+            await HeadlessTestHelpers.WaitUntilAsync(() => server.GetClients().Length == 1);
+            // The mobile player acquires the clean preview in a UI-thread post raised after the server's client
+            // list changes, so wait for its consumer next to the presentation window's, not for the client count.
+            await HeadlessTestHelpers.WaitUntilAsync(() => editor.Player.CleanPreviewConsumerCount == 2);
+            HeadlessTestHelpers.Settle();
+
+            if (closePresentationFirst)
+            {
+                presentation.Close();
+                Assert.That(editor.Player.IsCleanPreviewEnabled, Is.True);
+                await mobile.StopSharingAsync();
+            }
+            else
+            {
+                await mobile.StopSharingAsync();
+                Assert.That(editor.Player.IsCleanPreviewEnabled, Is.True);
+                presentation.Close();
+            }
+            Assert.That(editor.Player.IsCleanPreviewEnabled, Is.False);
+            Assert.That(editor.Player.CleanPreviewImage.Value, Is.Null);
+            HeadlessTestHelpers.Render();
+            AssertPage("StartPage");
+
+            await mobile.StartSharingAsync(host.Session);
+            Assert.That(mobile.Server, Is.Not.SameAs(server));
+            HeadlessTestHelpers.Render();
+            AssertPage("ConnectionPage");
+            Assert.That(View().FindControl<Button>("DetailsButton")!.IsEffectivelyVisible, Is.False);
+            if (closePresentationFirst) TestShell.Editor.SelectedTabItem.Value = null;
+            else editor.CloseToolTab(mobile);
+            await mobile.StopSharingAsync();
+            Assert.That(mobile.IsSharing.Value, Is.False);
+            Assert.That(mobile.Server, Is.Null);
+        }
+        finally
+        {
+            if (mobile is not null)
+            {
+                editor.CloseToolTab(mobile);
+                await mobile.StopSharingAsync();
+            }
+            presentation.Close();
+            owner.Close();
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Paired_controls_follow_the_player_and_seek_safely_during_playback()
+    {
+        await using var host = await RelayHost.StartAsync();
+        TestGpu.RequireAnyDevice();
+        var (_, _, editor) = await TestShell.OpenNewSceneAsync("mobile-controls", 320, 240);
+        var owner = new Window();
+        var mobile = new MobilePreviewTabViewModel(editor);
+        try
+        {
+            await TestShell.AddElementAsync(editor, () => new RectShape(), MediaTime.Zero, MediaTime.FromSeconds(120));
+            owner.Show();
+            Assert.That(editor.OpenToolTab(mobile), Is.True);
+            await mobile.StartSharingAsync(host.Session);
+            var server = mobile.Server!;
+            var socket = await host.AcceptAsync();
+            await Roster(socket, ["one"]);
+            await HeadlessTestHelpers.WaitUntilAsync(() => server.GetClients().Length == 1, pump: false);
+
+            editor.Player.CurrentFrame.Value = MediaTime.FromSeconds(1);
+            int request = 0;
+            async Task<bool> Control(string action, double position = 0)
+            {
+                int id = ++request;
+                await SendMessage(socket, new { type = "signal", id = "one", signal = new { type = "control", requestId = id, action, position } });
+                var result = await ReadSignal(socket, m => m.GetProperty("type").GetString() == "control-result" && m.GetProperty("requestId").GetInt32() == id);
+                return result.GetProperty("ok").GetBoolean();
+            }
+
+            Assert.That(await Control("play"), Is.True);
+            await HeadlessTestHelpers.WaitUntilAsync(() => editor.Player.CurrentFrame.Value > MediaTime.FromSeconds(1.1), pump: false);
+            Assert.That(await Control("seek", 2.5), Is.True);
+            Assert.That(editor.Player.IsPlaying.Value, Is.False);
+            Assert.That(editor.Player.CurrentFrame.Value, Is.EqualTo(MediaTime.FromSeconds(2.5)));
+            MediaTime frame = MediaTime.FromFrames(1, editor.Player.GetFrameRate());
+            Assert.That(await Control("next"), Is.True);
+            Assert.That(editor.Player.CurrentFrame.Value, Is.EqualTo(MediaTime.FromSeconds(2.5) + frame));
+            Assert.That(await Control("previous"), Is.True);
+            Assert.That(editor.Player.CurrentFrame.Value, Is.EqualTo(MediaTime.FromSeconds(2.5)));
+            Assert.That(await Control("play"), Is.True);
+            Assert.That(await Control("pause"), Is.True);
+            Assert.That(editor.Player.IsPlaying.Value, Is.False);
+
+            editor.IsEnabled.Value = false;
+            var before = editor.Player.CurrentFrame.Value;
+            Assert.That(await Control("next"), Is.False);
+            Assert.That(editor.Player.CurrentFrame.Value, Is.EqualTo(before));
+            editor.IsEnabled.Value = true;
+            MediaTime end = editor.Player.Duration.Value;
+            Assert.That(await Control("seek", double.MaxValue), Is.True);
+            Assert.That(editor.Player.CurrentFrame.Value, Is.EqualTo(end));
+            Assert.That(await Control("next"), Is.True, "Stepping follows the desktop even beyond the scene end.");
+            Assert.That(editor.Player.CurrentFrame.Value, Is.EqualTo(end + frame));
+            Assert.That(await Control("seek", 0), Is.True);
+            Assert.That(await Control("previous"), Is.True);
+            Assert.That(editor.Player.CurrentFrame.Value, Is.EqualTo(-frame));
+        }
+        finally
+        {
+            editor.IsEnabled.Value = true;
+            await editor.Player.Pause();
+            editor.CloseToolTab(mobile);
+            await mobile.StopSharingAsync();
+            owner.Close();
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [Test]
+    public async Task Disconnecting_a_viewer_cancels_its_queued_controls()
+    {
+        await using var host = await RelayHost.StartAsync();
+        await using var server = await MobilePreviewServer.StartAsync(host.Session);
+        var relay = await host.AcceptAsync();
+        await Roster(relay, ["one", "two"]);
+        await WaitUntil(() => server.GetClients().Length == 2);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int applied = 0;
+        server.ControlRequested = async (_, _, ct) =>
+        {
+            Interlocked.Increment(ref applied);
+            entered.TrySetResult();
+            await release.Task.WaitAsync(ct);
+            return true;
+        };
+        Task Control(string id, int requestId) => SendMessage(relay, new
+        {
+            type = "signal",
+            id,
+            signal = new { type = "control", requestId, action = "next" }
+        });
+        try
+        {
+            await Control("one", 1);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await Control("two", 2);
+            server.Disconnect("two");
+            release.TrySetResult();
+            await Control("one", 3);
+            await ReadSignal(relay, m => m.GetProperty("type").GetString() == "control-result" && m.GetProperty("requestId").GetInt32() == 3);
+            Assert.That(applied, Is.EqualTo(2), "The revoked device's queued command must not run; the remaining device still works.");
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [Test]
+    public void Repeated_key_frame_requests_hold_the_relayed_settings_longer_each_time()
+    {
+        var backoff = new MobilePreviewServer.CongestionBackoff();
+        TimeSpan? Request(double seconds) => backoff.KeyFrameRequested(TimeSpan.FromSeconds(seconds));
+        TimeSpan? Burst(double seconds) => Request(seconds) ?? Request(seconds + 1) ?? Request(seconds + 2);
+
+        // Requests further apart than the window never add up; three within it start a hold.
+        Assert.That(new[] { 0, 11, 22, 25 }.Select(time => Request(time)).ToArray(), Is.All.Null);
+        Assert.That(Request(27), Is.EqualTo(TimeSpan.FromSeconds(30)));
+        Assert.That(backoff.IsCongested(TimeSpan.FromSeconds(56)), Is.True);
+        Assert.That(backoff.IsCongested(TimeSpan.FromSeconds(57)), Is.False);
+        Assert.That(Burst(40), Is.Null, "Requests during a hold neither count nor extend it.");
+
+        // Losing packets again soon after a hold doubles the next one, up to five minutes.
+        Assert.That(Burst(60), Is.EqualTo(TimeSpan.FromSeconds(60)));
+        Assert.That(Burst(130), Is.EqualTo(TimeSpan.FromSeconds(120)));
+        Assert.That(Burst(260), Is.EqualTo(TimeSpan.FromSeconds(240)));
+        Assert.That(Burst(510), Is.EqualTo(TimeSpan.FromMinutes(5)));
+        // Five quiet minutes after the last hold start over.
+        Assert.That(Burst(1112), Is.EqualTo(TimeSpan.FromSeconds(30)));
+    }
+
+    [Test]
+    public void Key_frame_requests_right_after_connecting_do_not_count()
+    {
+        var backoff = new MobilePreviewServer.CongestionBackoff();
+        backoff.Connected(TimeSpan.FromSeconds(100));
+        Assert.That(new[] { 100.5, 101, 104.9 }.Select(time => backoff.KeyFrameRequested(TimeSpan.FromSeconds(time))).ToArray(), Is.All.Null);
+        Assert.That(new[] { 106, 107 }.Select(time => backoff.KeyFrameRequested(TimeSpan.FromSeconds(time))).ToArray(), Is.All.Null);
+        Assert.That(backoff.KeyFrameRequested(TimeSpan.FromSeconds(108)), Is.EqualTo(TimeSpan.FromSeconds(30)));
+    }
+
+    [Test]
+    public async Task A_direct_viewer_that_keeps_asking_for_key_frames_moves_the_stream_to_the_relayed_settings()
+    {
+        await using var host = await RelayHost.StartAsync();
+        await using var server = await MobilePreviewServer.StartAsync(host.Session);
+        var relay = await host.AcceptAsync();
+        await Roster(relay, ["one"]);
+        await WaitUntil(() => server.GetClients().Length == 1);
+        await SendMessage(relay, new
+        {
+            type = "signal",
+            id = "one",
+            signal = new { type = "offer", connectionId = "direct", sdp = PreviewTransportTests.Offer }
+        });
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var peers = (Dictionary<string, MobilePreviewServer.Viewer>)typeof(MobilePreviewServer).GetField("_peers", flags)!.GetValue(server)!;
+        await WaitUntil(() => peers.Count == 1);
+        object gate = typeof(MobilePreviewServer).GetField("_gate", flags)!.GetValue(server)!;
+        var usesRelayedSettings = typeof(MobilePreviewServer).GetMethod("UsesRelayedSettings", flags)!;
+        var onTransportMessage = typeof(MobilePreviewServer).GetMethod("OnTransportMessage", flags)!;
+        bool Relayed() { lock (gate) return (bool)usesRelayedSettings.Invoke(server, null)!; }
+        void Report(PreviewTransportEventKind kind, string value = "") => onTransportMessage.Invoke(server,
+            [new PreviewTransportEvent(kind, "one", "direct", false, value)]);
+        void RequestKeyFrames(int count)
+        {
+            for (int i = 0; i < count; i++) Report(PreviewTransportEventKind.KeyFrame);
+        }
+
+        // A browser asks for key frames to start decoding, both before and right after its connection is up.
+        RequestKeyFrames(3);
+        Assert.That(Relayed(), Is.False, "Requests before connecting do not count.");
+        Report(PreviewTransportEventKind.State, "connected");
+        RequestKeyFrames(3);
+        Assert.That(Relayed(), Is.False, "Requests right after connecting do not count.");
+
+        // As if the viewer had connected long enough ago.
+        var congestion = (Dictionary<string, MobilePreviewServer.CongestionBackoff>)typeof(MobilePreviewServer)
+            .GetField("_congestion", flags)!.GetValue(server)!;
+        lock (gate) congestion["one"].Connected(-MobilePreviewServer.CongestionBackoff.Settling);
+        RequestKeyFrames(2);
+        Assert.That(Relayed(), Is.False, "One lost key frame can bring two requests.");
+        RequestKeyFrames(1);
+        Assert.That(Relayed(), Is.True);
+    }
+
+    [TestCase(RemotePreviewQuality.Full)]
+    [TestCase(RemotePreviewQuality.Reduced)]
+    public async Task A_paused_frame_is_sent_again_when_the_end_of_a_hold_brings_better_settings(RemotePreviewQuality quality)
+    {
+        await using var host = await RelayHost.StartAsync();
+        await using var server = await MobilePreviewServer.StartAsync(host.Session);
+        var relay = await host.AcceptAsync();
+        await Roster(relay, ["one"]);
+        await WaitUntil(() => server.GetClients().Length == 1);
+        await SendMessage(relay, new
+        {
+            type = "signal",
+            id = "one",
+            signal = new { type = "offer", connectionId = "direct", sdp = PreviewTransportTests.Offer }
+        });
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var peers = (Dictionary<string, MobilePreviewServer.Viewer>)typeof(MobilePreviewServer).GetField("_peers", flags)!.GetValue(server)!;
+        await WaitUntil(() => peers.Count == 1);
+        object gate = typeof(MobilePreviewServer).GetField("_gate", flags)!.GetValue(server)!;
+        var congestion = (Dictionary<string, MobilePreviewServer.CongestionBackoff>)typeof(MobilePreviewServer)
+            .GetField("_congestion", flags)!.GetValue(server)!;
+        var keyFrame = typeof(MobilePreviewServer).GetField("_keyFrame", flags)!;
+        var usesRelayedSettings = typeof(MobilePreviewServer).GetMethod("UsesRelayedSettings", flags)!;
+        var onKeyFrameRequested = typeof(MobilePreviewServer).GetMethod("OnKeyFrameRequested", flags)!;
+        bool Relayed() { lock (gate) return (bool)usesRelayedSettings.Invoke(server, null)!; }
+
+        server.SetQuality("one", quality);
+        // A viewer that connected long enough ago, with a short hold.
+        var backoff = new MobilePreviewServer.CongestionBackoff(TimeSpan.FromSeconds(1));
+        backoff.Connected(-MobilePreviewServer.CongestionBackoff.Settling);
+        lock (gate) congestion["one"] = backoff;
+        // With nothing published, a key frame request stays pending, so it shows the paused frame being asked for again.
+        keyFrame.SetValue(server, 0);
+        for (int i = 0; i < MobilePreviewServer.CongestionBackoff.Requests; i++) onKeyFrameRequested.Invoke(server, ["one"]);
+        Assert.That(Relayed(), Is.True);
+        if (quality == RemotePreviewQuality.Reduced)
+        {
+            await WaitUntil(() => !Relayed());
+            await Task.Delay(300);
+            Assert.That((int)keyFrame.GetValue(server)!, Is.Zero, "The reduced quality has the same settings without the hold.");
+            return;
+        }
+        await WaitUntil(() => (int)keyFrame.GetValue(server)! == 1);
+        Assert.That(Relayed(), Is.False, "The frame is asked for again once the hold has ended, not before.");
+    }
+
+    [AvaloniaTest]
+    public async Task Closing_during_startup_leaves_no_relay_or_preview_consumer()
+    {
+        await using var host = await RelayHost.StartAsync();
+        var (_, _, editor) = await TestShell.OpenNewSceneAsync("mobile-preview-cancel");
+        var owner = new Window();
+        var mobile = new MobilePreviewTabViewModel(editor);
+        try
+        {
+            owner.Show();
+            Assert.That(editor.OpenToolTab(mobile), Is.True);
+            Task start = mobile.StartSharingAsync(host.Session);
+            editor.CloseToolTab(mobile);
+            try { await start; } catch (OperationCanceledException) { }
+            await mobile.StopSharingAsync();
+            Assert.That(mobile.Server, Is.Null);
+            Assert.That(editor.Player.IsCleanPreviewEnabled, Is.False);
+        }
+        finally { owner.Close(); await TestReset.ResetShellAsync(); }
+    }
+
+    private static async Task SendMessage(WebSocket socket, object message)
+        => await socket.SendAsync(JsonSerializer.SerializeToUtf8Bytes(message), WebSocketMessageType.Text, true, CancellationToken.None);
+
+    private static Task Roster(WebSocket socket, string[] connected, string[]? paired = null)
+        => SendMessage(socket, new
+        {
+            clients = connected.Select(id => new { id, address = "Phone " + id }),
+            paired = (paired ?? connected).Select(id => new { id, address = "Phone " + id })
+        });
+
+    private static async Task<JsonElement> ReadSignal(WebSocket socket, Func<JsonElement, bool> predicate)
+    {
+        var message = await ReadMessage(socket, m => m.GetProperty("type").GetString() == "signal" && predicate(m.GetProperty("signal")));
+        return message.GetProperty("signal").Clone();
+    }
+
+    // Only the test host listens on HTTP. It supplies authenticated publisher signaling,
+    // while the production desktop owns neither pairing endpoints nor viewer assets.
+    private sealed class RelayHost(WebApplication app) : IAsyncDisposable
+    {
+        private readonly Channel<WebSocket> _sockets = Channel.CreateUnbounded<WebSocket>();
+        private readonly TaskCompletionSource _stop = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal PreviewSessionResponse Session { get; private set; } = null!;
+
+        internal static async Task<RelayHost> StartAsync()
+        {
+            var builder = WebApplication.CreateSlimBuilder();
+            builder.Logging.ClearProviders();
+            builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+            var app = builder.Build();
+            var host = new RelayHost(app);
+            app.UseWebSockets();
+            app.Run(async context =>
+            {
+                using var socket = await context.WebSockets.AcceptWebSocketAsync();
+                await host._sockets.Writer.WriteAsync(socket);
+                await host._stop.Task;
+            });
+            await app.StartAsync();
+            host.Session = new PreviewSessionResponse(new Uri("https://beutl.beditor.net/preview/" + new string('a', 64) + "/" + Guid.NewGuid() + "/"),
+                new UriBuilder(app.Urls.Single()) { Scheme = "ws" }.Uri, "test-publisher", "123456", DateTimeOffset.UtcNow.AddMinutes(10));
+            return host;
+        }
+
+        internal async Task<WebSocket> AcceptAsync()
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            return await _sockets.Reader.ReadAsync(timeout.Token);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _stop.TrySetResult();
+            await app.DisposeAsync();
+        }
+    }
+
+    private static async Task<JsonElement> ReadMessage(WebSocket socket, Func<JsonElement, bool> predicate)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        byte[] buffer = new byte[65536];
+        while (true)
+        {
+            int count = 0;
+            ValueWebSocketReceiveResult message;
+            do
+            {
+                message = await socket.ReceiveAsync(buffer.AsMemory(count), timeout.Token);
+                Assert.That(message.MessageType, Is.EqualTo(WebSocketMessageType.Text));
+                count += message.Count;
+            } while (!message.EndOfMessage);
+            using var json = JsonDocument.Parse(buffer.AsMemory(0, count));
+            if (predicate(json.RootElement)) return json.RootElement.Clone();
+        }
+    }
+
+    private static Bitmap LinearFrame(float red, float green, float blue)
+    {
+        var bitmap = new Bitmap(32, 32, BitmapColorType.RgbaF16, BitmapAlphaType.Premul, BitmapColorSpace.LinearSrgb);
+        bitmap.GetPixelSpan<RgbaF16>().Fill(new RgbaF16((Half)red, (Half)green, (Half)blue, (Half)1));
+        return bitmap;
+    }
+
+    // The relative luminance of an 8-bit sRGB pixel.
+    private static double Luminance(SKColor color)
+    {
+        static double Linear(byte value)
+        {
+            double c = value / 255.0;
+            return c <= 0.04045 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
+        }
+
+        return 0.2126 * Linear(color.Red) + 0.7152 * Linear(color.Green) + 0.0722 * Linear(color.Blue);
+    }
+
+    private static SKBitmap SdrBitmap(Bitmap image, UIToneMappingOperator mode, float exposure)
+    {
+        var (width, height) = MobilePreviewServer.FrameSize(image, relayed: true);
+        var result = new SKBitmap(width, height, SKColorType.Bgra8888, SKAlphaType.Premul);
+        using var converter = new MobilePreviewServer.FrameConverter(width, height, hdr: false);
+        byte[] pixels = converter.Convert(image, mode, exposure);
+        System.Runtime.InteropServices.Marshal.Copy(pixels, 0, result.GetPixels(), pixels.Length);
+        return result;
+    }
+
+    private static Ref<Bitmap> SolidFrame(byte red, byte green, byte blue)
+    {
+        var bitmap = new Bitmap(16, 16);
+        bitmap.GetPixelSpan<Bgra8888>().Fill(new Bgra8888(red, green, blue, 255));
+        return Ref<Bitmap>.Create(bitmap);
+    }
+
+    private static async Task WaitUntil(Func<bool> condition)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (!condition()) await Task.Delay(10, timeout.Token);
+    }
+}
