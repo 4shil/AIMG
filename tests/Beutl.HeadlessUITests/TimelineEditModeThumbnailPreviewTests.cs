@@ -556,3 +556,561 @@ public class TimelineEditModeThumbnailPreviewTests
                     await HeadlessTestHelpers.WaitUntilAsync(() =>
                         view.Waveform.GetMissingIndices(initialChunkCount, end).Count == 0);
                 }
+                HeadlessTestHelpers.Render(3);
+                HeadlessCapture.SaveIfRequested(view.Window, nameof(TimelineEditModeThumbnailPreviewTests), $"{captureName}-drag");
+            });
+
+            await HeadlessTestHelpers.WaitUntilAsync(() => double.IsNaN(clip.ThumbnailContentWidth.Value));
+            if (previewPeak is { } peak)
+            {
+                await HeadlessTestHelpers.WaitUntilAsync(() => observedPeak.HasValue);
+                Assert.That(observedPeak!.Value, Is.EqualTo(peak).Within(0.01f));
+            }
+            Assert.Multiple(() =>
+            {
+                Assert.That(sound.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+                Assert.That(clip.ThumbnailContentOffsetX.Value, Is.Zero);
+                Assert.That(view.Overlay.DragReadout, Is.Null);
+            });
+        }
+        finally
+        {
+            clip.WaveformBatchReady -= ObserveWaveform;
+            clip.Timeline.IsSlipMode.Value = false;
+        }
+
+        void ObserveWaveform(IReadOnlyList<WaveformChunk> batch)
+        {
+            foreach (WaveformChunk chunk in batch)
+            {
+                if (chunk.Index == clip.WaveformChunkCount.Value / 4)
+                    observedPeak = chunk.MaxValue;
+                if (chunk.Index == clip.WaveformChunkCount.Value - 1)
+                    endChunkReady = true;
+            }
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task SlipEdit_AnimatedSpeed_ResamplesInPlaceWithoutTranslatingStrip()
+    {
+        using var config = new PreviewConfigScope();
+        ElementViewModel clip = await OpenAudioClip(startSeconds: 1, lengthSeconds: 2, offsetSeconds: 1, sourceSeconds: 10);
+        var sound = clip.Model.Objects.OfType<SourceSound>().Single();
+        Animate(sound.Speed, 100, 200);
+        clip.Timeline.ClearSelected();
+        clip.Timeline.SelectElement(clip);
+        clip.Timeline.IsSlipMode.Value = true;
+        try
+        {
+            using var view = new TimelineViewScope(clip, width: 1200);
+            await WaitForWaveformReady(clip, view.Waveform);
+            HeadlessCapture.SaveIfRequested(view.Window, nameof(TimelineEditModeThumbnailPreviewTests), "slip-speed-before");
+
+            float scale = view.Scale;
+            Point press = view.Border.TranslatePoint(new Point(view.Border.Bounds.Width / 2, view.Border.Bounds.Height / 2), view.Window)!.Value;
+            Point release = press.WithX(press.X + MediaTime.FromSeconds(1).TimeToPixel(scale));
+            string? offsetReadout = null;
+
+            await view.DragAsync(press, release, RawInputModifiers.Alt, async () =>
+            {
+                offsetReadout = view.Overlay.DragReadout?.Details;
+                Assert.Multiple(() =>
+                {
+                    Assert.That(clip.IsThumbnailPreviewActive.Value, Is.True);
+                    Assert.That(clip.ThumbnailContentOffsetX.Value, Is.Zero,
+                        "Variable-speed slips must resample with the source-offset delta rather than translating the old strip.");
+                    Assert.That(sound.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+                });
+                bool waveformArrived = false;
+                bool endChunkReady = false;
+                clip.WaveformBatchReady += ObserveWaveform;
+                try
+                {
+                    TimeSpan timeout = TimeSpan.FromSeconds(10);
+                    var elapsed = Stopwatch.StartNew();
+                    // Keep sending different source deltas more often than the preview sampling interval.
+                    for (int i = 0; !waveformArrived && elapsed.Elapsed < timeout; i++)
+                    {
+                        view.Window.MouseMove(release.WithX(release.X + (i % 8) * 5),
+                            RawInputModifiers.Alt | RawInputModifiers.LeftMouseButton);
+                        HeadlessTestHelpers.Settle();
+                        await Task.Delay(5);
+                    }
+
+                    Assert.That(waveformArrived, Is.True, "Preview must stream while the pointer is still moving.");
+
+                    if (HeadlessCapture.IsRequested)
+                    {
+                        await HeadlessTestHelpers.WaitUntilAsync(() => endChunkReady);
+                        HeadlessTestHelpers.Render(3);
+                        HeadlessCapture.SaveIfRequested(view.Window, nameof(TimelineEditModeThumbnailPreviewTests), "slip-speed-streaming");
+                    }
+                }
+                finally
+                {
+                    clip.WaveformBatchReady -= ObserveWaveform;
+                }
+
+                void ObserveWaveform(IReadOnlyList<WaveformChunk> batch)
+                {
+                    foreach (WaveformChunk chunk in batch)
+                    {
+                        waveformArrived = true;
+                        if (chunk.Index == clip.WaveformChunkCount.Value - 1)
+                            endChunkReady = true;
+                    }
+                }
+            });
+
+            await HeadlessTestHelpers.WaitUntilAsync(() => double.IsNaN(clip.ThumbnailContentWidth.Value));
+            Assert.That(sound.OffsetPosition.Value, Is.GreaterThan(MediaTime.FromSeconds(1)));
+            Assert.That(offsetReadout, Is.EqualTo(string.Format(Strings.TimelineDrag_MediaOffset,
+                FormatReadoutTime(clip, sound.OffsetPosition.Value))));
+        }
+        finally
+        {
+            clip.Timeline.IsSlipMode.Value = false;
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("cancel")]
+    [TestCase("same position")]
+    [TestCase("different position")]
+    public async Task SlipEdit_RestoresOrKeepsWaveformWhileReplacementIsBlocked(string completion)
+    {
+        using var config = new PreviewConfigScope();
+        ElementViewModel clip = await OpenAudioClip(startSeconds: 1, lengthSeconds: 2, offsetSeconds: 1, sourceSeconds: 6);
+        var sound = clip.Model.Objects.OfType<SourceSound>().Single();
+        Animate(sound.Gain, 0, 100);
+        clip.Timeline.IsSlipMode.Value = true;
+        using var view = new TimelineViewScope(clip, width: 1200);
+        await WaitForWaveformReady(clip, view.Waveform);
+
+        int index = clip.WaveformChunkCount.Value / 4;
+        Assert.That(view.Waveform.TryGetChunk(index, out var original), Is.True);
+        Point press = view.Border.TranslatePoint(new Point(view.Border.Bounds.Width / 2, view.Border.Bounds.Height / 2), view.Window)!.Value;
+        Point move = press.WithX(press.X + MediaTime.FromSeconds(0.5).TimeToPixel(view.Scale));
+        double releaseDelta = completion == "different position" ? 1 : 0.5;
+        Point release = press.WithX(press.X + MediaTime.FromSeconds(releaseDelta).TimeToPixel(view.Scale));
+        bool cancelled = completion == "cancel";
+
+        view.Window.MouseMove(press, RawInputModifiers.Alt);
+        view.Window.MouseDown(press, MouseButton.Left, RawInputModifiers.Alt);
+        try
+        {
+            view.Window.MouseMove(move, RawInputModifiers.Alt | RawInputModifiers.LeftMouseButton);
+            HeadlessTestHelpers.Render(3);
+            WaveformChunk preview = default;
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+                view.Waveform.TryGetChunk(index, out preview) && preview != original);
+
+            await using var pause = new DispatcherPause(ComposeThread.Dispatcher);
+            await pause.Entered;
+            if (cancelled)
+                view.Window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+            else
+                view.Window.MouseUp(release, MouseButton.Left, RawInputModifiers.Alt);
+            HeadlessTestHelpers.Render(3);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(sound.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(cancelled ? 1 : 1 + releaseDelta)));
+                Assert.That(clip.IsThumbnailPreviewActive.Value, Is.False);
+                Assert.That(view.Waveform.TryGetChunk(index, out var displayed), Is.True);
+                Assert.That(displayed, Is.EqualTo(completion == "same position" ? preview : original));
+            });
+        }
+        finally
+        {
+            view.Window.MouseUp(release, MouseButton.Left, RawInputModifiers.Alt);
+            clip.Timeline.IsSlipMode.Value = false;
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task SecondDragKeepsItsPreviewWhenThePreviousResizeSettles(bool interruptRefresh)
+    {
+        using var config = new PreviewConfigScope();
+        ElementViewModel clip = await OpenAudioClip(startSeconds: 1, lengthSeconds: 2, offsetSeconds: 1, sourceSeconds: 6);
+        // An animated gain uses the composer, so pausing it also pauses the replacement waveform.
+        Animate(clip.Model.Objects.OfType<SourceSound>().Single().Gain, 100, 100);
+        using var view = new TimelineViewScope(clip, width: 1200);
+        await WaitForWaveformReady(clip, view.Waveform);
+
+        int baseCount = clip.WaveformChunkCount.Value;
+        await using var pause = new DispatcherPause(ComposeThread.Dispatcher);
+        await pause.Entered;
+
+        var settle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        clip.AnimationRequested = (_, _) => settle.Task;
+        clip.UpdateMediaPreview(0);
+        clip.Width.Value += MediaTime.FromSeconds(1).TimeToPixel(view.Scale);
+        Task resize = clip.SubmitViewModelChanges();
+        int probeIndex = baseCount + 10;
+        WaveformChunk previewChunk = default;
+        try
+        {
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(clip.Model.Length.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+                Assert.That(double.IsNaN(clip.ThumbnailContentWidth.Value), Is.False);
+                Assert.That(view.Waveform.GetMissingIndices(0, baseCount - 1), Is.Empty,
+                    "The original waveform stays visible until the first replacement chunk arrives.");
+            });
+            if (!interruptRefresh)
+            {
+                pause.Release();
+                await HeadlessTestHelpers.WaitUntilAsync(() => clip.WaveformChunkCount.Value > baseCount);
+                await WaitForWaveformReady(clip, view.Waveform);
+            }
+
+            clip.UpdateMediaPreview(-10);
+            double width = clip.ThumbnailContentWidth.Value;
+            Assert.That(clip.IsThumbnailPreviewActive.Value, Is.True);
+            if (interruptRefresh)
+            {
+                pause.Release();
+                await HeadlessTestHelpers.WaitUntilAsync(() => view.Waveform.TryGetChunk(probeIndex, out previewChunk));
+                Assert.That(clip.WaveformChunkCount.Value, Is.EqualTo(baseCount));
+            }
+
+            settle.SetResult();
+            await resize;
+            Assert.Multiple(() =>
+            {
+                Assert.That(clip.IsThumbnailPreviewActive.Value, Is.True);
+                Assert.That(clip.ThumbnailContentWidth.Value, Is.EqualTo(width));
+                Assert.That(clip.ThumbnailContentOffsetX.Value, Is.EqualTo(-10));
+            });
+
+            clip.EndMediaPreview(committed: false);
+            if (interruptRefresh)
+            {
+                await HeadlessTestHelpers.WaitUntilAsync(() => clip.WaveformChunkCount.Value > baseCount);
+                await WaitForWaveformReady(clip, view.Waveform);
+                Assert.That(view.Waveform.TryGetChunk(probeIndex, out var committedChunk), Is.True);
+                Assert.That(committedChunk.MaxValue, Is.EqualTo(previewChunk.MaxValue).Within(0.01f));
+            }
+        }
+        finally
+        {
+            settle.TrySetResult();
+            await resize;
+            clip.EndMediaPreview(committed: false);
+        }
+    }
+
+    private static void Animate(IProperty<float> property, float start, float end, MediaTime startTime = default, bool global = false)
+    {
+        var animation = new KeyFrameAnimation<float> { UseGlobalClock = { Value = global } };
+        animation.KeyFrames.Add(new KeyFrame<float>
+        {
+            KeyTime = { Value = startTime },
+            Value = { Value = start },
+            Easing = { Value = new LinearEasing() }
+        });
+        animation.KeyFrames.Add(new KeyFrame<float>
+        {
+            KeyTime = { Value = startTime + MediaTime.FromSeconds(2) },
+            Value = { Value = end },
+            Easing = { Value = new LinearEasing() }
+        });
+        property.SetKeyFrameAnimation(animation);
+    }
+
+    private static async Task WaitForWaveformReady(ElementViewModel clip, WaveformControl waveform)
+    {
+        await HeadlessTestHelpers.WaitUntilAsync(() =>
+            clip.WaveformChunkCount.Value > 0
+            && waveform.GetMissingIndices(0, clip.WaveformChunkCount.Value - 1).Count == 0);
+        HeadlessTestHelpers.Render(3);
+    }
+
+    private static async Task<ElementViewModel> OpenAudioClip(
+        double startSeconds, double lengthSeconds, double offsetSeconds, double sourceSeconds)
+    {
+        var (_, timeline) = await TimelineTestHost.OpenTimelineAsync("edit-mode-thumbnail-preview",
+            [ClipDescription(startSeconds, lengthSeconds, () => CreateAudio(offsetSeconds, sourceSeconds))]);
+        return timeline.AllElements().Single();
+    }
+
+    private static async Task<ElementViewModel> OpenVideoClip()
+    {
+        TestGpu.RequireAnyDevice();
+        TestShell.EnsureDecoder<PreviewMediaDecoder>();
+        string path = Path.Combine(BeutlHomeIsolation.CurrentHome!, $"{Guid.NewGuid():N}.preview-video");
+        File.WriteAllBytes(path, []);
+        var (_, timeline) = await TimelineTestHost.OpenTimelineAsync("video-thumbnail-preview",
+            [ClipDescription(1, 2, () => new SourceVideo { Source = { Value = VideoSource.Open(path) } })]);
+        return timeline.AllElements().Single();
+    }
+
+    private static ElementDescription ClipDescription(double start, double length, Func<EngineObject> create)
+        => new(MediaTime.FromSeconds(start), MediaTime.FromSeconds(length), 0, new ElementSource.EngineObject(create));
+
+    private static SourceSound CreateAudio(double offsetSeconds, double sourceSeconds)
+    {
+        TestShell.EnsureDecoder<PreviewMediaDecoder>();
+        string path = Path.Combine(BeutlHomeIsolation.CurrentHome!, $"{Guid.NewGuid():N}.preview-tone");
+        File.WriteAllText(path, sourceSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        return new SourceSound
+        {
+            Source = { Value = SoundSource.Open(path) },
+            OffsetPosition = { Value = MediaTime.FromSeconds(offsetSeconds) },
+        };
+    }
+
+    private sealed class PreviewMediaDecoder : IDecoderInfo
+    {
+        private static readonly ConcurrentDictionary<string, OpenPause> s_pauses = new();
+
+        public string Name => "Timeline preview test decoder";
+        public IEnumerable<string> VideoExtensions() => [".preview-video"];
+        public IEnumerable<string> AudioExtensions() => [".preview-tone"];
+
+        public static OpenPause PauseNextBackgroundOpen(string file)
+        {
+            var pause = new OpenPause(file);
+            if (!s_pauses.TryAdd(file, pause))
+                throw new InvalidOperationException("A decoder open is already paused for this file.");
+            return pause;
+        }
+
+        public MediaReader? Open(string file, MediaOptions options)
+        {
+            if (options.IsBackground && s_pauses.TryRemove(file, out var pause))
+                pause.Wait();
+
+            return Path.GetExtension(file) switch
+            {
+                ".preview-video" => new PreviewVideoReader(),
+                ".preview-tone" => new ToneAudioReader(44100, 2, MediaTime.FromSeconds(
+                    double.Parse(File.ReadAllText(file), System.Globalization.CultureInfo.InvariantCulture))),
+                _ => null
+            };
+        }
+
+        internal sealed class OpenPause(string file) : IDisposable
+        {
+            private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public Task Entered => _entered.Task;
+
+            public void Wait()
+            {
+                _entered.TrySetResult();
+                _released.Task.WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult();
+            }
+
+            public void Release() => _released.TrySetResult();
+
+            public void Dispose()
+            {
+                s_pauses.TryRemove(new KeyValuePair<string, OpenPause>(file, this));
+                Release();
+            }
+        }
+    }
+
+    private sealed class PreviewVideoReader : MediaReader
+    {
+        public override VideoStreamInfo VideoInfo { get; } = new("test", 180, new Beutl.Media.PixelSize(64, 36), new Rational(30, 1));
+        public override AudioStreamInfo AudioInfo => throw new NotSupportedException();
+        public override bool HasVideo => true;
+        public override bool HasAudio => false;
+
+        public static Bgra8888 FrameColor(int frame)
+            => new((byte)(frame * 5), (byte)(80 + frame * 2), (byte)(180 - frame), 255);
+
+        public override bool ReadVideo(int frame, [NotNullWhen(true)] out Ref<Bitmap>? image)
+        {
+            var bitmap = new Bitmap(64, 36);
+            bitmap.GetPixelSpan<Bgra8888>().Fill(FrameColor(frame));
+            image = Ref<Bitmap>.Create(bitmap);
+            return true;
+        }
+
+        public override bool ReadAudio(int start, int length, [NotNullWhen(true)] out AudioBuffer? sound)
+        {
+            sound = null;
+            return false;
+        }
+    }
+
+    private sealed class ToneAudioReader(int sampleRate, int channels, MediaTime duration) : MediaReader
+    {
+        private readonly long _totalSamples = duration.ToSamples(sampleRate, MidpointRounding.ToZero);
+
+        public override VideoStreamInfo VideoInfo => throw new NotSupportedException();
+        public override AudioStreamInfo AudioInfo { get; } = new("pcm", new Rational((long)Math.Round(duration.ToSeconds() * 1000), 1000), sampleRate, channels);
+        public override bool HasVideo => false;
+        public override bool HasAudio => true;
+
+        public override bool ReadVideo(int frame, [NotNullWhen(true)] out Ref<Bitmap>? image)
+        {
+            image = null;
+            return false;
+        }
+
+        public override bool ReadAudio(int start, int length, [NotNullWhen(true)] out AudioBuffer? sound)
+        {
+            if (start < 0 || start >= _totalSamples || length <= 0)
+            {
+                sound = null;
+                return false;
+            }
+
+            int actualLength = (int)Math.Min(length, _totalSamples - start);
+            var buffer = new AudioBuffer(sampleRate, channels, actualLength);
+            for (int ch = 0; ch < channels; ch++)
+            {
+                Span<float> data = buffer.GetChannelData(ch);
+                for (int i = 0; i < actualLength; i++)
+                {
+                    float time = (start + i) / (float)sampleRate;
+                    float amplitude = 0.5f + 0.4f * MathF.Sin(2f * MathF.PI * time * time / 3);
+                    data[i] = amplitude * MathF.Sin(2f * MathF.PI * 440f * time);
+                }
+            }
+
+            sound = buffer;
+            return true;
+        }
+    }
+
+    private sealed class DispatcherPause : IAsyncDisposable
+    {
+        private readonly ManualResetEventSlim _release = new();
+        private readonly Task _blocker;
+
+        public DispatcherPause(Dispatcher dispatcher)
+        {
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Entered = entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            _blocker = dispatcher.InvokeAsync(() =>
+            {
+                entered.SetResult();
+                if (!_release.Wait(TimeSpan.FromSeconds(10)))
+                    throw new TimeoutException("The test did not release the dispatcher.");
+            });
+        }
+
+        public Task Entered { get; }
+
+        public void Release() => _release.Set();
+
+        public async ValueTask DisposeAsync()
+        {
+            Release();
+            try
+            {
+                await _blocker;
+            }
+            finally
+            {
+                _release.Dispose();
+            }
+        }
+    }
+
+    private sealed class PreviewConfigScope : IDisposable
+    {
+        private readonly bool _showThumbnails = TestShell.Configuration.EditorConfig.ShowTimelineThumbnailsByDefault.Value;
+        private readonly bool _ripple = TestShell.Configuration.EditorConfig.IsRippleEnabled.Value;
+        private readonly bool _clamp = TestShell.Configuration.EditorConfig.ClampResizeToOriginalLength.Value;
+        private readonly bool _snap = TestShell.Configuration.EditorConfig.IsTimelineSnapEnabled.Value;
+
+        public PreviewConfigScope()
+        {
+            EditorConfig config = TestShell.Configuration.EditorConfig;
+            config.ShowTimelineThumbnailsByDefault.Value = true;
+            config.IsRippleEnabled.Value = false;
+            config.ClampResizeToOriginalLength.Value = true;
+            config.IsTimelineSnapEnabled.Value = false;
+        }
+
+        public void Dispose()
+        {
+            EditorConfig config = TestShell.Configuration.EditorConfig;
+            config.ShowTimelineThumbnailsByDefault.Value = _showThumbnails;
+            config.IsRippleEnabled.Value = _ripple;
+            config.ClampResizeToOriginalLength.Value = _clamp;
+            config.IsTimelineSnapEnabled.Value = _snap;
+        }
+    }
+
+    private static string FormatReadoutTime(ElementViewModel clip, MediaTime time)
+    {
+        TimeDisplayFormat format = clip.Timeline.TimeDisplayFormat.Value;
+        string text = TimeDisplayFormatter.Format(time, clip.Timeline.FrameRate.Value, format);
+        return format == TimeDisplayFormat.Frames ? text + "f" : text;
+    }
+
+    private sealed class TimelineViewScope : IDisposable
+    {
+        private readonly TimelineTabView _view;
+
+        public TimelineViewScope(ElementViewModel target, int width)
+        {
+            _view = new TimelineTabView { DataContext = target.Timeline };
+            Window = new Window { Content = _view, Width = width, Height = 420 };
+            try
+            {
+                Window.Show();
+                HeadlessTestHelpers.Render(5);
+                Element = _view.GetVisualDescendants().OfType<ElementView>()
+                    .Single(v => ReferenceEquals(v.DataContext, target));
+                Border = Element.FindControl<Border>("border")!;
+                Waveform = Element.FindControl<WaveformControl>("waveformControl")!;
+                Scale = target.Timeline.Options.Value.Scale;
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        public Window Window { get; }
+        public ElementView Element { get; }
+        public Border Border { get; }
+        public TimelineOverlay Overlay => _view.FindControl<TimelineOverlay>("overlay")!;
+        public WaveformControl Waveform { get; }
+        public float Scale { get; }
+
+        public WaveformControl GetWaveformFor(ElementViewModel vm)
+            => _view.GetVisualDescendants().OfType<ElementView>()
+                .Single(v => ReferenceEquals(v.DataContext, vm))
+                .FindControl<WaveformControl>("waveformControl")!;
+
+        public async Task DragAsync(Point press, Point release, RawInputModifiers modifiers, Func<Task> whilePressed)
+        {
+            Window.MouseMove(press, modifiers);
+            Window.MouseDown(press, MouseButton.Left, modifiers);
+            try
+            {
+                Window.MouseMove(release, modifiers | RawInputModifiers.LeftMouseButton);
+                HeadlessTestHelpers.Render(5);
+                await whilePressed();
+            }
+            finally
+            {
+                Window.MouseUp(release, MouseButton.Left, modifiers);
+                HeadlessTestHelpers.Settle(4);
+            }
+        }
+
+        public void Dispose()
+        {
+            _view.DataContext = null;
+            Window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+}

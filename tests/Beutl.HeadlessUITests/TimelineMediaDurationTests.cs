@@ -383,3 +383,388 @@ public class TimelineMediaDurationTests
             CapturePreview(view.Window, $"portal-new-overlap-left-{leftEdge}");
             Assert.That(model.Width.Value, Is.EqualTo(MediaTime.FromSeconds(leftEdge ? 5 : 3).TimeToPixel(scale)).Within(0.0001));
         });
+        Assert.That(model.Model.Start.Value, Is.EqualTo(MediaTime.FromSeconds(leftEdge ? 0 : 1)));
+        Assert.That(model.Model.Length.Value, Is.EqualTo(MediaTime.FromSeconds(leftEdge ? 5 : 3)));
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task EdgeDrag_DisabledFlowController_UsesCurrentPlaybackBounds(bool leftEdge)
+    {
+        using var configuration = new EditorConfigScope(clamp: true, snap: false);
+        ElementViewModel model = await OpenElement(CreateDurationVideo(), startSeconds: leftEdge ? 2 : 1, lengthSeconds: 0.5);
+        var controller = new DrawableTimeController { IsEnabled = { Value = false }, OffsetPosition = { Value = MediaTime.FromSeconds(0.2) } };
+        model.Model.Objects.Add(controller);
+        var timeline = model.Timeline;
+        timeline.ClearSelected();
+        timeline.SelectElement(model);
+        using var view = OpenTimelineView(model, width: 1600);
+        Border border = view.Border;
+        float scale = view.Scale;
+        double y = border.Bounds.Height / 2;
+        Point press = border.TranslatePoint(new Point(leftEdge ? 2 : border.Bounds.Width - 2, y), view.Window)!.Value;
+        Point release = border.TranslatePoint(new Point(MediaTime.FromSeconds(leftEdge ? -1 : 1.5).TimeToPixel(scale), y), view.Window)!.Value;
+        view.Drag(press, release, RawInputModifiers.Alt, () =>
+        {
+            CapturePreview(view.Window, $"disabled-flow-controller-left-{leftEdge}");
+            Assert.Multiple(() =>
+            {
+                Assert.That(model.Width.Value, Is.EqualTo(MediaTime.FromSeconds(1).TimeToPixel(scale)).Within(0.0001));
+                Assert.That(model.Model.Length.Value, Is.EqualTo(MediaTime.FromSeconds(0.5)), "Preview must not mutate the element.");
+            });
+        });
+        using var compositor = new SceneCompositor(model.Scene, new SceneRenderServices(TestShell.FontManager, TestShell.Decoders)) { DisableResourceShare = true, ForceOriginalSource = true };
+        var video = compositor.EvaluateGraphics(model.Model.Range.End - OneFrameAt30).Objects.OfType<SourceVideo.Resource>().Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(model.Model.Start.Value, Is.EqualTo(MediaTime.FromSeconds(leftEdge ? 1.5 : 1)));
+            Assert.That(model.Model.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(video.RequestedPosition + video.OffsetPosition, Is.LessThanOrEqualTo(MediaTime.FromSeconds(1)));
+        });
+        controller.IsEnabled.Value = true;
+        Assert.That(SlippableMedia.GetOriginalDuration(model.Model, decoders: TestShell.Decoders), Is.EqualTo(MediaTime.FromSeconds(0.8)));
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task EdgeDrag_CountTenPortal_PreviewsCommitsAndUndoesRequestedGeometry(bool leftEdge)
+    {
+        using var configuration = new EditorConfigScope(clamp: true, snap: false);
+        ElementViewModel model = await OpenElement(new PortalObject { Count = { Value = 10 } }, 2, 3);
+        var editor = (EditViewModel)model.Timeline.EditorContext;
+        var adder = (IElementAdder)editor.GetService(typeof(IElementAdder))!;
+        ElementDescription[] providers = Enumerable.Range(1, 2).Select(layer => new ElementDescription(
+            Start: MediaTime.FromSeconds(2), Length: MediaTime.FromSeconds(3), Layer: layer,
+            Source: new ElementSource.EngineObject(() => new RectShape()))).ToArray();
+        Assert.That((await adder.AddAsync(providers, CancellationToken.None)).IsSuccess, Is.True);
+        model.Model.Name.Value = "Portal Count=10";
+        editor.HistoryManager.Commit("Set up portal resize");
+        model.Timeline.ClearSelected();
+        model.Timeline.SelectElement(model);
+        HeadlessTestHelpers.Settle();
+        using var view = OpenTimelineView(model, width: 1600);
+        Border border = view.Border;
+        double y = border.Bounds.Height / 2;
+        Point press = border.TranslatePoint(new Point(leftEdge ? 2 : border.Bounds.Width - 2, y), view.Window)!.Value;
+        Point release = border.TranslatePoint(new Point(MediaTime.FromSeconds(leftEdge ? -1 : 5).TimeToPixel(view.Scale), y), view.Window)!.Value;
+        MediaTime length = MediaTime.FromSeconds(leftEdge ? 4 : 5);
+        view.Drag(press, release, RawInputModifiers.Alt, () =>
+        {
+            CapturePreview(view.Window, $"portal-count10-left-{leftEdge}");
+            Assert.That(model.Width.Value, Is.EqualTo(length.TimeToPixel(view.Scale)).Within(0.0001));
+            Assert.That(model.Model.Length.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+        });
+        Assert.Multiple(() =>
+        {
+            Assert.That(model.Model.Start.Value, Is.EqualTo(MediaTime.FromSeconds(leftEdge ? 1 : 2)));
+            Assert.That(model.Model.Length.Value, Is.EqualTo(length));
+            Assert.That(model.HasOriginalDuration(), Is.False);
+            Assert.That(model.Scene.Children.Where(child => child != model.Model).Select(child => child.Length.Value),
+                Is.All.EqualTo(MediaTime.FromSeconds(3)));
+        });
+        editor.HistoryManager.Undo();
+        Assert.That(model.Model.Range, Is.EqualTo(new TimeRange(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3))));
+        int undoCount = editor.HistoryManager.UndoCount;
+        model.ChangeToOriginalDuration.Execute();
+        HeadlessTestHelpers.Settle();
+        Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(undoCount));
+    }
+
+    private static SourceVideo CreateDurationVideo()
+    {
+        TestShell.EnsureDecoder<DurationVideoDecoder>();
+        string path = Path.Combine(BeutlHomeIsolation.CurrentHome!, $"duration-{Guid.NewGuid():N}.trim-duration-video");
+        File.WriteAllBytes(path, []);
+        var source = new VideoSource();
+        source.ReadFrom(new Uri(path));
+        return new SourceVideo { Source = { Value = source } };
+    }
+
+    private sealed class DurationVideoDecoder : IDecoderInfo
+    {
+        public string Name => "Trim duration test decoder";
+        public IEnumerable<string> VideoExtensions() => [".trim-duration-video"];
+        public IEnumerable<string> AudioExtensions() => [];
+        public MediaReader? Open(string file, MediaOptions options)
+            => Path.GetExtension(file) == ".trim-duration-video" ? new DurationVideoReader() : null;
+    }
+
+    private sealed class DurationVideoReader : MediaReader
+    {
+        public override VideoStreamInfo VideoInfo { get; } = new("test", 30, new Beutl.Media.PixelSize(80, 80), new Rational(30, 1));
+        public override AudioStreamInfo AudioInfo => throw new NotSupportedException();
+        public override bool HasVideo => true;
+        public override bool HasAudio => false;
+        public override bool ReadVideo(int frame, [NotNullWhen(true)] out Ref<Beutl.Media.Bitmap>? image) { image = null; return false; }
+        public override bool ReadAudio(int start, int length, [NotNullWhen(true)] out AudioBuffer? sound) { sound = null; return false; }
+    }
+
+    private static MediaTime ExpectedLength(double seconds)
+        => seconds == 0 ? OneFrameAt30 : MediaTime.FromSeconds(seconds);
+
+    private static SceneSound CreateSound(double? sourceSeconds, double offsetSeconds, float speed)
+        => new()
+        {
+            ReferencedScene =
+            {
+                Value = sourceSeconds is { } seconds ? new Scene { Duration = { Value = MediaTime.FromSeconds(seconds) } } : null
+            },
+            OffsetPosition = { Value = MediaTime.FromSeconds(offsetSeconds) },
+            Speed = { Value = speed }
+        };
+
+    [AvaloniaTest]
+    public async Task Move_GlobalSpeed_PreservesPreviewWidthOnRelease()
+    {
+        using var configuration = new EditorConfigScope(clamp: true, snap: false);
+        SceneSound sound = CreateSound(3, 0, 100);
+        var animation = new KeyFrameAnimation<float> { UseGlobalClock = { Value = true } };
+        animation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = 100 } });
+        animation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.FromSeconds(10) }, Value = { Value = 200 } });
+        sound.Speed.SetKeyFrameAnimation(animation);
+        ElementViewModel model = await OpenElement(sound, lengthSeconds: 2);
+        TimelineTabViewModel timeline = model.Timeline;
+        timeline.Options.Value = timeline.Options.Value with { Scale = 0.5f };
+        timeline.ClearSelected();
+        timeline.SelectElement(model);
+        using var view = OpenTimelineView(model, width: 1200);
+        Border border = view.Border;
+        float scale = view.Scale;
+        double width = model.Width.Value;
+        Point press = border.TranslatePoint(new Point(border.Bounds.Width / 2, border.Bounds.Height / 2), view.Window)!.Value;
+        Point release = press + new Avalonia.Vector(MediaTime.FromSeconds(6).TimeToPixel(scale), 0);
+        view.Drag(press, release, RawInputModifiers.None, () =>
+        {
+            CapturePreview(view.Window, "move-global-speed");
+            Assert.That(model.Width.Value, Is.EqualTo(width).Within(0.0001));
+        });
+        Assert.Multiple(() =>
+        {
+            Assert.That(model.Model.Start.Value, Is.EqualTo(MediaTime.FromSeconds(7)));
+            Assert.That(model.Model.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(sound.OffsetPosition.Value, Is.EqualTo(MediaTime.Zero));
+        });
+        HeadlessTestHelpers.Render(5);
+        CapturePreview(view.Window, "move-global-speed-committed");
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    public async Task GroupedResize_SharedTargetOwner_PreviewsAndCommitsTheSameEdge(bool leftEdge, bool subFrameStarts)
+    {
+        using var configuration = new EditorConfigScope(clamp: true);
+        SourceVideo video = CreateDurationVideo();
+        video.Speed.Value = 200;
+        ElementViewModel owner = await OpenElement(video, lengthSeconds: 0.4);
+        owner.Model.ZIndex.Value = 1;
+        TimelineTabViewModel timeline = owner.Timeline;
+        var adder = (IElementAdder)timeline.EditorContext.GetService(typeof(IElementAdder))!;
+        Assert.That((await adder.AddAsync([new ElementDescription(
+            Start: owner.Model.Start.Value, Length: owner.Model.Length.Value, Layer: 0,
+            Source: new ElementSource.EngineObject(() => new RectShape()))], CancellationToken.None)).IsSuccess, Is.True);
+        Element peer = owner.Scene.Children.Single(e => e != owner.Model);
+        Assert.That(peer.Range, Is.EqualTo(owner.Model.Range));
+        if (subFrameStarts)
+        {
+            MediaTime end = owner.Model.Range.End;
+            owner.Model.Start.Value = MediaTime.FromTimeSpan(TimeSpan.FromTicks(10050000));
+            owner.Model.Length.Value = end - owner.Model.Start.Value;
+            peer.Start.Value = MediaTime.FromTimeSpan(TimeSpan.FromTicks(10200000));
+            peer.Length.Value = end - peer.Start.Value;
+        }
+        peer.Objects.Clear();
+        peer.Objects.Add(new PortalObject { Count = { Value = 1 } });
+        peer.Objects.Add(new DrawableTimeController { Reverse = { Value = true } });
+        peer.Name.Value = "Shared reversed video";
+        HeadlessTestHelpers.Settle();
+        ElementViewModel presented = timeline.GetViewModelFor(peer)!;
+        timeline.ClearSelected();
+        timeline.SelectElement(owner);
+        timeline.SelectElement(presented);
+        owner.GroupSelectedElements.Execute();
+        HeadlessTestHelpers.Settle();
+        Assert.That(presented.GetGroupOrSelectedElements(), Has.Count.EqualTo(2));
+        using var view = OpenTimelineView(presented, width: 1200);
+        Border border = view.Border;
+        float scale = view.Scale;
+        Point press = border.TranslatePoint(new Point(leftEdge ? 2 : border.Bounds.Width - 2, border.Bounds.Height / 2), view.Window)!.Value;
+        double releaseX = MediaTime.FromSeconds(leftEdge ? -0.35 : 0.75).TimeToPixel(scale);
+        Point release = border.TranslatePoint(new Point(releaseX, border.Bounds.Height / 2), view.Window)!.Value;
+        view.Drag(press, release, RawInputModifiers.Alt, () =>
+        {
+            CapturePreview(view.Window, $"grouped-shared-clock-left-{leftEdge}-subframe-{subFrameStarts}");
+            Assert.Multiple(() =>
+            {
+                Assert.That(owner.Width.Value, Is.EqualTo(MediaTime.FromSeconds(0.5).TimeToPixel(scale)).Within(0.0001));
+                Assert.That(presented.BorderMargin.Value.Left + presented.Width.Value,
+                    Is.EqualTo(owner.BorderMargin.Value.Left + owner.Width.Value).Within(0.0001));
+            });
+        });
+        Assert.Multiple(() =>
+        {
+            Assert.That(owner.Model.Length.Value, Is.EqualTo(MediaTime.FromSeconds(subFrameStarts ? 0.495 : 0.5)));
+            Assert.That(owner.Model.Start.Value, Is.EqualTo(subFrameStarts ? MediaTime.FromTimeSpan(TimeSpan.FromTicks(10050000)) : MediaTime.FromSeconds(leftEdge ? 0.9 : 1)));
+            Assert.That(peer.Start.Value, Is.EqualTo(subFrameStarts ? MediaTime.FromTimeSpan(TimeSpan.FromTicks(10200000)) : MediaTime.FromSeconds(leftEdge ? 0.9 : 1)));
+            Assert.That(peer.Range.End, Is.EqualTo(owner.Model.Range.End));
+        });
+        HeadlessTestHelpers.Render(5);
+        CapturePreview(view.Window, $"grouped-shared-clock-left-{leftEdge}-subframe-{subFrameStarts}-committed");
+    }
+
+    [AvaloniaTest]
+    [TestCase("controller")]
+    [TestCase("source")]
+    [TestCase("presenter")]
+    public async Task OriginalDuration_UnsupportedMapping_IsUnavailableAndPreservesGeometry(string kind)
+    {
+        using var configuration = new EditorConfigScope();
+        SourceVideo video = CreateDurationVideo();
+        EngineObject root = video;
+        if (kind == "source") video.Source.Expression = Expression.Create<VideoSource?>("null");
+        if (kind == "presenter")
+            root = new DrawablePresenter
+            {
+                Target = { Value = video, Expression = Expression.Create<Drawable?>("null") }
+            };
+        ElementViewModel model = await OpenElement(root, lengthSeconds: 2);
+        if (kind == "controller")
+            model.Model.Objects.Add(new DrawableTimeController { Speed = { Expression = Expression.Create<float>("200") } });
+        var editor = (EditViewModel)model.Timeline.EditorContext;
+        editor.HistoryManager.Commit();
+        int undo = editor.HistoryManager.UndoCount;
+        TimeRange before = model.Model.Range;
+        bool available = model.HasOriginalDuration();
+
+        model.ChangeToOriginalDuration.Execute();
+        HeadlessTestHelpers.Settle(4);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(available, Is.False);
+            Assert.That(SlippableMedia.GetOriginalDuration(model.Model, decoders: TestShell.Decoders), Is.Null);
+            Assert.That(model.Model.Range, Is.EqualTo(before));
+            Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(undo));
+        });
+    }
+
+    private static async Task<ElementViewModel> OpenElement(EngineObject media, double startSeconds = 1, double lengthSeconds = 1)
+    {
+        (_, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("timeline-media-duration");
+        var adder = (IElementAdder)editor.GetService(typeof(IElementAdder))!;
+        ElementAddResult added = await adder.AddAsync([new ElementDescription(
+            Start: MediaTime.FromSeconds(startSeconds), Length: MediaTime.FromSeconds(lengthSeconds), Layer: 0,
+            Source: new ElementSource.EngineObject(() => new RectShape()))], CancellationToken.None);
+        Assert.That(added.IsSuccess, Is.True);
+
+        // Keep the referenced fixture scene in memory; this test does not exercise serialization.
+        Element element = scene.Children.Single();
+        element.Objects.Clear();
+        element.Objects.Add(media);
+        element.Name.Value = "Speed-aware media duration";
+        scene.Duration.Value = MediaTime.FromSeconds(10);
+        var timeline = editor.FindToolTab<TimelineTabViewModel>()!;
+        timeline.Options.Value = timeline.Options.Value with { Scale = 1, Offset = System.Numerics.Vector2.Zero };
+        HeadlessTestHelpers.Settle();
+        return timeline.GetViewModelFor(element)!;
+    }
+
+    // Turns ripple editing off and applies the given clamp and snap settings. Dispose restores all three.
+    private sealed class EditorConfigScope : IDisposable
+    {
+        private readonly bool _ripple = TestShell.Configuration.EditorConfig.IsRippleEnabled.Value;
+        private readonly bool _clamp = TestShell.Configuration.EditorConfig.ClampResizeToOriginalLength.Value;
+        private readonly bool _snap = TestShell.Configuration.EditorConfig.IsTimelineSnapEnabled.Value;
+
+        public EditorConfigScope(bool? clamp = null, bool? snap = null)
+        {
+            EditorConfig config = TestShell.Configuration.EditorConfig;
+            config.IsRippleEnabled.Value = false;
+            if (clamp is { } clampValue)
+                config.ClampResizeToOriginalLength.Value = clampValue;
+            if (snap is { } snapValue)
+                config.IsTimelineSnapEnabled.Value = snapValue;
+        }
+
+        public void Dispose()
+        {
+            EditorConfig config = TestShell.Configuration.EditorConfig;
+            config.IsRippleEnabled.Value = _ripple;
+            config.ClampResizeToOriginalLength.Value = _clamp;
+            config.IsTimelineSnapEnabled.Value = _snap;
+        }
+    }
+
+    private static TimelineViewScope OpenTimelineView(ElementViewModel target, int width) => new(target, width);
+
+    // The timeline in a shown window, with the ElementView and border of one element laid out.
+    private sealed class TimelineViewScope : IDisposable
+    {
+        private readonly TimelineTabView _view;
+
+        public TimelineViewScope(ElementViewModel target, int width)
+        {
+            _view = new TimelineTabView { DataContext = target.Timeline };
+            Window = new Window { Content = _view, Width = width, Height = 420 };
+            try
+            {
+                Window.Show();
+                HeadlessTestHelpers.Render(5);
+                Element = _view.GetVisualDescendants().OfType<ElementView>()
+                    .Single(v => ReferenceEquals(v.DataContext, target));
+                Border = Element.FindControl<Border>("border")!;
+                Scale = target.Timeline.Options.Value.Scale;
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        public Window Window { get; }
+
+        public ElementView Element { get; }
+
+        public Border Border { get; }
+
+        public float Scale { get; }
+
+        // Hovering first establishes the resize handle under the press; Alt bypasses timeline snapping.
+        public void Drag(Point press, Point release, RawInputModifiers modifiers, Action whilePressed)
+        {
+            Window.MouseMove(press, modifiers);
+            Window.MouseDown(press, MouseButton.Left, modifiers);
+            try
+            {
+                Window.MouseMove(release, modifiers | RawInputModifiers.LeftMouseButton);
+                HeadlessTestHelpers.Render(5);
+                whilePressed();
+            }
+            finally
+            {
+                Window.MouseUp(release, MouseButton.Left, modifiers);
+                HeadlessTestHelpers.Settle(4);
+            }
+        }
+
+        public void Dispose()
+        {
+            _view.DataContext = null;
+            Window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    private static void CapturePreview(Window window, string name)
+    {
+        if (Environment.GetEnvironmentVariable("BEUTL_TRIM_DURATION_CAPTURE") is not { Length: > 0 } directory) return;
+        Directory.CreateDirectory(directory);
+        using var frame = window.CaptureRenderedFrame();
+        Assert.That(frame, Is.Not.Null, "The real headless renderer must produce a frame.");
+        frame!.Save(Path.Combine(directory, $"{name}-preview.png"), PngBitmapEncoderOptions.Default);
+    }
+}

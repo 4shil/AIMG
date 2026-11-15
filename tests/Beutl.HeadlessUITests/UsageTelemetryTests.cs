@@ -484,3 +484,490 @@ public sealed class UsageTelemetryTests
 
     [AvaloniaTest]
     public void Batched_effect_observations_remain_once_per_editor_after_reentrant_opt_in()
+    {
+        (Scene scene, _, _) = CreateShapeScene(new Blur());
+        using var usage = new UsageTelemetry(_config, _time, summary =>
+        {
+            _summaries.Add(summary);
+            if (summary.Key.Event != "effect.used") return;
+            _config.Beutl_Application.Value = false;
+            _config.Beutl_Application.Value = true;
+        });
+        UsageTelemetry.Current = usage;
+        using var history = new HistoryManager(new OperationSequenceGenerator());
+        using var first = new EditorUsageTracker(scene, history);
+        using var second = new EditorUsageTracker(scene, history);
+        usage.Flush();
+        usage.Flush();
+        Assert.That(_summaries.Single(s => s.Key.Event == "effect.used").Count, Is.EqualTo(2));
+    }
+
+    [AvaloniaTest]
+    public void Button_tracking_ignores_content_parameters_and_removes_replaced_handlers()
+    {
+        var button = new Button { Content = "private title", CommandParameter = "private path" };
+        UsageTracking.SetFeature(button, "WebBrowser.Reload");
+        UsageTracking.SetFeature(button, "WebBrowser.Back");
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        UsageTracking.SetFeature(button, null);
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        _usage.Flush();
+        UsageSummary action = _summaries.Single(s => s.Key.Event == "tool.action");
+        Assert.That(action.Key, Is.EqualTo(new UsageKey("tool.action", "WebBrowser", "Back")));
+        Assert.That(action.Count, Is.EqualTo(1));
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void Submenu_actions_are_recorded_once_at_the_nearest_annotation(bool annotateChild, bool generatedChild)
+    {
+        var parent = new MenuItem { Header = "Zoom" };
+        MenuItem? child = generatedChild ? null : new MenuItem { Header = "200%", CommandParameter = "private parameter" };
+        if (generatedChild) parent.ItemsSource = new[] { "200%" };
+        else parent.Items.Add(child);
+        UsageTracking.SetFeature(parent, "GraphEditor.Zoom");
+        int invoked = 0;
+        parent.AddHandler(MenuItem.ClickEvent, (_, args) =>
+        {
+            if (ReferenceEquals(args.Source, child)) invoked++;
+        });
+        var menu = new Menu();
+        menu.Items.Add(parent);
+        var window = new Window { Content = menu };
+        window.Show();
+        try
+        {
+            parent.IsSubMenuOpen = true;
+            HeadlessTestHelpers.Settle();
+            child ??= (MenuItem)parent.ContainerFromIndex(0)!;
+            Assert.That(child, Is.Not.Null);
+            if (annotateChild) UsageTracking.SetFeature(child, "GraphEditor.FitAll");
+            for (int i = 0; i < 2; i++) child.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            _usage.Flush();
+            Assert.That(invoked, Is.EqualTo(2));
+            UsageSummary action = _summaries.Single(s => s.Key.Event == "tool.action");
+            Assert.That(action.Key.Feature, Is.EqualTo(annotateChild ? "FitAll" : "Zoom"));
+            Assert.That(action.Count, Is.EqualTo(2));
+        }
+        finally { window.Close(); }
+    }
+
+    [AvaloniaTest]
+    [TestCase("Zoom", false)]
+    [TestCase("Zoom", true)]
+    [TestCase("SelectedView", false)]
+    [TestCase("SelectedView", true)]
+    public async Task Graph_flyout_submenus_execute_and_record_the_clicked_action(string feature, bool light)
+    {
+        using var graph = await GraphEditorContextMenuTests.GraphScope.CreateAsync(light);
+        bool zoom = feature == "Zoom";
+        var expectedView = graph.Model.Views.First();
+        if (!zoom) graph.Model.SelectedView.Value = null;
+        graph.BackgroundMenu.ShowAt(graph.View.FindControl<Panel>("graphPanel")!);
+        HeadlessTestHelpers.Render();
+        FAMenuFlyoutSubItem parent = graph.BackgroundMenu.Items.OfType<FAMenuFlyoutSubItem>()
+            .Single(item => item.Text == (zoom ? Beutl.Language.Strings.TimelineZoom : Beutl.Language.Strings.View));
+        Assert.That(parent.Focus(), Is.True);
+        TopLevel.GetTopLevel(parent)!.KeyPress(Key.Right, RawInputModifiers.None, PhysicalKey.None, null);
+        HeadlessTestHelpers.Render();
+        FAMenuFlyoutItem child = parent.GetLogicalDescendants().OfType<FAMenuFlyoutItem>()
+            .Single(item => zoom ? item.Text == "200%" : ReferenceEquals(item.DataContext, expectedView));
+        TopLevel popup = TopLevel.GetTopLevel(child)!;
+        Avalonia.Point center = child.TranslatePoint(new Avalonia.Point(child.Bounds.Width / 2, child.Bounds.Height / 2), popup)!.Value;
+        popup.MouseMove(center);
+        popup.MouseDown(center, MouseButton.Left);
+        popup.MouseUp(center, MouseButton.Left);
+        HeadlessTestHelpers.Settle();
+        if (zoom) Assert.That(graph.Model.ScaleY.Value, Is.EqualTo(2));
+        else Assert.That(graph.Model.SelectedView.Value, Is.SameAs(expectedView));
+        Assert.That(graph.BackgroundMenu.IsOpen, Is.False);
+        _usage.Flush();
+        UsageSummary action = _summaries.Single(summary => summary.Key.Event == "tool.action"
+            && summary.Key.Tool == "GraphEditor" && summary.Key.Feature == feature);
+        Assert.That(action.Count, Is.EqualTo(1));
+    }
+
+    [AvaloniaTest]
+    public void Graph_actions_keep_distinct_feature_names()
+    {
+        var view = new GraphEditorView();
+        Panel panel = view.FindControl<Panel>("graphPanel")!;
+        FAMenuFlyoutItem[] items = ((FAMenuFlyout)panel.ContextFlyout!).Items.OfType<FAMenuFlyoutItem>()
+            .Where(item => item.Tag is "ValueGraph" or "SpeedGraph" or "Ease" or "EaseIn" or "EaseOut").ToArray();
+        Assert.That(items, Has.Length.EqualTo(5));
+        foreach (FAMenuFlyoutItem item in items) item.RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+        _usage.Flush();
+        UsageSummary[] actions = _summaries.Where(s => s.Key.Event == "tool.action").ToArray();
+        Assert.That(actions.Select(action => action.Key.Feature),
+            Is.EquivalentTo(new[] { "ValueGraph", "SpeedGraph", "Ease", "EaseIn", "EaseOut" }));
+        Assert.That(actions.All(action => action.Count == 1), Is.True);
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Path_actions_distinguish_segment_types_and_drag_modes(bool toolTab)
+    {
+        Control view = toolTab ? new PathEditorTabView() : new PathEditorView();
+        Canvas canvas = view.FindControl<Canvas>("canvas")!;
+        var menu = (FAMenuFlyout)canvas.ContextFlyout!;
+        FAMenuFlyoutItem[] items = menu.Items.OfType<FAMenuFlyoutItem>()
+            .Where(item => item.Tag is "Cubic" or "Quad" or "Line" or "Arc" or "Conic"
+                or "Symmetry" or "Asymmetry" or "Separately").ToArray();
+        Assert.That(items, Has.Length.EqualTo(8));
+        foreach (var item in items) item.RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+        _usage.Flush();
+        Assert.That(_summaries.Where(s => s.Key.Event == "tool.action").Select(s => (s.Key.Feature, s.Count)),
+            Is.EquivalentTo(new[] { ("AddCubicSegment", 1L), ("AddQuadSegment", 1L), ("AddLineSegment", 1L),
+                ("AddArcSegment", 1L), ("AddConicSegment", 1L), ("DragMode.Symmetry", 1L),
+                ("DragMode.Asymmetry", 1L), ("DragMode.Separately", 1L) }));
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Opting_in_records_existing_effects_without_an_edit_and_does_not_double_count(bool fromBackground)
+    {
+        _config.Beutl_Application.Value = false;
+        (Scene scene, _, _) = CreateShapeScene(new Blur());
+        using var history = new HistoryManager(new OperationSequenceGenerator());
+        using var tracker = new EditorUsageTracker(scene, history);
+        _usage.Flush();
+        Assert.That(_summaries, Is.Empty);
+
+        if (fromBackground) Task.Run(() => _config.Beutl_Application.Value = true).GetAwaiter().GetResult();
+        else _config.Beutl_Application.Value = true;
+        HeadlessTestHelpers.Settle();
+        _usage.Flush();
+        Assert.That(_summaries.Single(s => s.Key.Event == "effect.used").Key.Feature, Is.EqualTo("Blur"));
+        Assert.That(history.UndoCount, Is.Zero);
+
+        _config.Beutl_Application.Value = false;
+        _config.Beutl_Application.Value = true;
+        _usage.Flush();
+        Assert.That(_summaries.Count(s => s.Key.Event == "effect.used"), Is.EqualTo(1));
+    }
+
+    [AvaloniaTest]
+    public void Closing_an_editor_before_queued_opt_in_does_not_scan_it()
+    {
+        _config.Beutl_Application.Value = false;
+        (Scene scene, _, _) = CreateShapeScene(new Blur());
+        using var history = new HistoryManager(new OperationSequenceGenerator());
+        var tracker = new EditorUsageTracker(scene, history);
+        Task.Run(() => _config.Beutl_Application.Value = true).GetAwaiter().GetResult();
+        tracker.Dispose();
+        HeadlessTestHelpers.Settle();
+        _config.Beutl_Application.Value = false;
+        _config.Beutl_Application.Value = true;
+        _usage.Flush();
+        Assert.That(_summaries.Any(s => s.Key.Event == "effect.used"), Is.False);
+    }
+
+    [Test]
+    public void Failing_opt_in_observer_does_not_block_other_observers_or_configuration()
+    {
+        _config.Beutl_Application.Value = false;
+        _config.Beutl_Logging.Value = null;
+        int notifications = 0;
+        _usage.CollectionEnabled += () => throw new InvalidOperationException("failed observer");
+        _usage.CollectionEnabled += () => notifications++;
+        _config.Beutl_Application.Value = true;
+        Assert.That(notifications, Is.Zero, "Incomplete consent must not trigger collection.");
+        Assert.DoesNotThrow(() => _config.Beutl_Logging.Value = false);
+        Assert.That(notifications, Is.EqualTo(1));
+        _config.Beutl_Logging.Value = true;
+        Assert.That(notifications, Is.EqualTo(1), "Unchanged application consent must not rescan.");
+    }
+
+    [Test]
+    public void Tab_open_and_real_interaction_are_distinct()
+    {
+        var scene = new Scene(640, 480, "usage-test");
+        using var history = new HistoryManager(new OperationSequenceGenerator());
+        using var tracker = new EditorUsageTracker(scene, history);
+        object first = new(), second = new();
+        tracker.ActivateTool(first, "ColorScopes");
+        tracker.ActivateTool(first, "ColorScopes");
+        tracker.ActivateTool(second, "NodeGraph");
+        tracker.ActivateTool(first, "ColorScopes");
+        _usage.Flush();
+        Assert.That(_summaries.Single(s => s.Key.Event == "tool.activated" && s.Key.Tool == "ColorScopes").Count, Is.EqualTo(2));
+        Assert.That(ToolUsageTracker.GetToolId(typeof(UsageTelemetryTests)), Is.EqualTo("Extension"));
+    }
+
+    [Test]
+    public void Tab_interaction_captured_before_revoke_is_not_recorded_after_reenable()
+    {
+        Assert.That(_usage.TryGetCollectionEpoch(out long previous), Is.True);
+        _config.Beutl_Application.Value = false;
+        _config.Beutl_Application.Value = true;
+        _usage.Record("tool.activated", "Timeline", epoch: previous);
+        _usage.Flush();
+        Assert.That(_summaries.Any(s => s.Key.Event == "tool.activated"), Is.False);
+
+        Assert.That(_usage.TryGetCollectionEpoch(out long current), Is.True);
+        Assert.That(current, Is.Not.EqualTo(previous));
+        _usage.Record("tool.activated", "Timeline", epoch: current);
+        _usage.Flush();
+        Assert.That(_summaries.Single(s => s.Key.Event == "tool.activated").Count, Is.EqualTo(1));
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void First_tab_interaction_in_each_enabled_period_is_recorded_once(bool previouslyEnabled, bool fromBackground)
+    {
+        _config.Beutl_Application.Value = previouslyEnabled;
+        var scene = new Scene(640, 480, "usage-test");
+        using var history = new HistoryManager(new OperationSequenceGenerator());
+        using var tracker = new EditorUsageTracker(scene, history);
+        object timeline = new();
+        tracker.ActivateTool(timeline, "Timeline");
+        _usage.Flush();
+        _summaries.Clear();
+
+        _config.Beutl_Application.Value = false;
+        tracker.ActivateTool(timeline, "Timeline");
+        Assert.That(tracker.ActiveTool, Is.EqualTo("Timeline"));
+        _usage.Flush();
+        Assert.That(_summaries, Is.Empty);
+        if (fromBackground) Task.Run(() => _config.Beutl_Application.Value = true).GetAwaiter().GetResult();
+        else _config.Beutl_Application.Value = true;
+        _usage.Flush();
+        Assert.That(_summaries.Any(s => s.Key.Event == "tool.activated"), Is.False,
+            "Enabling collection alone is not a tab interaction.");
+
+        // In the background case this happens before the posted UI scan runs.
+        tracker.ActivateTool(timeline, "Timeline");
+        tracker.ActivateTool(timeline, "Timeline");
+        _usage.Flush();
+        Assert.That(_summaries.Single(s => s.Key.Event == "tool.activated").Count, Is.EqualTo(1));
+        HeadlessTestHelpers.Settle();
+        _config.Beutl_Logging.Value = true;
+        tracker.ActivateTool(timeline, "Timeline");
+        _usage.Flush();
+        Assert.That(_summaries.Where(s => s.Key.Event == "tool.activated").Sum(s => s.Count), Is.EqualTo(1),
+            "The deferred scan and unrelated settings must not reset active-period deduplication.");
+    }
+
+    [AvaloniaTest]
+    public void Scope_mode_changes_require_interaction_and_never_capture_image_content()
+    {
+        var player = new Mock<IPreviewPlayer>();
+        player.SetupGet(p => p.PreviewImage).Returns(new ReactivePropertySlim<Ref<Bitmap>?>());
+        player.SetupGet(p => p.AfterRendered).Returns(Observable.Never<System.Reactive.Unit>());
+        var editor = TestShell.CreateEditorContextMock();
+        editor.Setup(x => x.GetService(typeof(Beutl.Configuration.GlobalConfiguration))).Returns(TestShell.Configuration);
+        editor.Setup(x => x.GetService(typeof(Beutl.Media.FontManager))).Returns(TestShell.FontManager);
+        editor.Setup(x => x.GetService(typeof(Beutl.Media.Decoding.DecoderRegistry))).Returns(TestShell.Decoders);
+        editor.Setup(x => x.GetService(typeof(Beutl.Services.INotificationService))).Returns(TestShell.Notifications);
+        editor.Setup(e => e.GetService(typeof(IPreviewPlayer))).Returns(player.Object);
+        using var context = new ColorScopesTabViewModel(editor.Object);
+        using var tracker = new ToolUsageTracker(context);
+        context.IsSelected.Value = true;
+        context.SelectedScopeType.Value = ColorScopeType.Histogram; // restored state
+        _usage.Flush();
+        Assert.That(_summaries.Any(s => s.Key.Event == "tool.setting"), Is.False);
+        tracker.Interact();
+        context.SelectedScopeType.Value = ColorScopeType.Vectorscope;
+        _usage.Flush();
+        Assert.That(_summaries.Single(s => s.Key.Event == "tool.setting").Key,
+            Is.EqualTo(new UsageKey("tool.setting", "ColorScopes", "SelectedScopeType.Vectorscope")));
+    }
+
+    [AvaloniaTest]
+    public void Color_wheel_modes_record_fixed_identifiers_only_after_interaction()
+    {
+        using var context = new ColorGradingTabViewModel(TestShell.CreateEditorContextMock().Object);
+        using var tracker = new ToolUsageTracker(context);
+        context.IsSelected.Value = true;
+        context.WheelMode.Value = ColorGradingWheelMode.LiftGammaGainOffset;
+        _usage.Flush();
+        Assert.That(_summaries.Any(s => s.Key.Event == "tool.setting"), Is.False);
+        tracker.Interact();
+        context.WheelMode.Value = ColorGradingWheelMode.ShadowsMidtonesHighlights;
+        context.WheelMode.Value = ColorGradingWheelMode.LiftGammaGainOffset;
+        context.WheelMode.Value = new ColorGradingWheelMode("private mode name", 0);
+        context.IsSelected.Value = false;
+        context.WheelMode.Value = ColorGradingWheelMode.ShadowsMidtonesHighlights;
+        _usage.Flush();
+        Assert.That(_summaries.Where(s => s.Key.Event == "tool.setting").Select(s => (s.Key.Feature, s.Count)),
+            Is.EquivalentTo(new[] { ("WheelMode.ShadowsMidtonesHighlights", 1L), ("WheelMode.LiftGammaGainOffset", 1L) }));
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Library_search_does_not_cross_consent_periods_while_waiting(bool initiallyEnabled)
+    {
+        using var library = new LibraryTabViewModel(TestShell.FontManager, TestShell.Library, TestShell.Configuration.EditorConfig);
+        var gate = (SemaphoreSlim)typeof(LibraryTabViewModel)
+            .GetField("_asyncLock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(library)!;
+        await gate.WaitAsync();
+        _config.Beutl_Application.Value = initiallyEnabled;
+        Task search = library.Search("private search", CancellationToken.None);
+        Assert.That(search.IsCompleted, Is.False);
+        _config.Beutl_Application.Value = false;
+        _config.Beutl_Application.Value = true;
+        gate.Release();
+        await search;
+        _usage.Flush();
+        Assert.That(_summaries.Any(s => s.Key.Event == "tool.command"), Is.False);
+        await library.Search("another private search", CancellationToken.None);
+        _usage.Flush();
+        Assert.That(_summaries.Single(s => s.Key.Event == "tool.command").Key,
+            Is.EqualTo(new UsageKey("tool.command", "Library", "Search")));
+    }
+
+    [AvaloniaTest]
+    public async Task Library_search_that_follows_a_library_change_records_no_usage()
+    {
+        using var service = new LibraryService();
+        using var library = new LibraryTabViewModel(TestShell.FontManager, service, TestShell.Configuration.EditorConfig);
+        await library.Search("Xyzzy", CancellationToken.None);
+        _usage.Flush();
+        Assert.That(_summaries.Count(s => s.Key.Event == "tool.command"), Is.EqualTo(1));
+        service.Register<LateLibraryItem>("Beutl.HeadlessUITests.LateLibraryItem", "Xyzzy");
+        await HeadlessTestHelpers.WaitUntilAsync(
+            () => library.SearchResult.Any(item => item.DisplayName == "Xyzzy"));
+
+        _usage.Flush();
+        Assert.That(_summaries.Count(s => s.Key.Event == "tool.command"), Is.EqualTo(1),
+            "Searching again after a library change is not a search by the user.");
+    }
+
+    // A scene with one element holding a rectangle, with the effect on the rectangle.
+    private static (Scene Scene, Beutl.Graphics.Shapes.RectShape Shape, Element Element) CreateShapeScene(
+        FilterEffect? effect = null,
+        Scene? scene = null)
+    {
+        scene ??= new Scene(640, 480, "usage-test");
+        var shape = new Beutl.Graphics.Shapes.RectShape();
+        if (effect is not null)
+        {
+            shape.FilterEffect.Value = effect;
+        }
+
+        var element = new Element();
+        element.Objects.Add(shape);
+        scene.Children.Add(element);
+        return (scene, shape, element);
+    }
+
+    // History over the scene with an observer, and a usage tracker on it.
+    private sealed class TrackedHistory : IDisposable
+    {
+        private readonly CoreObjectOperationObserver _observer;
+        private readonly IDisposable _subscription;
+
+        public TrackedHistory(Scene scene)
+        {
+            var sequence = new OperationSequenceGenerator();
+            _observer = new CoreObjectOperationObserver(null, scene, sequence);
+            History = new HistoryManager(sequence);
+            _subscription = History.Subscribe(_observer);
+            Tracker = new EditorUsageTracker(scene, History);
+        }
+
+        public HistoryManager History { get; }
+
+        public EditorUsageTracker Tracker { get; }
+
+        public void Dispose()
+        {
+            Tracker.Dispose();
+            _subscription.Dispose();
+            History.Dispose();
+            _observer.Dispose();
+        }
+    }
+
+    private sealed class LateLibraryItem;
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task History_actions_do_not_cross_consent_periods_while_waiting(bool initiallyEnabled)
+    {
+        try
+        {
+            (_, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("usage-history");
+            scene.Name.Value = "changed";
+            editor.HistoryManager.Commit();
+            var guard = (HistoryMutationPlaybackGuard)typeof(EditViewModel)
+                .GetField("_historyMutationPlaybackGuard", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(editor)!;
+            var gate = (SemaphoreSlim)typeof(HistoryMutationPlaybackGuard)
+                .GetField("_gate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(guard)!;
+            await gate.WaitAsync();
+            _config.Beutl_Application.Value = initiallyEnabled;
+            ValueTask<bool> undo = editor.UndoAsync();
+            Assert.That(undo.IsCompleted, Is.False);
+            _config.Beutl_Application.Value = false;
+            _config.Beutl_Application.Value = true;
+            gate.Release();
+            Assert.That(await undo, Is.True);
+            _usage.Flush();
+            Assert.That(_summaries.Any(s => s.Key.Event == "editor.history"), Is.False);
+            Assert.That(await editor.RedoAsync(), Is.True);
+            _usage.Flush();
+            Assert.That(_summaries.Single(s => s.Key.Event == "editor.history").Key.Feature, Is.EqualTo("Redo"));
+        }
+        finally { await TestReset.ResetShellAsync(); }
+    }
+
+    [AvaloniaTest]
+    public async Task Real_tool_commands_are_observed_across_reactive_command_variants()
+    {
+        try
+        {
+            (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("usage-commands");
+            TimelineTabViewModel timeline = editor.FindToolTab<TimelineTabViewModel>()!;
+            timeline.Duplicate.Execute();
+            timeline.SetStartTimeToCurrentTime.Execute();
+            await timeline.Paste.ExecuteAsync();
+            _usage.Flush();
+            foreach (string feature in new[] { "Duplicate", "SetStartTimeToCurrentTime", "Paste" })
+                Assert.That(_summaries.Single(s => s.Key.Event == "tool.command" && s.Key.Feature == feature).Count,
+                    Is.EqualTo(1), feature);
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    private sealed class CountingScene() : Scene(640, 480, "usage-test"), IHierarchical
+    {
+        internal int HierarchyReads { get; set; }
+
+        ICoreReadOnlyList<IHierarchical> IHierarchical.HierarchicalChildren
+        {
+            get
+            {
+                HierarchyReads++;
+                return HierarchicalChildren;
+            }
+        }
+    }
+
+    private sealed class ManualTime : TimeProvider
+    {
+        private long _ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _ticks;
+        internal void Advance(TimeSpan elapsed) => _ticks += elapsed.Ticks;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) => new NoopTimer();
+        private sealed class NoopTimer : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+            public void Dispose() { }
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+}

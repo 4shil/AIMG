@@ -606,3 +606,612 @@ public sealed class TimelineVirtualizationTests
                 HeadlessTestHelpers.Settle();
                 otherModel.IsThumbnailsDisabled.Value = false;
                 showByDefault.Value = true;
+                HeadlessTestHelpers.Settle();
+                Assert.That(otherModel.IsThumbnailsDisabled.Value, Is.False, "The newer choice wins after the default flips back.");
+                Assert.That(host.Model.ThumbnailsDisabledElements, Does.Not.Contain(other.Id.Value));
+                otherModel.IsThumbnailsDisabled.Value = true;
+                showByDefault.Value = false;
+                HeadlessTestHelpers.Settle();
+                Assert.That(chosenModel.IsThumbnailsDisabled.Value, Is.False, "Flipping the default keeps saved choices.");
+                Assert.That(otherModel.IsThumbnailsDisabled.Value, Is.True);
+                host.Model.WriteToJson(state);
+            }
+
+            using (var reopened = new ViewportHost(scene))
+            {
+                reopened.Model.ReadFromJson(state);
+                Assert.That(reopened.Model.GetViewModelFor(chosen)!.IsThumbnailsDisabled.Value, Is.False);
+                Assert.That(reopened.Model.GetViewModelFor(other)!.IsThumbnailsDisabled.Value, Is.True);
+            }
+        }
+        finally
+        {
+            showByDefault.Value = original;
+            HeadlessTestHelpers.Render();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(ThumbnailsKind.Video)]
+    [TestCase(ThumbnailsKind.Audio)]
+    public async Task Narrow_clips_skip_thumbnails_and_resume_after_zoom_or_resize(ThumbnailsKind kind)
+    {
+        var scene = new Scene();
+        Element element = Clip(0, 0);
+        element.Length.Value = 12.5.PixelToTime(1);
+        var source = new CountingThumbnailSource(kind);
+        element.Objects.Add(source);
+        scene.Children.Add(element);
+        using var host = new ViewportHost(scene);
+        ElementViewModel model = host.Model.GetViewModelFor(element)!;
+        model.InvalidateAndUpdateThumbnails();
+        model.OnVisibleRangeChanged(0, 0);
+        await Task.Delay(550);
+        HeadlessTestHelpers.Render();
+        Assert.That(source.Requests, Is.Zero, "A realized narrow clip must not start decoding.");
+        Assert.That(model.ThumbnailsKind.Value, Is.EqualTo(ThumbnailsKind.None));
+        Assert.That(model.IsThumbnailsDisabled.Value, Is.False, "Width must not change the user's setting.");
+        HeadlessCapture.SaveIfRequested(host.Window, nameof(TimelineVirtualizationTests), $"{kind}-narrow");
+
+        host.Model.Options.Value = host.Model.Options.Value with { Scale = 2 };
+        await HeadlessTestHelpers.WaitUntilAsync(() => source.Requests > 0 && HasThumbnails());
+        Assert.That(model.Width.Value, Is.EqualTo(25).Within(0.001));
+        Assert.That(model.ThumbnailsKind.Value, Is.EqualTo(kind));
+        HeadlessTestHelpers.Render();
+        HeadlessCapture.SaveIfRequested(host.Window, nameof(TimelineVirtualizationTests), $"{kind}-minimum-width");
+
+        int requests = source.Requests;
+        source.HoldRequests = true;
+        if (kind == ThumbnailsKind.Video)
+        {
+            host.Views.Single().FindControl<ThumbnailStripControl>("thumbnailStrip")!.ClearThumbnails();
+            model.OnVisibleRangeChanged(0, 0);
+        }
+        else model.InvalidateAndUpdateThumbnails();
+        await HeadlessTestHelpers.WaitUntilAsync(() => source.Requests > requests);
+        CancellationToken pending = source.LastRequestCancellation;
+
+        element.Length.Value = 24.5.PixelToTime(2);
+        HeadlessTestHelpers.Settle();
+        Assert.Multiple(() =>
+        {
+            Assert.That(pending.IsCancellationRequested, Is.True, "Shrinking cancels work without waiting for the debounce.");
+            Assert.That(model.ThumbnailsKind.Value, Is.EqualTo(ThumbnailsKind.None));
+            Assert.That(model.VideoThumbnailCount.Value, Is.Zero);
+            Assert.That(model.WaveformChunkCount.Value, Is.Zero);
+        });
+        requests = source.Requests;
+        source.Invalidate();
+        model.OnVisibleRangeChanged(0, 0);
+        model.InvalidateAndUpdateThumbnails();
+        await Task.Delay(550);
+        HeadlessTestHelpers.Render();
+        Assert.That(source.Requests, Is.EqualTo(requests), "Queued scroll or invalidation events cannot restart a narrow clip.");
+
+        source.HoldRequests = false;
+        element.Length.Value = 25.0.PixelToTime(2);
+        await HeadlessTestHelpers.WaitUntilAsync(() => source.Requests > requests && HasThumbnails());
+        model.IsThumbnailsDisabled.Value = true;
+        requests = source.Requests;
+        host.Model.Options.Value = host.Model.Options.Value with { Scale = 1 };
+        element.Length.Value = 75.0.PixelToTime(1);
+        await Task.Delay(550);
+        HeadlessTestHelpers.Render();
+        Assert.That(model.Width.Value, Is.EqualTo(75).Within(0.001));
+        Assert.That(source.Requests, Is.EqualTo(requests), "Zooming or resizing must respect the explicit thumbnail setting.");
+        Assert.That(host.Model.ThumbnailsDisabledElements, Does.Contain(element.Id.Value));
+        model.IsThumbnailsDisabled.Value = false;
+        await HeadlessTestHelpers.WaitUntilAsync(() => source.Requests > requests && HasThumbnails());
+        HeadlessTestHelpers.Render();
+        HeadlessCapture.SaveIfRequested(host.Window, nameof(TimelineVirtualizationTests), $"{kind}-restored");
+
+        bool HasThumbnails() => kind == ThumbnailsKind.Video
+            ? model.VideoThumbnailCount.Value > 0 : model.WaveformChunkCount.Value > 0;
+    }
+
+    [AvaloniaTest]
+    public async Task Layer_height_changes_regenerate_the_video_strip_without_reprocessing_audio()
+    {
+        await TestReset.ResetShellAsync();
+        EditorConfig config = TestShell.Configuration.EditorConfig;
+        TimelineLayerSize previous = config.TimelineLayerSize.Value;
+        bool showByDefault = config.ShowTimelineThumbnailsByDefault.Value;
+        try
+        {
+            config.TimelineLayerSize.Value = TimelineLayerSize.Small;
+            config.ShowTimelineThumbnailsByDefault.Value = true;
+            var scene = new Scene { Duration = { Value = MediaTime.FromSeconds(10) } };
+            Element video = Clip(0, 0);
+            video.Length.Value = MediaTime.FromSeconds(3.5);
+            video.Name.Value = "Video Clip";
+            Element audio = Clip(1, 0);
+            audio.Length.Value = MediaTime.FromSeconds(3.5);
+            audio.Name.Value = "Audio Clip";
+            var videoSource = new CountingThumbnailSource(ThumbnailsKind.Video, scaledSlots: true);
+            var audioSource = new CountingThumbnailSource();
+            video.Objects.Add(videoSource);
+            audio.Objects.Add(audioSource);
+            scene.Children.AddRange([video, audio]);
+            using var host = new ViewportHost(scene);
+            host.Window.RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Dark;
+            HeadlessTestHelpers.Render(3);
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+                videoSource.LastRequestedHeight == 25
+                && host.Model.GetViewModelFor(video)!.VideoThumbnailCount.Value > 0
+                && videoSource.YieldedAtHeight(25, host.Model.GetViewModelFor(video)!.VideoThumbnailCount.Value - 1)
+                && audioSource.Requests > 0);
+            int audioRequests = audioSource.Requests;
+            HeadlessTestHelpers.Render(3);
+            HeadlessCapture.SaveIfRequested(host.Window, nameof(TimelineVirtualizationTests), "media-rows-small");
+
+            config.TimelineLayerSize.Value = TimelineLayerSize.Medium;
+            config.TimelineLayerSize.Value = TimelineLayerSize.Large;
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+                videoSource.LastRequestedHeight == 64
+                && host.Model.GetViewModelFor(video)!.VideoThumbnailCount.Value > 0
+                && videoSource.YieldedAtHeight(64, host.Model.GetViewModelFor(video)!.VideoThumbnailCount.Value - 1));
+            HeadlessTestHelpers.Render(3);
+            Assert.That(audioSource.Requests, Is.EqualTo(audioRequests));
+            HeadlessCapture.SaveIfRequested(host.Window, nameof(TimelineVirtualizationTests), "media-rows-large");
+
+            config.TimelineLayerSize.Value = TimelineLayerSize.Medium;
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+                videoSource.LastRequestedHeight == 40
+                && host.Model.GetViewModelFor(video)!.VideoThumbnailCount.Value > 0
+                && videoSource.YieldedAtHeight(40, host.Model.GetViewModelFor(video)!.VideoThumbnailCount.Value - 1));
+            HeadlessTestHelpers.Render(3);
+            Assert.That(audioSource.Requests, Is.EqualTo(audioRequests));
+            HeadlessCapture.SaveIfRequested(host.Window, nameof(TimelineVirtualizationTests), "media-rows-medium");
+        }
+        finally
+        {
+            config.TimelineLayerSize.Value = previous;
+            config.ShowTimelineThumbnailsByDefault.Value = showByDefault;
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Enlarging_layer_height_on_a_scrolled_video_clip_rebuilds_the_visible_slots()
+    {
+        await TestReset.ResetShellAsync();
+        EditorConfig config = TestShell.Configuration.EditorConfig;
+        TimelineLayerSize previous = config.TimelineLayerSize.Value;
+        bool showByDefault = config.ShowTimelineThumbnailsByDefault.Value;
+        try
+        {
+            config.TimelineLayerSize.Value = TimelineLayerSize.Small;
+            config.ShowTimelineThumbnailsByDefault.Value = true;
+            var scene = new Scene { Duration = { Value = MediaTime.FromSeconds(20) } };
+            var video = new Element
+            {
+                ZIndex = { Value = 0 },
+                Start = { Value = MediaTime.Zero },
+                Length = { Value = MediaTime.FromSeconds(20) },
+                Name = { Value = "Long Video" }
+            };
+            var videoSource = new CountingThumbnailSource(ThumbnailsKind.Video, scaledSlots: true);
+            video.Objects.Add(videoSource);
+            scene.Children.Add(video);
+            using var host = new ViewportHost(scene);
+            ElementViewModel model = host.Model.GetViewModelFor(video)!;
+
+            ThumbnailStripControl strip = host.Panel.GetVisualDescendants().OfType<ThumbnailStripControl>().Single();
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+                model.VideoThumbnailCount.Value > 40
+                && strip.GetMissingIndices(0, model.VideoThumbnailCount.Value - 1).Count == 0);
+            int smallCount = model.VideoThumbnailCount.Value;
+
+            // Scroll near the right end so ElementViewModel caches a Small slot range past Large's total slot count.
+            int scrolledStart = -1;
+            strip.VisibleRangeChanged += OnVisibleRangeChanged;
+            try
+            {
+                // ThumbnailStripControl computes the visible range on OffsetProperty changes before layout settles,
+                // so a second scroll step after Render observes the scrolled layout bounds.
+                host.Scroll(2000, 0);
+                host.Scroll(2010, 0);
+                await HeadlessTestHelpers.WaitUntilAsync(() => scrolledStart > 25);
+            }
+            finally
+            {
+                strip.VisibleRangeChanged -= OnVisibleRangeChanged;
+            }
+
+            // Keep a Small-height scroll request in flight so it delivers a stale tile during the 500 ms debounce.
+            var releaseStaleTile = new TaskCompletionSource();
+            videoSource.PauseAfterFirstTileAtHeight = (25, releaseStaleTile);
+            strip.ClearThumbnails();
+            model.OnVisibleRangeChanged(smallCount - 3, smallCount - 1);
+            await HeadlessTestHelpers.WaitUntilAsync(() => videoSource.PausedAtHeight == 25);
+
+            config.TimelineLayerSize.Value = TimelineLayerSize.Large;
+            // Release the in-flight Small tile and emit an old-count visible range while the rebuild is pending.
+            releaseStaleTile.TrySetResult();
+            model.OnVisibleRangeChanged(smallCount - 1, smallCount - 1);
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+                videoSource.LastRequestedHeight == 64 && model.VideoThumbnailCount.Value < smallCount);
+            HeadlessTestHelpers.Render(3);
+            int largeCount = model.VideoThumbnailCount.Value;
+
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+                videoSource.YieldedAtHeight(64, largeCount - 1)
+                && strip.GetMissingIndices(Math.Max(0, largeCount - 3), largeCount - 1).Count == 0);
+            Assert.That(largeCount, Is.LessThan(smallCount));
+
+            void OnVisibleRangeChanged(int start, int _) => scrolledStart = start;
+        }
+        finally
+        {
+            config.TimelineLayerSize.Value = previous;
+            config.ShowTimelineThumbnailsByDefault.Value = showByDefault;
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Failed_video_height_rebuild_recovers_on_subsequent_visible_range_without_reusing_stale_indices()
+    {
+        await TestReset.ResetShellAsync();
+        EditorConfig config = TestShell.Configuration.EditorConfig;
+        TimelineLayerSize previous = config.TimelineLayerSize.Value;
+        bool showByDefault = config.ShowTimelineThumbnailsByDefault.Value;
+        try
+        {
+            config.TimelineLayerSize.Value = TimelineLayerSize.Small;
+            config.ShowTimelineThumbnailsByDefault.Value = true;
+            var scene = new Scene { Duration = { Value = MediaTime.FromSeconds(20) } };
+            var video = new Element
+            {
+                ZIndex = { Value = 0 },
+                Start = { Value = MediaTime.Zero },
+                Length = { Value = MediaTime.FromSeconds(20) },
+                Name = { Value = "Long Video" }
+            };
+            var videoSource = new CountingThumbnailSource(ThumbnailsKind.Video, scaledSlots: true);
+            video.Objects.Add(videoSource);
+            scene.Children.Add(video);
+            using var host = new ViewportHost(scene);
+            ElementViewModel model = host.Model.GetViewModelFor(video)!;
+
+            ThumbnailStripControl strip = host.Panel.GetVisualDescendants().OfType<ThumbnailStripControl>().Single();
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+                model.VideoThumbnailCount.Value > 40
+                && strip.GetMissingIndices(0, model.VideoThumbnailCount.Value - 1).Count == 0);
+            int smallCount = model.VideoThumbnailCount.Value;
+
+            int requestsBeforeResize = videoSource.Requests;
+            videoSource.FailNextVideoStrip = true;
+            config.TimelineLayerSize.Value = TimelineLayerSize.Large;
+
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+                videoSource.Requests > requestsBeforeResize
+                && !videoSource.FailNextVideoStrip
+                && videoSource.LastRequestedHeight == 64);
+            HeadlessTestHelpers.Settle();
+            Assert.That(model.VideoThumbnailCount.Value, Is.EqualTo(smallCount));
+
+            // A subsequent visible-range request with stale Small indices must trigger a full Large rebuild.
+            model.OnVisibleRangeChanged(smallCount - 3, smallCount - 1);
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+                model.VideoThumbnailCount.Value < smallCount
+                && videoSource.YieldedAtHeight(64, model.VideoThumbnailCount.Value - 1));
+            HeadlessTestHelpers.Render(3);
+            int largeCount = model.VideoThumbnailCount.Value;
+            Assert.Multiple(() =>
+            {
+                Assert.That(largeCount, Is.LessThan(smallCount));
+                Assert.That(videoSource.LastRequestedHeight, Is.EqualTo(64));
+                Assert.That(videoSource.LastRequestedStart, Is.Zero);
+                Assert.That(videoSource.LastRequestedEnd, Is.EqualTo(-1));
+                Assert.That(strip.GetMissingIndices(0, largeCount - 1), Is.Empty);
+            });
+        }
+        finally
+        {
+            config.TimelineLayerSize.Value = previous;
+            config.ShowTimelineThumbnailsByDefault.Value = showByDefault;
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_visible_range_only_requests_the_missing_thumbnail_slots()
+    {
+        await TestReset.ResetShellAsync();
+        EditorConfig config = TestShell.Configuration.EditorConfig;
+        bool showByDefault = config.ShowTimelineThumbnailsByDefault.Value;
+        try
+        {
+            config.ShowTimelineThumbnailsByDefault.Value = true;
+            var scene = new Scene { Duration = { Value = MediaTime.FromSeconds(8) } };
+            var element = new Element { Length = { Value = MediaTime.FromSeconds(8) } };
+            var source = new CountingThumbnailSource(ThumbnailsKind.Video, scaledSlots: true);
+            element.Objects.Add(source);
+            scene.Children.Add(element);
+            using var host = new ViewportHost(scene);
+            var model = host.Model.GetViewModelFor(element)!;
+            var strip = host.Panel.GetVisualDescendants().OfType<ThumbnailStripControl>().Single();
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+                model.VideoThumbnailCount.Value >= 5
+                && strip.GetMissingIndices(0, model.VideoThumbnailCount.Value - 1).Count == 0);
+
+            strip.ClearThumbnails();
+            for (int i = 0; i < model.VideoThumbnailCount.Value; i++)
+            {
+                if (i != 1 && i != 3)
+                    strip.SetThumbnails([(i, null)]);
+            }
+            int refresh = source.RequestedVideoRanges.Count;
+            model.OnVisibleRangeChanged(0, 4);
+            await HeadlessTestHelpers.WaitUntilAsync(() => strip.GetMissingIndices(0, 4).Count == 0);
+
+            Assert.That(source.RequestedVideoRanges.Skip(refresh), Is.EqualTo(new[] { (1, 1), (3, 3) }));
+        }
+        finally
+        {
+            config.ShowTimelineThumbnailsByDefault.Value = showByDefault;
+        }
+    }
+
+    [SuppressResourceClassGeneration]
+    private sealed class CountingThumbnailSource(ThumbnailsKind kind = ThumbnailsKind.Audio, bool scaledSlots = false) : EngineObject, IThumbnailsProvider
+    {
+        private readonly HashSet<(int Height, int Index)> _yielded = [];
+        public int Requests { get; private set; }
+        public int LastRequestedHeight { get; private set; }
+        public int LastRequestedStart { get; private set; }
+        public int LastRequestedEnd { get; private set; }
+        public List<(int Start, int End)> RequestedVideoRanges { get; } = [];
+        public bool FailNextVideoStrip { get; set; }
+        public (int Height, TaskCompletionSource Gate)? PauseAfterFirstTileAtHeight { get; set; }
+        public int PausedAtHeight { get; private set; }
+        public ThumbnailsKind ThumbnailsKind => kind;
+        public bool HoldRequests { get; set; }
+        public CancellationToken LastRequestCancellation { get; private set; }
+        public event EventHandler? ThumbnailsInvalidated;
+        public void Invalidate() => ThumbnailsInvalidated?.Invoke(this, EventArgs.Empty);
+        public bool YieldedAtHeight(int height, int index) => _yielded.Contains((height, index));
+
+        private Task BeginRequest(CancellationToken cancellationToken)
+        {
+            Requests++;
+            LastRequestCancellation = cancellationToken;
+            return HoldRequests ? Task.Delay(Timeout.Infinite, cancellationToken) : Task.CompletedTask;
+        }
+
+        public async IAsyncEnumerable<WaveformChunk> GetWaveformChunksAsync(Beutl.Media.Decoding.DecoderRegistry decoders,
+            int chunkCount, int samplesPerChunk, IThumbnailCacheService? cacheService,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            await BeginRequest(cancellationToken);
+            for (int i = 0; i < chunkCount; i++)
+            {
+                double t = chunkCount > 1 ? (double)i / (chunkCount - 1) : 0;
+                double envelope = 0.25 + 0.65 * Math.Abs(Math.Sin(t * Math.PI * 5.0));
+                float amp = (float)(envelope * (0.4 + 0.6 * Math.Abs(Math.Sin(i * 0.45))));
+                yield return new WaveformChunk(i, -amp, amp);
+            }
+        }
+
+        public async IAsyncEnumerable<(int Index, int Count, Beutl.Media.Bitmap Thumbnail)> GetThumbnailStripAsync(
+            Beutl.Media.FontManager fonts, Beutl.Media.Decoding.DecoderRegistry decoders,
+            int maxWidth, int maxHeight, IThumbnailCacheService? cacheService = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default,
+            int startIndex = 0, int endIndex = -1)
+        {
+            LastRequestedHeight = maxHeight;
+            LastRequestedStart = startIndex;
+            LastRequestedEnd = endIndex;
+            RequestedVideoRanges.Add((startIndex, endIndex));
+            await BeginRequest(cancellationToken);
+            if (FailNextVideoStrip)
+            {
+                FailNextVideoStrip = false;
+                throw new InvalidOperationException("Simulated thumbnail decode failure.");
+            }
+            if (scaledSlots)
+            {
+                int count = Beutl.Graphics.SourceVideo.GetVideoThumbnailCount(new Beutl.Media.PixelSize(160, 90), maxWidth, maxHeight);
+                int effectiveStart = Math.Max(0, startIndex);
+                int effectiveEnd = endIndex < 0 ? count - 1 : Math.Min(endIndex, count - 1);
+                int tileWidth = Math.Max(4, (int)Math.Round(maxHeight * 16.0 / 9.0));
+                int tileHeight = Math.Max(4, maxHeight);
+                await Task.Yield();
+                for (int i = effectiveStart; i <= effectiveEnd; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (i == effectiveStart + 1 && PauseAfterFirstTileAtHeight is { } pause && pause.Height == maxHeight)
+                    {
+                        PauseAfterFirstTileAtHeight = null;
+                        PausedAtHeight = maxHeight;
+                        await pause.Gate.Task.WaitAsync(cancellationToken);
+                    }
+
+                    _yielded.Add((maxHeight, i));
+                    yield return (i, count, CreateFrameTile(tileWidth, tileHeight, i, count));
+                }
+                yield break;
+            }
+
+            var bitmap = new Beutl.Media.Bitmap(4, 4);
+            bitmap.GetPixelSpan<Beutl.Media.Pixel.Bgra8888>().Fill(new Beutl.Media.Pixel.Bgra8888(180, 100, 40, 255));
+            yield return (0, 1, bitmap);
+        }
+
+        private static Beutl.Media.Bitmap CreateFrameTile(int width, int height, int index, int count)
+        {
+            var bitmap = new Beutl.Media.Bitmap(width, height);
+            Span<Beutl.Media.Pixel.Bgra8888> pixels = bitmap.GetPixelSpan<Beutl.Media.Pixel.Bgra8888>();
+            double progress = count > 1 ? (double)index / (count - 1) : 0;
+            double sunX = width * (0.2 + 0.6 * progress);
+            double sunY = height * (0.3 + 0.15 * Math.Sin(progress * Math.PI));
+            double sunRadius = Math.Max(2.5, height * 0.18);
+
+            for (int y = 0; y < height; y++)
+            {
+                double ny = (double)y / height;
+                for (int x = 0; x < width; x++)
+                {
+                    byte r, g, b;
+                    if (x == 0)
+                    {
+                        r = 20; g = 24; b = 30;
+                    }
+                    else
+                    {
+                        double ridge = 0.62 + 0.14 * Math.Sin((x / (double)width + progress) * Math.PI * 2.0);
+                        double dx = x - sunX;
+                        double dy = y - sunY;
+                        if (dx * dx + dy * dy <= sunRadius * sunRadius)
+                        {
+                            r = 250; g = 210; b = 95;
+                        }
+                        else if (ny >= ridge)
+                        {
+                            r = (byte)(36 + 24 * progress);
+                            g = (byte)(78 - 18 * ny);
+                            b = (byte)(58 + 20 * (1 - ny));
+                        }
+                        else
+                        {
+                            r = (byte)(40 + 135 * progress * (1 - ny * 0.5));
+                            g = (byte)(85 + 75 * (1 - ny));
+                            b = (byte)(155 - 45 * progress + 40 * (1 - ny));
+                        }
+                    }
+
+                    pixels[y * width + x] = new Beutl.Media.Pixel.Bgra8888(b, g, r, 255);
+                }
+            }
+
+            return bitmap;
+        }
+    }
+
+    private static Element Clip(int row, double seconds) => new()
+    {
+        ZIndex = { Value = row },
+        Start = { Value = MediaTime.FromSeconds(seconds) },
+        Length = { Value = MediaTime.FromSeconds(1.5) },
+        Name = { Value = $"Clip {row} / {seconds}" }
+    };
+
+    // Real timeline services and controls, without writing 20,000 element files or starting a player.
+    private sealed class ViewportHost : IDisposable
+    {
+        private readonly TimelineOptionsProviderImpl _options;
+        private readonly EditorClockImpl _clock;
+        private readonly Beutl.Editor.HistoryManager _history = new(new Beutl.Editor.OperationSequenceGenerator());
+
+        public ViewportHost(Scene scene, float scale = 1)
+        {
+            _options = new TimelineOptionsProviderImpl(scene);
+            _options.Options.Value = _options.Options.Value with { Scale = scale };
+            _clock = new EditorClockImpl(scene);
+            Selection = new EditorSelectionImpl();
+            var buffer = new Mock<IBufferStatus>();
+            buffer.SetupGet(x => x.Start).Returns(new ReactivePropertySlim<double>());
+            buffer.SetupGet(x => x.End).Returns(new ReactivePropertySlim<double>());
+            buffer.SetupGet(x => x.CacheBlocks).Returns(new ReactivePropertySlim<CacheBlock[]>([]));
+            var context = TestShell.CreateEditorContextMock();
+            context.Setup(x => x.GetService(typeof(Beutl.Configuration.GlobalConfiguration))).Returns(TestShell.Configuration);
+            context.Setup(x => x.GetService(typeof(Beutl.Media.FontManager))).Returns(TestShell.FontManager);
+            context.Setup(x => x.GetService(typeof(Beutl.Media.Decoding.DecoderRegistry))).Returns(TestShell.Decoders);
+            context.Setup(x => x.GetService(typeof(Beutl.Services.INotificationService))).Returns(TestShell.Notifications);
+            context.Setup(x => x.GetService(typeof(ITimelineOptionsProvider))).Returns(_options);
+            context.Setup(x => x.GetService(typeof(IEditorClock))).Returns(_clock);
+            context.Setup(x => x.GetService(typeof(IEditorSelection))).Returns(Selection);
+            context.Setup(x => x.GetService(typeof(IBufferStatus))).Returns(buffer.Object);
+            context.Setup(x => x.GetService(typeof(Beutl.Services.LibraryService))).Returns(TestShell.Library);
+            context.Setup(x => x.GetService(typeof(Beutl.Editor.Services.ObjectTemplateService))).Returns(TestShell.Templates);
+            context.Setup(x => x.GetService(typeof(IElementGroupService))).Returns(
+                new ElementGroupService(_history, TestShell.Configuration.EditorConfig));
+            context.Setup(x => x.GetService(typeof(Beutl.Editor.Components.FileBrowserTab.Services.FileThumbnailService))).Returns(TestShell.Thumbnails);
+            Model = new TimelineTabViewModel(context.Object);
+            View = new TimelineTabView { DataContext = Model };
+            Window = new Window { Content = View, Width = 960, Height = 420 };
+            Window.Show();
+            HeadlessTestHelpers.Render(3);
+            Panel = View.FindControl<Panel>("TimelinePanel")!;
+            ScrollViewer = View.FindControl<ScrollViewer>("ContentScroll")!;
+        }
+
+        public TimelineTabViewModel Model { get; }
+        public EditorSelectionImpl Selection { get; }
+        public TimelineTabView View { get; }
+        public Window Window { get; }
+        public Panel Panel { get; }
+        public ScrollViewer ScrollViewer { get; }
+        public ElementView[] Views => Panel.Children.OfType<ElementView>().ToArray();
+
+        public void Scroll(double x, double y)
+        {
+            Model.Options.Value = Model.Options.Value with { Offset = new Vector2((float)x, (float)y) };
+            HeadlessTestHelpers.Render(3);
+        }
+
+        public void Dispose()
+        {
+            int count = Model.Scene.Children.Count;
+            var timer = Stopwatch.StartNew();
+            View.DataContext = null;
+            Window.Close();
+            double viewMs = timer.Elapsed.TotalMilliseconds;
+            timer.Restart();
+            Model.Dispose();
+            double modelMs = timer.Elapsed.TotalMilliseconds;
+            Selection.Dispose();
+            _clock.Dispose();
+            _options.Dispose();
+            _history.Dispose();
+            if (count >= 20_000)
+                TestContext.Out.WriteLine($"Close: view {viewMs:F1} ms, model {modelMs:F1} ms.");
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task OffscreenSelectedClipsReleaseControlsAndRestoreDeselectionOnScrollBack()
+    {
+        using var host = await TimelineTestHost.CreateAsync("deselect-offscreen", MediaTime.FromSeconds(120),
+            [new(MediaTime.Zero, MediaTime.FromSeconds(2), 0, new ElementSource.EngineObject(() => new Beutl.Graphics.Shapes.RectShape()))]);
+        ElementViewModel clip = host.Model.AllElements().Single();
+        host.Model.SelectElement(clip);
+        HeadlessTestHelpers.Render();
+        Assert.That(FindView(host, clip), Is.Not.Null);
+        host.Content.Offset = new Vector(MediaTime.FromSeconds(40).TimeToPixel(1), 0);
+        HeadlessTestHelpers.Render();
+        await HeadlessTestHelpers.WaitUntilAsync(() => FindView(host, clip) == null);
+        Assert.That(clip.IsSelected.Value, Is.True, "Recycling preserves the selection in the model.");
+        Assert.That(clip.GetMissingThumbnailIndices, Is.Null);
+        host.Model.ClearSelected();
+        HeadlessTestHelpers.Render();
+        Assert.That(FindView(host, clip), Is.Null);
+        Assert.That(clip.IsSelected.Value, Is.False);
+        Assert.That(clip.GetMissingThumbnailIndices, Is.Null);
+
+        host.Content.Offset = Vector.Zero;
+        await HeadlessTestHelpers.WaitUntilAsync(() => FindView(host, clip) != null);
+        Assert.That(clip.IsSelected.Value, Is.False);
+        Assert.That(clip.GetMissingThumbnailIndices, Is.Not.Null);
+    }
+
+    [AvaloniaTest]
+    public async Task DistantEditFlashesAfterScrollingRealizesItsControl()
+    {
+        using var host = await TimelineTestHost.CreateAsync("highlight-offscreen", MediaTime.FromSeconds(120),
+            [new(MediaTime.FromSeconds(60), MediaTime.FromSeconds(2), 0, new ElementSource.EngineObject(() => new Beutl.Graphics.Shapes.RectShape()))]);
+        ElementViewModel clip = host.Model.AllElements().Single();
+        host.Model.ClearSelected();
+        HeadlessTestHelpers.Render();
+        Assert.That(FindView(host, clip), Is.Null);
+        host.Model.ScrollTo.Execute((clip.Model.Range, 0));
+        host.Model.HighlightElement.Execute(clip.Model);
+        await HeadlessTestHelpers.WaitUntilAsync(() => FindView(host, clip) is { } view
+            && AdornerLayer.GetAdornerLayer(view.border)?.Children.Any(c => AdornerLayer.GetAdornedElement(c) == view.border) == true);
+        Assert.That(host.Content.Offset.X, Is.EqualTo(MediaTime.FromSeconds(60).TimeToPixel(1) - 40).Within(0.1));
+        await Task.Delay(250);
+        HeadlessTestHelpers.Render();
+        HeadlessCapture.SaveIfRequested(host.View, nameof(TimelineVirtualizationTests), "distant-edit-highlight");
+    }
+
+    private static ElementView? FindView(TimelineTestHost host, ElementViewModel model)
+        => host.View.GetVisualDescendants().OfType<ElementView>().SingleOrDefault(view => view.DataContext == model);
+}

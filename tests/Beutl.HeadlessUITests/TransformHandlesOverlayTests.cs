@@ -282,3 +282,288 @@ public class TransformHandlesOverlayTests
             window.MouseMove(ToWindow(view, window, to), RawInputModifiers.LeftMouseButton);
             window.MouseUp(ToWindow(view, window, to), MouseButton.Left);
             await RenderPreview(editor);
+
+            AvaPoint[] after = Corners(overlay);
+            Assert.Multiple(() =>
+            {
+                Assert.That(drawable.Transform.Value, Is.TypeOf<TransformGroup>());
+                Assert.That(((TransformGroup)drawable.Transform.Value!).Children, Has.Member(lone));
+                Assert.That(lone.HierarchicalParent, Is.SameAs(drawable.Transform.Value));
+                Assert.That(after[2].X, Is.EqualTo(to.X).Within(0.5), "grabbed corner X");
+                Assert.That(after[2].Y, Is.EqualTo(to.Y).Within(0.5), "grabbed corner Y");
+                Assert.That(after[0].X, Is.EqualTo(before[0].X).Within(0.5), "opposite corner X");
+                Assert.That(after[0].Y, Is.EqualTo(before[0].Y).Within(0.5), "opposite corner Y");
+            });
+
+            editor.HistoryManager.Undo();
+            Assert.Multiple(() =>
+            {
+                Assert.That(drawable.Transform.Value, Is.SameAs(lone));
+                Assert.That(lone.HierarchicalParent, Is.SameAs(drawable));
+            });
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Dragging_the_body_of_a_scaled_and_turned_drawable_moves_it_with_the_pointer()
+    {
+        TestGpu.RequireAnyDevice();
+        (EditViewModel editor, PlayerView view, Window window, _) = await OpenPreview(Content.ScaledAndTurned);
+        try
+        {
+            TransformHandlesOverlay overlay = view.transformHandlesOverlay;
+            AvaPoint[] before = Corners(overlay);
+            AvaPoint from = Midpoint(overlay.PivotImage, before[0]);
+            AvaPoint to = from + new Avalonia.Vector(30, 20);
+            Assert.That(overlay.HitTest(from), Is.EqualTo(TransformHandlesOverlay.HandleKind.None));
+
+            window.MouseDown(ToWindow(view, window, from), MouseButton.Left);
+            window.MouseMove(ToWindow(view, window, to), RawInputModifiers.LeftMouseButton);
+            window.MouseUp(ToWindow(view, window, to), MouseButton.Left);
+            await RenderPreview(editor);
+
+            AvaPoint[] after = Corners(overlay);
+            Assert.Multiple(() =>
+            {
+                Assert.That(after[0].X - before[0].X, Is.EqualTo(30).Within(0.5), "moved X");
+                Assert.That(after[0].Y - before[0].Y, Is.EqualTo(20).Within(0.5), "moved Y");
+            });
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    // Halfway through a zoom transition the incoming clip is drawn at 1.5 times its size, and its box with it.
+    // Dragging its pivot or its body moves it with the pointer rather than 1.5 times as far, even when the press
+    // is what selects it.
+    [AvaloniaTest]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    [TestCase(true, false)]
+    public async Task Dragging_inside_a_zoom_transition_moves_the_drawable_with_the_pointer(bool body, bool selected)
+    {
+        TestGpu.RequireAnyDevice();
+        (EditViewModel editor, PlayerView view, Window window, _) = await OpenPreview(Content.ShadowedEllipse);
+        try
+        {
+            Element outgoing = editor.Scene.Children.Single();
+            outgoing.Length.Value = MediaTime.FromSeconds(1);
+            var incomingDrawable = new RectShape();
+            incomingDrawable.Width.Value = 160;
+            incomingDrawable.Height.Value = 100;
+            await editor.GetRequiredService<IElementAdder>().AddAsync([new ElementDescription(
+                MediaTime.FromSeconds(1), MediaTime.FromSeconds(2), 0,
+                new ElementSource.EngineObject(() => incomingDrawable))], CancellationToken.None);
+            Element incoming = editor.Scene.Children.Single(e => e != outgoing);
+            Assert.That(incoming.ZIndex.Value, Is.EqualTo(outgoing.ZIndex.Value), "The transition joins two clips on one layer.");
+            incoming.EnterTransition.Value = new ZoomTransition { Duration = { Value = MediaTime.FromSeconds(1) } };
+            editor.GetRequiredService<IEditorClock>().Seek(MediaTime.FromSeconds(1.5));
+            editor.GetRequiredService<IEditorSelection>().Select(incoming);
+            await RenderPreview(editor);
+
+            TransformHandlesOverlay overlay = view.transformHandlesOverlay;
+            Assert.That(overlay.Drawable, Is.SameAs(incomingDrawable));
+            AvaPoint[] before = Corners(overlay);
+            AvaPoint from = body ? Midpoint(overlay.PivotImage, before[0]) : overlay.PivotImage;
+            AvaPoint to = from + new Avalonia.Vector(30, 20);
+            Assert.That(overlay.HitTest(from), Is.EqualTo(body
+                ? TransformHandlesOverlay.HandleKind.None
+                : TransformHandlesOverlay.HandleKind.Center));
+            if (!selected)
+            {
+                editor.GetRequiredService<IEditorSelection>().Select(null);
+                await RenderPreview(editor);
+                Assert.That(overlay.Drawable, Is.Null);
+            }
+
+            window.MouseDown(ToWindow(view, window, from), MouseButton.Left);
+            window.MouseMove(ToWindow(view, window, to), RawInputModifiers.LeftMouseButton);
+            window.MouseUp(ToWindow(view, window, to), MouseButton.Left);
+            await RenderPreview(editor);
+
+            AvaPoint[] after = Corners(overlay);
+            Assert.Multiple(() =>
+            {
+                Assert.That(overlay.Drawable, Is.SameAs(incomingDrawable));
+                Assert.That(after[0].X - before[0].X, Is.EqualTo(30).Within(0.5), "moved X");
+                Assert.That(after[0].Y - before[0].Y, Is.EqualTo(20).Within(0.5), "moved Y");
+            });
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    // A view detached and attached again, such as one moved to another dock, keeps the box on the drawable when
+    // the preview image changes size afterwards.
+    [AvaloniaTest]
+    public async Task Transform_box_stays_on_the_drawable_after_the_view_is_attached_again()
+    {
+        TestGpu.RequireAnyDevice();
+        (EditViewModel editor, PlayerView view, Window window, Drawable drawable) = await OpenPreview(Content.ShadowedEllipse);
+        try
+        {
+            window.Content = null;
+            HeadlessTestHelpers.Render();
+            window.Content = view;
+            HeadlessTestHelpers.Render();
+            window.Width = 800;
+            window.Height = 600;
+            HeadlessTestHelpers.Render();
+            await RenderPreview(editor);
+
+            TransformHandlesOverlay overlay = view.transformHandlesOverlay;
+            BtlRect boundary = await GetBoundary(editor, drawable);
+            AvaPoint expected = view.image.TranslatePoint(
+                new AvaPoint(boundary.Left * overlay.FrameScale, boundary.Top * overlay.FrameScale), window)!.Value;
+            AvaPoint drawn = overlay.TranslatePoint(Corners(overlay)[0], window)!.Value;
+            // Layout rounding can put the overlay a pixel away from the image it is sized to. A view that stopped
+            // following the image is off by half the change in the image's size instead, 117 by 88 px here.
+            Assert.Multiple(() =>
+            {
+                Assert.That(drawn.X, Is.EqualTo(expected.X).Within(1.5), "box left in the window");
+                Assert.That(drawn.Y, Is.EqualTo(expected.Y).Within(1.5), "box top in the window");
+            });
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    private static Drawable Create(Content content)
+    {
+        switch (content)
+        {
+            case Content.ShadowedEllipse:
+                var ellipse = new EllipseShape();
+                ellipse.Width.Value = 120;
+                ellipse.Height.Value = 120;
+                var shadow = new DropShadow();
+                shadow.Position.Value = new BtlPoint(40, 30);
+                shadow.Sigma.Value = new BtlSize(6, 6);
+                shadow.Color.Value = Colors.Magenta;
+                ((FilterEffectGroup)ellipse.FilterEffect.Value!).Children.Add(shadow);
+                return ellipse;
+
+            case Content.TurnedBlurredRect:
+                var rect = new RectShape();
+                rect.Width.Value = 100;
+                rect.Height.Value = 80;
+                var blur = new Blur();
+                blur.Sigma.Value = new BtlSize(8, 8);
+                ((FilterEffectGroup)rect.FilterEffect.Value!).Children.Add(blur);
+                var transform = (TransformGroup)rect.Transform.Value!;
+                transform.Children.Add(new TranslateTransform(-60, 40));
+                transform.Children.Add(new RotationTransform(-30));
+                return rect;
+
+            case Content.ScaledAfterTranslate:
+                var scaled = new RectShape();
+                scaled.Width.Value = 160;
+                scaled.Height.Value = 100;
+                var layout = (TransformGroup)scaled.Transform.Value!;
+                layout.Children.Add(new ScaleTransform(100, 100, 106));
+                layout.Children.Add(new TranslateTransform(0, -60));
+                return scaled;
+
+            case Content.FillsTheFrame:
+                var filling = new RectShape();
+                filling.Width.Value = 160;
+                filling.Height.Value = 100;
+                var targetTransform = new TransformEffect();
+                targetTransform.Transform.Value = new RotationTransform(10);
+                ((FilterEffectGroup)filling.FilterEffect.Value!).Children.Add(targetTransform);
+                ((TransformGroup)filling.Transform.Value!).Children.Add(new TranslateTransform(60, 40));
+                return filling;
+
+            case Content.ScaledAndTurned:
+                var big = new RectShape();
+                big.Width.Value = 120;
+                big.Height.Value = 80;
+                var canonical = (TransformGroup)big.Transform.Value!;
+                canonical.Children.Add(new TranslateTransform());
+                canonical.Children.Add(new RotationTransform(30));
+                canonical.Children.Add(new ScaleTransform(200, 200));
+                return big;
+
+            case Content.Thin:
+                var thin = new RectShape();
+                thin.Width.Value = 300;
+                thin.Height.Value = 2;
+                return thin;
+
+            case Content.LoneTranslate:
+                var moved = new RectShape();
+                moved.Width.Value = 200;
+                moved.Height.Value = 100;
+                moved.Transform.Value = new TranslateTransform(0, 130);
+                return moved;
+
+            default:
+                var text = new TextBlock();
+                text.Text.Value = "Beutl";
+                return text;
+        }
+    }
+
+    private static async Task<(EditViewModel Editor, PlayerView View, Window Window, Drawable Drawable)> OpenPreview(
+        Content content)
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("transform-handles");
+
+        Drawable drawable = Create(content);
+        await editor.GetRequiredService<IElementAdder>().AddAsync([new ElementDescription(
+            MediaTime.Zero, MediaTime.FromSeconds(4), 0, new ElementSource.EngineObject(() => drawable))],
+            CancellationToken.None);
+        editor.GetRequiredService<IEditorSelection>().Select(editor.Scene.Children.Single());
+
+        var view = new PlayerView { DataContext = editor.Player };
+        var window = new Window { Content = view, Width = 1000, Height = 800 };
+        window.Show();
+        HeadlessTestHelpers.Render();
+        editor.Player.IsMoveMode.Value = true;
+        await RenderPreview(editor);
+        Assert.That(view.image.Bounds.Width, Is.GreaterThan(0));
+        return (editor, view, window, drawable);
+    }
+
+    // Waits for a fresh preview frame, then for the overlay update the frame queues on the UI thread.
+    private static async Task RenderPreview(EditViewModel editor)
+    {
+        var rendered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using IDisposable subscription = editor.Player.AfterRendered
+            .Take(1)
+            .Subscribe(_ => rendered.TrySetResult());
+        editor.Player.QueuePreviewRender();
+        await rendered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        HeadlessTestHelpers.Render();
+    }
+
+    private static Task<BtlRect> GetBoundary(EditViewModel editor, Drawable drawable)
+        => RenderThread.Dispatcher.InvokeAsync(() => editor.Renderer.Value.GetBoundary(drawable)
+            ?? throw new AssertionException("The drawable is not in the rendered frame."));
+
+    // The box's corners in the preview image's coordinates, in the order the overlay draws them.
+    private static AvaPoint[] Corners(TransformHandlesOverlay overlay)
+    {
+        BtlRect bounds = overlay.LocalBounds;
+        return [.. new[] { bounds.TopLeft, bounds.TopRight, bounds.BottomRight, bounds.BottomLeft }.Select(local =>
+        {
+            BtlPoint p = overlay.UserMatrix.Transform(local);
+            return new AvaPoint(p.X * overlay.FrameScale, p.Y * overlay.FrameScale);
+        })];
+    }
+
+    private static AvaPoint Midpoint(AvaPoint a, AvaPoint b) => new((a.X + b.X) / 2, (a.Y + b.Y) / 2);
+
+    private static AvaPoint ToWindow(PlayerView view, Window window, AvaPoint imagePoint)
+        => view.image.TranslatePoint(imagePoint, window)!.Value;
+}

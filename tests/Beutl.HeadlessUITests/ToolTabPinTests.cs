@@ -351,3 +351,357 @@ public class ToolTabPinTests
         Element element = await AddElement(editor, 0, () => new RectShape());
         SelectionOf(editor).Select(element);
         var window = new Window { Content = new EditView { DataContext = editor }, Width = 1200, Height = 700 };
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render(3);
+            editor.CloseToolTab(editor.FindToolTab<ElementPropertyTabViewModel>()!);
+            HeadlessTestHelpers.Render(3);
+            Assert.That(editor.FindToolTab<ElementPropertyTabViewModel>(), Is.Null);
+
+            ElementView view = window.GetVisualDescendants().OfType<ElementView>()
+                .Single(v => ((ElementViewModel)v.DataContext!).Model == element);
+            Point center = view.border.TranslatePoint(
+                new Point(view.border.Bounds.Width / 2, view.border.Bounds.Height / 2), window)!.Value;
+            window.MouseDown(center, MouseButton.Left);
+            window.MouseUp(center, MouseButton.Left);
+            HeadlessTestHelpers.Settle();
+
+            Assert.That(editor.FindToolTab<ElementPropertyTabViewModel>()?.Element.Value, Is.SameAs(element),
+                "the selection did not change, but the click still reopens the tab");
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Changing_the_layout_shows_the_selection_in_the_new_property_tab()
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("property-tab-layout-change");
+        Element element = await AddElement(editor, 0, () => new RectShape());
+        SelectionOf(editor).Select(element);
+
+        editor.DockHost.ResetLayout();
+        Assert.That(editor.FindToolTab<ElementPropertyTabViewModel>()?.Element.Value, Is.SameAs(element),
+            "after resetting the layout");
+
+        IToolDock right = editor.DockHost.Factory.GetAnchoredDock(DockAnchor.Right)!;
+        editor.DockHost.Factory.SetActiveDockable(right.VisibleDockables!
+            .First(d => d is not BeutlToolDockable { ToolContext: ElementPropertyTabViewModel }));
+        Assert.That(editor.DockHost.ApplyLayout(editor.DockHost.CaptureLayout()), Is.True);
+        IToolDock restoredRight = editor.DockHost.Factory.GetAnchoredDock(DockAnchor.Right)!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(editor.FindToolTab<ElementPropertyTabViewModel>()?.Element.Value, Is.SameAs(element),
+                "after applying a saved layout");
+            Assert.That((restoredRight.ActiveDockable as BeutlToolDockable)?.ToolContext,
+                Is.Not.InstanceOf<ElementPropertyTabViewModel>(), "the layout keeps the tab it put in front");
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task A_property_tab_a_layout_lacks_opens_behind_the_tab_it_put_in_front()
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("property-tab-layout-new-tab");
+        Element element = await AddElement(editor, 0, () => new RectShape());
+        SelectionOf(editor).Select(element);
+        editor.CloseToolTab(editor.FindToolTab<ElementPropertyTabViewModel>()!);
+        Assert.That(editor.FindToolTab<ElementPropertyTabViewModel>(), Is.Null);
+
+        Assert.That(editor.DockHost.ApplyLayout(editor.DockHost.CaptureLayout()), Is.True);
+
+        IToolDock right = editor.DockHost.Factory.GetAnchoredDock(DockAnchor.Right)!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(editor.FindToolTab<ElementPropertyTabViewModel>()?.Element.Value, Is.SameAs(element));
+            Assert.That((right.ActiveDockable as BeutlToolDockable)?.ToolContext,
+                Is.Not.InstanceOf<ElementPropertyTabViewModel>(), "the added tab stays behind the tab the layout put in front");
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Pinned_transition_tabs_name_their_edge()
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("pin-transition-edge");
+        Element element = await AddElement(editor, 0, () => new RectShape());
+        using var start = new TransitionTabViewModel(editor);
+        using var end = new TransitionTabViewModel(editor);
+        start.Show(element, ElementEdge.Start);
+        end.Show(element, ElementEdge.End);
+
+        start.IsPinned.Value = true;
+        end.IsPinned.Value = true;
+
+        string label = ToolTabHeaderHelper.ElementLabel(element.Name.Value, element);
+        Assert.Multiple(() =>
+        {
+            Assert.That(start.Header.Value, Is.EqualTo(ToolTabHeaderHelper.Compose(Strings.EnterTransition, label)));
+            Assert.That(end.Header.Value, Is.EqualTo(ToolTabHeaderHelper.Compose(Strings.ExitTransition, label)));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task A_pinned_object_property_tab_takes_its_editors_services_from_itself()
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("pin-object-property-services");
+        Element element = await AddElement(editor, 0, () => new RectShape());
+        using var tab = new ObjectPropertyTabViewModel(editor);
+        tab.NavigateCore(element.Objects[0], false, new DisposedSourceEditor());
+        var property = (IServiceProvider)tab.ChildContext.Value!.Properties.First(p => p is IServiceProvider);
+        Assert.That(property.GetService(typeof(Element)), Is.Null);
+
+        tab.IsPinned.Value = true;
+
+        Assert.That(property.GetService(typeof(Element)), Is.SameAs(element),
+            "a pinned tab outlives the editor that opened its object");
+    }
+
+    [AvaloniaTest]
+    public async Task Removing_the_pinned_graph_empties_and_unpins_the_node_graph_tab()
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("pin-node-graph-removed");
+        var graph = new GraphModel();
+        Element element = await AddElement(editor, 0, () => new NodeGraphDrawable { Model = { Value = graph } });
+        using var tab = new NodeGraphTabViewModel(editor);
+        tab.Model.Value = graph;
+        tab.IsPinned.Value = true;
+
+        editor.Scene.RemoveChild(element);
+        HeadlessTestHelpers.Settle();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(tab.Model.Value, Is.Null);
+            Assert.That(tab.IsPinned.Value, Is.False);
+        });
+    }
+
+    // Stands in for the property editor that opened an object, after it was disposed: it answers nothing.
+    private sealed class DisposedSourceEditor : IServiceProvider
+    {
+        public object? GetService(Type serviceType) => serviceType == typeof(Beutl.Services.INotificationService) ? TestShell.Notifications : serviceType == typeof(Beutl.Media.FontManager) ? TestShell.FontManager : serviceType == typeof(Beutl.Media.Decoding.DecoderRegistry) ? TestShell.Decoders : serviceType == typeof(Beutl.Configuration.GlobalConfiguration) ? TestShell.Configuration : null;
+    }
+
+    [AvaloniaTest]
+    public async Task Pinned_path_editor_keeps_its_figure_when_the_property_tab_moves_on()
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("pin-path-editor");
+        var figure = new PathFigure();
+        figure.Segments.Add(new LineSegment(80, 100));
+        figure.Segments.Add(new LineSegment(180, 100));
+        Element shaped = await AddElement(editor, 0,
+            () => new GeometryShape { Data = { Value = new PathGeometry { Figures = { figure } } } });
+        Element other = await AddElement(editor, 1, () => new RectShape());
+        IEditorSelection selection = SelectionOf(editor);
+        ElementPropertyTabViewModel properties = editor.FindToolTab<ElementPropertyTabViewModel>()!;
+        selection.Select(shaped);
+        GeometryEditorViewModel geometry = properties.Items
+            .SelectMany(item => item.Properties)
+            .OfType<GeometryEditorViewModel>()
+            .Single();
+        geometry.ExpandForEditing();
+        IPathFigureEditorContext lent = geometry.FindPathFigureContext(figure)!;
+        var tab = new PathEditorTabViewModel(editor);
+        Assert.That(editor.OpenToolTab(tab), Is.True);
+        tab.StartOrFinishEdit(lent);
+
+        tab.IsPinned.Value = true;
+        Assert.Multiple(() =>
+        {
+            Assert.That(tab.FigureContext.Value, Is.Not.SameAs(lent), "pinning swaps in editors the tab owns");
+            Assert.That(tab.PathFigure.Value, Is.SameAs(figure));
+            Assert.That(tab.Element.Value, Is.SameAs(shaped));
+            Assert.That(tab.Header.Value, Is.EqualTo(PinnedHeader(Strings.PathEditor, shaped)));
+        });
+
+        selection.Select(other);
+        HeadlessTestHelpers.Settle();
+        Assert.Multiple(() =>
+        {
+            Assert.That(properties.Element.Value, Is.SameAs(other));
+            Assert.That(tab.IsPinned.Value, Is.True);
+            Assert.That(tab.PathFigure.Value, Is.SameAs(figure), "the figure outlives the editors the property tab lent");
+            Assert.That(PathEditorTabViewModel.FindReusable(editor, figure), Is.SameAs(tab));
+            Assert.That(PathEditorTabViewModel.FindReusable(editor, new PathFigure()), Is.Null);
+        });
+
+        tab.FinishEdit();
+        Assert.Multiple(() =>
+        {
+            Assert.That(tab.FigureContext.Value, Is.Null);
+            Assert.That(tab.IsPinned.Value, Is.False, "an empty tab is never left pinned");
+        });
+        editor.CloseToolTab(tab);
+    }
+
+    [AvaloniaTest]
+    public async Task Pinned_path_editor_comes_back_pinned_from_the_layout()
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("pin-path-editor-layout");
+        var figure = new PathFigure();
+        figure.Segments.Add(new LineSegment(80, 100));
+        Element shaped = await AddElement(editor, 0,
+            () => new GeometryShape { Data = { Value = new PathGeometry { Figures = { figure } } } });
+        SelectionOf(editor).Select(shaped);
+        GeometryEditorViewModel geometry = editor.FindToolTab<ElementPropertyTabViewModel>()!.Items
+            .SelectMany(item => item.Properties)
+            .OfType<GeometryEditorViewModel>()
+            .Single();
+        geometry.ExpandForEditing();
+        var json = new JsonObject();
+        using (var tab = new PathEditorTabViewModel(editor))
+        {
+            tab.StartOrFinishEdit(geometry.FindPathFigureContext(figure)!);
+            tab.IsPinned.Value = true;
+            tab.WriteToJson(json);
+        }
+
+        using var restored = new PathEditorTabViewModel(editor);
+        restored.ReadFromJson(json);
+        Assert.Multiple(() =>
+        {
+            Assert.That(restored.IsPinned.Value, Is.True);
+            Assert.That(restored.PathFigure.Value, Is.SameAs(figure));
+            Assert.That(restored.Element.Value, Is.SameAs(shaped));
+            Assert.That(restored.Header.Value, Is.EqualTo(PinnedHeader(Strings.PathEditor, shaped)));
+        });
+
+        var added = new LineSegment(180, 100);
+        restored.FigureContext.Value!.AddSegment(added);
+        Assert.That(figure.Segments, Has.Member(added), "the restored editors edit the figure");
+        Assert.That(editor.HistoryManager.Undo(), Is.True);
+        Assert.That(figure.Segments, Has.No.Member(added));
+
+        editor.Scene.RemoveChild(shaped);
+        HeadlessTestHelpers.Settle();
+        using var orphaned = new PathEditorTabViewModel(editor);
+        orphaned.ReadFromJson(json);
+        Assert.Multiple(() =>
+        {
+            Assert.That(orphaned.IsPinned.Value, Is.False, "a tab whose figure is gone comes back unpinned");
+            Assert.That(orphaned.FigureContext.Value, Is.Null);
+        });
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Tab_menu_pins_the_tab_and_its_header_button_unpins_it(bool light)
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("pin-tab-header");
+        Element element = await AddElement(editor, 0, () => new RectShape());
+        SelectionOf(editor).Select(element);
+        BeutlToolDockable dockable = editor.DockHost.Factory.EnumerateTools()
+            .Single(tool => tool.ToolContext is ElementPropertyTabViewModel);
+        IPinnableToolContext pinnable = dockable.Pinnable!;
+
+        var view = new EditView { DataContext = editor };
+        var window = new Window
+        {
+            Content = view,
+            Width = 1200,
+            Height = 700,
+            RequestedThemeVariant = light ? ThemeVariant.Light : ThemeVariant.Dark
+        };
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            ToolTabStripItem tab = view.GetVisualDescendants()
+                .OfType<ToolTabStripItem>()
+                .Single(item => ReferenceEquals(item.DataContext, dockable));
+            Button unpin = tab.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "PART_TabUnpinButton");
+            Assert.That(unpin.IsVisible, Is.False);
+
+            Control menuHost = tab.GetVisualDescendants().OfType<Control>().First(c => c.ContextMenu != null);
+            ContextMenu menu = menuHost.ContextMenu!;
+            menu.Open(menuHost);
+            HeadlessTestHelpers.Render();
+            MenuItem pinItem = menu.Items.OfType<MenuItem>().First();
+            Assert.Multiple(() =>
+            {
+                Assert.That(pinItem.Header, Is.EqualTo(Strings.PinTab));
+                Assert.That(pinItem.IsVisible, Is.True);
+                Assert.That(pinItem.IsEffectivelyEnabled, Is.True);
+                Assert.That(pinItem.IsChecked, Is.False);
+            });
+
+            // The menu toggles a check item only on a real click, not on a raised Click event.
+            TopLevel popupRoot = TopLevel.GetTopLevel(pinItem)!;
+            Point itemPoint = pinItem.TranslatePoint(new Point(16, pinItem.Bounds.Height / 2), popupRoot)!.Value;
+            popupRoot.MouseMove(itemPoint);
+            popupRoot.MouseDown(itemPoint, MouseButton.Left);
+            popupRoot.MouseUp(itemPoint, MouseButton.Left);
+            HeadlessTestHelpers.Settle();
+            HeadlessTestHelpers.Render();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(menu.IsOpen, Is.False);
+                Assert.That(pinnable.IsPinned.Value, Is.True);
+                Assert.That(unpin.IsVisible, Is.True);
+                Assert.That(dockable.Title, Is.EqualTo(PinnedHeader(Strings.ElementProperty, element)));
+                Assert.That(ToolTip.GetTip(unpin), Is.EqualTo(Strings.UnpinTab));
+            });
+
+            Point center = unpin.TranslatePoint(new Point(unpin.Bounds.Width / 2, unpin.Bounds.Height / 2), window)!.Value;
+            window.MouseMove(center);
+            HeadlessTestHelpers.Settle();
+            window.MouseDown(center, MouseButton.Left);
+            window.MouseUp(center, MouseButton.Left);
+            HeadlessTestHelpers.Settle();
+            HeadlessTestHelpers.Render();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(pinnable.IsPinned.Value, Is.False);
+                Assert.That(unpin.IsVisible, Is.False);
+                Assert.That(dockable.Title, Is.EqualTo(Strings.ElementProperty));
+            });
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Tools_that_cannot_be_pinned_hide_the_menu_item()
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("pin-tab-unpinnable");
+        BeutlToolDockable timeline = editor.DockHost.Factory.EnumerateTools()
+            .Single(tool => tool.ToolContext.Extension == Beutl.Services.PrimitiveImpls.TimelineTabExtension.Instance);
+
+        var view = new EditView { DataContext = editor };
+        var window = new Window { Content = view, Width = 1200, Height = 700 };
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            ToolTabStripItem tab = view.GetVisualDescendants()
+                .OfType<ToolTabStripItem>()
+                .Single(item => ReferenceEquals(item.DataContext, timeline));
+            Control menuHost = tab.GetVisualDescendants().OfType<Control>().First(c => c.ContextMenu != null);
+            ContextMenu menu = menuHost.ContextMenu!;
+            menu.Open(menuHost);
+            HeadlessTestHelpers.Render();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(timeline.Pinnable, Is.Null);
+                Assert.That(menu.Items.OfType<MenuItem>().First().IsVisible, Is.False);
+                Assert.That(menu.Items.OfType<Separator>().First().IsVisible, Is.False);
+            });
+            menu.Close();
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+}
