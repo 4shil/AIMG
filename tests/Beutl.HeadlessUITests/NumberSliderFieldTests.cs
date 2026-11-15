@@ -370,3 +370,375 @@ public class NumberSliderFieldTests
         firstModel.Accept(ServiceVisitor.For(history.History));
         secondModel.Accept(ServiceVisitor.For(history.History));
         var window = new Window
+        {
+            Content = new Border { Focusable = focusableParent, Child = new StackPanel { Children = { first, second } } },
+            Width = 420,
+            Height = 160,
+        };
+        try
+        {
+            Beutl.Controls.ControlConfiguration.SetConfiguration(window, TestShell.Configuration);
+            Beutl.Controls.ControlFonts.SetFonts(window, TestShell.FontManager);
+            Beutl.Controls.ControlNotifications.SetNotifications(window, TestShell.Notifications);
+            window.Show();
+            HeadlessTestHelpers.Render(3);
+            ValueSliderField firstSlider = first.GetVisualDescendants().OfType<ValueSliderField>().Single();
+            ValueSliderField secondSlider = second.GetVisualDescendants().OfType<ValueSliderField>().Single();
+            TextBox firstBox = first.GetVisualDescendants().OfType<TextBox>().Single(box => box.Name == "PART_InnerTextBox");
+            AvaPoint typeAt = HeadlessTestHelpers.Center(firstSlider, window);
+            AvaPoint press = HeadlessTestHelpers.Center(secondSlider, window);
+            TimelineTestHost.WaitForHitTest(window, firstSlider, typeAt);
+            TimelineTestHost.WaitForHitTest(window, secondSlider, press);
+            window.MouseMove(typeAt);
+            window.MouseDown(typeAt, MouseButton.Left);
+            window.MouseUp(typeAt, MouseButton.Left);
+            HeadlessTestHelpers.Render();
+            window.KeyTextInput("42");
+
+            window.MouseMove(press);
+            window.MouseDown(press, MouseButton.Left);
+            Assert.Multiple(() =>
+            {
+                Assert.That(firstBox.IsKeyboardFocusWithin, Is.False);
+                Assert.That(history.History.UndoCount, Is.EqualTo(1), "The press confirms what was typed.");
+            });
+
+            window.MouseMove(press + new AvaPoint(4, 0), RawInputModifiers.LeftMouseButton);
+            AvaPoint end = press + new AvaPoint(24, 0);
+            window.MouseMove(end, RawInputModifiers.LeftMouseButton);
+            window.MouseUp(end, MouseButton.Left);
+            HeadlessTestHelpers.Render();
+            Assert.That(history.History.Undo(), Is.True);
+            Assert.Multiple(() =>
+            {
+                Assert.That(effect.Contrast.Value, Is.Zero, "The undo takes back the drag.");
+                Assert.That(effect.Temperature.Value, Is.EqualTo(42f), "It leaves what was typed.");
+            });
+        }
+        finally
+        {
+            window.Close();
+            firstModel.Dispose();
+            secondModel.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public void A_right_click_opens_the_menu_of_the_text_box_under_the_slider()
+    {
+        using var host = new FieldHost(effect => effect.Temperature, start: 20);
+        AvaPoint point = host.PointAt(-60);
+
+        host.Window.MouseMove(point);
+        host.Window.MouseDown(point, MouseButton.Right);
+        host.Window.MouseUp(point, MouseButton.Right);
+        HeadlessTestHelpers.Render();
+
+        try
+        {
+            Assert.Multiple(() =>
+            {
+                Assert.That(host.Box.ContextFlyout!.IsOpen, Is.True);
+                Assert.That(host.Box.SelectedText, Is.EqualTo("20"), "So that copy and cut have the number to work on.");
+                Assert.That(host.Property.Value, Is.EqualTo(20f));
+            });
+        }
+        finally
+        {
+            host.Box.ContextFlyout!.Hide();
+            HeadlessTestHelpers.Render();
+        }
+    }
+
+    // While its text does not parse, the box is not scrubbed, as its header is not: a drag leaves the value alone and
+    // its release edits the text, as a click does, so it can be put right.
+    [AvaloniaTest]
+    public void A_box_whose_text_does_not_parse_takes_a_drag_as_a_click()
+    {
+        using var host = new FieldHost(effect => effect.Temperature, start: 20);
+        host.Click(host.PointAt(-60));
+        host.Window.KeyTextInput("abc");
+        ((Border)host.Window.Content!).Focus();
+        HeadlessTestHelpers.Render();
+        Assert.Multiple(() =>
+        {
+            Assert.That(DataValidationErrors.GetHasErrors(host.Box), Is.True, "The text that does not parse stays.");
+            Assert.That(host.Slider.IsHitTestVisible, Is.True);
+        });
+
+        int scrubs = HeaderScrubGesture.ActiveCount;
+        AvaPoint start = host.PointAt(0);
+        host.Window.MouseMove(start);
+        host.Window.MouseDown(start, MouseButton.Left);
+        host.DragTo(start + new AvaPoint(34, 0));
+        HeadlessTestHelpers.Render();
+        Assert.Multiple(() =>
+        {
+            Assert.That(host.Property.Value, Is.EqualTo(20f));
+            Assert.That(host.Editor.Classes, Does.Not.Contain(":sliding"));
+            Assert.That(HeaderScrubGesture.ActiveCount, Is.EqualTo(scrubs), "The cursor stays.");
+        });
+
+        host.Window.MouseUp(start + new AvaPoint(34, 0), MouseButton.Left);
+        HeadlessTestHelpers.Render();
+        Assert.Multiple(() =>
+        {
+            Assert.That(host.Property.Value, Is.EqualTo(20f));
+            Assert.That(host.History.UndoCount, Is.Zero);
+            Assert.That(host.Box.IsKeyboardFocusWithin, Is.True, "The release edits the text.");
+            Assert.That(host.Box.SelectedText, Is.EqualTo("abc"));
+        });
+    }
+
+    [AvaloniaTest]
+    public void A_read_only_box_neither_slides_nor_edits()
+    {
+        using var host = new FieldHost(effect => effect.Temperature, start: 20);
+        host.Editor.IsReadOnly = true;
+        HeadlessTestHelpers.Render(2);
+        AvaPoint press = host.PointAt(-60);
+        AvaPoint moved = host.PointAt(60);
+
+        host.Window.MouseMove(press);
+        host.Window.MouseDown(press, MouseButton.Left);
+        host.Window.MouseMove(moved, RawInputModifiers.LeftMouseButton);
+        host.Window.MouseUp(moved, MouseButton.Left);
+        host.Click(press + new AvaPoint(0, 2));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(host.Property.Value, Is.EqualTo(20f));
+            Assert.That(host.History.UndoCount, Is.Zero);
+            Assert.That(host.Box.IsKeyboardFocusWithin, Is.False);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task The_slider_shows_only_under_the_pointer_and_takes_the_whole_box()
+    {
+        using var host = new FieldHost(effect => effect.Temperature, start: 20);
+        Assert.That(host.Slider.Opacity, Is.Zero, "A row at rest looks like any other box.");
+
+        Rect box = host.Slider.Bounds;
+        foreach (AvaPoint local in new[]
+                 {
+                     new AvaPoint(2, box.Height / 2), new AvaPoint(box.Width - 2, box.Height / 2),
+                     new AvaPoint(box.Width / 2, 2), new AvaPoint(box.Width / 2, box.Height - 2),
+                 })
+        {
+            AvaPoint point = host.Slider.TranslatePoint(local, host.Window)!.Value;
+            Assert.That(host.Window.InputHitTest(point), Is.SameAs(host.Slider), local.ToString());
+        }
+
+        host.Window.MouseMove(host.PointAt(-60));
+        await HeadlessTestHelpers.WaitUntilAsync(() =>
+        {
+            HeadlessTestHelpers.Render();
+            return host.Slider.Opacity == 1;
+        });
+
+        host.Window.MouseMove(new AvaPoint(1, 1));
+        await HeadlessTestHelpers.WaitUntilAsync(() =>
+        {
+            HeadlessTestHelpers.Render();
+            return host.Slider.Opacity == 0;
+        });
+    }
+
+    // A brush fading from Transparent, which is a white, went through colors brighter than it ended on, and the border
+    // flashed as the pointer came.
+    [AvaloniaTest]
+    public async Task The_border_fades_in_without_going_past_the_color_it_ends_on()
+    {
+        using var host = new FieldHost(effect => effect.Temperature, start: 20, ThemeVariant.Dark);
+        AvaPoint border = host.Box.TranslatePoint(new AvaPoint(host.Box.Bounds.Width * 0.75, 0.25), host.Window)!.Value;
+        int Brightness()
+        {
+            (byte[] pixels, int rowBytes, _) = HeadlessTestHelpers.CaptureFramePixels(host.Window);
+            return pixels[(rowBytes * (int)border.Y) + ((int)border.X * 4) + 1];
+        }
+
+        int atRest = Brightness();
+        host.Window.MouseMove(host.PointAt(-60));
+        var seen = new List<int>();
+        for (int i = 0; i < 16; i++)
+        {
+            HeadlessTestHelpers.Render();
+            seen.Add(Brightness());
+            await Task.Delay(16);
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(seen[^1], Is.GreaterThan(atRest), "The border lights up under the pointer.");
+            Assert.That(seen, Has.All.LessThanOrEqualTo(seen[^1] + 2), string.Join(", ", seen));
+        });
+    }
+
+    // The slider lies over the text, so a fill that hid what is under it would hide the number.
+    [AvaloniaTest]
+    [TestCaseSource(nameof(s_themes))]
+    public async Task The_number_shows_through_the_slider_in_every_theme(ThemeVariant theme)
+    {
+        using var host = new FieldHost(effect => effect.Temperature, start: 20, theme);
+        AvaPoint press = host.PointAt(20);
+        host.Window.MouseMove(press);
+        host.Window.MouseDown(press, MouseButton.Left);
+        host.Window.MouseMove(host.PointAt(60), RawInputModifiers.LeftMouseButton);
+        await Task.Delay(250);
+        HeadlessTestHelpers.Render(3);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(Alpha(host.Slider.Background), Is.InRange(1, 64));
+            Assert.That(Alpha(host.Slider.Foreground), Is.InRange(1, 64));
+        });
+        host.Window.MouseUp(host.PointAt(60), MouseButton.Left);
+    }
+
+    // Half the box is 100 px, so the value 50 of -100 to 100 ends a quarter of the way past the middle.
+    [AvaloniaTest]
+    [TestCase(-100, 100, 50, 130, 60, Description = "A range around zero fills from zero.")]
+    [TestCase(0, 100, 50, 60, 170, Description = "Any other range fills from its minimum.")]
+    [TestCase(-60, 0, -30, 40, 170, Description = "Zero at an end of the range is not a middle to fill from.")]
+    public void The_fill_runs_from_zero_or_else_the_minimum(double minimum, double maximum, double value, int filled, int empty)
+    {
+        var slider = new ValueSliderField
+        {
+            Minimum = minimum,
+            Maximum = maximum,
+            Value = value,
+            Foreground = Brushes.White,
+            ThumbBrush = null,
+            BorderBrush = null,
+            Background = null,
+            Opacity = 1,
+        };
+        var window = new Window { Content = slider, Width = 200, Height = 24, Background = Brushes.Black };
+        try
+        {
+            Beutl.Controls.ControlConfiguration.SetConfiguration(window, TestShell.Configuration);
+            Beutl.Controls.ControlFonts.SetFonts(window, TestShell.FontManager);
+            Beutl.Controls.ControlNotifications.SetNotifications(window, TestShell.Notifications);
+            window.Show();
+            HeadlessTestHelpers.Render(3);
+            (byte[] pixels, int rowBytes, _) = HeadlessTestHelpers.CaptureFramePixels(window);
+            int Red(int x) => pixels[(rowBytes * 12) + (x * 4) + 1];
+            Assert.Multiple(() =>
+            {
+                Assert.That(Red(filled), Is.GreaterThan(200));
+                Assert.That(Red(empty), Is.LessThan(40));
+            });
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    private static bool HasRange(IExpressionProperty<float> property, EngineObject owner)
+    {
+        (PropertyEditorViewModel model, Control control) = CreateControl(
+            new AnimatablePropertyAdapter<float>((AnimatableProperty<float>)property, owner));
+        using (model)
+        {
+            return ((NumberSliderEditor<float>)control).ShowsRange;
+        }
+    }
+
+    private static bool TakesADrag(IExpressionProperty<float> property, EngineObject owner, EditorSurface surface)
+    {
+        (PropertyEditorViewModel model, Control control) = CreateControl(
+            new AnimatablePropertyAdapter<float>((AnimatableProperty<float>)property, owner), surface);
+        using (model)
+        {
+            Assert.That(control, Is.InstanceOf<NumberEditor<float>>());
+            return control is NumberSliderEditor<float>;
+        }
+    }
+
+    private static byte Alpha(IBrush? brush) => brush is ISolidColorBrush solid ? solid.Color.A : (byte)0;
+
+    // The editor the panel makes for one property of a ColorGrading, with a history. A focusable parent stands for the
+    // editor's views, which take the focus when Enter leaves the box. The pointer lock is off, since a drag would
+    // otherwise hide the real cursor and read the real mouse instead of the test's moves.
+    private sealed class FieldHost : IDisposable
+    {
+        private readonly HistoryScope _history;
+        private readonly PropertyEditorViewModel _model;
+        private readonly PointerLockScope _pointerLock = PointerLockScope.Off(TestShell.Configuration.EditorConfig);
+
+        public FieldHost(Func<ColorGrading, IExpressionProperty<float>> pick, float? start = null, ThemeVariant? theme = null)
+            : this(new ColorGrading(), pick, start, theme)
+        {
+        }
+
+        private FieldHost(ColorGrading effect, Func<ColorGrading, IExpressionProperty<float>> pick, float? start, ThemeVariant? theme)
+            : this(effect, pick(effect), start, theme)
+        {
+        }
+
+        public FieldHost(EngineObject owner, IExpressionProperty<float> property, float? start = null, ThemeVariant? theme = null)
+        {
+            Property = property;
+            if (start is { } value)
+                Property.Value = value;
+
+            _history = new HistoryScope(owner);
+            (_model, Control control) = CreateControl(new AnimatablePropertyAdapter<float>((AnimatableProperty<float>)property, owner));
+            _model.Accept(ServiceVisitor.For(_history.History));
+            Editor = (NumberSliderEditor<float>)control;
+            Window = new Window
+            {
+                Content = new Border { Focusable = true, Child = control },
+                Width = 420,
+                Height = 80,
+                RequestedThemeVariant = theme,
+            };
+            Beutl.Controls.ControlConfiguration.SetConfiguration(Window, TestShell.Configuration);
+            Beutl.Controls.ControlFonts.SetFonts(Window, TestShell.FontManager);
+            Beutl.Controls.ControlNotifications.SetNotifications(Window, TestShell.Notifications);
+            Window.Show();
+            HeadlessTestHelpers.Render(3);
+            Slider = Editor.GetVisualDescendants().OfType<ValueSliderField>().Single();
+            Box = Editor.GetVisualDescendants().OfType<TextBox>().Single(box => box.Name == "PART_InnerTextBox");
+            TimelineTestHost.WaitForHitTest(Window, Slider, HeadlessTestHelpers.Center(Slider, Window));
+        }
+
+        public IProperty<float> Property { get; }
+
+        public HistoryManager History => _history.History;
+
+        public NumberSliderEditor<float> Editor { get; }
+
+        public ValueSliderField Slider { get; }
+
+        public TextBox Box { get; }
+
+        public Window Window { get; }
+
+        // Where in the window the box's thumb shows value.
+        public AvaPoint PointAt(double value)
+            => Slider.TranslatePoint(new AvaPoint(Slider.XOf(value), Slider.Bounds.Height / 2), Window)!.Value;
+
+        // Moves the pointer with the left button held.
+        public void DragTo(AvaPoint point, RawInputModifiers modifiers = RawInputModifiers.None)
+            => Window.MouseMove(point, RawInputModifiers.LeftMouseButton | modifiers);
+
+        public void Click(AvaPoint point)
+        {
+            Window.MouseMove(point);
+            Window.MouseDown(point, MouseButton.Left);
+            Window.MouseUp(point, MouseButton.Left);
+            HeadlessTestHelpers.Render();
+        }
+
+        public void Dispose()
+        {
+            Window.Close();
+            _model.Dispose();
+            _history.Dispose();
+            _pointerLock.Dispose();
+        }
+    }
+}

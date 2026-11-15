@@ -827,3 +827,833 @@ public class MultiElementPropertyTests
 
     // An effect added to the copy stands for the one each element takes, even where it goes ahead of an older effect of
     // its type: the rows go on editing the effects they edited.
+    [AvaloniaTest]
+    public async Task AnEffectAddedAheadOfAnOlderOneOfItsTypeKeepsThePairs()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        Effects(shapes[0]).Children.AddRange([new Blur(), new DropShadow()]);
+        Effects(shapes[1]).Children.AddRange([new DropShadow(), new Blur { Sigma = { Value = new Size(5, 5) } }]);
+        editor.HistoryManager.Commit("test setup");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        RectShape copy = Copy<RectShape>(tab);
+        var older = (Blur)Effects(shapes[1]).Children[1];
+
+        Effects(copy).Children.Add(new Blur());
+        editor.HistoryManager.Commit("add a blur");
+        Blur added = Effects(shapes[1]).Children.OfType<Blur>().Single(blur => !ReferenceEquals(blur, older));
+        Assert.That(Effects(shapes[1]).Children.IndexOf(added), Is.LessThan(Effects(shapes[1]).Children.IndexOf(older)),
+            "the new blur goes after the shadow, ahead of the older blur");
+
+        ((Blur)Effects(copy).Children[0]).Sigma.Value = new Size(7, 7);
+        ((Blur)Effects(copy).Children[2]).Sigma.Value = new Size(2, 2);
+        editor.HistoryManager.Commit("edit both blurs");
+        Assert.Multiple(() =>
+        {
+            Assert.That(older.Sigma.Value, Is.EqualTo(new Size(7, 7)));
+            Assert.That(added.Sigma.Value, Is.EqualTo(new Size(2, 2)));
+        });
+    }
+
+    // Adding an effect where each element holds one effect puts each element's own effect in its new group, as its own
+    // editor would, and none in an element that held none.
+    [AvaloniaTest]
+    public async Task AddingAnEffectKeepsEachElementsOwnEffect()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(
+            () => new RectShape(), () => new RectShape(), () => new RectShape());
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        shapes[0].FilterEffect.Value = new Blur { Sigma = { Value = new Size(3, 3) } };
+        shapes[1].FilterEffect.Value = new Blur { Sigma = { Value = new Size(9, 9) } };
+        shapes[2].FilterEffect.Value = null;
+        editor.HistoryManager.Commit("test setup");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+
+        var filter = (FilterEffectEditorViewModel)Editor(tab, Copy<RectShape>(tab).FilterEffect);
+        filter.AddItem(new Saturate());
+        HeadlessTestHelpers.Settle();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(shapes.Take(2).Select(EffectTypes), Is.All.EqualTo(new[] { typeof(Blur), typeof(Saturate) }));
+            Assert.That(shapes.Take(2).Select(shape => ((Blur)Effects(shape).Children[0]).Sigma.Value),
+                Is.EqualTo(new[] { new Size(3, 3), new Size(9, 9) }));
+            Assert.That(EffectTypes(shapes[2]), Is.EqualTo(new[] { typeof(Saturate) }));
+        });
+    }
+
+    // A pen holds its dashes as a list of its own: each element keeps a list of its own, and a dash goes in, out or
+    // changes at its place in each.
+    [AvaloniaTest]
+    public async Task DashesStayEachElementsOwnAndChangeAtTheirPlaces()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        foreach (RectShape shape in shapes)
+            shape.Pen.Value = new Pen();
+        editor.HistoryManager.Commit("test setup");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        Pen copy = Copy<RectShape>(tab).Pen.Value!;
+
+        copy.DashArray.Value = new Beutl.Collections.CoreList<float>();
+        editor.HistoryManager.Commit("give the pen dashes");
+        Assert.That(shapes.Select(shape => shape.Pen.Value!.DashArray.Value).Append(copy.DashArray.Value)
+            .Distinct<object?>(ReferenceEqualityComparer.Instance).Count(), Is.EqualTo(3), "each holds a list of its own");
+
+        copy.DashArray.Value!.AddRange([2f, 4f]);
+        editor.HistoryManager.Commit("add dashes");
+        shapes[1].Pen.Value!.DashArray.Value!.Add(6f);
+        editor.HistoryManager.Commit("add a dash elsewhere");
+        HeadlessTestHelpers.Settle();
+        Assert.That(Dashes(shapes[1]), Is.EqualTo(new[] { 2f, 4f, 6f }));
+
+        copy.DashArray.Value![0] = 5f;
+        editor.HistoryManager.Commit("change a dash");
+        Assert.Multiple(() =>
+        {
+            Assert.That(Dashes(shapes[0]), Is.EqualTo(new[] { 5f, 4f }));
+            Assert.That(Dashes(shapes[1]), Is.EqualTo(new[] { 5f, 4f, 6f }));
+        });
+
+        copy.DashArray.Value!.Move(0, 1);
+        editor.HistoryManager.Commit("move a dash");
+        Assert.Multiple(() =>
+        {
+            Assert.That(Dashes(shapes[0]), Is.EqualTo(new[] { 4f, 5f }));
+            Assert.That(Dashes(shapes[1]), Is.EqualTo(new[] { 4f, 5f, 6f }));
+        });
+
+        copy.DashArray.Value!.RemoveAt(0);
+        editor.HistoryManager.Commit("remove a dash");
+        Assert.Multiple(() =>
+        {
+            Assert.That(Dashes(shapes[0]), Is.EqualTo(new[] { 5f }));
+            Assert.That(Dashes(shapes[1]), Is.EqualTo(new[] { 5f, 6f }));
+        });
+
+        static float[] Dashes(RectShape shape) => [.. shape.Pen.Value!.DashArray.Value!];
+    }
+
+    // The nodes and connections of a node graph refer to each other by Id and the tab does not show them, so an edit of
+    // them stays with the element the copy was made from.
+    [AvaloniaTest]
+    public async Task NodeGraphEditsStayWithTheShownElement()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        foreach (RectShape shape in shapes)
+            Effects(shape).Children.Add(new NodeGraphFilterEffect());
+        editor.HistoryManager.Commit("test setup");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        GraphModel copyGraph = Graph(Copy<RectShape>(tab));
+
+        copyGraph.Nodes.Add(new OutputNode());
+        editor.HistoryManager.Commit("add a node");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(Graph(shapes[0]).Nodes.Select(node => node.Id.Value), Is.EqualTo(copyGraph.Nodes.Select(node => node.Id.Value)),
+                "the element shown holds what the copy does");
+            Assert.That(Graph(shapes[1]).Nodes, Is.Empty);
+        });
+    }
+
+    // A layer input keeps its value in its node, so its edit is an edit of the node graph: it reaches the element shown,
+    // and the copy keeps showing it rather than showing that element again without it.
+    [AvaloniaTest]
+    public async Task ALayerInputEditReachesTheShownElementAndStays()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new NodeGraphDrawable(), () => new NodeGraphDrawable());
+        var ports = new List<LayerInputNode.LayerInputPort<float>>();
+        foreach (Element element in elements)
+        {
+            var port = new LayerInputNode.LayerInputPort<float>();
+            port.SetupProperty("Amount");
+            var node = new LayerInputNode();
+            node.Items.Add(port);
+            ((NodeGraphDrawable)element.Objects[0]).Model.Value!.Nodes.Add(node);
+            ports.Add(port);
+        }
+
+        editor.HistoryManager.Commit("test setup");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        Element copy = tab.DisplayedElement.Value!;
+        NumberEditorViewModel<float> amount = PropertyEditorTestHost
+            .Flatten(tab.Items.Single().Properties, includeGroups: false)
+            .OfType<GraphModelEditorViewModel>().Single()
+            .NodeMembers.Single().Properties.OfType<NumberEditorViewModel<float>>().Single();
+
+        ((IValueEditorContext<float>)amount).ConfirmEdit(0, 42);
+        HeadlessTestHelpers.Settle();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ports.Select(port => (float)port.Property!.GetValue()!), Is.EqualTo(new[] { 42f, 0f }));
+            Assert.That(tab.DisplayedElement.Value, Is.SameAs(copy), "the copy keeps the edit");
+            // A new file picked for such an input takes the length of that one element only.
+            Assert.That(tab.MultipleElements.Value!.ReachedByLastValueEdit, Is.EqualTo(new[] { elements[0] }));
+        });
+    }
+
+    // Changing the type of a transform goes through the editor of an item of a list, which no element has an editor of
+    // its own for, so the change of the copy's list reaches each element instead.
+    [AvaloniaTest]
+    public async Task ChangingTheTypeOfATransformReachesEveryElement()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        var transform = (TransformEditorViewModel)Editor(tab, Copy<RectShape>(tab).Transform);
+        transform.IsExpanded.Value = true;
+        HeadlessTestHelpers.Settle();
+        var first = (TransformEditorViewModel)transform.Group.Value!.Items[0].Context!;
+
+        first.ChangeType(KnownTransformType.Scale);
+        HeadlessTestHelpers.Settle();
+        Assert.Multiple(() =>
+        {
+            Assert.That(shapes.Select(shape => ((TransformGroup)shape.Transform.Value!).Children[0]), Is.All.TypeOf<ScaleTransform>());
+            Assert.That(transform.Group.Value!.Items[0].IsShown.Value, Is.True, "the row tells of the transform that took its place");
+        });
+    }
+
+    // Unlocking every element changes nothing the copy holds of them, yet lets the tab edit it.
+    [AvaloniaTest]
+    public async Task UnlockingTheElementsLetsTheTabEditThem()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        foreach (Element element in elements)
+            element.IsLocked.Value = true;
+        editor.HistoryManager.Commit("lock the elements");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        Element copy = tab.DisplayedElement.Value!;
+        Assert.That(tab.CanEdit.Value, Is.False);
+
+        foreach (Element element in elements)
+            element.IsLocked.Value = false;
+        editor.HistoryManager.Commit("unlock the elements");
+        HeadlessTestHelpers.Settle();
+        Assert.Multiple(() =>
+        {
+            Assert.That(tab.DisplayedElement.Value, Is.SameAs(copy));
+            Assert.That(tab.CanEdit.Value, Is.True);
+        });
+    }
+
+    // The copy follows the element it shows to another layer, as it follows its time: the tab keeps the copy rather than
+    // copying the element again, and a lock of the layer the element left keeps nothing.
+    [AvaloniaTest]
+    public async Task TheCopyFollowsTheShownElementToAnotherLayer()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        Element copy = tab.DisplayedElement.Value!;
+
+        elements[0].ZIndex.Value = 3;
+        editor.HistoryManager.Commit("move to another layer");
+        HeadlessTestHelpers.Settle();
+        editor.Scene.Layers.Add(new TimelineLayer { ZIndex = { Value = 0 }, IsLocked = { Value = true } });
+        editor.HistoryManager.Commit("lock the layer it left");
+        HeadlessTestHelpers.Settle();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(tab.DisplayedElement.Value, Is.SameAs(copy));
+            Assert.That(copy.ZIndex.Value, Is.EqualTo(3));
+            Assert.That(tab.CanEdit.Value, Is.True);
+        });
+    }
+
+    // An expression of the copy reads a property of an element that is not selected, which it finds in the scene.
+    [AvaloniaTest]
+    public async Task AnExpressionOfTheCopyReadsAnotherElement()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(
+            () => new RectShape(), () => new RectShape(), () => new RectShape());
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        shapes[2].Opacity.Value = 25;
+        shapes[0].Opacity.Expression = Beutl.Engine.Expressions.Expression.Create<float>(
+            $"GetProperty<float>(\"{{{shapes[2].Id.Value}}}.Opacity\")");
+        editor.HistoryManager.Commit("test setup");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, [elements[0], elements[1]]);
+
+        Assert.That(Copy<RectShape>(tab).Opacity.Evaluate(new EvaluationContext(elements[0].Start.Value)), Is.EqualTo(25f));
+    }
+
+    // Closing the tab while it shows several elements lets go of the editors it made for the copy.
+    [AvaloniaTest]
+    public async Task ClosingTheTabDisposesTheEditorsOfTheCopy()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        PropertyEditorViewModel opacity = Editor(tab, Copy<RectShape>(tab).Opacity);
+
+        tab.Dispose();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(opacity.IsDisposed, Is.True);
+            Assert.That(tab.Items, Is.Empty);
+        });
+    }
+
+    // The copy belongs to no scene, yet its keyframes go on the frames of the project, as the elements' do.
+    [AvaloniaTest]
+    public async Task KeyFramesOfTheCopyGoOnTheProjectsFrames()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        editor.Scene.FrameRate.Value = new Rational(60);
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        var opacity = (NumberEditorViewModel<float>)Editor(tab, Copy<RectShape>(tab).Opacity);
+
+        opacity.PrepareToEditAnimation();
+        opacity.InsertKeyFrame(MediaTime.FromSeconds(1.0 / 60));
+
+        Assert.That(shapes.Select(shape => KeyFrames(shape.Opacity).Select(keyFrame => keyFrame.Seconds)),
+            Is.All.EqualTo(new[] { 0, 1.0 / 60 }).Within(1e-9));
+    }
+
+    // A locked element is not edited, so what it lacks does not keep the others from editing it.
+    [AvaloniaTest]
+    public async Task ALockedElementDoesNotHideWhatTheOthersShare()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(
+            () => new RectShape(), () => new RectShape(), () => new RectShape());
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        Effects(shapes[0]).Children.Add(new Blur());
+        Effects(shapes[2]).Children.Add(new Blur());
+        elements[1].IsLocked.Value = true;
+        editor.HistoryManager.Commit("test setup");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+
+        Assert.That(EffectList(tab, Copy<RectShape>(tab)).Items.Select(item => item.IsShown.Value), Is.EqualTo(new[] { true }));
+    }
+
+    [AvaloniaTest]
+    public async Task ValuesThatDifferAreMarkedAndCanBeMadeEqual()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        shapes[1].Opacity.Value = 40;
+        shapes[0].Fill.Value = new SolidColorBrush(Colors.White);
+        shapes[1].Fill.Value = new LinearGradientBrush();
+        editor.HistoryManager.Commit("test setup");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        PropertyEditorViewModel opacity = Editor(tab, Copy<RectShape>(tab).Opacity);
+        PropertyEditorViewModel size = Editor(tab, Copy<RectShape>(tab).Width);
+        PropertyEditorViewModel fill = Editor(tab, Copy<RectShape>(tab).Fill);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(opacity.ValueDifference.Value, Does.StartWith(MessageStrings.MultipleElements_ValuesDiffer)
+                .And.Contain(": 100").And.Contain(": 40"));
+            Assert.That(opacity.CanMatchOtherElements, Is.True);
+            Assert.That(size.ValueDifference.Value, Is.Null, "both are as wide and as tall");
+            Assert.That(fill.ValueDifference.Value, Is.Not.Null, "the brushes are of different types");
+            Assert.That(fill.CanMatchOtherElements, Is.False, "the brush editor offers its types to switch to instead");
+        });
+
+        opacity.MatchOtherElements();
+        HeadlessTestHelpers.Settle();
+        Assert.Multiple(() =>
+        {
+            Assert.That(shapes.Select(shape => shape.Opacity.Value), Is.All.EqualTo(100f));
+            Assert.That(Editor(tab, Copy<RectShape>(tab).Opacity).ValueDifference.Value, Is.Null);
+        });
+    }
+
+    // Value editors can edit the underlying value below an expression across all selected elements while keeping each
+    // element's expression intact; object editors that cannot edit under an expression still leave those elements alone.
+    [AvaloniaTest]
+    public async Task ValueEditsUnderAnExpressionMirrorAcrossElementsAndDetectUnderlyingDifferences()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        shapes[0].Opacity.Value = 40;
+        shapes[1].Opacity.Value = 20;
+        shapes[0].Opacity.Expression = Beutl.Engine.Expressions.Expression.Create<float>("Value + 20");
+        shapes[1].Opacity.Expression = Beutl.Engine.Expressions.Expression.Create<float>("Value + 20");
+        editor.HistoryManager.Commit("test setup");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        var opacity = (NumberEditorViewModel<float>)Editor(tab, Copy<RectShape>(tab).Opacity);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(opacity.ValueDifference.Value, Does.StartWith(MessageStrings.MultipleElements_ValuesDiffer)
+                .And.Contain("40").And.Contain("20"));
+        });
+
+        opacity.MatchOtherElements();
+        HeadlessTestHelpers.Settle();
+        Assert.Multiple(() =>
+        {
+            Assert.That(shapes.Select(shape => shape.Opacity.Value), Is.All.EqualTo(40f));
+            Assert.That(shapes.Select(shape => shape.Opacity.Expression?.ExpressionString), Is.All.EqualTo("Value + 20"));
+            Assert.That(Editor(tab, Copy<RectShape>(tab).Opacity).ValueDifference.Value, Is.Null);
+        });
+
+        // Drag preview and confirm apply the mapped underlying value to every element in one undo step.
+        opacity = (NumberEditorViewModel<float>)Editor(tab, Copy<RectShape>(tab).Opacity);
+        int beforeDrag = editor.HistoryManager.UndoCount;
+        Assert.That(opacity.SetCurrentValueAndGetCoerced(70f), Is.EqualTo(70f));
+        Assert.That(shapes.Select(shape => shape.Opacity.Value), Is.All.EqualTo(50f));
+        ((IValueEditorContext<float>)opacity).ConfirmEdit(60f, 70f);
+        Assert.Multiple(() =>
+        {
+            Assert.That(shapes.Select(shape => shape.Opacity.Value), Is.All.EqualTo(50f));
+            Assert.That(shapes.Select(shape => shape.Opacity.Expression?.ExpressionString), Is.All.EqualTo("Value + 20"));
+            Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(beforeDrag + 1));
+        });
+
+        editor.HistoryManager.Undo();
+        Assert.That(shapes.Select(shape => shape.Opacity.Value), Is.All.EqualTo(40f));
+    }
+
+    // A value goes where each element's own editor would put it: to its keyframe at the playhead, or else to one it adds.
+    [AvaloniaTest]
+    public async Task ValueEditsGoToTheKeyFrameEachElementEditsAtThePlayhead()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        Animate(shapes[0].Opacity, (0, 100), (0.8, 50));
+        Animate(shapes[1].Opacity, (0, 40), (0.4, 20));
+        editor.HistoryManager.Commit("test setup");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        var opacity = (NumberEditorViewModel<float>)Editor(tab, Copy<RectShape>(tab).Opacity);
+
+        ((IValueEditorContext<float>)opacity).ConfirmEdit(100, 90);
+        Assert.Multiple(() =>
+        {
+            Assert.That(KeyFrames(shapes[0].Opacity), Is.EqualTo(new[] { (0.0, 90f), (0.8, 50f) }),
+                "an editor made with the playhead on the first keyframe edits it");
+            Assert.That(KeyFrames(shapes[1].Opacity), Is.EqualTo(new[] { (0.0, 90f), (0.4, 20f) }));
+        });
+
+        ((IEditorClock)editor.GetService(typeof(IEditorClock))!).Seek(MediaTime.FromSeconds(0.2));
+        HeadlessTestHelpers.Settle();
+        opacity = (NumberEditorViewModel<float>)Editor(tab, Copy<RectShape>(tab).Opacity);
+        ((IValueEditorContext<float>)opacity).ConfirmEdit(80, 60);
+        Assert.Multiple(() =>
+        {
+            Assert.That(KeyFrames(shapes[0].Opacity), Is.EqualTo(new[] { (0.0, 90f), (0.2, 60f), (0.8, 50f) }));
+            Assert.That(KeyFrames(shapes[1].Opacity), Is.EqualTo(new[] { (0.0, 90f), (0.2, 60f), (0.4, 20f) }),
+                "the second element's next keyframe is at another time");
+        });
+    }
+
+    // Each element's editor adds a keyframe where the edit began, and the edit stays with it though the playhead moves on.
+    // An edit that ends with the value it began with gives each element its own value and easing back.
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task AnEditBetweenKeyFramesAddsOneToEachElementUnlessItChangesNothing(bool endsAtStart)
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        Animate(shapes[0].Opacity, (0, 100), (0.8, 20));
+        Animate(shapes[1].Opacity, (0, 40), (0.4, 20));
+        // A new keyframe splits the easing of the one after it, and each element has its own.
+        shapes[0].Opacity.GetKeyFrameAnimation()!.KeyFrames[1].Easing.Value = new SplineEasing(0.3f, 0.1f, 0.6f, 0.9f);
+        shapes[1].Opacity.GetKeyFrameAnimation()!.KeyFrames[1].Easing.Value = new SplineEasing(0.7f, 0, 0.8f, 0.5f);
+        editor.HistoryManager.Commit("test setup");
+        Easing[] easings = Easings();
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        Element copy = tab.DisplayedElement.Value!;
+        var clock = (IEditorClock)editor.GetService(typeof(IEditorClock))!;
+        clock.Seek(MediaTime.FromSeconds(0.2));
+        HeadlessTestHelpers.Settle();
+        int before = editor.HistoryManager.UndoCount;
+        var opacity = (IValueEditorContext<float>)Editor(tab, Copy<RectShape>(tab).Opacity);
+        float start = 0;
+        opacity.EditValue.Subscribe(value => start = value).Dispose();
+
+        opacity.PreviewEdit(90, new ValueEditRequest());
+        Assert.That(shapes.Select(shape => KeyFrames(shape.Opacity)[1]), Is.All.EqualTo((0.2, 90f)));
+        clock.Seek(MediaTime.FromSeconds(0.6));
+        HeadlessTestHelpers.Settle();
+        float end = endsAtStart ? start : 60;
+        opacity.PreviewEdit(end, new ValueEditRequest());
+        opacity.ConfirmEdit(start, end);
+        HeadlessTestHelpers.Settle();
+
+        if (!endsAtStart)
+        {
+            Assert.Multiple(() =>
+            {
+                Assert.That(KeyFrames(shapes[0].Opacity), Is.EqualTo(new[] { (0.0, 100f), (0.2, 60f), (0.8, 20f) }));
+                Assert.That(KeyFrames(shapes[1].Opacity), Is.EqualTo(new[] { (0.0, 40f), (0.2, 60f), (0.4, 20f) }));
+                Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(before + 1));
+                Assert.That(tab.DisplayedElement.Value, Is.SameAs(copy), "the element shown took what the copy did");
+            });
+            editor.HistoryManager.Undo();
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(KeyFrames(shapes[0].Opacity), Is.EqualTo(new[] { (0.0, 100f), (0.8, 20f) }));
+            Assert.That(KeyFrames(shapes[1].Opacity), Is.EqualTo(new[] { (0.0, 40f), (0.4, 20f) }));
+            Assert.That(Easings(), Is.EqualTo(easings));
+            Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(before));
+            Assert.That(editor.HistoryManager.HasPendingOperations, Is.False);
+        });
+
+        Easing[] Easings() => [.. shapes.SelectMany(shape => shape.Opacity.GetKeyFrameAnimation()!.KeyFrames)
+            .Select(keyFrame => keyFrame.Easing.Value)];
+    }
+
+    // An edit that only the copy runs, as one in the graph editor opened on it, repeats a new keyframe on each element. One
+    // that an element already has at that time stands for it.
+    [AvaloniaTest]
+    public async Task AKeyFrameAddedToTheCopyJoinsAnElementsOwnAtItsTime()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        Animate(shapes[0].Opacity, (0, 100), (0.8, 20));
+        Animate(shapes[1].Opacity, (0, 40), (0.4, 20));
+        editor.HistoryManager.Commit("test setup");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        var added = new KeyFrame<float> { KeyTime = { Value = MediaTime.FromSeconds(0.4) }, Value = { Value = 60 } };
+
+        Copy<RectShape>(tab).Opacity.GetKeyFrameAnimation()!.KeyFrames.Insert(1, added);
+        Assert.That(KeyFrames(shapes[1].Opacity), Is.EqualTo(new[] { (0.0, 40f), (0.4, 20f) }));
+        added.Value.Value = 50;
+
+        Assert.That(KeyFrames(shapes[0].Opacity), Is.EqualTo(new[] { (0.0, 100f), (0.4, 50f), (0.8, 20f) }));
+        Assert.That(KeyFrames(shapes[1].Opacity), Is.EqualTo(new[] { (0.0, 40f), (0.4, 50f) }));
+    }
+
+    // The swatch of a brush edits the color of each element's brush where that element's keyframes are.
+    [AvaloniaTest]
+    public async Task ABrushColorBetweenKeyFramesAddsOneToEachElement()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(CreateShape, CreateShape);
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        Color(shapes[1]).GetKeyFrameAnimation()!.KeyFrames[1].KeyTime.Value = MediaTime.FromSeconds(0.4);
+        editor.HistoryManager.Commit("test setup");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        ((IEditorClock)editor.GetService(typeof(IEditorClock))!).Seek(MediaTime.FromSeconds(0.2));
+        HeadlessTestHelpers.Settle();
+        int before = editor.HistoryManager.UndoCount;
+
+        ((BrushEditorViewModel)Editor(tab, Copy<RectShape>(tab).Fill)).SetColor(Colors.White, Colors.Lime);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(Keys(shapes[0]), Is.EqualTo(new[] { (0.0, Colors.Red), (0.2, Colors.Lime), (0.8, Colors.Blue) }));
+            Assert.That(Keys(shapes[1]), Is.EqualTo(new[] { (0.0, Colors.Red), (0.2, Colors.Lime), (0.4, Colors.Blue) }));
+            Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(before + 1));
+        });
+
+        static RectShape CreateShape()
+        {
+            var brush = new SolidColorBrush();
+            brush.Color.SetKeyFrameAnimation(new KeyFrameAnimation<Color>
+            {
+                KeyFrames =
+                {
+                    new KeyFrame<Color> { Value = { Value = Colors.Red } },
+                    new KeyFrame<Color> { KeyTime = { Value = MediaTime.FromSeconds(0.8) }, Value = { Value = Colors.Blue } }
+                }
+            });
+            return new RectShape { Fill = { Value = brush } };
+        }
+
+        static IProperty<Color> Color(RectShape shape) => ((SolidColorBrush)shape.Fill.Value!).Color;
+
+        static (double, Color)[] Keys(RectShape shape) => [.. Color(shape).GetKeyFrameAnimation()!.KeyFrames
+            .Select(keyFrame => (keyFrame.KeyTime.Value.ToSeconds(), ((KeyFrame<Color>)keyFrame).Value.Value))];
+    }
+
+    // A color that the brush of one of the elements follows is another element's, which the edit leaves alone.
+    [AvaloniaTest]
+    public async Task ABrushColorEditLeavesTheColorThatAnElementFollowsAlone()
+    {
+        var source = new SolidColorBrush(Colors.Blue);
+        (EditViewModel editor, Element[] elements) = await OpenElements(
+            () => new RectShape { Fill = { Value = new SolidColorBrush(Colors.Red) } },
+            () => new RectShape
+            {
+                Fill =
+                {
+                    Value = new SolidColorBrush
+                    {
+                        Color =
+                        {
+                            Expression = new Beutl.Engine.Expressions.ReferenceExpression<Color>(
+                                source.Id.Value, nameof(SolidColorBrush.Color))
+                        }
+                    }
+                }
+            });
+        await TestShell.AddElementAsync(
+            editor, () => new RectShape { Fill = { Value = source } }, MediaTime.Zero, MediaTime.FromSeconds(10), 5);
+        editor.HistoryManager.Commit("test setup");
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+
+        ((BrushEditorViewModel)Editor(tab, Copy<RectShape>(tab).Fill)).SetColor(Colors.Red, Colors.Lime);
+
+        Assert.That(((SolidColorBrush)shapes[0].Fill.Value!).Color.Value, Is.EqualTo(Colors.Lime));
+        Assert.That(source.Color.Value, Is.EqualTo(Colors.Blue));
+        Assert.That(((SolidColorBrush)shapes[1].Fill.Value!).Color.Evaluate(new EvaluationContext(MediaTime.FromSeconds(1))),
+            Is.EqualTo(Colors.Blue));
+    }
+
+    // The values are compared as each element's editor would show them, not by the keyframes that make them.
+    [AvaloniaTest]
+    public async Task ValuesAreComparedAsTheKeyFramesMakeThemAtThePlayhead()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        Animate(shapes[0].Opacity, (0, 0), (0.4, 40));
+        Animate(shapes[1].Opacity, (0, 20), (0.8, 20));
+        editor.HistoryManager.Commit("test setup");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        var clock = (IEditorClock)editor.GetService(typeof(IEditorClock))!;
+        PropertyEditorViewModel opacity = Editor(tab, Copy<RectShape>(tab).Opacity);
+        Assert.That(opacity.ValueDifference.Value, Does.Contain(": 0").And.Contain(": 20"));
+
+        clock.Seek(MediaTime.FromSeconds(0.2));
+        await HeadlessTestHelpers.WaitUntilAsync(() => opacity.ValueDifference.Value == null,
+            message: "Both elements show 20 there.");
+        clock.Seek(MediaTime.FromSeconds(0.3));
+        await HeadlessTestHelpers.WaitUntilAsync(() => opacity.ValueDifference.Value?.Contains(": 30") == true,
+            message: "The first element shows 30 there.");
+    }
+
+    // Each element's own clock places the playhead for it: keyframes on the scene's clock are at the playhead itself,
+    // the others as far into the element as into the one shown, whichever clock the element shown uses.
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ValueEditsFollowEachElementsOwnClock(bool shownOnSceneClock)
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        Animate(shapes[0].Opacity, (0, 100), (0.2, 90), (0.8, 50));
+        if (shownOnSceneClock)
+            Animate(shapes[1].Opacity, (0, 40), (0.2, 20));
+        else
+            Animate(shapes[1].Opacity, (0.2, 40), (1.2, 20));
+        shapes[0].Opacity.GetKeyFrameAnimation()!.UseGlobalClock.Value = shownOnSceneClock;
+        shapes[1].Opacity.GetKeyFrameAnimation()!.UseGlobalClock.Value = !shownOnSceneClock;
+        editor.HistoryManager.Commit("test setup");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        ((IEditorClock)editor.GetService(typeof(IEditorClock))!).Seek(MediaTime.FromSeconds(0.2));
+        HeadlessTestHelpers.Settle();
+        var opacity = (NumberEditorViewModel<float>)Editor(tab, Copy<RectShape>(tab).Opacity);
+        await HeadlessTestHelpers.WaitUntilAsync(() => opacity.ValueDifference.Value?.Contains(": 90") == true,
+            message: "The values are compared again at the playhead.");
+        Assert.That(opacity.ValueDifference.Value, Does.Contain(shownOnSceneClock ? ": 20" : ": 40"),
+            "the other element's value is read at its own playhead");
+
+        ((IValueEditorContext<float>)opacity).ConfirmEdit(90, 60);
+        Assert.Multiple(() =>
+        {
+            Assert.That(KeyFrames(shapes[0].Opacity), Is.EqualTo(new[] { (0.0, 100f), (0.2, 60f), (0.8, 50f) }));
+            Assert.That(KeyFrames(shapes[1].Opacity), Is.EqualTo(shownOnSceneClock
+                ? new[] { (0.0, 40f), (0.2, 60f) }
+                : new[] { (0.2, 60f), (1.2, 20f) }));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task TheMenuMarksAValueThatDiffers()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        Shapes<RectShape>(elements)[1].Opacity.Value = 40;
+        editor.HistoryManager.Commit("test setup");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        PropertyEditorViewModel opacity = Editor(tab, Copy<RectShape>(tab).Opacity);
+        PropertyEditorViewModel size = Editor(tab, Copy<RectShape>(tab).Width);
+        var window = new Window { Width = 480, Height = 900, Content = new ElementPropertyTabView { DataContext = tab } };
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            Assert.Multiple(() =>
+            {
+                Assert.That(Badge(window, opacity).IsVisible, Is.True);
+                Assert.That(ToolTip.GetTip(Badge(window, opacity).FindAncestorOfType<Button>()!),
+                    Is.EqualTo(opacity.ValueDifference.Value));
+                Assert.That(Badge(window, size).IsVisible, Is.False);
+                Assert.That(Menu(window, opacity).FindMenuItem("editInlineAnimationItem")!.IsVisible, Is.False,
+                    "the copy has no track on the timeline to show it inline");
+            });
+        }
+        finally { window.Close(); }
+    }
+
+    // An effect that another element lacks takes no row in the view, whichever editor lists the effects.
+    [AvaloniaTest]
+    public async Task TheViewLeavesOutAnEffectAnotherElementLacks()
+    {
+        (EditViewModel editor, Element[] elements) = await OpenElements(() => new RectShape(), () => new RectShape());
+        RectShape[] shapes = Shapes<RectShape>(elements);
+        Effects(shapes[0]).Children.AddRange([new Blur(), new DropShadow()]);
+        Effects(shapes[1]).Children.Add(new DropShadow());
+        editor.HistoryManager.Commit("test setup");
+        using ElementPropertyTabViewModel tab = OpenTab(editor, elements);
+        var filter = (FilterEffectEditorViewModel)Editor(tab, Copy<RectShape>(tab).FilterEffect);
+        filter.IsExpanded.Value = true;
+        var window = new Window { Width = 480, Height = 900, Content = new ElementPropertyTabView { DataContext = tab } };
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            ListItemEditor[] rows = [.. window.GetVisualDescendants().OfType<ListItemEditor>()
+                .Where(row => row.DataContext is ListItemEditorViewModel<FilterEffect>)];
+            Assert.That(rows.Select(row => (((ListItemEditorViewModel<FilterEffect>)row.DataContext!).ItemAccessor.GetValue()?.GetType(), row.IsVisible)),
+                Is.EqualTo(new[] { (typeof(Blur), false), (typeof(DropShadow), true) }));
+        }
+        finally { window.Close(); }
+    }
+
+    private const string LengthTestVideoExtension = ".multi-element-length-video";
+
+    private static string CreateLengthTestVideoFile()
+    {
+        string path = Path.Combine(BeutlHomeIsolation.CurrentHome!, $"replacement-{Guid.NewGuid():N}{LengthTestVideoExtension}");
+        File.WriteAllBytes(path, []);
+        return path;
+    }
+
+    private sealed class LengthTestVideoDecoder : IDecoderInfo
+    {
+        public string Name => "Multi-element length test decoder";
+        public IEnumerable<string> VideoExtensions() => [LengthTestVideoExtension];
+        public IEnumerable<string> AudioExtensions() => [];
+        public MediaReader? Open(string file, MediaOptions options)
+            => Path.GetExtension(file) == LengthTestVideoExtension ? new LengthTestVideoReader() : null;
+    }
+
+    private sealed class LengthTestVideoReader : MediaReader
+    {
+        public override VideoStreamInfo VideoInfo { get; } = new("test", 37, new PixelSize(16, 16), new Rational(25, 1));
+        public override AudioStreamInfo AudioInfo => throw new NotSupportedException();
+        public override bool HasVideo => true;
+        public override bool HasAudio => false;
+        public override bool ReadVideo(int frame, [NotNullWhen(true)] out Ref<Bitmap>? image) { image = null; return false; }
+        public override bool ReadAudio(int start, int length, [NotNullWhen(true)] out AudioBuffer? sound) { sound = null; return false; }
+    }
+
+    private static async Task<(EditViewModel Editor, Element[] Elements)> OpenElements(params Func<EngineObject>[] creates)
+    {
+        (_, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("multiple-elements");
+        for (int i = 0; i < creates.Length; i++)
+        {
+            await TestShell.AddElementAsync(editor, creates[i], MediaTime.FromSeconds(i), MediaTime.FromSeconds(1), i);
+        }
+
+        return (editor, [.. scene.Children.OrderBy(element => element.Start.Value)]);
+    }
+
+    // A tab showing the elements, the first of them selected last.
+    private static ElementPropertyTabViewModel OpenTab(EditViewModel editor, Element[] elements)
+    {
+        IEditorSelection selection = Selection(editor);
+        selection.Select(elements[0]);
+        foreach (Element element in elements.Skip(1))
+        {
+            selection.SelectedElements.Add(element);
+        }
+
+        var tab = new ElementPropertyTabViewModel(editor) { ShowsAllProperties = { Value = true } };
+        tab.Element.Value = elements[0];
+        HeadlessTestHelpers.Settle();
+        Assert.That(tab.MultipleElements.Value?.Elements, Is.EqualTo(elements));
+        return tab;
+    }
+
+    private static IEditorSelection Selection(EditViewModel editor)
+        => (IEditorSelection)editor.GetService(typeof(IEditorSelection))!;
+
+    private static T[] Shapes<T>(Element[] elements) => [.. elements.Select(element => (T)(object)element.Objects[0])];
+
+    private static T Copy<T>(ElementPropertyTabViewModel tab) => (T)(object)tab.DisplayedElement.Value!.Objects[0];
+
+    // The editor of the copy's property among the tab's rows.
+    private static PropertyEditorViewModel Editor(ElementPropertyTabViewModel tab, IProperty property)
+        => PropertyEditorTestHost.Flatten(tab.Items.SelectMany(item => item.Properties), includeGroups: false)
+            .OfType<PropertyEditorViewModel>()
+            .First(editor => editor.EditedProperties.Any(adapter => ReferenceEquals(adapter.GetEngineProperty(), property)));
+
+    [Test]
+    public void CopyValue_clones_a_spring_easing_so_replicated_elements_do_not_share_it()
+    {
+        var shown = new Element();
+        using var replicator = new MultiElementReplicator(
+            new MultiElementCorrespondence(shown), shown, [], _ => true, null);
+        var spring = new SpringEasing(2f, 250f, 3f, -1f);
+
+        var copy = (SpringEasing)replicator.CopyValue(spring, exact: true)!;
+        spring.Mass = 9f;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(copy, Is.Not.SameAs(spring));
+            Assert.That(copy.Mass, Is.EqualTo(2f));
+            Assert.That(copy.Stiffness, Is.EqualTo(250f));
+        });
+    }
+
+    private static bool HasEditor(ElementPropertyTabViewModel tab, IProperty property)
+        => PropertyEditorTestHost.Flatten(tab.Items.SelectMany(item => item.Properties), includeGroups: false)
+            .OfType<PropertyEditorViewModel>()
+            .Any(editor => editor.EditedProperties.Any(adapter => ReferenceEquals(adapter.GetEngineProperty(), property)));
+
+    private static FilterEffectGroup Effects(Drawable drawable) => (FilterEffectGroup)drawable.FilterEffect.Value!;
+
+    private static Type[] EffectTypes(Drawable drawable) => [.. Effects(drawable).Children.Select(effect => effect.GetType())];
+
+    private static GraphModel Graph(Drawable drawable)
+        => ((NodeGraphFilterEffect)Effects(drawable).Children.Single()).Model.Value!;
+
+    // The editor of the copy's effects, opened as the view opens it.
+    private static ListEditorViewModel<FilterEffect> EffectList(ElementPropertyTabViewModel tab, Drawable copy)
+    {
+        var filter = (FilterEffectEditorViewModel)Editor(tab, copy.FilterEffect);
+        filter.IsExpanded.Value = true;
+        HeadlessTestHelpers.Settle();
+        return filter.Group.Value!;
+    }
+
+    private static void Animate(IProperty<float> property, params (double Seconds, float Value)[] keyFrames)
+    {
+        var animation = new KeyFrameAnimation<float>();
+        foreach ((double seconds, float value) in keyFrames)
+        {
+            animation.KeyFrames.Add(new KeyFrame<float>
+            {
+                KeyTime = { Value = MediaTime.FromSeconds(seconds) },
+                Value = { Value = value }
+            });
+        }
+
+        property.SetKeyFrameAnimation(animation);
+    }
+
+    // The bar above the properties that notes what an edit of several elements leaves out.
+    private static RevealHost Banner(ElementPropertyTabView view)
+        => view.FindControl<RevealHost>("multipleElementsBanner")!;
+
+    private static string? NoteText(ElementPropertyTabView view)
+        => view.FindControl<Avalonia.Controls.TextBlock>("editNoteText")!.Text;
+
+    // The mark of differing values on the menu of editor's row.
+    private static Avalonia.Controls.Shapes.Ellipse Badge(Window window, PropertyEditorViewModel editor)
+        => Menu(window, editor).GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>()
+            .Single(ellipse => ellipse.Name == "valueDifferenceBadge");
+
+    private static PropertyEditorMenu Menu(Window window, PropertyEditorViewModel editor)
+        => window.GetVisualDescendants().OfType<PropertyEditorMenu>().Single(menu => ReferenceEquals(menu.DataContext, editor));
+
+    private static (float Width, float Height)[] Sizes(RectShape[] shapes)
+        => [.. shapes.Select(shape => (shape.Width.Value, shape.Height.Value))];
+
+    private static (double Seconds, float Value)[] KeyFrames(IProperty<float> property)
+        => property.GetKeyFrameAnimation() is { } animation
+            ? [.. animation.KeyFrames.Select(keyFrame => (keyFrame.KeyTime.Value.ToSeconds(), (float)keyFrame.Value!))]
+            : [];
+}

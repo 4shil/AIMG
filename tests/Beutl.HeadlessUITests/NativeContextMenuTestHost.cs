@@ -395,3 +395,401 @@ internal static partial class NativeContextMenuTestHost
     {
         int clicks = 0;
         subItemChild.Click += (_, _) => clicks++;
+        MacOSContextMenu menu = await RightClickAsync(window, host, new Point(12, 12));
+        nint app = Send(GetClass("NSApplication"), Selector("sharedApplication"));
+
+        (nint Window, NativeRect Frame) FindMenuWindow(double minX)
+        {
+            nint windows = Send(app, Selector("windows"));
+            nint count = Send(windows, Selector("count"));
+            for (nint i = count - 1; i >= 0; i--)
+            {
+                nint each = Send(windows, Selector("objectAtIndex:"), i);
+                NativeRect rect = GetFrame(each);
+                if (ToManagedString(Send(Send(each, Selector("className")), Selector("description"))) == "NSPopupMenuWindow" && rect.X > minX)
+                    return (each, rect);
+            }
+
+            return default;
+        }
+
+        void Post(nint target, ulong type, NativePoint location)
+        {
+            nint mouse = MouseEvent(
+                GetClass("NSEvent"),
+                Selector("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+                type, location, 0, Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency, Send(target, Selector("windowNumber")), 0, 0,
+                type == 5 ? 0 : 1, type == 1 ? 1 : 0);
+            PostEvent(app, Selector("postEvent:atStart:"), mouse, 0);
+        }
+
+        (nint first, NativeRect frame) = FindMenuWindow(double.MinValue);
+        Console.WriteLine($"The menu window is {frame}");
+        string? highlighted = null;
+        NativePoint at = default;
+        for (double y = frame.Height - 4; y > 0 && highlighted != "Sub menu"; y -= 6)
+        {
+            at = new NativePoint(40, y);
+            Post(first, 5, at);
+            await WaitAsync(60);
+            highlighted = ToManagedString(Send(Send(Open(menu), Selector("highlightedItem")), Selector("title")));
+        }
+
+        Check(highlighted == "Sub menu", $"The pointer highlights an item: {highlighted}");
+        await WaitAsync(500);
+        await CaptureAsync(window, "07-sub-menu");
+        nint subMenu = Send(Send(Open(menu), Selector("highlightedItem")), Selector("submenu"));
+        (nint second, frame) = FindMenuWindow(frame.X);
+        Check(second != 0, "The sub menu opens when the pointer rests on its item.");
+        highlighted = null;
+        for (double y = frame.Height - 4; y > 0 && highlighted != "From the data context"; y -= 6)
+        {
+            at = new NativePoint(40, y);
+            Post(second, 5, at);
+            await WaitAsync(60);
+            highlighted = ToManagedString(Send(Send(subMenu, Selector("highlightedItem")), Selector("title")));
+        }
+
+        Check(highlighted == "From the data context", $"The pointer reaches the sub menu's item: {highlighted}");
+        Post(second, 1, at);
+        Post(second, 2, at);
+        await WaitUntilAsync(() => MacOSContextMenu.Current is null, "The menu should close on the click.");
+        Check(clicks == 1, "A click on the sub menu's item reaches the item.");
+    }
+
+    private static async Task CheckEditorMenusAsync()
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("native-context-menus", duration: MediaTime.FromSeconds(30));
+        await TestShell.AddElementAsync(editor, () => new RectShape(), MediaTime.Zero, MediaTime.FromSeconds(4));
+        var window = new Window
+        {
+            Title = "Native context menu check",
+            Width = 1100,
+            Height = 720,
+            ShowActivated = false,
+            ExtendClientAreaToDecorationsHint = true,
+            Content = new EditView { DataContext = editor }
+        };
+        window.Position = PlaceOnLastScreen(window);
+        Beutl.Controls.ControlConfiguration.SetConfiguration(window, TestShell.Configuration);
+        Beutl.Controls.ControlFonts.SetFonts(window, TestShell.FontManager);
+        Beutl.Controls.ControlNotifications.SetNotifications(window, TestShell.Notifications);
+        window.Show();
+
+        // A clip can run far past the window's edge.
+        ElementView clip = null!;
+        await WaitUntilAsync(() => (clip = window.GetVisualDescendants().OfType<ElementView>().FirstOrDefault()!) != null, "The clip should inflate.");
+        var clipPoint = new Point(60, clip.Bounds.Height / 2);
+        await WaitForHitAsync(window, clip, clipPoint);
+        for (int i = 0; i < 4; i++)
+        {
+            long opened = Stopwatch.GetTimestamp();
+            RightClick(window, clip, clipPoint);
+            await WaitUntilAsync(() => MacOSContextMenu.Current is { IsTracking: true }, "The native menu should open.");
+            Console.WriteLine($"The clip menu, right button up to tracking: {Stopwatch.GetElapsedTime(opened).TotalMilliseconds:F0} ms");
+            await WaitAsync(300);
+            await DismissAsync(MacOSContextMenu.Current!);
+        }
+
+        await ReviewMenuAsync(window, clip, clipPoint, "10-clip");
+
+        // Items of the real menu that act on the clip.
+        var border = clip.FindControl<Border>("border")!;
+        var clipFlyout = (FAMenuFlyout)border.ContextFlyout!;
+        var clipModel = (Beutl.Editor.Components.TimelineTab.ViewModels.ElementViewModel)clip.DataContext!;
+        bool wasEnabled = clipModel.Model.IsEnabled.Value;
+        MacOSContextMenu menu = await RightClickAsync(window, clip, clipPoint);
+        await ChooseAsync(menu, clipFlyout.Items.IndexOf(clip.FindControl<FAToggleMenuFlyoutItem>("enableElement")));
+        await WaitAsync(100);
+        Check(clipModel.Model.IsEnabled.Value != wasEnabled, "The clip's toggle turned the clip off.");
+        menu = await RightClickAsync(window, clip, clipPoint);
+        await ChooseAsync(menu, clipFlyout.Items.IndexOf(clip.FindControl<FAToggleMenuFlyoutItem>("enableElement")));
+        await WaitAsync(100);
+        Check(clipModel.Model.IsEnabled.Value == wasEnabled, "The clip's toggle turned the clip back on.");
+        menu = await RightClickAsync(window, clip, clipPoint);
+        await ChooseAsync(menu, clipFlyout.Items.IndexOf(clip.FindControl<FAMenuFlyoutItem>("rename")));
+        await WaitAsync(200);
+        TextBox renameBox = clip.FindControl<TextBox>("textBox")!;
+        Check(renameBox.IsFocused, "Rename puts the focus in the clip's name box.");
+        await CaptureAsync(window, "10-clip-rename");
+        border.Focus();
+        await WaitAsync(100);
+
+        TimelineTabView timeline = window.GetVisualDescendants().OfType<TimelineTabView>().First();
+        Control panel = timeline.FindControl<Panel>("TimelinePanel")!;
+        await ReviewMenuAsync(window, panel, new Point(Math.Min(panel.Bounds.Width - 20, 700), Math.Min(panel.Bounds.Height - 8, 120)), "11-timeline");
+
+        ToolTabStripItem tab = window.GetVisualDescendants().OfType<ToolTabStripItem>().First();
+        await ReviewMenuAsync(window, tab, new Point(8, tab.Bounds.Height / 2), "12-tab");
+
+        window.Content = null;
+        window.Close();
+        await WaitAsync(100);
+    }
+
+    // Far from where people tend to work, on a screen with room for the menus.
+    private static PixelPoint PlaceOnLastScreen(Window window)
+    {
+        Screen screen = window.Screens.All[^1];
+        PixelRect area = screen.WorkingArea;
+        int pad = (int)(40 * screen.Scaling);
+        int width = (int)(window.Width * screen.Scaling);
+        int height = (int)(window.Height * screen.Scaling);
+        return new PixelPoint(Math.Max(area.X, area.Right - width - pad), Math.Max(area.Y, area.Bottom - height - pad));
+    }
+
+    private const int PostClickWaitMs = 200;
+
+    private static async Task<MacOSContextMenu> RightClickAsync(TopLevel window, Control target, Point position)
+    {
+        // A click anywhere on the desktop closes a menu, and people go on working during this run. Whether the menu
+        // closed for that shows in the log.
+        for (int attempt = 0; ; attempt++)
+        {
+            await WaitForHitAsync(window, target, position);
+            RightClick(window, target, position);
+            await WaitUntilAsync(() => MacOSContextMenu.Current is { IsTracking: true }, "The native menu should open.");
+            MacOSContextMenu menu = MacOSContextMenu.Current!;
+            await WaitAsync(PostClickWaitMs);
+            if (ReferenceEquals(MacOSContextMenu.Current, menu))
+                return menu;
+
+            nint app = Send(GetClass("NSApplication"), Selector("sharedApplication"));
+            Console.WriteLine($"The menu closed by itself: active {SendBool(app, Selector("isActive"))}, pressed buttons {Send(GetClass("NSEvent"), Selector("pressedMouseButtons"))}");
+            if (attempt == 2)
+                throw new InvalidOperationException("The native menu keeps closing by itself.");
+        }
+    }
+
+    // Captures and dumps a menu, again if something on the desktop closes it meanwhile.
+    private static async Task ReviewMenuAsync(TopLevel window, Control target, Point position, string name)
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            MacOSContextMenu menu = await RightClickAsync(window, target, position);
+            await CaptureAsync((Window)window, name);
+            if (ReferenceEquals(MacOSContextMenu.Current, menu))
+            {
+                await WriteDumpAsync(menu, name);
+                await DismissAsync(menu);
+                return;
+            }
+
+            Console.WriteLine($"The {name} menu closed during its capture.");
+        }
+
+        throw new InvalidOperationException($"The {name} menu keeps closing by itself.");
+    }
+
+    // A click needs a rendered frame to hit anything.
+    private static Task WaitForHitAsync(TopLevel window, Control target, Point position) => WaitUntilAsync(() =>
+        target.TranslatePoint(position, window) is { } at
+        && window.InputHitTest(at) is Visual hit
+        && (ReferenceEquals(hit, target) || target.IsVisualAncestorOf(hit)), "The control should be on the screen.");
+
+    private static async Task<MacOSContextMenu> WaitForMenuAsync()
+    {
+        await WaitUntilAsync(() => MacOSContextMenu.Current is { IsTracking: true }, "The native menu should open.");
+        await WaitAsync(PostClickWaitMs);
+        return MacOSContextMenu.Current!;
+    }
+
+    // A menu that closed has been released, and reading it would crash.
+    private static nint Open(MacOSContextMenu menu) => ReferenceEquals(MacOSContextMenu.Current, menu)
+        ? menu.Handle
+        : throw new InvalidOperationException("The native menu closed by itself.");
+
+    private static async Task ChooseAsync(MacOSContextMenu menu, int index)
+    {
+        SendVoid(Open(menu), Selector("performActionForItemAtIndex:"), index);
+        await DismissAsync(menu);
+    }
+
+    // For an item whose handler opens another menu, where choosing ends with that one tracking.
+    private static async Task ChooseAndAwaitNextAsync(MacOSContextMenu menu, int index)
+    {
+        SendVoid(Open(menu), Selector("performActionForItemAtIndex:"), index);
+        SendVoid(Open(menu), Selector("cancelTracking"));
+        await WaitUntilAsync(
+            () => MacOSContextMenu.Current is { IsTracking: true } current && !ReferenceEquals(current, menu),
+            "The next native menu should open.");
+    }
+
+    private static async Task DismissAsync(MacOSContextMenu menu)
+    {
+        SendVoid(Open(menu), Selector("cancelTracking"));
+        await WaitUntilAsync(() => MacOSContextMenu.Current is null, "The native menu should close.");
+    }
+
+    // The menu opens at the position Avalonia saw, wherever the real pointer is.
+    private static void RightClick(TopLevel window, Control target, Point position)
+    {
+        var handle = (IMacOSTopLevelPlatformHandle)window.TryGetPlatformHandle()!;
+        Point client = target.TranslatePoint(position, window)!.Value;
+        nint pool = Send(GetClass("NSAutoreleasePool"), Selector("new"));
+        NativePoint inWindow = ConvertPoint(handle.NSView, Selector("convertPoint:toView:"), new NativePoint(client.X, client.Y), 0);
+        nint number = Send(handle.NSWindow, Selector("windowNumber"));
+        double timestamp = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+        nint CreateEvent(ulong type, float pressure) => MouseEvent(
+            GetClass("NSEvent"),
+            Selector("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+            type, inWindow, 0, timestamp, number, 0, 0, 1, pressure);
+        Send(handle.NSView, Selector("rightMouseDown:"), CreateEvent(3, 1));
+        Send(handle.NSView, Selector("rightMouseUp:"), CreateEvent(4, 0));
+        Send(pool, Selector("drain"));
+    }
+
+    private static async Task CaptureAsync(Window window, string name)
+    {
+        PixelPoint from = window.PointToScreen(new Point(-16, -16));
+        PixelPoint to = window.PointToScreen(new Point(window.ClientSize.Width + 16, window.ClientSize.Height + 16));
+        string path = Path.Combine(s_output, name + ".png");
+        using Process process = Process.Start("screencapture", ["-x", $"-R{from.X},{from.Y},{to.X - from.X},{to.Y - from.Y}", path]);
+        await process.WaitForExitAsync();
+        Console.WriteLine($"{name}: {(File.Exists(path) ? "captured" : "NOT captured")}");
+    }
+
+    private static async Task WriteDumpAsync(MacOSContextMenu menu, string name)
+    {
+        string dump = Dump(Open(menu));
+        Console.WriteLine($"--- {name}{Environment.NewLine}{dump}");
+        await File.WriteAllTextAsync(Path.Combine(s_output, name + ".txt"), dump);
+    }
+
+    private static string Dump(nint menu)
+    {
+        var builder = new StringBuilder();
+        Append(menu, 0);
+        return builder.ToString();
+
+        void Append(nint current, int depth)
+        {
+            nint count = Send(current, Selector("numberOfItems"));
+            for (nint i = 0; i < count; i++)
+            {
+                nint item = Send(current, Selector("itemAtIndex:"), i);
+                builder.Append(' ', depth * 2);
+                if (SendBool(item, Selector("isSeparatorItem")))
+                {
+                    builder.Append("---");
+                }
+                else
+                {
+                    builder.Append(ToManagedString(Send(item, Selector("title"))));
+                    string key = ToManagedString(Send(item, Selector("keyEquivalent"))) ?? "";
+                    if (key.Length > 0)
+                        builder.Append($"  [key {string.Join("+", key.Select(c => ((int)c).ToString("X")))} mask {Send(item, Selector("keyEquivalentModifierMask")):X}]");
+                    if (!SendBool(item, Selector("isEnabled"))) builder.Append("  (disabled)");
+                    if (Send(item, Selector("state")) != 0) builder.Append("  (checked)");
+                    if (Send(item, Selector("image")) != 0) builder.Append("  (icon)");
+                }
+
+                if (SendBool(item, Selector("isHidden"))) builder.Append("  (hidden)");
+                builder.AppendLine();
+                if (SendBool(item, Selector("hasSubmenu")))
+                    Append(Send(item, Selector("submenu")), depth + 1);
+            }
+        }
+    }
+
+    private static void Check(bool condition, string message)
+    {
+        Console.WriteLine($"{(condition ? "PASS" : "FAIL")}: {message}");
+        if (!condition) s_failures++;
+    }
+
+    private static Task WaitAsync(int milliseconds) => Task.Delay(milliseconds);
+
+    private static async Task WaitUntilAsync(Func<bool> condition, string message)
+    {
+        var elapsed = Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (elapsed.Elapsed > TimeSpan.FromSeconds(5))
+                throw new TimeoutException(message);
+            await Task.Delay(1);
+        }
+    }
+
+    // A struct this large comes back in memory on x64, through another entry point.
+    private static NativeRect GetFrame(nint window)
+    {
+        if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
+            return SendRect(window, Selector("frame"));
+
+        SendRectInMemory(out NativeRect frame, window, Selector("frame"));
+        return frame;
+    }
+
+    private static string? ToManagedString(nint value) =>
+        value == 0 ? null : Marshal.PtrToStringUTF8(Send(value, Selector("UTF8String")));
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct NativePoint(double X, double Y);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct NativeRect(double X, double Y, double Width, double Height);
+
+    [LibraryImport(ObjC, EntryPoint = "objc_msgSend")]
+    private static partial NativeRect SendRect(nint receiver, nint selector);
+
+    [LibraryImport(ObjC, EntryPoint = "objc_msgSend_stret")]
+    private static partial void SendRectInMemory(out NativeRect result, nint receiver, nint selector);
+
+    [LibraryImport(ObjC, EntryPoint = "objc_msgSend")]
+    private static partial void PostEvent(nint receiver, nint selector, nint nativeEvent, byte atStart);
+
+    [LibraryImport(ObjC, EntryPoint = "objc_msgSend")]
+    private static partial NativePoint ConvertPoint(nint receiver, nint selector, NativePoint point, nint view);
+
+    [LibraryImport(ObjC, EntryPoint = "objc_msgSend")]
+    private static partial nint MouseEvent(
+        nint receiver, nint selector, ulong type, NativePoint location, ulong flags, double timestamp, nint windowNumber,
+        nint context, nint eventNumber, nint clickCount, float pressure);
+
+    [LibraryImport(ObjC, EntryPoint = "objc_msgSend")]
+    private static partial void SendVoid(nint receiver, nint selector);
+
+    [LibraryImport(ObjC, EntryPoint = "objc_msgSend")]
+    private static partial void SendVoid(nint receiver, nint selector, nint argument);
+
+    [LibraryImport(ObjC, EntryPoint = "objc_msgSend")]
+    [return: MarshalAs(UnmanagedType.I1)]
+    private static partial bool SendBool(nint receiver, nint selector);
+}
+
+[TestFixture]
+public class NativeContextMenuIntegrationTests
+{
+    // The menus read Avalonia's internal pointer position by name, so this finds a rename without a Mac.
+    [AvaloniaTest]
+    public void The_pointer_position_of_a_window_is_readable()
+    {
+        Assert.That(() => NativeContextMenus.GetLastPointerPosition(new Window()), Throws.Nothing);
+    }
+
+    [Test]
+    [Explicit("Opens real menus on the screen for several seconds.")]
+    [Platform("MacOSX")]
+    public async Task Native_menus_stand_in_for_avalonia_menus()
+    {
+        var start = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true };
+        start.ArgumentList.Add(typeof(NativeTimelineTestHost).Assembly.Location);
+        start.ArgumentList.Add("--native-context-menu");
+        start.ArgumentList.Add(TestContext.CurrentContext.WorkDirectory);
+        using Process process = Process.Start(start)!;
+        Task<string> output = process.StandardOutput.ReadToEndAsync();
+        Task<string> error = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        catch
+        {
+            process.Kill(entireProcessTree: true);
+            throw;
+        }
+        Assert.That(process.ExitCode, Is.Zero, await output + "\n" + await error);
+    }
+}

@@ -861,3 +861,867 @@ internal static partial class NativeBrowserFrameTestHost
         server.MapGet("/media-referrer", () => Results.Content("""
             <meta id='earlier' name='referrer' content='no-referrer'>
             <meta name='referrer' content='strict-origin'>
+            <a href='/media.mp3'>download</a>
+            """, "text/html"));
+        await server.StartAsync(token);
+        var origin = new Uri(server.Urls.Single());
+        Uri initialPage = new(origin, "/source?header=origin&apply=no-referrer");
+        var browser = new NativeWebView();
+        var editor = TestShell.CreateEditorContextMock();
+        editor.Setup(x => x.GetService(typeof(Beutl.Configuration.GlobalConfiguration))).Returns(TestShell.Configuration);
+        editor.Setup(x => x.GetService(typeof(Beutl.Media.FontManager))).Returns(TestShell.FontManager);
+        editor.Setup(x => x.GetService(typeof(Beutl.Media.Decoding.DecoderRegistry))).Returns(TestShell.Decoders);
+        editor.Setup(x => x.GetService(typeof(Beutl.Services.INotificationService))).Returns(TestShell.Notifications);
+        using var vm = new WebBrowserTabViewModel(editor.Object, initialPage);
+        using var downloads = new TemporaryDirectory();
+        using var view = new WebBrowserTabView(uri =>
+        {
+            browser.Source = uri;
+            return browser;
+        }, () => (true, null, false))
+        { DataContext = vm };
+        view.DownloadOptionsSelector = (_, _) =>
+            Task.FromResult<WebBrowserTabView.BrowserDownloadOptions?>(new(downloads.Path, false));
+
+        async Task Load(Uri page, Action? navigate = null)
+        {
+            var loaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Loaded(object? sender, WebViewNavigationCompletedEventArgs e)
+            {
+                if (e.IsSuccess && e.Request == page) loaded.TrySetResult();
+            }
+            browser.NavigationCompleted += Loaded;
+            try
+            {
+                if (navigate != null) navigate();
+                else
+                {
+                    vm.Address.Value = page.AbsoluteUri;
+                    view.NavigateFromAddress();
+                }
+                await loaded.Task.WaitAsync(token);
+            }
+            finally { browser.NavigationCompleted -= Loaded; }
+            while (await browser.InvokeScript("window.__beutlDownloadsInstalled === true") != "true")
+                await Task.Delay(20, token);
+        }
+
+        async Task CheckDownload(Uri page, string expected, string description, bool probe = false)
+        {
+            if (probe)
+                Assert.That(await probes.Reader.ReadAsync(token), Is.EqualTo(expected), $"Native fetch on {description}");
+            int before = vm.Profile.Downloads.Count;
+            await ClickDownloadLinkAsync(browser, token);
+            string referrer = await requests.Reader.ReadAsync(token);
+            while (vm.Profile.Downloads.Count == before) await Task.Delay(20, token);
+            Assert.That(referrer, Is.EqualTo(expected), description);
+            Assert.That(vm.Profile.Downloads.Count, Is.EqualTo(before + 1));
+            // The link script took the click, so Beutl downloaded the file while the page stayed.
+            Assert.That(vm.CurrentUri, Is.EqualTo(page), description);
+        }
+
+        async Task Check(string query, string expected, bool probe = false)
+        {
+            Uri page = new(origin, "/source?" + query);
+            await Load(page);
+            await CheckDownload(page, expected, query, probe);
+        }
+
+        await Load(initialPage, () => window.Content = view);
+        await CheckDownload(initialPage, "", initialPage.Query, probe: true);
+        await Check("header=no-referrer&apply=origin", origin.AbsoluteUri, probe: true);
+        await Check("header=no-referrer&apply=origin&later", origin.AbsoluteUri, probe: true);
+        await Check("header=origin&apply=no-referrer&later", "", probe: true);
+        await Check("meta=origin&apply=no-referrer&prepend", "", probe: true);
+
+        var mediaPage = new Uri(origin, "/media-referrer");
+        await Load(mediaPage);
+        await CheckDownload(mediaPage, origin.AbsoluteUri, "before the media change");
+        await browser.InvokeScript("""
+            document.getElementById('earlier').media = 'not all';
+            void fetch('/referrer-probe', { cache: 'no-store' });
+            """).WaitAsync(token);
+        await CheckDownload(mediaPage, "", "after the media change", probe: true);
+
+        if (!OperatingSystem.IsLinux())
+        {
+            // The Windows and macOS handlers also supply the document's response header.
+            await Check("header=no-referrer", "");
+            await Check("header=same-origin&cross", "");
+            await Check("header=same-origin", origin.AbsoluteUri);
+        }
+        await Check("header=no-referrer&link=origin", origin.AbsoluteUri);
+        await Check("header=origin&meta=no-referrer", "");
+        await Check("", origin.AbsoluteUri);
+
+        if (OperatingSystem.IsMacOS())
+        {
+            await Check("header=no-referrer&header=same-origin", origin.AbsoluteUri);
+            await Check("header=no-referrer&header=same-origin&cross", "");
+
+            Uri page = new(origin, "/source?header=no-referrer");
+            Uri pushed = new(origin, "/source?header=no-referrer&pushed");
+            await Load(page);
+            await browser.InvokeScript($"history.pushState(null, '', {JsonSerializer.Serialize(pushed.AbsoluteUri)})");
+            int before = Volatile.Read(ref sourceRequests);
+            await Load(new Uri(origin, "/plain"));
+            Button back = view.GetVisualDescendants().OfType<Button>()
+                .Single(button => Equals(ToolTip.GetTip(button), Strings.Back));
+            Assert.That(back.IsEnabled, Is.True);
+            back.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            while (vm.CurrentUri != pushed || await browser.InvokeScript(
+                $"location.href === {JsonSerializer.Serialize(pushed.AbsoluteUri)} && window.__beutlDownloadsInstalled === true") != "true")
+                await Task.Delay(20, token);
+            Assert.That(Volatile.Read(ref sourceRequests), Is.EqualTo(before), "The source document must be restored from the back-forward cache.");
+            await CheckDownload(pushed, "", "back-forward cache restore after pushState");
+        }
+    }
+
+    private static async Task ClickDownloadLinkAsync(NativeWebView browser, CancellationToken token)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            // WebView2 can finish navigation before its new document is ready for input hit testing.
+            await browser.InvokeScript("requestAnimationFrame(() => requestAnimationFrame(() => window.downloadLinkReady = true))");
+            while (await browser.InvokeScript("window.downloadLinkReady === true") != "true")
+                await Task.Delay(20, token);
+        }
+        using JsonDocument point = JsonDocument.Parse(WebBrowserTabView.NormalizePageTitle(await browser.InvokeScript("""
+            (() => {
+                const rect = document.querySelector('a').getBoundingClientRect();
+                return JSON.stringify({x: rect.x + rect.width / 2, y: rect.y + rect.height / 2});
+            })()
+            """))!);
+        double x = point.RootElement.GetProperty("x").GetDouble();
+        double y = point.RootElement.GetProperty("y").GetDouble();
+        if (OperatingSystem.IsMacOS())
+        {
+            var apple = (IAppleWKWebViewPlatformHandle)browser.TryGetPlatformHandle()!;
+            nint wkWebView = apple.GetWKWebViewRetained();
+            Assert.That(wkWebView, Is.Not.EqualTo(nint.Zero));
+            try
+            {
+                if (!SendBool(wkWebView, Selector("isFlipped")))
+                {
+                    // x64 returns CGRect through objc_msgSend_stret; arm64 uses objc_msgSend.
+                    CGRect bounds;
+                    if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
+                        bounds = SendRect(wkWebView, Selector("bounds"));
+                    else
+                        SendRectInMemory(out bounds, wkWebView, Selector("bounds"));
+                    y = bounds.Height - y;
+                }
+                CGPoint location = ConvertPoint(wkWebView, Selector("convertPoint:toView:"), new CGPoint(x, y), 0);
+                nint number = Send(Send(wkWebView, Selector("window")), Selector("windowNumber"));
+                double timestamp = SendDouble(Send(GetClass("NSProcessInfo"), Selector("processInfo")), Selector("systemUptime"));
+                nint CreateEvent(ulong type, float pressure) => MouseEvent(GetClass("NSEvent"),
+                    Selector("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+                    type, location, 0, timestamp, number, 0, 0, 1, pressure);
+                // Sending NSEvents directly produces trusted clicks even in this invisible window.
+                SendVoid(wkWebView, Selector("mouseDown:"), CreateEvent(1, 1));
+                SendVoid(wkWebView, Selector("mouseUp:"), CreateEvent(2, 0));
+            }
+            finally { SendVoid(wkWebView, Selector("release")); }
+            return;
+        }
+        if (OperatingSystem.IsLinux())
+        {
+            if (browser.TryGetPlatformHandle() is IGtkWebViewPlatformHandle gtk)
+            {
+                await ClickGtkDownloadLinkAsync(gtk.WebKitWebView, x, y).WaitAsync(token);
+            }
+            else
+            {
+                Assert.That(browser.TryGetPlatformHandle(), Is.InstanceOf<ILinuxWpePlatformHandle>());
+                using var pointer = new Pointer(Pointer.GetNextFreeId(), PointerType.Mouse, isPrimary: true);
+                var root = TopLevel.GetTopLevel(browser)!;
+                Point position = browser.TranslatePoint(new Point(x, y), root)!.Value;
+                browser.RaiseEvent(new PointerPressedEventArgs(browser, pointer, root, position, 0,
+                    new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.LeftButtonPressed), KeyModifiers.None));
+                browser.RaiseEvent(new PointerReleasedEventArgs(browser, pointer, root, position, 0,
+                    new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.LeftButtonReleased), KeyModifiers.None, MouseButton.Left));
+            }
+            return;
+        }
+        var handle = (IWindowsWebView2PlatformHandle)browser.TryGetPlatformHandle()!;
+        nint webView = handle.CoreWebView2;
+        Assert.That(webView, Is.Not.EqualTo(nint.Zero));
+        Marshal.AddRef(webView);
+        try
+        {
+            await DispatchMouseEvent(webView, "mousePressed", x, y).WaitAsync(token);
+            await DispatchMouseEvent(webView, "mouseReleased", x, y).WaitAsync(token);
+        }
+        finally { Marshal.Release(webView); }
+    }
+
+    private static unsafe Task ClickGtkDownloadLinkAsync(nint webView, double x, double y) =>
+        LinuxWebKit.OnGlibAsync(webView, () =>
+        {
+            nint window = GtkWidgetGetWindow(webView);
+            nint pointer = GdkSeatGetPointer(GdkDisplayGetDefaultSeat(GdkDisplayGetDefault()));
+            SendButton(4 /* GDK_BUTTON_PRESS */, 0);
+            SendButton(7 /* GDK_BUTTON_RELEASE */, 1 << 8 /* GDK_BUTTON1_MASK */);
+
+            void SendButton(int type, uint state)
+            {
+                nint ev = GdkEventNew(type);
+                try
+                {
+                    var button = (GdkEventButton*)ev;
+                    button->Window = LinuxWebKit.ObjectRef(window);
+                    button->SendEvent = 1;
+                    button->X = x;
+                    button->Y = y;
+                    button->State = state;
+                    button->Button = 1;
+                    GdkEventSetDevice(ev, pointer);
+                    GtkWidgetEvent(webView, ev);
+                }
+                finally { GdkEventFree(ev); }
+            }
+        });
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GdkEventButton
+    {
+        public int Type;
+        public nint Window;
+        public sbyte SendEvent;
+        public uint Time;
+        public double X;
+        public double Y;
+        public nint Axes;
+        public uint State;
+        public uint Button;
+    }
+
+    [LibraryImport("libgdk-3.so.0", EntryPoint = "gdk_display_get_default_seat")]
+    private static partial nint GdkDisplayGetDefaultSeat(nint display);
+
+    [LibraryImport("libgdk-3.so.0", EntryPoint = "gdk_seat_get_pointer")]
+    private static partial nint GdkSeatGetPointer(nint seat);
+
+    [LibraryImport("libgdk-3.so.0", EntryPoint = "gdk_event_set_device")]
+    private static partial void GdkEventSetDevice(nint ev, nint device);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct CGPoint(double X, double Y);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct CGRect(double X, double Y, double Width, double Height);
+
+    [LibraryImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
+    private static partial CGRect SendRect(nint receiver, nint selector);
+
+    [LibraryImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend_stret")]
+    private static partial void SendRectInMemory(out CGRect result, nint receiver, nint selector);
+
+    [LibraryImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
+    private static partial CGPoint ConvertPoint(nint receiver, nint selector, CGPoint point, nint view);
+
+    [LibraryImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
+    private static partial nint MouseEvent(nint receiver, nint selector, ulong type, CGPoint location, ulong flags,
+        double timestamp, nint windowNumber, nint context, nint eventNumber, nint clickCount, float pressure);
+
+    private static unsafe Task DispatchMouseEvent(nint webView, string type, double x, double y)
+    {
+        var handler = new MouseEventCompletedHandler();
+        void* callback = ComInterfaceMarshaller<IDevToolsMethodCompletedHandler>.ConvertToUnmanaged(handler);
+        try
+        {
+            string parameters = JsonSerializer.Serialize(new { type, x, y, button = "left", clickCount = 1 });
+            fixed (char* method = "Input.dispatchMouseEvent")
+            fixed (char* json = parameters)
+            {
+                // ICoreWebView2::CallDevToolsProtocolMethod
+                Marshal.ThrowExceptionForHR(((delegate* unmanaged[Stdcall]<nint, char*, char*, void*, int>)WebView2Vtable.Method(webView, 36))(
+                    webView, method, json, callback));
+            }
+            return handler.Completed.Task;
+        }
+        finally { ComInterfaceMarshaller<IDevToolsMethodCompletedHandler>.Free(callback); }
+    }
+
+    [GeneratedComClass]
+    private sealed partial class MouseEventCompletedHandler : IDevToolsMethodCompletedHandler
+    {
+        internal readonly TaskCompletionSource Completed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Invoke(int errorCode, nint returnObjectAsJson)
+        {
+            if (errorCode < 0) Completed.TrySetException(Marshal.GetExceptionForHR(errorCode)!);
+            else Completed.TrySetResult();
+        }
+    }
+
+    private static async Task CheckNewTabReferrersAsync(Window window, CancellationToken token)
+    {
+        await using var server = WebApplication.CreateSlimBuilder().Build();
+        server.Urls.Add("http://127.0.0.1:0");
+        var requests = System.Threading.Channels.Channel.CreateUnbounded<string>();
+        var probeReferrer = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.MapGet("/referrer-probe", (HttpContext context) =>
+        {
+            probeReferrer.TrySetResult(context.Request.Headers.Referer.ToString());
+            return Results.NoContent();
+        });
+        var loading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.MapGet("/defer", async () =>
+        {
+            loading.TrySetResult();
+            await finishLoad.Task.WaitAsync(token);
+            return Results.NoContent();
+        });
+        server.MapGet("/opened", (HttpContext context) =>
+        {
+            requests.Writer.TryWrite(context.Request.Headers.Referer.ToString());
+            return Results.Content("<title>Opened</title>", "text/html");
+        });
+        server.MapGet("/media.mp3", (HttpContext context) =>
+        {
+            requests.Writer.TryWrite(context.Request.Headers.Referer.ToString());
+            return Results.Redirect($"http://localhost:{context.Connection.LocalPort}/track.mp3");
+        });
+        server.MapGet("/track.mp3", (HttpContext context) =>
+        {
+            requests.Writer.TryWrite(context.Request.Headers.Referer.ToString());
+            return Results.Bytes("ID3sample"u8.ToArray(), "audio/mpeg");
+        });
+        server.MapGet("/attachment", (HttpContext context) =>
+        {
+            context.Response.Headers["Referrer-Policy"] = "no-referrer";
+            return Results.Bytes("file"u8.ToArray(), "application/octet-stream", "sample.zip");
+        });
+        server.MapGet("/source", (HttpContext context) =>
+        {
+            if (context.Request.Query.ContainsKey("header")) context.Response.Headers["Referrer-Policy"] = "origin, no-referrer";
+            string meta = context.Request.Query.ContainsKey("meta") ? "<meta name='referrer' content='no-referrer'>" : "";
+            string delay = context.Request.Query.ContainsKey("loading") ? "<img src='/defer'>" : "";
+            string destination = context.Request.Query.ContainsKey("same") ? "/opened" : $"http://localhost:{context.Connection.LocalPort}/opened";
+            return Results.Content($"{meta}<a href='{destination}' target='_blank'>open</a>{delay}", "text/html");
+        });
+        await server.StartAsync(token);
+        var origin = new Uri(server.Urls.Single());
+        var browser = new NativeWebView();
+        var editor = TestShell.CreateEditorContextMock();
+        editor.Setup(x => x.GetService(typeof(Beutl.Configuration.GlobalConfiguration))).Returns(TestShell.Configuration);
+        editor.Setup(x => x.GetService(typeof(Beutl.Media.FontManager))).Returns(TestShell.FontManager);
+        editor.Setup(x => x.GetService(typeof(Beutl.Media.Decoding.DecoderRegistry))).Returns(TestShell.Decoders);
+        editor.Setup(x => x.GetService(typeof(Beutl.Services.INotificationService))).Returns(TestShell.Notifications);
+        using var vm = new WebBrowserTabViewModel(editor.Object, WebBrowserTabViewModel.BlankPage);
+        using var opener = new WebBrowserTabView(_ => browser, () => (true, null, false)) { DataContext = vm };
+        using var downloads = new TemporaryDirectory();
+        var attachmentOffered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        opener.DownloadOptionsSelector = (uri, _) =>
+        {
+            if (uri.AbsolutePath != "/attachment")
+                return Task.FromResult<WebBrowserTabView.BrowserDownloadOptions?>(new(downloads.Path, false));
+            attachmentOffered.TrySetResult();
+            return Task.FromResult<WebBrowserTabView.BrowserDownloadOptions?>(null);
+        };
+        var openedHost = new ContentControl();
+        window.Content = new Grid { Children = { opener, openedHost } };
+        WebBrowserTabViewModel? opened = null;
+        WebBrowserTabView? openedView = null;
+        int count = 0;
+        editor.Setup(x => x.OpenToolTab(It.IsAny<IToolContext>())).Returns<IToolContext>(tab =>
+        {
+            count++;
+            openedView?.Dispose();
+            opened?.Dispose();
+            opened = (WebBrowserTabViewModel)tab;
+            openedHost.Content = openedView = new WebBrowserTabView { DataContext = opened };
+            return true;
+        });
+
+        async Task Load(string query, Func<Task>? whileLoading = null)
+        {
+            Uri uri = new(origin, "/source?" + query);
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Loaded(object? sender, WebViewNavigationCompletedEventArgs e)
+            {
+                if (e.IsSuccess && e.Request == uri) done.TrySetResult();
+            }
+            browser.NavigationCompleted += Loaded;
+            try
+            {
+                vm.Address.Value = uri.AbsoluteUri;
+                opener.NavigateFromAddress();
+                if (whileLoading != null)
+                {
+                    await loading.Task.WaitAsync(token);
+                    try { await whileLoading(); }
+                    finally { finishLoad.TrySetResult(); }
+                }
+                await done.Task.WaitAsync(token);
+            }
+            finally { browser.NavigationCompleted -= Loaded; }
+        }
+
+        async Task Check(string script, string expected)
+        {
+            int before = count;
+            await browser.InvokeScript(script);
+            string header = await requests.Reader.ReadAsync(token);
+            Assert.That(header, Is.EqualTo(expected), script);
+            Assert.That(count, Is.EqualTo(before + 1), script);
+            await opened!.IsLoading.FirstAsync(loading => !loading).ToTask(token);
+        }
+
+        async Task CheckMediaRedirect(string policy, string expectedRedirect)
+        {
+            int before = vm.Profile.Downloads.Count;
+            await browser.InvokeScript($$"""
+                (() => {
+                    const a = document.createElement('a');
+                    a.href = '/media.mp3?{{policy}}';
+                    a.target = '_blank';
+                    a.referrerPolicy = '{{policy}}';
+                    document.body.append(a);
+                    a.click();
+                    a.remove();
+                })()
+                """);
+            Assert.That(await requests.Reader.ReadAsync(token), Is.EqualTo(origin.AbsoluteUri), policy);
+            Assert.That(await requests.Reader.ReadAsync(token), Is.EqualTo(expectedRedirect), policy);
+            while (vm.Profile.Downloads.Count == before) await Task.Delay(20, token);
+        }
+
+        try
+        {
+            await Load("normal&loading", async () =>
+            {
+                await Check("window.open(document.querySelector('a').href)", origin.AbsoluteUri);
+            });
+            await Check("document.querySelector('a').click()", origin.AbsoluteUri);
+            await Check("history.pushState({}, '', '/items?view=list'); document.querySelector('a').click()", origin.AbsoluteUri);
+            await Check("history.replaceState({}, '', '/items?view=grid'); window.open(document.querySelector('a').href)", origin.AbsoluteUri);
+            await Check("document.querySelector('a').rel='noreferrer'; document.querySelector('a').click()", "");
+            await Check("document.querySelector('a').rel=''; document.querySelector('a').referrerPolicy='same-origin'; document.querySelector('a').click()", "");
+            await Check("document.querySelector('a').referrerPolicy='no-referrer'; document.querySelector('a').click()", "");
+            await Check("window.open(document.querySelector('a').href, '_blank')", origin.AbsoluteUri);
+            await Check("window.open(document.querySelector('a').href, '_blank', 'noreferrer')", "");
+            await Check("window.open(document.querySelector('a').href, '_blank', 'noopener,NoReferrer')", "");
+            await Load("same");
+            await CheckMediaRedirect("same-origin", "");
+            if (OperatingSystem.IsWindows())
+            {
+                await Check("window.open(document.querySelector('a').href, 'preview')", origin.AbsoluteUri);
+                await Check("window.open(document.querySelector('a').href, 'preview', 'noreferrer')", "");
+                await Check("document.querySelector('a').target='preview'; document.querySelector('a').click()", origin.AbsoluteUri);
+                await Check("document.querySelector('a').referrerPolicy='no-referrer'; document.querySelector('a').click()", "");
+                int beforeFrame = count;
+                await browser.InvokeScript("""
+                    const frame = document.createElement('iframe');
+                    frame.name = 'preview';
+                    const frameUrl = new URL('/source', location.href);
+                    frameUrl.hostname = 'localhost';
+                    frame.src = frameUrl;
+                    document.body.append(frame);
+                    const link = document.querySelector('a');
+                    link.href = new URL('/opened', frameUrl);
+                    link.referrerPolicy = 'origin';
+                    """);
+                while (await browser.InvokeScript("document.querySelector('iframe').contentDocument === null") != "true")
+                    await Task.Delay(20, token);
+                await browser.InvokeScript("document.querySelector('a').click()");
+                Assert.That(await requests.Reader.ReadAsync(token), Is.EqualTo(origin.AbsoluteUri));
+                Assert.That(count, Is.EqualTo(beforeFrame), "The named link should navigate the existing iframe");
+                await Check("window.open(document.querySelector('a').href, 'otherPreview')", origin.AbsoluteUri);
+                await Check("document.querySelector('a').target='otherPreview'; document.querySelector('a').click()", origin.AbsoluteUri);
+                await browser.InvokeScript("document.querySelector('a').target='preview'");
+                beforeFrame = count;
+                await browser.InvokeScript("window.open(document.querySelector('a').href, 'preview')");
+                Assert.That(await requests.Reader.ReadAsync(token), Is.EqualTo(origin.AbsoluteUri));
+                Assert.That(count, Is.EqualTo(beforeFrame), "The named window.open should navigate the existing iframe");
+                await Check("window.open(document.querySelector('a').href, 'otherPreview')", origin.AbsoluteUri);
+                await Check("window.open(document.querySelector('a').href, 'preview', 'noopener')", origin.AbsoluteUri);
+                await Check("document.querySelector('a').rel='noopener'; document.querySelector('a').click()", origin.AbsoluteUri);
+                // A stale iframe decision must not override a new tab's no-referrer policy.
+                beforeFrame = count;
+                await browser.InvokeScript("document.querySelector('a').rel=''; document.querySelector('a').click()");
+                Assert.That(await requests.Reader.ReadAsync(token), Is.EqualTo(origin.AbsoluteUri));
+                Assert.That(count, Is.EqualTo(beforeFrame), "The named link should navigate the existing iframe");
+                await Check("""
+                    document.querySelector('iframe').remove();
+                    document.querySelector('a').referrerPolicy = 'no-referrer';
+                    document.querySelector('a').click()
+                    """, "");
+                await browser.InvokeScript("""
+                    document.querySelector('a').href = '/opened';
+                    document.querySelector('a').target = '_blank';
+                    document.querySelector('a').rel = '';
+                    document.querySelector('a').removeAttribute('referrerpolicy');
+                    """);
+                await Check("""
+                    document.querySelector('a').addEventListener('click', e => e.stopPropagation(), {once:true});
+                    document.querySelector('a').click()
+                    """, origin.AbsoluteUri);
+                await Check("""
+                    document.body.addEventListener('click', e => e.stopPropagation(), {once:true});
+                    document.body.addEventListener('click', e => e.target.referrerPolicy='no-referrer', {once:true});
+                    document.querySelector('a').click()
+                    """, "");
+                await Check("""
+                    document.body.addEventListener('click', e => { e.stopPropagation(); e.target.referrerPolicy='origin' }, {once:true, capture:true});
+                    document.querySelector('a').click()
+                    """, origin.AbsoluteUri);
+                await browser.InvokeScript("document.querySelector('a').removeAttribute('referrerpolicy')");
+                await CheckMediaRedirect("origin", origin.AbsoluteUri);
+                await browser.InvokeScript("location.assign('/attachment')");
+                await attachmentOffered.Task.WaitAsync(token);
+                await Check("window.open(document.querySelector('a').href)", origin.AbsoluteUri);
+            }
+            await Check("document.querySelector('a').click()", origin.AbsoluteUri);
+            await Check("window.addEventListener('click', e => e.target.rel='noreferrer', {once:true}); document.querySelector('a').click()", "");
+            await Load("meta");
+            await Check("document.querySelector('a').click()", "");
+            await Check("window.open(document.querySelector('a').href)", "");
+            await Check("document.querySelector('meta').remove(); window.open(document.querySelector('a').href)", "");
+            await Check("const m=document.createElement('meta'); m.name='referrer'; m.content='origin'; document.head.append(m); window.open(document.querySelector('a').href)", origin.AbsoluteUri);
+            await Check("document.querySelector('meta').content='invalid'; window.open(document.querySelector('a').href)", origin.AbsoluteUri);
+            await Check("document.querySelector('meta').content='no-referrer'; document.querySelector('meta').content='invalid'; window.open(document.querySelector('a').href)", "");
+            if (OperatingSystem.IsWindows())
+            {
+                await Load("normal");
+                // Let the observer deliver the removal before reusing the detached subtree.
+                await browser.InvokeScript("""
+                    window.referrerWrapper = document.createElement('div');
+                    document.head.append(window.referrerWrapper);
+                    window.referrerWrapper.remove();
+                    window.referrerWrapper.append(document.createElement('meta'));
+                    """);
+                Task popup = Check("""
+                    (() => {
+                        const wrapper = window.referrerWrapper;
+                        const meta = wrapper.firstElementChild;
+                        meta.name = 'referrer';
+                        meta.content = 'no-referrer';
+                        document.head.append(wrapper);
+                        meta.remove();
+                        fetch('/referrer-probe');
+                        window.open(document.querySelector('a').href);
+                    })()
+                    """, "");
+                Assert.That(await probeReferrer.Task.WaitAsync(token), Is.Empty, "Chromium's own request after removing the nested meta");
+                await popup;
+                await Check("""
+                    const permissive = document.createElement('meta');
+                    permissive.name = 'referrer';
+                    permissive.content = 'origin';
+                    document.head.append(permissive);
+                    window.open(document.querySelector('a').href)
+                    """, origin.AbsoluteUri);
+                await Check("document.querySelector('meta[name=referrer]').remove(); window.open(document.querySelector('a').href)", origin.AbsoluteUri);
+            }
+            await Load("header");
+            await Check("document.querySelector('a').click()", "");
+            await Check("history.pushState({}, '', '/items?view=grid'); document.querySelector('a').click()", "");
+            await Check("window.open(document.querySelector('a').href)", "");
+            await Check("document.querySelector('a').referrerPolicy='origin'; document.querySelector('a').click()", origin.AbsoluteUri);
+        }
+        finally
+        {
+            finishLoad.TrySetResult();
+            openedView?.Dispose();
+            opened?.Dispose();
+        }
+    }
+
+    private static async Task CheckHistoryAsync(WebBrowserTabView view, NativeWebView webView,
+        WebBrowserTabViewModel vm, CancellationToken token)
+    {
+        await using var server = WebApplication.CreateSlimBuilder().Build();
+        server.Urls.Add("http://127.0.0.1:0");
+        server.MapGet("/{**path}", () => Results.Content("<title>History</title>", "text/html"));
+        await server.StartAsync(token);
+        var first = new Uri(server.Urls.Single() + "/first");
+        var page = new Uri(first, "/second");
+        Button ToolbarButton(string tip) => view.GetVisualDescendants().OfType<Button>()
+            .Single(button => Equals(ToolTip.GetTip(button), tip));
+        Button back = ToolbarButton(Strings.Back);
+        Button forward = ToolbarButton(Strings.Forward);
+        Button refresh = ToolbarButton(Strings.Refresh);
+        Button stop = ToolbarButton(Strings.Stop);
+
+        async Task LoadDocument(Uri uri, Action navigate)
+        {
+            var loaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Completed(object? _, WebViewNavigationCompletedEventArgs e)
+            {
+                if (e.Request == uri) loaded.TrySetResult();
+            }
+            webView.NavigationCompleted += Completed;
+            try
+            {
+                navigate();
+                await loaded.Task.WaitAsync(token);
+            }
+            finally { webView.NavigationCompleted -= Completed; }
+        }
+
+        await LoadDocument(first, () =>
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                // The address path retains this request while Windows starts the adapter on about:blank.
+                vm.Address.Value = first.AbsoluteUri;
+                view.NavigateFromAddress();
+            }
+            else webView.Navigate(first);
+        });
+        await LoadDocument(page, () =>
+        {
+            vm.Address.Value = page.AbsoluteUri;
+            view.NavigateFromAddress();
+            Assert.That(stop.IsVisible, Is.True);
+        });
+        Assert.That(back.IsEnabled, Is.True);
+        await webView.InvokeScript("history.pushState(1, '', '?step=2')");
+
+        async Task Traverse(Button button, string relativeAddress)
+        {
+            string address = new Uri(page, relativeAddress).AbsoluteUri;
+            button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            while (WebBrowserTabView.NormalizePageTitle(await webView.InvokeScript("location.href")) != address)
+                await Task.Delay(20, token);
+            Assert.Multiple(() =>
+            {
+                Assert.That(vm.IsLoading.Value, Is.False);
+                Assert.That(refresh.IsVisible, Is.True);
+                Assert.That(stop.IsVisible, Is.False);
+                Assert.That(vm.Address.Value, Is.EqualTo(address));
+                Assert.That(vm.CurrentUri.AbsoluteUri, Is.EqualTo(address));
+            });
+        }
+
+        await Traverse(back, "");
+        Assert.That(forward.IsEnabled, Is.True);
+        await Traverse(forward, "?step=2");
+        Assert.That(back.IsEnabled, Is.True);
+        await webView.InvokeScript("history.pushState(2, '', '#section')");
+        await Traverse(back, "?step=2");
+        await Traverse(forward, "?step=2#section");
+        await Traverse(back, "?step=2");
+        await Traverse(back, "");
+        await LoadDocument(first, () => back.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)));
+        Assert.That(vm.CurrentUri, Is.EqualTo(first));
+        Assert.That(refresh.IsVisible, Is.True);
+    }
+
+    private static async Task CheckDownloadMethodsAsync(Window window, CancellationToken token)
+    {
+        await using var server = WebApplication.CreateSlimBuilder().Build();
+        server.Urls.Add("http://127.0.0.1:0");
+        server.MapGet("/source", () => Results.Content("""
+            <form method="post" action="/post"><input name="value" value="sample"><button id="post">POST</button></form>
+            <form method="post" action="/redirect-303"><button id="redirect-303">303</button></form>
+            <form method="post" action="/redirect-307"><button id="redirect-307">307</button></form>
+            <a id="get" href="/get">GET</a>
+            <iframe name="sink" hidden></iframe>
+            <form method="post" action="/frame-post" target="sink"><button id="frame-post">Frame POST</button></form>
+            """, "text/html"));
+        server.MapPost("/post", () => Results.Bytes("post"u8.ToArray(), "application/octet-stream", "post.txt"));
+        server.MapPost("/redirect-303", (HttpContext context) =>
+        {
+            context.Response.Headers.Location = "/after-303";
+            return Results.StatusCode(StatusCodes.Status303SeeOther);
+        });
+        server.MapGet("/after-303", () => Results.Bytes("303"u8.ToArray(), "application/octet-stream", "303.txt"));
+        server.MapPost("/redirect-307", (HttpContext context) =>
+        {
+            context.Response.Headers.Location = "/after-307";
+            return Results.StatusCode(StatusCodes.Status307TemporaryRedirect);
+        });
+        server.MapPost("/after-307", () => Results.Bytes("307"u8.ToArray(), "application/octet-stream", "307.txt"));
+        server.MapGet("/get", () => Results.Bytes("get"u8.ToArray(), "application/octet-stream", "get.txt"));
+        server.MapPost("/frame-post", () => Results.Bytes("frame post"u8.ToArray(), "application/octet-stream", "frame-post.txt"));
+        server.MapGet("/policy", (HttpContext context) =>
+        {
+            context.Response.Headers["Referrer-Policy"] = "no-referrer";
+            return Results.Content("<title>Policy</title>", "text/html");
+        });
+        await server.StartAsync(token);
+        int port = new Uri(server.Urls.Single()).Port;
+        var browser = new NativeWebView();
+        var editor = TestShell.CreateEditorContextMock();
+        editor.Setup(x => x.GetService(typeof(Beutl.Configuration.GlobalConfiguration))).Returns(TestShell.Configuration);
+        editor.Setup(x => x.GetService(typeof(Beutl.Media.FontManager))).Returns(TestShell.FontManager);
+        editor.Setup(x => x.GetService(typeof(Beutl.Services.INotificationService))).Returns(TestShell.Notifications);
+        using var vm = new WebBrowserTabViewModel(editor.Object, WebBrowserTabViewModel.BlankPage);
+        using var downloads = new TemporaryDirectory();
+        using var view = new WebBrowserTabView(_ => browser, () => (true, null, false)) { DataContext = vm };
+        view.DownloadOptionsSelector = (_, _) =>
+            Task.FromResult<WebBrowserTabView.BrowserDownloadOptions?>(new(downloads.Path, false));
+        window.Content = view;
+
+        // Returns false when the page's navigation fails, rather than waiting for a retry.
+        async Task<bool> TryLoad(Uri page)
+        {
+            var loaded = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Loaded(object? sender, WebViewNavigationCompletedEventArgs e)
+            {
+                if (e.Request == page) loaded.TrySetResult(e.IsSuccess);
+            }
+            browser.NavigationCompleted += Loaded;
+            try
+            {
+                vm.Address.Value = page.AbsoluteUri;
+                view.NavigateFromAddress();
+                return await loaded.Task.WaitAsync(token);
+            }
+            finally { browser.NavigationCompleted -= Loaded; }
+        }
+
+        async Task Load(Uri page)
+        {
+            if (!await TryLoad(page)) throw new InvalidOperationException($"{page} failed to load.");
+        }
+
+        async Task Check(string host, string id, string path, string? method)
+        {
+            string label = $"{id} on {host}";
+            // Reload so each scripted download is allowed without a multiple-download permission prompt.
+            await Load(new Uri($"http://{host}:{port}/source"));
+            int before = vm.Profile.Downloads.Count;
+            await browser.InvokeScript($"document.getElementById('{id}').click()");
+            while (vm.Profile.Downloads.Count == before) await Task.Delay(20, token);
+            var record = vm.Profile.Downloads[0];
+            Assert.That(new Uri(record.Url).AbsolutePath, Is.EqualTo(path), label);
+            Assert.That(record.Method, Is.EqualTo(method), label);
+            Assert.That(record.CanRequestAgain, Is.EqualTo(method == null), label);
+        }
+
+        await Assert.MultipleAsync(async () =>
+        {
+            foreach (string host in new[] { "127.0.0.1", InsecureHost })
+            {
+                // GitHub's Windows runners ignore the host mapping that the test runner passes to WebView2.
+                if (host == InsecureHost && !await TryLoad(new Uri($"http://{host}:{port}/source")))
+                {
+                    Console.WriteLine($"Skipped the {host} cases: WebView2 did not map the host to the test server.");
+                    continue;
+                }
+                await Check(host, "post", "/post", "POST");
+                await Check(host, "redirect-303", "/after-303", null);
+                await Check(host, "redirect-307", "/after-307", "POST");
+                await Check(host, "get", "/get", null);
+                await Check(host, "frame-post", "/frame-post", "POST");
+
+                // The same document check gates the Referrer-Policy header that page link downloads follow.
+                await Load(new Uri($"http://{host}:{port}/policy"));
+                var handler = (WindowsBrowserDownloadHandler)typeof(WebBrowserTabView)
+                    .GetField("_nativeBrowserHandler", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(view)!;
+                // The response can arrive after ContentLoading, so the policy may follow the completed navigation.
+                for (int i = 0; i < 100 && handler.DocumentReferrerPolicy is null; i++) await Task.Delay(20, token);
+                Assert.That(handler.DocumentReferrerPolicy, Is.EqualTo(BrowserReferrerPolicy.NoReferrer), $"policy on {host}");
+            }
+        });
+    }
+}
+
+[TestFixture]
+public class NativeBrowserFrameTests
+{
+    [TestCase("--native-browser-download-methods", TestName = "WindowsDownloadHistoryKeepsTheRequestMethod", IncludePlatform = "Win")]
+    [TestCase("--native-browser-frames", TestName = "EmbeddedDocumentsLoadWithoutBecomingTopLevelNavigations", IncludePlatform = "MacOSX")]
+    [TestCase("--native-browser-history", TestName = "HistoryButtonsSettleAfterSameDocumentNavigation", IncludePlatform = "MacOSX,Win")]
+    [TestCase("--native-browser-superseded-navigation", TestName = "ACommittedPageFinishingAfterTheNextNavigationStartsLeavesItLoading", IncludePlatform = "Win,MacOSX")]
+    [TestCase("--native-browser-referrers", TestName = "NewTabRequestsHonorLinkAndDocumentReferrerPolicies", IncludePlatform = "Win,Linux")]
+    [TestCase("--native-browser-cookie-clear", TestName = "LinuxCookieClearRemovesSessionAndPersistentCookies", IncludePlatform = "Linux")]
+    [TestCase("--native-browser-linux-focus", TestName = "LinuxWebKitBlocksCoreKeyPropagationFromEmbeddedX11Window", IncludePlatform = "Linux")]
+    [TestCase("--native-browser-direct-navigation", TestName = "AddressNavigationSupersedesTheAdapterStartupAddress", IncludePlatform = "Win,MacOSX,Linux")]
+    [TestCase("--native-browser-download-referrers", TestName = "PageLinkDownloadsHonorTheDocumentReferrerPolicy", IncludePlatform = "Win,MacOSX,Linux")]
+    [TestCase("--native-browser-adblock-reference", TestName = "WindowsAdBlockBackendKeepsTheAdaptersWebViewReference", IncludePlatform = "Win")]
+    [TestCase("--native-browser-agent", TestName = "AgentBrowserToolsOperateTheSystemWebView", IncludePlatform = "Win,MacOSX,Linux")]
+    [TestCase("--native-browser-agent-download", TestName = "AgentBrowserToolsSaveThePagesFiles", IncludePlatform = "Win,MacOSX,Linux")]
+    [TestCase("--native-browser-agent-screenshot", TestName = "AgentBrowserToolsTakeScreenshots", IncludePlatform = "Win,MacOSX,Linux")]
+    [TestCase("--native-browser-agent-form", TestName = "AgentBrowserToolsFillAFormAndReadTheConsole", IncludePlatform = "Win,MacOSX,Linux")]
+    [TestCase("--native-browser-agent-upload", TestName = "AgentBrowserToolsGiveFilesToAPage", IncludePlatform = "Win,MacOSX,Linux")]
+    [TestCase("--native-browser-agent-frames", TestName = "AgentBrowserToolsWorkInFramesOfOtherSites", IncludePlatform = "Win,MacOSX,Linux")]
+    [TestCase("--native-browser-agent-requests", TestName = "AgentBrowserToolsListThePagesRequests", IncludePlatform = "Win,MacOSX,Linux")]
+    [TestCase("--native-browser-agent-focus", TestName = "AgentBrowserToolsLeaveTheFocusInTheEditor", IncludePlatform = "Win,MacOSX,Linux")]
+    [TestCase("--native-browser-agent-background", TestName = "AgentBrowserToolsOperateATabBehindAnotherOne", IncludePlatform = "Win,MacOSX,Linux")]
+    public async Task NativeNavigation(string scenario)
+    {
+        if (OperatingSystem.IsLinux() && (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DISPLAY"))
+            || !WebBrowserTabView.GetWebViewAvailability().IsAvailable))
+            Assert.Ignore("Native browser navigation requires an X display and a WebKit runtime.");
+        var start = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true };
+        using var webKitHome = scenario == "--native-browser-cookie-clear" ? new TemporaryDirectory() : null;
+        if (webKitHome != null)
+        {
+            start.Environment["XDG_CACHE_HOME"] = Path.Combine(webKitHome.Path, "cache");
+            start.Environment["XDG_DATA_HOME"] = Path.Combine(webKitHome.Path, "data");
+        }
+        // Chromium omits Sec-Fetch-* for http hosts other than localhost, so this scenario also loads pages from one.
+        // Either rule alone can miss: a proxy resolves names itself, and a runner may resolve before the resolver rule applies.
+        if (OperatingSystem.IsWindows() && scenario == "--native-browser-download-methods")
+        {
+            string map = $"MAP {NativeBrowserFrameTestHost.InsecureHost} 127.0.0.1";
+            start.Environment["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] =
+                $"--no-proxy-server --host-rules=\"{map}\" --host-resolver-rules=\"{map}\"";
+        }
+        start.ArgumentList.Add(typeof(NativeBrowserFrameTestHost).Assembly.Location);
+        start.ArgumentList.Add(scenario);
+        using Process process = Process.Start(start)!;
+        var outputBuffer = new StringBuilder();
+        var errorBuffer = new StringBuilder();
+        Task output = CaptureAsync(process.StandardOutput, outputBuffer);
+        Task error = CaptureAsync(process.StandardError, errorBuffer);
+        // The scenario counts from when the host has started.
+        int timeoutSeconds = (int)NativeBrowserFrameTestHost.ScenarioLimit.TotalSeconds + 60;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
+        void Kill() { try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { } }
+        try { await process.WaitForExitAsync(timeout.Token); }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            Kill();
+            // A killed host can leave WebView2 processes holding the pipes. Snapshot what the child
+            // printed instead of waiting for EOF.
+            await Task.WhenAny(Task.WhenAll(output, error), Task.Delay(TimeSpan.FromSeconds(5)));
+            throw new TimeoutException(
+                $"The {scenario} browser host did not exit within {timeoutSeconds} seconds.{Environment.NewLine}" +
+                $"stdout ({State(output)}):{Environment.NewLine}{Snapshot(outputBuffer)}{Environment.NewLine}" +
+                $"stderr ({State(error)}):{Environment.NewLine}{Snapshot(errorBuffer)}");
+        }
+        catch
+        {
+            Kill();
+            throw;
+        }
+        if (process.ExitCode != 0)
+        {
+            // A failing host can leave WebView2 processes holding the pipes. Keep whatever it printed.
+            await Task.WhenAny(Task.WhenAll(output, error), Task.Delay(TimeSpan.FromSeconds(5)));
+        }
+        if (process.ExitCode == NativeBrowserFrameTestHost.SkippedExitCode) Assert.Ignore(Snapshot(outputBuffer));
+        Assert.That(process.ExitCode, Is.Zero, Snapshot(outputBuffer) + "\n" + Snapshot(errorBuffer));
+
+        static async Task CaptureAsync(StreamReader reader, StringBuilder buffer)
+        {
+            char[] chunk = new char[4096];
+            try
+            {
+                int read;
+                while ((read = await reader.ReadAsync(chunk, 0, chunk.Length)) > 0)
+                {
+                    lock (buffer) buffer.Append(chunk, 0, read);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+            }
+        }
+
+        static string Snapshot(StringBuilder buffer)
+        {
+            lock (buffer) return buffer.ToString();
+        }
+
+        static string State(Task task)
+            => task.IsCompletedSuccessfully ? "complete" : task.IsFaulted ? "interrupted" : "still running";
+    }
+}

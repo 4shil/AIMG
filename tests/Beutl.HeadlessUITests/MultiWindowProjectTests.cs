@@ -261,3 +261,266 @@ public sealed class MultiWindowProjectTests
         (ProjectService first, ProjectService second) = (windows.First.ProjectService, windows.Second.ProjectService);
         string file = TwoMainWindows.WriteProject("replaced");
         string alternate = TwoMainWindows.CopyProject(file, "alternate");
+        await TwoMainWindows.OpenProjectAsync(windows.First, file);
+        EditorWorkspace workspace = windows.First.EditorService.ActiveWorkspace.Value;
+        Scene scene = TwoMainWindows.EditorOf(windows.First).Scene;
+
+        Task<ProjectSession?> opening;
+        using (IDisposable? mutation = workspace.TryBeginWorktreeMutation())
+        {
+            Assert.That(mutation, Is.Not.Null);
+            opening = second.EnsureSessionAsync(alternate);
+            HeadlessTestHelpers.Settle();
+            Assert.That(opening.IsCompleted, Is.False);
+
+            // The window is free for what has nothing to do with it.
+            string unrelated = TwoMainWindows.WriteProject("unrelated");
+            await TwoMainWindows.OpenProjectAsync(windows.Second, unrelated);
+            Assert.That(opening.IsCompleted, Is.False);
+
+            var replacement = CoreSerializer.RestoreFromUri<Scene>(scene.Uri!);
+            replacement.Duration.Value = MediaTime.FromSeconds(83);
+            CoreSerializer.StoreToUri(replacement, scene.Uri!);
+        }
+
+        ProjectSession? opened = await opening.WaitAsync(s_timeout);
+        Assert.That(opened!.Project.Items.OfType<Scene>().Single().Duration.Value, Is.EqualTo(MediaTime.FromSeconds(83)));
+
+        // The other way round, a project on its way keeps its files until it is loaded, and then counts as the other
+        // project in the folder.
+        await second.TryCloseProjectAsync(opened.Project, ProjectService.ProjectCloseIntent.SaveChanges);
+        Assert.That(workspace.FindOverlappingLoadedProject(), Is.Null);
+        TwoMainWindows.HeldOpening held = await windows.HoldOpeningAsync(windows.Second, alternate);
+        using (IDisposable? mutation = workspace.TryBeginWorktreeMutation())
+            Assert.That(mutation, Is.Null);
+        opened = await held.ReleaseAsync();
+        Assert.That(workspace.FindOverlappingLoadedProject(), Is.SameAs(opened!.Project));
+    }
+
+    [AvaloniaTest]
+    public async Task A_project_is_not_created_where_another_window_has_one()
+    {
+        await using TwoMainWindows windows = await TwoMainWindows.OpenAsync();
+        string file = TwoMainWindows.WriteProject("taken");
+        string location = Path.GetDirectoryName(Path.GetDirectoryName(file))!;
+        byte[] content = File.ReadAllBytes(file);
+        await TwoMainWindows.OpenProjectAsync(windows.First, file);
+        ProjectSession current = await TwoMainWindows.OpenProjectAsync(windows.Second, TwoMainWindows.WriteProject("current"));
+        using var notifications = new NotificationCapture(TestShell.Notifications);
+
+        Project? created = await windows.Second.ProjectService.CreateProject(64, 64, new Rational(30), 44100, "taken", location);
+        HeadlessTestHelpers.Settle();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(created, Is.Null);
+            Assert.That(notifications.Single().Message, Is.EqualTo(MessageStrings.AlreadyExists));
+            Assert.That(File.ReadAllBytes(file), Is.EqualTo(content));
+            Assert.That(windows.Second.ProjectService.Sessions.ActiveSession.Value, Is.SameAs(current));
+            Assert.That(windows.Second.EditorService.TabItems, Is.Not.Empty);
+        });
+    }
+
+    // A project being created belongs to its window while its files are written and its version control is set up.
+    [AvaloniaTest]
+    public async Task A_project_being_created_is_not_opened_by_another_window()
+    {
+        await using TwoMainWindows windows = await TwoMainWindows.OpenAsync();
+        string location = TestShell.NewWorkspace($"two-windows-{Guid.NewGuid():N}");
+        string file = Path.Combine(location, "created", "created.bep");
+        // Its window is tracking a repository that covers the new folder.
+        await TwoMainWindows.OpenProjectAsync(windows.Second, TwoMainWindows.WriteProject("enclosing", location));
+        EditorWorkspace enclosing = windows.Second.EditorService.ActiveWorkspace.Value;
+        bool? refused = null;
+        bool? mutated = null;
+
+        Project? created = await windows.First.ProjectService.CreateProject(
+            64, 64, new Rational(30), 44100, "created", location, async (_, _) =>
+            {
+                refused = File.Exists(file) && await windows.Second.ProjectService.EnsureSessionAsync(file) is null;
+                using IDisposable? mutation = enclosing.TryBeginWorktreeMutation();
+                mutated = mutation is not null;
+            });
+        HeadlessTestHelpers.Settle();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(created, Is.Not.Null);
+            Assert.That(refused, Is.True);
+            Assert.That(mutated, Is.False);
+            Assert.That(windows.Requests, Is.EqualTo(new[] { (windows.First.ProjectService.Sessions, file) }));
+            Assert.That(windows.First.ProjectService.Sessions.ActiveSession.Value?.Project, Is.SameAs(created));
+        });
+
+        // While the other window replaces files there, nothing is written among them.
+        using var notifications = new NotificationCapture(TestShell.Notifications);
+        using (IDisposable? mutation = enclosing.TryBeginWorktreeMutation())
+        {
+            Assert.That(mutation, Is.Not.Null);
+            Assert.That(await windows.First.ProjectService.CreateProject(
+                64, 64, new Rational(30), 44100, "too-early", location), Is.Null);
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(notifications.Single().Message, Is.EqualTo(MessageStrings.ProjectFilesBeingChanged));
+            Assert.That(Directory.Exists(Path.Combine(location, "too-early")), Is.False);
+            Assert.That(windows.First.ProjectService.CurrentProject.Value, Is.SameAs(created));
+        });
+    }
+
+    // An extension sees the projects of every window, and can ask the editor of one for a scene of another.
+    [AvaloniaTest]
+    public async Task A_scene_of_another_window_gets_no_second_editor()
+    {
+        await using TwoMainWindows windows = await TwoMainWindows.OpenAsync();
+        ProjectSession theirs = await TwoMainWindows.OpenProjectAsync(windows.First, TwoMainWindows.WriteProject("theirs"));
+        await TwoMainWindows.OpenProjectAsync(windows.Second, TwoMainWindows.WriteProject("own"));
+        EditorService editors = windows.Second.EditorService;
+        (EditorTabItem[] tabs, EditorTabItem? selected) = ([.. editors.TabItems], editors.SelectedTabItem.Value);
+        string[] recent = [.. TwoMainWindows.ViewConfig.RecentFiles];
+
+        editors.ActivateTabItem(theirs.Project.Items.OfType<Scene>().Single());
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(editors.TabItems, Is.EqualTo(tabs));
+            Assert.That(editors.SelectedTabItem.Value, Is.SameAs(selected));
+            Assert.That(TwoMainWindows.ViewConfig.RecentFiles, Is.EqualTo(recent));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task The_project_to_recover_after_a_crash_is_the_most_recent_one_of_every_window()
+    {
+        await using TwoMainWindows windows = await TwoMainWindows.OpenAsync();
+        string first = TwoMainWindows.WriteProject("recent-first"), second = TwoMainWindows.WriteProject("recent-second");
+        await TwoMainWindows.OpenProjectAsync(windows.First, first);
+        await TwoMainWindows.OpenProjectAsync(windows.Second, second);
+        Assert.That(TwoMainWindows.ViewConfig.LastOpenedProjectFile.Value, Is.EqualTo(second));
+
+        await windows.Second.ProjectService.CloseProjectAsync();
+        Assert.That(TwoMainWindows.ViewConfig.LastOpenedProjectFile.Value, Is.EqualTo(first));
+
+        // Closing the older one does not take the newer one away.
+        await TwoMainWindows.OpenProjectAsync(windows.Second, second);
+        await windows.First.ProjectService.CloseProjectAsync();
+        Assert.That(TwoMainWindows.ViewConfig.LastOpenedProjectFile.Value, Is.EqualTo(second));
+
+        await windows.Second.ProjectService.CloseProjectAsync();
+        Assert.That(TwoMainWindows.ViewConfig.LastOpenedProjectFile.Value, Is.Null);
+    }
+
+    [AvaloniaTest]
+    public async Task Closing_a_window_saves_and_closes_its_own_projects_only()
+    {
+        await using TwoMainWindows windows = await TwoMainWindows.OpenAsync();
+        (MainViewModel closed, MainViewModel left) = (windows.First, windows.Second);
+        string file = TwoMainWindows.WriteProject("closed"), background = TwoMainWindows.WriteProject("closed-background");
+        ProjectSession kept = await TwoMainWindows.OpenProjectAsync(left, TwoMainWindows.WriteProject("left"));
+        EditViewModel editor = TwoMainWindows.EditorOf(left);
+        await TwoMainWindows.OpenProjectAsync(closed, background);
+        Scene backgroundScene = TwoMainWindows.Edit(closed, 51);
+        ProjectSessionRegistry sessions = closed.ProjectService.Sessions;
+        await TwoMainWindows.OpenProjectAsync(closed, file);
+        Scene scene = TwoMainWindows.Edit(closed, 52);
+
+        Assert.That(await closed.TryDisposeForWindowCloseAsync().WaitAsync(s_timeout), Is.True);
+        await closed.WaitForDisposalAsync().WaitAsync(s_timeout);
+        HeadlessTestHelpers.Settle();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(TwoMainWindows.ReadDuration(scene), Is.EqualTo(MediaTime.FromSeconds(52)));
+            Assert.That(TwoMainWindows.ReadDuration(backgroundScene), Is.EqualTo(MediaTime.FromSeconds(51)));
+            Assert.That(sessions.Sessions, Is.Empty);
+            Assert.That(left.ProjectService.Sessions.Sessions, Is.EqualTo(new[] { kept }));
+            Assert.That(left.ProjectService.Sessions.ActiveSession.Value, Is.SameAs(kept));
+            Assert.That(TwoMainWindows.EditorOf(left), Is.SameAs(editor));
+            Assert.That(editor.IsEnabled.Value, Is.True);
+            Assert.That(BeutlApplication.Current.Projects, Is.EqualTo(new[] { kept.Project }));
+            Assert.That(BeutlApplication.Current.ActiveProject.Value, Is.SameAs(kept.Project), "The other window takes over.");
+            Assert.That(windows.App.LoadedProjects.GetServicesOfOthers(left.ProjectService.Sessions)
+                .Select(services => services.Projects), Has.None.SameAs(closed.ProjectService));
+        });
+
+        Scene edited = TwoMainWindows.Edit(left, 53);
+        await left.MenuBar.SaveAll.ExecuteAsync();
+        Assert.That(TwoMainWindows.ReadDuration(edited), Is.EqualTo(MediaTime.FromSeconds(53)));
+
+        // Nothing opens in the window that has gone, and its files are free.
+        Assert.That(await closed.ProjectService.EnsureSessionAsync(file), Is.Null);
+        await TwoMainWindows.OpenProjectAsync(left, file);
+        Assert.That(windows.Requests, Is.Empty);
+    }
+
+    // The ledger outlives every window. Whatever else holds one that has closed, a garbage collection would not tell
+    // the ledger from it, so this follows the references of the ledger itself.
+    [AvaloniaTest]
+    public async Task A_window_that_has_closed_is_not_reachable_from_the_ledger()
+    {
+        await using TwoMainWindows windows = await TwoMainWindows.OpenAsync();
+        MainViewModel closed = windows.First;
+        await TwoMainWindows.OpenProjectAsync(closed, TwoMainWindows.WriteProject("reachable"));
+        await TwoMainWindows.OpenProjectAsync(windows.Second, TwoMainWindows.WriteProject("left"));
+        ProjectSessionRegistry sessions = closed.ProjectService.Sessions;
+        Assert.That(IsReachable(), Is.True, "The ledger has the window while it is open.");
+
+        Assert.That(await closed.TryDisposeForWindowCloseAsync().WaitAsync(s_timeout), Is.True);
+        await closed.WaitForDisposalAsync().WaitAsync(s_timeout);
+        HeadlessTestHelpers.Settle();
+
+        Assert.That(IsReachable(), Is.False);
+
+        bool IsReachable()
+        {
+            var next = new Queue<object>([windows.App.LoadedProjects]);
+            var seen = new HashSet<object>(next, ReferenceEqualityComparer.Instance);
+            while (next.TryDequeue(out object? from))
+            {
+                foreach (object to in GetReferences(from))
+                {
+                    if (ReferenceEquals(to, closed))
+                        return true;
+
+                    // The application, the windows that are open and this test, which listens to the ledger, lead
+                    // everywhere. So do the other listeners: what a phone is shown, and the lists of the open windows.
+                    if (to is BeutlApplication or TwoMainWindows or AppRemoteProjectSources or ILogger or MemberInfo
+                        || (to is ProjectSessionRegistry && !ReferenceEquals(to, sessions))
+                        || (to is RecentProjectsFeed && !GetReferences(to).Contains(closed)))
+                    {
+                        continue;
+                    }
+
+                    if (seen.Add(to))
+                        next.Enqueue(to);
+                }
+            }
+
+            return false;
+        }
+
+        static IEnumerable<object> GetReferences(object from)
+        {
+            if (from is Array array)
+                return CanRefer(array.GetType().GetElementType()!) ? array.Cast<object?>().OfType<object>() : [];
+
+            var references = new List<object>();
+            for (Type? type = from.GetType(); type is not null; type = type.BaseType)
+            {
+                const BindingFlags Declared
+                    = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+                references.AddRange(type.GetFields(Declared)
+                    .Where(field => CanRefer(field.FieldType))
+                    .Select(field => field.GetValue(from))
+                    .OfType<object>());
+            }
+
+            return references;
+        }
+
+        static bool CanRefer(Type type)
+            => type is { IsPrimitive: false, IsEnum: false, IsPointer: false, IsFunctionPointer: false }
+               && type != typeof(string);
+    }
+}
