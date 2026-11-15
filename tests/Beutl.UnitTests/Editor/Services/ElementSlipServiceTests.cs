@@ -752,3 +752,757 @@ public class ElementSlipServiceTests
         {
             Source = { Value = source },
             IsTimeAnchor = { Value = true },
+            TimeRange = { Value = TimeRange.FromSeconds(2, 2) }
+        };
+        Drawable target = nestedPresenter ? new DrawablePresenter
+        {
+            Target = { Value = video },
+            IsTimeAnchor = { Value = true },
+            TimeRange = { Value = video.TimeRange.Value }
+        } : video;
+        var controller = new DrawableTimeController
+        {
+            Target = { Value = target },
+            Speed = { Value = 100f }
+        };
+        element.Objects.Add(controller);
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slip(_scene, [element], MediaTime.FromSeconds(1));
+        using var resource = (DrawableTimeController.Resource)controller.ToResource(
+            new CompositionContext(MediaTime.FromSeconds(3.9)) { Decoders = _decoders });
+        var sampled = resource.Target is DrawablePresenter.Resource wrapper
+            ? (SourceVideo.Resource)wrapper.Target!
+            : (SourceVideo.Resource)resource.Target!;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(sampled.RequestedPosition + sampled.OffsetPosition, Is.LessThan(MediaTime.FromSeconds(5)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [TestCase(0, 4, 2, "video", 0)]
+    [TestCase(0, 4, 2, "presenter", 0)]
+    [TestCase(0, 4, 2, "group", 0)]
+    [TestCase(0, 4, 2, "controller", 0)]
+    [TestCase(10, 2, 9, "video", 2)]
+    [TestCase(10, 2, 10, "video", 3)]
+    [TestCase(10, 2, 11, "video", 0)]
+    [TestCase(10, 2, 8, "presenter", 3)]
+    [TestCase(10, 2, 8, "group", 3)]
+    [TestCase(10, 2, 9, "controller", 2)]
+    public void Slip_AnchoredIdentityController_UsesItsEvaluationWindow(
+        int start, int length, int controllerStart, string targetKind, int expectedOffset)
+    {
+        Element element = AddElement(MediaTime.FromSeconds(start), MediaTime.FromSeconds(length));
+        var source = CreateVideoSource(5);
+        var video = new SourceVideo
+        {
+            Source = { Value = source },
+            IsTimeAnchor = { Value = true },
+            TimeRange = { Value = TimeRange.FromSeconds(10, 2) }
+        };
+        Drawable target = targetKind switch
+        {
+            "presenter" => new DrawablePresenter { Target = { Value = video } },
+            "group" => new DrawableGroup { Children = { video } },
+            "controller" => new DrawableTimeController { Target = { Value = video } },
+            _ => video
+        };
+        if (target != video)
+        {
+            target.IsTimeAnchor.Value = true;
+            target.TimeRange.Value = TimeRange.FromSeconds(8, 2);
+        }
+        var controller = new DrawableTimeController
+        {
+            Target = { Value = target },
+            IsTimeAnchor = { Value = true },
+            TimeRange = { Value = TimeRange.FromSeconds(controllerStart, 2) }
+        };
+        var group = new DrawableGroup();
+        group.Children.Add(controller);
+        element.Objects.Add(group);
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slip(_scene, [element], MediaTime.FromSeconds(20));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.EqualTo(expectedOffset > 0));
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(expectedOffset)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + (expectedOffset > 0 ? 1 : 0)));
+            foreach (MediaTime time in new[]
+                     {
+                         element.Start.Value,
+                         element.Range.End - MediaTime.FromSeconds(0.1),
+                         controller.Start - MediaTime.FromSeconds(0.1)
+                     }.Where(element.Range.Contains))
+            {
+                using var resource = (DrawableGroup.Resource)group.ToResource(new CompositionContext(time) { Decoders = _decoders });
+                Drawable.Resource current = resource.Children.Single();
+                while (current is not SourceVideo.Resource)
+                {
+                    current = current switch
+                    {
+                        DrawableTimeController.Resource controlled => controlled.Target!,
+                        DrawablePresenter.Resource presented => presented.Target!,
+                        DrawableGroup.Resource container => container.Children.Single(),
+                        _ => throw new InvalidOperationException()
+                    };
+                }
+                var sampled = (SourceVideo.Resource)current;
+                Assert.That(sampled.RequestedPosition + sampled.OffsetPosition, Is.GreaterThanOrEqualTo(MediaTime.Zero));
+                Assert.That(sampled.RequestedPosition + sampled.OffsetPosition, Is.LessThan(MediaTime.FromSeconds(5)));
+            }
+        });
+    }
+
+    [Test]
+    public void Slip_NestedTimeController_RetainsElementBoundsUntilTimeMappingIsSupported()
+    {
+        Element element = AddElement(MediaTime.Zero, MediaTime.FromSeconds(10));
+        var source = CreateVideoSource(5);
+        var video = new SourceVideo
+        {
+            Source = { Value = source },
+            IsTimeAnchor = { Value = true },
+            TimeRange = { Value = TimeRange.FromSeconds(2) }
+        };
+        // Reach the same source through a plain presenter first, so traversal order cannot
+        // hide the enclosing time mapping when collection deduplicates the media object.
+        var presenter = new DrawablePresenter { Target = { Value = video } };
+        element.Objects.Add(presenter);
+        var controller = new DrawableTimeController
+        {
+            Target = { Value = video },
+            Speed = { Value = 50f }
+        };
+        element.Objects.Add(controller);
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slip(_scene, [element], MediaTime.FromSeconds(3));
+        using var resource = (DrawableTimeController.Resource)controller.ToResource(
+            new CompositionContext(MediaTime.FromSeconds(9.9)) { Decoders = _decoders });
+        var sampled = (SourceVideo.Resource)resource.Target!;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.Zero));
+            Assert.That(sampled.RequestedPosition + sampled.OffsetPosition, Is.LessThan(MediaTime.FromSeconds(5)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [TestCase(0, 2, 1, 100f)]
+    [TestCase(0, 2, 1, 50f)]
+    [TestCase(0, 2, 1, 200f)]
+    [TestCase(1, 1, 8, 100f)]
+    [TestCase(6, 2, 0, 100f)]
+    [TestCase(0, 12, 0, 100f)]
+    [TestCase(1, 1, 0, 100f)]
+    [TestCase(0, 1, 5, 100f)]
+    [TestCase(0, 1, 10, 100f)]
+    [TestCase(0, 1, 10, 50f)]
+    [TestCase(0, 1, 2.5, 200f)]
+    public void Slip_LoopingVideo_IsNotLimitedByTheSourceEnd(double start, double length, double videoStart, float speed)
+    {
+        Element element = AddElement(MediaTime.FromSeconds(start), MediaTime.FromSeconds(length));
+        var source = CreateVideoSource(5);
+        var video = new SourceVideo
+        {
+            Source = { Value = source },
+            Speed = { Value = speed },
+            IsLoop = { Value = true },
+            IsTimeAnchor = { Value = true },
+            TimeRange = { Value = TimeRange.FromSeconds(videoStart, 2) }
+        };
+        var group = new DrawableGroup();
+        group.Children.Add(video);
+        element.Objects.Add(group);
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slip(_scene, [element], MediaTime.FromSeconds(20));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(20 * speed / 100)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+            foreach (MediaTime time in new[]
+                     {
+                         element.Start.Value,
+                         element.Start.Value + MediaTime.FromSeconds(0.1),
+                         element.Range.End - MediaTime.FromSeconds(0.1),
+                         video.Start - MediaTime.FromSeconds(0.1)
+                     }.Where(element.Range.Contains))
+            {
+                using var resource = (DrawableGroup.Resource)group.ToResource(new CompositionContext(time) { Decoders = _decoders });
+                var sampled = (SourceVideo.Resource)resource.Children.Single();
+                Assert.That(sampled.RequestedPosition + sampled.OffsetPosition,
+                    Is.GreaterThanOrEqualTo(MediaTime.Zero).And.LessThan(MediaTime.FromSeconds(5)));
+            }
+        });
+    }
+
+    [TestCase(false, true, true, 20)]
+    [TestCase(true, true, true, 20)]
+    [TestCase(true, false, false, 0)]
+    [TestCase(true, null, null, 0)]
+    [TestCase(false, false, true, 0)]
+    [TestCase(false, true, false, 0)]
+    public void Slip_AnimatedLoopFlag_UsesConstantValueOrBothVaryingMappings(
+        bool storedLoop, bool? first, bool? last, int expectedOffset)
+    {
+        Element element = AddElement(MediaTime.FromSeconds(6), MediaTime.FromSeconds(2));
+        var source = CreateVideoSource(5);
+        var animation = new KeyFrameAnimation<bool>();
+        if (first.HasValue && last.HasValue)
+        {
+            animation.KeyFrames.Add(new KeyFrame<bool> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = first.Value } });
+            animation.KeyFrames.Add(new KeyFrame<bool> { KeyTime = { Value = MediaTime.FromSeconds(7) }, Value = { Value = last.Value } });
+        }
+        var video = new SourceVideo
+        {
+            Source = { Value = source },
+            IsLoop = { Value = storedLoop },
+            IsTimeAnchor = { Value = true },
+            TimeRange = { Value = TimeRange.FromSeconds(2) }
+        };
+        video.IsLoop.SetKeyFrameAnimation(animation);
+        var group = new DrawableGroup();
+        group.Children.Add(video);
+        element.Objects.Add(group);
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slip(_scene, [element], MediaTime.FromSeconds(20));
+
+        using var resource = (DrawableGroup.Resource)group.ToResource(new CompositionContext(MediaTime.FromSeconds(7.9)) { Decoders = _decoders });
+        var sampled = (SourceVideo.Resource)resource.Children.Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.EqualTo(expectedOffset > 0));
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(expectedOffset)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + (expectedOffset > 0 ? 1 : 0)));
+            Assert.That(sampled.IsLoop, Is.EqualTo(last ?? false));
+            Assert.That(sampled.RequestedPosition + sampled.OffsetPosition,
+                Is.EqualTo(MediaTime.FromSeconds(last == true ? 2.9 : 7.9)));
+        });
+    }
+
+    [TestCase(false, false, 100f)]
+    [TestCase(true, false, 100f)]
+    [TestCase(false, true, 100f)]
+    [TestCase(true, true, 100f)]
+    [TestCase(false, false, 200f)]
+    [TestCase(true, false, 200f)]
+    [TestCase(false, true, 200f)]
+    [TestCase(true, true, 200f)]
+    public void Slip_DisabledController_PreservesTargetBoundsForReenabling(bool nestedPresenter, bool loop, float speed)
+    {
+        Element element = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        var source = CreateVideoSource(5);
+        var video = new SourceVideo
+        {
+            Source = { Value = source },
+            IsLoop = { Value = loop },
+            IsTimeAnchor = { Value = true },
+            TimeRange = { Value = TimeRange.FromSeconds(10, 2) }
+        };
+        Drawable target = nestedPresenter ? new DrawablePresenter
+        {
+            Target = { Value = video },
+            IsTimeAnchor = { Value = true },
+            TimeRange = { Value = video.TimeRange.Value }
+        } : video;
+        var controller = new DrawableTimeController
+        {
+            IsEnabled = { Value = false },
+            Speed = { Value = speed },
+            Target = { Value = target }
+        };
+        element.Objects.Add(controller);
+        var linked = new SourceSound();
+        element.Objects.Add(linked);
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slip(_scene, [element], MediaTime.FromSeconds(5));
+
+        int after = _history.UndoCount;
+        controller.IsEnabled.Value = true;
+        using var resource = (DrawableTimeController.Resource)controller.ToResource(
+            new CompositionContext(MediaTime.FromSeconds(1.9)) { Decoders = _decoders });
+        var sampled = resource.Target is DrawablePresenter.Resource wrapper
+            ? (SourceVideo.Resource)wrapper.Target!
+            : (SourceVideo.Resource)resource.Target!;
+        // A loop stays in the source at any offset, so only plain playback stops at the source end.
+        double expectedVideoOffset = loop ? 5 * speed / 100 : speed == 100 ? 3 : 1;
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(expectedVideoOffset)));
+            Assert.That(linked.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(expectedVideoOffset * 100 / speed)));
+            Assert.That(after, Is.EqualTo(before + 1));
+            Assert.That(sampled.RequestedPosition + sampled.OffsetPosition, Is.LessThan(MediaTime.FromSeconds(5)));
+        });
+    }
+
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    public void Slip_NestedMedia_CombinesVisibleWindowsWithSpeedAndLoops(bool audio, bool loop)
+    {
+        Element element = AddElement(MediaTime.Zero, MediaTime.FromSeconds(10));
+        IProperty<MediaTime> offset;
+        if (audio)
+        {
+            var source = new SoundSource();
+            source.ReadFrom(new Uri(TestMediaHelper.CreateTestAudioFile(durationSeconds: 5)));
+            var sound = new SourceSound
+            {
+                Source = { Value = source },
+                Speed = { Value = 200f },
+                IsTimeAnchor = { Value = true },
+                TimeRange = { Value = TimeRange.FromSeconds(2) }
+            };
+            var group = new SoundGroup();
+            offset = sound.OffsetPosition;
+            group.Children.Add(sound);
+            element.Objects.Add(group);
+        }
+        else
+        {
+            var source = CreateVideoSource(5);
+            var video = new SourceVideo
+            {
+                Source = { Value = source },
+                Speed = { Value = loop ? 100f : 50f },
+                IsLoop = { Value = loop },
+                IsTimeAnchor = { Value = true },
+                TimeRange = { Value = TimeRange.FromSeconds(2) }
+            };
+            var group = new DrawableGroup();
+            offset = video.OffsetPosition;
+            group.Children.Add(video);
+            element.Objects.Add(group);
+        }
+
+        Assert.That(_service.Slip(_scene, [element], MediaTime.FromSeconds(3)), Is.EqualTo(audio || loop));
+        Assert.That(offset.Value, Is.EqualTo(MediaTime.FromSeconds(audio ? 1 : loop ? 3 : 0)));
+    }
+
+    [Test]
+    public void Slip_NestedLinkedMedia_ClampsToTightestSampledWindowAndOffset()
+    {
+        var app = new BeutlApplication { Projects = { new Project() } };
+        app.Projects[0].Items.Add(_scene);
+        Element element = AddElement(MediaTime.Zero, MediaTime.FromSeconds(3));
+        var videoSource = CreateVideoSource(5);
+        var video = new SourceVideo
+        {
+            Source = { Value = videoSource },
+            OffsetPosition = { Value = MediaTime.FromSeconds(1) }
+        };
+        // Inherit the independent range from an inner group rather than anchoring the source itself.
+        var inner = new DrawableGroup { IsTimeAnchor = { Value = true }, TimeRange = { Value = TimeRange.FromSeconds(2) } };
+        inner.Children.Add(video);
+        var outer = new DrawableGroup();
+        outer.Children.Add(inner);
+        element.Objects.Add(outer);
+        var soundSource = new SoundSource();
+        soundSource.ReadFrom(new Uri(TestMediaHelper.CreateTestAudioFile(durationSeconds: 5)));
+        var sound = new SourceSound
+        {
+            Source = { Value = soundSource },
+            IsTimeAnchor = { Value = true },
+            TimeRange = { Value = TimeRange.FromSeconds(4) }
+        };
+        var soundGroup = new SoundGroup();
+        soundGroup.Children.Add(sound);
+        element.Objects.Add(soundGroup);
+        Assert.That(video.TimeRange.Value, Is.EqualTo(TimeRange.FromSeconds(2)));
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slip(_scene, [element], MediaTime.FromSeconds(5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(sound.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(video.TimeRange.Value, Is.EqualTo(TimeRange.FromSeconds(2)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [Test]
+    public void Slip_SharedSourceReachableViaTwoPresenters_ShiftsOnce()
+    {
+        Element element = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        var video = new SourceVideo();
+        var firstPresenter = new DrawablePresenter();
+        firstPresenter.Target.Value = video;
+        var secondPresenter = new DrawablePresenter();
+        secondPresenter.Target.Value = video;
+        element.Objects.Add(firstPresenter);
+        element.Objects.Add(secondPresenter);
+
+        bool applied = _service.Slip(_scene, [element], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+        });
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Slip_TimeRemappedSharedSource_RequiresCompatibleOffsetChanges(bool directFirst)
+    {
+        Element element = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        var video = new SourceVideo { Speed = { Value = 200 } };
+        var controller = new DrawableTimeController
+        {
+            Speed = { Value = 50 },
+            Target = { Value = video }
+        };
+        if (directFirst)
+            element.Objects.Add(video);
+        element.Objects.Add(controller);
+        if (!directFirst)
+            element.Objects.Add(video);
+        _history.Commit();
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slip(_scene, [element], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.EqualTo(directFirst));
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(directFirst ? 1 : 0)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + (directFirst ? 1 : 0)));
+        });
+    }
+
+    [Test]
+    public void Slip_TimeRemappedFlowWithoutExplicitTarget_UsesPlaybackSpeed()
+    {
+        Element element = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        var video = new SourceVideo { Speed = { Value = 200 } };
+        element.Objects.Add(video);
+        element.AddObject(new DrawableTimeController { Speed = { Value = 50 } });
+        _history.Commit();
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slip(_scene, [element], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [Test]
+    public void Slip_SpeedExpression_RejectsBeforeMutation()
+    {
+        Element element = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        var video = new SourceVideo { Speed = { Expression = Expression.Create<float>("200") } };
+        element.Objects.Add(video);
+        using var playback = (SourceVideo.Resource)video.ToResource(new CompositionContext(MediaTime.FromSeconds(1)) { Decoders = _decoders });
+        Assert.That(playback.Speed, Is.EqualTo(200));
+        Assert.That(playback.RequestedPosition, Is.EqualTo(MediaTime.FromSeconds(2)));
+        _history.Commit();
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slip(_scene, [element], MediaTime.FromSeconds(1));
+
+        Assert.That(applied, Is.False);
+        Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.Zero));
+        Assert.That(_history.UndoCount, Is.EqualTo(before));
+    }
+
+    [Test]
+    public void Slip_TimeControllerBeforeVideo_DoesNotBlockLaterSource()
+    {
+        Element element = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        var source = CreateVideoSource(6);
+        var video = new SourceVideo { Source = { Value = source }, Speed = { Value = 200 } };
+        var controller = new DrawableTimeController { Speed = { Value = 50 } };
+        element.Objects.Add(controller);
+        element.Objects.Add(video);
+
+        // Replay the compositor's order: the controller has no preceding drawable to
+        // consume, so the later video keeps its own 200% source-time mapping.
+        var context = new CompositionContext(MediaTime.FromSeconds(1)) { Decoders = _decoders, Flow = [] };
+        using var controllerResource = (DrawableTimeController.Resource)controller.ToResource(context);
+        context.Flow.Add(controllerResource);
+        using var videoResource = (SourceVideo.Resource)video.ToResource(context);
+        Assert.That(controllerResource.Target, Is.Null);
+        Assert.That(videoResource.RequestedPosition, Is.EqualTo(MediaTime.FromSeconds(2)));
+        _history.Commit();
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slip(_scene, [element], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(element.Start.Value, Is.EqualTo(MediaTime.Zero));
+            Assert.That(element.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [TestCase("Speed")]
+    [TestCase("OffsetPosition")]
+    [TestCase("AdjustTimeRange")]
+    [TestCase("Reverse")]
+    [TestCase("Loop")]
+    [TestCase("HoldFirstFrame")]
+    [TestCase("HoldLastFrame")]
+    [TestCase("FrameRate")]
+    public void Slip_ControllerExpression_RejectsBeforeMutation(string property)
+    {
+        Element element = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        var video = new SourceVideo();
+        var controller = new DrawableTimeController { Target = { Value = video } };
+        switch (property)
+        {
+            case "Speed": controller.Speed.Expression = Expression.Create<float>("200"); break;
+            case "OffsetPosition": controller.OffsetPosition.Expression = Expression.Create<MediaTime>("TimeSpan.FromSeconds(1)"); break;
+            case "AdjustTimeRange": controller.AdjustTimeRange.Expression = Expression.Create<bool>("true"); break;
+            case "Reverse": controller.Reverse.Expression = Expression.Create<bool>("true"); break;
+            case "Loop": controller.Loop.Expression = Expression.Create<bool>("true"); break;
+            case "HoldFirstFrame": controller.HoldFirstFrame.Expression = Expression.Create<bool>("true"); break;
+            case "HoldLastFrame": controller.HoldLastFrame.Expression = Expression.Create<bool>("true"); break;
+            case "FrameRate": controller.FrameRate.Expression = Expression.Create<float>("30"); break;
+        }
+        element.Objects.Add(controller);
+        _history.Commit();
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slip(_scene, [element], MediaTime.FromSeconds(1));
+
+        Assert.That(applied, Is.False);
+        Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.Zero));
+        Assert.That(_history.UndoCount, Is.EqualTo(before));
+    }
+
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void Slip_ContainerController_DoesNotRemapSiblingVideo(bool decorator, bool videoFirst)
+    {
+        Element element = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        var video = new SourceVideo { Speed = { Value = 200 } };
+        var controller = new DrawableTimeController { Speed = { Value = 50 } };
+        Drawable container = decorator ? new DrawableDecorator() : new DrawableGroup();
+        var children = container is DrawableDecorator d ? d.Children : ((DrawableGroup)container).Children;
+        children.Add(videoFirst ? video : controller);
+        children.Add(videoFirst ? controller : video);
+        element.Objects.Add(container);
+
+        using var resource = container.ToResource(new CompositionContext(MediaTime.FromSeconds(1)) { Decoders = _decoders, Flow = [] });
+        var childResources = resource is DrawableDecorator.Resource dr
+            ? dr.Children : ((DrawableGroup.Resource)resource).Children;
+        Assert.That(childResources.OfType<DrawableTimeController.Resource>().Single().Target, Is.Null);
+        Assert.That(childResources.OfType<SourceVideo.Resource>().Single().RequestedPosition,
+            Is.EqualTo(MediaTime.FromSeconds(2)));
+
+        bool applied = _service.Slip(_scene, [element], MediaTime.FromSeconds(1));
+
+        Assert.That(applied, Is.True);
+        Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Slip_DisabledControllerReferencedByPresenter_RejectsActiveMapping(bool controllerFirst)
+    {
+        Element element = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        var video = new SourceVideo
+        {
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(2)) },
+            Speed = { Value = 200 }
+        };
+        var controller = new DrawableTimeController
+        {
+            TimeRange = { Value = video.TimeRange.Value },
+            IsEnabled = { Value = false },
+            Speed = { Value = 50 },
+            Target = { Value = video }
+        };
+        var presenter = new DrawablePresenter { Target = { Value = controller } };
+        element.Objects.Add(video);
+        element.Objects.Add(controllerFirst ? controller : presenter);
+        element.Objects.Add(controllerFirst ? presenter : controller);
+
+        var context = new CompositionContext(MediaTime.FromSeconds(1)) { Decoders = _decoders, Flow = [] };
+        using var videoResource = video.ToResource(context);
+        context.Flow.Add(videoResource);
+        using var presenterResource = (DrawablePresenter.Resource)presenter.ToResource(context);
+        var mapped = (DrawableTimeController.Resource)presenterResource.Target!;
+        Assert.That(((SourceVideo.Resource)mapped.Target!).RequestedPosition, Is.EqualTo(MediaTime.FromSeconds(1)));
+        _history.Commit();
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slip(_scene, [element], MediaTime.FromSeconds(1));
+
+        Assert.That(applied, Is.False);
+        Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.Zero));
+        Assert.That(_history.UndoCount, Is.EqualTo(before));
+    }
+
+    [Test]
+    public void Slip_SharedSourceAcrossElements_ShiftsOnce()
+    {
+        Element first = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2), zIndex: 0);
+        var video = new SourceVideo();
+        first.Objects.Add(video);
+
+        Element second = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2), zIndex: 1);
+        var presenter = new DrawablePresenter();
+        presenter.Target.Value = video;
+        second.Objects.Add(presenter);
+
+        bool applied = _service.Slip(_scene, [first, second], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+        });
+    }
+
+    [Test]
+    public void Slip_MultipleElements_ShiftsAllAndCommitsOnce()
+    {
+        Element first = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2), zIndex: 0);
+        Element second = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2), zIndex: 1);
+        var video = new SourceVideo();
+        var sound = new SourceSound();
+        first.Objects.Add(video);
+        second.Objects.Add(sound);
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slip(_scene, [first, second], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(sound.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [Test]
+    public void Slip_MultipleElements_ClampsToTightestElement()
+    {
+        // First element's video source only allows a 1s slip (3s source - 2s element); the
+        // second element's media is unbounded. The shared delta must land both at 1s.
+        Element first = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2), zIndex: 0);
+        var videoSource = CreateVideoSource(3);
+        var video = new SourceVideo { Source = { Value = videoSource } };
+        first.Objects.Add(video);
+
+        Element second = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2), zIndex: 1);
+        var sound = new SourceSound();
+        second.Objects.Add(sound);
+
+        bool applied = _service.Slip(_scene, [first, second], MediaTime.FromSeconds(5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(sound.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+        });
+    }
+
+    [Test]
+    public void Slip_MultipleElements_NegativeDelta_ClampsToTightestOffset()
+    {
+        Element first = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2), zIndex: 0);
+        var video = new SourceVideo();
+        video.OffsetPosition.Value = MediaTime.FromSeconds(3);
+        first.Objects.Add(video);
+
+        Element second = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2), zIndex: 1);
+        var sound = new SourceSound();
+        sound.OffsetPosition.Value = MediaTime.FromSeconds(0.5);
+        second.Objects.Add(sound);
+
+        bool applied = _service.Slip(_scene, [first, second], MediaTime.FromSeconds(-2));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(2.5)));
+            Assert.That(sound.OffsetPosition.Value, Is.EqualTo(MediaTime.Zero));
+        });
+    }
+
+    [Test]
+    public void Slip_LockedMember_IsDroppedNotBlocking()
+    {
+        Element unlocked = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2), zIndex: 0);
+        var video = new SourceVideo();
+        unlocked.Objects.Add(video);
+
+        Element locked = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2), zIndex: 1);
+        var lockedVideo = new SourceVideo();
+        locked.Objects.Add(lockedVideo);
+        locked.IsLocked.Value = true;
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slip(_scene, [unlocked, locked], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(lockedVideo.OffsetPosition.Value, Is.EqualTo(MediaTime.Zero));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [Test]
+    public void Slip_DuplicateElement_ShiftsOnce()
+    {
+        Element element = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        var video = new SourceVideo();
+        element.Objects.Add(video);
+
+        bool applied = _service.Slip(_scene, [element, element], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+        });
+    }
+
+    [Test]
+    public void Slip_EmptyElements_NoCommit()
+    {
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slip(_scene, [], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+}

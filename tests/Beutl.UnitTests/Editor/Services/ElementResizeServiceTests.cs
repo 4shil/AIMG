@@ -1063,3 +1063,1069 @@ public class ElementResizeServiceTests
         int before = _history.UndoCount;
 
         bool applied = _service.Slide(_scene, [new ElementSlideLane(front, [middle], back)], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Slide_NotAdjacentMiddleBack_NoCommit()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element middle = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(2));
+        Element back = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2)); // gap before
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slide(_scene, [new ElementSlideLane(front, [middle], back)], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Slide_AdjacentTriplet_ShiftsMiddlePreservesTotalLength()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element middle = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3));
+        Element back = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2));
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slide(_scene, [new ElementSlideLane(front, [middle], back)], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(front.Length.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(middle.Start.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(middle.Length.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(back.Start.Value, Is.EqualTo(MediaTime.FromSeconds(6)));
+            Assert.That(back.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            // Total length preserved: 2+3+2 = 7 before; 3+3+1 = 7 after.
+            Assert.That(front.Length.Value + middle.Length.Value + back.Length.Value, Is.EqualTo(MediaTime.FromSeconds(7)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [Test]
+    public void Slide_LockedParticipant_NoCommit()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element middle = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3));
+        Element back = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2));
+        middle.IsLocked.Value = true;
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slide(_scene, [new ElementSlideLane(front, [middle], back)], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(front.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(middle.Start.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(back.Start.Value, Is.EqualTo(MediaTime.FromSeconds(5)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Slide_NegativeDelta_ShiftsMiddleLeft()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element middle = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3));
+        Element back = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2));
+
+        _service.Slide(_scene, [new ElementSlideLane(front, [middle], back)], MediaTime.FromSeconds(-1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(front.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(middle.Start.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(middle.Length.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(back.Start.Value, Is.EqualTo(MediaTime.FromSeconds(4)));
+            Assert.That(back.Length.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(front.Length.Value + middle.Length.Value + back.Length.Value, Is.EqualTo(MediaTime.FromSeconds(7)));
+        });
+    }
+
+    [Test]
+    public void Slide_DeltaClamped_DoesNotUndersizeFront()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(1d / 30));
+        Element middle = AddElement(MediaTime.FromSeconds(1d / 30), MediaTime.FromSeconds(2));
+        Element back = AddElement(MediaTime.FromSeconds(1d / 30) + MediaTime.FromSeconds(2), MediaTime.FromSeconds(2));
+
+        bool applied = _service.Slide(_scene, [new ElementSlideLane(front, [middle], back)], MediaTime.FromSeconds(-1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(front.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1d / 30)));
+        });
+    }
+
+    [Test]
+    public void Slide_DeltaClamped_DoesNotUndersizeBack()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element middle = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(2));
+        Element back = AddElement(MediaTime.FromSeconds(4), MediaTime.FromSeconds(1d / 30));
+
+        bool applied = _service.Slide(_scene, [new ElementSlideLane(front, [middle], back)], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(back.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1d / 30)));
+        });
+    }
+
+    [Test]
+    public void Slide_AlreadyShorterThanMinFrame_DoesNotFlipDelta()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(0.001));
+        Element middle = AddElement(MediaTime.FromSeconds(0.001), MediaTime.FromSeconds(2));
+        Element back = AddElement(MediaTime.FromSeconds(2.001), MediaTime.FromSeconds(2));
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slide(_scene, [new ElementSlideLane(front, [middle], back)], MediaTime.FromSeconds(-1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(front.Length.Value, Is.EqualTo(MediaTime.FromSeconds(0.001)));
+            Assert.That(middle.Start.Value, Is.EqualTo(MediaTime.FromSeconds(0.001)));
+            Assert.That(back.Start.Value, Is.EqualTo(MediaTime.FromSeconds(2.001)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Slide_UndoRestoresAllThreeClips()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element middle = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3));
+        Element back = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2));
+        _service.Slide(_scene, [new ElementSlideLane(front, [middle], back)], MediaTime.FromSeconds(1));
+
+        _history.Undo();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(front.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(middle.Start.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(middle.Length.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(back.Start.Value, Is.EqualTo(MediaTime.FromSeconds(5)));
+            Assert.That(back.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+        });
+    }
+
+    [Test]
+    public void Slide_SourceBackedBack_AdvancesInPointByDelta()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element middle = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3));
+        Element back = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2));
+        var video = new SourceVideo();
+        back.Objects.Add(video);
+
+        bool applied = _service.Slide(_scene, [new ElementSlideLane(front, [middle], back)], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(back.Start.Value, Is.EqualTo(MediaTime.FromSeconds(6)));
+            Assert.That(back.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            // Middle only shifts in time; the back clip is trimmed at its head, so its in-point advances.
+            Assert.That(middle.Length.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+        });
+    }
+
+    [Test]
+    public void Roll_DifferentLayers_NoCommit()
+    {
+        // Time-adjacent clips on different layers do not share an editable cut.
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 0);
+        Element back = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3), zIndex: 1);
+        int before = _history.UndoCount;
+
+        bool applied = _service.Roll(_scene, [new ElementTrimPair(front, back)], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(front.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(back.Start.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Roll_ElementOutsideScene_NoCommit()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        var back = new Element { Start = { Value = MediaTime.FromSeconds(2) }, Length = { Value = MediaTime.FromSeconds(3) } };
+
+        bool applied = _service.Roll(_scene, [new ElementTrimPair(front, back)], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(front.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+        });
+    }
+
+    [Test]
+    public void Slide_DifferentLayers_NoCommit()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 0);
+        Element middle = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3), zIndex: 1);
+        Element back = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2), zIndex: 0);
+
+        bool applied = _service.Slide(_scene, [new ElementSlideLane(front, [middle], back)], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(middle.Start.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+        });
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void RollOrSlide_SpeedExpression_RejectsBeforeMutation(bool slide)
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element? middle = slide ? AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(2)) : null;
+        MediaTime backStart = MediaTime.FromSeconds(slide ? 4 : 2);
+        Element back = AddElement(backStart, MediaTime.FromSeconds(2));
+        var video = new SourceVideo { Speed = { Expression = Expression.Create<float>("200") } };
+        back.Objects.Add(video);
+        _history.Commit();
+        int before = _history.UndoCount;
+
+        bool applied = RollOrSlide(front, middle, back, MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.Zero));
+            Assert.That(front.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(back.Start.Value, Is.EqualTo(backStart));
+            Assert.That(back.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void RollOrSlide_TimeRemappedBack_UsesPlaybackSpeed(bool slide)
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element? middle = slide ? AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(2)) : null;
+        MediaTime backStart = MediaTime.FromSeconds(slide ? 4 : 2);
+        Element back = AddElement(backStart, MediaTime.FromSeconds(2));
+        var video = new SourceVideo { Speed = { Value = 200 } };
+        back.Objects.Add(video);
+        back.Objects.Add(new DrawableTimeController
+        {
+            Speed = { Value = 50 },
+            Target = { Value = video }
+        });
+        _history.Commit();
+        int before = _history.UndoCount;
+
+        bool applied = RollOrSlide(front, middle, back, MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(front.Length.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(back.Start.Value, Is.EqualTo(backStart + MediaTime.FromSeconds(1)));
+            Assert.That(back.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+            if (middle != null)
+                Assert.That(middle.Start.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+        });
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void RollOrSlide_TimeControllerBeforeVideo_DoesNotBlockLaterSource(bool slide)
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element? middle = slide ? AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(2)) : null;
+        MediaTime backStart = MediaTime.FromSeconds(slide ? 4 : 2);
+        Element back = AddElement(backStart, MediaTime.FromSeconds(2));
+        var video = new SourceVideo { Speed = { Value = 200 } };
+        back.Objects.Add(new DrawableTimeController { Speed = { Value = 50 } });
+        back.Objects.Add(video);
+        _history.Commit();
+        int before = _history.UndoCount;
+
+        bool applied = RollOrSlide(front, middle, back, MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(front.Length.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(back.Start.Value, Is.EqualTo(backStart + MediaTime.FromSeconds(1)));
+            Assert.That(back.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+            if (middle != null)
+                Assert.That(middle.Start.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+        });
+    }
+
+    [Test]
+    public void TrimDeltaBounds_NoSourceMedia_BoundsByMinFrameLengths()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element back = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3));
+
+        (MediaTime min, MediaTime max) = TrimDeltaBounds(new ElementTrimPair(front, back));
+
+        MediaTime minDuration = MediaTime.FromSeconds(1d / 30);
+        Assert.Multiple(() =>
+        {
+            Assert.That(min, Is.EqualTo(minDuration - MediaTime.FromSeconds(2)));
+            Assert.That(max, Is.EqualTo(MediaTime.FromSeconds(3) - minDuration));
+        });
+    }
+
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void RollOrSlide_ContainerController_DoesNotRemapSiblingVideo(bool slide, bool decorator)
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element? middle = slide ? AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(2)) : null;
+        MediaTime backStart = MediaTime.FromSeconds(slide ? 4 : 2);
+        Element back = AddElement(backStart, MediaTime.FromSeconds(2));
+        var video = new SourceVideo { Speed = { Value = 200 } };
+        Drawable container = decorator ? new DrawableDecorator() : new DrawableGroup();
+        var children = container is DrawableDecorator d ? d.Children : ((DrawableGroup)container).Children;
+        children.Add(new DrawableTimeController { Speed = { Value = 50 } });
+        children.Add(video);
+        back.Objects.Add(container);
+
+        bool applied = RollOrSlide(front, middle, back, MediaTime.FromSeconds(1));
+
+        Assert.That(applied, Is.True);
+        Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+        Assert.That(back.Start.Value, Is.EqualTo(backStart + MediaTime.FromSeconds(1)));
+        Assert.That(back.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void RollOrSlide_DisabledControllerTarget_ClampsGrowthBeforeReenabling(bool slide)
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element? middle = slide ? AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(2)) : null;
+        MediaTime backStart = MediaTime.FromSeconds(slide ? 4 : 2);
+        Element back = AddElement(backStart, MediaTime.FromSeconds(2));
+        var source = CreateVideoSource(5);
+        var video = new SourceVideo
+        {
+            Source = { Value = source },
+            IsTimeAnchor = { Value = true },
+            TimeRange = { Value = TimeRange.FromSeconds(10, 2) }
+        };
+        var controller = new DrawableTimeController
+        {
+            IsEnabled = { Value = false },
+            Speed = { Value = 200 },
+            Target = { Value = video }
+        };
+        front.Objects.Add(controller);
+        var linked = new SourceSound();
+        back.Objects.Add(linked);
+        _history.Commit();
+        int before = _history.UndoCount;
+
+        bool applied = RollOrSlide(front, middle, back, MediaTime.FromSeconds(1));
+
+        int after = _history.UndoCount;
+        controller.IsEnabled.Value = true;
+        using var resource = (DrawableTimeController.Resource)controller.ToResource(
+            new CompositionContext(front.Range.End - MediaTime.FromSeconds(0.1)) { Decoders = _decoders });
+        var sampled = (SourceVideo.Resource)resource.Target!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(front.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2.5)));
+            Assert.That(back.Start.Value, Is.EqualTo(backStart + MediaTime.FromSeconds(0.5)));
+            Assert.That(back.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1.5)));
+            Assert.That(linked.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(0.5)));
+            Assert.That(after, Is.EqualTo(before + 1));
+            Assert.That(sampled.RequestedPosition + sampled.OffsetPosition, Is.LessThan(MediaTime.FromSeconds(5)));
+            if (middle != null)
+                Assert.That(middle.Start.Value, Is.EqualTo(MediaTime.FromSeconds(2.5)));
+        });
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void RollOrSlide_DisabledControllerReferencedByPresenter_RejectsActiveMapping(bool slide)
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element? middle = slide ? AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(2)) : null;
+        MediaTime backStart = MediaTime.FromSeconds(slide ? 4 : 2);
+        Element back = AddElement(backStart, MediaTime.FromSeconds(2));
+        var video = new SourceVideo { Speed = { Value = 200 } };
+        var controller = new DrawableTimeController
+        {
+            IsEnabled = { Value = false },
+            Speed = { Value = 50 },
+            Target = { Value = video }
+        };
+        back.Objects.Add(video);
+        back.Objects.Add(controller);
+        back.Objects.Add(new DrawablePresenter { Target = { Value = controller } });
+        _history.Commit();
+        int before = _history.UndoCount;
+
+        bool applied = RollOrSlide(front, middle, back, MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.Zero));
+            Assert.That(front.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(back.Start.Value, Is.EqualTo(backStart));
+            Assert.That(back.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void TrimDeltaBounds_SourceBackedFront_MaxClampedToSourceTail()
+    {
+        // Same shape as Roll_PositiveDelta_ClampedByFrontSourceTail: 3s source, 2s clip →
+        // 1s of tail; the bounds must report the same +1s ceiling the Roll commit applies.
+        var frontSource = CreateVideoSource(3);
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        front.Objects.Add(new SourceVideo { Source = { Value = frontSource } });
+        Element back = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(10));
+
+        (MediaTime _, MediaTime max) = TrimDeltaBounds(new ElementTrimPair(front, back));
+
+        Assert.That(max, Is.EqualTo(MediaTime.FromSeconds(1)));
+    }
+
+    [Test]
+    public void TrimDeltaBounds_BackInPoint_MinClampedToSourceHead()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(3));
+        Element back = AddElement(MediaTime.FromSeconds(3), MediaTime.FromSeconds(2));
+        var video = new SourceVideo();
+        video.OffsetPosition.Value = MediaTime.FromSeconds(0.5);
+        back.Objects.Add(video);
+
+        (MediaTime min, MediaTime _) = TrimDeltaBounds(new ElementTrimPair(front, back));
+
+        Assert.That(min, Is.EqualTo(MediaTime.FromSeconds(-0.5)));
+    }
+
+    [Test]
+    public void TrimDeltaBounds_NegativeBackOffset_WindowStillSpansZero()
+    {
+        // A negative media offset is invalid state owned elsewhere, but the bounds contract
+        // (Min ≤ 0 ≤ Max) must hold structurally.
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(3));
+        Element back = AddElement(MediaTime.FromSeconds(3), MediaTime.FromSeconds(2));
+        var video = new SourceVideo();
+        video.OffsetPosition.Value = MediaTime.FromSeconds(-1);
+        back.Objects.Add(video);
+
+        (MediaTime min, MediaTime max) = TrimDeltaBounds(new ElementTrimPair(front, back));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(min, Is.EqualTo(MediaTime.Zero));
+            Assert.That(max, Is.GreaterThanOrEqualTo(MediaTime.Zero));
+        });
+    }
+
+    [Test]
+    public void TrimDeltaBounds_SubFrameClip_ReturnsZeroWindow()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(0.001));
+        Element back = AddElement(MediaTime.FromSeconds(0.001), MediaTime.FromSeconds(2));
+
+        (MediaTime min, MediaTime max) = TrimDeltaBounds(new ElementTrimPair(front, back));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(min, Is.EqualTo(MediaTime.Zero));
+            Assert.That(max, Is.EqualTo(MediaTime.Zero));
+        });
+    }
+
+    [Test]
+    public void TrimDeltaBounds_EmptyPairs_ReturnsZeroWindow()
+    {
+        (MediaTime min, MediaTime max) = TrimDeltaBounds();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(min, Is.EqualTo(MediaTime.Zero));
+            Assert.That(max, Is.EqualTo(MediaTime.Zero));
+        });
+    }
+
+    [Test]
+    public void TrimDeltaBounds_MultiplePairs_ReturnsIntersection()
+    {
+        Element frontA = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 0);
+        Element backA = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3), zIndex: 0);
+        Element frontB = AddElement(MediaTime.Zero, MediaTime.FromSeconds(5), zIndex: 1);
+        Element backB = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(1), zIndex: 1);
+
+        (MediaTime min, MediaTime max) = TrimDeltaBounds(new ElementTrimPair(frontA, backA), new ElementTrimPair(frontB, backB));
+
+        MediaTime minDuration = MediaTime.FromSeconds(1d / 30);
+        Assert.Multiple(() =>
+        {
+            // Min is bounded by the shorter front (A, 2s); Max by the shorter back (B, 1s).
+            Assert.That(min, Is.EqualTo(minDuration - MediaTime.FromSeconds(2)));
+            Assert.That(max, Is.EqualTo(MediaTime.FromSeconds(1) - minDuration));
+        });
+    }
+
+    // --- Roll / Slide: grouped multi-lane operations ---
+
+    [Test]
+    public void Roll_EmptyPairs_NoCommit()
+    {
+        int before = _history.UndoCount;
+
+        bool applied = _service.Roll(_scene, [], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Roll_TwoPairs_AppliesBothAndCommitsOnce()
+    {
+        Element frontA = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 0);
+        Element backA = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3), zIndex: 0);
+        Element frontB = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 1);
+        Element backB = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3), zIndex: 1);
+        var backVideo = new SourceVideo();
+        backA.Objects.Add(backVideo);
+        int before = _history.UndoCount;
+
+        bool applied = _service.Roll(
+            _scene,
+            [new ElementTrimPair(frontA, backA), new ElementTrimPair(frontB, backB)],
+            MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(frontA.Length.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(backA.Start.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(backA.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(frontB.Length.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(backB.Start.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(backB.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(backVideo.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [Test]
+    public void Roll_TwoPairs_SharedDeltaClampedByTightestPair()
+    {
+        Element frontA = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 0);
+        Element backA = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(10), zIndex: 0);
+        Element frontB = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 1);
+        Element backB = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(1), zIndex: 1);
+
+        bool applied = _service.Roll(
+            _scene,
+            [new ElementTrimPair(frontA, backA), new ElementTrimPair(frontB, backB)],
+            MediaTime.FromSeconds(5));
+
+        MediaTime expected = MediaTime.FromSeconds(1) - MediaTime.FromSeconds(1d / 30);
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(frontA.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2) + expected));
+            Assert.That(frontB.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2) + expected));
+            Assert.That(backB.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1) - expected));
+        });
+    }
+
+    [Test]
+    public void Roll_SharedSourceAcrossBacks_ShiftsOffsetOnce()
+    {
+        Element frontA = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 0);
+        Element backA = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3), zIndex: 0);
+        Element frontB = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 1);
+        Element backB = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3), zIndex: 1);
+        var video = new SourceVideo();
+        backA.Objects.Add(video);
+        var presenter = new DrawablePresenter();
+        presenter.Target.Value = video;
+        backB.Objects.Add(presenter);
+
+        bool applied = _service.Roll(
+            _scene,
+            [new ElementTrimPair(frontA, backA), new ElementTrimPair(frontB, backB)],
+            MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+        });
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Roll_SharedSourceBetweenFrontAndBack_RejectsOnlyRequiredOffsetWrites(bool backOwnsSource)
+    {
+        Element frontA = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 0);
+        Element backA = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3), zIndex: 0);
+        Element frontB = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 1);
+        Element backB = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3), zIndex: 1);
+        var video = new SourceVideo();
+        (backOwnsSource ? backB : frontA).Objects.Add(video);
+        var presenter = new DrawablePresenter();
+        presenter.Target.Value = video;
+        (backOwnsSource ? frontA : backB).Objects.Add(presenter);
+        int before = _history.UndoCount;
+
+        bool applied = _service.Roll(
+            _scene,
+            [new ElementTrimPair(frontA, backA), new ElementTrimPair(frontB, backB)],
+            MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.EqualTo(!backOwnsSource));
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.Zero));
+            Assert.That(frontA.Length.Value, Is.EqualTo(MediaTime.FromSeconds(backOwnsSource ? 2 : 3)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + (backOwnsSource ? 0 : 1)));
+        });
+    }
+
+    [Test]
+    public void Roll_OneInvalidPair_RejectsWholeOperation()
+    {
+        Element frontA = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 0);
+        Element backA = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(3), zIndex: 0);
+        Element frontB = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 1);
+        Element backB = AddElement(MediaTime.FromSeconds(4), MediaTime.FromSeconds(2), zIndex: 1);
+        int before = _history.UndoCount;
+
+        bool applied = _service.Roll(
+            _scene,
+            [new ElementTrimPair(frontA, backA), new ElementTrimPair(frontB, backB)],
+            MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(frontA.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(backA.Start.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Roll_ElementInTwoPairs_NoCommit()
+    {
+        Element first = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element second = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(2));
+        Element third = AddElement(MediaTime.FromSeconds(4), MediaTime.FromSeconds(2));
+        int before = _history.UndoCount;
+
+        bool applied = _service.Roll(
+            _scene,
+            [new ElementTrimPair(first, second), new ElementTrimPair(second, third)],
+            MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Slide_EmptyLanes_NoCommit()
+    {
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slide(_scene, [], MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Slide_EmptyMiddles_Throws()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element back = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(2));
+
+        Assert.Throws<ArgumentException>(
+            () => _service.Slide(_scene, [new ElementSlideLane(front, [], back)], MediaTime.FromSeconds(1)));
+    }
+
+    [Test]
+    public void Slide_TwoLanes_AppliesBothAndCommitsOnce()
+    {
+        Element frontA = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 0);
+        Element middleA = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(1), zIndex: 0);
+        Element backA = AddElement(MediaTime.FromSeconds(3), MediaTime.FromSeconds(3), zIndex: 0);
+        Element frontB = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 1);
+        Element middleB = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(1), zIndex: 1);
+        Element backB = AddElement(MediaTime.FromSeconds(3), MediaTime.FromSeconds(3), zIndex: 1);
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slide(
+            _scene,
+            [
+                new ElementSlideLane(frontA, [middleA], backA),
+                new ElementSlideLane(frontB, [middleB], backB)
+            ],
+            MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(frontA.Length.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(middleA.Start.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(backA.Start.Value, Is.EqualTo(MediaTime.FromSeconds(4)));
+            Assert.That(backA.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(frontB.Length.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(middleB.Start.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(backB.Start.Value, Is.EqualTo(MediaTime.FromSeconds(4)));
+            Assert.That(backB.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [Test]
+    public void Slide_MultipleMiddlesInLane_ShiftsAllPreservingTotalLength()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element firstMiddle = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(1));
+        Element secondMiddle = AddElement(MediaTime.FromSeconds(3), MediaTime.FromSeconds(1));
+        Element back = AddElement(MediaTime.FromSeconds(4), MediaTime.FromSeconds(3));
+
+        bool applied = _service.Slide(
+            _scene,
+            [new ElementSlideLane(front, [firstMiddle, secondMiddle], back)],
+            MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(front.Length.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(firstMiddle.Start.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(secondMiddle.Start.Value, Is.EqualTo(MediaTime.FromSeconds(4)));
+            Assert.That(back.Start.Value, Is.EqualTo(MediaTime.FromSeconds(5)));
+            Assert.That(back.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+        });
+    }
+
+    [Test]
+    public void Slide_NonContiguousMiddles_NoCommit()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element firstMiddle = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(1));
+        Element secondMiddle = AddElement(MediaTime.FromSeconds(4), MediaTime.FromSeconds(1));
+        Element back = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(3));
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slide(
+            _scene,
+            [new ElementSlideLane(front, [firstMiddle, secondMiddle], back)],
+            MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Slide_ElementSharedAcrossLanes_NoCommit()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element middle = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(1));
+        Element back = AddElement(MediaTime.FromSeconds(3), MediaTime.FromSeconds(3));
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slide(
+            _scene,
+            [
+                new ElementSlideLane(front, [middle], back),
+                new ElementSlideLane(front, [middle], back)
+            ],
+            MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Slide_SharedSourceBetweenMiddleAndBack_NoCommit()
+    {
+        Element front = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element middle = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(1));
+        Element back = AddElement(MediaTime.FromSeconds(3), MediaTime.FromSeconds(3));
+        var video = new SourceVideo();
+        middle.Objects.Add(video);
+        var presenter = new DrawablePresenter();
+        presenter.Target.Value = video;
+        back.Objects.Add(presenter);
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slide(
+            _scene,
+            [new ElementSlideLane(front, [middle], back)],
+            MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(video.OffsetPosition.Value, Is.EqualTo(MediaTime.Zero));
+            Assert.That(middle.Start.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Slide_OneInvalidLane_RejectsWholeOperation()
+    {
+        Element frontA = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 0);
+        Element middleA = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(1), zIndex: 0);
+        Element backA = AddElement(MediaTime.FromSeconds(3), MediaTime.FromSeconds(3), zIndex: 0);
+        Element frontB = AddElement(MediaTime.Zero, MediaTime.FromSeconds(2), zIndex: 1);
+        Element middleB = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(1), zIndex: 1);
+        Element backB = AddElement(MediaTime.FromSeconds(3), MediaTime.FromSeconds(3), zIndex: 1);
+        backB.IsLocked.Value = true;
+        int before = _history.UndoCount;
+
+        bool applied = _service.Slide(
+            _scene,
+            [
+                new ElementSlideLane(frontA, [middleA], backA),
+                new ElementSlideLane(frontB, [middleB], backB)
+            ],
+            MediaTime.FromSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.False);
+            Assert.That(frontA.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(middleA.Start.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void ResizeToOriginalDuration_SetsLengthToMediaDurationFlooredToFrameRate()
+    {
+        // 37 frames at 25 fps is 1.48 s, which floors to 44 frames at the scene's 30 fps.
+        Element element = AddVideoElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(5), new Rational(25, 1), 37);
+        IElementResizeService service = _service;
+        int before = _history.UndoCount;
+
+        bool resized = service.ResizeToOriginalDuration(_scene, element);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(resized, Is.True);
+            Assert.That(element.Start.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(element.Length.Value, Is.EqualTo(MediaTime.FromSeconds(44d / 30)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [Test]
+    public void ResizeToOriginalDuration_WithoutRipple_StopsAtNextClip()
+    {
+        Element element = AddVideoElement(MediaTime.Zero, MediaTime.FromSeconds(1), new Rational(30, 1), 90);
+        Element next = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(1));
+        IElementResizeService service = _service;
+
+        service.ResizeToOriginalDuration(_scene, element);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(element.Length.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+            Assert.That(next.Start.Value, Is.EqualTo(MediaTime.FromSeconds(2)));
+        });
+    }
+
+    [Test]
+    public void ResizeToOriginalDuration_LockedOrWithoutMedia_NoCommit()
+    {
+        Element withoutMedia = AddElement(MediaTime.Zero, MediaTime.FromSeconds(1));
+        Element locked = AddVideoElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(1), new Rational(30, 1), 90);
+        locked.IsLocked.Value = true;
+        IElementResizeService service = _service;
+        int before = _history.UndoCount;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(service.ResizeToOriginalDuration(_scene, withoutMedia), Is.False);
+            Assert.That(service.ResizeToOriginalDuration(_scene, locked), Is.False);
+            Assert.That(withoutMedia.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(locked.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void ResizeToOriginalDuration_SeveralElements_ResizesEachToItsOwnMediaInOneCommit()
+    {
+        // 37 frames at 25 fps floors to 44 frames at 30 fps; 90 frames at 30 fps is 3 s.
+        Element first = AddVideoElement(MediaTime.Zero, MediaTime.FromSeconds(1), new Rational(25, 1), 37);
+        Element second = AddVideoElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(1), new Rational(30, 1), 90);
+        Element withoutMedia = AddElement(MediaTime.FromSeconds(10), MediaTime.FromSeconds(1));
+        Element locked = AddVideoElement(MediaTime.FromSeconds(15), MediaTime.FromSeconds(1), new Rational(30, 1), 90);
+        locked.IsLocked.Value = true;
+        IElementResizeService service = _service;
+        int before = _history.UndoCount;
+
+        bool resized = service.ResizeToOriginalDuration(_scene, [first, second, withoutMedia, locked]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(resized, Is.True);
+            Assert.That(first.Length.Value, Is.EqualTo(MediaTime.FromSeconds(44d / 30)));
+            Assert.That(second.Start.Value, Is.EqualTo(MediaTime.FromSeconds(5)));
+            Assert.That(second.Length.Value, Is.EqualTo(MediaTime.FromSeconds(3)));
+            Assert.That(withoutMedia.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(locked.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+
+        _history.Undo();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(first.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+            Assert.That(second.Length.Value, Is.EqualTo(MediaTime.FromSeconds(1)));
+        });
+    }
+
+    [Test]
+    public void ResizeToOriginalDuration_SeveralElementsOnOneLayerWithRipple_ShiftsLaterSelectedClips()
+    {
+        // Both clips hold 3 s of media. Growing them in place would leave 0-3 s and 1-4 s overlapping.
+        Element first = AddVideoElement(MediaTime.Zero, MediaTime.FromSeconds(1), new Rational(30, 1), 90);
+        Element second = AddVideoElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(1), new Rational(30, 1), 90);
+        Element follower = AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(1));
+        IElementResizeService service = _service;
+        int before = _history.UndoCount;
+
+        bool resized = service.ResizeToOriginalDuration(_scene, [first, second, first], ripple: true);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(resized, Is.True);
+            Assert.That(first.Range, Is.EqualTo(new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(3))));
+            Assert.That(second.Range, Is.EqualTo(new TimeRange(MediaTime.FromSeconds(3), MediaTime.FromSeconds(3))));
+            Assert.That(follower.Range, Is.EqualTo(new TimeRange(MediaTime.FromSeconds(6), MediaTime.FromSeconds(1))));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+
+        _history.Undo();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(first.Range, Is.EqualTo(new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(1))));
+            Assert.That(second.Range, Is.EqualTo(new TimeRange(MediaTime.FromSeconds(1), MediaTime.FromSeconds(1))));
+            Assert.That(follower.Range, Is.EqualTo(new TimeRange(MediaTime.FromSeconds(2), MediaTime.FromSeconds(1))));
+        });
+    }
+
+    [Test]
+    public void ResizeToOriginalDuration_SeveralElementsOnOneLayerWithoutRipple_StopAtTheNextClip()
+    {
+        Element first = AddVideoElement(MediaTime.Zero, MediaTime.FromSeconds(1), new Rational(30, 1), 90);
+        Element second = AddVideoElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(1), new Rational(30, 1), 90);
+        IElementResizeService service = _service;
+
+        bool resized = service.ResizeToOriginalDuration(_scene, [first, second]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(resized, Is.True);
+            Assert.That(first.Range, Is.EqualTo(new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(1))));
+            Assert.That(second.Range, Is.EqualTo(new TimeRange(MediaTime.FromSeconds(1), MediaTime.FromSeconds(3))));
+        });
+    }
+
+    [Test]
+    public void ResizeToOriginalDuration_NullArguments_Throw()
+    {
+        Element element = AddElement(MediaTime.Zero, MediaTime.FromSeconds(1));
+        IElementResizeService service = _service;
+
+        Assert.Multiple(() =>
+        {
+            Assert.Throws<ArgumentNullException>(() => service.ResizeToOriginalDuration(null!, element));
+            Assert.Throws<ArgumentNullException>(() => service.ResizeToOriginalDuration(_scene, (Element)null!));
+            Assert.Throws<ArgumentNullException>(() => service.ResizeToOriginalDuration(null!, [element]));
+            Assert.Throws<ArgumentNullException>(() => service.ResizeToOriginalDuration(_scene, (IReadOnlyList<Element>)null!));
+            Assert.Throws<ArgumentNullException>(() => service.ResizeToOriginalDuration(_scene, [element, null!]));
+        });
+    }
+
+    [Test]
+    public void ResizeToOriginalDuration_SeveralElementsNoneResizable_NoCommit()
+    {
+        Element withoutMedia = AddElement(MediaTime.Zero, MediaTime.FromSeconds(1));
+        Element locked = AddVideoElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(1), new Rational(30, 1), 90);
+        locked.IsLocked.Value = true;
+        IElementResizeService service = _service;
+        int before = _history.UndoCount;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(service.ResizeToOriginalDuration(_scene, [withoutMedia, locked]), Is.False);
+            Assert.That(service.ResizeToOriginalDuration(_scene, Array.Empty<Element>()), Is.False);
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    private Element AddVideoElement(MediaTime start, MediaTime length, Rational frameRate, int frameCount)
+    {
+        var source = new VideoSource();
+        source.ReadFrom(new Uri(TestMediaHelper.CreateTestVideoFile(16, 16, frameRate, frameCount)));
+        Element element = AddElement(start, length);
+        element.Objects.Add(new SourceVideo { Source = { Value = source } });
+        return element;
+    }
+}

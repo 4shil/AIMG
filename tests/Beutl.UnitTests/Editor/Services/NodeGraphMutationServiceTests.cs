@@ -473,3 +473,478 @@ public class NodeGraphMutationServiceTests
 
         Assert.That(_service.TryConnect(_graph, right, right.Output, sink, sink.False),
             Is.EqualTo(NodeConnectOutcome.Connected));
+    }
+
+    [Test]
+    public void RemoveNode_WithASavedSelfConnection_RemovesTheNode()
+    {
+        var node = new SwitchNode();
+        _graph.Nodes.Add(node);
+        // Earlier versions accepted this, so saved projects can still hold it.
+        _graph.Connect(node.True, node.Output);
+        _history.Commit("Seed");
+
+        _service.RemoveNode(_graph, node);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_graph.Nodes, Does.Not.Contain(node));
+            Assert.That(_graph.AllConnections, Is.Empty);
+        });
+        Assert.That(_history.Undo(), Is.True);
+        Assert.Multiple(() =>
+        {
+            Assert.That(_graph.Nodes, Does.Contain(node));
+            Assert.That(_graph.AllConnections, Has.Count.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public void TryConnect_DynamicOutputToOccupiedInput_DoesNotAddPartialPort()
+    {
+        var source = new FilterEffectInputNode();
+        var dynamicSource = new GroupInput();
+        var target = new OutputNode();
+        _graph.Nodes.Add(source);
+        _graph.Nodes.Add(dynamicSource);
+        _graph.Nodes.Add(target);
+        _history.Commit("Seed");
+        Assert.That(_service.TryConnect(_graph, source, source.Output, target, target.InputPort),
+            Is.EqualTo(NodeConnectOutcome.Connected));
+        int beforeUndo = _history.UndoCount;
+
+        NodeConnectOutcome outcome = _service.TryConnect(_graph, dynamicSource, null, target, target.InputPort);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(outcome, Is.EqualTo(NodeConnectOutcome.None));
+            Assert.That(dynamicSource.Items, Is.Empty);
+            Assert.That(_graph.AllConnections, Has.Count.EqualTo(1));
+            Assert.That(_history.UndoCount, Is.EqualTo(beforeUndo));
+        });
+    }
+
+    [Test]
+    public void RewireListSlot_ToAnotherOutput_ReplacesTheSlotInOneUndoStep()
+    {
+        var (first, second, list, moved) = SeedListSlots();
+        var third = new ExpressionNode();
+        _graph.Nodes.Add(third);
+        _history.Commit("Seed");
+        int beforeUndo = _history.UndoCount;
+
+        bool rewired = _service.RewireListSlot(_graph, moved, third, third.Output);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rewired, Is.True);
+            Assert.That(SlotSources(list), Is.EqualTo(new object[] { third.Output, second.Output }));
+            Assert.That(first.Output.Connections, Is.Empty);
+            Assert.That(_graph.AllConnections, Has.Count.EqualTo(2));
+            Assert.That(_history.UndoCount, Is.EqualTo(beforeUndo + 1));
+        });
+
+        _history.Undo();
+        Assert.That(SlotSources(list), Is.EqualTo(new object[] { first.Output, second.Output }));
+        Assert.That(third.Output.Connections, Is.Empty);
+    }
+
+    // A dynamic-port node reports PortAdded rather than Connected, which is still a successful rewire.
+    [Test]
+    public void RewireListSlot_ToADynamicPortNode_AddsItsPortInTheSlotInOneUndoStep()
+    {
+        var (first, second, list, moved) = SeedListSlots();
+        var input = new GroupInput();
+        _graph.Nodes.Add(input);
+        _history.Commit("Seed");
+        int beforeUndo = _history.UndoCount;
+
+        bool rewired = _service.RewireListSlot(_graph, moved, input, null);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rewired, Is.True);
+            Assert.That(input.Items, Has.Count.EqualTo(1));
+            Assert.That(SlotSources(list), Is.EqualTo(new object[] { input.Items.Single(), second.Output }));
+            Assert.That(_history.UndoCount, Is.EqualTo(beforeUndo + 1));
+        });
+
+        _history.Undo();
+        Assert.That(input.Items, Is.Empty);
+        Assert.That(SlotSources(list), Is.EqualTo(new object[] { first.Output, second.Output }));
+    }
+
+    public enum RejectedRewire { AnotherInput, SameList, SameOutput }
+
+    [Test]
+    public void RewireListSlot_ToAPortThatCannotTakeIt_KeepsTheConnectionAndCommitsNothing([Values] RejectedRewire target)
+    {
+        var (first, second, list, moved) = SeedListSlots();
+        _history.Commit("Seed");
+        int beforeUndo = _history.UndoCount;
+
+        bool rewired = target switch
+        {
+            RejectedRewire.AnotherInput => _service.RewireListSlot(_graph, moved, first, first.InputPort),
+            RejectedRewire.SameList => _service.RewireListSlot(_graph, moved, list, list.InputPort),
+            _ => _service.RewireListSlot(_graph, moved, first, first.Output),
+        };
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rewired, Is.False);
+            Assert.That(SlotSources(list), Is.EqualTo(new object[] { first.Output, second.Output }));
+            Assert.That(list.InputPort.Connections[0].Value, Is.SameAs(moved));
+            Assert.That(_graph.AllConnections, Does.Contain(moved));
+            Assert.That(first.Output.Connections.Select(c => c.Value), Is.EqualTo(new[] { moved }));
+            // History leaves Status out, so the rollback cannot bring it back from the Disconnected the removal set.
+            Assert.That(moved.Status.Value, Is.EqualTo(ConnectionStatus.Connected));
+            Assert.That(_history.UndoCount, Is.EqualTo(beforeUndo));
+        });
+    }
+
+    // Two ExpressionNodes feed a third's list input; the first slot's connection is returned.
+    private (ExpressionNode First, ExpressionNode Second, ExpressionNode List, Connection FirstSlot) SeedListSlots()
+    {
+        var first = new ExpressionNode();
+        var second = new ExpressionNode();
+        var list = new ExpressionNode();
+        _graph.Nodes.AddRange([first, second, list]);
+        Connection firstSlot = _graph.Connect(list.InputPort, first.Output);
+        _graph.Connect(list.InputPort, second.Output);
+        return (first, second, list, firstSlot);
+    }
+
+    private static object?[] SlotSources(ExpressionNode list)
+        => [.. list.InputPort.Connections.Select(c => c.Value!.Output.Value.Value)];
+
+    [Test]
+    public void RenameNode_SameName_NoCommit()
+    {
+        var node = new GroupInput { Name = { Value = "Source" } };
+        _service.AddNode(_graph, node, 0, 0);
+        int before = _history.UndoCount;
+
+        bool changed = _service.RenameNode(node, "Source");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(changed, Is.False);
+            Assert.That(node.Name.Value, Is.EqualTo("Source"));
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void RenameNode_DifferentName_CommitsOnce()
+    {
+        var node = new GroupInput { Name = { Value = "Source" } };
+        _service.AddNode(_graph, node, 0, 0);
+        int before = _history.UndoCount;
+
+        bool changed = _service.RenameNode(node, "Renamed");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(changed, Is.True);
+            Assert.That(node.Name.Value, Is.EqualTo("Renamed"));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [Test]
+    public void MoveNodes_EmptyList_NoCommit()
+    {
+        int before = _history.UndoCount;
+
+        _service.MoveNodes([]);
+
+        Assert.That(_history.UndoCount, Is.EqualTo(before));
+    }
+
+    [Test]
+    public void MoveNodes_MultipleNodes_OneHistoryEntry()
+    {
+        var a = new GroupInput();
+        var b = new GroupOutput();
+        _service.AddNode(_graph, a, 0, 0);
+        _service.AddNode(_graph, b, 0, 0);
+        int before = _history.UndoCount;
+
+        _service.MoveNodes([
+            (a, 10, 20),
+            (b, 100, 200),
+        ]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(a.Position.Value, Is.EqualTo((10d, 20d)));
+            Assert.That(b.Position.Value, Is.EqualTo((100d, 200d)));
+            // All the moves collapse into one history entry.
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [Test]
+    public void RemoveNode_OnDisconnectedNode_RemovesAndCommits()
+    {
+        var node = new GroupInput();
+        _service.AddNode(_graph, node, 0, 0);
+        int beforeUndo = _history.UndoCount;
+        int beforeNodes = _graph.Nodes.Count;
+
+        _service.RemoveNode(_graph, node);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_graph.Nodes.Count, Is.EqualTo(beforeNodes - 1));
+            Assert.That(_history.UndoCount, Is.EqualTo(beforeUndo + 1));
+        });
+    }
+
+    // A missing plugin's node has no ports, so the connections that name the ports it was saved with go with it, as a
+    // node's connections do. Undo brings both back.
+    [Test]
+    public void RemoveNode_OnAMissingPluginsNode_RemovesItsConnectionsAndUndoBringsThemBack()
+    {
+        var source = new RandomSingleNode();
+        var output = new OutputNode();
+        var original = new GraphModel();
+        original.Nodes.AddRange([source, output]);
+        original.Connect(output.InputPort, source.Value);
+        JsonObject json = CoreSerializer.SerializeToJsonObject(original);
+        json["Nodes"]![0]!["$type"] = "[Missing.Plugin]Missing:Node";
+        var graph = (GraphModel)CoreSerializer.DeserializeFromJsonObject(json, typeof(GraphModel));
+        using var harness = new HistoryHarness(graph);
+        var service = new NodeGraphMutationService(harness.History);
+        var fallback = (FallbackGraphNode)graph.Nodes[0];
+        var healthy = (OutputNode)graph.Nodes[1];
+        Connection connection = graph.AllConnections.Single();
+
+        service.RemoveNode(graph, fallback);
+        bool removedConnection = graph.AllConnections.Count == 0 && healthy.InputPort.Connection.Value.IsNull;
+        bool undone = harness.History.Undo();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(removedConnection, Is.True);
+            Assert.That(undone, Is.True);
+            Assert.That(graph.Nodes, Does.Contain(fallback));
+            Assert.That(graph.AllConnections.Single(), Is.SameAs(connection));
+            Assert.That(healthy.InputPort.Connection.Value.Id, Is.EqualTo(connection.Id.Value));
+        });
+    }
+
+    [Test]
+    public void RemovingUnavailableNodeKeepsAHealthyConnectionWithTheSamePortId()
+    {
+        var source = new RandomSingleNode();
+        var unavailable = new OutputNode();
+        var healthy = new OutputNode { InputPort = { Id = { Value = unavailable.InputPort.Id.Value } } };
+        var original = new GraphModel();
+        original.Nodes.AddRange([source, unavailable, healthy]);
+        Connection unavailableLink = original.Connect(unavailable.InputPort, source.Value);
+        Connection healthyLink = original.Connect(healthy.InputPort, source.Value);
+        JsonObject json = CoreSerializer.SerializeToJsonObject(original);
+        json["Nodes"]![1]!["$type"] = "[Missing.Plugin]Missing:Node";
+        var graph = (GraphModel)CoreSerializer.DeserializeFromJsonObject(json, typeof(GraphModel));
+        using var harness = new HistoryHarness(graph);
+        var service = new NodeGraphMutationService(harness.History);
+        var fallback = (FallbackGraphNode)graph.Nodes[1];
+        var restoredHealthy = (OutputNode)graph.Nodes[2];
+        Connection restoredUnavailableLink = graph.AllConnections[0];
+        Connection restoredHealthyLink = graph.AllConnections[1];
+        Assert.Multiple(() =>
+        {
+            Assert.That(restoredUnavailableLink.Id.Value, Is.EqualTo(unavailableLink.Id.Value));
+            Assert.That(restoredUnavailableLink.Input.Value.Id, Is.EqualTo(unavailable.InputPort.Id.Value));
+            Assert.That(restoredUnavailableLink.Input.Value.Value, Is.Null);
+            Assert.That(restoredHealthyLink.Input.Value.Value, Is.SameAs(restoredHealthy.InputPort));
+        });
+
+        service.RemoveNode(graph, fallback);
+        Assert.Multiple(() =>
+        {
+            Assert.That(graph.AllConnections.Single().Id.Value, Is.EqualTo(healthyLink.Id.Value));
+            Assert.That(restoredHealthy.InputPort.Connection.Value.Value, Is.SameAs(restoredHealthyLink));
+        });
+        Assert.That(harness.History.Undo(), Is.True);
+        Assert.That(graph.AllConnections, Is.EqualTo(new[] { restoredUnavailableLink, restoredHealthyLink }));
+        Assert.That(harness.History.Redo(), Is.True);
+        Assert.That(graph.AllConnections.Single(), Is.SameAs(restoredHealthyLink));
+    }
+
+    public enum Mutation
+    {
+        AddNode, AddNodeAndConnect, RemoveNode, MoveNodes, RenameNode, RemovePort,
+        MoveConnectionSlot, RewireListSlot, RenamePort, TryConnect, DisconnectAll, DisconnectConnection,
+    }
+
+    public enum ClipState { Editable, LockedClip, LockedLayer, Protected }
+
+    // Saving a protected clip would not write the edit, so it is refused there as on a locked clip.
+    [Test]
+    public void Mutations_OnALockedOrProtectedClip_ChangeNothingAndCommitNothing(
+        [Values] Mutation mutation, [Values] ClipState state)
+    {
+        using var harness = new SceneHistoryHarness("beutl_node_graph_lock");
+        Element element = harness.AddElement(MediaTime.Zero, MediaTime.FromSeconds(1));
+        var drawable = new NodeGraphDrawable();
+        element.AddObject(drawable);
+        GraphModel graph = drawable.Model.Value!;
+        var first = new ExpressionNode();
+        var second = new ExpressionNode();
+        var free = new ExpressionNode();
+        var list = new ExpressionNode();
+        var output = new OutputNode();
+        var group = new GroupInput();
+        graph.Nodes.AddRange([first, second, free, list, output, group]);
+        graph.Connect(list.InputPort, first.Output);
+        graph.Connect(list.InputPort, second.Output);
+        Assert.That(group.AddNodePort(output.InputPort, out Connection? groupConnection), Is.True);
+        var groupPort = (INodePort)group.Items.Single();
+        switch (state)
+        {
+            case ClipState.LockedClip:
+                element.IsLocked.Value = true;
+                break;
+            case ClipState.LockedLayer:
+                harness.AddLayer(element.ZIndex.Value).IsLocked.Value = true;
+                break;
+            case ClipState.Protected:
+                // Something else in the clip could not be loaded, so removing a node repairs nothing either.
+                element.AddObject(RecoveryBlockers.CreateUnmigratedObject());
+                element.SuppressedStorageSource = new SuppressedStorageSource([], element.Uri!);
+                break;
+        }
+
+        harness.History.Commit("Setup");
+        string before = CoreSerializer.SerializeToJsonObject(graph).ToJsonString();
+        int undoCount = harness.History.UndoCount;
+        var service = new NodeGraphMutationService(harness.History);
+        var added = new OutputNode();
+
+        switch (mutation)
+        {
+            case Mutation.AddNode: service.AddNode(graph, new ExpressionNode(), 10, 10); break;
+            case Mutation.AddNodeAndConnect: service.AddNodeAndConnect(graph, added, 10, 10, free.Output, added.InputPort); break;
+            case Mutation.RemoveNode: service.RemoveNode(graph, first); break;
+            case Mutation.MoveNodes: service.MoveNodes([(first, 50, 60)]); break;
+            case Mutation.RenameNode: service.RenameNode(first, "Renamed"); break;
+            case Mutation.RemovePort: service.RemovePort(group, groupPort); break;
+            case Mutation.MoveConnectionSlot: service.MoveConnectionSlot(list.InputPort, 0, 1); break;
+            case Mutation.RewireListSlot: service.RewireListSlot(graph, list.InputPort.Connections[0].Value!, free, free.Output); break;
+            case Mutation.RenamePort: service.RenamePort(groupPort, "Renamed"); break;
+            case Mutation.TryConnect: service.TryConnect(graph, free, free.Output, list, list.InputPort); break;
+            case Mutation.DisconnectAll: service.DisconnectAll(graph, list.InputPort); break;
+            case Mutation.DisconnectConnection: service.DisconnectConnection(graph, groupConnection!); break;
+        }
+
+        string after = CoreSerializer.SerializeToJsonObject(graph).ToJsonString();
+        bool editable = state == ClipState.Editable;
+        Assert.Multiple(() =>
+        {
+            Assert.That(after == before, Is.EqualTo(!editable), editable ? "The edit applies to an editable clip." : "The graph must not change.");
+            Assert.That(harness.History.UndoCount, Is.EqualTo(undoCount + (editable ? 1 : 0)));
+        });
+    }
+
+    // A keyframe whose easing could not be read is the one thing in a node that protects its clip, so removing that
+    // node repairs the clip; any other node stays as it is while the clip is protected.
+    [Test]
+    public void RemoveNode_OnAProtectedClip_RemovesOnlyTheNodeHoldingWhatCouldNotBeLoadedAndCompletesTheRepair()
+    {
+        using var harness = new SceneHistoryHarness("beutl_node_graph_repair");
+        Element element = harness.AddElement(MediaTime.Zero, MediaTime.FromSeconds(1));
+        var drawable = new NodeGraphDrawable();
+        element.AddObject(drawable);
+        GraphModel graph = drawable.Model.Value!;
+        var healthy = new ExpressionNode();
+        RectGeometryNode lossy = CreateNodeWithUnreadableEasing();
+        graph.Nodes.AddRange([healthy, lossy]);
+        element.SuppressedStorageSource = new SuppressedStorageSource([], element.Uri!);
+        harness.History.Commit("Setup");
+        int undoCount = harness.History.UndoCount;
+        var service = new NodeGraphMutationService(harness.History);
+        Assert.That(SceneRecovery.HoldsRecoveryBlocker(lossy), Is.True);
+
+        service.RemoveNode(graph, healthy);
+        Assert.That(graph.Nodes, Does.Contain(healthy), "Removing a node that holds nothing unreadable repairs nothing.");
+
+        service.RemoveNode(graph, lossy);
+        Assert.Multiple(() =>
+        {
+            Assert.That(graph.Nodes, Does.Not.Contain(lossy));
+            Assert.That(element.SuppressedStorageSource, Is.Null, "The repair completes.");
+            Assert.That(ElementEditability.IsEditable(element), Is.True);
+            Assert.That(harness.History.UndoCount, Is.EqualTo(undoCount + 1));
+        });
+
+        Assert.That(harness.History.Undo(), Is.True);
+        Assert.Multiple(() =>
+        {
+            Assert.That(graph.Nodes, Does.Contain(lossy));
+            Assert.That(element.SuppressedStorageSource, Is.Not.Null, "Undo puts the protection back.");
+        });
+    }
+
+    private sealed class TypelessInput : InputPort<object?>
+    {
+        public override Type? AssociatedType => null;
+    }
+
+    // Reads a node back from JSON whose width keyframe names an easing type that is not loaded.
+    private static RectGeometryNode CreateNodeWithUnreadableEasing()
+    {
+        var node = new RectGeometryNode();
+        var animation = new KeyFrameAnimation<float>();
+        animation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = 32 } });
+        node.Object.Value.Width.SetKeyFrameAnimation(animation);
+        JsonObject json = CoreSerializer.SerializeToJsonObject(node);
+        json["Object"]!["Animations"]![nameof(RectGeometry.Width)]![nameof(IKeyFrameAnimation.KeyFrames)]![0]![nameof(KeyFrame.Easing)] =
+            RecoveryBlockers.MissingEasingType;
+        return (RectGeometryNode)CoreSerializer.DeserializeFromJsonObject(json, typeof(RectGeometryNode));
+    }
+}
+
+internal sealed partial class RecordingGroupInput : GroupInput
+{
+    public int AddPortCalls { get; private set; }
+
+    public override bool AddNodePort(INodePort port, [NotNullWhen(true)] out Connection? connection)
+    {
+        AddPortCalls++;
+        return base.AddNodePort(port, out connection);
+    }
+}
+
+internal sealed partial class TypedPortsNode : GraphNode
+{
+    public TypedPortsNode()
+    {
+        ColorOutput = AddOutput<Color>("ColorOutput");
+        StringOutput = AddOutput<string>("StringOutput");
+        FloatOutput = AddOutput<float>("FloatOutput");
+        ObjectOutput = AddOutput<object>("ObjectOutput");
+        FloatInput = AddInput<float>("FloatInput");
+        PointInput = AddInput<Beutl.Graphics.Point>("PointInput");
+        ColorInput = AddInput<Color>("ColorInput");
+        FloatList = AddListInput<float>("FloatList");
+    }
+
+    public OutputPort<Color> ColorOutput { get; }
+
+    public OutputPort<string> StringOutput { get; }
+
+    public OutputPort<float> FloatOutput { get; }
+
+    public OutputPort<object> ObjectOutput { get; }
+
+    public InputPort<float> FloatInput { get; }
+
+    public InputPort<Beutl.Graphics.Point> PointInput { get; }
+
+    public InputPort<Color> ColorInput { get; }
+
+    public ListInputPort<float> FloatList { get; }
+}

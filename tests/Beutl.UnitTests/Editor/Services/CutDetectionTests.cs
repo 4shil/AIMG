@@ -349,3 +349,355 @@ public class CutDetectionTests
 
         await model.AnalyzeAsync();
         Assert.That(model.CanApply.Value, Is.True);
+
+        h.AddElement(Seconds(6), Seconds(1), zIndex: 2);
+        h.Scene.Layers.Add(new TimelineLayer { ZIndex = { Value = 1 }, IsVideoMuted = { Value = true } });
+
+        Assert.That(model.CanApply.Value, Is.True);
+    }
+
+    [TestCase("speed")]
+    [TestCase("linked")]
+    [TestCase("group")]
+    [TestCase("removed")]
+    [TestCase("frame rate")]
+    public async Task Analyze_AChangeToWhatTheResultDependsOn_MakesItStale(string change)
+    {
+        using var h = new SceneHistoryHarness("cut-detection-related-edit");
+        Element element = AddShots(h, Seconds(0), Seconds(3), Seconds(0));
+        Element other = h.AddElement(Seconds(4), Seconds(1), zIndex: 1);
+        if (change == "linked")
+        {
+            h.Scene.Groups.Add([element.Id.Value, other.Id.Value]);
+        }
+
+        using var model = new CutDetectionViewModel(h.Scene, element, h.History, new EditorConfig(), decoders: _decoders);
+        await model.AnalyzeAsync();
+        Assert.That(model.CanApply.Value, Is.True);
+
+        switch (change)
+        {
+            case "speed":
+                element.Objects.OfType<SourceVideo>().Single().Speed.Value = 200;
+                break;
+            case "linked":
+                other.IsVisibleInOutput.Value = false;
+                break;
+            case "group":
+                h.Scene.Groups.Add([element.Id.Value, other.Id.Value]);
+                break;
+            case "removed":
+                h.Scene.Children.Remove(element);
+                break;
+            default:
+                h.Scene.FrameRate.Value = new Rational(60, 1);
+                break;
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(model.CanApply.Value, Is.False);
+            Assert.That(model.Status.Value, Is.EqualTo(Strings.CutDetection_Stale));
+        });
+    }
+
+    [Test]
+    public void GetCuts_MinimumIntervalKeepsTheStrongerOfTwoNearbyCuts()
+    {
+        var result = new CutDetectionResult(
+            [
+                new CutFrameScore(Seconds(1.0), 0.9),
+                new CutFrameScore(Seconds(1.2), 0.6),
+                new CutFrameScore(Seconds(2.0), 0.8),
+            ],
+            Range(0, 3),
+            new Rational(30, 1));
+
+        IReadOnlyList<MediaTime> cuts = result.GetCuts(0.3, Seconds(0.5));
+
+        Assert.That(cuts, Is.EqualTo(new[] { Seconds(1.0), Seconds(2.0) }));
+    }
+
+    [Test]
+    public async Task ChangingTheSettings_ReFiltersTheStoredScoresWithoutDecodingAgain()
+    {
+        using var h = new SceneHistoryHarness("cut-detection-filter");
+        Element element = AddShots(h, Seconds(0), Seconds(3), Seconds(0));
+        using var model = new CutDetectionViewModel(h.Scene, element, h.History, new EditorConfig(), decoders: _decoders);
+        await model.AnalyzeAsync();
+        Assert.That(model.Candidates, Has.Count.EqualTo(2));
+        int opens = _decoder.OpenCount;
+
+        model.MinimumMilliseconds.Value = 1500m;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(model.Candidates, Has.Count.EqualTo(1));
+            Assert.That(_decoder.OpenCount, Is.EqualTo(opens));
+        });
+    }
+
+    [Test]
+    public async Task ApplySplit_CutsAtCandidates_AndUndoesAsOneStep()
+    {
+        using var h = new SceneHistoryHarness("cut-detection-apply");
+        Element element = AddShots(h, Seconds(0), Seconds(3), Seconds(0));
+        var service = new CutDetectionService(h.History, new EditorConfig(), _decoders);
+        CutDetectionResult result = await service.AnalyzeAsync(h.Scene, element, CancellationToken.None);
+        IReadOnlyList<MediaTime> cuts = result.GetCuts(0.3, Seconds(0.5));
+        int before = h.History.UndoCount;
+
+        bool applied = service.ApplySplit(h.Scene, element, cuts, includeLinked: false);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applied, Is.True);
+            Assert.That(h.Scene.Children, Has.Count.EqualTo(3));
+            Assert.That(h.History.UndoCount, Is.EqualTo(before + 1));
+            Assert.That(h.Scene.Children.OrderBy(e => e.Start.Value).Select(e => e.Start.Value),
+                Is.EqualTo(new[] { Seconds(0), Seconds(1), Seconds(2) }));
+        });
+
+        h.History.Undo();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(h.Scene.Children, Is.EquivalentTo(new[] { element }));
+            Assert.That(element.Start.Value, Is.EqualTo(Seconds(0)));
+            Assert.That(element.Length.Value, Is.EqualTo(Seconds(3)));
+        });
+    }
+
+    [Test]
+    public async Task Analyze_WhenCancelledMidway_LeavesTheSceneUnchanged()
+    {
+        using var h = new SceneHistoryHarness("cut-detection-analyze-cancel");
+        Element element = AddShots(h, Seconds(0), Seconds(3), Seconds(0));
+        using var cancellation = new CancellationTokenSource();
+        _decoder.ReaderFactory = () => new CutTestReader(cancellation);
+        var service = new CutDetectionService(h.History, new EditorConfig(), _decoders);
+
+        await Assert.ThrowsAsync<OperationCanceledException>(
+            async () => await service.AnalyzeAsync(h.Scene, element, cancellation.Token));
+
+        Assert.That(h.Scene.Children, Is.EquivalentTo(new[] { element }));
+    }
+
+    [Test]
+    public async Task ApplySplit_WithACancelledToken_LeavesTheSceneUnchanged()
+    {
+        using var h = new SceneHistoryHarness("cut-detection-cancel");
+        Element element = AddShots(h, Seconds(0), Seconds(3), Seconds(0));
+        var service = new CutDetectionService(h.History, new EditorConfig(), _decoders);
+        CutDetectionResult result = await service.AnalyzeAsync(h.Scene, element, CancellationToken.None);
+        IReadOnlyList<MediaTime> cuts = result.GetCuts(0.3, Seconds(0.5));
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        Assert.That(() => service.ApplySplit(h.Scene, element, cuts, includeLinked: false, cancellation.Token),
+            Throws.InstanceOf<OperationCanceledException>());
+        Assert.That(h.Scene.Children, Is.EquivalentTo(new[] { element }));
+    }
+
+    [Test]
+    public async Task AddMarkers_AddsOneMarkerPerCut_AndUndoesAsOneStep()
+    {
+        using var h = new SceneHistoryHarness("cut-detection-markers");
+        Element element = AddShots(h, Seconds(0), Seconds(3), Seconds(0));
+        var service = new CutDetectionService(h.History, new EditorConfig(), _decoders);
+        CutDetectionResult result = await service.AnalyzeAsync(h.Scene, element, CancellationToken.None);
+        IReadOnlyList<MediaTime> cuts = result.GetCuts(0.3, Seconds(0.5));
+        h.History.Commit("Setup");
+        int before = h.History.UndoCount;
+
+        int added = service.AddMarkers(h.Scene, cuts);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(added, Is.EqualTo(2));
+            Assert.That(h.Scene.Markers.Select(marker => marker.Time.Value),
+                Is.EqualTo(new[] { Seconds(1), Seconds(2) }));
+            Assert.That(h.History.UndoCount, Is.EqualTo(before + 1));
+        });
+
+        h.History.Undo();
+        Assert.That(h.Scene.Markers, Is.Empty);
+    }
+
+    [Test]
+    public async Task Detect_LongClipWithAStride_PlacesCutsOnTheExactFrame()
+    {
+        // 36,000 frames sample every 5th frame; none of these boundaries is a multiple of 5.
+        int[] boundaries = [10_003, 20_007, 30_001];
+        _decoder.ReaderFactory = () => new CutTestReader(frameCount: 36_000, shotStarts: boundaries);
+        using var h = new SceneHistoryHarness("cut-detection-long");
+        Element element = AddShots(h, Seconds(0), Seconds(1200), Seconds(0));
+        var service = new CutDetectionService(h.History, new EditorConfig(), _decoders);
+
+        CutDetectionResult result = await service.AnalyzeAsync(h.Scene, element, CancellationToken.None);
+        IReadOnlyList<MediaTime> cuts = result.GetCuts(0.3, Seconds(0.5));
+
+        Assert.That(cuts.Select(cut => cut.ToSeconds()),
+            Is.EqualTo(boundaries.Select(frame => frame / 30.0)).Within(1.0 / 30));
+    }
+
+    [Test]
+    public async Task Analyze_WithADisabledAndAnEnabledVideo_AnalyzesTheEnabledOne()
+    {
+        using var h = new SceneHistoryHarness("cut-detection-disabled-video");
+        Element element = h.AddElement(Seconds(0), Seconds(3));
+        // Created in reverse so a decoder open during setup cannot leave the expected file last.
+        SourceVideo shown = CreateVideo(h, "shots.testcuts", MediaTime.Zero, 100);
+        element.Objects.Add(CreateVideo(h, "hidden.testcuts", MediaTime.Zero, 100, enabled: false));
+        element.Objects.Add(shown);
+        h.History.Commit("Setup");
+        var service = new CutDetectionService(h.History, new EditorConfig(), _decoders);
+
+        await service.AnalyzeAsync(h.Scene, element, CancellationToken.None);
+
+        Assert.That(Path.GetFileName(_decoder.LastFile), Is.EqualTo("shots.testcuts"));
+    }
+
+    [Test]
+    public void CanAnalyze_WithOnlyADisabledVideo_IsFalse()
+    {
+        using var h = new SceneHistoryHarness("cut-detection-only-disabled");
+        Element element = h.AddElement(Seconds(0), Seconds(3));
+        element.Objects.Add(CreateVideo(h, "shots.testcuts", MediaTime.Zero, 100, enabled: false));
+        h.History.Commit("Setup");
+
+        Assert.That(CutDetectionService.CanAnalyze(h.Scene, element), Is.False);
+    }
+
+    private static Element AddShots(SceneHistoryHarness h, MediaTime start, MediaTime length, MediaTime offset,
+        float speed = 100)
+    {
+        Element element = h.AddElement(start, length);
+        element.Objects.Add(CreateVideo(h, "shots.testcuts", offset, speed));
+        h.History.Commit("Setup");
+        return element;
+    }
+
+    [TestCase(0.5, 1.01)]
+    [TestCase(0.99, 1.5)]
+    public async Task Analyze_WithAWindowEdgeOffTheFrameGrid_KeepsACutBesideIt(double start, double end)
+    {
+        using var h = new SceneHistoryHarness("cut-detection-window-edge");
+        Element element = AddShots(h, Seconds(0), Seconds(3), Seconds(0));
+        var service = new CutDetectionService(h.History, new EditorConfig(), _decoders);
+
+        CutDetectionResult result = await service.AnalyzeAsync(h.Scene, element, CancellationToken.None,
+            window: Range(start, end));
+
+        Assert.That(result.GetCuts(0.3, Seconds(0.5)), Is.EqualTo(new[] { Seconds(1) }));
+    }
+
+    [Test]
+    public async Task Analyze_WithALoopedWindow_MapsTheSecondPassToSourceFrames()
+    {
+        using var h = new SceneHistoryHarness("cut-detection-window-loop");
+        Element element = AddShots(h, Seconds(0), Seconds(6), Seconds(0));
+        ((SourceVideo)element.Objects.Single()).IsLoop.Value = true;
+        var service = new CutDetectionService(h.History, new EditorConfig(), _decoders);
+
+        CutDetectionResult result = await service.AnalyzeAsync(h.Scene, element, CancellationToken.None,
+            window: Range(3.5, 5.5));
+        IReadOnlyList<CutFrameScore> cuts = result.GetScoredCuts(0.3, Seconds(0.5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(cuts.Select(cut => cut.Time), Is.EqualTo(new[] { Seconds(4), Seconds(5) }));
+            Assert.That(cuts.Select(cut => cut.SourceFrame), Is.EqualTo(new[] { 30L, 60L }));
+        });
+    }
+
+    // A container's duration also covers its audio, so a frame count derived from it can run past the last frame.
+    [Test]
+    public async Task AnalyzeFile_WithADeclaredLengthPastTheLastFrame_EndsAtTheLastFrame()
+    {
+        _decoder.ReaderFactory = () => new CutTestReader(frameCount: 150, readableFrames: 90);
+        using var h = new SceneHistoryHarness("cut-detection-file-short-video");
+        string path = WriteVideoFile(h, "shots.testcuts");
+
+        CutDetectionResult result = await new CutAnalyzer(_decoders)
+            .AnalyzeFileAsync(path, MediaTime.Zero, null, CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.SourceDuration, Is.EqualTo(Seconds(3)));
+            Assert.That(result.ClipRange, Is.EqualTo(Range(0, 3)));
+            Assert.That(result.GetScoredCuts(0.3, Seconds(0.5)).Select(cut => cut.SourceFrame), Is.EqualTo(new[] { 30L, 60L }));
+        });
+    }
+
+    [Test]
+    public async Task Analyze_WithAClipPastTheLastFrame_FindsTheCutsBeforeIt()
+    {
+        _decoder.ReaderFactory = () => new CutTestReader(frameCount: 150, readableFrames: 90);
+        using var h = new SceneHistoryHarness("cut-detection-short-video");
+        Element element = AddShots(h, Seconds(0), Seconds(5), Seconds(0));
+        var service = new CutDetectionService(h.History, new EditorConfig(), _decoders);
+
+        CutDetectionResult result = await service.AnalyzeAsync(h.Scene, element, CancellationToken.None);
+
+        Assert.That(result.GetCuts(0.3, Seconds(0.5)), Is.EqualTo(new[] { Seconds(1), Seconds(2) }));
+    }
+
+    [Test]
+    public async Task Analyze_WithALoopedWindowOffTheSourceFrameGrid_KeepsTheCutTime()
+    {
+        using var h = new SceneHistoryHarness("cut-detection-window-loop-rate");
+        h.Scene.FrameRate.Value = new Rational(60, 1);
+        Element element = AddShots(h, Seconds(0), Seconds(6), Seconds(0));
+        ((SourceVideo)element.Objects.Single()).IsLoop.Value = true;
+        var service = new CutDetectionService(h.History, new EditorConfig(), _decoders);
+
+        CutDetectionResult result = await service.AnalyzeAsync(h.Scene, element, CancellationToken.None,
+            window: Range(1.0 / 60, 1.5));
+
+        Assert.That(result.GetCuts(0.3, Seconds(0.5)), Is.EqualTo(new[] { Seconds(1) }));
+    }
+
+    // Sampled five frames apart, a five-frame dissolve looks like a hard cut.
+    [Test]
+    public async Task AnalyzeFile_LongFileWithADissolve_ScoresNeighboringFrames()
+    {
+        _decoder.ReaderFactory = () => new CutTestReader(frameCount: 36_000,
+            whiteShare: frame => Math.Clamp((frame - 10_000) / 5d, 0, 1));
+        using var h = new SceneHistoryHarness("cut-detection-file-dissolve");
+        string path = WriteVideoFile(h, "dissolve.testcuts");
+
+        CutDetectionResult result = await new CutAnalyzer(_decoders)
+            .AnalyzeFileAsync(path, MediaTime.Zero, null, CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.SampleStride, Is.EqualTo(5));
+            Assert.That(result.GetScoredCuts(0.3, Seconds(0.5)), Is.Empty);
+            Assert.That(result.GetScoredCuts(0.1, Seconds(0.5)).Single().Score, Is.EqualTo(0.2).Within(0.01));
+        });
+    }
+
+    private static string WriteVideoFile(SceneHistoryHarness h, string fileName)
+    {
+        string path = Path.Combine(h.BasePath, fileName);
+        File.WriteAllBytes(path, []);
+        return path;
+    }
+
+    private static SourceVideo CreateVideo(SceneHistoryHarness h, string fileName, MediaTime offset, float speed,
+        bool enabled = true)
+    {
+        string path = Path.Combine(h.BasePath, fileName);
+        File.WriteAllBytes(path, []);
+        var source = new VideoSource();
+        source.ReadFrom(new Uri(path));
+        return new SourceVideo
+        {
+            IsEnabled = { Value = enabled },
+            Source = { Value = source },
+            OffsetPosition = { Value = offset },
+            Speed = { Value = speed },
+        };
+    }
+}

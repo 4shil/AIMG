@@ -393,3 +393,398 @@ public class ElementClipboardServiceTests
 
         ElementPasteOutcome outcome = await service.PasteAsync(
             _scene,
+            MediaTime.FromSeconds(12),
+            4);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(outcome.Pasted, Is.False);
+            Assert.That(outcome.AddFailure, Is.TypeOf<ElementMaterializationFailure>());
+            Assert.That(elementAdder.CallCount, Is.EqualTo(1));
+            Assert.That(elementAdder.Descriptions, Has.Count.EqualTo(2));
+            Assert.That(elementAdder.Descriptions, Has.All.Matches<ElementDescription>(description =>
+                description is not null && description.Start == MediaTime.FromSeconds(12)
+                && description.Length == MediaTime.FromSeconds(5)
+                && description.Layer == 4
+                && description.Source is ElementSource.File));
+        });
+    }
+
+    [Test]
+    public async Task PasteAsync_FilesFormat_WhenElementAdderSucceeds_ReturnsCreatedElements()
+    {
+        Element[] created =
+        [
+            new Element
+            {
+                Start = { Value = MediaTime.FromSeconds(12) },
+                Length = { Value = MediaTime.FromSeconds(5) },
+                ZIndex = { Value = 4 },
+            },
+            new Element
+            {
+                Start = { Value = MediaTime.FromSeconds(12) },
+                Length = { Value = MediaTime.FromSeconds(7) },
+                ZIndex = { Value = 5 },
+            },
+        ];
+        var elementAdder = new StubElementAdder(created);
+        ElementClipboardService service = CreateService(elementAdder);
+        _clipboard.SetFiles(["video.mp4"]);
+
+        ElementPasteOutcome outcome = await service.PasteAsync(
+            _scene,
+            MediaTime.FromSeconds(12),
+            4);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(outcome.Pasted, Is.True);
+            Assert.That(outcome.ScrollTo, Is.EqualTo(created[^1].Range));
+            Assert.That(outcome.ScrollToZIndex, Is.EqualTo(created[^1].ZIndex.Value));
+            Assert.That(elementAdder.CallCount, Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public async Task PasteAsync_SingleElementFormat_AddsClonedElement()
+    {
+        Element original = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        string json = CoreSerializer.SerializeToJsonString(original);
+        _clipboard.SetSingle(BeutlClipboardFormats.Element, json);
+        Element[] childrenBefore = [.. _scene.Children];
+        int historyBefore = _history.UndoCount;
+
+        ElementPasteOutcome outcome = await _service.PasteAsync(_scene, MediaTime.FromSeconds(10), 1);
+
+        Element[] added = [.. _scene.Children.Except(childrenBefore)];
+        Assert.Multiple(() =>
+        {
+            Assert.That(outcome.Pasted, Is.True);
+            Assert.That(_scene.Children.Count, Is.EqualTo(childrenBefore.Length + 1));
+            Assert.That(_history.UndoCount, Is.EqualTo(historyBefore + 1));
+            Assert.That(added, Has.Length.EqualTo(1));
+            Assert.That(added[0].Start.Value, Is.EqualTo(MediaTime.FromSeconds(10)));
+            Assert.That(added[0].ZIndex.Value, Is.EqualTo(1));
+            // The next save of the scene writes the file.
+            Assert.That(added[0].Uri, Is.EqualTo(ElementFileNaming.GetUri(_scene.Uri!, added[0].Id.Value)));
+            Assert.That(File.Exists(added[0].Uri!.LocalPath), Is.False);
+        });
+    }
+
+    [Test]
+    public async Task PasteAsync_SingleElementFormat_OccupiedSlot_KeepsLength()
+    {
+        Element original = AddElement(MediaTime.Zero, MediaTime.FromSeconds(5));
+        string json = CoreSerializer.SerializeToJsonString(original);
+        _clipboard.SetSingle(BeutlClipboardFormats.Element, json);
+        Element[] childrenBefore = [.. _scene.Children];
+
+        ElementPasteOutcome outcome = await _service.PasteAsync(_scene, MediaTime.FromSeconds(2), 0);
+
+        Element pasted = _scene.Children.Except(childrenBefore).Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(outcome.Pasted, Is.True);
+            Assert.That(outcome.ScrollTo, Is.EqualTo(pasted.Range));
+            Assert.That(outcome.ScrollToZIndex, Is.EqualTo(pasted.ZIndex.Value));
+            Assert.That(pasted.Length.Value, Is.EqualTo(MediaTime.FromSeconds(5)),
+                "the clip keeps its length instead of being shortened to the gap");
+            Assert.That(OverlapsAnotherChild(_scene, pasted), Is.False,
+                "the free-slot search does not leave the clip on the occupied slot");
+        });
+    }
+
+    [Test]
+    public async Task PasteAsync_SingleElementFormat_ShortGap_DoesNotShrinkTheClip()
+    {
+        // Pasted at 2s, the only gap on the clicked row is [5s, 6s). AddChild's Auto
+        // handling used to slide the start to 5s and shorten the 5s clip to 1s.
+        Element original = AddElement(MediaTime.Zero, MediaTime.FromSeconds(5));
+        AddElement(MediaTime.FromSeconds(6), MediaTime.FromSeconds(4));
+        string json = CoreSerializer.SerializeToJsonString(original);
+        _clipboard.SetSingle(BeutlClipboardFormats.Element, json);
+        Element[] childrenBefore = [.. _scene.Children];
+
+        ElementPasteOutcome outcome = await _service.PasteAsync(_scene, MediaTime.FromSeconds(2), 0);
+
+        Element pasted = _scene.Children.Except(childrenBefore).Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(outcome.Pasted, Is.True);
+            Assert.That(pasted.Length.Value, Is.EqualTo(MediaTime.FromSeconds(5)));
+            Assert.That(OverlapsAnotherChild(_scene, pasted), Is.False,
+                "a gap shorter than the clip is skipped");
+        });
+    }
+
+    [Test]
+    public async Task PasteAsync_Bitmap_OccupiedSlot_KeepsLength()
+    {
+        AddElement(MediaTime.Zero, MediaTime.FromSeconds(5));
+        _clipboard.SetBitmap([1, 2, 3, 4]);
+        Element[] childrenBefore = [.. _scene.Children];
+
+        ElementPasteOutcome outcome = await _service.PasteAsync(_scene, MediaTime.FromSeconds(2), 0);
+
+        Element pasted = _scene.Children.Except(childrenBefore).Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(outcome.Pasted, Is.True);
+            Assert.That(pasted.Length.Value, Is.EqualTo(MediaTime.FromSeconds(5)),
+                "a pasted bitmap keeps its 5s length instead of being shortened to the gap");
+            Assert.That(OverlapsAnotherChild(_scene, pasted), Is.False);
+            Assert.That(
+                ((TransformGroup)pasted.Objects.OfType<SourceImage>().Single().Transform.Value!).Children.Select(child => child.GetType()),
+                Is.EqualTo(new[] { typeof(TranslateTransform), typeof(RotationTransform), typeof(ScaleTransform) }),
+                "a pasted bitmap starts with its transforms like any new object");
+        });
+    }
+
+    [Test]
+    public async Task PasteAsync_SingleElementFormat_NoFreeSlot_IsRefused()
+    {
+        Element original = AddElement(MediaTime.Zero, MediaTime.FromSeconds(60));
+        LockRowsAbove(0);
+        string json = CoreSerializer.SerializeToJsonString(original);
+        _clipboard.SetSingle(BeutlClipboardFormats.Element, json);
+        Element[] childrenBefore = [.. _scene.Children];
+        int historyBefore = _history.UndoCount;
+
+        ElementPasteOutcome outcome = await _service.PasteAsync(_scene, MediaTime.Zero, 0);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(outcome.Pasted, Is.False);
+            Assert.That(_scene.Children, Is.EqualTo(childrenBefore));
+            Assert.That(_history.UndoCount, Is.EqualTo(historyBefore));
+        });
+    }
+
+    [Test]
+    public async Task PasteAsync_Bitmap_NoFreeSlot_IsRefusedAndDeletesTheResource()
+    {
+        AddElement(MediaTime.Zero, MediaTime.FromSeconds(60));
+        LockRowsAbove(0);
+        _clipboard.SetBitmap([1, 2, 3, 4]);
+        Element[] childrenBefore = [.. _scene.Children];
+        string resDir = Path.Combine(_harness.BasePath, "resources");
+
+        ElementPasteOutcome outcome = await _service.PasteAsync(_scene, MediaTime.Zero, 0);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(outcome.Pasted, Is.False);
+            Assert.That(_scene.Children, Is.EqualTo(childrenBefore));
+            Assert.That(Directory.Exists(resDir) ? Directory.GetFiles(resDir) : [], Is.Empty,
+                "a refused paste must not leave the written image behind");
+        });
+    }
+
+    private void SetClipboard(string format)
+    {
+        Element original = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2), 5);
+        if (format == BeutlClipboardFormats.Elements)
+        {
+            _clipboard.SetSingle(format, new System.Text.Json.Nodes.JsonArray(CoreSerializer.SerializeToJsonObject(original)).ToJsonString());
+        }
+        else if (format == BeutlClipboardFormats.Element)
+        {
+            _clipboard.SetSingle(format, CoreSerializer.SerializeToJsonString(original));
+        }
+        else
+        {
+            _clipboard.SetBitmap([1, 2, 3, 4]);
+        }
+    }
+
+    [TestCase(BeutlClipboardFormats.Elements)]
+    [TestCase(BeutlClipboardFormats.Element)]
+    [TestCase(BeutlClipboardFormats.Bitmap)]
+    public async Task PasteAsync_LockedTargetLayer_ReportsTheLock(string format)
+    {
+        SetClipboard(format);
+        _scene.Layers.Add(new TimelineLayer { ZIndex = { Value = 1 }, IsLocked = { Value = true } });
+
+        ElementPasteOutcome outcome = await _service.PasteAsync(_scene, MediaTime.FromSeconds(10), 1);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(outcome.Pasted, Is.False);
+            Assert.That(outcome.AddFailure, Is.TypeOf<LockedElementLayerFailure>());
+        });
+    }
+
+    [TestCase(BeutlClipboardFormats.Elements)]
+    [TestCase(BeutlClipboardFormats.Element)]
+    [TestCase(BeutlClipboardFormats.Bitmap)]
+    public async Task PasteAsync_UnsavedScene_ReportsThatItIsNotSaved(string format)
+    {
+        SetClipboard(format);
+        _scene.Uri = null;
+
+        ElementPasteOutcome outcome = await _service.PasteAsync(_scene, MediaTime.FromSeconds(10), 1);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(outcome.Pasted, Is.False);
+            Assert.That(outcome.AddFailure, Is.TypeOf<ElementSceneNotSavedFailure>());
+        });
+    }
+
+    [TestCase(BeutlClipboardFormats.Elements)]
+    [TestCase(BeutlClipboardFormats.Element)]
+    [TestCase(BeutlClipboardFormats.Bitmap)]
+    public async Task PasteAsync_NoFreeSlot_ReportsTheFailure(string format)
+    {
+        SetClipboard(format);
+        AddElement(MediaTime.Zero, MediaTime.FromSeconds(60));
+        LockRowsAbove(0);
+
+        ElementPasteOutcome outcome = await _service.PasteAsync(_scene, MediaTime.Zero, 0);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(outcome.Pasted, Is.False);
+            Assert.That(outcome.AddFailure, Is.TypeOf<InvalidElementMaterializationFailure>());
+        });
+    }
+
+    [Test]
+    public async Task PasteAsync_EmptyClipboard_ReportsNothing()
+    {
+        ElementPasteOutcome outcome = await _service.PasteAsync(_scene, MediaTime.FromSeconds(10), 1);
+
+        Assert.That(outcome.AddFailure, Is.Null);
+    }
+
+    [Test]
+    public async Task PasteAsync_SingleElementFormat_LockedTargetLayer_IsRefused()
+    {
+        Element original = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        string json = CoreSerializer.SerializeToJsonString(original);
+        _clipboard.SetSingle(BeutlClipboardFormats.Element, json);
+        _scene.Layers.Add(new TimelineLayer { ZIndex = { Value = 1 }, IsLocked = { Value = true } });
+        int childrenBefore = _scene.Children.Count;
+
+        ElementPasteOutcome outcome = await _service.PasteAsync(_scene, MediaTime.FromSeconds(10), 1);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(outcome.Pasted, Is.False);
+            Assert.That(_scene.Children.Count, Is.EqualTo(childrenBefore));
+        });
+    }
+
+    [Test]
+    public async Task CutAsync_ClipboardUnavailable_PreservesScene()
+    {
+        Element element = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        int childrenBefore = _scene.Children.Count;
+        int historyBefore = _history.UndoCount;
+        _clipboard.SimulateUnavailable = true;
+
+        bool result = await _service.CutAsync(_scene, [element]);
+
+        // Guard against data loss: a failed clipboard write must not let Cut remove + commit.
+        Assert.Multiple(() =>
+        {
+            Assert.That(result, Is.False);
+            Assert.That(_scene.Children, Does.Contain(element));
+            Assert.That(_scene.Children.Count, Is.EqualTo(childrenBefore));
+            Assert.That(_history.UndoCount, Is.EqualTo(historyBefore));
+        });
+    }
+
+    [Test]
+    public async Task PasteAsync_ElementsFormat_RespectsClickedPosition()
+    {
+        Element e1 = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2), 0);
+        Element e2 = AddElement(MediaTime.FromSeconds(3), MediaTime.FromSeconds(2), 0);
+        var array = new System.Text.Json.Nodes.JsonArray(
+            CoreSerializer.SerializeToJsonObject(e1),
+            CoreSerializer.SerializeToJsonObject(e2));
+        _clipboard.SetSingle(BeutlClipboardFormats.Elements, array.ToJsonString());
+
+        MediaTime clicked = MediaTime.FromSeconds(20);
+        int clickedLayer = 3;
+
+        ElementPasteOutcome outcome = await _service.PasteAsync(_scene, clicked, clickedLayer);
+
+        // Spiral search anchors at (clickedFrame, clickedLayer); empty area means duplicates land
+        // exactly there. Regression: copies used to land at (0s, layer 0) regardless of the click.
+        Assert.Multiple(() =>
+        {
+            Assert.That(outcome.Pasted, Is.True);
+            Assert.That(outcome.ScrollTo.Start, Is.EqualTo(clicked));
+            Assert.That(outcome.ScrollToZIndex, Is.EqualTo(clickedLayer));
+        });
+    }
+
+    [Test]
+    public async Task PasteAsync_ElementsFormat_LockedTargetLayer_IsRefused()
+    {
+        Element e1 = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2), 0);
+        Element e2 = AddElement(MediaTime.FromSeconds(3), MediaTime.FromSeconds(2), 0);
+        var array = new System.Text.Json.Nodes.JsonArray(
+            CoreSerializer.SerializeToJsonObject(e1),
+            CoreSerializer.SerializeToJsonObject(e2));
+        _clipboard.SetSingle(BeutlClipboardFormats.Elements, array.ToJsonString());
+        _scene.Layers.Add(new TimelineLayer { ZIndex = { Value = 3 }, IsLocked = { Value = true } });
+        int childrenBefore = _scene.Children.Count;
+
+        ElementPasteOutcome outcome = await _service.PasteAsync(_scene, MediaTime.FromSeconds(20), 3);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(outcome.Pasted, Is.False);
+            Assert.That(_scene.Children.Count, Is.EqualTo(childrenBefore));
+        });
+    }
+
+    [Test]
+    public async Task CopyAsync_ExposesPlainTextAlongsideElementJson()
+    {
+        Element element = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+
+        await _service.CopyAsync([element]);
+
+        // Both JSON and the platform text slot must carry the payload; "text/plain" used to be dropped.
+        IReadOnlyList<string> formats = await _clipboard.GetFormatsAsync();
+        Assert.Multiple(() =>
+        {
+            Assert.That(formats, Contains.Item(BeutlClipboardFormats.Element));
+            Assert.That(formats, Contains.Item(BeutlClipboardFormats.Text));
+        });
+    }
+
+    private sealed class StubElementAdder(IReadOnlyList<Element> result) : IElementAdder
+    {
+        public int CallCount { get; private set; }
+
+        public IReadOnlyList<ElementDescription> Descriptions { get; private set; } = [];
+
+        public ValueTask<ElementAddResult> AddAsync(
+            IReadOnlyList<ElementDescription> descriptions,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            CallCount++;
+            Descriptions = descriptions;
+            if (result.Count == 0)
+            {
+                return ValueTask.FromResult(ElementAddResult.Failed(
+                    new ElementMaterializationFailure("The test element could not be materialized.")));
+            }
+
+            ElementAddItemResult[] items = result
+                .Select((element, index) =>
+                {
+                    ElementDescription description = descriptions[Math.Min(index, descriptions.Count - 1)];
+                    return new ElementAddItemResult(description, element, []);
+                })
+                .ToArray();
+            return ValueTask.FromResult(ElementAddResult.Succeeded(items));
+        }
+    }
+}

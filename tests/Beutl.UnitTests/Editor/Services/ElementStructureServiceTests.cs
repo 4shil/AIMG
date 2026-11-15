@@ -328,3 +328,333 @@ public class ElementStructureServiceTests
         Assert.Multiple(() =>
         {
             Assert.That(element.EnterTransition.Value, Is.SameAs(enter), "the front half keeps the clip's start");
+            Assert.That(element.ExitTransition.Value, Is.Null);
+            Assert.That(back.EnterTransition.Value, Is.Null);
+            Assert.That(back.ExitTransition.Value, Is.TypeOf<WipeTransition>(), "the back half keeps the clip's end");
+            Assert.That((back.ExitTransition.Value as WipeTransition)?.Direction.Value, Is.EqualTo(ClipTransitionDirection.TopToBottom));
+        });
+    }
+
+    [Test]
+    public void Split_KeepsEachMarkerInThePieceItLiesIn()
+    {
+        Element element = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(4));
+        var before = new ElementMarker(MediaTime.FromSeconds(1), "before");
+        var atCut = new ElementMarker(MediaTime.FromSeconds(2), "at the cut");
+        var after = new ElementMarker(MediaTime.FromSeconds(3), "after");
+        element.Markers.AddRange([before, atCut, after]);
+        _history.Commit("Add element");
+        Element[] childrenBefore = [.. _scene.Children];
+
+        _service.Split(_scene, [element], MediaTime.FromSeconds(3));
+        Element back = _scene.Children.Except(childrenBefore).Single();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(element.Markers, Is.EqualTo(new[] { before }));
+            // The back piece starts at the cut, so its markers count from there.
+            Assert.That(back.Markers.Select(m => (m.Name.Value, m.Time.Value)),
+                Is.EqualTo(new[] { ("at the cut", MediaTime.Zero), ("after", MediaTime.FromSeconds(1)) }));
+            Assert.That(back.Markers.Select(m => m.Id.Value), Has.None.EqualTo(atCut.Id.Value).And.None.EqualTo(after.Id.Value));
+        });
+
+        _history.Undo();
+
+        Assert.That(element.Markers, Is.EqualTo(new[] { before, atCut, after }));
+    }
+
+    [Test]
+    public void Split_GroupsTheBackPiecesOfEachGroupRightAfterIt()
+    {
+        Element[] clips = [.. Enumerable.Range(0, 5).Select(layer => AddElement(MediaTime.Zero, MediaTime.FromSeconds(4), layer))];
+        // Ends before the cut, so the third group gets one back piece and no new group.
+        Element shortClip = AddElement(MediaTime.Zero, MediaTime.FromSeconds(1), 5);
+        ImmutableHashSet<Guid> first = [clips[0].Id.Value, clips[1].Id.Value];
+        ImmutableHashSet<Guid> second = [clips[2].Id.Value, clips[3].Id.Value];
+        ImmutableHashSet<Guid> third = [clips[4].Id.Value, shortClip.Id.Value];
+        _scene.Groups.AddRange([first, second, third]);
+        _history.Commit("Group");
+
+        _service.Split(_scene, [clips[2], clips[0], clips[4], shortClip, clips[1], clips[3]], MediaTime.FromSeconds(2));
+        Element[] backs = [.. clips.Select(clip => PieceAt(clip, 2))];
+        // The first split added the groups of these pieces, so cutting them again must find those groups.
+        _service.Split(_scene, [backs[0], backs[1]], MediaTime.FromSeconds(3));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_scene.Groups, Has.Count.EqualTo(6));
+            Assert.That(_scene.Groups[0], Is.SameAs(first));
+            Assert.That(_scene.Groups[1], Is.EquivalentTo(Ids(backs[0], backs[1])));
+            Assert.That(_scene.Groups[2], Is.EquivalentTo(Ids(PieceAt(clips[0], 3), PieceAt(clips[1], 3))));
+            Assert.That(_scene.Groups[3], Is.SameAs(second));
+            Assert.That(_scene.Groups[4], Is.EquivalentTo(Ids(backs[2], backs[3])));
+            Assert.That(_scene.Groups[5], Is.SameAs(third));
+        });
+
+        Element PieceAt(Element clip, double seconds)
+            => _scene.Children.Single(e => e.ZIndex.Value == clip.ZIndex.Value && e.Start.Value == MediaTime.FromSeconds(seconds));
+        static Guid[] Ids(params Element[] elements) => [.. elements.Select(e => e.Id.Value)];
+    }
+
+    [Test]
+    public void Group_TwoIds_AddsGroupAndCommits()
+    {
+        Element e1 = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        Element e2 = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2));
+        _history.Commit("Setup");
+        int before = _history.UndoCount;
+        int groupsBefore = _scene.Groups.Count;
+
+        _service.Group(_scene, [e1.Id.Value, e2.Id.Value]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_scene.Groups.Count, Is.EqualTo(groupsBefore + 1));
+            Assert.That(_scene.Groups[^1], Does.Contain(e1.Id.Value).And.Contain(e2.Id.Value));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [Test]
+    public void Group_SingleId_DoesNotCreateGroup()
+    {
+        Element element = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        int beforeUndo = _history.UndoCount;
+        int beforeGroups = _scene.Groups.Count;
+
+        _service.Group(_scene, [element.Id.Value]);
+
+        Assert.Multiple(() =>
+        {
+            // Commit() must no-op when the transaction recorded no operations.
+            Assert.That(_scene.Groups.Count, Is.EqualTo(beforeGroups));
+            Assert.That(_history.UndoCount, Is.EqualTo(beforeUndo));
+        });
+    }
+
+    [Test]
+    public void Group_SingleId_PullsOutOfExistingGroup()
+    {
+        Element e1 = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        Element e2 = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2));
+        _service.Group(_scene, [e1.Id.Value, e2.Id.Value]);
+
+        _service.Group(_scene, [e1.Id.Value]);
+
+        Assert.That(_scene.Groups, Is.Empty);
+    }
+
+    [Test]
+    public void Ungroup_IdsNotInAnyGroup_IsNoOp()
+    {
+        Element element = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        int beforeUndo = _history.UndoCount;
+        int beforeGroups = _scene.Groups.Count;
+
+        _service.Ungroup(_scene, [element.Id.Value]);
+
+        Assert.Multiple(() =>
+        {
+            // Same contract as Group_SingleId: an unconditional Commit would pull in unrelated mutations.
+            Assert.That(_scene.Groups.Count, Is.EqualTo(beforeGroups));
+            Assert.That(_history.UndoCount, Is.EqualTo(beforeUndo));
+        });
+    }
+
+    [Test]
+    public void Ungroup_RemovesIdsFromGroups_AndCommits()
+    {
+        Element e1 = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        Element e2 = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2));
+        Element e3 = AddElement(MediaTime.FromSeconds(10), MediaTime.FromSeconds(2));
+        _service.Group(_scene, [e1.Id.Value, e2.Id.Value, e3.Id.Value]);
+        int before = _history.UndoCount;
+
+        _service.Ungroup(_scene, [e1.Id.Value, e2.Id.Value, e3.Id.Value]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_scene.Groups, Is.Empty);
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [Test]
+    public void Group_LockedElementId_IsExcluded()
+    {
+        Element locked = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        locked.IsLocked.Value = true;
+        Element e1 = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2));
+        Element e2 = AddElement(MediaTime.FromSeconds(10), MediaTime.FromSeconds(2));
+
+        _service.Group(_scene, [locked.Id.Value, e1.Id.Value, e2.Id.Value]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_scene.Groups, Has.Count.EqualTo(1));
+            Assert.That(_scene.Groups[0], Is.EquivalentTo(new[] { e1.Id.Value, e2.Id.Value }));
+        });
+    }
+
+    [Test]
+    public void Ungroup_LockedElementId_IsIgnored()
+    {
+        Element e1 = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        Element e2 = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2));
+        _service.Group(_scene, [e1.Id.Value, e2.Id.Value]);
+        e1.IsLocked.Value = true;
+        int before = _history.UndoCount;
+
+        _service.Ungroup(_scene, [e1.Id.Value]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_scene.Groups, Has.Count.EqualTo(1));
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Ungroup_EditableMember_KeepsGroupWhenOnlyLockedMemberWouldRemain()
+    {
+        Element editable = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        Element locked = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2));
+        _service.Group(_scene, [editable.Id.Value, locked.Id.Value]);
+        locked.IsLocked.Value = true;
+        int before = _history.UndoCount;
+
+        // Disbanding the two-member group would strand the locked member, silently changing its
+        // grouping; the ungroup of the editable member must no-op instead.
+        _service.Ungroup(_scene, [editable.Id.Value]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_scene.Groups, Has.Count.EqualTo(1));
+            Assert.That(_scene.Groups[0], Is.EquivalentTo(new[] { editable.Id.Value, locked.Id.Value }));
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Group_SingleEditableMember_KeepsGroupWhenOnlyLockedMemberWouldRemain()
+    {
+        Element editable = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        Element locked = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2));
+        _service.Group(_scene, [editable.Id.Value, locked.Id.Value]);
+        locked.IsLocked.Value = true;
+        int before = _history.UndoCount;
+
+        // A single-id Group acts as "ungroup this element"; it must not strand the locked member.
+        _service.Group(_scene, [editable.Id.Value]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_scene.Groups, Has.Count.EqualTo(1));
+            Assert.That(_scene.Groups[0], Is.EquivalentTo(new[] { editable.Id.Value, locked.Id.Value }));
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Delete_EditableMember_PrunesIdFromLockedGroup_NoStaleId()
+    {
+        Element editable = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        Element locked = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2));
+        _service.Group(_scene, [editable.Id.Value, locked.Id.Value]);
+        locked.IsLocked.Value = true;
+
+        // Removal (unlike a structural regroup) must always prune the removed id: leaving it in the
+        // group would reference a deleted element. The two-member group disbands as usual.
+        _service.Delete(_scene, [editable]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_scene.Children, Does.Not.Contain(editable));
+            Assert.That(_scene.Groups.Any(g => g.Contains(editable.Id.Value)), Is.False, "no stale id left behind");
+            Assert.That(_scene.Groups, Is.Empty);
+        });
+    }
+
+    [Test]
+    public void Group_EditableMemberEntangledWithLock_RefusesWithoutOverlappingGroups()
+    {
+        Element a = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        Element b = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2));
+        Element c = AddElement(MediaTime.FromSeconds(9), MediaTime.FromSeconds(2));
+        _service.Group(_scene, [a.Id.Value, b.Id.Value]);
+        a.IsLocked.Value = true;
+
+        // Regrouping b with c would strand locked a in {a}; b is refused, so {a,b} stays intact and
+        // no overlapping {b,c} group is created that would confuse group-based selection.
+        _service.Group(_scene, [b.Id.Value, c.Id.Value]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_scene.Groups, Has.Count.EqualTo(1));
+            Assert.That(_scene.Groups[0], Is.EquivalentTo(new[] { a.Id.Value, b.Id.Value }));
+        });
+    }
+
+    [Test]
+    public void Delete_LockedElement_IsSkipped()
+    {
+        Element locked = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        locked.IsLocked.Value = true;
+        Element free = AddElement(MediaTime.FromSeconds(5), MediaTime.FromSeconds(2));
+        _history.Commit("Setup");
+        int before = _history.UndoCount;
+
+        _service.Delete(_scene, [locked, free]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_scene.Children, Does.Contain(locked));
+            Assert.That(_scene.Children, Does.Not.Contain(free));
+            Assert.That(_history.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [Test]
+    public void Delete_AllLocked_DoesNotCommit()
+    {
+        Element locked = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2));
+        locked.IsLocked.Value = true;
+        int before = _history.UndoCount;
+
+        _service.Delete(_scene, [locked]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_scene.Children, Does.Contain(locked));
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Delete_LayerLockedElement_IsSkipped()
+    {
+        Element onLockedLayer = AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(2), zIndex: 3);
+        _scene.Layers.Add(new TimelineLayer { ZIndex = { Value = 3 }, IsLocked = { Value = true } });
+        int before = _history.UndoCount;
+
+        _service.Delete(_scene, [onLockedLayer]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_scene.Children, Does.Contain(onLockedLayer));
+            Assert.That(_history.UndoCount, Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void Split_LockedElement_IsNotSplit()
+    {
+        Element locked = AddElement(MediaTime.FromSeconds(0), MediaTime.FromSeconds(4));
+        locked.IsLocked.Value = true;
+        int beforeCount = _scene.Children.Count;
+
+        _service.Split(_scene, [locked], MediaTime.FromSeconds(2));
+
+        Assert.That(_scene.Children.Count, Is.EqualTo(beforeCount));
+    }
+}
