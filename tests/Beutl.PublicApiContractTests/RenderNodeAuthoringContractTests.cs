@@ -395,3 +395,401 @@ public sealed class RenderNodeAuthoringContractTests
         {
             RenderFragmentHandle source = context.OpaqueSource(SourceDescription(bounds));
             context.Publish(source);
+            context.Publish(source);
+        });
+
+        RenderNodeMeasurement pureMeasurement = Measure(pureNode);
+        Assert.Multiple(() =>
+        {
+            Assert.That(pureMeasurement.ValueCardinality, Is.EqualTo(RenderValueCardinality.Exactly(2)));
+            Assert.That(pureMeasurement.OutputBounds, Is.EqualTo(bounds));
+        });
+
+        using var effectfulNode = new DelegateNode(context =>
+        {
+            RenderFragmentHandle command = context.TargetCommand(
+                [],
+                RenderDescriptionFactory.TargetCommand(
+                    static _ => { },
+                    TargetRegion.Region(bounds),
+                    Rect.Empty,
+                    RenderHitTestContract.None));
+            context.Publish(command);
+            context.Publish(command);
+        });
+
+        Assert.That(
+            () => Measure(effectfulNode, targetDomain: bounds),
+            Throws.TypeOf<InvalidOperationException>());
+
+        using var indirectWrapperNode = new DelegateNode(context =>
+        {
+            RenderFragmentHandle command = context.TargetCommand(
+                [],
+                RenderDescriptionFactory.TargetCommand(
+                    static _ => { },
+                    TargetRegion.Region(bounds),
+                    Rect.Empty,
+                    RenderHitTestContract.None));
+            context.PublishRange([
+                context.Opacity(command, 0.5f),
+                context.Opacity(command, 0.75f),
+            ]);
+        });
+        using var duplicateLayerInputNode = new DelegateNode(context =>
+        {
+            RenderFragmentHandle command = context.TargetCommand(
+                [],
+                RenderDescriptionFactory.TargetCommand(
+                    static _ => { },
+                    TargetRegion.Region(bounds),
+                    Rect.Empty,
+                    RenderHitTestContract.None));
+            context.Publish(context.Layer([command, command], bounds));
+        });
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                () => Measure(indirectWrapperNode, targetDomain: bounds),
+                Throws.TypeOf<InvalidOperationException>());
+            Assert.That(
+                () => Measure(duplicateLayerInputNode, targetDomain: bounds),
+                Throws.TypeOf<InvalidOperationException>());
+        });
+    }
+
+    [Test]
+    public void CustomScaleAndRenderScaleUtilities_PreserveFeatureThreeDensityRules()
+    {
+        var bounds = new Rect(0, 0, 100, 80);
+        EffectiveScale observedScale = default;
+
+        using var node = new DelegateNode(context =>
+        {
+            RenderFragmentHandle source = context.OpaqueSource(SourceDescription(
+                bounds,
+                RenderValueCardinality.Single,
+                RenderScaleContract.Custom(static scaleContext =>
+                {
+                    Assert.Multiple(() =>
+                    {
+                        // Is.Empty is a get-only static property NUnit ships as metadata, so BESG004 cannot
+                        // read its getter and reports it; Is.EqualTo is a method and states the same thing.
+                        Assert.That(scaleContext.InputSupplies.Count, Is.EqualTo(0));
+                        Assert.That(scaleContext.OutputBounds, Is.EqualTo(new Rect(0, 0, 100, 80)));
+                        Assert.That(scaleContext.OutputScale, Is.EqualTo(1.5f));
+                        Assert.That(scaleContext.MaxWorkingScale, Is.EqualTo(4));
+                    });
+                    return 6;
+                })));
+            Assert.That(source.TryGetMetadata(out RenderFragmentMetadata metadata), Is.True);
+            observedScale = metadata.EffectiveScale;
+            context.Publish(source);
+        });
+
+        _ = Measure(node, outputScale: 1.5f, maxWorkingScale: 4);
+
+        EffectiveScale[] inputs = [EffectiveScale.Unbounded, EffectiveScale.At(2), EffectiveScale.At(3)];
+        float clamped = BufferDimensionBudget.EngineCeiling.ClampWorkingScale(new Rect(0, 0, 20_000, 10), 2);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(observedScale, Is.EqualTo(EffectiveScale.At(4)));
+
+            Assert.That(RenderScaleUtilities.SanitizeMaxWorkingScale(float.NaN), Is.EqualTo(float.PositiveInfinity));
+            Assert.That(RenderScaleUtilities.SanitizeMaxWorkingScale(0), Is.EqualTo(float.PositiveInfinity));
+            Assert.That(RenderScaleUtilities.SanitizeMaxWorkingScale(3), Is.EqualTo(3));
+            Assert.That(
+                RenderScaleUtilities.ResolveWorkingScale(inputs, outputScale: 1.5f, maxWorkingScale: 2.5f),
+                Is.EqualTo(2.5f));
+            Assert.That(clamped, Is.GreaterThan(0).And.LessThan(1));
+            Assert.That(
+                Math.Ceiling(20_000d * clamped),
+                Is.LessThanOrEqualTo(BufferDimensionBudget.EngineCeiling.MaxDimension));
+        });
+
+        using var invalidNode = new DelegateNode(context =>
+        {
+            _ = context.OpaqueSource(SourceDescription(
+                bounds,
+                RenderValueCardinality.Single,
+                RenderScaleContract.Custom(static _ => float.NaN)));
+        });
+        Assert.That(() => Measure(invalidNode), Throws.TypeOf<InvalidOperationException>());
+    }
+
+    [Test]
+    public void NestedRecording_ReturnsFreshValueEligibleFacadesWithPreservedMetadata()
+    {
+        var bounds = new Rect(7, 9, 11, 13);
+        using var child = SourceNode(bounds);
+        FragmentSnapshot nested = default;
+
+        using var root = new DelegateNode(context =>
+        {
+            IReadOnlyList<RenderFragmentHandle> outputs = context.RecordNode(child, []);
+            Assert.That(outputs, Has.Count.EqualTo(1));
+            nested = FragmentSnapshot.From(outputs[0]);
+            context.PublishRange(outputs);
+        });
+
+        RenderNodeMeasurement measurement = Measure(root);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(nested.Bounds, Is.EqualTo(bounds));
+            Assert.That(nested.Cardinality, Is.EqualTo(RenderValueCardinality.Single));
+            Assert.That(nested.CanBeUsedAsValueInput, Is.True);
+            Assert.That(nested.ContributesValues, Is.True);
+            Assert.That(measurement.OutputBounds, Is.EqualTo(bounds));
+        });
+    }
+
+    [Test]
+    public void NestedRecording_SymbolicMetadataRemainsUnavailableUntilFiniteLayerResolvesIt()
+    {
+        var sourceBounds = new Rect(7, 9, 11, 13);
+        var layerDomain = new Rect(2, 3, 40, 30);
+        var effect = new UnknownBoundsPluginEffect();
+        using FilterEffect.Resource effectResource = effect.ToResource(CompositionContext.Default);
+        using FilterEffectRenderNode filterNode = effectResource.CreateRenderNode();
+        filterNode.AddChild(SourceNode(sourceBounds));
+        using var backdropNode = new SnapshotBackdropRenderNode();
+
+        using var root = new DelegateNode(context =>
+        {
+            RenderFragmentHandle symbolicFilter = context.RecordSubtree(filterNode).Single();
+            RenderFragmentHandle symbolicBackdrop = context.RecordNode(backdropNode, []).Single();
+            RenderFragmentHandle symbolicDescendant = context.Opacity(symbolicFilter, 0.5f);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(
+                    symbolicFilter.TryGetMetadata(out RenderFragmentMetadata filterMetadata),
+                    Is.False);
+                Assert.That(filterMetadata, Is.EqualTo(default(RenderFragmentMetadata)));
+                Assert.That(symbolicFilter.TryHitTest(layerDomain.Center, out bool filterHit), Is.False);
+                Assert.That(filterHit, Is.False);
+                Assert.That(symbolicFilter.ValueCardinality, Is.EqualTo(RenderValueCardinality.Dynamic));
+                Assert.That(symbolicFilter.ContributesValuesToTarget, Is.True);
+                Assert.That(symbolicFilter.CanBeUsedAsValueInput, Is.True);
+
+                Assert.That(
+                    symbolicBackdrop.TryGetMetadata(out RenderFragmentMetadata backdropMetadata),
+                    Is.False);
+                Assert.That(backdropMetadata, Is.EqualTo(default(RenderFragmentMetadata)));
+                Assert.That(symbolicBackdrop.TryHitTest(layerDomain.Center, out bool backdropHit), Is.False);
+                Assert.That(backdropHit, Is.False);
+                Assert.That(symbolicBackdrop.ValueCardinality, Is.EqualTo(RenderValueCardinality.Single));
+                Assert.That(symbolicBackdrop.ContributesValuesToTarget, Is.False);
+                Assert.That(symbolicBackdrop.CanBeUsedAsValueInput, Is.True);
+
+                Assert.That(
+                    symbolicDescendant.TryGetMetadata(out RenderFragmentMetadata descendantMetadata),
+                    Is.False);
+                Assert.That(descendantMetadata, Is.EqualTo(default(RenderFragmentMetadata)));
+                Assert.That(symbolicDescendant.TryHitTest(layerDomain.Center, out bool descendantHit), Is.False);
+                Assert.That(descendantHit, Is.False);
+                Assert.That(symbolicDescendant.ValueCardinality, Is.EqualTo(RenderValueCardinality.Dynamic));
+                Assert.That(symbolicDescendant.ContributesValuesToTarget, Is.True);
+                Assert.That(symbolicDescendant.CanBeUsedAsValueInput, Is.True);
+            });
+
+            RenderFragmentHandle layer = context.Layer([symbolicDescendant], layerDomain);
+            Assert.Multiple(() =>
+            {
+                Assert.That(layer.TryGetMetadata(out RenderFragmentMetadata layerMetadata), Is.True);
+                Assert.That(layerMetadata.Bounds, Is.EqualTo(layerDomain));
+                Assert.That(layerMetadata.EffectiveScale, Is.EqualTo(EffectiveScale.Unbounded));
+                Assert.That(layer.TryHitTest(layerDomain.Center, out bool layerHit), Is.True);
+                Assert.That(layerHit, Is.True);
+                Assert.That(layer.TryHitTest(new Point(-100, -100), out bool outsideHit), Is.True);
+                Assert.That(outsideHit, Is.False);
+                Assert.That(layer.ValueCardinality, Is.EqualTo(RenderValueCardinality.Single));
+                Assert.That(layer.ContributesValuesToTarget, Is.True);
+                Assert.That(layer.CanBeUsedAsValueInput, Is.True);
+            });
+
+            context.Publish(layer);
+        });
+
+        RenderNodeMeasurement measurement = Measure(root, targetDomain: layerDomain);
+        Assert.That(measurement.OutputBounds, Is.EqualTo(layerDomain));
+    }
+
+    [Test]
+    public void CardinalityFactoriesAndOpaqueTopologyValidation_ArePubliclyEnforced()
+    {
+        Assert.Multiple(() =>
+        {
+            Assert.That(RenderValueCardinality.None, Is.EqualTo(RenderValueCardinality.Exactly(0)));
+            Assert.That(RenderValueCardinality.Single, Is.EqualTo(RenderValueCardinality.Exactly(1)));
+            Assert.That(RenderValueCardinality.ZeroOrOne, Is.EqualTo(RenderValueCardinality.Range(0, 1)));
+            Assert.That(RenderValueCardinality.Dynamic, Is.EqualTo(RenderValueCardinality.Range(0, null)));
+            Assert.That(() => RenderValueCardinality.Exactly(-1), Throws.TypeOf<ArgumentOutOfRangeException>());
+            Assert.That(() => RenderValueCardinality.Range(-1, null), Throws.TypeOf<ArgumentOutOfRangeException>());
+            Assert.That(() => RenderValueCardinality.Range(2, 1), Throws.TypeOf<ArgumentOutOfRangeException>());
+            Assert.That(
+                () => RenderDescriptionFactory.Opaque(
+                    static _ => { },
+                    OpaqueRenderBoundsContract.Source(new Rect(0, 0, 1, 1)),
+                    RenderHitTestContract.None,
+                    default,
+                    RenderScaleContract.Vector),
+                Throws.TypeOf<ArgumentException>());
+        });
+
+        using var invalidMap = new DelegateNode(context =>
+        {
+            RenderFragmentHandle source = context.OpaqueSource(SourceDescription(new Rect(0, 0, 1, 1)));
+            _ = context.OpaqueMap(source, MapDescription(RenderValueCardinality.Dynamic));
+        });
+        Assert.That(() => Measure(invalidMap), Throws.TypeOf<ArgumentException>());
+
+        using var invalidCombine = new DelegateNode(context =>
+        {
+            RenderFragmentHandle source = context.OpaqueSource(SourceDescription(new Rect(0, 0, 1, 1)));
+            _ = context.OpaqueCombine(
+                [source],
+                CombineDescription(RenderValueCardinality.Exactly(2)));
+        });
+        Assert.That(() => Measure(invalidCombine), Throws.TypeOf<ArgumentException>());
+    }
+
+    private static DelegateNode SourceNode(Rect bounds)
+    {
+        return new DelegateNode(context =>
+        {
+            RenderFragmentHandle source = context.OpaqueSource(SourceDescription(bounds));
+            context.Publish(source);
+        });
+    }
+
+    private static OpaqueRenderDescription SourceDescription(Rect bounds)
+        => SourceDescription(bounds, RenderValueCardinality.Single, RenderScaleContract.Vector);
+
+    private static OpaqueRenderDescription SourceDescription(
+        Rect bounds,
+        RenderValueCardinality cardinality,
+        RenderScaleContract scale)
+    {
+        return RenderDescriptionFactory.Opaque(
+            static _ => throw new AssertionException("Metadata queries must not execute opaque callbacks."),
+            OpaqueRenderBoundsContract.Source(bounds),
+            RenderHitTestContract.OutputBounds,
+            cardinality,
+            scale);
+    }
+
+    private static OpaqueRenderDescription MapDescription(RenderValueCardinality cardinality)
+    {
+        return RenderDescriptionFactory.Opaque(
+            static _ => throw new AssertionException("Metadata queries must not execute opaque callbacks."),
+            OpaqueRenderBoundsContract.Map(RenderBoundsContract.Identity),
+            RenderHitTestContract.AnyInput,
+            cardinality,
+            RenderScaleContract.PreserveInputSupply);
+    }
+
+    private static OpaqueRenderDescription CombineDescription(RenderValueCardinality cardinality)
+    {
+        return RenderDescriptionFactory.Opaque(
+            static _ => throw new AssertionException("Metadata queries must not execute opaque callbacks."),
+            OpaqueRenderBoundsContract.FullInputs(UnionAll),
+            RenderHitTestContract.AnyInput,
+            cardinality,
+            RenderScaleContract.MaterializeAtWorkingScale);
+    }
+
+    private static OpaqueRenderDescription EmptyInputDescription(RenderValueCardinality cardinality)
+    {
+        return RenderDescriptionFactory.Opaque(
+            static _ => throw new AssertionException("Metadata queries must not execute opaque callbacks."),
+            OpaqueRenderBoundsContract.FullInputs(
+                static _ => new Rect(40, 50, 3, 2)),
+            RenderHitTestContract.OutputBounds,
+            cardinality,
+            RenderScaleContract.MaterializeAtWorkingScale);
+    }
+
+    private static Rect UnionAll(IReadOnlyList<Rect> inputs)
+    {
+        Rect result = default;
+        foreach (Rect input in inputs)
+        {
+            result = result.Union(input);
+        }
+
+        return result;
+    }
+
+    private static RenderNodeMeasurement Measure(
+        RenderNode node,
+        Rect? targetDomain = null,
+        float outputScale = 1,
+        float maxWorkingScale = float.PositiveInfinity)
+    {
+        using var renderer = new RenderNodeRenderer(
+            node,
+            new RenderNodeRenderRequest
+            {
+                Intent = RenderIntent.Preview,
+                TargetDomain = targetDomain,
+                OutputScale = outputScale,
+                MaxWorkingScale = maxWorkingScale,
+                CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+            });
+        return renderer.Measure();
+    }
+
+    private sealed class TrackingDisposable : IDisposable
+    {
+        public int DisposeCalls { get; private set; }
+
+        public void Dispose() => DisposeCalls++;
+    }
+
+    [SuppressResourceClassGeneration]
+    private sealed partial class UnknownBoundsPluginEffect : FilterEffect
+    {
+        public override Resource ToResource(CompositionContext context)
+        {
+            var resource = new Resource();
+            bool versionBumped = true;
+            resource.Reconcile(this, context, ref versionBumped);
+            return resource;
+        }
+
+        public new sealed class Resource : FilterEffect.Resource
+        {
+            protected override void ApplyTo(FilterEffectContext context)
+                => context.CustomEffect(Unit.Default, static (_, _) => { });
+        }
+    }
+
+    private readonly record struct FragmentSnapshot(
+        Rect Bounds,
+        EffectiveScale EffectiveScale,
+        RenderValueCardinality Cardinality,
+        bool ContributesValues,
+        bool CanBeUsedAsValueInput,
+        bool HitAtCenter)
+    {
+        public static FragmentSnapshot From(RenderFragmentHandle handle)
+        {
+            Assert.That(handle.TryGetMetadata(out RenderFragmentMetadata metadata), Is.True);
+            Point center = new(
+                metadata.Bounds.X + metadata.Bounds.Width / 2,
+                metadata.Bounds.Y + metadata.Bounds.Height / 2);
+            Assert.That(handle.TryHitTest(center, out bool hitAtCenter), Is.True);
+            return new FragmentSnapshot(
+                metadata.Bounds,
+                metadata.EffectiveScale,
+                handle.ValueCardinality,
+                handle.ContributesValuesToTarget,
+                handle.CanBeUsedAsValueInput,
+                hitAtCenter);
+        }
+    }
+}

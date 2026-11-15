@@ -433,3 +433,439 @@ public sealed class RenderNodeRendererContractTests
         var factory = new TrackingTargetFactory(static size => new CpuRenderTarget(size));
         using var root = new DelegateNode(context =>
         {
+            RenderFragmentHandle command = context.TargetCommand(
+                [],
+                RenderDescriptionFactory.TargetCommand(
+                    _ => executions++,
+                    TargetRegion.Empty,
+                    Rect.Empty,
+                    RenderHitTestContract.None));
+            context.Publish(command);
+        });
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, factory);
+        using var target = new CpuRenderTarget(new PixelSize(20, 20));
+        using var destination = new ImmediateCanvas(target, RenderIntent.Preview);
+
+        using (destination.PushTransform(Matrix.CreateScale(0, 1)))
+        {
+            Assert.That(() => renderer.Render(destination), Throws.Nothing);
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(executions, Is.EqualTo(1));
+            Assert.That(factory.Requests, Is.Empty);
+            Assert.That(destination.IsDisposed, Is.False);
+            Assert.That(target.IsDisposed, Is.False);
+        });
+    }
+
+    [TestCase(0, 8, 30, 44)]
+    [TestCase(8, 0, 34, 40)]
+    [TestCase(0, 0, 30, 40)]
+    public void HitTest_DegenerateRequestedRegionHasNoHits(
+        float width,
+        float height,
+        float pointX,
+        float pointY)
+    {
+        var bounds = new Rect(0, 0, 100, 100);
+        using var root = SourceNode(bounds);
+        using var renderer = new RenderNodeRenderer(
+            root,
+            new RenderNodeRenderRequest
+            {
+                Intent = RenderIntent.Preview,
+                RequestedRegion = new Rect(30, 40, width, height),
+                CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+            });
+
+        Assert.That(renderer.HitTest(new Point(pointX, pointY)), Is.False);
+    }
+
+    [Test]
+    public void CommandAndCaptureMeasurements_KeepValueContributionQueryAndTargetEffectsIndependent()
+    {
+        var domain = new Rect(10, 20, 50, 30);
+        var query = new Rect(20, 24, 7, 5);
+
+        using var commandNode = new DelegateNode(context =>
+        {
+            RenderFragmentHandle command = context.TargetCommand(
+                [],
+                RenderDescriptionFactory.TargetCommand(
+                    static _ => throw new AssertionException("Measure must not execute commands."),
+                    TargetRegion.Full,
+                    query,
+                    RenderHitTestContract.OutputBounds));
+            context.Publish(command);
+        });
+        RenderNodeMeasurement command = Measure(commandNode, targetDomain: domain);
+
+        using var captureNode = new DelegateNode(context =>
+        {
+            RenderFragmentHandle capture = context.TargetCapture(
+                TargetCaptureDescription.Create(
+                    TargetRegion.Full,
+                    query,
+                    RenderHitTestContract.OutputBounds,
+                    TargetCaptureScaleContract.MaterializeAtWorkingScale));
+            context.Publish(capture);
+        });
+        RenderNodeMeasurement capture = Measure(captureNode, targetDomain: domain);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(command.OutputBounds, Is.EqualTo(domain));
+            Assert.That(command.QueryBounds, Is.EqualTo(query));
+            Assert.That(command.ValueCardinality, Is.EqualTo(RenderValueCardinality.None));
+            Assert.That(command.HasFragments, Is.True);
+            Assert.That(command.HasContributingValues, Is.False);
+            Assert.That(command.HasTargetEffects, Is.True);
+
+            Assert.That(capture.OutputBounds, Is.EqualTo(default(Rect)));
+            Assert.That(capture.QueryBounds, Is.EqualTo(default(Rect)));
+            Assert.That(capture.ValueCardinality, Is.EqualTo(RenderValueCardinality.Single));
+            Assert.That(capture.HasFragments, Is.True);
+            Assert.That(capture.HasContributingValues, Is.False);
+            Assert.That(capture.HasTargetEffects, Is.True);
+        });
+    }
+
+    [Test]
+    public void Rasterize_ReportsTheDeviceCoverOfShiftedBoundsAndTransfersBitmapOwnershipToTheResult()
+    {
+        var bounds = new Rect(10.25f, 20.25f, 3.5f, 2.5f);
+        PixelRect expectedDeviceBounds = PixelRect.FromRect(bounds, 2);
+        var factory = new TrackingTargetFactory(static size => new CpuRenderTarget(size));
+
+        using var root = SourceNode(bounds);
+        var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            OutputScale = 2,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, factory);
+
+        RenderNodeRasterization rasterization = renderer.Rasterize();
+        Bitmap bitmap = rasterization.Bitmap!;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rasterization.Bounds, Is.EqualTo(expectedDeviceBounds.ToRect(2)));
+            Assert.That(rasterization.Bounds.Contains(bounds), Is.True);
+            Assert.That(rasterization.OutputScale, Is.EqualTo(2));
+            Assert.That(rasterization.IsEmpty, Is.False);
+            Assert.That(bitmap.Width, Is.EqualTo(expectedDeviceBounds.Width));
+            Assert.That(bitmap.Height, Is.EqualTo(expectedDeviceBounds.Height));
+            Assert.That(factory.Requests, Does.Contain(expectedDeviceBounds.Size));
+            Assert.That(factory.Allocations, Has.All.Matches<RenderTargetAllocationDescriptor>(allocation =>
+                allocation.PixelFormat == RenderTargetPixelFormat.LinearPremultipliedRgba16Float
+                && allocation.GraphicsContext is null
+                && allocation.GraphicsContextHandle is null or 0
+                && allocation.GraphicsBackend is null));
+        });
+
+        renderer.Dispose();
+        Assert.That(bitmap.IsDisposed, Is.False, "Renderer disposal does not dispose an already returned rasterization.");
+        Assert.That(factory.Targets, Is.Not.Empty);
+        Assert.That(factory.Targets, Has.All.Matches<CpuRenderTarget>(target => target is { IsDisposed: true }));
+
+        rasterization.Dispose();
+        rasterization.Dispose();
+        Assert.That(bitmap.IsDisposed, Is.True);
+    }
+
+    [Test]
+    public void Rasterize_ReturnsNormalEmptyResultsWithoutAllocatingOrExecuting()
+    {
+        var factory = new TrackingTargetFactory(static size => new CpuRenderTarget(size));
+        int executions = 0;
+
+        using var emptyRoot = new DelegateNode(static _ => { });
+        using (var renderer = new RenderNodeRenderer(emptyRoot, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+        }, factory))
+        using (RenderNodeRasterization result = renderer.Rasterize())
+        {
+            Assert.Multiple(() =>
+            {
+                Assert.That(result.IsEmpty, Is.True);
+                Assert.That(result.Bounds, Is.EqualTo(default(Rect)));
+                Assert.That(result.Bitmap, Is.Null);
+            });
+        }
+
+        var authoredBounds = new Rect(0, 0, 10, 10);
+        var emptySelection = new Rect(30, 40, 0, 8);
+        using var sourceRoot = new DelegateNode(context =>
+        {
+            RenderFragmentHandle source = context.OpaqueSource(
+                ExecutingSource(authoredBounds, _ => executions++));
+            context.Publish(source);
+        });
+        using (var renderer = new RenderNodeRenderer(sourceRoot, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            RequestedRegion = emptySelection,
+        }, factory))
+        using (RenderNodeRasterization result = renderer.Rasterize())
+        {
+            Assert.Multiple(() =>
+            {
+                Assert.That(result.IsEmpty, Is.True);
+                Assert.That(result.Bounds, Is.EqualTo(emptySelection));
+                Assert.That(result.Bitmap, Is.Null);
+            });
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(executions, Is.Zero);
+            Assert.That(factory.Requests, Is.Empty);
+        });
+    }
+
+    [Test]
+    public void TargetFactory_InvalidReturnIsOwnedDisposedAndRejected()
+    {
+        var bounds = new Rect(0, 0, 4, 3);
+        CpuRenderTarget? invalid = null;
+        var factory = new TrackingTargetFactory(size =>
+        {
+            invalid = new CpuRenderTarget(new PixelSize(size.Width + 1, size.Height));
+            return invalid;
+        });
+
+        using var root = SourceNode(bounds);
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, factory);
+
+        Assert.That(() => renderer.Rasterize(), Throws.TypeOf<InvalidOperationException>());
+        Assert.Multiple(() =>
+        {
+            Assert.That(invalid, Is.Not.Null);
+            Assert.That(invalid!.IsDisposed, Is.True);
+            Assert.That(invalid.DisposeCalls, Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public void TargetFactory_ReusedLiveTargetIsRejectedAndDisposedWithRendererExactlyOnce()
+    {
+        var bounds = new Rect(0, 0, 4, 3);
+        var shared = new CpuRenderTarget(new PixelSize(4, 3));
+        var factory = new TrackingTargetFactory(_ => shared);
+
+        using var root = SourceNode(bounds);
+        var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, factory);
+
+        Assert.That(() => renderer.Rasterize(), Throws.TypeOf<InvalidOperationException>());
+        Assert.That(shared.IsDisposed, Is.False,
+            "The accepted first allocation remains owned by the renderer pool after request failure.");
+        renderer.Dispose();
+        Assert.Multiple(() =>
+        {
+            Assert.That(shared.IsDisposed, Is.True);
+            Assert.That(shared.DisposeCalls, Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public void TargetFactory_BorrowedDestinationAliasIsRejectedWithoutDisposingDestination()
+    {
+        var bounds = new Rect(0, 0, 4, 3);
+        using var destinationTarget = new CpuRenderTarget(new PixelSize(4, 3));
+        using var destination = new ImmediateCanvas(destinationTarget, RenderIntent.Preview);
+        var factory = new TrackingTargetFactory(_ => destinationTarget);
+
+        using var root = SourceNode(bounds);
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, factory);
+
+        Assert.That(() => renderer.Render(destination), Throws.TypeOf<InvalidOperationException>());
+        Assert.Multiple(() =>
+        {
+            Assert.That(destinationTarget.IsDisposed, Is.False);
+            Assert.That(destinationTarget.DisposeCalls, Is.Zero);
+        });
+    }
+
+    [Test]
+    public void TargetFactory_IncompatibleSurfaceFormatIsOwnedDisposedAndRejected()
+    {
+        var bounds = new Rect(0, 0, 4, 3);
+        CpuRenderTarget? incompatible = null;
+        var factory = new TrackingTargetFactory(size =>
+        {
+            incompatible = new CpuRenderTarget(size, SKColorType.Rgba8888);
+            return incompatible;
+        });
+
+        using var root = SourceNode(bounds);
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, factory);
+
+        Assert.That(() => renderer.Rasterize(), Throws.TypeOf<InvalidOperationException>());
+        Assert.Multiple(() =>
+        {
+            Assert.That(incompatible, Is.Not.Null);
+            Assert.That(incompatible!.IsDisposed, Is.True);
+            Assert.That(incompatible.DisposeCalls, Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public void Dispose_IsIdempotentRejectsLaterCallsAndDoesNotDisposeRootOrDestination()
+    {
+        using var root = new DelegateNode(static _ => { });
+        var renderer = new RenderNodeRenderer(
+            root,
+            new RenderNodeRenderRequest { Intent = RenderIntent.Preview });
+        using var target = new CpuRenderTarget(new PixelSize(2, 2));
+        using var destination = new ImmediateCanvas(target, RenderIntent.Preview);
+
+        renderer.Dispose();
+        renderer.Dispose();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(renderer.IsDisposed, Is.True);
+            Assert.That(root.IsDisposed, Is.False);
+            Assert.That(destination.IsDisposed, Is.False);
+            Assert.That(target.IsDisposed, Is.False);
+            Assert.That(() => renderer.Measure(), Throws.TypeOf<ObjectDisposedException>());
+            Assert.That(() => renderer.HitTest(default), Throws.TypeOf<ObjectDisposedException>());
+            Assert.That(() => renderer.Rasterize(), Throws.TypeOf<ObjectDisposedException>());
+            Assert.That(() => renderer.Render(destination), Throws.TypeOf<ObjectDisposedException>());
+        });
+    }
+
+    private static DelegateNode SourceNode(Rect bounds)
+    {
+        return new DelegateNode(context =>
+        {
+            RenderFragmentHandle source = context.OpaqueSource(ExecutingSource(bounds, null));
+            context.Publish(source);
+        });
+    }
+
+    private static void AssertRenderedTargetDomain(
+        Matrix transform,
+        Rect expected,
+        PixelSize deviceSize = default,
+        float density = 1,
+        Size logicalSize = default)
+    {
+        if (deviceSize == default)
+            deviceSize = new PixelSize(40, 30);
+        if (logicalSize.IsDefault)
+            logicalSize = new Size(40, 30);
+
+        Rect? observed = null;
+        using var root = new DelegateNode(context =>
+        {
+            RenderFragmentHandle command = context.TargetCommand(
+                [],
+                RenderDescriptionFactory.TargetCommand(
+                    session => observed = session.AffectedBounds,
+                    TargetRegion.Full,
+                    Rect.Empty,
+                    RenderHitTestContract.None));
+            context.Publish(command);
+        });
+        using var renderer = new RenderNodeRenderer(
+            root,
+            new RenderNodeRenderRequest
+            {
+                Intent = RenderIntent.Preview,
+                TargetDomain = new Rect(100, 200, 10, 20),
+                CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+            });
+        using var target = new CpuRenderTarget(deviceSize);
+        using var destination = new ImmediateCanvas(target, RenderIntent.Preview, density, logicalSize: logicalSize);
+
+        using (destination.PushTransform(transform))
+            renderer.Render(destination);
+
+        Assert.That(observed, Is.Not.Null);
+        Assert.Multiple(() =>
+        {
+            Assert.That(observed!.Value.X, Is.EqualTo(expected.X).Within(0.0001f));
+            Assert.That(observed.Value.Y, Is.EqualTo(expected.Y).Within(0.0001f));
+            Assert.That(observed.Value.Width, Is.EqualTo(expected.Width).Within(0.0001f));
+            Assert.That(observed.Value.Height, Is.EqualTo(expected.Height).Within(0.0001f));
+        });
+    }
+
+    private static OpaqueRenderDescription ExecutingSource(
+        Rect bounds,
+        Action<OpaqueRenderSession>? observe)
+    {
+        return RenderDescriptionFactory.Opaque(
+            session =>
+            {
+                observe?.Invoke(session);
+                using OpaqueRenderOutput output = session.CreateOutput(session.OutputBounds);
+                session.Publish(output);
+            },
+            OpaqueRenderBoundsContract.Source(bounds),
+            RenderHitTestContract.OutputBounds,
+            RenderValueCardinality.Single,
+            RenderScaleContract.MaterializeAtWorkingScale);
+    }
+
+    private static RenderNodeMeasurement Measure(RenderNode node, Rect? targetDomain = null)
+    {
+        using var renderer = new RenderNodeRenderer(
+            node,
+            new RenderNodeRenderRequest
+            {
+                Intent = RenderIntent.Preview,
+                TargetDomain = targetDomain,
+                CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+            });
+        return renderer.Measure();
+    }
+
+    private sealed class TrackingTargetFactory(Func<PixelSize, RenderTarget?> create) : IRenderTargetFactory
+    {
+        public List<PixelSize> Requests { get; } = [];
+
+        public List<RenderTargetAllocationDescriptor> Allocations { get; } = [];
+
+        public List<CpuRenderTarget> Targets { get; } = [];
+
+        public RenderTarget? Create(RenderTargetAllocationDescriptor allocation)
+        {
+            PixelSize deviceSize = allocation.DeviceSize;
+            Allocations.Add(allocation);
+            Requests.Add(deviceSize);
+            RenderTarget? result = create(deviceSize);
+            if (result is CpuRenderTarget tracking)
+            {
+                Targets.Add(tracking);
+            }
+
+            return result;
+        }
+    }
+}

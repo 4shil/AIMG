@@ -676,3 +676,681 @@ public class NativeOAuthTests
             File.Delete(UserFile);
         }
     }
+
+    [Test]
+    [NonParallelizable]
+    public async Task Restore_EncryptsTheSavedKeyWithoutAConnectionToo()
+    {
+        using var transport = new HttpClient(new CallbackHandler(_ => throw new HttpRequestException("There is no connection.")));
+        await using var app = CreateApp(transport, deviceKeys: new InMemorySecretStore().StartBeutl());
+        try
+        {
+            File.WriteAllText(UserFile, SavedUser("old", NativeProofKey.Create()).ToJsonString());
+
+            await Assert.CatchAsync(() => app.RestoreUserAsync(null, CancellationToken.None));
+
+            JsonNode saved = JsonNode.Parse(File.ReadAllText(UserFile))!;
+            Assert.Multiple(() =>
+            {
+                Assert.That((string?)saved["dpop_private_key"], Does.StartWith("test:"));
+                Assert.That((string?)saved["refresh_token"], Is.EqualTo("old-refresh"));
+            });
+        }
+        finally
+        {
+            File.Delete(UserFile);
+        }
+    }
+
+    [Test]
+    [NonParallelizable]
+    public async Task Restore_LeavesTheSavedSignInAloneWhenTheSystemDoesNotGiveItsKeyBack()
+    {
+        int requests = 0;
+        using var transport = new HttpClient(new CallbackHandler(_ =>
+        {
+            Interlocked.Increment(ref requests);
+            return Task.FromResult(ProfileResponse());
+        }));
+        string protectedKey = new InMemorySecretStore().StartBeutl().Protect(NativeProofKey.Create());
+        string saved = SavedUser("old", protectedKey).ToJsonString();
+        await using var app = CreateApp(transport, deviceKeys: new InMemorySecretStore().StartBeutl());
+        try
+        {
+            File.WriteAllText(UserFile, saved);
+
+            await Assert.ThrowsAsync<DeviceKeyUnavailableException>(() => app.RestoreUserAsync(null, CancellationToken.None));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(app.AuthenticatedUser.Value, Is.Null);
+                Assert.That(requests, Is.Zero);
+                Assert.That(File.ReadAllText(UserFile), Is.EqualTo(saved));
+            });
+        }
+        finally
+        {
+            File.Delete(UserFile);
+        }
+    }
+
+    // The other process has used this session's refresh token by then, and sending it again would end the sign-in on
+    // every device.
+    [Test]
+    [NonParallelizable]
+    public async Task Refresh_SignsOutWithoutARequestWhenItCannotReadTheKeyAnotherProcessSaved()
+    {
+        int requests = 0;
+        using var transport = new HttpClient(new CallbackHandler(_ =>
+        {
+            Interlocked.Increment(ref requests);
+            return Task.FromResult(TokenResponse("new"));
+        }));
+        await using var app = CreateApp(transport, deviceKeys: new InMemorySecretStore().StartBeutl());
+        AuthenticatedUser user = SignInExpired(app, DateTime.UtcNow.AddMinutes(-1));
+        string key = user.GetAuthenticationState().Response.DpopPrivateKey!;
+        try
+        {
+            File.WriteAllText(UserFile, SavedUser("other", new InMemorySecretStore().StartBeutl().Protect(key)).ToJsonString());
+
+            await Assert.ThrowsAsync<DeviceKeyUnavailableException>(async () => await user.RefreshAsync(CancellationToken.None));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(app.AuthenticatedUser.Value, Is.Null);
+                Assert.That(requests, Is.Zero);
+                Assert.That(File.Exists(UserFile), Is.True);
+            });
+        }
+        finally
+        {
+            File.Delete(UserFile);
+        }
+    }
+
+    // Every Beutl process of a home shares user.json, so signing out in one deletes it under the sessions of the others.
+    [Test]
+    [NonParallelizable]
+    public async Task Refresh_DoesNotBringBackASignInThatAnotherProcessSignedOut()
+    {
+        int tokenRequests = 0;
+        using var transport = new HttpClient(new CallbackHandler(request =>
+        {
+            if (!IsTokenRequest(request))
+                return Task.FromResult(ProfileResponse());
+            Interlocked.Increment(ref tokenRequests);
+            return Task.FromResult(TokenResponse("new"));
+        }));
+        await using var first = CreateApp(transport);
+        await using var second = CreateApp(transport);
+        await using var startedAfter = CreateApp(transport);
+        try
+        {
+            File.WriteAllText(UserFile, SavedUser("old", NativeProofKey.Create()).ToJsonString());
+            await first.RestoreUserAsync(null, CancellationToken.None);
+            await second.RestoreUserAsync(null, CancellationToken.None);
+            AuthenticatedUser user = second.AuthenticatedUser.Value!;
+
+            first.SignOut();
+
+            using (Assert.EnterMultipleScope())
+            {
+                await Assert.ThrowsAsync<AuthenticationRequiredException>(
+                    async () => await user.RefreshAsync(CancellationToken.None, force: true));
+                await startedAfter.RestoreUserAsync(null, CancellationToken.None);
+
+                Assert.That(tokenRequests, Is.Zero);
+                Assert.That(second.AuthenticatedUser.Value, Is.Null);
+                Assert.That(File.Exists(UserFile), Is.False);
+                Assert.That(startedAfter.AuthenticatedUser.Value, Is.Null);
+            }
+        }
+        finally
+        {
+            File.Delete(UserFile);
+        }
+    }
+
+    // SignOut does not take user.json.lock, so it can fall while the server is answering.
+    [Test]
+    [NonParallelizable]
+    public async Task Refresh_DropsTheNewTokensWhenAnotherProcessSignsOutWhileTheyAreOnTheWay()
+    {
+        int tokenRequests = 0;
+        using var transport = new HttpClient(new CallbackHandler(request =>
+        {
+            if (!IsTokenRequest(request))
+                return Task.FromResult(ProfileResponse());
+            Interlocked.Increment(ref tokenRequests);
+            File.Delete(UserFile);
+            return Task.FromResult(TokenResponse("new"));
+        }));
+        await using var app = CreateApp(transport);
+        try
+        {
+            File.WriteAllText(UserFile, SavedUser("old", NativeProofKey.Create()).ToJsonString());
+            await app.RestoreUserAsync(null, CancellationToken.None);
+            AuthenticatedUser user = app.AuthenticatedUser.Value!;
+
+            using (Assert.EnterMultipleScope())
+            {
+                await Assert.ThrowsAsync<AuthenticationRequiredException>(
+                    async () => await user.RefreshAsync(CancellationToken.None, force: true));
+
+                Assert.That(tokenRequests, Is.EqualTo(1));
+                Assert.That(app.AuthenticatedUser.Value, Is.Null);
+                Assert.That(app.HttpClient.DefaultRequestHeaders.Authorization, Is.Null);
+                Assert.That(File.Exists(UserFile), Is.False);
+            }
+        }
+        finally
+        {
+            File.Delete(UserFile);
+        }
+    }
+
+    // The sign-in was made here and not read from the file.
+    [Test]
+    [NonParallelizable]
+    public async Task Refresh_EndsASignInMadeHereWhenAnotherProcessSignsOut()
+    {
+        int tokenRequests = 0;
+        using var transport = new HttpClient(new CallbackHandler(_ =>
+        {
+            Interlocked.Increment(ref tokenRequests);
+            return Task.FromResult(TokenResponse("new"));
+        }));
+        await using var app = CreateApp(transport);
+        await using var other = CreateApp(transport);
+        try
+        {
+            await SaveAsync(app, "here");
+            AuthenticatedUser user = app.AuthenticatedUser.Value!;
+
+            other.SignOut();
+
+            using (Assert.EnterMultipleScope())
+            {
+                await Assert.ThrowsAsync<AuthenticationRequiredException>(
+                    async () => await user.RefreshAsync(CancellationToken.None, force: true));
+
+                Assert.That(tokenRequests, Is.Zero);
+                Assert.That(app.AuthenticatedUser.Value, Is.Null);
+                Assert.That(File.Exists(UserFile), Is.False);
+            }
+        }
+        finally
+        {
+            File.Delete(UserFile);
+        }
+    }
+
+    [Test]
+    [NonParallelizable]
+    public async Task Refresh_CreatesTheFileForASessionThatHasNoneSaved()
+    {
+        using var transport = new HttpClient(new CallbackHandler(_ => Task.FromResult(TokenResponse("new"))));
+        await using var app = CreateApp(transport);
+        File.Delete(UserFile);
+        try
+        {
+            AuthenticatedUser user = SignInExpired(app, DateTime.UtcNow);
+
+            await user.RefreshAsync(CancellationToken.None);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That((string?)JsonNode.Parse(File.ReadAllText(UserFile))!["refresh_token"], Is.EqualTo("new-refresh"));
+                Assert.That(app.AuthenticatedUser.Value, Is.SameAs(user));
+            }
+        }
+        finally
+        {
+            File.Delete(UserFile);
+        }
+    }
+
+    [Test]
+    [NonParallelizable]
+    public async Task Refresh_ThatIsNotDueKeepsTheSessionWhileTheFileIsMissing()
+    {
+        int tokenRequests = 0;
+        using var transport = new HttpClient(new CallbackHandler(request =>
+        {
+            if (IsTokenRequest(request))
+                Interlocked.Increment(ref tokenRequests);
+            return Task.FromResult(ProfileResponse());
+        }));
+        await using var app = CreateApp(transport);
+        try
+        {
+            File.WriteAllText(UserFile, SavedUser("old", NativeProofKey.Create()).ToJsonString());
+            await app.RestoreUserAsync(null, CancellationToken.None);
+            AuthenticatedUser user = app.AuthenticatedUser.Value!;
+
+            File.Delete(UserFile);
+            await user.RefreshAsync(CancellationToken.None);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(app.AuthenticatedUser.Value, Is.SameAs(user));
+                Assert.That(tokenRequests, Is.Zero);
+            }
+        }
+        finally
+        {
+            File.Delete(UserFile);
+        }
+    }
+
+    // While another process replaces user.json on Windows, the file can be missing for a moment. Refreshes and restores
+    // save under user.json.lock, so only a look without the lock can see that.
+    [Test]
+    [NonParallelizable]
+    public async Task Refresh_LooksForASignOutOnlyUnderTheLock()
+    {
+        int tokenRequests = 0;
+        using var transport = new HttpClient(new CallbackHandler(request =>
+        {
+            if (!IsTokenRequest(request))
+                return Task.FromResult(ProfileResponse());
+            Interlocked.Increment(ref tokenRequests);
+            return Task.FromResult(TokenResponse("new"));
+        }));
+        await using var app = CreateApp(transport);
+        try
+        {
+            File.WriteAllText(UserFile, SavedUser("old", NativeProofKey.Create()).ToJsonString());
+            await app.RestoreUserAsync(null, CancellationToken.None);
+            AuthenticatedUser user = app.AuthenticatedUser.Value!;
+            string saved = File.ReadAllText(UserFile);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            Task refresh;
+            using (PackageFileLock.Acquire(UserFile + ".lock"))
+            {
+                File.Delete(UserFile);
+                refresh = user.RefreshAsync(timeout.Token, force: true).AsTask();
+                await Task.Delay(200, timeout.Token);
+                Assert.That(refresh.IsCompleted, Is.False);
+                File.WriteAllText(UserFile, saved);
+            }
+
+            await refresh;
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(app.AuthenticatedUser.Value, Is.SameAs(user));
+                Assert.That(tokenRequests, Is.EqualTo(1));
+            }
+        }
+        finally
+        {
+            File.Delete(UserFile);
+        }
+    }
+
+    [Test]
+    [NonParallelizable]
+    public async Task Refresh_GoesOnWithTheTokensOfANewSignInElsewhere()
+    {
+        var sent = new List<string>();
+        using var transport = new HttpClient(new CallbackHandler(async request =>
+        {
+            if (!IsTokenRequest(request))
+                return ProfileResponse();
+            var form = System.Web.HttpUtility.ParseQueryString(await request.Content!.ReadAsStringAsync());
+            sent.Add(form["refresh_token"]!);
+            return TokenResponse("new");
+        }));
+        await using var first = CreateApp(transport);
+        await using var second = CreateApp(transport);
+        try
+        {
+            File.WriteAllText(UserFile, SavedUser("old", NativeProofKey.Create()).ToJsonString());
+            await first.RestoreUserAsync(null, CancellationToken.None);
+            await second.RestoreUserAsync(null, CancellationToken.None);
+            AuthenticatedUser user = second.AuthenticatedUser.Value!;
+
+            first.SignOut();
+            await SaveAsync(first, "again");
+            // Newer than what the second session has read, however coarse the clock of the file system is.
+            File.SetLastWriteTimeUtc(UserFile, DateTime.UtcNow.AddSeconds(5));
+            await user.RefreshAsync(CancellationToken.None, force: true);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(sent, Is.EqualTo(new[] { "again-refresh" }));
+                Assert.That(second.AuthenticatedUser.Value, Is.SameAs(user));
+                Assert.That((string?)JsonNode.Parse(File.ReadAllText(UserFile))!["refresh_token"], Is.EqualTo("new-refresh"));
+            }
+        }
+        finally
+        {
+            File.Delete(UserFile);
+        }
+    }
+
+    // The sign-out falls during the token request of an expired sign-in, or else during the profile request.
+    [TestCase(false)]
+    [TestCase(true)]
+    [NonParallelizable]
+    public async Task Restore_EndsSignedOutWithoutAnErrorWhenAnotherProcessSignsOutDuringARequest(bool expired)
+    {
+        int requests = 0;
+        using var transport = new HttpClient(new CallbackHandler(request =>
+        {
+            Interlocked.Increment(ref requests);
+            bool tokenRequest = IsTokenRequest(request);
+            if (tokenRequest == expired)
+                File.Delete(UserFile);
+            return Task.FromResult(tokenRequest ? TokenResponse("new") : ProfileResponse());
+        }));
+        await using var app = CreateApp(transport);
+        try
+        {
+            JsonObject saved = SavedUser("old", NativeProofKey.Create());
+            if (expired)
+                saved["expiration"] = DateTime.UtcNow.AddMinutes(-1);
+            File.WriteAllText(UserFile, saved.ToJsonString());
+
+            await app.RestoreUserAsync(null, CancellationToken.None);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(requests, Is.EqualTo(1));
+                Assert.That(app.AuthenticatedUser.Value, Is.Null);
+                Assert.That(app.HttpClient.DefaultRequestHeaders.Authorization, Is.Null);
+                Assert.That(File.Exists(UserFile), Is.False);
+            }
+        }
+        finally
+        {
+            File.Delete(UserFile);
+        }
+    }
+
+    // The restore has read the file and waits to save it when the sign-out comes.
+    [Test]
+    [NonParallelizable]
+    public async Task Restore_DoesNotBringBackASignInSignedOutBeforeItsFirstSave()
+    {
+        int requests = 0;
+        using var transport = new HttpClient(new CallbackHandler(_ =>
+        {
+            Interlocked.Increment(ref requests);
+            return Task.FromResult(ProfileResponse());
+        }));
+        await using var app = CreateApp(transport);
+        try
+        {
+            File.WriteAllText(UserFile, SavedUser("old", NativeProofKey.Create()).ToJsonString());
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            Task restore;
+            using (PackageFileLock.Acquire(UserFile + ".lock"))
+            {
+                restore = app.RestoreUserAsync(null, timeout.Token);
+                await TestWait.UntilAsync(() => app.AuthenticatedUser.Value is not null, TimeSpan.FromSeconds(5));
+                File.Delete(UserFile);
+            }
+
+            await restore;
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(requests, Is.Zero);
+                Assert.That(app.AuthenticatedUser.Value, Is.Null);
+                Assert.That(File.Exists(UserFile), Is.False);
+            }
+        }
+        finally
+        {
+            File.Delete(UserFile);
+        }
+    }
+
+    // Another part of this process refreshes while the restore waits for the profile, and that ends the session, which
+    // cancels the profile request.
+    [Test]
+    [NonParallelizable]
+    public async Task Restore_EndsSignedOutWithoutAnErrorWhenAnotherRefreshFindsTheSignOut()
+    {
+        BeutlApiApplication? restoring = null;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var transport = new HttpClient(new CallbackHandler(async request =>
+        {
+            if (IsTokenRequest(request))
+                return TokenResponse("new");
+            File.Delete(UserFile);
+            await Assert.ThrowsAsync<AuthenticationRequiredException>(
+                async () => await restoring!.AuthenticatedUser.Value!.RefreshAsync(timeout.Token, force: true));
+            // What the transport throws for a request that is canceled.
+            throw new TaskCanceledException();
+        }));
+        await using var app = CreateApp(transport);
+        restoring = app;
+        try
+        {
+            File.WriteAllText(UserFile, SavedUser("old", NativeProofKey.Create()).ToJsonString());
+
+            await app.RestoreUserAsync(null, timeout.Token);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(app.AuthenticatedUser.Value, Is.Null);
+                Assert.That(File.Exists(UserFile), Is.False);
+            }
+        }
+        finally
+        {
+            File.Delete(UserFile);
+        }
+    }
+
+    [Test]
+    [NonParallelizable]
+    public async Task SignIn_SavesTheKeyEncrypted()
+    {
+        using var transport = new HttpClient(new CallbackHandler(_ => Task.FromResult(ProfileResponse())));
+        var store = new InMemorySecretStore();
+        await using var app = CreateApp(transport, deviceKeys: store.StartBeutl());
+        var response = new AuthResponse
+        {
+            Token = "access",
+            RefreshToken = "refresh",
+            Expiration = DateTime.UtcNow.AddMinutes(10),
+            DpopPrivateKey = NativeProofKey.Create(),
+        };
+        try
+        {
+            await app.RunInteractiveAuthenticationAsync(
+                _ => Task.FromResult(new AuthenticatedUser(
+                    new Profile(ApiTestAuthentication.CreateProfileResponse(), app), response, app, DateTime.UtcNow)),
+                CancellationToken.None);
+
+            string saved = (string)JsonNode.Parse(File.ReadAllText(UserFile))!["dpop_private_key"]!;
+            Assert.Multiple(() =>
+            {
+                Assert.That(saved, Does.StartWith("test:"));
+                Assert.That(store.StartBeutl().Unprotect(saved), Is.EqualTo(response.DpopPrivateKey));
+            });
+        }
+        finally
+        {
+            File.Delete(UserFile);
+        }
+    }
+
+    // The caller is often the UI thread, and a chip takes its time. Settings sync, for one, takes an HttpRequestException for
+    // a server it cannot reach now, and tries again later.
+    [Test]
+    [NonParallelizable]
+    public async Task Transport_SignsOnAnotherThreadAndReportsAFailureAsARequestThatWasNotSent()
+    {
+        var chip = new InMemoryKeyChip();
+        ChipKeys.Default = new ChipKeys(chip);
+        int requests = 0;
+        try
+        {
+            using var transport = new HttpClient(new CallbackHandler(_ =>
+            {
+                Interlocked.Increment(ref requests);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            }));
+            var auth = new AuthResponse
+            {
+                Token = "access",
+                RefreshToken = "refresh",
+                Expiration = DateTime.UtcNow.AddMinutes(10),
+                DpopPrivateKey = NativeProofKey.Create(),
+            };
+            using var client = new HttpClient(new NativeProofHandler(transport, () => auth, new Uri("https://example.test")));
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("DPoP", auth.Token);
+            int caller = Environment.CurrentManagedThreadId;
+
+            using HttpResponseMessage response = await client.GetAsync("https://example.test/api/v3/user");
+            int signedOn = chip.LastSigningThread;
+            chip.FailedSignatures = int.MaxValue;
+            await Assert.ThrowsAsync<HttpRequestException>(() => client.GetAsync("https://example.test/api/v3/user"));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(signedOn, Is.Not.EqualTo(caller));
+                Assert.That(requests, Is.EqualTo(1));
+            });
+        }
+        finally
+        {
+            ChipKeys.Default = null;
+        }
+    }
+
+    [Test]
+    [NonParallelizable]
+    public async Task Download_SendsNoTokenThatItCannotSign()
+    {
+        var chip = new InMemoryKeyChip();
+        ChipKeys.Default = new ChipKeys(chip);
+        HttpRequestMessage? sent = null;
+        using var transport = new HttpClient(new CallbackHandler(request =>
+        {
+            sent = request;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("package") });
+        }));
+        try
+        {
+            await using var app = CreateApp(transport);
+            ApiTestAuthentication.SignIn(app, new AuthenticatedUser(
+                new Profile(ApiTestAuthentication.CreateProfileResponse(), app),
+                new AuthResponse
+                {
+                    Token = "access",
+                    RefreshToken = "refresh",
+                    Expiration = DateTime.UtcNow.AddMinutes(10),
+                    DpopPrivateKey = NativeProofKey.Create(),
+                },
+                app,
+                DateTime.UtcNow));
+            await using var installer = new PackageInstaller(transport, ownsHttpClient: false, new InstalledPackageRepository(), app);
+            chip.FailedSignatures = int.MaxValue;
+
+            await installer.DownloadPackageFile(new PackageInstallContext(
+                "Beutl.Package.Unsigned", "1.0.0", $"{BeutlApiApplication.BaseUrl}/package.nupkg"));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(sent?.Headers.Authorization, Is.Null);
+                Assert.That(sent?.Headers.Contains("DPoP"), Is.False);
+            });
+        }
+        finally
+        {
+            ChipKeys.Default = null;
+        }
+    }
+
+    private static string UserFile => Path.Combine(Helper.AppRoot, BeutlApiApplication.UserFileName);
+
+    private static bool IsTokenRequest(HttpRequestMessage request)
+        => request.RequestUri!.AbsolutePath == "/api/auth/oauth2/token";
+
+    private static string[] TemporaryUserFiles()
+        => Directory.GetFiles(Helper.AppRoot, $".{BeutlApiApplication.UserFileName}.*.tmp");
+
+    // Saves as a sign-in does.
+    private static Task SaveAsync(BeutlApiApplication app, string name)
+        => app.RunInteractiveAuthenticationAsync(
+            _ => Task.FromResult(new AuthenticatedUser(
+                new Profile(ApiTestAuthentication.CreateProfileResponse(), app),
+                new AuthResponse
+                {
+                    Token = $"{name}-access",
+                    RefreshToken = $"{name}-refresh",
+                    Expiration = DateTime.UtcNow.AddMinutes(10),
+                    DpopPrivateKey = NativeProofKey.Create(),
+                },
+                app,
+                DateTime.UtcNow)),
+            CancellationToken.None);
+
+    private static JsonObject SavedUser(string name, string key) => new()
+    {
+        ["token"] = $"{name}-access",
+        ["refresh_token"] = $"{name}-refresh",
+        ["dpop_private_key"] = key,
+        ["expiration"] = DateTime.UtcNow.AddMinutes(10),
+        ["profile"] = JsonSerializer.SerializeToNode(ApiTestAuthentication.CreateProfileResponse()),
+    };
+
+    private static HttpResponseMessage ProfileResponse() => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent(
+            JsonSerializer.Serialize(ApiTestAuthentication.CreateProfileResponse()), Encoding.UTF8, "application/json"),
+    };
+
+    private static string ProofThumbprint(HttpRequestMessage request)
+    {
+        using var header = JsonDocument.Parse(Decode(request.Headers.GetValues("DPoP").Single().Split('.')[0]));
+        return NativeProofKey.Hash(header.RootElement.GetProperty("jwk").GetRawText());
+    }
+
+    private static BeutlApiApplication CreateApp(
+        HttpClient transport, Action<AuthenticatedUser>? persist = null, DeviceKeyProtector? deviceKeys = null)
+        => new(
+            transport,
+            new ExtensionProvider(new Beutl.Configuration.ExtensionConfig()), new Beutl.Configuration.ViewConfig(), new Beutl.Configuration.UpdateConfig(),
+            static () => new HttpClient(),
+            persist,
+            deviceKeys: deviceKeys);
+
+    private static AuthenticatedUser SignInExpired(BeutlApiApplication app, DateTime writeTime)
+    {
+        var user = new AuthenticatedUser(
+            new Profile(ApiTestAuthentication.CreateProfileResponse(), app),
+            new AuthResponse
+            {
+                Token = "old-access",
+                RefreshToken = "old-refresh",
+                Expiration = DateTime.UtcNow.AddMinutes(-1),
+                DpopPrivateKey = NativeProofKey.Create(),
+            },
+            app,
+            writeTime);
+        return ApiTestAuthentication.SignIn(app, user);
+    }
+
+    private static HttpResponseMessage TokenResponse(string name) => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent(JsonSerializer.Serialize(new
+        {
+            access_token = $"{name}-access",
+            refresh_token = $"{name}-refresh",
+            token_type = "DPoP",
+            expires_in = 900,
+        })),
+    };
+
+    private sealed class CallbackHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> callback) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => callback(request);
+    }
+}

@@ -462,3 +462,467 @@ public sealed class SettingsSyncFileTests
             Assert.That(file["environment"]!["name"]!.GetValue<string>(), Is.Not.Empty);
             Assert.That(file["environment"]!["os"]!.GetValue<string>(), Is.EqualTo(OSPlatform.Windows.ToString()));
             // The environments of the account are the cloud's, and no part of a file.
+            Assert.That(file["documents"]!.AsObject().Select(pair => pair.Key), Is.EqualTo(s_documents));
+        });
+    }
+
+    // What settings sync leaves on its PC, a file leaves there too: paths, tokens and the like.
+    [Test]
+    public async Task The_file_holds_every_synced_setting_and_none_that_is_not_synced()
+    {
+        var extension = new SyncTestExtension();
+        var scoped = new ClassScopedTestExtension();
+        SettingsSyncFileTestProcess process = _world.Launch("PC-1", extension, scoped);
+        process.Configuration.AiAgentConfig.LiveMcpToken.Value = "a-secret-token";
+        process.Configuration.AiAgentConfig.ClaudeCodeExecutablePath.Value = "C:/tools/a-private-path.exe";
+        process.Configuration.EditorConfig.LastMediaDirectory.Value = "C:/media/a-private-folder";
+        extension.Settings.ExecutablePath.Value = "C:/tools/an-extension-path.exe";
+        scoped.Settings.CachePath.Value = "C:/cache/an-extension-cache";
+
+        string text = Encoding.UTF8.GetString(await process.ExportAsync());
+        JsonObject documents = JsonNode.Parse(text)!["documents"]!.AsObject();
+        JsonObject values = documents[Settings]!["values"]!.AsObject();
+
+        Assert.Multiple(() =>
+        {
+            foreach ((string key, SettingSyncScope scope) in SettingsSyncScopes.All)
+            {
+                int dot = key.IndexOf('.');
+                JsonObject section = SavedSection(process, key[..dot]);
+                if (scope == SettingSyncScope.NotSynced)
+                {
+                    Assert.That(values.ContainsKey(key), Is.False, key);
+                }
+                else
+                {
+                    // As settings.json has it, which leaves a value out when it has none to write.
+                    Assert.That(values.ContainsKey(key), Is.EqualTo(section.ContainsKey(key[(dot + 1)..])), key);
+                    Assert.That(JsonNode.DeepEquals(values[key], section[key[(dot + 1)..]]), Is.True, key);
+                }
+            }
+
+            Assert.That(values.Select(pair => pair.Key), Is.SubsetOf(SettingsSyncScopes.All.Keys));
+            Assert.That(values.ContainsKey("Editor.TimelineLayerSize") && values.ContainsKey(CacheKey), Is.True);
+            Assert.That(documents[ExtensionSettings]!["values"]!.AsObject().Select(pair => pair.Key), Is.EquivalentTo(new[]
+            {
+                SettingsSyncExtensionTestProcess.Key<SyncTestExtension>("ShowHints"),
+                SettingsSyncExtensionTestProcess.Key<SyncTestExtension>("ThreadCount"),
+                SettingsSyncExtensionTestProcess.Key<ClassScopedTestExtension>("BufferSize"),
+                SettingsSyncExtensionTestProcess.Key<ClassScopedTestExtension>("Label"),
+            }));
+            Assert.That(text, Does.Not.Contain("a-secret-token").And.Not.Contain("a-private").And.Not.Contain("an-extension"));
+        });
+    }
+
+    // A file made by hand, or by a newer build, may name what this build does not sync or does not know.
+    [Test]
+    public async Task An_import_takes_no_setting_that_is_not_synced_and_skips_what_this_build_does_not_know()
+    {
+        SettingsSyncFileTestProcess source = _world.Launch("PC-0");
+        source.Configuration.EditorConfig.SeekOnTimelineClick.Value = false;
+        JsonObject file = await source.ExportJsonAsync();
+        JsonObject values = file["documents"]![Settings]!["values"]!.AsObject();
+        values["AiAgent.LiveMcpToken"] = "a-token-from-the-file";
+        values["Editor.LastMediaDirectory"] = "C:/from-the-file";
+        values["Editor.NoSuchSetting"] = 1;
+        values["NoSuchSection.Setting"] = true;
+        file["documents"]!["a-newer-document"] = new JsonObject { ["items"] = new JsonArray(1, 2) };
+        file["somethingNewer"] = "a member a newer build added";
+        // What only tells about the file may be missing.
+        file.Remove("beutlVersion");
+        file.Remove("exportedAt");
+        file["environment"]!.AsObject().Remove("name");
+
+        SettingsSyncFileTestProcess target = await _world.LaunchSyncedAsync("PC-1", SettingsSyncEnableChoice.ReplaceCloud);
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes(file.ToJsonString()));
+        SettingsSyncFileImport import = await target.Service.ReadImportAsync(stream);
+        SettingsSyncFileImportResult result = await target.Service.ImportAsync(import);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(import.Documents, Is.EqualTo(s_documents));
+            Assert.That(import.Skipped, Is.EqualTo(new[] { "a-newer-document" }));
+            Assert.That(result.Imported, Is.EqualTo(s_documents));
+            Assert.That(target.Configuration.EditorConfig.SeekOnTimelineClick.Value, Is.False);
+            Assert.That(target.Configuration.AiAgentConfig.LiveMcpToken.Value, Is.Empty);
+            Assert.That(target.Configuration.EditorConfig.LastMediaDirectory.Value, Is.Null);
+            Assert.That(target.Outbox.Select(entry => entry.Key), Is.EqualTo(new[] { SeekKey }));
+        });
+    }
+
+    [TestCaseSource(nameof(RefusedFiles))]
+    public async Task A_file_that_is_refused_changes_nothing(Func<JsonObject, string> write, string error)
+    {
+        SettingsSyncFileTestProcess source = _world.Launch("PC-0");
+        Customize(source);
+        string text = write(await source.ExportJsonAsync());
+
+        SettingsSyncFileTestProcess target = await _world.LaunchSyncedAsync("PC-1", SettingsSyncEnableChoice.ReplaceCloud);
+        string before = await DocumentsAsync(target);
+        int puts = _world.Server.PutCount;
+
+        SettingsSyncFileException? refused = await Assert.ThrowsAsync<SettingsSyncFileException>(
+            async () => await target.ImportAsync(Encoding.UTF8.GetBytes(text)));
+        await target.DebouncedSyncAsync();
+        string after = await DocumentsAsync(target);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(refused!.Error.ToString(), Is.EqualTo(error));
+            Assert.That(after, Is.EqualTo(before));
+            Assert.That(target.Outbox, Is.Empty);
+            Assert.That(_world.Server.PutCount, Is.EqualTo(puts));
+        });
+    }
+
+    private static IEnumerable<TestCaseData> RefusedFiles()
+    {
+        const string NotSettingsFile = nameof(SettingsSyncFileError.NotSettingsFile);
+        const string NewerFormat = nameof(SettingsSyncFileError.NewerFormat);
+        const string Malformed = nameof(SettingsSyncFileError.Malformed);
+
+        yield return Refused("no marker", file => file.Remove("type"), NotSettingsFile);
+        yield return Refused("the marker of another file", file => file["type"] = "beutl-project", NotSettingsFile);
+        yield return RefusedText("not JSON", text => text[..(text.Length / 2)], NotSettingsFile);
+        yield return RefusedText("a list", _ => "[]", NotSettingsFile);
+        yield return RefusedText("nothing", _ => "", NotSettingsFile);
+        yield return RefusedText(
+            "a name twice", text => text.Replace("\"documents\":{", "\"documents\":{\"settings\":1,"), NotSettingsFile);
+        yield return Refused("a newer format", file => file["format"] = 2, NewerFormat);
+        yield return RefusedText(
+            "a format far ahead", text => text.Replace("\"format\":1,", "\"format\":99999999999999999999,"), NewerFormat);
+        yield return Refused("a format as text", file => file["format"] = "1", Malformed);
+        yield return Refused("no format", file => file.Remove("format"), Malformed);
+        yield return Refused("format zero", file => file["format"] = 0, Malformed);
+        yield return Refused("half a format", file => file["format"] = 1.5, Malformed);
+        yield return Refused("no environment", file => file.Remove("environment"), Malformed);
+        yield return Refused("no environment id", file => file["environment"]!.AsObject().Remove("id"), Malformed);
+        yield return Refused("no OS", file => file["environment"]!.AsObject().Remove("os"), Malformed);
+        yield return Refused("no documents", file => file.Remove("documents"), Malformed);
+        yield return Refused("documents as a list", file => file["documents"] = new JsonArray(), Malformed);
+        yield return Refused("a document as a number", file => file["documents"]![Keymap] = 5, Malformed);
+        // The documents before it are sound, and are not taken either.
+        yield return Refused(
+            "a later document in another form", file => file["documents"]![DockLayouts] = new JsonObject(), Malformed);
+    }
+
+    private static TestCaseData Refused(string name, Action<JsonObject> change, string error)
+        => RefusedText(
+            name,
+            text =>
+            {
+                JsonObject file = JsonNode.Parse(text)!.AsObject();
+                change(file);
+                return file.ToJsonString();
+            },
+            error);
+
+    private static TestCaseData RefusedText(string name, Func<string, string> change, string error)
+        => new TestCaseData((Func<JsonObject, string>)(file => change(file.ToJsonString())), error).SetArgDisplayNames(name);
+
+    // An editor that saves the file again may put a byte order mark before it.
+    [Test]
+    public async Task A_file_saved_with_a_byte_order_mark_is_imported()
+    {
+        SettingsSyncFileTestProcess source = _world.Launch("PC-0");
+        source.Configuration.EditorConfig.SeekOnTimelineClick.Value = false;
+        byte[] exported = await source.ExportAsync();
+        byte[] file = [.. Encoding.UTF8.GetPreamble(), .. exported];
+        SettingsSyncFileTestProcess target = _world.Launch("PC-1");
+
+        SettingsSyncFileImportResult result = await target.ImportAsync(file);
+
+        Assert.Multiple(() =>
+        {
+            // The parser itself takes the mark for content, so the file is read without it.
+            Assert.That(
+                () => JsonNode.Parse((ReadOnlySpan<byte>)file), Throws.InstanceOf<System.Text.Json.JsonException>());
+            Assert.That(result.Failed, Is.Empty);
+            Assert.That(target.Configuration.EditorConfig.SeekOnTimelineClick.Value, Is.False);
+        });
+    }
+
+    // A stream need not know its length, so the size is watched while it is read.
+    [Test]
+    public async Task A_file_larger_than_any_settings_file_is_refused_without_being_read_to_its_end()
+    {
+        SettingsSyncFileTestProcess target = _world.Launch("PC-1");
+        string before = await DocumentsAsync(target);
+        using var endless = new EndlessStream();
+
+        SettingsSyncFileException? refused = await Assert.ThrowsAsync<SettingsSyncFileException>(
+            async () => await target.Service.ReadImportAsync(endless));
+        string after = await DocumentsAsync(target);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(refused!.Error, Is.EqualTo(SettingsSyncFileError.TooLarge));
+            Assert.That(endless.TotalRead, Is.LessThanOrEqualTo(SettingsSyncExportFile.MaxFileBytes + (1 << 20)));
+            Assert.That(after, Is.EqualTo(before));
+        });
+    }
+
+    // A document takes part only when it says so: one that does not is no part of a file, and a file that names it all
+    // the same does not reach it.
+    [Test]
+    public async Task A_document_that_takes_no_part_is_not_exported_and_an_import_leaves_it_alone()
+    {
+        SettingsSyncFileTestProcess source = _world.Launch("PC-0");
+        source.Configuration.EditorConfig.SeekOnTimelineClick.Value = false;
+        var document = new CloudOnlyDocument("templates");
+        SettingsSyncFileTestProcess target = _world.Launch(_world.NewHome(), "PC-1", moreDocuments: [document]);
+        target.Process.SignIn(SettingsSyncFileTestWorld.Account);
+        await target.Service.LastTriggeredSync;
+        await target.Service.EnableAsync(SettingsSyncEnableChoice.ReplaceCloud);
+        int applies = document.Applies;
+
+        JsonObject exported = await target.ExportJsonAsync();
+        JsonObject file = await source.ExportJsonAsync();
+        file["documents"]!["templates"] = new JsonObject { ["mine"] = 2 };
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes(file.ToJsonString()));
+        SettingsSyncFileImport import = await target.Service.ReadImportAsync(stream);
+        SettingsSyncFileImportResult result = await target.Service.ImportAsync(import);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(exported["documents"]!.AsObject().Select(pair => pair.Key), Is.EqualTo(s_documents));
+            Assert.That(import.Skipped, Is.EqualTo(new[] { "templates" }));
+            Assert.That(import.Documents, Is.EqualTo(s_documents));
+            Assert.That(result.Imported, Is.EqualTo(s_documents));
+            Assert.That(document.Local["mine"]!.GetValue<int>(), Is.EqualTo(1));
+            Assert.That(document.Applies, Is.EqualTo(applies));
+            Assert.That(target.Outbox.Select(entry => entry.Document).Distinct(), Is.EqualTo(new[] { Settings }));
+            Assert.That(target.Configuration.EditorConfig.SeekOnTimelineClick.Value, Is.False);
+        });
+
+        // Its part in a form nobody reads does not refuse the file either: it is not looked at.
+        file["documents"]!["templates"] = 5;
+        await Assert.DoesNotThrowAsync(async () => await target.ImportAsync(file));
+    }
+
+    [Test]
+    public async Task Shortcuts_are_exported_for_this_OS_and_taken_only_on_the_same_OS()
+    {
+        SettingsSyncFileTestProcess source = _world.Launch("PC-1");
+        source.Process.Commands.ChangeKeyGesture(source.Process.Command, KeyGesture.Parse("Ctrl+J"), OSPlatform.Windows);
+        // A shortcut of another OS that the home's keymap.json carries, as after a sync with a Mac.
+        source.Process.Commands.SettingsStore.Save(
+            SettingsSyncTestCommands.CommandId, [KeyGesture.Parse("Ctrl+M")], OSPlatform.OSX);
+
+        JsonObject file = await source.ExportJsonAsync();
+        JsonObject entries = file["documents"]![Keymap]!["entries"]!.AsObject();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(file["environment"]!["os"]!.GetValue<string>(), Is.EqualTo(OSPlatform.Windows.ToString()));
+            Assert.That(entries.Select(pair => pair.Key), Is.EqualTo(new[] { s_windowsKey }));
+        });
+
+        // A file made by hand that names another OS's shortcut all the same.
+        entries[s_macKey] = new JsonArray("Ctrl+M");
+        SettingsSyncFileTestProcess mac = _world.Launch(_world.NewHome(), "Mac-1", OSPlatform.OSX);
+        SettingsSyncFileTestProcess windows = _world.Launch("PC-2");
+
+        SettingsSyncFileImportResult onMac = await mac.ImportAsync(file);
+        await windows.ImportAsync(file);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(onMac.Imported, Does.Contain(Keymap));
+            Assert.That(mac.Process.Commands.SettingsStore.GetSyncedOverrides(), Is.Empty);
+            Assert.That(mac.Process.WindowsGestures, Is.EqualTo(new[] { KeyGesture.Parse("Ctrl+K") }));
+            Assert.That(windows.Process.WindowsGestures, Is.EqualTo(new[] { KeyGesture.Parse("Ctrl+J") }));
+            Assert.That(windows.Process.Commands.SettingsStore.GetSyncedOverrides().Keys, Is.EqualTo(new[] { s_windowsKey }));
+        });
+    }
+
+    [Test]
+    public async Task Extension_settings_travel_in_the_file_and_those_of_an_extension_not_loaded_here_are_skipped()
+    {
+        var sourceExtension = new SyncTestExtension();
+        var sourceScoped = new ClassScopedTestExtension();
+        SettingsSyncFileTestProcess source = _world.Launch("PC-1", sourceExtension, sourceScoped);
+        sourceExtension.Settings.ShowHints.Value = false;
+        sourceExtension.Settings.ThreadCount.Value = 16;
+        sourceScoped.Settings.Label.Value = "from the file";
+        byte[] file = await source.ExportAsync();
+
+        var targetExtension = new SyncTestExtension();
+        SettingsSyncFileTestProcess target = await _world.LaunchSyncedAsync(
+            "PC-2", SettingsSyncEnableChoice.ReplaceCloud, targetExtension);
+
+        SettingsSyncFileImportResult result = await target.ImportAsync(file);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Imported, Does.Contain(ExtensionSettings));
+            Assert.That(targetExtension.Settings.ShowHints.Value, Is.False);
+            Assert.That(targetExtension.Settings.ThreadCount.Value, Is.EqualTo(4));
+            // As an edit on the extension's settings page is recorded: for every PC, over any value of its own that one
+            // has. The settings of the extension that is not loaded here are not recorded at all.
+            Assert.That(
+                target.Outbox.Where(entry => entry.Document == ExtensionSettings)
+                    .Select(entry => (entry.Key, entry.Slot, entry.Removed)),
+                Is.EqualTo(new[]
+                {
+                    (SettingsSyncExtensionTestProcess.Key<SyncTestExtension>("ShowHints"), SettingsSyncSlot.Every, false),
+                }));
+            // Saved for the next start, as an apply saves it.
+            Assert.That(
+                JsonHelper.JsonRestore(SettingsSyncExtensionTestProcess.SettingsPath(target.Process.Home))
+                    ?[typeof(SyncTestExtension).FullName!]?["ShowHints"]?.GetValue<bool>(),
+                Is.False);
+        });
+
+        await target.DebouncedSyncAsync();
+        Assert.That(
+            _world.CloudDefault(ExtensionSettings, SettingsSyncExtensionTestProcess.Key<SyncTestExtension>("ShowHints"))!
+                .GetValue<bool>(),
+            Is.False);
+
+        // On the PC the file comes from, the extension's value of that PC comes back too.
+        sourceExtension.Settings.ThreadCount.Value = 2;
+        await source.ImportAsync(file);
+        Assert.That(sourceExtension.Settings.ThreadCount.Value, Is.EqualTo(16));
+    }
+
+    // The app keeps the language it started in, so the caller is told when an import changed it.
+    [Test]
+    public async Task An_import_names_the_language_exactly_when_it_changes_it()
+    {
+        SettingsSyncFileTestProcess source = _world.Launch("PC-0");
+        SettingsSyncFileTestProcess target = _world.Launch("PC-1");
+        CultureInfo other = CultureInfo.GetCultureInfo(
+            target.Configuration.ViewConfig.UICulture.Value.Name == "ja-JP" ? "en-US" : "ja-JP");
+        source.Configuration.ViewConfig.UICulture.Value = other;
+        byte[] file = await source.ExportAsync();
+
+        SettingsSyncFileImportResult first = await target.ImportAsync(file);
+        SettingsSyncFileImportResult again = await target.ImportAsync(file);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(target.Configuration.ViewConfig.UICulture.Value, Is.EqualTo(other));
+            Assert.That(first.UICulture, Is.EqualTo(other));
+            Assert.That(again.UICulture, Is.Null);
+        });
+    }
+
+    // What a user set up on the PC a file comes from: something of every document that this assembly can build.
+    private static void Customize(SettingsSyncFileTestProcess source)
+    {
+        EditorConfig editor = source.Configuration.EditorConfig;
+        editor.TimelineLayerSize.Value = TimelineLayerSize.Large;
+        editor.SeekOnTimelineClick.Value = false;
+        editor.FrameCacheMaxSize.Value = 1234;
+        source.Configuration.AiAgentConfig.DefaultPermissionMode.Value = "FullAccess";
+        source.Process.Commands.ChangeKeyGesture(source.Process.Command, KeyGesture.Parse("Ctrl+J"), OSPlatform.Windows);
+        source.Palettes.AddPalette(PaletteScope.User, s_brand);
+        source.SetPins(FontPins, "Noto Sans", "Inter");
+        source.Profile.AddBookmark(s_docs, "Docs");
+        source.Profile.UpdateSettings(BrowserSearchEngine.Bing, false, true);
+        source.Layouts.Save("Editing", Layout("editing"));
+    }
+
+    // That what Customize set of the settings every PC shares, of the shortcuts and of the lists is here.
+    private static void AssertCustomized(SettingsSyncFileTestProcess process)
+    {
+        Assert.That(process.Configuration.EditorConfig.TimelineLayerSize.Value, Is.EqualTo(TimelineLayerSize.Large));
+        Assert.That(process.Configuration.EditorConfig.SeekOnTimelineClick.Value, Is.False);
+        Assert.That(process.Process.WindowsGestures, Is.EqualTo(new[] { KeyGesture.Parse("Ctrl+J") }));
+        Assert.That(process.UserPalettes, Is.EqualTo(new[] { s_brand }));
+        Assert.That(process.Pins(FontPins), Is.EqualTo(new[] { "Noto Sans", "Inter" }));
+        Assert.That(process.Profile.Bookmarks, Is.EqualTo(new[] { new BrowserBookmark(s_docs.AbsoluteUri, "Docs") }));
+        Assert.That(process.Profile.Engine, Is.EqualTo(BrowserSearchEngine.Bing));
+        Assert.That(process.Profile.SuggestionsEnabled, Is.False);
+        Assert.That(process.LayoutNames, Is.EqualTo(new[] { "Editing" }));
+        Assert.That(JsonNode.DeepEquals(process.Layouts.Find("Editing")?.Layout, Layout("editing")), Is.True);
+    }
+
+    private static JsonObject Layout(string id)
+        => new() { ["DockLayout"] = new JsonObject { ["$type"] = "root", ["id"] = id } };
+
+    // Everything a file would hold of the PC now, without the header, which has the time.
+    private static async Task<string> DocumentsAsync(SettingsSyncFileTestProcess process)
+        => (await process.ExportJsonAsync())["documents"]!.ToJsonString();
+
+    // A section of the settings as settings.json writes it.
+    private static JsonObject SavedSection(SettingsSyncFileTestProcess process, string name)
+        => CoreSerializer.SerializeToJsonObject(process.Configuration.Sections.Single(section => section.Key == name).Config);
+
+    private static void CopyDirectory(string source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+        foreach (string file in Directory.GetFiles(source, "*", SearchOption.AllDirectories))
+        {
+            string target = Path.Combine(destination, Path.GetRelativePath(source, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target);
+        }
+    }
+
+    // A document that syncs and takes no part in a file, as the templates of #5223.
+    private sealed class CloudOnlyDocument(string name) : SettingsSyncDocument
+    {
+        public JsonObject Local { get; } = new() { ["mine"] = 1 };
+
+        public int Applies { get; private set; }
+
+        public override string Name => name;
+
+        public override JsonObject CaptureLocal() => (JsonObject)Local.DeepClone();
+
+        public override JsonObject Merge(
+            JsonObject? cloud, JsonObject local, IReadOnlyList<SettingsSyncOutboxEntry> pending,
+            SettingsSyncMergeContext context)
+        {
+            JsonObject content = CopyOrCreate(cloud);
+            content["values"] = local.DeepClone();
+            return content;
+        }
+
+        public override SettingsSyncApplyResult Apply(
+            JsonObject content, SettingsSyncMergeContext context, IReadOnlySet<string> keep)
+        {
+            Applies++;
+            return SettingsSyncApplyResult.None;
+        }
+    }
+
+    // A stream of spaces that never ends and does not know its length.
+    private sealed class EndlessStream : Stream
+    {
+        public long TotalRead { get; private set; }
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            buffer.AsSpan(offset, count).Fill((byte)' ');
+            TotalRead += count;
+            return count;
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+}
