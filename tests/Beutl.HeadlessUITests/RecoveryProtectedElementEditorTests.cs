@@ -305,3 +305,311 @@ public sealed class RecoveryProtectedElementEditorTests
         JsonArray savedObjects = saved[nameof(Element.Objects)]!.AsArray();
         JsonNode effect = writtenObjects[0]![nameof(RectShape.FilterEffect)]!.DeepClone();
         effect[nameof(EngineObject.IsEnabled)] = false;
+        JsonNode turnedOff = writtenObjects[2]!.DeepClone();
+        turnedOff[nameof(EngineObject.IsEnabled)] = false;
+        Assert.Multiple(() =>
+        {
+            Assert.That(savedObjects, Has.Count.EqualTo(2));
+            Assert.That(savedObjects[0]![nameof(RectShape.Width)]!.GetValue<float>(), Is.EqualTo(oldWidth + 10));
+            Assert.That(JsonNode.DeepEquals(savedObjects[0]![nameof(RectShape.FilterEffect)], effect), Is.True,
+                "The effect is saved turned off and otherwise as it was read.");
+            Assert.That(JsonNode.DeepEquals(savedObjects[1], turnedOff), Is.True,
+                "The object is saved turned off and otherwise as it was read.");
+        });
+        await TestReset.ResetShellAsync();
+    }
+
+    // Opening a project whose clip holds types that could not be loaded tells the user once that the project
+    // keeps data it cannot show, and names the version that last saved it. No element is read-only.
+    [AvaloniaTest]
+    public async Task Opening_a_project_with_missing_types_shows_once_that_it_keeps_data_it_cannot_show()
+    {
+        (string projectPath, _) = await CreateProjectWithMissingTypes("missing-types-notice");
+        using var notifications = new NotificationCapture(TestShell.Notifications);
+        try
+        {
+            await OpenProjectAsync(projectPath);
+            Notification[] kept = notifications.All
+                .Where(n => n.Title == MessageStrings.KeptUnknownDataTitle)
+                .ToArray();
+
+            Assert.That(kept, Has.Length.EqualTo(1));
+            Assert.Multiple(() =>
+            {
+                Assert.That(kept[0].Type, Is.EqualTo(NotificationType.Warning));
+                Assert.That(kept[0].Expiration, Is.EqualTo(Timeout.InfiniteTimeSpan));
+                Assert.That(kept[0].Message, Does.Contain(BeutlApplication.Version));
+                Assert.That(notifications.All.Where(n => n.Title == MessageStrings.RecoveryProtectedElementsTitle),
+                    Is.Empty);
+                Assert.That(kept[0].CancellationToken.IsCancellationRequested, Is.False);
+            });
+
+            await TestReset.ResetShellAsync();
+            Assert.That(kept[0].CancellationToken.IsCancellationRequested, Is.True,
+                "Closing the project must dismiss its notice.");
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    // Removing an animation that holds an easing that could not be read repairs the element, so the
+    // property menu offers it although the property is otherwise read-only.
+    [AvaloniaTest]
+    public async Task Property_menu_offers_removing_the_animation_that_holds_an_unreadable_easing()
+    {
+        (string projectPath, _) = await CreateProjectWithUnreadableEasing("recovery-easing");
+        EditViewModel editor = await OpenProjectAsync(projectPath);
+        Element element = editor.Scene.Children.Single();
+        var shape = (RectShape)element.Objects.Single();
+        Assert.That(element.SuppressedStorageSource, Is.Not.Null);
+        using var tab = new ElementPropertyTabViewModel(editor);
+        tab.Element.Value = element;
+        HeadlessTestHelpers.Settle();
+        NumberEditorViewModel<float> width = NumberEditor(tab, shape.Width);
+        NumberEditorViewModel<float> height = NumberEditor(tab, shape.Height);
+        var widthMenu = new PropertyEditorMenu { DataContext = width };
+        var heightMenu = new PropertyEditorMenu { DataContext = height };
+        var window = new Window
+        {
+            Width = 320,
+            Height = 260,
+            Content = new StackPanel { Children = { widthMenu, heightMenu } },
+        };
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            Button widthButton = widthMenu.GetVisualDescendants().OfType<Button>().First();
+            Button heightButton = heightMenu.GetVisualDescendants().OfType<Button>().First();
+            // On a read-only property the button opens the menu instead of editing keyframes.
+            Click(window, heightButton);
+            bool healthyOffered = MenuItem(heightButton, "removeAnimationItem").IsEnabled;
+            heightButton.ContextFlyout!.Hide();
+            HeadlessTestHelpers.Settle();
+            Click(window, widthButton);
+            FAMenuFlyoutItem removeAnimation = MenuItem(widthButton, "removeAnimationItem");
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(width.CanEditProperty.Value, Is.False);
+                Assert.That(removeAnimation.IsEnabled, Is.True);
+                Assert.That(MenuItem(widthButton, "editAnimationItem").IsEnabled, Is.False);
+                Assert.That(healthyOffered, Is.False, "Removing a healthy animation would not be saved.");
+            });
+
+            element.IsLocked.Value = true;
+            HeadlessTestHelpers.Settle();
+            bool offeredWhileLocked = removeAnimation.IsEnabled;
+            element.IsLocked.Value = false;
+            HeadlessTestHelpers.Settle();
+            removeAnimation.RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(offeredWhileLocked, Is.False, "The user's lock still wins.");
+                Assert.That(shape.Width.GetKeyFrameAnimation(), Is.Null);
+                Assert.That(shape.Height.GetKeyFrameAnimation(), Is.Not.Null);
+                Assert.That(element.SuppressedStorageSource, Is.Null);
+            });
+        }
+        finally
+        {
+            window.Close();
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    // Saves a project with one clip holding a rectangle whose width and height are animated, then
+    // rewrites the easing of one width keyframe in the clip's file to a type from an assembly that is
+    // not loaded, as when the plugin that provides it is not installed.
+    [AvaloniaTest]
+    public async Task An_unreadable_easing_gives_each_property_a_row_with_its_own_menu()
+    {
+        (string projectPath, _) = await CreateProjectWithUnreadableEasing("recovery-rows");
+        EditViewModel editor = await OpenProjectAsync(projectPath);
+        Element element = editor.Scene.Children.Single();
+        var shape = (RectShape)element.Objects.Single();
+        Assert.That(shape.Width.GetKeyFrameAnimation()!.KeyFrames.Select(key => key.KeyTime.Value),
+            Is.EqualTo(shape.Height.GetKeyFrameAnimation()!.KeyFrames.Select(key => key.KeyTime.Value)),
+            "Only the easing keeps the two from sharing a row.");
+        using var tab = new ElementPropertyTabViewModel(editor);
+        tab.Element.Value = element;
+        HeadlessTestHelpers.Settle();
+        var combined = PropertyEditorTestHost.Flatten(tab.Items[0].Properties, includeGroups: false)
+            .OfType<SizeRow>().Single();
+        Assert.That(PropertyEditorHost.TryCreateControl(combined, PropertyEditorSurface.Panel, out Control? control), Is.True);
+        control!.DataContext = combined;
+        var window = new Window { Width = 480, Height = 300, Content = control };
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            PropertyEditorMenu[] menus = [.. window.GetVisualDescendants().OfType<PropertyEditorMenu>()
+                .Where(menu => menu.DataContext is NumberEditorViewModel<float>)];
+            Assert.That(menus.Select(menu => ((NumberEditorViewModel<float>)menu.DataContext!).PropertyAdapter.GetEngineProperty()),
+                Is.EqualTo(new IProperty[] { shape.Width, shape.Height }));
+
+            Button widthButton = menus[0].GetVisualDescendants().OfType<Button>().First();
+            Click(window, widthButton);
+            FAMenuFlyoutItem removeAnimation = MenuItem(widthButton, "removeAnimationItem");
+            Assert.That(removeAnimation.IsEnabled, Is.True);
+
+            removeAnimation.RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+            HeadlessTestHelpers.Settle();
+            Assert.That(shape.Width.GetKeyFrameAnimation(), Is.Null);
+            Assert.That(element.SuppressedStorageSource, Is.Null);
+        }
+        finally
+        {
+            window.Close();
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    private static async Task<(string ProjectPath, string ElementPath)> CreateProjectWithUnreadableEasing(string name)
+    {
+        var unreadable = new KeyFrame<float> { KeyTime = { Value = MediaTime.FromSeconds(1) }, Value = { Value = 200 } };
+        (string projectPath, string elementPath) = await CreateSavedProjectAsync(name, () => new RectShape(), element =>
+        {
+            var shape = (RectShape)element.Objects.Single();
+            var widthAnimation = new KeyFrameAnimation<float>();
+            widthAnimation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = 100 } });
+            widthAnimation.KeyFrames.Add(unreadable);
+            shape.Width.SetKeyFrameAnimation(widthAnimation);
+            var heightAnimation = new KeyFrameAnimation<float>();
+            heightAnimation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = 50 } });
+            heightAnimation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.FromSeconds(1) }, Value = { Value = 80 } });
+            shape.Height.SetKeyFrameAnimation(heightAnimation);
+        });
+
+        JsonObject json = JsonNode.Parse(File.ReadAllText(elementPath))!.AsObject();
+        FindById(json, unreadable.Id.Value)![nameof(KeyFrame.Easing)] = MissingEasingType;
+        File.WriteAllText(elementPath, json.ToJsonString());
+        return (projectPath, elementPath);
+    }
+
+    private static JsonObject? FindById(JsonNode? node, Guid id)
+    {
+        switch (node)
+        {
+            case JsonObject obj:
+                if (obj[nameof(CoreObject.Id)] is JsonValue value
+                    && value.TryGetValue(out string? text)
+                    && Guid.TryParse(text, out Guid parsed)
+                    && parsed == id)
+                {
+                    return obj;
+                }
+
+                return obj.Select(pair => FindById(pair.Value, id)).FirstOrDefault(found => found != null);
+            case JsonArray array:
+                return array.Select(item => FindById(item, id)).FirstOrDefault(found => found != null);
+            default:
+                return null;
+        }
+    }
+
+    private static NumberEditorViewModel<float> NumberEditor(ElementPropertyTabViewModel tab, IProperty property)
+        => PropertyEditorTestHost.FindNumberEditor(tab.Items[0].Properties, property);
+
+    private static FAMenuFlyoutItem MenuItem(Button button, string name)
+        => ((FAMenuFlyout)button.ContextFlyout!).Items.OfType<FAMenuFlyoutItem>().Single(item => item.Name == name);
+
+    private static void Click(Window window, Control control)
+    {
+        Point center = control.TranslatePoint(new Point(control.Bounds.Width / 2, control.Bounds.Height / 2), window)!.Value;
+        window.MouseDown(center, MouseButton.Left);
+        window.MouseUp(center, MouseButton.Left);
+        HeadlessTestHelpers.Settle();
+    }
+
+    // Saves a project with one clip holding a rectangle with a blur, an ellipse and a second rectangle,
+    // then rewrites the blur's type and the second rectangle's type in the clip's file to ones from an
+    // assembly that is not loaded, as when the plugin that provides them is not installed.
+    private static async Task<(string ProjectPath, string ElementPath)> CreateProjectWithMissingTypes(string name)
+    {
+        (string projectPath, string elementPath) = await CreateSavedProjectAsync(
+            name, () => new RectShape { FilterEffect = { Value = new Blur() } }, element =>
+            {
+                element.AddObject(new EllipseShape());
+                element.AddObject(new RectShape());
+            });
+
+        JsonObject json = JsonNode.Parse(File.ReadAllText(elementPath))!.AsObject();
+        JsonArray objects = json[nameof(Element.Objects)]!.AsArray();
+        objects[0]![nameof(RectShape.FilterEffect)]!.AsObject()["$type"] = "[Missing.Plugin]Missing.Namespace:MissingEffect";
+        objects[2]!.AsObject()["$type"] = "[Missing.Plugin]Missing.Namespace:MissingShape";
+        File.WriteAllText(elementPath, json.ToJsonString());
+        return (projectPath, elementPath);
+    }
+
+    // Saves a project with one clip holding a rectangle with a translation, an ellipse and a second rectangle,
+    // then gives the translation and the second rectangle a keyframe whose easing type is from an assembly that is
+    // not loaded, as when the plugin that provides it is not installed.
+    private static async Task<(string ProjectPath, string ElementPath)> CreateProjectWithUnreadableEasings(string name)
+    {
+        var translation = new TranslateTransform();
+        translation.X.SetKeyFrameAnimation(CreateAnimation(0f));
+        var second = new RectShape();
+        second.Width.SetKeyFrameAnimation(CreateAnimation(100f));
+        (string projectPath, string elementPath) = await CreateSavedProjectAsync(
+            name, () => new RectShape { Transform = { Value = translation } }, element =>
+            {
+                element.AddObject(new EllipseShape());
+                element.AddObject(second);
+            });
+        IKeyFrame[] unreadable =
+        [
+            ((KeyFrameAnimation<float>)translation.X.GetKeyFrameAnimation()!).KeyFrames.Single(),
+            ((KeyFrameAnimation<float>)second.Width.GetKeyFrameAnimation()!).KeyFrames.Single(),
+        ];
+
+        JsonObject json = JsonNode.Parse(File.ReadAllText(elementPath))!.AsObject();
+        foreach (IKeyFrame keyFrame in unreadable)
+        {
+            FindById(json, ((CoreObject)keyFrame).Id.Value)![nameof(KeyFrame.Easing)] = MissingEasingType;
+        }
+
+        File.WriteAllText(elementPath, json.ToJsonString());
+        return (projectPath, elementPath);
+    }
+
+    // Saves a project with one clip, named ElementName, that holds what create returns and what configure adds, and
+    // closes it.
+    private static async Task<(string ProjectPath, string ElementPath)> CreateSavedProjectAsync(
+        string name, Func<EngineObject> create, Action<Element> configure)
+    {
+        (Project project, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync(name);
+        await TestShell.AddElementAsync(editor, create, MediaTime.Zero, MediaTime.FromSeconds(2));
+        Element element = scene.Children.Single();
+        element.Name.Value = ElementName;
+        configure(element);
+        await editor.SaveAsync();
+        string projectPath = project.Uri!.LocalPath;
+        string elementPath = element.Uri!.LocalPath;
+        await TestReset.ResetShellAsync();
+        return (projectPath, elementPath);
+    }
+
+    private static KeyFrameAnimation<float> CreateAnimation(float value)
+    {
+        var animation = new KeyFrameAnimation<float>();
+        animation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = value } });
+        return animation;
+    }
+
+    private static async Task<EditViewModel> OpenProjectAsync(string projectPath)
+    {
+        await TestShell.Project.OpenProject(projectPath);
+        Scene scene = TestShell.Project.CurrentProject.Value!.Items.OfType<Scene>().Single();
+        TestShell.Editor.ActivateTabItem(scene);
+        HeadlessTestHelpers.Settle();
+        return (EditViewModel)TestShell.Editor.SelectedTabItem.Value!.Context.Value;
+    }
+
+    private static Control Named(Control root, string name)
+        => root.GetVisualDescendants().OfType<Control>().First(c => c.Name == name);
+}

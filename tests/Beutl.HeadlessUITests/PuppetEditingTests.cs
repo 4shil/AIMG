@@ -304,3 +304,310 @@ public sealed class PuppetEditingTests
                 Assert.That(previousKey.IsEffectivelyVisible, Is.True);
                 Assert.That(nextKey.IsEffectivelyVisible, Is.True);
                 Assert.That(previousKey.IsEnabled, Is.False);
+                Assert.That(nextKey.IsEnabled, Is.True);
+            });
+            HeadlessTestHelpers.Click(nextKey);
+            await HeadlessTestHelpers.WaitUntilAsync(() => clock.CurrentTime.Value == MediaTime.FromSeconds(1));
+            Assert.That(previousKey.IsEnabled, Is.True);
+            Assert.That(nextKey.IsEnabled, Is.False);
+            HeadlessTestHelpers.Click(previousKey);
+            await HeadlessTestHelpers.WaitUntilAsync(() => clock.CurrentTime.Value == MediaTime.Zero);
+
+            await VerifySeparatedEditors(Rows()[1], moving);
+            animation = (KeyFrameAnimation<Point>)moving.Position.GetKeyFrameAnimation()!;
+
+            await Render();
+            Point from = effect.GetEditingHandles(new(MediaTime.Zero)).Single(handle => handle.Id == moving.Id.Value.ToString()).Position;
+            Point to = from + new Point(24, -54);
+            int beforeDrag = editor.HistoryManager.UndoCount;
+            // The hit target is kept in screen pixels. This press is outside the old zoomed marker radius.
+            var grab = new Avalonia.Vector(10, 0);
+            window.MouseDown(ToWindow(from) + grab, MouseButton.Left);
+            window.MouseMove(ToWindow(to) + grab, RawInputModifiers.LeftMouseButton);
+            window.MouseUp(ToWindow(to) + grab, MouseButton.Left);
+            await Render();
+            Assert.Multiple(() =>
+            {
+                Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(beforeDrag + 1));
+                Assert.That(editor.Player.SelectedPuppetPin.Value, Is.SameAs(moving));
+                Assert.That(RowIsSelected(1), Is.True);
+                Assert.That(AutomationProperties.GetName(add), Is.EqualTo(GraphicsStrings.Puppet_AddPin));
+                Assert.That(placementMessage.Text, Is.EqualTo(GraphicsStrings.Puppet_EditingPreviewHint));
+                Assert.That(effect.Pins, Has.Count.EqualTo(2));
+                Assert.That(downstream.IsEnabled.Value, Is.True);
+                Assert.That(animation.KeyFrames.Select(key => key.KeyTime.Value),
+                    Is.EqualTo(new[] { MediaTime.Zero, remapped, MediaTime.FromSeconds(1) }));
+                var written = (Point)animation.KeyFrames[1].Value!;
+                Assert.That(moving.Position.Evaluate(new EvaluationContext(remapped)), Is.EqualTo(written));
+                Assert.That(written.X, Is.EqualTo(original.X + 24 / width).Within(0.01));
+                Assert.That(written.Y, Is.EqualTo(original.Y - 54 / height).Within(0.01));
+                Assert.That(fixedPin.Position.GetKeyFrameAnimation(), Is.Null);
+                Assert.That(fixedPin.Position.Value, Is.EqualTo(fixedPin.RestPosition.Value));
+            });
+
+            if (Environment.GetEnvironmentVariable("BEUTL_PUPPET_CAPTURE") is { Length: > 0 })
+            {
+                Capture("puppet-editor.png");
+                window.RequestedThemeVariant = ThemeVariant.Dark;
+                HeadlessTestHelpers.Render();
+                // Capture the final palette after the shared controls' brush transitions.
+                await Task.Delay(Beutl.Controls.UiMotion.Normal);
+                HeadlessTestHelpers.Render(3);
+                Capture("puppet-editor-dark.png");
+                window.RequestedThemeVariant = ThemeVariant.Light;
+                HeadlessTestHelpers.Render(3);
+            }
+
+            editor.Player.IsMoveMode.Value = false;
+            await HeadlessTestHelpers.WaitUntilAsync(() => editor.Player.ShownEditingStage.Value is null && !placementHint.IsVisible);
+            byte[] preview;
+            using (var displayed = await ReadPreviewFrame())
+            {
+                Assert.That(AlphaAtFrame(displayed.Value, firstPinFrame), Is.Zero,
+                    "switching tools restores the downstream effect in the ordinary preview");
+                preview = AlphaOf(displayed.Value);
+            }
+            Scene snapshot = SceneSnapshot.Create(scene);
+            using (SceneRenderer renderer = ExportRendererFactory.Create(snapshot, TestShell.FontManager, new DecoderRegistry(new()),
+                       editor.Renderer.Value.OutputScale))
+            using (var progress = new Subject<MediaTime>())
+            using (var provider = new FrameProviderImpl(snapshot, new Rational(24), renderer, progress))
+            using (Beutl.Media.Bitmap? exported = await provider.ReadNextFrame())
+            {
+                Assert.That(exported, Is.Not.Null);
+                Assert.That(AlphaOf(exported!), Is.EqualTo(preview), "preview and the saved project's export frame");
+            }
+            editor.Player.IsMoveMode.Value = true;
+            await HeadlessTestHelpers.WaitUntilAsync(() => editor.Player.ShownEditingStage.Value is not null && placementHint.IsVisible);
+
+            clock.Seek(MediaTime.FromSeconds(2));
+            await Render();
+            editor.Player.ShuttleBackward();
+            await HeadlessTestHelpers.WaitUntilAsync(() => editor.Player.IsPlaying.Value && editor.Player.ShownEditingStage.Value is null,
+                message: "Shuttle should display the full scene during playback.");
+            await HeadlessTestHelpers.WaitUntilAsync(() => !editor.Player.IsPlaybackActive
+                && editor.Player.ShownEditingStage.Value is not null && placementHint.IsVisible,
+                message: "Natural shuttle completion should restore the Puppet stage.");
+            using (var displayed = await ReadPreviewFrame())
+                Assert.That(AlphaAtFrame(displayed.Value, firstPinFrame), Is.GreaterThan(200));
+            clock.Seek(MediaTime.Zero);
+            await Render();
+
+            editor.HistoryManager.Undo();
+            Assert.That(animation.KeyFrames, Has.Count.EqualTo(2));
+            editor.HistoryManager.Redo();
+            Assert.That(animation.KeyFrames, Has.Count.EqualTo(3));
+
+            Control secondRow = Rows()[1];
+            Control grip = Rows()[0].ReorderHandle!;
+            AvaPoint gripPoint = grip.TranslatePoint(new AvaPoint(grip.Bounds.Width / 2, grip.Bounds.Height / 2), window)!.Value;
+            AvaPoint bottomOfRow = secondRow.TranslatePoint(new AvaPoint(0, secondRow.Bounds.Height - 2), window)!.Value;
+            var dropPoint = new AvaPoint(gripPoint.X, bottomOfRow.Y);
+            window.MouseDown(gripPoint, MouseButton.Left);
+            window.MouseMove(dropPoint, RawInputModifiers.LeftMouseButton);
+            window.MouseUp(dropPoint, MouseButton.Left);
+            Assert.That(effect.Pins[0], Is.SameAs(moving));
+            await WaitForSelectedRow(2, 1);
+            Assert.That(Rows().Select(row => GripNumber(row).Text), Is.EqualTo(new[] { "1", "2" }));
+            editor.HistoryManager.Undo();
+            Assert.That(effect.Pins[0], Is.SameAs(fixedPin));
+            await WaitForSelectedRow(2, 0);
+
+            remove.BringIntoView();
+            HeadlessTestHelpers.Render(2);
+            int beforeRemove = editor.HistoryManager.UndoCount;
+            HeadlessTestHelpers.Click(remove);
+            await WaitForSelectedRow(1, 0);
+            Assert.That(effect.Pins.Single(), Is.SameAs(moving));
+            Assert.That(editor.Player.SelectedPuppetPin.Value, Is.SameAs(moving));
+            Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(beforeRemove + 1));
+            HeadlessTestHelpers.Click(remove);
+            Assert.That(effect.Pins, Is.Empty);
+            Assert.That(editor.Player.SelectedPuppetPin.Value, Is.Null);
+            Assert.That(remove.IsEnabled, Is.False);
+            editor.HistoryManager.Undo();
+            editor.HistoryManager.Undo();
+            Assert.That(effect.Pins.Select(pin => pin.Id.Value), Is.EqualTo(new[] { fixedPin.Id.Value, moving.Id.Value }));
+
+            await StartAdding(add);
+            ClickLocal(effect.GetEditingHandles(new(MediaTime.Zero))[0].Position);
+            await HeadlessTestHelpers.WaitUntilAsync(() => PlacementEnded(add));
+
+            await StartAdding(add);
+            AvaPoint rightClick = ToWindow(new Point(170, 92));
+            window.MouseDown(rightClick, MouseButton.Right);
+            window.MouseUp(rightClick, MouseButton.Right);
+            await HeadlessTestHelpers.WaitUntilAsync(() => PlacementEnded(add));
+
+            await StartAdding(add);
+            editor.Player.IsMoveMode.Value = false;
+            await HeadlessTestHelpers.WaitUntilAsync(() => PlacementEnded(add),
+                message: "Leaving the move tool should end pin placement.");
+            Assert.That(editor.Player.PointPick.Value, Is.Null);
+
+            editor.GetRequiredService<IEditorClock>().Seek(MediaTime.FromSeconds(5));
+            await Render();
+            add.BringIntoView();
+            HeadlessTestHelpers.Render(2);
+            HeadlessTestHelpers.Click(add);
+            await HeadlessTestHelpers.WaitUntilAsync(() => PlacementEnded(add));
+            Assert.That(effect.Pins, Has.Count.EqualTo(2));
+
+            Vector2Editor<float>[] Rows() => listControl.GetVisualDescendants().OfType<Vector2Editor<float>>().ToArray();
+
+            static TextBlock GripNumber(Vector2Editor<float> row) => (TextBlock)((Border)row.ReorderHandle!).Child!;
+
+            static Button NavigationButton(Vector2Editor<float> row, string name) => row.GetVisualDescendants()
+                .OfType<Button>().Single(button => button.Name == name);
+
+            bool RowIsSelected(int index) => Rows().ElementAtOrDefault(index)?.Classes.Contains("selected") == true;
+
+            async Task WaitForSelectedRow(int count, int index)
+            {
+                await HeadlessTestHelpers.WaitUntilAsync(() =>
+                {
+                    HeadlessTestHelpers.Render(2);
+                    var rows = Rows();
+                    return effect.Pins.Count == count && rows.Length == count && rows[index].Classes.Contains("selected");
+                }, message: $"Expected {count} pin rows with row {index + 1} selected.");
+            }
+
+            bool PlacementEnded(Button button) => AutomationProperties.GetName(button) == GraphicsStrings.Puppet_AddPin
+                && editor.Player.PuppetPlacementEffect.Value is null
+                && (editor.Player.ShownEditingStage.Value is not null
+                    ? placementMessage.Text == GraphicsStrings.Puppet_EditingPreviewHint
+                    : !placementHint.IsVisible);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        async Task StartAdding(Button add)
+        {
+            add.BringIntoView();
+            HeadlessTestHelpers.Render(2);
+            HeadlessTestHelpers.Click(add, move: true);
+            await WaitForPlacement();
+        }
+
+        async Task WaitForPlacement()
+        {
+            await HeadlessTestHelpers.WaitUntilAsync(() => editor.Player.PointPick.Value is not null,
+                message: "Puppet did not open the preview point picker.");
+            await Render();
+            Assert.That(player.transformHandlesOverlay.Drawable, Is.SameAs(shape),
+                $"The selected Puppet's drawable could not be resolved. Preview viewport present: {player.ViewportTransform is not null}.");
+        }
+
+        async Task VerifySeparatedEditors(Vector2Editor<float> row, PuppetPin pin)
+        {
+            var menu = (PropertyEditorMenu)row.MenuContent!;
+            var button = menu.GetVisualDescendants().OfType<Button>().Single();
+            var actions = (FAMenuFlyout)button.ContextFlyout!;
+            actions.ShowAt(button);
+            HeadlessTestHelpers.Render(3);
+            var separate = actions.Items.OfType<FAMenuFlyoutItem>().Single(item => item.Name == "separateComponentsItem");
+            Assert.That(separate.IsEffectivelyEnabled, Is.True);
+            separate.RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+            actions.Hide();
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+            {
+                HeadlessTestHelpers.Render(2);
+                return CoordinateEditors().Length == 2;
+            }, message: "The separated X and Y editors should open from the pin row menu.");
+
+            var coordinates = CoordinateEditors();
+            Assert.Multiple(() =>
+            {
+                Assert.That(pin.Position.GetPropertyAnimation(), Is.InstanceOf<IComponentAnimation<Point>>());
+                Assert.That(row.IsEffectivelyVisible, Is.True);
+                Assert.That(coordinates.Select(field => field.Header), Is.EqualTo(new[] { "X", "Y" }));
+                Assert.That(coordinates.Select(field => field.MenuContent), Is.All.InstanceOf<PropertyEditorMenu>());
+            });
+            Capture("puppet-separated-coordinates.png", TopLevel.GetTopLevel(coordinates[0]));
+
+            var xInput = coordinates[0].GetVisualDescendants().OfType<TextBox>().Single();
+            var yInput = coordinates[1].GetVisualDescendants().OfType<TextBox>().Single();
+            var time = new EvaluationContext(MediaTime.Zero);
+            Point original = pin.Position.Evaluate(time);
+            xInput.Focus();
+            xInput.SelectAll();
+            TopLevel.GetTopLevel(xInput)!.KeyTextInput(0.5f.ToString(CultureInfo.CurrentCulture));
+            yInput.Focus();
+            HeadlessTestHelpers.Render();
+            Assert.That(pin.Position.Evaluate(time), Is.EqualTo(new Point(0.5f, original.Y)));
+            editor.HistoryManager.Undo();
+            Assert.That(pin.Position.Evaluate(time), Is.EqualTo(original));
+
+            editor.HistoryManager.Undo();
+            await HeadlessTestHelpers.WaitUntilAsync(() => CoordinateEditors().Length == 0);
+            Assert.That(pin.Position.GetKeyFrameAnimation(), Is.Not.Null);
+
+            NumberEditor<float>[] CoordinateEditors() => window.OpenedPopups
+                .SelectMany(popup => popup.Child?.GetVisualDescendants().OfType<NumberEditor<float>>() ?? [])
+                .Where(field => field.IsEffectivelyVisible)
+                .ToArray();
+        }
+
+        void Capture(string fileName, TopLevel? host = null)
+        {
+            if (Environment.GetEnvironmentVariable("BEUTL_PUPPET_CAPTURE") is not { Length: > 0 } capture) return;
+
+            Directory.CreateDirectory(capture);
+            using WriteableBitmap frame = (host ?? window).CaptureRenderedFrame()!;
+            frame.Save(Path.Combine(capture, fileName), PngBitmapEncoderOptions.Default);
+        }
+
+        async Task Render()
+        {
+            var rendered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using IDisposable subscription = editor.Player.AfterRendered.Take(1).Subscribe(_ => rendered.TrySetResult());
+            editor.Player.QueuePreviewRender();
+            await rendered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            HeadlessTestHelpers.Render(3);
+        }
+
+        void ClickLocal(Point point) => ClickAt(ToWindow(point));
+
+        void ClickAt(AvaPoint position)
+        {
+            window.MouseDown(position, MouseButton.Left);
+            window.MouseUp(position, MouseButton.Left);
+        }
+
+        async Task<Ref<Beutl.Media.Bitmap>> ReadPreviewFrame()
+        {
+            var view = (Beutl.Controls.BitmapView)player.image;
+            Ref<Beutl.Media.Bitmap>? frame = null;
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+            {
+                var displayed = view.Source;
+                return ReferenceEquals(displayed, editor.Player.EditorPreviewImage.Value)
+                    && (frame = displayed?.TryClone()) is not null;
+            }, message: "The current preview frame should be displayed before sampling.");
+            return frame!;
+        }
+
+        byte AlphaAtFrame(Beutl.Media.Bitmap frame, AvaPoint point)
+        {
+            using Beutl.Media.Bitmap alpha = frame.Convert(BitmapColorType.Alpha8);
+            int x = (int)(point.X * frame.Width / scene.FrameSize.Value.Width);
+            int y = (int)(point.Y * frame.Height / scene.FrameSize.Value.Height);
+            return alpha.GetPixelSpan()[y * alpha.RowBytes + x];
+        }
+
+        AvaPoint ToWindow(Point local)
+        {
+            Point frame = player.transformHandlesOverlay.UserMatrix.Transform(local);
+            AvaPoint point = player.transformHandlesOverlay.Viewport!.ToPreview(new AvaPoint(frame.X, frame.Y));
+            return player.image.TranslatePoint(point, window)!.Value;
+        }
+    }
+
+    private static byte[] AlphaOf(Beutl.Media.Bitmap frame)
+    {
+        using Beutl.Media.Bitmap alpha = frame.Convert(BitmapColorType.Alpha8);
+        return alpha.GetPixelSpan().ToArray();
+    }
+}

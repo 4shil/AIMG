@@ -977,3 +977,983 @@ public sealed class Scene3DTabTests
                 Assert.That(camera.Position.Value, Is.Not.EqualTo(before));
                 Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(undoBaseline + 1));
             });
+            menu.Hide();
+            HeadlessTestHelpers.Render(2);
+
+            HeadlessTestHelpers.Click(cubeText, button: MouseButton.Right);
+            HeadlessTestHelpers.Render(3);
+            showItem.RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+            HeadlessTestHelpers.Render(3);
+            Assert.That(editor.GetRequiredService<IEditorSelection>().SelectedObject.Value, Is.SameAs(cubeElement));
+            menu.Hide();
+            HeadlessTestHelpers.Render(2);
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    private static Window ShowEditor(EditViewModel editor, string name, ThemeVariant? theme = null, double width = 1280, double height = 900)
+    {
+        var window = new Window
+        {
+            Content = new EditView { DataContext = editor },
+            Width = width,
+            Height = height,
+            RequestedThemeVariant = theme ?? ThemeVariant.Light,
+        };
+        window.Show();
+        HeadlessTestHelpers.Render(5);
+        return window;
+    }
+
+    private static Element AddElement(
+        Scene scene,
+        int layer,
+        double start,
+        double duration,
+        params EngineObject[] objects)
+        => AddElement(scene, layer, start, duration, paired: true, objects);
+
+    private static Element AddElement(
+        Scene scene,
+        int layer,
+        double start,
+        double duration,
+        bool paired,
+        params EngineObject[] objects)
+    {
+        var element = new Element
+        {
+            Uri = new Uri(Path.Combine(Path.GetDirectoryName(scene.Uri!.LocalPath)!, $"{Guid.NewGuid():N}.belm")),
+            ZIndex = { Value = layer },
+            Start = { Value = MediaTime.FromSeconds(start) },
+            Length = { Value = MediaTime.FromSeconds(duration) }
+        };
+        foreach (EngineObject obj in objects)
+        {
+            if (paired && obj is IFlowOperator)
+                element.AddObject(obj);
+            else
+                element.Objects.Add(obj);
+        }
+
+        scene.Children.Add(element);
+        return element;
+    }
+
+    private static void RenameWithF2(Window window, Scene3DTabViewModel tab, Scene3DTabView view, Scene3DItemViewModel row, string name)
+    {
+        TextBlock nameText = RowControl<TextBlock>(view, row, "NameText");
+        nameText.BringIntoView();
+        HeadlessTestHelpers.Render(2);
+        HeadlessTestHelpers.Click(nameText);
+        TreeView tree = view.GetVisualDescendants().OfType<TreeView>().Single();
+        tree.Focus();
+        window.KeyPress(Key.F2, RawInputModifiers.None, PhysicalKey.F2, null);
+        window.KeyRelease(Key.F2, RawInputModifiers.None, PhysicalKey.F2, null);
+        HeadlessTestHelpers.Render(2);
+        FAPickerFlyoutPresenter presenter = window.OpenedPopups
+            .Where(popup => popup.IsOpen)
+            .Select(popup => popup.Child)
+            .OfType<FAPickerFlyoutPresenter>()
+            .Single();
+        TextBox textBox = presenter.GetVisualDescendants().OfType<TextBox>().Single();
+        textBox.Text = name;
+        textBox.Focus();
+        window.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, "\r");
+        window.KeyRelease(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, "\r");
+        HeadlessTestHelpers.Render(3);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference OpenScene3DTab(EditViewModel editor)
+    {
+        editor.DockHost.OpenToolTabFromExtension(Scene3DTabExtension.Instance, target: null);
+        return new WeakReference(editor.FindToolTab<Scene3DTabViewModel>()!);
+    }
+
+    private static async Task<bool> IsCollectedAsync(WeakReference reference)
+    {
+        for (int i = 0; reference.IsAlive && i < 10; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            await Task.Delay(50);
+            HeadlessTestHelpers.Settle();
+        }
+
+        return !reference.IsAlive;
+    }
+
+    private static T RowControl<T>(Control view, Scene3DItemViewModel row, string name) where T : Control
+        => view.GetVisualDescendants().OfType<T>().SingleOrDefault(item => item.Name == name && item.DataContext == row)
+           ?? throw new InvalidOperationException($"The row's {name} control was not realized.");
+    [AvaloniaTest]
+    public async Task ContextMenuShowsModelCamerasAndLightsOnlyForModelsAndCapturesTheOpenMenu()
+    {
+        string directory = Directory.CreateTempSubdirectory("scene3d-model-menu-").FullName;
+        try
+        {
+            (_, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("scene3d-tab-model-menu");
+            var scene3D = new Scene3D();
+            var noItemsModel = new Model3D
+            {
+                Name = { Value = "NoItems" },
+                Source = { Value = LoadSource(WriteSceneModelFile(directory, "none.gltf", [], 0)) },
+            };
+            var oneModel = new Model3D
+            {
+                Name = { Value = "OneCamera" },
+                Source = { Value = LoadSource(WriteSceneModelFile(directory, "one.gltf", [("MainCam", false)], 2)) },
+            };
+            var severalModel = new Model3D
+            {
+                Name = { Value = "Several" },
+                Source = { Value = LoadSource(WriteSceneModelFile(directory, "several.gltf",
+                    [("Wide", false), (null, false), (null, true)], 2)) },
+            };
+            var cube = new Cube3D { Name = { Value = "NotModel" } };
+            scene3D.Objects.Add(noItemsModel);
+            scene3D.Objects.Add(oneModel);
+            scene3D.Objects.Add(severalModel);
+            scene3D.Objects.Add(cube);
+            Element sceneElement = AddElement(scene, 0, 0, 10, new PortalObject { Count = { Value = 1 } }, scene3D);
+            sceneElement.Name.Value = "3D Scene";
+            editor.HistoryManager.Commit();
+            editor.HistoryManager.Clear();
+
+            Window window = ShowEditor(editor, "scene3d-tab");
+            try
+            {
+                editor.DockHost.OpenToolTabFromExtension(Scene3DTabExtension.Instance, target: null);
+                HeadlessTestHelpers.Render(3);
+                Scene3DTabViewModel tab = editor.FindToolTab<Scene3DTabViewModel>()!;
+                Scene3DTabView view = window.GetVisualDescendants().OfType<Scene3DTabView>().Single();
+                Scene3DItemViewModel root = tab.Roots.Single();
+                TreeView tree = view.GetVisualDescendants().OfType<TreeView>().Single();
+                var menu = (FAMenuFlyout)tree.ContextFlyout!;
+
+                Scene3DItemViewModel noItemsRow = root.Children.Single(item => ReferenceEquals(item.Object, noItemsModel));
+                OpenRowMenu(view, noItemsRow);
+                FAMenuFlyoutItem useCamera = MenuItem(menu);
+                FAMenuFlyoutSubItem cameraMenu = MenuCameraSubItem(menu);
+                FAMenuFlyoutItem addLights = MenuAddLightsItem(menu);
+                FAMenuFlyoutSeparator[] separators = [.. menu.Items.OfType<FAMenuFlyoutSeparator>()];
+                Assert.Multiple(() =>
+                {
+                    Assert.That(useCamera.IsVisible, Is.False);
+                    Assert.That(cameraMenu.IsVisible, Is.False);
+                    Assert.That(addLights.IsVisible, Is.False);
+                    Assert.That(separators, Has.Length.EqualTo(2));
+                    Assert.That(separators[0].IsVisible, Is.False);
+                    Assert.That(separators[1].IsVisible, Is.True);
+                });
+                menu.Hide();
+                HeadlessTestHelpers.Render(2);
+
+                Scene3DItemViewModel oneRow = root.Children.Single(item => ReferenceEquals(item.Object, oneModel));
+                OpenRowMenu(view, oneRow);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(useCamera.IsVisible, Is.True);
+                    Assert.That(useCamera.IsEnabled, Is.True);
+                    Assert.That(cameraMenu.IsVisible, Is.False);
+                    Assert.That(addLights.IsVisible, Is.True);
+                    Assert.That(addLights.IsEnabled, Is.True);
+                    Assert.That(separators[0].IsVisible, Is.True);
+                    Assert.That(useCamera.IconSource, Is.Not.Null);
+                    Assert.That(addLights.IconSource, Is.Not.Null);
+                });
+                TestContext.Out.WriteLine("Capture one camera: " +
+                    ThemeCaptureTests.Capture(window, "scene3d-model-menu-one-camera.png"));
+                menu.Hide();
+                HeadlessTestHelpers.Render(2);
+
+                Scene3DItemViewModel severalRow = root.Children.Single(item => ReferenceEquals(item.Object, severalModel));
+                OpenRowMenu(view, severalRow);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(useCamera.IsVisible, Is.False);
+                    Assert.That(cameraMenu.IsVisible, Is.True);
+                    Assert.That(cameraMenu.IsEnabled, Is.True);
+                    Assert.That(addLights.IsVisible, Is.True);
+                    Assert.That(cameraMenu.Items.OfType<FAMenuFlyoutItem>().Select(item => item.Text),
+                        Is.EqualTo(new[]
+                        {
+                            "Wide",
+                            TypeDisplayHelpers.GetLocalizedName(typeof(PerspectiveCamera)),
+                            TypeDisplayHelpers.GetLocalizedName(typeof(OrthographicCamera)),
+                        }));
+                });
+                TopLevel top = TopLevel.GetTopLevel(cameraMenu)!;
+                top.MouseMove(HeadlessTestHelpers.Center(cameraMenu, top));
+                await HeadlessTestHelpers.WaitUntilAsync(
+                    () => TopLevel.GetTopLevel(cameraMenu.Items.OfType<FAMenuFlyoutItem>().First()) is not null,
+                    message: "The submenu did not open.");
+                HeadlessTestHelpers.Render(3);
+                TestContext.Out.WriteLine("Capture several cameras submenu: " +
+                    ThemeCaptureTests.Capture(window, "scene3d-model-menu-cameras-submenu.png"));
+                menu.Hide();
+                HeadlessTestHelpers.Render(2);
+
+                Scene3DItemViewModel cubeRow = root.Children.Single(item => ReferenceEquals(item.Object, cube));
+                OpenRowMenu(view, cubeRow);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(useCamera.IsVisible, Is.False);
+                    Assert.That(cameraMenu.IsVisible, Is.False);
+                    Assert.That(addLights.IsVisible, Is.False);
+                    Assert.That(separators[0].IsVisible, Is.False);
+                });
+                menu.Hide();
+                HeadlessTestHelpers.Render(2);
+            }
+            finally
+            {
+                window.Close();
+                HeadlessTestHelpers.Settle();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task ModelCameraAndLightMenuEntriesFollowTheSceneElementLockAndCameraExpression()
+    {
+        string directory = Directory.CreateTempSubdirectory("scene3d-model-menu-state-").FullName;
+        try
+        {
+            (_, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("scene3d-tab-model-menu-state");
+            var scene3D = new Scene3D();
+            var model = new Model3D
+            {
+                Name = { Value = "Model" },
+                Source = { Value = LoadSource(WriteSceneModelFile(directory, "model.gltf", [("Cam", false)], 1)) },
+            };
+            scene3D.Objects.Add(model);
+            Element sceneElement = AddElement(scene, 0, 0, 10, new PortalObject { Count = { Value = 1 } }, scene3D);
+            sceneElement.Name.Value = "3D Scene";
+            editor.HistoryManager.Commit();
+            editor.HistoryManager.Clear();
+
+            Window window = ShowEditor(editor, "scene3d-tab");
+            try
+            {
+                editor.DockHost.OpenToolTabFromExtension(Scene3DTabExtension.Instance, target: null);
+                HeadlessTestHelpers.Render(3);
+                Scene3DTabViewModel tab = editor.FindToolTab<Scene3DTabViewModel>()!;
+                Scene3DTabView view = window.GetVisualDescendants().OfType<Scene3DTabView>().Single();
+                Scene3DItemViewModel root = tab.Roots.Single();
+                Scene3DItemViewModel row = root.Children.Single(item => ReferenceEquals(item.Object, model));
+                TreeView tree = view.GetVisualDescendants().OfType<TreeView>().Single();
+                var menu = (FAMenuFlyout)tree.ContextFlyout!;
+                FAMenuFlyoutItem useCamera = MenuItem(menu);
+                FAMenuFlyoutItem addLights = MenuAddLightsItem(menu);
+
+                editor.GetRequiredService<IElementAttributeService>().SetLocked(sceneElement, true);
+                HeadlessTestHelpers.Render(2);
+                int undoBaseline = editor.HistoryManager.UndoCount;
+                Camera3D cameraBefore = scene3D.Camera.Value!;
+                Guid cameraId = cameraBefore.Id.Value;
+                Light3D[] lightsBefore = [.. scene3D.Lights];
+                OpenRowMenu(view, row);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(useCamera.IsVisible, Is.True);
+                    Assert.That(useCamera.IsEnabled, Is.False);
+                    Assert.That(addLights.IsVisible, Is.True);
+                    Assert.That(addLights.IsEnabled, Is.False);
+                    Assert.That(tab.CanUseModelCamera(row), Is.False);
+                    Assert.That(tab.CanAddModelLights(row), Is.False);
+                });
+                tab.UseModelCamera(row, 0);
+                tab.AddModelLights(row);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(scene3D.Camera.Value, Is.SameAs(cameraBefore));
+                    Assert.That(scene3D.Camera.Value!.Id.Value, Is.EqualTo(cameraId));
+                    Assert.That(scene3D.Lights, Is.EqualTo(lightsBefore));
+                    Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(undoBaseline));
+                });
+                menu.Hide();
+                HeadlessTestHelpers.Render(2);
+
+                editor.GetRequiredService<IElementAttributeService>().SetLocked(sceneElement, false);
+                scene3D.Camera.Expression = new ConstantExpression<Camera3D?>(cameraBefore);
+                HeadlessTestHelpers.Render(2);
+                int expressionBaseline = editor.HistoryManager.UndoCount;
+                OpenRowMenu(view, row);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(useCamera.IsVisible, Is.True);
+                    Assert.That(useCamera.IsEnabled, Is.False);
+                    Assert.That(addLights.IsEnabled, Is.True);
+                    Assert.That(tab.CanUseModelCamera(row), Is.False);
+                    Assert.That(tab.CanAddModelLights(row), Is.True);
+                });
+                tab.UseModelCamera(row, 0);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(scene3D.Camera.Value, Is.SameAs(cameraBefore));
+                    Assert.That(scene3D.Camera.HasExpression, Is.True);
+                    Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(expressionBaseline));
+                });
+                menu.Hide();
+                HeadlessTestHelpers.Render(2);
+            }
+            finally
+            {
+                window.Close();
+                HeadlessTestHelpers.Settle();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task UsingModelCameraAndAddingLightsUndoesAndRedoesAsOneStepEach()
+    {
+        string directory = Directory.CreateTempSubdirectory("scene3d-model-menu-actions-").FullName;
+        try
+        {
+            (_, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("scene3d-tab-model-menu-actions");
+            var scene3D = new Scene3D();
+            var existingLight = new DirectionalLight3D { Name = { Value = "Existing Light" } };
+            scene3D.Lights.Add(existingLight);
+            var model = new Model3D
+            {
+                Name = { Value = "Model" },
+                Source = { Value = LoadSource(WriteSceneModelFile(directory, "model.gltf",
+                    [("Wide", false), (null, false), (null, true)], 2)) },
+            };
+            scene3D.Objects.Add(model);
+            Element sceneElement = AddElement(scene, 0, 0, 10, new PortalObject { Count = { Value = 1 } }, scene3D);
+            sceneElement.Name.Value = "3D Scene";
+            editor.HistoryManager.Commit();
+            editor.HistoryManager.Clear();
+
+            Window window = ShowEditor(editor, "scene3d-tab");
+            try
+            {
+                editor.DockHost.OpenToolTabFromExtension(Scene3DTabExtension.Instance, target: null);
+                HeadlessTestHelpers.Render(3);
+                Scene3DTabViewModel tab = editor.FindToolTab<Scene3DTabViewModel>()!;
+                Scene3DTabView view = window.GetVisualDescendants().OfType<Scene3DTabView>().Single();
+                Scene3DItemViewModel root = tab.Roots.Single();
+                Scene3DItemViewModel row = root.Children.Single(item => ReferenceEquals(item.Object, model));
+                TreeView tree = view.GetVisualDescendants().OfType<TreeView>().Single();
+                var menu = (FAMenuFlyout)tree.ContextFlyout!;
+                FAMenuFlyoutSubItem cameraMenu = MenuCameraSubItem(menu);
+                FAMenuFlyoutItem addLights = MenuAddLightsItem(menu);
+
+                Camera3D originalCamera = scene3D.Camera.Value!;
+                Guid originalCameraId = originalCamera.Id.Value;
+                int cameraBaseline = editor.HistoryManager.UndoCount;
+                OpenRowMenu(view, row);
+                var cameraItems = cameraMenu.Items.OfType<FAMenuFlyoutItem>().ToArray();
+                Assert.That(cameraItems, Has.Length.EqualTo(3));
+                cameraItems[0].RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+                HeadlessTestHelpers.Render(3);
+                Camera3D newCamera = scene3D.Camera.Value!;
+                Guid newCameraId = newCamera.Id.Value;
+                Assert.Multiple(() =>
+                {
+                    Assert.That(newCamera, Is.Not.SameAs(originalCamera));
+                    Assert.That(newCamera.Id.Value, Is.Not.EqualTo(originalCameraId));
+                    Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(cameraBaseline + 1));
+                    Assert.That(tab.SelectedItem, Is.SameAs(row));
+                });
+                menu.Hide();
+                HeadlessTestHelpers.Render(2);
+
+                editor.HistoryManager.Undo();
+                HeadlessTestHelpers.Render(3);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(scene3D.Camera.Value, Is.SameAs(originalCamera));
+                    Assert.That(scene3D.Camera.Value!.Id.Value, Is.EqualTo(originalCameraId));
+                    Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(cameraBaseline));
+                });
+                editor.HistoryManager.Redo();
+                HeadlessTestHelpers.Render(3);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(scene3D.Camera.Value, Is.SameAs(newCamera));
+                    Assert.That(scene3D.Camera.Value!.Id.Value, Is.EqualTo(newCameraId));
+                    Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(cameraBaseline + 1));
+                });
+
+                Light3D[] originalLights = [.. scene3D.Lights];
+                Guid[] originalLightIds = [.. originalLights.Select(light => light.Id.Value)];
+                int lightsBaseline = editor.HistoryManager.UndoCount;
+                OpenRowMenu(view, row);
+                addLights.RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+                HeadlessTestHelpers.Render(3);
+                Light3D[] addedLights = [.. scene3D.Lights.Skip(originalLights.Length)];
+                Guid[] addedLightIds = [.. addedLights.Select(light => light.Id.Value)];
+                Assert.Multiple(() =>
+                {
+                    Assert.That(originalLights, Has.Length.EqualTo(1));
+                    Assert.That(addedLights, Has.Length.EqualTo(2));
+                    Assert.That(addedLights.Select(light => light.Id.Value).Distinct().Count(), Is.EqualTo(2));
+                    Assert.That(scene3D.Lights[0], Is.SameAs(originalLights[0]));
+                    Assert.That(scene3D.Lights[0].Id.Value, Is.EqualTo(originalLightIds[0]));
+                    Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(lightsBaseline + 1));
+                    Assert.That(tab.SelectedItem, Is.SameAs(row));
+                });
+                menu.Hide();
+                HeadlessTestHelpers.Render(2);
+
+                editor.HistoryManager.Undo();
+                HeadlessTestHelpers.Render(3);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(scene3D.Lights, Has.Count.EqualTo(originalLights.Length));
+                    Assert.That(scene3D.Lights[0], Is.SameAs(originalLights[0]));
+                    Assert.That(scene3D.Lights[0].Id.Value, Is.EqualTo(originalLightIds[0]));
+                    Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(lightsBaseline));
+                });
+                editor.HistoryManager.Redo();
+                HeadlessTestHelpers.Render(3);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(scene3D.Lights, Has.Count.EqualTo(originalLights.Length + 2));
+                    Assert.That(scene3D.Lights[0], Is.SameAs(originalLights[0]));
+                    for (int i = 0; i < addedLights.Length; i++)
+                    {
+                        Assert.That(scene3D.Lights[originalLights.Length + i], Is.SameAs(addedLights[i]));
+                        Assert.That(scene3D.Lights[originalLights.Length + i].Id.Value, Is.EqualTo(addedLightIds[i]));
+                    }
+                    Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(lightsBaseline + 1));
+                });
+            }
+            finally
+            {
+                window.Close();
+                HeadlessTestHelpers.Settle();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task ContextMenuShowsModelAnimationsOnlyForModelsAndCapturesTheAnimationSubmenu()
+    {
+        string directory = Directory.CreateTempSubdirectory("scene3d-model-animation-menu-").FullName;
+        try
+        {
+            (_, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("scene3d-tab-model-animation-menu");
+            var scene3D = new Scene3D();
+            var noAnimationModel = new Model3D
+            {
+                Name = { Value = "NoAnimation" },
+                Source = { Value = LoadSource(WriteSceneModelFile(directory, "none.gltf", [], 0)) },
+            };
+            var oneAnimationModel = new Model3D
+            {
+                Name = { Value = "OneAnimation" },
+                Source = { Value = LoadSource(WriteSceneModelFile(directory, "one.gltf", [], 0,
+                [
+                    new SceneModelAnimation("Move",
+                    [
+                        new SceneModelChannel(0, "translation", [0f, 1f], [0, 0, 0, 1, 0, 0]),
+                    ]),
+                ])) },
+            };
+            var severalAnimationModel = new Model3D
+            {
+                Name = { Value = "SeveralAnimations" },
+                Source = { Value = LoadSource(WriteSceneModelFile(directory, "several.gltf", [], 0,
+                [
+                    new SceneModelAnimation("First",
+                    [
+                        new SceneModelChannel(0, "translation", [0f, 1f], [0, 0, 0, 1, 0, 0]),
+                    ]),
+                    new SceneModelAnimation("Second",
+                    [
+                        new SceneModelChannel(0, "rotation", [0f, 1f],
+                        [0, 0, 0, 1, 0, 0, MathF.Sqrt(0.5f), MathF.Sqrt(0.5f)]),
+                    ]),
+                    new SceneModelAnimation(null,
+                    [
+                        new SceneModelChannel(0, "scale", [0f, 1f], [1, 1, 1, 2, 2, 2]),
+                    ]),
+                ])) },
+            };
+            var cube = new Cube3D { Name = { Value = "NotModel" } };
+            scene3D.Objects.Add(noAnimationModel);
+            scene3D.Objects.Add(oneAnimationModel);
+            scene3D.Objects.Add(severalAnimationModel);
+            scene3D.Objects.Add(cube);
+            Element sceneElement = AddElement(scene, 0, 0, 10, new PortalObject { Count = { Value = 1 } }, scene3D);
+            sceneElement.Name.Value = "3D Scene";
+            editor.HistoryManager.Commit();
+            editor.HistoryManager.Clear();
+
+            Window window = ShowEditor(editor, "scene3d-tab");
+            try
+            {
+                editor.DockHost.OpenToolTabFromExtension(Scene3DTabExtension.Instance, target: null);
+                HeadlessTestHelpers.Render(3);
+                Scene3DTabViewModel tab = editor.FindToolTab<Scene3DTabViewModel>()!;
+                Scene3DTabView view = window.GetVisualDescendants().OfType<Scene3DTabView>().Single();
+                Scene3DItemViewModel root = tab.Roots.Single();
+                TreeView tree = view.GetVisualDescendants().OfType<TreeView>().Single();
+                var menu = (FAMenuFlyout)tree.ContextFlyout!;
+                FAMenuFlyoutItem applyAnimation = MenuAnimationItem(menu);
+                FAMenuFlyoutSubItem animationMenu = MenuAnimationSubItem(menu);
+                FAMenuFlyoutSeparator[] separators = [.. menu.Items.OfType<FAMenuFlyoutSeparator>()];
+
+                Scene3DItemViewModel noAnimationRow = root.Children.Single(item => ReferenceEquals(item.Object, noAnimationModel));
+                OpenRowMenu(view, noAnimationRow);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(applyAnimation.IsVisible, Is.False);
+                    Assert.That(animationMenu.IsVisible, Is.False);
+                    Assert.That(separators[0].IsVisible, Is.False);
+                });
+                menu.Hide();
+                HeadlessTestHelpers.Render(2);
+
+                Scene3DItemViewModel oneAnimationRow = root.Children.Single(item => ReferenceEquals(item.Object, oneAnimationModel));
+                OpenRowMenu(view, oneAnimationRow);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(applyAnimation.IsVisible, Is.True);
+                    Assert.That(applyAnimation.IsEnabled, Is.True);
+                    Assert.That(animationMenu.IsVisible, Is.False);
+                    Assert.That(separators[0].IsVisible, Is.True);
+                    Assert.That(applyAnimation.IconSource, Is.Not.Null);
+                });
+                TestContext.Out.WriteLine("Capture one animation: " +
+                    ThemeCaptureTests.Capture(window, "scene3d-model-menu-one-animation.png"));
+                menu.Hide();
+                HeadlessTestHelpers.Render(2);
+
+                Scene3DItemViewModel severalAnimationRow = root.Children.Single(item => ReferenceEquals(item.Object, severalAnimationModel));
+                OpenRowMenu(view, severalAnimationRow);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(applyAnimation.IsVisible, Is.False);
+                    Assert.That(animationMenu.IsVisible, Is.True);
+                    Assert.That(animationMenu.IsEnabled, Is.True);
+                    Assert.That(animationMenu.IconSource, Is.Not.Null);
+                    Assert.That(animationMenu.Items.OfType<FAMenuFlyoutItem>().Select(item => item.Text),
+                        Is.EqualTo(new[]
+                        {
+                            "First",
+                            "Second",
+                            $"{Strings.Animation} 3",
+                        }));
+                });
+                TopLevel top = TopLevel.GetTopLevel(animationMenu)!;
+                top.MouseMove(HeadlessTestHelpers.Center(animationMenu, top));
+                await HeadlessTestHelpers.WaitUntilAsync(
+                    () => TopLevel.GetTopLevel(animationMenu.Items.OfType<FAMenuFlyoutItem>().First()) is not null,
+                    message: "The animation submenu did not open.");
+                HeadlessTestHelpers.Render(3);
+                TestContext.Out.WriteLine("Capture several animations submenu: " +
+                    ThemeCaptureTests.Capture(window, "scene3d-model-menu-animations-submenu.png"));
+                menu.Hide();
+                HeadlessTestHelpers.Render(2);
+
+                Scene3DItemViewModel cubeRow = root.Children.Single(item => ReferenceEquals(item.Object, cube));
+                OpenRowMenu(view, cubeRow);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(applyAnimation.IsVisible, Is.False);
+                    Assert.That(animationMenu.IsVisible, Is.False);
+                    Assert.That(separators[0].IsVisible, Is.False);
+                });
+                menu.Hide();
+                HeadlessTestHelpers.Render(2);
+            }
+            finally
+            {
+                window.Close();
+                HeadlessTestHelpers.Settle();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task ApplyingModelAnimationFromMenuFollowsLockAndUndoesRedoesAsOneStep()
+    {
+        string directory = Directory.CreateTempSubdirectory("scene3d-model-animation-apply-").FullName;
+        try
+        {
+            (_, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("scene3d-tab-model-animation-apply");
+            var scene3D = new Scene3D();
+            var model = new Model3D
+            {
+                Name = { Value = "Model" },
+                Source = { Value = LoadSource(WriteSceneModelFile(directory, "model.gltf", [], 0,
+                [
+                    new SceneModelAnimation("Move",
+                    [
+                        new SceneModelChannel(0, "translation", [0f, 1f], [0, 0, 0, 1, 0, 0]),
+                        new SceneModelChannel(0, "rotation", [0f, 1f],
+                        [0, 0, 0, 1, 0, 0, MathF.Sqrt(0.5f), MathF.Sqrt(0.5f)]),
+                        new SceneModelChannel(1, "translation", [0f, 1f], [0, 0, 0, 1, 0, 0]),
+                        new SceneModelChannel(1, "rotation", [0f, 1f],
+                        [0, 0, 0, 1, 0, 0, MathF.Sqrt(0.5f), MathF.Sqrt(0.5f)]),
+                    ]),
+                ], extraMeshNodes: 1)) },
+            };
+            scene3D.Objects.Add(model);
+            Element sceneElement = AddElement(scene, 0, 0, 10, new PortalObject { Count = { Value = 1 } }, scene3D);
+            sceneElement.Name.Value = "3D Scene";
+            editor.HistoryManager.Commit();
+            editor.HistoryManager.Clear();
+
+            Window window = ShowEditor(editor, "scene3d-tab");
+            try
+            {
+                editor.DockHost.OpenToolTabFromExtension(Scene3DTabExtension.Instance, target: null);
+                HeadlessTestHelpers.Render(3);
+                Scene3DTabViewModel tab = editor.FindToolTab<Scene3DTabViewModel>()!;
+                Scene3DTabView view = window.GetVisualDescendants().OfType<Scene3DTabView>().Single();
+                Scene3DItemViewModel root = tab.Roots.Single();
+                Scene3DItemViewModel row = root.Children.Single(item => ReferenceEquals(item.Object, model));
+                TreeView tree = view.GetVisualDescendants().OfType<TreeView>().Single();
+                var menu = (FAMenuFlyout)tree.ContextFlyout!;
+                FAMenuFlyoutItem applyAnimation = MenuAnimationItem(menu);
+                MeshObject3D[] parts = [.. model.Children.OfType<MeshObject3D>()];
+                Assert.That(parts, Has.Length.EqualTo(2));
+                MeshObject3D part = parts[0];
+                MeshObject3D otherPart = parts[1];
+
+                editor.GetRequiredService<IElementAttributeService>().SetLocked(sceneElement, true);
+                HeadlessTestHelpers.Render(2);
+                int undoBaseline = editor.HistoryManager.UndoCount;
+                OpenRowMenu(view, row);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(applyAnimation.IsVisible, Is.True);
+                    Assert.That(applyAnimation.IsEnabled, Is.False);
+                    Assert.That(tab.CanApplyModelAnimation(row), Is.False);
+                });
+                tab.ApplyModelAnimation(row, 0);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(part.Position.GetKeyFrameAnimation(), Is.Null);
+                    Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(undoBaseline));
+                });
+                menu.Hide();
+                HeadlessTestHelpers.Render(2);
+
+                editor.GetRequiredService<IElementAttributeService>().SetLocked(sceneElement, false);
+                HeadlessTestHelpers.Render(2);
+                Assert.That(tab.CanApplyModelAnimation(row), Is.True);
+                int applyBaseline = editor.HistoryManager.UndoCount;
+                OpenRowMenu(view, row);
+                Assert.That(applyAnimation.IsEnabled, Is.True);
+                applyAnimation.RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+                HeadlessTestHelpers.Render(3);
+                KeyFrameAnimation<Vector3>? positionAnimation = part.Position.GetKeyFrameAnimation();
+                KeyFrameAnimation<Vector3>? rotationAnimation = part.Rotation.GetKeyFrameAnimation();
+                KeyFrameAnimation<Vector3>? otherPositionAnimation = otherPart.Position.GetKeyFrameAnimation();
+                KeyFrameAnimation<Vector3>? otherRotationAnimation = otherPart.Rotation.GetKeyFrameAnimation();
+                Assert.Multiple(() =>
+                {
+                    Assert.That(positionAnimation, Is.Not.Null);
+                    Assert.That(rotationAnimation, Is.Not.Null);
+                    Assert.That(otherPositionAnimation, Is.Not.Null);
+                    Assert.That(otherRotationAnimation, Is.Not.Null);
+                    Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(applyBaseline + 1));
+                    Assert.That(tab.SelectedItem, Is.SameAs(row));
+                });
+                menu.Hide();
+                HeadlessTestHelpers.Render(2);
+
+                editor.HistoryManager.Undo();
+                HeadlessTestHelpers.Render(3);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(part.Position.GetKeyFrameAnimation(), Is.Null);
+                    Assert.That(part.Rotation.GetKeyFrameAnimation(), Is.Null);
+                    Assert.That(otherPart.Position.GetKeyFrameAnimation(), Is.Null);
+                    Assert.That(otherPart.Rotation.GetKeyFrameAnimation(), Is.Null);
+                    Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(applyBaseline));
+                });
+                editor.HistoryManager.Redo();
+                HeadlessTestHelpers.Render(3);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(part.Position.GetKeyFrameAnimation(), Is.SameAs(positionAnimation));
+                    Assert.That(part.Rotation.GetKeyFrameAnimation(), Is.SameAs(rotationAnimation));
+                    Assert.That(otherPart.Position.GetKeyFrameAnimation(), Is.SameAs(otherPositionAnimation));
+                    Assert.That(otherPart.Rotation.GetKeyFrameAnimation(), Is.SameAs(otherRotationAnimation));
+                    Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(applyBaseline + 1));
+                });
+            }
+            finally
+            {
+                window.Close();
+                HeadlessTestHelpers.Settle();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static void OpenRowMenu(Scene3DTabView view, Scene3DItemViewModel row)
+    {
+        TextBlock name = RowControl<TextBlock>(view, row, "NameText");
+        name.BringIntoView();
+        HeadlessTestHelpers.Render(2);
+        HeadlessTestHelpers.Click(name, button: MouseButton.Right);
+        HeadlessTestHelpers.Render(3);
+    }
+
+    private static FAMenuFlyoutItem MenuItem(FAMenuFlyout menu)
+        => menu.Items.OfType<FAMenuFlyoutItem>()
+            .Single(item => item.Text == Strings.Scene3DTabUseCamera);
+
+    private static FAMenuFlyoutSubItem MenuCameraSubItem(FAMenuFlyout menu)
+        => menu.Items.OfType<FAMenuFlyoutSubItem>()
+            .Single(item => item.Text == Strings.Scene3DTabUseCamera);
+
+    private static FAMenuFlyoutItem MenuAddLightsItem(FAMenuFlyout menu)
+        => menu.Items.OfType<FAMenuFlyoutItem>()
+            .Single(item => item.Text == Strings.Scene3DTabAddLights);
+
+    private static FAMenuFlyoutItem MenuAnimationItem(FAMenuFlyout menu)
+        => menu.Items.OfType<FAMenuFlyoutItem>()
+            .Single(item => item.Text == Strings.Scene3DTabApplyAnimation);
+
+    private static FAMenuFlyoutSubItem MenuAnimationSubItem(FAMenuFlyout menu)
+        => menu.Items.OfType<FAMenuFlyoutSubItem>()
+            .Single(item => item.Text == Strings.Scene3DTabApplyAnimation);
+
+    private static ModelSource LoadSource(string path)
+    {
+        var source = new ModelSource();
+        source.ReadFrom(new Uri(path));
+        return source;
+    }
+
+    private static string WriteSceneModelFile(
+        string directory, string fileName,
+        (string? Name, bool Orthographic)[] cameras, int lightCount,
+        SceneModelAnimation[]? animations = null, int extraMeshNodes = 0)
+    {
+        var nodes = new List<JsonObject>
+        {
+            new() { ["name"] = "ModelMesh", ["mesh"] = 0 },
+        };
+        var cameraJson = new JsonArray();
+        for (int i = 0; i < cameras.Length; i++)
+        {
+            cameraJson.Add(cameras[i].Orthographic
+                ? new JsonObject
+                {
+                    ["type"] = "orthographic",
+                    ["orthographic"] = new JsonObject
+                    {
+                        ["xmag"] = 4,
+                        ["ymag"] = 2,
+                        ["znear"] = 0.1,
+                        ["zfar"] = 100,
+                    },
+                }
+                : new JsonObject
+                {
+                    ["type"] = "perspective",
+                    ["perspective"] = new JsonObject
+                    {
+                        ["yfov"] = 1.0471976,
+                        ["aspectRatio"] = 1.7777778,
+                        ["znear"] = 0.1,
+                        ["zfar"] = 100,
+                    },
+                });
+            var node = new JsonObject { ["camera"] = i };
+            if (cameras[i].Name != null) node["name"] = cameras[i].Name;
+            nodes.Add(node);
+        }
+
+        var lightJson = new JsonArray();
+        for (int i = 0; i < lightCount; i++)
+        {
+            lightJson.Add(new JsonObject
+            {
+                ["type"] = "point",
+                ["color"] = new JsonArray(1, 1, 1),
+                ["intensity"] = 1,
+            });
+            nodes.Add(new JsonObject
+            {
+                ["name"] = $"Light{i}",
+                ["extensions"] = new JsonObject
+                {
+                    ["KHR_lights_punctual"] = new JsonObject { ["light"] = i },
+                },
+            });
+        }
+        for (int i = 0; i < extraMeshNodes; i++)
+        {
+            nodes.Add(new JsonObject
+            {
+                ["name"] = $"ExtraMesh{i}",
+                ["mesh"] = 0,
+            });
+        }
+
+        var buffer = new List<byte>();
+        var bufferViews = new JsonArray();
+        var accessors = new JsonArray();
+
+        int AddAccessor(float[] values, int stride, bool addMinMax, string type)
+        {
+            while (buffer.Count % 4 != 0) buffer.Add(0);
+            int offset = buffer.Count;
+            byte[] bytes = values.SelectMany(BitConverter.GetBytes).ToArray();
+            buffer.AddRange(bytes);
+            bufferViews.Add(new JsonObject
+            {
+                ["buffer"] = 0,
+                ["byteOffset"] = offset,
+                ["byteLength"] = bytes.Length,
+                ["target"] = 34962,
+            });
+            var accessor = new JsonObject
+            {
+                ["bufferView"] = bufferViews.Count - 1,
+                ["componentType"] = 5126,
+                ["count"] = values.Length / stride,
+                ["type"] = type,
+            };
+            if (addMinMax)
+            {
+                if (stride == 1)
+                {
+                    accessor["min"] = new JsonArray(values.Min());
+                    accessor["max"] = new JsonArray(values.Max());
+                }
+                else
+                {
+                    accessor["min"] = new JsonArray(0, 0, 0);
+                    accessor["max"] = new JsonArray(1, 1, 0);
+                }
+            }
+
+            accessors.Add(accessor);
+            return accessors.Count - 1;
+        }
+
+        int positionAccessor = AddAccessor([0, 0, 0, 1, 0, 0, 0, 1, 0], 3, true, "VEC3");
+        var gltfAnimations = new JsonArray();
+        foreach (SceneModelAnimation animation in animations ?? [])
+        {
+            var channelsJson = new JsonArray();
+            var samplersJson = new JsonArray();
+            foreach (SceneModelChannel channel in animation.Channels)
+            {
+                int input = AddAccessor(channel.Times, 1, true, "SCALAR");
+                int output = channel.Path == "rotation"
+                    ? AddAccessor(channel.Values, 4, false, "VEC4")
+                    : AddAccessor(channel.Values, 3, false, "VEC3");
+                samplersJson.Add(new JsonObject
+                {
+                    ["input"] = input,
+                    ["output"] = output,
+                    ["interpolation"] = "LINEAR",
+                });
+                channelsJson.Add(new JsonObject
+                {
+                    ["sampler"] = samplersJson.Count - 1,
+                    ["target"] = new JsonObject
+                    {
+                        ["node"] = channel.Node,
+                        ["path"] = channel.Path,
+                    },
+                });
+            }
+
+            var animationJson = new JsonObject
+            {
+                ["channels"] = channelsJson,
+                ["samplers"] = samplersJson,
+            };
+            if (animation.Name != null) animationJson["name"] = animation.Name;
+            gltfAnimations.Add(animationJson);
+        }
+
+        var root = new JsonObject
+        {
+            ["asset"] = new JsonObject { ["version"] = "2.0" },
+            ["scene"] = 0,
+            ["scenes"] = new JsonArray(new JsonObject
+            {
+                ["nodes"] = new JsonArray([.. Enumerable.Range(0, nodes.Count).Select(i => (JsonNode)i)]),
+            }),
+            ["nodes"] = new JsonArray([.. nodes.Select(node => (JsonNode)node)]),
+            ["meshes"] = new JsonArray(new JsonObject
+            {
+                ["primitives"] = new JsonArray(new JsonObject
+                {
+                    ["attributes"] = new JsonObject { ["POSITION"] = positionAccessor },
+                    ["mode"] = 4,
+                }),
+            }),
+            ["buffers"] = new JsonArray(new JsonObject
+            {
+                ["uri"] = "data:application/octet-stream;base64," + Convert.ToBase64String(buffer.ToArray()),
+                ["byteLength"] = buffer.Count,
+            }),
+            ["bufferViews"] = bufferViews,
+            ["accessors"] = accessors,
+        };
+        if (cameras.Length > 0) root["cameras"] = cameraJson;
+        if (lightCount > 0)
+        {
+            root["extensionsUsed"] = new JsonArray("KHR_lights_punctual");
+            root["extensions"] = new JsonObject
+            {
+                ["KHR_lights_punctual"] = new JsonObject { ["lights"] = lightJson },
+            };
+        }
+        if (animations is { Length: > 0 })
+            root["animations"] = gltfAnimations;
+
+        string path = Path.Combine(directory, fileName);
+        File.WriteAllText(path, root.ToJsonString());
+        return path;
+    }
+
+    private sealed record SceneModelAnimation(string? Name, SceneModelChannel[] Channels);
+    private sealed record SceneModelChannel(int Node, string Path, float[] Times, float[] Values);
+
+    private sealed class ConstantExpression<T>(T value) : IExpression<T>
+    {
+        public string ExpressionString => "test constant";
+
+        public bool Validate(out string? error)
+        {
+            error = null;
+            return true;
+        }
+
+        public T Evaluate(ExpressionContext context) => value;
+    }
+
+}
