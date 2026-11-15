@@ -298,3 +298,303 @@ public sealed class AgentTabPhase2Tests
 
             window.KeyTextInput("open");
             await WaitForRows(1);
+            Press(window, PhysicalKey.Enter);
+            Assert.That(prompt.Text, Is.EqualTo("@Opening "));
+            Assert.That(model.SelectedThread, Is.Null);
+
+            window.KeyTextInput("@title");
+            await WaitForRows(2);
+            Press(window, PhysicalKey.ArrowDown);
+            Assert.That(((AgentComposerSuggestionRow)list.SelectedItem!).Candidate!.Mention.TargetId,
+                Is.EqualTo(secondTitle.Id.Value.ToString("D")));
+            Press(window, PhysicalKey.Tab);
+            Assert.That(prompt.Text, Is.EqualTo("@Opening @Title-overlay "));
+
+            window.KeyTextInput("@title");
+            await WaitForRows(2);
+            Press(window, PhysicalKey.Enter, CommandModifier);
+            Assert.That(prompt.Text, Is.EqualTo("@Opening @Title-overlay @Title-overlay-2 "));
+            Assert.That(model.SelectedThread, Is.Null);
+
+            window.KeyTextInput("@assets/har");
+            await WaitForRows(1);
+            var fileItem = list.GetVisualDescendants().OfType<ListBoxItem>()
+                .Single(item => item.IsEffectivelyVisible && item.DataContext is AgentComposerSuggestionRow { Title: "@harbor.png" });
+            HeadlessTestHelpers.Click(fileItem, move: true, ticks: 4);
+            const string acceptedPrompt = "@Opening @Title-overlay @Title-overlay-2 @harbor.png ";
+            Assert.That(prompt.Text, Is.EqualTo(acceptedPrompt));
+            window.KeyTextInput("@clo");
+            await WaitForRows(1);
+            Press(window, PhysicalKey.Escape);
+            Assert.That(popup.IsOpen, Is.False);
+            Assert.That(prompt.Text, Is.EqualTo(acceptedPrompt + "@clo"));
+
+            SetPrompt(prompt, acceptedPrompt);
+            model.IncludeSceneContext = false;
+            var otherThread = await runtime.CreateThreadAsync(projectPath, workspace.GetProviders().Single(provider => provider.Id == "codex"),
+                "Other conversation");
+            await model.SelectThreadAsync(otherThread);
+            await model.NewThreadAsync();
+            Assert.That(model.Prompt, Is.EqualTo(acceptedPrompt));
+            composer.FocusPrompt();
+            AgentContextSnapshot? sent = null;
+            bridge.Script = (request, _) =>
+            {
+                sent = request.Context;
+                return Task.CompletedTask;
+            };
+            Press(window, PhysicalKey.Enter);
+            await HeadlessTestHelpers.WaitUntilAsync(() => sent is not null && !model.IsRunning);
+            var mentions = sent!.Mentions!;
+            Assert.Multiple(() =>
+            {
+                Assert.That(sent.SceneId, Is.Null);
+                Assert.That(mentions.Select(mention => mention.Token), Is.EqualTo(new[] { "@Opening", "@Title-overlay", "@Title-overlay-2", "@harbor.png" }));
+                Assert.That(mentions[0].TargetId, Is.EqualTo(scene.Id.Value.ToString("D")));
+                Assert.That(mentions[1].TargetId, Is.EqualTo(secondTitle.Id.Value.ToString("D")));
+                Assert.That(mentions[1].SceneId, Is.EqualTo(scene.Id.Value.ToString("D")));
+                Assert.That(mentions[1].Detail, Is.EqualTo("3–4 s · Layer 4"));
+                Assert.That(mentions[2].TargetId, Is.EqualTo(firstTitle.Id.Value.ToString("D")));
+                Assert.That(mentions[2].Detail, Is.EqualTo("0.5–2.25 s · Layer 2"));
+                Assert.That(mentions[3].Path, Is.EqualTo(media));
+            });
+
+            for (int index = 0; index < 205; index++)
+                File.WriteAllText(Path.Combine(assets, $"asset-{index:D3}.dat"), "");
+            var capped = await workspace.GetMentionCandidatesAsync(editor, projectPath, CancellationToken.None);
+            Assert.That(capped.Count(candidate => candidate.Mention.Kind == AgentContextMentionKind.File), Is.EqualTo(200));
+
+            async Task WaitForRows(int count)
+            {
+                await HeadlessTestHelpers.WaitUntilAsync(() => popup.IsOpen && list.ItemCount == count);
+                HeadlessTestHelpers.Render(4);
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task ComposerSendKeyUsesTheConfiguredGestureForSendQueueAndSteer()
+    {
+        await using var workspace = new AgentTabTestWorkspace();
+        using var model = workspace.CreateWorkspace(workspace.Editor);
+        await model.InitializeAsync();
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        workspace.Bridge.Script = (_, ct) => finish.Task.WaitAsync(ct);
+        var view = new AgentTabView { DataContext = model };
+        var window = AgentTabViewTests.CreateDockWindow(view, ThemeVariant.Dark, 390, 590);
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render(4);
+            var composer = Composer(view);
+            var prompt = composer.FindControl<TextBox>("PromptBox")!;
+            composer.FocusPrompt();
+            SetPrompt(prompt, "Initial turn");
+            Press(window, PhysicalKey.Enter, RawInputModifiers.Shift);
+            Assert.That(prompt.Text, Does.EndWith(Environment.NewLine));
+            Assert.That(workspace.Submissions, Is.Empty);
+            Press(window, PhysicalKey.Enter, CommandModifier);
+            await HeadlessTestHelpers.WaitUntilAsync(() => model.IsRunning && workspace.Submissions.Count == 1);
+            Assert.That(workspace.Submissions[0].Prompt, Is.EqualTo("Initial turn"));
+
+            SetPrompt(prompt, "Queue with Enter");
+            Press(window, PhysicalKey.Enter);
+            await HeadlessTestHelpers.WaitUntilAsync(() => model.QueuedMessages.Count == 1);
+            SetPrompt(prompt, "Steer with the command modifier");
+            Press(window, PhysicalKey.Enter, CommandModifier);
+            await HeadlessTestHelpers.WaitUntilAsync(() => workspace.Submissions.Count == 2 && model.CanManageQueue);
+            Assert.That(model.QueuedMessages.Count, Is.EqualTo(1));
+
+            workspace.ComposerSendKey = AgentComposerSendKey.CtrlEnter;
+            Assert.That(model.SendTooltip, Does.Contain("Shift+Enter"));
+            SetPrompt(prompt, "Queue with the command modifier");
+            Press(window, PhysicalKey.Enter);
+            Assert.That(prompt.Text, Does.EndWith(Environment.NewLine));
+            Assert.That(model.QueuedMessages.Count, Is.EqualTo(1));
+            Press(window, PhysicalKey.Enter, CommandModifier);
+            await HeadlessTestHelpers.WaitUntilAsync(() => model.QueuedMessages.Count == 2);
+            SetPrompt(prompt, "Steer with the command modifier and Shift");
+            Press(window, PhysicalKey.Enter, CommandModifier | RawInputModifiers.Shift);
+            await HeadlessTestHelpers.WaitUntilAsync(() => workspace.Submissions.Count == 3 && model.CanManageQueue);
+            Assert.That(model.QueuedMessages.Select(message => message.Text),
+                Is.EqualTo(new[] { "Queue with Enter", "Queue with the command modifier" }));
+            Assert.That(workspace.Submissions.Skip(1).Select(submission => submission.Prompt),
+                Is.EqualTo(new[] { "Steer with the command modifier", "Steer with the command modifier and Shift" }));
+
+            finish.SetResult();
+            await HeadlessTestHelpers.WaitUntilAsync(() => !model.IsRunning && model.QueuedMessages.Count == 0);
+            SetPrompt(prompt, "Send while idle");
+            Press(window, PhysicalKey.Enter, CommandModifier);
+            await HeadlessTestHelpers.WaitUntilAsync(() => workspace.Submissions.Count == 6 && !model.IsRunning);
+        }
+        finally
+        {
+            finish.TrySetResult();
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task ImeConfirmationDoesNotAcceptSuggestionsSendQueueOrSteer()
+    {
+        await using var workspace = new AgentTabTestWorkspace
+        {
+            BundledSkills = [new("test", "Test IME", AgentComposerSuggestionKind.Skill)]
+        };
+        using var model = workspace.CreateWorkspace(workspace.Editor);
+        await model.InitializeAsync();
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        workspace.Bridge.Script = (_, ct) => finish.Task.WaitAsync(ct);
+        var view = new AgentTabView { DataContext = model };
+        var window = AgentTabViewTests.CreateDockWindow(view, ThemeVariant.Dark, 390, 590);
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render(4);
+            var composer = Composer(view);
+            var prompt = composer.FindControl<TextBox>("PromptBox")!;
+            var popup = composer.FindControl<Popup>("SuggestionsPopup")!;
+            composer.FocusPrompt();
+            window.KeyTextInput("$te");
+            await HeadlessTestHelpers.WaitUntilAsync(() => popup.IsOpen);
+            var presenter = prompt.GetVisualDescendants().OfType<TextPresenter>().Single();
+            presenter.PreeditText = "確認";
+            Press(window, PhysicalKey.Enter);
+            Press(window, PhysicalKey.Enter, CommandModifier);
+            Assert.That(prompt.Text, Is.EqualTo("$te"));
+            Assert.That(workspace.Submissions, Is.Empty);
+
+            presenter.PreeditText = null;
+            ImeProcessedEnter(prompt);
+            Assert.That(prompt.Text, Is.EqualTo("$te"));
+            Assert.That(popup.IsOpen, Is.True);
+            Press(window, PhysicalKey.Escape);
+            SetPrompt(prompt, "First turn");
+            presenter.PreeditText = "変換";
+            Press(window, PhysicalKey.Enter);
+            Assert.That(workspace.Submissions, Is.Empty);
+            presenter.PreeditText = null;
+            Press(window, PhysicalKey.Enter);
+            await HeadlessTestHelpers.WaitUntilAsync(() => model.IsRunning && workspace.Submissions.Count == 1);
+
+            SetPrompt(prompt, "Follow-up");
+            presenter.PreeditText = "候補";
+            Press(window, PhysicalKey.Enter);
+            Press(window, PhysicalKey.Enter, CommandModifier);
+            workspace.ComposerSendKey = AgentComposerSendKey.CtrlEnter;
+            Press(window, PhysicalKey.Enter, CommandModifier);
+            Press(window, PhysicalKey.Enter, CommandModifier | RawInputModifiers.Shift);
+            presenter.PreeditText = null;
+            ImeProcessedEnter(prompt);
+            Assert.That(prompt.Text, Is.EqualTo("Follow-up"));
+            Assert.That(workspace.Submissions.Count, Is.EqualTo(1));
+            Assert.That(model.QueuedMessages, Is.Empty);
+
+            finish.SetResult();
+            await HeadlessTestHelpers.WaitUntilAsync(() => !model.IsRunning);
+        }
+        finally
+        {
+            finish.TrySetResult();
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task ThreadSearchAndThreadActionFlyoutsUseCompactPadding()
+    {
+        using var theme = AgentTabViewTests.UseDockTheme(ThemeVariant.Dark);
+        await using var workspace = new AgentTabTestWorkspace();
+        foreach (string title in new[] { "Opening montage", "Color grade", "End card review" })
+            await workspace.Runtime.CreateThreadAsync(workspace.ProjectPath, workspace.ProviderDescriptors.Single(), title);
+        using var model = workspace.CreateWorkspace(workspace.Editor);
+        await model.InitializeAsync();
+        bool overlays = TestAppBuilder.HeadlessOptions.OverlayPopups;
+        TestAppBuilder.HeadlessOptions.OverlayPopups = true;
+        var view = new AgentTabView { DataContext = model };
+        var window = AgentTabViewTests.CreateDockWindow(view, ThemeVariant.Dark, 390, 590);
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render(4);
+            var bar = view.GetVisualDescendants().OfType<AgentThreadBar>().Single();
+            var switcher = bar.FindControl<Button>("ThreadSwitcherButton")!;
+            HeadlessTestHelpers.Click(switcher, move: true, ticks: 4);
+            var search = bar.FindControl<TextBox>("ThreadSearchBox")!;
+            Assert.That(search.FindAncestorOfType<FlyoutPresenter>()!.Padding, Is.EqualTo(new Thickness(8)));
+            Assert.That(bar.FindControl<ItemsControl>("ThreadMatches")!.ItemCount, Is.EqualTo(3));
+            window.MouseMove(new Point(4, 42));
+            Capture(view, "phase2-thread-picker");
+
+            var rename = bar.FindControl<ItemsControl>("ThreadMatches")!.GetVisualDescendants().OfType<Button>()
+                .First(button => button.IsEffectivelyVisible && AutomationProperties.GetName(button) == AgentStrings.RenameThread);
+            HeadlessTestHelpers.Click(rename, move: true, ticks: 4);
+            var renameField = bar.FindControl<TextBox>("RenameTextBox")!;
+            Assert.That(renameField.IsEffectivelyVisible, Is.True);
+            Assert.That(renameField.FindAncestorOfType<FlyoutPresenter>()!.Padding, Is.EqualTo(new Thickness(8)));
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+            TestAppBuilder.HeadlessOptions.OverlayPopups = overlays;
+        }
+    }
+
+    private static AgentComposerView Composer(AgentTabView view) => view.GetVisualDescendants().OfType<AgentComposerView>().Single();
+
+    private static DataTransfer FileTransfer(params string[] paths)
+    {
+        var transfer = new DataTransfer();
+        foreach (string path in paths)
+        {
+            var file = new Mock<IStorageFile>();
+            file.SetupGet(item => item.Path).Returns(new Uri(path));
+            file.SetupGet(item => item.Name).Returns(Path.GetFileName(path));
+            transfer.Add(DataTransferItem.CreateFile(file.Object));
+        }
+        return transfer;
+    }
+
+    private static DragEventArgs Drag(RoutedEvent<DragEventArgs> kind, DataTransfer transfer, Control target)
+    {
+        var args = new DragEventArgs(kind, transfer, target, new Point(10, 10), KeyModifiers.None);
+        target.RaiseEvent(args);
+        HeadlessTestHelpers.Render(3);
+        return args;
+    }
+
+    private static void ImeProcessedEnter(TextBox prompt)
+    {
+        prompt.RaiseEvent(new KeyEventArgs
+        {
+            RoutedEvent = InputElement.KeyDownEvent,
+            Key = Key.ImeProcessed,
+            PhysicalKey = PhysicalKey.Enter,
+            KeyModifiers = KeyGestureHelper.GetCommandModifier()
+        });
+        HeadlessTestHelpers.Render(3);
+    }
+
+    private static void SetPrompt(TextBox prompt, string text)
+    {
+        prompt.SetCurrentValue(TextBox.TextProperty, text);
+        prompt.CaretIndex = prompt.SelectionStart = prompt.SelectionEnd = text.Length;
+    }
+
+    private static void Press(Window window, PhysicalKey key, RawInputModifiers modifiers = RawInputModifiers.None)
+    {
+        window.KeyPressQwerty(key, modifiers);
+        HeadlessTestHelpers.Render(4);
+    }
+
+    private static void Capture(AgentTabView view, string name)
+    {
+        HeadlessTestHelpers.Render(6);
+        HeadlessCapture.SaveIfRequested(view, string.Empty, name);
+    }
+}

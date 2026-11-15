@@ -406,3 +406,412 @@ public sealed class AgentTabPolishViewTests
     [AvaloniaTest]
     public async Task ModelPickerSearchesProvidersSavesFavoritesAndSelectsEffort()
     {
+        using var culture = new JapaneseCulture();
+        using var theme = AgentTabViewTests.UseDockTheme(ThemeVariant.Dark);
+        await using var workspace = CreateWorkspace();
+        using var viewModel = workspace.CreateWorkspace(workspace.Editor);
+        await viewModel.InitializeAsync();
+        var view = new AgentTabView { DataContext = viewModel };
+        var window = CreateWindow(view, ThemeVariant.Dark);
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render(4);
+            var composer = Composer(view);
+            var trigger = composer.FindControl<Button>("ModelButton")!;
+            var popover = (Flyout)trigger.Flyout!;
+            var picker = (AgentModelPickerView)popover.Content!;
+            Click(trigger);
+            Assert.That(popover.IsOpen, Is.True);
+            await HeadlessTestHelpers.WaitUntilAsync(() => viewModel.ModelRows.Any(row => row.Model.Id == "gpt-5.4-pro"));
+            var search = picker.FindControl<TextBox>("ModelSearchBox")!;
+            var modelList = picker.FindControl<ListBox>("ModelRows")!;
+            var effortList = picker.FindControl<ListBox>("EffortRows")!;
+            await HeadlessTestHelpers.WaitUntilAsync(() => search.IsFocused);
+            Assert.That(search.InnerLeftContent, Is.InstanceOf<FluentIcons.Avalonia.Fluent.FluentIcon>());
+            Assert.That(popover.FlyoutPresenterTheme, Is.Null);
+            Assert.That(modelList.ItemCount, Is.EqualTo(4));
+            Assert.That(effortList.ItemCount, Is.GreaterThan(0));
+            Assert.That(picker.FindControl<ItemsControl>("ModelProviderRows")!.GetVisualDescendants().OfType<ToggleButton>().Count(), Is.EqualTo(3));
+            search.Focus();
+            Capture(view, window, "dark-docked-model-picker");
+            Click(picker.FindControl<Button>("ShowMoreModels")!);
+            Assert.That(viewModel.ModelRows.Any(row => row.Model.Id == "gpt-5.4-mini"), Is.True);
+
+            Click(Action(picker, "Claude Code"));
+            await HeadlessTestHelpers.WaitUntilAsync(() => viewModel.ModelRows.Any(row => row.Model.Id == Opus));
+            var claudeIcons = picker.GetVisualDescendants().OfType<AgentProviderIcon>()
+                .Where(icon => icon.Brand == AgentProviderBrand.ClaudeCode).ToArray();
+            Assert.That(claudeIcons, Is.Not.Empty);
+            Assert.That(claudeIcons.Select(icon => icon.HasBrandImage), Is.All.True);
+            search.Text = "sonnet";
+            HeadlessTestHelpers.Render(3);
+            Assert.That(viewModel.ModelRows.Single().Model.DisplayName, Is.EqualTo("Claude Sonnet 5.5"));
+            search.Text = "";
+            HeadlessTestHelpers.Render(3);
+            Click(Option(modelList, "Claude Opus 5.5"));
+            await HeadlessTestHelpers.WaitUntilAsync(() => viewModel.SelectedProvider?.Descriptor.Id == "claude");
+            Click(Option(effortList, AgentStrings.EffortHigh));
+            var composerIcon = composer.GetVisualDescendants().OfType<AgentProviderIcon>().Single();
+            Assert.That(composerIcon.Brand, Is.EqualTo(AgentProviderBrand.ClaudeCode));
+            Assert.That(composerIcon.HasBrandImage, Is.True);
+            Capture(view, window, "dark-docked-claude-picker");
+            Assert.That(viewModel.ShortModelName, Is.EqualTo("Opus 5.5"));
+            Assert.That(viewModel.ReasoningEffortLabel, Is.EqualTo(AgentStrings.EffortHigh));
+            var name = composer.FindControl<TextBlock>("ShortModelLabel")!;
+            var effort = composer.FindControl<TextBlock>("ReasoningEffortLabel")!;
+            Assert.That(name.Text, Is.EqualTo("Opus 5.5"));
+            Assert.That(effort.Text, Is.EqualTo(AgentStrings.EffortHigh));
+            Assert.That(((ISolidColorBrush)name.Foreground!).Color, Is.Not.EqualTo(((ISolidColorBrush)effort.Foreground!).Color));
+
+            Assert.That(popover.IsOpen, Is.True);
+            Click(Action(picker, "Studio ACP"));
+            Assert.That(popover.IsOpen, Is.True);
+            Assert.That(viewModel.ModelProviders.Single(row => row.IsSelected).Provider.Descriptor.Id, Is.EqualTo("studio"));
+            search.Text = "studio/custom-v2";
+            HeadlessTestHelpers.Render(3);
+            Assert.That(viewModel.ModelRows.Select(row => row.Model.Id), Is.EqualTo(new[] { "studio/custom-v2" }));
+            var custom = modelList.GetVisualDescendants().OfType<ListBoxItem>()
+                .Single(item => item.IsEffectivelyVisible && item.DataContext is AgentModelRow { Model.Id: "studio/custom-v2" });
+            Assert.That(AutomationProperties.GetName(custom), Does.Contain("studio/custom-v2"));
+            Click(custom);
+            Assert.That(viewModel.ShortModelName, Is.EqualTo("studio/custom-v2"));
+            Assert.That(viewModel.ReasoningEffortLabel, Is.Null);
+
+            search.Text = "";
+            Click(Action(picker, "Codex"));
+            Click(Option(modelList, "GPT-6.2 Sol"));
+            Click(Option(effortList, AgentStrings.EffortMax));
+            Assert.That(viewModel.ReasoningEffortLabel, Is.EqualTo(AgentStrings.EffortMax));
+            Assert.That(viewModel.ModelEfforts.Single(row => row.IsDefault).Label, Is.EqualTo(AgentStrings.EffortLow));
+            var footer = picker.GetVisualDescendants().OfType<AgentPermissionModePicker>().Single();
+            var footerCombo = footer.FindControl<ComboBox>("PermissionComboBox")!;
+            footerCombo.SelectedItem = viewModel.PermissionModes.Single(mode => mode.Mode == AgentPermissionMode.Supervised);
+            HeadlessTestHelpers.Render(3);
+            Assert.That(viewModel.SelectedPermissionMode.Mode, Is.EqualTo(AgentPermissionMode.Supervised));
+            popover.Hide();
+            viewModel.Prompt = "Review the opening title.";
+            await viewModel.SendAsync();
+            Assert.That(workspace.Bridge.OpenedSession?.Model, Is.EqualTo(Sol));
+            Assert.That(workspace.Bridge.OpenedSession?.ReasoningEffort, Is.EqualTo("max"));
+            window.Width = 500;
+            HeadlessTestHelpers.Render(4);
+            var composerPermission = composer.FindControl<AgentPermissionModePicker>("PermissionPicker")!;
+            var composerPermissionCombo = composerPermission.FindControl<ComboBox>("PermissionComboBox")!;
+            Assert.That(composerPermission.IsCompact, Is.False);
+            var wideIcon = composerPermissionCombo.GetVisualDescendants().OfType<FluentIcons.Avalonia.Fluent.FluentIcon>().Single();
+            Point wideOrigin = wideIcon.TranslatePoint(default, composerPermission)!.Value;
+            double wideCenterY = wideOrigin.Y + (wideIcon.Bounds.Height / 2);
+            Capture(view, window, "dark-docked-wide");
+
+            window.Width = 300;
+            HeadlessTestHelpers.Render(4);
+            Assert.That(composerPermission.IsCompact, Is.True);
+            Assert.That(composerPermissionCombo.GetVisualDescendants().OfType<Control>()
+                .Single(control => control.Name == "DropDownGlyph").IsEffectivelyVisible, Is.False);
+            Assert.That(composerPermissionCombo.GetVisualDescendants().OfType<TextBlock>()
+                .Single(text => text.Classes.Contains("agent-permission-label")).IsEffectivelyVisible, Is.False);
+            var compactIcon = composerPermissionCombo.GetVisualDescendants().OfType<FluentIcons.Avalonia.Fluent.FluentIcon>().Single();
+            Point compactOrigin = compactIcon.TranslatePoint(default, composerPermission)!.Value;
+            double compactCenterY = compactOrigin.Y + (compactIcon.Bounds.Height / 2);
+            double compactCenterX = compactOrigin.X + (compactIcon.Bounds.Width / 2);
+            Assert.That(Math.Abs(compactOrigin.X - wideOrigin.X), Is.LessThanOrEqualTo(0.1),
+                $"Compact icon X ({compactOrigin.X:0.##}) drifted from wide icon X ({wideOrigin.X:0.##}).");
+            Assert.That(Math.Abs(compactOrigin.Y - wideOrigin.Y), Is.LessThanOrEqualTo(0.1),
+                $"Compact icon Y ({compactOrigin.Y:0.##}) drifted from wide icon Y ({wideOrigin.Y:0.##}).");
+            Assert.That(Math.Abs(compactCenterY - wideCenterY), Is.LessThanOrEqualTo(0.1),
+                $"Compact icon center Y ({compactCenterY:0.##}) drifted from wide icon center Y ({wideCenterY:0.##}).");
+            Assert.That(Math.Abs(compactCenterX - (composerPermissionCombo.Bounds.Width / 2)), Is.LessThanOrEqualTo(0.1),
+                $"Compact icon center X ({compactCenterX:0.##}) is not centered inside button width ({composerPermissionCombo.Bounds.Width:0.##}).");
+            Assert.That(Math.Abs(compactCenterY - (composerPermissionCombo.Bounds.Height / 2)), Is.LessThanOrEqualTo(0.1),
+                $"Compact icon center Y ({compactCenterY:0.##}) is not centered inside button height ({composerPermissionCombo.Bounds.Height:0.##}).");
+            Capture(view, window, "dark-docked-narrow");
+            Click(trigger);
+            Assert.That(picker.Bounds.Width, Is.LessThanOrEqualTo(composer.Bounds.Width));
+            Assert.That(Grid.GetRow(picker.FindControl<Border>("EffortPane")!), Is.EqualTo(1));
+            Click(Option(modelList, "GPT-6.2 Astra"));
+            await HeadlessTestHelpers.WaitUntilAsync(() => viewModel.SelectedThread?.Model == Astra && viewModel.CanManage);
+            Assert.That(popover.IsOpen, Is.True);
+            var high = Option(effortList, AgentStrings.EffortHigh);
+            high.BringIntoView();
+            HeadlessTestHelpers.Render(3);
+            Click(high);
+            await HeadlessTestHelpers.WaitUntilAsync(() => viewModel.SelectedThread?.ReasoningEffort == "high" && viewModel.CanManage);
+            popover.Hide();
+            viewModel.Prompt = "Review the closing title.";
+            await viewModel.SendAsync();
+            Assert.That(workspace.Bridge.OpenedSession?.Model, Is.EqualTo(Astra));
+            Assert.That(workspace.Bridge.OpenedSession?.ReasoningEffort, Is.EqualTo("high"));
+
+            using var restored = workspace.CreateWorkspace(workspace.Editor);
+            await restored.InitializeAsync();
+            await restored.OpenModelPickerAsync();
+            Assert.That(restored.SelectedThread?.Model, Is.EqualTo(Astra));
+            Assert.That(restored.SelectedThread?.ReasoningEffort, Is.EqualTo("high"));
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    // A tab opened after the first one closed stands for the next start of Beutl: it knows only what was stored.
+    [AvaloniaTest]
+    public async Task ModelsReportedInAnEarlierSessionShowBeforeTheProviderAnswersAgain()
+    {
+        using var culture = new JapaneseCulture();
+        using var theme = AgentTabViewTests.UseDockTheme(ThemeVariant.Dark);
+        await using var workspace = CreateWorkspace(defaultModel: "gpt-5.4-pro", defaultEffort: "high");
+        using (var earlier = workspace.CreateWorkspace(workspace.Editor))
+        {
+            await earlier.InitializeAsync();
+            await earlier.OpenModelPickerAsync();
+        }
+        workspace.Bridge.ModelListing = new TaskCompletionSource().Task;
+        using var viewModel = workspace.CreateWorkspace(workspace.Editor);
+        await viewModel.InitializeAsync();
+        var view = new AgentTabView { DataContext = viewModel };
+        var window = CreateWindow(view, ThemeVariant.Dark);
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render(4);
+            var composer = Composer(view);
+            var trigger = composer.FindControl<Button>("ModelButton")!;
+            var picker = (AgentModelPickerView)((Flyout)trigger.Flyout!).Content!;
+            Capture(view, window, "dark-docked-stored-model-label");
+            Click(trigger);
+            await HeadlessTestHelpers.WaitUntilAsync(() => picker.FindControl<TextBox>("ModelSearchBox")!.IsFocused);
+            Capture(view, window, "dark-docked-stored-models");
+            Assert.Multiple(() =>
+            {
+                Assert.That(composer.FindControl<TextBlock>("ShortModelLabel")!.Text, Is.EqualTo("5.4 Pro"));
+                Assert.That(viewModel.ModelRows.Select(row => row.Model.DisplayName),
+                    Is.EqualTo(new[] { "GPT-6.2 Sol", "GPT-6.2 Astra", "GPT-5.4 Pro", "GPT-5.3 Codex" }));
+                Assert.That(viewModel.SelectedModelRow?.Model.Id, Is.EqualTo("gpt-5.4-pro"));
+                Assert.That(viewModel.ModelEfforts.Select(row => row.Label),
+                    Is.EqualTo(new[] { AgentStrings.EffortLow, AgentStrings.EffortMedium, AgentStrings.EffortHigh }));
+            });
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    [AvaloniaTest]
+    public Task ApprovalSupportsArrowAndNumberKeysThenEnter() => ExerciseApprovalAsync(ThemeVariant.Dark);
+
+    [AvaloniaTest]
+    public Task LightThemeApprovalAndComposerSupportMouseSubmission() => ExerciseApprovalAsync(ThemeVariant.Light);
+
+    private static async Task ExerciseApprovalAsync(ThemeVariant variant)
+    {
+        using var culture = new JapaneseCulture();
+        using var theme = AgentTabViewTests.UseDockTheme(variant);
+        await using var workspace = CreateWorkspace(AgentPermissionMode.Supervised);
+        using var viewModel = workspace.CreateWorkspace(workspace.Editor);
+        await viewModel.InitializeAsync();
+        var decisions = new List<AgentPermissionDecision>();
+        bool dark = variant == ThemeVariant.Dark;
+        string? frame = null;
+        if (!dark)
+        {
+            frame = AgentTabViewTests.CreatePreview(Path.Combine(workspace.Root, "frame.png"));
+            await viewModel.CaptureFrameAsync();
+        }
+        else
+        {
+            viewModel.IncludeSceneContext = false;
+        }
+        workspace.Bridge.Script = async (request, ct) =>
+        {
+            if (frame is not null)
+            {
+                var now = DateTimeOffset.UtcNow;
+                workspace.Bridge.Emit(new AgentToolCallStarted(request.ThreadId, request.TurnId, now, "preview", "render_still", "beutl"));
+                workspace.Bridge.Emit(new AgentToolCallCompleted(request.ThreadId, request.TurnId, now, "preview", AgentToolStatus.Completed,
+                    [new AgentToolOutput("image", Data: frame)]));
+            }
+            decisions.Add(await workspace.Bridge.AskPermissionAsync(request, "dotnet test", null, ct, "dotnet test --nologo"));
+            decisions.Add(await workspace.Bridge.AskPermissionAsync(request, "read scene notes", null, ct, options:
+                [new(AgentPermissionDecision.AllowOnce, "Allow"), new(AgentPermissionDecision.RejectOnce, "Reject")]));
+        };
+        var view = new AgentTabView { DataContext = viewModel };
+        var window = CreateWindow(view, variant);
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render(4);
+            viewModel.Prompt = "タイムラインの編集を確認してください。";
+            var composer = Composer(view);
+            Click(composer.FindControl<Button>("SendButton")!);
+            var card = await WaitForApprovalAsync(view);
+            FrameClock.SkipMotion(window);
+            var first = (AgentPermissionItem)card.DataContext!;
+            var options = card.FindControl<ListBox>("PermissionOptions")!;
+            Assert.That(composer.IsEffectivelyVisible, Is.False);
+            Assert.That(card.Parent, Is.SameAs(composer.Parent));
+            Assert.That(viewModel.Timeline.OfType<AgentPermissionItem>(), Is.Empty);
+            Assert.That(view.GetVisualDescendants().OfType<AgentPermissionCard>().Single(), Is.SameAs(card));
+            Assert.That(options.SelectedIndex, Is.Zero);
+            Assert.That(options.ItemCount, Is.EqualTo(3));
+            Assert.That(options.ItemContainerTheme, Is.Null);
+            Assert.That(card.FindControl<Button>("SubmitPermission")!.Classes.Contains("accent"), Is.True);
+            await HeadlessTestHelpers.WaitUntilAsync(() => options.IsKeyboardFocusWithin);
+            Capture(view, window, dark ? "dark-docked-approval" : "light-docked-approval");
+
+            if (dark)
+            {
+                Press(window, PhysicalKey.ArrowDown);
+                Assert.That(options.SelectedIndex, Is.EqualTo(1));
+                Press(window, PhysicalKey.ArrowUp);
+                Assert.That(options.SelectedIndex, Is.Zero);
+                Press(window, PhysicalKey.Digit3);
+                Assert.That(options.SelectedIndex, Is.EqualTo(2));
+                Press(window, PhysicalKey.Digit1);
+                Assert.That(options.SelectedIndex, Is.Zero);
+                Press(window, PhysicalKey.Digit2);
+                Assert.That(options.SelectedIndex, Is.EqualTo(1));
+                Press(window, PhysicalKey.Enter);
+            }
+            else
+            {
+                Click(options.ContainerFromIndex(2)!);
+                Assert.That(options.SelectedIndex, Is.EqualTo(2));
+                Assert.That(viewModel.ActivePermission, Is.SameAs(first));
+                Assert.That(viewModel.Timeline.OfType<AgentPermissionItem>(), Is.Empty);
+                Click(card.FindControl<Button>("SubmitPermission")!);
+            }
+            Assert.That(await WaitForApprovalAsync(view), Is.SameAs(card));
+            FrameClock.SkipMotion(window);
+            options = card.FindControl<ListBox>("PermissionOptions")!;
+            Assert.That(viewModel.Timeline.OfType<AgentPermissionItem>().Single(), Is.SameAs(first));
+            Assert.That(viewModel.ActivePermission, Is.Not.SameAs(first));
+            Assert.That(options.ItemCount, Is.EqualTo(2));
+            await HeadlessTestHelpers.WaitUntilAsync(() => options.IsKeyboardFocusWithin);
+            var once = options.ContainerFromIndex(0)!;
+            PointerPressedEventArgs? press = null;
+            void RecordPress(object? sender, PointerPressedEventArgs e) => press = e;
+            once.AddHandler(InputElement.PointerPressedEvent, RecordPress, RoutingStrategies.Tunnel);
+            Click(once);
+            once.RemoveHandler(InputElement.PointerPressedEvent, RecordPress);
+            Assert.That(press, Is.Not.Null);
+            // Headless mouse helpers render between events, which can exceed the double-click interval.
+            once.RaiseEvent(new TappedEventArgs(InputElement.DoubleTappedEvent, press!));
+            await HeadlessTestHelpers.WaitUntilAsync(() => !viewModel.IsRunning);
+            FrameClock.SkipMotion(window);
+            Assert.That(composer.IsEffectivelyVisible, Is.True);
+            Assert.That(card.IsEffectivelyVisible, Is.False);
+            Assert.That(viewModel.Timeline.OfType<AgentPermissionItem>().Select(item => item.IsPending), Is.All.False);
+            Assert.That(decisions, Is.EqualTo(new[]
+            {
+                dark ? AgentPermissionDecision.AllowAlways : AgentPermissionDecision.RejectOnce, AgentPermissionDecision.AllowOnce
+            }));
+            var workToggle = view.GetVisualDescendants().OfType<ToggleButton>().Single(toggle => toggle.Name == "TurnStatsToggle");
+            Assert.That(workToggle.IsChecked, Is.False);
+            Click(workToggle);
+            FrameClock.SkipMotion(window);
+            Assert.That(workToggle.IsChecked, Is.True);
+            Assert.That(view.GetVisualDescendants().OfType<Grid>().Count(grid => grid.Classes.Contains("agent-resolution") && grid.IsEffectivelyVisible),
+                Is.EqualTo(2));
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    private static AgentTabTestWorkspace CreateWorkspace(AgentPermissionMode defaultPermissionMode = AgentPermissionMode.Auto,
+        string defaultModel = Sol, string defaultEffort = "max")
+    {
+        var scene = new Scene { Name = { Value = "オープニング" } };
+        string executable = Environment.ProcessPath!;
+        var workspace = new AgentTabTestWorkspace
+        {
+            Editor = Mock.Of<IEditorContext>(editor => editor.Object == scene),
+            DefaultProviderId = "codex",
+            DefaultPermissionMode = defaultPermissionMode,
+            DefaultModel = defaultModel,
+            DefaultReasoningEffort = defaultEffort,
+            ProviderDescriptors =
+            [
+                AgentProviderDescriptor.Codex with { Command = executable },
+                AgentProviderDescriptor.ClaudeCode with { Command = executable },
+                new("studio", AgentProviderKind.Acp, "Studio ACP", executable)
+            ]
+        };
+        workspace.Bridge.ModelCatalog = request => request.ProviderId switch
+        {
+            "codex" =>
+            [
+                new(Sol, "GPT-6.2 Sol", "6.2 Sol", "codex", ["low", "medium", "high", "xhigh", "max"], "low", IsProviderDefault: true),
+                new(Astra, "GPT-6.2 Astra", "6.2 Astra", "codex", ["low", "medium", "high", "xhigh", "max"], "low"),
+                new("gpt-5.4-pro", "GPT-5.4 Pro", "5.4 Pro", "codex", ["low", "medium", "high"], "medium"),
+                new("gpt-5.3-codex", "GPT-5.3 Codex", "5.3 Codex", "codex", ["low", "medium", "high"], "medium"),
+                new("gpt-5.4-mini", "GPT-5.4 Mini", "5.4 Mini", "codex", ["low", "medium", "high"], "medium", IsSecondary: true)
+            ],
+            "claude" =>
+            [
+                new(Opus, "Claude Opus 5.5", "Opus 5.5", "claude", ["low", "medium", "high", "xhigh"], "medium"),
+                new("claude-sonnet-5-5", "Claude Sonnet 5.5", "Sonnet 5.5", "claude", ["low", "medium", "high"], "medium")
+            ],
+            _ => []
+        };
+        return workspace;
+    }
+
+    private static async Task<AgentPermissionCard> WaitForApprovalAsync(AgentTabView view)
+    {
+        var card = view.FindControl<AgentPermissionCard>("ActivePermissionCard")!;
+        await HeadlessTestHelpers.WaitUntilAsync(() => card.IsEffectivelyVisible
+            && card.DataContext is AgentPermissionItem { IsPending: true });
+        HeadlessTestHelpers.Render(4);
+        return card;
+    }
+
+    private static Window CreateWindow(AgentTabView view, ThemeVariant variant) =>
+        AgentTabViewTests.CreateDockWindow(view, variant, 550, 586);
+
+    private static AgentComposerView Composer(AgentTabView view) => view.GetVisualDescendants().OfType<AgentComposerView>().Single();
+
+    private static Button Action(Control root, string name) => root.GetVisualDescendants().OfType<Button>()
+        .Single(button => button.IsEffectivelyVisible && AutomationProperties.GetName(button) == name);
+
+    private static ListBoxItem Option(ListBox list, string name) => list.GetVisualDescendants().OfType<ListBoxItem>()
+        .Single(item => item.IsEffectivelyVisible && AutomationProperties.GetName(item) == name);
+
+    private static MenuItem MenuAction(MenuFlyout flyout, string label) => flyout.Items.OfType<MenuItem>()
+        .Single(item => Equals(item.Header, label));
+
+    // Waits for what moves to arrive first: a click lands where things are drawn.
+    private static void Click(Control target)
+    {
+        FrameClock.SkipMotion(TopLevel.GetTopLevel(target)!);
+        HeadlessTestHelpers.Click(target, move: true, ticks: 3);
+    }
+
+    private static void Press(Window window, PhysicalKey key, RawInputModifiers modifiers = RawInputModifiers.None)
+    {
+        window.KeyPressQwerty(key, modifiers);
+        HeadlessTestHelpers.Render(3);
+    }
+
+    private static void Capture(AgentTabView view, Window window, string name)
+    {
+        window.MouseMove(new Point(4, 42));
+        HeadlessTestHelpers.Render(4);
+        HeadlessCapture.SaveIfRequested(view, string.Empty, name);
+    }
+
+    private sealed class JapaneseCulture : IDisposable
+    {
+        private readonly CultureInfo _previous = CultureInfo.CurrentUICulture;
+
+        public JapaneseCulture() => CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo("ja-JP");
+        public void Dispose() => CultureInfo.CurrentUICulture = _previous;
+    }
+}

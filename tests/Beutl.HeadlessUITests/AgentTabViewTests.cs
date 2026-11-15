@@ -359,3 +359,364 @@ public sealed class AgentTabViewTests
             Assert.That(thumbnail.IsEffectivelyVisible, Is.True);
             var tool = view.GetVisualDescendants().OfType<ToggleButton>()
                 .Single(toggle => toggle.DataContext is AgentToolItem { ToolName: "render_still" });
+            Assert.That(tool.IsChecked, Is.Not.True);
+            Assert.That(composer.IsEffectivelyVisible, Is.False);
+            Assert.That(viewModel.Timeline.OfType<AgentPermissionItem>(), Is.Empty);
+            Assert.That(VisibleAction(view, AgentStrings.Stop), Is.Not.Null);
+            Assert.That(VisibleAction(view, AgentStrings.CopyResponse), Is.Null);
+
+            Click(window, tool);
+            Assert.That(view.GetVisualDescendants().OfType<SelectableTextBlock>()
+                .Any(text => text.Text == "{\"time\":0.5}" && text.IsEffectivelyVisible), Is.True);
+            Click(window, tool);
+
+            var approval = view.FindControl<AgentPermissionCard>("ActivePermissionCard")!;
+            Assert.That(approval.IsEffectivelyVisible, Is.True);
+            Assert.That(approval.Parent, Is.SameAs(composer.Parent));
+            Assert.That(approval.DataContext, Is.SameAs(viewModel.ActivePermission));
+            Assert.That(view.GetVisualDescendants().OfType<AgentPermissionCard>().Single(), Is.SameAs(approval));
+            var allow = approval.FindControl<Button>("SubmitPermission")!;
+            Click(window, allow);
+            await HeadlessTestHelpers.WaitUntilAsync(() => viewModel.HasActiveQuestion);
+            FrameClock.SkipMotion(window);
+            Assert.That(viewModel.HasActivePermission, Is.False);
+            Assert.That(approval.IsEffectivelyVisible, Is.False);
+            Assert.That(composer.IsEffectivelyVisible, Is.False);
+            Assert.That(VisibleAction(view, AgentStrings.Stop), Is.Not.Null);
+            Assert.That(viewModel.Timeline.OfType<AgentQuestionItem>(), Is.Empty);
+            var questionCard = view.FindControl<AgentQuestionCard>("ActiveQuestionCard")!;
+            var questionControl = questionCard.FindControl<ListBox>("SingleOptions")!;
+            Assert.That(questionControl.IsEffectivelyVisible, Is.True);
+            Assert.That(questionControl.IsKeyboardFocusWithin, Is.True);
+            window.KeyPressQwerty(PhysicalKey.ArrowDown, RawInputModifiers.None);
+            Assert.That(questionControl.SelectedIndex, Is.EqualTo(1));
+            window.KeyPressQwerty(PhysicalKey.ArrowUp, RawInputModifiers.None);
+            Assert.That(questionControl.SelectedIndex, Is.Zero);
+            window.KeyPressQwerty(PhysicalKey.Digit2, RawInputModifiers.None);
+            Assert.That(questionControl.SelectedIndex, Is.EqualTo(1));
+            HeadlessTestHelpers.Render(4);
+            if (variant == ThemeVariant.Dark)
+                HeadlessCapture.SaveIfRequested(view, string.Empty, "question-single-select");
+            window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+            await HeadlessTestHelpers.WaitUntilAsync(() => !viewModel.IsRunning);
+            await HeadlessTestHelpers.WaitUntilAsync(() => view.GetVisualDescendants().OfType<MarkdownTable>().Any(table => table.Classes.Contains("Table")));
+            HeadlessTestHelpers.Render(4);
+
+            var workToggle = view.GetVisualDescendants().OfType<ToggleButton>().Single(toggle => toggle.Name == "TurnStatsToggle");
+            Assert.That(workToggle.IsChecked, Is.False);
+            Click(window, workToggle);
+            FrameClock.SkipMotion(window);
+
+            var rows = view.GetVisualDescendants().OfType<Grid>().Where(grid => grid.Classes.Contains("agent-resolution") && grid.IsEffectivelyVisible).ToArray();
+            Assert.That(rows, Has.Length.EqualTo(2));
+            Assert.That(rows.Select(row => row.Bounds.Height), Is.All.LessThanOrEqualTo(24));
+            Assert.That(rows.Select(row => row.Children.OfType<TextBlock>().Single().Text), Is.EqualTo(new[]
+            {
+                $"{AgentStrings.AllowOnce} · Save the title preset",
+                $"{AgentStrings.Answered} · 2 seconds"
+            }));
+            Assert.That(approval.IsEffectivelyVisible, Is.False);
+            Assert.That(questionControl.IsEffectivelyVisible, Is.False);
+            Assert.That(composer.IsEffectivelyVisible, Is.True);
+            Assert.That(VisibleAction(view, AgentStrings.RevertTurn), Is.Not.Null);
+            Assert.That(markdown.DocumentUpdate, Is.Not.Null);
+            Assert.That(prompt.IsReadOnly, Is.False);
+            AssertDockSurface(window, view, variant);
+
+            // The turn's work opened at the end of the timeline and pushed the reply down behind the composer: scroll
+            // back to the end, as the scroll-to-bottom button does, and point at the reply its actions show for.
+            view.GetVisualDescendants().OfType<ScrollViewer>().Single(scroll => scroll.Name == "TimelineScroll").ScrollToEnd();
+            HeadlessTestHelpers.Render(2);
+            var copy = VisibleAction(view, AgentStrings.CopyResponse)!;
+            window.MouseMove(HeadlessTestHelpers.Center(copy, window));
+            HeadlessTestHelpers.Render(2);
+            Click(window, copy);
+            Assert.That(await window.Clipboard!.TryGetTextAsync(), Is.EqualTo(Response));
+            Assert.That(log.Messages, Is.Empty);
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+            Logger.Sink = previousLog;
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task QuestionCardStepsThroughOtherMultiSelectAndSecretAnswers()
+    {
+        using var theme = UseDockTheme(ThemeVariant.Dark);
+        await using var workspace = new AgentTabTestWorkspace();
+        using var viewModel = workspace.CreateWorkspace(workspace.Editor);
+        await viewModel.InitializeAsync();
+        IReadOnlyDictionary<string, string[]>? answers = null;
+        workspace.Bridge.Script = async (request, ct) => answers = await workspace.Bridge.AskQuestionAsync(request,
+        [
+            new("tone", "What tone should the trailer have?", [new("Warm"), new("Cool")], Header: "Tone"),
+            new("sections", "Which sections should the trailer include?",
+                [new("Opening title", "Introduce the project before the montage."), new("Montage", "Use a sequence of short shots."),
+                 new("End card", "Close with the title and credits.")], Header: "Sections", MultiSelect: true),
+            new("secret", "Enter the access code for the review file.", IsSecret: true, Header: "Access")
+        ], ct);
+
+        var view = new AgentTabView { DataContext = viewModel };
+        var window = CreateDockWindow(view, ThemeVariant.Dark, DockWidth, DockHeight);
+        try
+        {
+            window.Show();
+            viewModel.Prompt = "Prepare a trailer with the selected sections.";
+            var send = viewModel.SendAsync();
+            await HeadlessTestHelpers.WaitUntilAsync(() => viewModel.HasActiveQuestion);
+            FrameClock.SkipMotion(window);
+            var card = view.FindControl<AgentQuestionCard>("ActiveQuestionCard")!;
+            var step = card.FindControl<TextBlock>("QuestionStep")!;
+            var textbox = card.FindControl<TextBox>("AnswerBox")!;
+            Assert.That(step.Text, Is.EqualTo("1 / 3"));
+            window.KeyPressQwerty(PhysicalKey.Digit3, RawInputModifiers.None);
+            window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+            Assert.That(textbox.IsFocused, Is.True);
+            window.KeyTextInput("Neutral");
+            window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+            HeadlessTestHelpers.Render(4);
+            Assert.That(step.Text, Is.EqualTo("2 / 3"));
+
+            Click(window, card.FindControl<Button>("QuestionBack")!);
+            Assert.That(step.Text, Is.EqualTo("1 / 3"));
+            Assert.That(textbox.Text, Is.EqualTo("Neutral"));
+            Click(window, card.FindControl<Button>("QuestionAdvance")!);
+            var choices = card.FindControl<ItemsControl>("MultiOptions")!.GetVisualDescendants().OfType<CheckBox>().ToArray();
+            Click(window, choices[0]);
+            Click(window, choices[2]);
+            Click(window, card.FindControl<CheckBox>("MultiOther")!);
+            Click(window, textbox);
+            window.KeyTextInput("Behind the scenes");
+            HeadlessTestHelpers.Render(4);
+            var backButton = card.FindControl<Button>("QuestionBack")!;
+            var skipButton = card.FindControl<Button>("QuestionSkip")!;
+            var advanceButton = card.FindControl<Button>("QuestionAdvance")!;
+            Assert.That(skipButton.IsEffectivelyVisible, Is.True);
+            Assert.That(backButton.TranslatePoint(default, window)!.Value.X, Is.LessThan(skipButton.TranslatePoint(default, window)!.Value.X));
+            Assert.That(skipButton.TranslatePoint(default, window)!.Value.X, Is.LessThan(advanceButton.TranslatePoint(default, window)!.Value.X));
+            HeadlessCapture.SaveIfRequested(view, string.Empty, "question-multi-select");
+            window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+            HeadlessTestHelpers.Render(4);
+            Assert.That(step.Text, Is.EqualTo("3 / 3"));
+            Assert.That(textbox.IsFocused, Is.True);
+            Assert.That(textbox.PasswordChar, Is.EqualTo('•'));
+            window.KeyTextInput("review-code");
+            window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+            await send.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Multiple(() =>
+            {
+                Assert.That(answers!["tone"], Is.EqualTo(new[] { "Neutral" }));
+                Assert.That(answers!["sections"], Is.EqualTo(new[] { "Opening title", "End card", "Behind the scenes" }));
+                Assert.That(answers!["secret"], Is.EqualTo(new[] { "review-code" }));
+                Assert.That(viewModel.Timeline.OfType<AgentQuestionItem>().Single().ResolutionText, Does.Not.Contain("review-code"));
+            });
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task QuestionSkipOmitsSkippedStepAndSubmitsRemainingAnswers()
+    {
+        using var theme = UseDockTheme(ThemeVariant.Dark);
+        await using var workspace = new AgentTabTestWorkspace();
+        using var viewModel = workspace.CreateWorkspace(workspace.Editor);
+        await viewModel.InitializeAsync();
+        IReadOnlyDictionary<string, string[]>? answers = null;
+        workspace.Bridge.Script = async (request, ct) =>
+        {
+            answers = await workspace.Bridge.AskQuestionAsync(request,
+            [
+                new("tone", "Tone?", [new("Warm"), new("Cool")], Header: "Tone"),
+                new("notes", "Optional notes?", Header: "Notes")
+            ], ct);
+        };
+
+        var view = new AgentTabView { DataContext = viewModel };
+        var window = CreateDockWindow(view, ThemeVariant.Dark, DockWidth, DockHeight);
+        try
+        {
+            window.Show();
+            viewModel.Prompt = "Ask two questions.";
+            var send = viewModel.SendAsync();
+            await HeadlessTestHelpers.WaitUntilAsync(() => viewModel.HasActiveQuestion);
+            FrameClock.SkipMotion(window);
+            var card = view.FindControl<AgentQuestionCard>("ActiveQuestionCard")!;
+            Click(window, card.FindControl<Button>("QuestionAdvance")!);
+            HeadlessTestHelpers.Render(4);
+            Click(window, card.FindControl<Button>("QuestionSkip")!);
+            await send.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.That(answers, Is.Not.Null);
+            Assert.That(answers!.ContainsKey("tone"), Is.True);
+            Assert.That(answers["tone"], Is.EqualTo(new[] { "Warm" }));
+            Assert.That(answers.ContainsKey("notes"), Is.False);
+            Assert.That(viewModel.HasActiveQuestion, Is.False);
+            Assert.That(view.FindControl<AgentComposerView>("Composer")!.IsEffectivelyVisible, Is.True);
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task StopFromThreadBarClosesPendingQuestionAndRestoresComposer()
+    {
+        await using var workspace = new AgentTabTestWorkspace();
+        using var viewModel = workspace.CreateWorkspace(workspace.Editor);
+        await viewModel.InitializeAsync();
+        workspace.Bridge.Script = (request, ct) => workspace.Bridge.AskQuestionAsync(request, [new("notes", "Any notes?")], ct);
+        var view = new AgentTabView { DataContext = viewModel };
+        var window = CreateDockWindow(view, ThemeVariant.Dark, DockWidth, DockHeight);
+        try
+        {
+            window.Show();
+            viewModel.Prompt = "Ask for review notes.";
+            var send = viewModel.SendAsync();
+            await HeadlessTestHelpers.WaitUntilAsync(() => viewModel.HasActiveQuestion);
+            FrameClock.SkipMotion(window);
+            Click(window, VisibleAction(view, AgentStrings.Stop)!);
+            await send.WaitAsync(TimeSpan.FromSeconds(10));
+            await HeadlessTestHelpers.WaitUntilAsync(() => view.FindControl<AgentComposerView>("Composer")!.IsEffectivelyVisible);
+            Assert.That(viewModel.Timeline.OfType<AgentQuestionItem>().Single().ResolutionText, Is.EqualTo(AgentStrings.RequestClosed));
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    internal static IDisposable UseDockTheme(ThemeVariant variant)
+    {
+        var theme = ThemeVariantScope.Use(variant);
+        var dictionaries = Application.Current!.Resources.ThemeDictionaries;
+        // TestApp adds the default Dark Border theme. Use the classic Dark dock for these captures.
+        if (variant != ThemeVariant.Dark || !dictionaries.Remove(ThemeVariant.Dark, out var darkBorder))
+            return theme;
+        return Disposable.Create(() =>
+        {
+            dictionaries.Add(ThemeVariant.Dark, darkBorder);
+            theme.Dispose();
+        });
+    }
+
+    internal static Window CreateDockWindow(AgentTabView view, ThemeVariant variant, int width, int height)
+    {
+        var panel = new Border
+        {
+            Margin = new Thickness(8),
+            Padding = new Thickness(8, 0),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Child = view,
+        };
+        panel.Bind(Border.BackgroundProperty, panel.GetResourceObservable("DockSurfacePanelBrush"));
+        panel.Bind(Border.BorderBrushProperty, panel.GetResourceObservable("DockBorderSubtleBrush"));
+        var window = new Window { Width = width, Height = height, RequestedThemeVariant = variant, Content = panel };
+        window.Bind(Window.BackgroundProperty, window.GetResourceObservable("DockSurfaceWorkbenchBrush"));
+        return window;
+    }
+
+    private static void AssertDockSurface(Window window, AgentTabView view, ThemeVariant variant)
+    {
+        Assert.That(view.ActualThemeVariant, Is.EqualTo(variant));
+        Assert.That(((Grid)view.Content!).Background, Is.Null);
+        var panel = (Border)window.Content!;
+        var brush = (ISolidColorBrush)panel.Background!;
+        Assert.That(brush.Color, Is.EqualTo(variant == ThemeVariant.Dark
+            ? Color.Parse("#1A1A1A")
+            : (Color)panel.FindResource("LayerFillColorDefault")!));
+
+        using var frame = window.CaptureRenderedFrame()!;
+        var origin = view.TranslatePoint(default, window)!.Value;
+        int x = (int)origin.X;
+        int y = (int)origin.Y + 50;
+        Assert.That(HeadlessTestHelpers.ReadPixel(frame, new PixelPoint(x + 4, y)),
+            Is.EqualTo(HeadlessTestHelpers.ReadPixel(frame, new PixelPoint(x - 4, y))));
+    }
+
+    private static async Task<MarkdownRenderer> WaitForMarkdownAsync(AgentTabView view)
+    {
+        await HeadlessTestHelpers.WaitUntilAsync(() => view.GetVisualDescendants().OfType<MarkdownRenderer>()
+            .Any(renderer => renderer.DataContext is AgentAssistantItem && renderer.DocumentUpdate is not null));
+        return view.GetVisualDescendants().OfType<MarkdownRenderer>().Single(renderer => renderer.DataContext is AgentAssistantItem);
+    }
+
+    private static Button? VisibleAction(Control view, string name) => view.GetVisualDescendants().OfType<Button>()
+        .SingleOrDefault(button => button.IsEffectivelyVisible && AutomationProperties.GetName(button) == name);
+
+    private static void Click(Window window, Control control)
+    {
+        // A click lands where things are drawn: what moves has to arrive first.
+        FrameClock.SkipMotion(window);
+        var point = control.TranslatePoint(new Point(control.Bounds.Width / 2, control.Bounds.Height / 2), window);
+        Assert.That(point, Is.Not.Null);
+        window.MouseDown(point!.Value, MouseButton.Left);
+        window.MouseUp(point.Value, MouseButton.Left);
+        HeadlessTestHelpers.Render(3);
+    }
+
+    internal static string CreatePreview(string path)
+    {
+        using var bitmap = new SKBitmap(256, 77);
+        using var canvas = new SKCanvas(bitmap);
+        canvas.Scale(0.8f);
+        using var sky = SKShader.CreateLinearGradient(new SKPoint(0, 0), new SKPoint(0, 96),
+            [SKColor.Parse("#26324a"), SKColor.Parse("#5f5662"), SKColor.Parse("#d09972")], null, SKShaderTileMode.Clamp);
+        using var paint = new SKPaint { IsAntialias = true, Shader = sky };
+        canvas.DrawRect(0, 0, 320, 97, paint);
+        paint.Shader = null;
+        paint.Color = SKColor.Parse("#ecc091");
+        canvas.DrawCircle(247, 33, 13, paint);
+
+        using var hillBuilder = new SKPathBuilder();
+        hillBuilder.MoveTo(0, 73);
+        hillBuilder.LineTo(65, 43);
+        hillBuilder.LineTo(132, 77);
+        hillBuilder.LineTo(185, 58);
+        hillBuilder.LineTo(225, 77);
+        hillBuilder.LineTo(320, 49);
+        hillBuilder.LineTo(320, 96);
+        hillBuilder.LineTo(0, 96);
+        hillBuilder.Close();
+        using var hills = hillBuilder.Detach();
+        paint.Color = SKColor.Parse("#283444");
+        canvas.DrawPath(hills, paint);
+        using var typeface = SKTypeface.FromFamilyName("Segoe UI", SKFontStyle.Bold);
+        using var font = new SKFont(typeface, 22);
+        paint.Color = SKColor.Parse("#f8efe1");
+        canvas.DrawText("FIELD NOTES", 160, 54, SKTextAlign.Center, font, paint);
+        canvas.DrawRect(146, 64, 28, 1, paint);
+        using var encoded = bitmap.Encode(SKEncodedImageFormat.Png, 100);
+        byte[] data = encoded.ToArray();
+        File.WriteAllBytes(path, data);
+        return Convert.ToBase64String(data);
+    }
+
+    private sealed class UiLog : ILogSink
+    {
+        public ConcurrentQueue<string> Messages { get; } = new();
+
+        public bool IsEnabled(LogEventLevel level, string area) => level >= LogEventLevel.Warning && area is LogArea.Binding or LogArea.Layout;
+
+        public void Log(LogEventLevel level, string area, object? source, string messageTemplate)
+        {
+            if (IsEnabled(level, area))
+                Messages.Enqueue(messageTemplate);
+        }
+
+        public void Log(LogEventLevel level, string area, object? source, string messageTemplate, params object?[] propertyValues)
+        {
+            if (IsEnabled(level, area))
+                Messages.Enqueue(messageTemplate + " " + string.Join(" | ", propertyValues));
+        }
+    }
+}
