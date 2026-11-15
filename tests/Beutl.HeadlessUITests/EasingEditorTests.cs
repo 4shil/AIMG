@@ -801,3 +801,807 @@ public sealed class EasingEditorTests
             Assert.Multiple(() =>
             {
                 Assert.That(commits, Has.Count.EqualTo(1));
+                Assert.That(commits[0].OldValue, Is.SameAs(spline));
+                Assert.That(commits[0].NewValue, Is.SameAs(spline), "An unchanged drag reports the original as the result.");
+                Assert.That(curve.Easing, Is.SameAs(spline));
+            });
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void An_unchanged_drag_commits_nothing_and_restores_the_original_instance()
+    {
+        var holder = new EasingHolder();
+        var original = new SplineEasing(0.25f, 0.1f, 0.25f, 1f);
+        holder.Curve.Value = original;
+        using var scope = new CurveEditorScope(holder, holder.Curve, height: 400);
+        EasingEditor editor = scope.Editor;
+        Window window = scope.Window;
+        try
+        {
+            window.Show();
+            EasingCurveEditor curve = editor.GetVisualDescendants().OfType<EasingCurveEditor>().Single();
+            Point press = ToWindow(window, curve, 0.25, 0.1);
+            TimelineTestHost.WaitForHitTest(window, curve, press);
+
+            window.MouseMove(press);
+            window.MouseDown(press, MouseButton.Left);
+            window.MouseMove(ToWindow(window, curve, 0.6, 0.6));
+            Assert.That(holder.Curve.Value, Is.Not.SameAs(original));
+            window.MouseMove(press);
+            window.MouseUp(press, MouseButton.Left);
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(holder.Curve.Value, Is.SameAs(original));
+                Assert.That(editor.Value, Is.SameAs(original));
+                Assert.That(scope.History.UndoCount, Is.Zero);
+                Assert.That(scope.History.HasPendingOperations, Is.False);
+            });
+
+            // A commit from another feature, such as the one before an export, must not record the drag.
+            scope.History.Commit();
+            Assert.That(scope.History.UndoCount, Is.Zero);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void An_unchanged_drag_keeps_another_features_pending_edit()
+    {
+        var holder = new EasingHolder();
+        var original = new SplineEasing(0.25f, 0.1f, 0.25f, 1f);
+        holder.Curve.Value = original;
+        using var scope = new CurveEditorScope(holder, holder.Curve, height: 400);
+        EasingEditor editor = scope.Editor;
+        Window window = scope.Window;
+        try
+        {
+            window.Show();
+            EasingCurveEditor curve = editor.GetVisualDescendants().OfType<EasingCurveEditor>().Single();
+            Point press = ToWindow(window, curve, 0.25, 0.1);
+            TimelineTestHost.WaitForHitTest(window, curve, press);
+            // Another feature's edit that has not been committed yet, like a timeline nudge.
+            Easing previous = holder.Spline.Value;
+            holder.Spline.Value = new SplineEasing(0.5f, 0.5f, 0.5f, 0.5f);
+            Assert.That(scope.History.HasPendingOperations, Is.True);
+            Easing nudged = holder.Spline.Value;
+
+            window.MouseMove(press);
+            window.MouseDown(press, MouseButton.Left);
+            window.MouseMove(ToWindow(window, curve, 0.6, 0.6));
+            window.MouseMove(press);
+            window.MouseUp(press, MouseButton.Left);
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(holder.Spline.Value, Is.SameAs(nudged), "The other edit must survive.");
+                Assert.That(scope.History.HasPendingOperations, Is.True, "The drag must not commit the other edit early.");
+                Assert.That(scope.History.UndoCount, Is.Zero);
+                Assert.That(holder.Curve.Value, Is.SameAs(original));
+                Assert.That(editor.Value, Is.SameAs(original));
+            });
+
+            // The other edit is still in history, not only in the property.
+            scope.History.Commit();
+            Assert.That(scope.History.Undo(), Is.True);
+            Assert.Multiple(() =>
+            {
+                Assert.That(holder.Spline.Value, Is.SameAs(previous));
+                Assert.That(holder.Curve.Value, Is.SameAs(original));
+            });
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void A_rejected_easing_choice_keeps_showing_the_property_value()
+    {
+        var holder = new EasingHolder();
+        Easing original = holder.Bounded.Value;
+        using var scope = new CurveEditorScope(holder, holder.Bounded, height: 320);
+        EasingEditor editor = scope.Editor;
+        Window window = scope.Window;
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render(3);
+            ComboBox comboBox = editor.GetVisualDescendants().OfType<ComboBox>().Single();
+
+            comboBox.SelectedItem = editor.Items!.Single(item => item.Type == typeof(ElasticEaseOut));
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(holder.Bounded.Value, Is.SameAs(original));
+                Assert.That(editor.Value, Is.SameAs(original));
+                Assert.That(SelectedType(comboBox), Is.EqualTo(typeof(SplineEasing)));
+            });
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Only_the_pointer_that_began_a_drag_moves_or_ends_it()
+    {
+        var curve = new EasingCurveEditor { Easing = new SplineEasing(0.25f, 0.1f, 0.25f, 1f) };
+        int edits = 0;
+        int commits = 0;
+        curve.Editing += (_, e) =>
+        {
+            edits++;
+            curve.Easing = e.NewValue;
+        };
+        curve.Edited += (_, _) => commits++;
+        var window = new Window { Content = curve, Width = 300, Height = 200 };
+        try
+        {
+            window.Show();
+            Point press = ToWindow(window, curve, 0.25, 0.1);
+            TimelineTestHost.WaitForHitTest(window, curve, press);
+            window.MouseMove(press);
+            window.MouseDown(press, MouseButton.Left);
+
+            var touch = new Pointer(Pointer.GetNextFreeId(), PointerType.Touch, isPrimary: false);
+            Point elsewhere = ToWindow(window, curve, 0.8, 0.8);
+            curve.RaiseEvent(new PointerEventArgs(InputElement.PointerMovedEvent, curve, touch, window, elsewhere,
+                0, new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.Other), KeyModifiers.None));
+            curve.RaiseEvent(new PointerReleasedEventArgs(curve, touch, window, elsewhere,
+                0, new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.Other), KeyModifiers.None, MouseButton.None));
+            // A real touch is implicitly captured, so its release also raises a capture loss.
+            curve.RaiseEvent(new PointerCaptureLostEventArgs(curve, touch));
+            Assert.Multiple(() =>
+            {
+                Assert.That(edits, Is.Zero);
+                Assert.That(commits, Is.Zero);
+                Assert.That(curve.IsDragging, Is.True);
+            });
+
+            Point end = ToWindow(window, curve, 0.5, 0.5);
+            window.MouseMove(end);
+            window.MouseUp(end, MouseButton.Left);
+            Assert.That((edits, commits), Is.EqualTo((1, 1)));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(true)]
+    [TestCase(false)]
+    public void A_non_finite_control_point_leaves_the_other_handle_editable(bool nanFirst)
+    {
+        var curve = new EasingCurveEditor
+        {
+            Easing = nanFirst ? new SplineEasing(0.25f, float.NaN, 0.75f, 1f) : new SplineEasing(0.25f, 0.1f, 0.75f, float.NaN)
+        };
+        int edits = 0;
+        curve.Editing += (_, _) => edits++;
+        var window = new Window { Content = curve, Width = 300, Height = 200 };
+        try
+        {
+            window.Show();
+            // Placed in the [0, 1] range, which the NaN handle must not turn into NaN.
+            Point finite = nanFirst ? ToWindow(window, curve, 0.75, 1) : ToWindow(window, curve, 0.25, 0.1);
+            TimelineTestHost.WaitForHitTest(window, curve, finite);
+
+            // Far from the drawable handle: the NaN handle must not be grabbed instead.
+            Drag(window, ToWindow(window, curve, 0.5, 0.5), ToWindow(window, curve, 0.6, 0.4));
+            Assert.That(edits, Is.Zero);
+
+            Drag(window, finite, ToWindow(window, curve, 0.4, 0.8));
+            Assert.That(edits, Is.GreaterThan(0));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void An_unchanged_drag_beside_a_non_finite_control_point_reports_the_original()
+    {
+        var spline = new SplineEasing(0.25f, float.NaN, 0.25f, 1f);
+        var curve = new EasingCurveEditor { Easing = spline };
+        var commits = new List<EasingCurveEditedEventArgs>();
+        curve.Editing += (_, e) => curve.Easing = e.NewValue;
+        curve.Edited += (_, e) => commits.Add(e);
+        var window = new Window { Content = curve, Width = 300, Height = 200 };
+        try
+        {
+            window.Show();
+            Point press = ToWindow(window, curve, 0.25, 1);
+            TimelineTestHost.WaitForHitTest(window, curve, press);
+
+            window.MouseMove(press);
+            window.MouseDown(press, MouseButton.Left);
+            window.MouseMove(ToWindow(window, curve, 0.6, 0.6));
+            window.MouseMove(press);
+            window.MouseUp(press, MouseButton.Left);
+
+            Assert.That(commits, Has.Count.EqualTo(1));
+            Assert.That(commits[0].NewValue, Is.SameAs(spline));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void The_arrow_keys_move_the_selected_control_point_as_one_history_entry_each()
+    {
+        var holder = new EasingHolder();
+        var original = new SplineEasing(0.25f, 0.1f, 0.25f, 1f);
+        holder.Curve.Value = original;
+        using var scope = new CurveEditorScope(holder, holder.Curve, height: 400);
+        Window window = scope.Window;
+        try
+        {
+            window.Show();
+            EasingCurveEditor curve = scope.Editor.GetVisualDescendants().OfType<EasingCurveEditor>().Single();
+            HeadlessTestHelpers.Render();
+
+            Assert.That(curve.Focus(NavigationMethod.Tab), Is.True);
+            Press(window, Key.Right, PhysicalKey.ArrowRight);
+            Press(window, Key.Up, PhysicalKey.ArrowUp, RawInputModifiers.Shift);
+            HeadlessTestHelpers.Settle();
+
+            var edited = (SplineEasing)holder.Curve.Value;
+            Assert.Multiple(() =>
+            {
+                Assert.That(edited.X1, Is.EqualTo(0.26f).Within(0.0001f));
+                Assert.That(edited.Y1, Is.EqualTo(0.2f).Within(0.0001f));
+                Assert.That(edited.X2, Is.EqualTo(0.25f));
+                Assert.That(edited.Y2, Is.EqualTo(1f));
+                Assert.That(original.X1, Is.EqualTo(0.25f), "The displayed spline must not be mutated.");
+                Assert.That(scope.History.UndoCount, Is.EqualTo(2));
+            });
+
+            Assert.That(scope.History.Undo(), Is.True);
+            Assert.That(scope.History.Undo(), Is.True);
+            HeadlessTestHelpers.Settle();
+            Assert.That(holder.Curve.Value, Is.SameAs(original));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Tab_reaches_the_second_control_point_and_then_leaves_the_curve()
+    {
+        var spline = new SplineEasing(0.25f, 0.1f, 0.75f, 0.9f);
+        var curve = new EasingCurveEditor { Easing = spline };
+        var after = new Button { Content = "after" };
+        var window = new Window { Content = new StackPanel { Children = { curve, after } }, Width = 300, Height = 300 };
+        var edits = new List<SplineEasing>();
+        curve.Edited += (_, e) => edits.Add((SplineEasing)e.NewValue!);
+        curve.Editing += (_, e) => curve.Easing = e.NewValue;
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            Assert.That(curve.Focus(NavigationMethod.Tab), Is.True);
+
+            Press(window, Key.Tab, PhysicalKey.Tab);
+            Assert.That(curve.IsFocused, Is.True);
+            HeadlessTestHelpers.Render();
+            HeadlessCapture.SaveIfRequested(window, nameof(EasingEditorTests), "keyboard-focus");
+            Press(window, Key.Left, PhysicalKey.ArrowLeft);
+            Assert.That(edits.Single().X2, Is.EqualTo(0.74f).Within(0.0001f));
+            Assert.That(edits.Single().X1, Is.EqualTo(0.25f));
+
+            Press(window, Key.Tab, PhysicalKey.Tab);
+            Assert.That(after.IsFocused, Is.True);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    // A value column alone leaves too little plot to place a handle with any precision.
+    [AvaloniaTest]
+    [TestCase(PropertyEditorStyle.Normal)]
+    [TestCase(PropertyEditorStyle.Compact)]
+    public void The_curve_takes_the_whole_width_of_its_row(PropertyEditorStyle style)
+    {
+        var holder = new EasingHolder();
+        holder.Curve.Value = new SplineEasing(0.25f, 0.1f, 0.25f, 1f);
+        using var scope = new CurveEditorScope(holder, holder.Curve, height: 400);
+        scope.Editor.EditorStyle = style;
+        try
+        {
+            scope.Window.Show();
+            HeadlessTestHelpers.Render();
+
+            EasingCurveEditor curve = scope.Editor.GetVisualDescendants().OfType<EasingCurveEditor>().Single();
+            Assert.That(curve.Bounds.Width, Is.GreaterThanOrEqualTo(scope.Editor.Bounds.Width - 8));
+        }
+        finally
+        {
+            scope.Window.Close();
+        }
+    }
+
+    // A wide row's value column has room for the curve, which then lines up with the box that chooses the easing.
+    [AvaloniaTest]
+    public void The_curve_sits_under_its_box_in_a_wide_row()
+    {
+        var holder = new EasingHolder();
+        holder.Curve.Value = new SplineEasing(0.25f, 0.1f, 0.25f, 1f);
+        using var scope = new CurveEditorScope(holder, holder.Curve, height: 400);
+        scope.Window.Width = 700;
+        try
+        {
+            scope.Window.Show();
+            HeadlessTestHelpers.Render();
+
+            EasingCurveEditor curve = scope.Editor.GetVisualDescendants().OfType<EasingCurveEditor>().Single();
+            ComboBox box = scope.Editor.GetVisualDescendants().OfType<ComboBox>().Single();
+            double Left(Control control) => control.TranslatePoint(default, scope.Window)!.Value.X;
+            Assert.Multiple(() =>
+            {
+                Assert.That(Left(curve), Is.EqualTo(Left(box)).Within(0.5));
+                Assert.That(Left(curve) + curve.Bounds.Width, Is.EqualTo(Left(box) + box.Bounds.Width).Within(0.5));
+            });
+        }
+        finally
+        {
+            scope.Window.Close();
+        }
+    }
+
+    // A handle at the end of the range sits on the corner of the plot, where its ring must neither be cut off
+    // nor run under the focus border, which takes the outer 3 pixels when the curve is reached with Tab.
+    [AvaloniaTest]
+    public void The_focus_ring_stays_whole_on_the_corners_of_the_plot()
+    {
+        var curve = new EasingCurveEditor
+        {
+            Easing = new SplineEasing(0, -0.5f, 1, 1.5f),
+            Background = Brushes.Black,
+            GridBrush = Brushes.Black,
+            CurveBrush = Brushes.Black,
+            HandleBrush = Brushes.White,
+            FocusAdorner = null
+        };
+        var window = new Window { Content = curve, Width = 300, Height = 200 };
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+
+            Assert.That(curve.Focus(NavigationMethod.Tab), Is.True);
+            HeadlessTestHelpers.Render();
+            Assert.That(PixelsDrawnNearTheEdge(window, curve), Is.Empty);
+
+            Press(window, Key.Tab, PhysicalKey.Tab);
+            HeadlessTestHelpers.Render();
+            Assert.That(PixelsDrawnNearTheEdge(window, curve), Is.Empty);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    private static PixelPoint[] PixelsDrawnNearTheEdge(Window window, EasingCurveEditor curve)
+    {
+        using WriteableBitmap frame = window.CaptureRenderedFrame()!;
+        int width = (int)curve.Bounds.Width;
+        int height = (int)curve.Bounds.Height;
+        return
+        [
+            .. from y in Enumerable.Range(0, height)
+               from x in Enumerable.Range(0, width)
+               where Math.Min(Math.Min(x, width - 1 - x), Math.Min(y, height - 1 - y)) < 3
+               let point = new PixelPoint(x, y)
+               where HeadlessTestHelpers.ReadPixel(frame, point) != (0, 0, 0)
+               select point
+        ];
+    }
+
+    [AvaloniaTest]
+    public void The_arrow_keys_keep_X_inside_the_curve_and_let_Y_overshoot()
+    {
+        var curve = new EasingCurveEditor { Easing = new SplineEasing(0.05f, 0.95f, 0.75f, 0.9f) };
+        curve.Editing += (_, e) => curve.Easing = e.NewValue;
+        var window = new Window { Content = curve, Width = 300, Height = 200 };
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            Assert.That(curve.Focus(NavigationMethod.Tab), Is.True);
+
+            Press(window, Key.Left, PhysicalKey.ArrowLeft, RawInputModifiers.Shift);
+            Press(window, Key.Up, PhysicalKey.ArrowUp, RawInputModifiers.Shift);
+
+            var spline = (SplineEasing)curve.Easing!;
+            Assert.Multiple(() =>
+            {
+                Assert.That(spline.X1, Is.Zero);
+                Assert.That(spline.Y1, Is.EqualTo(1.05f).Within(0.0001f));
+            });
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [Test]
+    public void Only_a_curve_with_handles_to_move_takes_focus()
+    {
+        var curve = new EasingCurveEditor();
+        Assert.That(curve.Focusable, Is.False);
+
+        curve.Easing = new SplineEasing(0.25f, 0.1f, 0.25f, 1f);
+        Assert.That(curve.Focusable, Is.True);
+
+        curve.IsReadOnly = true;
+        Assert.That(curve.Focusable, Is.False);
+    }
+
+    [AvaloniaTest]
+    public void Assistive_technology_hears_the_values_of_the_control_points()
+    {
+        var curve = new EasingCurveEditor { Easing = new SplineEasing(0.25f, 0.1f, 0.75f, 0.9f) };
+        var window = new Window { Content = curve, Width = 300, Height = 200 };
+        try
+        {
+            window.Show();
+            AutomationPeer peer = ControlAutomationPeer.CreatePeerForElement(curve);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(peer.GetName(), Is.EqualTo(Strings.Easing));
+                Assert.That(peer.GetHelpText(), Does.Contain(0.25f.ToString(CultureInfo.CurrentCulture)));
+                Assert.That(peer.GetHelpText(), Does.Contain(0.9f.ToString(CultureInfo.CurrentCulture)));
+            });
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Assistive_technology_hears_which_control_point_the_arrow_keys_move()
+    {
+        var curve = new EasingCurveEditor { Easing = new SplineEasing(0.25f, 0.1f, 0.75f, 0.9f) };
+        curve.Editing += (_, e) => curve.Easing = e.NewValue;
+        var window = new Window { Content = curve, Width = 300, Height = 200 };
+        try
+        {
+            window.Show();
+            AutomationPeer peer = ControlAutomationPeer.CreatePeerForElement(curve);
+            Assert.That(curve.Focus(NavigationMethod.Tab), Is.True);
+            Assert.That(peer.GetHelpText(), Does.StartWith(Strings.EasingCurve_FirstSelected));
+
+            var announced = new List<string?>();
+            peer.PropertyChanged += (_, e) =>
+            {
+                if (e.Property == AutomationElementIdentifiers.HelpTextProperty)
+                    announced.Add(e.NewValue as string);
+            };
+
+            Press(window, Key.Tab, PhysicalKey.Tab);
+
+            Assert.That(peer.GetHelpText(), Does.StartWith(Strings.EasingCurve_SecondSelected));
+            Assert.That(announced, Is.EqualTo(new[] { peer.GetHelpText() }));
+
+            Press(window, Key.Up, PhysicalKey.ArrowUp);
+
+            Assert.That(announced, Has.Count.EqualTo(2), "the values changed");
+            Assert.That(announced[1], Is.EqualTo(peer.GetHelpText()));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Assistive_technology_hears_changes_that_do_not_come_from_the_keyboard()
+    {
+        var spline = new SplineEasing(0.25f, 0.1f, 0.75f, 0.9f);
+        var curve = new EasingCurveEditor { Easing = spline };
+        var window = new Window { Content = curve, Width = 300, Height = 200 };
+        try
+        {
+            window.Show();
+            AutomationPeer peer = ControlAutomationPeer.CreatePeerForElement(curve);
+            var announced = new List<string?>();
+            peer.PropertyChanged += (_, e) =>
+            {
+                if (e.Property == AutomationElementIdentifiers.HelpTextProperty)
+                    announced.Add(e.NewValue as string);
+            };
+
+            spline.X1 = 0.5f;
+            Assert.That(announced, Has.Count.EqualTo(1), "the spline changed in place");
+            Assert.That(announced[^1], Is.EqualTo(peer.GetHelpText()));
+
+            curve.Easing = spline = new SplineEasing(0.3f, 0.2f, 0.6f, 0.8f);
+            Assert.That(announced, Has.Count.EqualTo(2), "another spline took its place");
+            Assert.That(announced[^1], Is.EqualTo(peer.GetHelpText()));
+
+            Point handle = ToWindow(window, curve, 0.6, 0.8);
+            TimelineTestHost.WaitForHitTest(window, curve, handle);
+            window.MouseMove(handle);
+            window.MouseDown(handle, MouseButton.Left);
+            window.MouseUp(handle, MouseButton.Left);
+            // The press focuses the curve first, which selects the first handle on the way.
+            Assert.That(announced[^1], Does.StartWith(Strings.EasingCurve_SecondSelected), "a press selected a handle");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    private static void Press(Window window, Key key, PhysicalKey physical, RawInputModifiers modifiers = RawInputModifiers.None)
+    {
+        window.KeyPress(key, modifiers, physical, null);
+        window.KeyRelease(key, modifiers, physical, null);
+    }
+
+    [AvaloniaTest]
+    public void Read_only_curve_editor_draws_the_spline_without_handles()
+    {
+        // Magenta reads the same in RGBA and BGRA frames, and only the handles use it.
+        var curve = new EasingCurveEditor
+        {
+            Easing = new SplineEasing(0.25f, 0.1f, 0.25f, 1f),
+            HandleBrush = new SolidColorBrush(Color.FromRgb(255, 0, 255)),
+            IsReadOnly = true
+        };
+        var window = new Window { Content = curve, Width = 300, Height = 200 };
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render(2);
+            Assert.That(HandlePixels(window), Is.Zero);
+
+            // The same curve draws its handles once it can be edited, so the count above would have seen them.
+            curve.IsReadOnly = false;
+            HeadlessTestHelpers.Render(2);
+            Assert.That(HandlePixels(window), Is.GreaterThan(20));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Read_only_curve_editor_ignores_handle_drags()
+    {
+        var spline = new SplineEasing(0.25f, 0.1f, 0.25f, 1f);
+        var curve = new EasingCurveEditor { Easing = spline, IsReadOnly = true };
+        int events = 0;
+        curve.Editing += (_, _) => events++;
+        curve.Edited += (_, _) => events++;
+        var window = new Window { Content = curve, Width = 300, Height = 200 };
+        try
+        {
+            window.Show();
+            Point start = ToWindow(window, curve, 0.25, 0.1);
+            TimelineTestHost.WaitForHitTest(window, curve, start);
+
+            Drag(window, start, ToWindow(window, curve, 0.6, 0.6));
+            Assert.That(events, Is.Zero);
+
+            // The same gesture edits once the editor is writable, so the drag above did reach the handle.
+            curve.IsReadOnly = false;
+            Drag(window, start, ToWindow(window, curve, 0.6, 0.6));
+            Assert.That(events, Is.GreaterThan(0));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Becoming_read_only_mid_drag_confirms_the_drag_and_releases_the_pointer()
+    {
+        var spline = new SplineEasing(0.25f, 0.1f, 0.25f, 1f);
+        var curve = new EasingCurveEditor { Easing = spline };
+        var commits = new List<EasingCurveEditedEventArgs>();
+        int captureLost = 0;
+        curve.Editing += (_, e) => curve.Easing = e.NewValue;
+        curve.Edited += (_, e) => commits.Add(e);
+        curve.PointerCaptureLost += (_, _) => captureLost++;
+        var window = new Window { Content = curve, Width = 300, Height = 200 };
+        try
+        {
+            window.Show();
+            Point start = ToWindow(window, curve, 0.25, 0.1);
+            TimelineTestHost.WaitForHitTest(window, curve, start);
+
+            window.MouseMove(start);
+            window.MouseDown(start, MouseButton.Left);
+            Point moved = ToWindow(window, curve, 0.5, 0.5);
+            window.MouseMove(moved);
+            curve.IsReadOnly = true;
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(curve.IsDragging, Is.False);
+                Assert.That(captureLost, Is.EqualTo(1), "Ending the drag must release the pointer before the button is.");
+                Assert.That(commits, Has.Count.EqualTo(1));
+                Assert.That(commits[0].OldValue, Is.SameAs(spline));
+            });
+
+            window.MouseUp(moved, MouseButton.Left);
+            Assert.That(commits, Has.Count.EqualTo(1));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Spline_subclasses_are_drawn_without_handles_and_not_dragged()
+    {
+        var curve = new EasingCurveEditor
+        {
+            Easing = new DerivedSpline(),
+            HandleBrush = new SolidColorBrush(Color.FromRgb(255, 0, 255))
+        };
+        int events = 0;
+        curve.Editing += (_, _) => events++;
+        curve.Edited += (_, _) => events++;
+        var window = new Window { Content = curve, Width = 300, Height = 200 };
+        try
+        {
+            window.Show();
+            Point start = ToWindow(window, curve, 0.25, 0.1);
+            TimelineTestHost.WaitForHitTest(window, curve, start);
+
+            Drag(window, start, ToWindow(window, curve, 0.6, 0.6));
+            Assert.That(events, Is.Zero, "A drag step would turn the subclass into a plain SplineEasing.");
+            Assert.That(HandlePixels(window), Is.Zero, "Handles would invite a drag that does nothing.");
+
+            // A plain spline with the same control points is dragged by the same gesture.
+            curve.Easing = new SplineEasing(0.25f, 0.1f, 0.25f, 1f);
+            HeadlessTestHelpers.Render(2);
+            Assert.That(HandlePixels(window), Is.GreaterThan(20));
+            Drag(window, start, ToWindow(window, curve, 0.6, 0.6));
+            Assert.That(events, Is.GreaterThan(0));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    // Any magenta tint, so that handles drawn half-transparent count too; it reads the same in RGBA and BGRA frames.
+    private static int HandlePixels(Window window)
+    {
+        var (pixels, rowBytes, size) = HeadlessTestHelpers.CaptureFramePixels(window);
+        int count = 0;
+        for (int y = 0; y < size.Height; y++)
+        {
+            for (int x = 0; x < size.Width; x++)
+            {
+                int i = y * rowBytes + x * 4;
+                if (pixels[i] - pixels[i + 1] > 60 && pixels[i + 2] - pixels[i + 1] > 60)
+                    count++;
+            }
+        }
+        return count;
+    }
+
+    private static Type? SelectedType(ComboBox comboBox) => (comboBox.SelectedItem as EasingItem)?.Type;
+
+    private static void Drag(Window window, Point from, Point to)
+    {
+        window.MouseMove(from);
+        window.MouseDown(from, MouseButton.Left);
+        window.MouseMove(to);
+        window.MouseUp(to, MouseButton.Left);
+        HeadlessTestHelpers.Settle();
+    }
+
+    // Maps an easing coordinate inside the unit square, while the curve stays within [0, 1],
+    // to a window position.
+    private static Point ToWindow(Window window, EasingCurveEditor curve, double x, double y)
+    {
+        Rect plot = new Rect(curve.Bounds.Size).Deflate(PlotInset);
+        var local = new Point(plot.X + x * plot.Width, plot.Bottom - y * plot.Height);
+        return curve.TranslatePoint(local, window)!.Value;
+    }
+
+    // An EasingEditor for the property in a window that is not shown yet, with History recording its edits.
+    private sealed class CurveEditorScope : IDisposable
+    {
+        private readonly PropertyEditorViewModel _vm;
+        private readonly HistoryScope _history;
+
+        public CurveEditorScope(EasingHolder holder, IProperty<Easing> property, double height)
+        {
+            (_vm, Control control) = CreateControl(new EnginePropertyAdapter<Easing>(property, holder));
+            _history = new HistoryScope(holder);
+            _vm.Accept(ServiceVisitor.For(_history.History));
+            Editor = (EasingEditor)control;
+            Window = new Window { Content = Editor, Width = 480, Height = height };
+        }
+
+        public EasingEditor Editor { get; }
+
+        public Window Window { get; }
+
+        public HistoryManager History => _history.History;
+
+        public void Dispose()
+        {
+            _history.Dispose();
+            _vm.Dispose();
+        }
+    }
+
+    [SuppressResourceClassGeneration]
+    public sealed class EasingHolder : EngineObject
+    {
+        public EasingHolder() => ScanProperties<EasingHolder>();
+
+        public IExpressionProperty<Easing> Curve { get; } = Property.CreateExpression<Easing>(new LinearEasing());
+
+        public IExpressionProperty<SplineEasing> Spline { get; } = Property.CreateExpression(new SplineEasing());
+
+        // ScanProperties builds the validator from the property's attributes.
+        [NoOvershoot]
+        public IExpressionProperty<Easing> Bounded { get; } = Property.CreateExpression<Easing>(new SplineEasing(0.25f, 0.1f, 0.25f, 1f));
+    }
+
+    public sealed class NoOvershootAttribute : ValidationAttribute
+    {
+        public override bool IsValid(object? value)
+            => value is not (SplineEasing { Y1: > 1 } or SplineEasing { Y2: > 1 } or ElasticEaseOut);
+    }
+
+    [Display(Name = "Custom wave", Description = "A registered test easing")]
+    public sealed class DisplayedEasing : Easing
+    {
+        public override float Ease(float progress) => progress;
+    }
+
+    public abstract class AbstractEasing : Easing;
+
+    public sealed class ParameterizedEasing(float scale) : Easing
+    {
+        public override float Ease(float progress) => progress * scale;
+    }
+
+    public sealed class DerivedSpline() : SplineEasing(0.25f, 0.1f, 0.25f, 1f);
+
+    public sealed class ThrowingEasing : Easing
+    {
+        public ThrowingEasing() => throw new InvalidOperationException("The extension is not ready.");
+
+        public override float Ease(float progress) => progress;
+    }
+}

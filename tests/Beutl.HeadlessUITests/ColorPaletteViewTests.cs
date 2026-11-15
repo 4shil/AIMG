@@ -406,3 +406,411 @@ public sealed class ColorPaletteViewTests
         ClickWhenReachable(host.Window, MenuItem(host.Window, Strings.Delete));
         HeadlessTestHelpers.Render(3);
 
+        Assert.That(Focused(host.Window), Is.SameAs(Panels(view)[2].Children[0]));
+    }
+
+    [AvaloniaTest]
+    public void The_keyboard_stays_on_a_color_picked_into_the_recent_colors()
+    {
+        ColorPaletteService service = CreateService();
+        var view = new ColorPaletteView { Service = service };
+        view.ColorSelected += (_, color) => service.AddRecentColor(color);
+        using var host = new ControlHost(view, 240, 760);
+        HeadlessTestHelpers.Render(3);
+        Panels(view)[0].Children[1].Focus(NavigationMethod.Tab);
+
+        Press(host.Window, Key.Enter);
+        HeadlessTestHelpers.Render(3);
+
+        // The picked color is now the first of the recent ones.
+        Assert.That(Focused(host.Window), Is.SameAs(Panels(view)[0].Children[0]));
+    }
+
+    private static Button HeaderButton(ColorPaletteView view, string palette, string tip)
+        => Header(view, palette).GetVisualDescendants().OfType<Button>().Single(b => (string?)ToolTip.GetTip(b) == tip);
+
+    private static FAMenuFlyoutItem MenuItem(Window window, string text)
+        => window.GetVisualDescendants().OfType<FAMenuFlyoutItem>().Single(i => i.Text == text);
+
+    private static IInputElement? Focused(Window window) => window.FocusManager?.GetFocusedElement();
+
+    private static void Press(Window window, Key key)
+    {
+        window.KeyPress(key, RawInputModifiers.None, PhysicalKey.None, null);
+        window.KeyRelease(key, RawInputModifiers.None, PhysicalKey.None, null);
+    }
+
+    // The name box opens focused with its name chosen, so that what is typed replaces the name.
+    private static void AssertTakesTyping(Window window, TextBox name)
+    {
+        Assert.Multiple(() =>
+        {
+            Assert.That(window.FocusManager?.GetFocusedElement(), Is.SameAs(name));
+            Assert.That((name.SelectionStart, name.SelectionEnd), Is.EqualTo((0, name.Text?.Length ?? 0)));
+        });
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void A_reused_picker_inherits_the_palette_scope_of_each_opening(bool overlay)
+    {
+        var first = new ColorPaletteService(new TestPreferences());
+        var second = new ColorPaletteService(new TestPreferences());
+        var firstTarget = new Button { Content = "First" };
+        var secondTarget = new Button { Content = "Second" };
+        var firstWindow = new Window { Content = firstTarget, Width = 600, Height = 900 };
+        var secondWindow = new Window { Content = secondTarget, Width = 600, Height = 900 };
+        ColorPaletteService.SetService(firstWindow, first);
+        ColorPaletteService.SetService(secondWindow, second);
+        var flyout = new SimpleColorPickerFlyout();
+        flyout.Popup.ShouldUseOverlayLayer = overlay;
+        try
+        {
+            firstWindow.Show();
+            secondWindow.Show();
+            flyout.ShowAt(firstTarget);
+            HeadlessTestHelpers.Render(3);
+            ColorPaletteView palette = flyout.Popup.Child!.GetVisualDescendants().OfType<ColorPaletteView>().Single();
+            Assert.That(palette.Service, Is.SameAs(first));
+            Assert.That(ColorPaletteService.GetService(flyout.ColorPicker), Is.SameAs(first));
+            flyout.Hide();
+
+            flyout.ShowAt(secondTarget);
+            HeadlessTestHelpers.Render(3);
+            palette = flyout.Popup.Child!.GetVisualDescendants().OfType<ColorPaletteView>().Single();
+            Assert.That(palette.Service, Is.SameAs(second));
+            Assert.That(ColorPaletteService.GetService(flyout.ColorPicker), Is.SameAs(second));
+
+            ColorPaletteService.SetService(secondWindow, first);
+            Assert.That(palette.Service, Is.SameAs(first), "A changed inherited scope also reaches an open popup.");
+        }
+        finally
+        {
+            flyout.Hide();
+            firstWindow.Close();
+            secondWindow.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void An_unscoped_color_editor_applies_a_default_swatch_without_recording_recents()
+    {
+        var editor = new ColorEditor { Value = s_red, IsLivePreviewEnabled = true };
+        var window = new Window { Content = editor, Width = 1000, Height = 900 };
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            Button open = editor.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "PART_ColorPickerButton");
+            ClickWhenReachable(window, open);
+            var presenter = window.GetVisualDescendants().OfType<SimpleColorPickerFlyoutPresenter>().Single();
+            ClickWhenReachable(window, presenter.GetVisualDescendants().OfType<RadioButton>().Single(b => b.Name == "PaletteTabButton"));
+            var palette = presenter.GetVisualDescendants().OfType<ColorPaletteView>().Single();
+            Assert.That(palette.Service, Is.Null);
+            ColorPaletteItem teal = palette.GetVisualDescendants().OfType<ColorPaletteItem>().First(i => i.Color == s_teal);
+            teal.BringIntoView();
+            ClickWhenReachable(window, teal);
+            ClickWhenReachable(window, open);
+            Assert.That(editor.Value, Is.EqualTo(s_teal));
+        }
+        finally { window.Close(); }
+    }
+
+    // Types a name into the open name box, which shows the expected name first, and confirms it with Enter.
+    private static void Rename(Window window, string expected, string typed)
+    {
+        TextBox name = window.GetVisualDescendants().OfType<TextBox>().Single();
+        Assert.That(name.Text, Is.EqualTo(expected));
+        AssertTakesTyping(window, name);
+        window.KeyTextInput(typed);
+        window.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, null);
+        HeadlessTestHelpers.Render(3);
+    }
+
+    // The picker shows the color it applied, so that a drag that follows starts from it, and closing the picker
+    // makes it a recent color.
+    [AvaloniaTest]
+    public void A_color_picked_in_the_palette_tab_of_a_color_editor_applies_and_becomes_recent()
+    {
+        var service = new ColorPaletteService(new TestPreferences());
+        var editor = new ColorEditor
+        {
+            Header = "Color",
+            Value = Color.FromUInt32(0xFF000000),
+            IsLivePreviewEnabled = true,
+            VerticalAlignment = Avalonia.Layout.VerticalAlignment.Top
+        };
+        var window = new Window { Content = editor, Width = 1000, Height = 900 };
+        ColorPaletteService.SetService(window, service);
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            Button open = editor.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "PART_ColorPickerButton");
+            ClickWhenReachable(window, open);
+            var presenter = window.GetVisualDescendants().OfType<SimpleColorPickerFlyoutPresenter>().Single();
+            ClickWhenReachable(window, presenter.GetVisualDescendants().OfType<RadioButton>().Single(b => b.Name == "PaletteTabButton"));
+            HeadlessCapture.SaveIfRequested(presenter, nameof(ColorPaletteViewTests), "color-editor-palette-tab");
+            ColorPaletteItem teal = presenter.GetVisualDescendants().OfType<ColorPaletteItem>().First(i => i.Color == s_teal);
+            teal.BringIntoView();
+            ClickWhenReachable(window, teal);
+
+            Assert.That(editor.Value, Is.EqualTo(s_teal));
+            Assert.That((Color)((SimpleColorPicker)presenter.Content!).Color, Is.EqualTo(s_teal));
+            Assert.That(teal.IsSelected, Is.True);
+            Assert.That(service.RecentColors, Is.Empty, "A color is recent once the picker closes with it.");
+
+            ClickWhenReachable(window, open);
+            Assert.That(service.RecentColors, Is.EqualTo(new[] { s_teal }));
+        }
+        finally
+        {
+            window.Close();
+        }
+
+    }
+
+    // A pick in the brush editor's palette applies to the solid brush and returns to its tab.
+    [AvaloniaTest]
+    public void A_color_picked_in_the_palette_tab_of_a_brush_editor_applies_and_becomes_recent()
+    {
+        var service = new ColorPaletteService(new TestPreferences());
+        var brush = new Beutl.Media.SolidColorBrush(Beutl.Media.Colors.White);
+        var shape = new Beutl.Graphics.Shapes.RectShape { Fill = { Value = brush } };
+        using var history = new PropertyEditorTestHost.HistoryScope(shape);
+        using var viewModel = new Beutl.Editor.Components.PropertyEditors.ViewModels.BrushEditorViewModel(
+            new Beutl.PropertyAdapters.SimplePropertyAdapter<Beutl.Media.Brush?>(
+                (Beutl.SimpleProperty<Beutl.Media.Brush?>)shape.Fill, shape));
+        viewModel.Accept(PropertyEditorTestHost.ServiceVisitor.For(history.History));
+        var editor = new Beutl.Editor.Components.PropertyEditors.Views.BrushEditor
+        {
+            DataContext = viewModel,
+            Width = 360,
+            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Left,
+            VerticalAlignment = Avalonia.Layout.VerticalAlignment.Top
+        };
+        var window = new Window { Content = editor, Width = 900, Height = 900 };
+        ColorPaletteService.SetService(window, service);
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            ClickWhenReachable(window, editor.BrushPreviewButton);
+            var presenter = window.GetVisualDescendants().OfType<BrushEditorFlyoutPresenter>().Single();
+            ClickWhenReachable(window, presenter.GetVisualDescendants().OfType<Avalonia.Controls.Primitives.ToggleButton>()
+                .Single(b => b.Name == "PaletteTabButton"));
+            ColorPaletteItem teal = presenter.GetVisualDescendants().OfType<ColorPaletteItem>().First(i => i.Color == s_teal);
+            teal.BringIntoView();
+            ClickWhenReachable(window, teal);
+
+            Assert.That(brush.Color.Value, Is.EqualTo(Beutl.Media.Color.FromUInt32(s_teal.ToUInt32())));
+            Assert.That(presenter.GetVisualDescendants().OfType<Avalonia.Controls.Primitives.ToggleButton>()
+                .Single(b => b.Name == "SolidBrushTabButton").IsChecked, Is.True);
+
+            ClickWhenReachable(window, editor.BrushPreviewButton);
+            Assert.That(service.RecentColors, Is.EqualTo(new[] { s_teal }));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    // Without a brush, a pick in the palette makes a solid brush of that color, as the solid tab and a pick in it do,
+    // but as one step, so that one Undo takes the brush away again.
+    [AvaloniaTest]
+    public void A_color_picked_in_the_palette_tab_without_a_brush_makes_a_solid_brush_of_it()
+    {
+        var service = new ColorPaletteService(new TestPreferences());
+        var shape = new Beutl.Graphics.Shapes.RectShape { Fill = { Value = null } };
+        using var history = new PropertyEditorTestHost.HistoryScope(shape);
+        using var viewModel = new Beutl.Editor.Components.PropertyEditors.ViewModels.BrushEditorViewModel(
+            new Beutl.PropertyAdapters.SimplePropertyAdapter<Beutl.Media.Brush?>(
+                (Beutl.SimpleProperty<Beutl.Media.Brush?>)shape.Fill, shape));
+        viewModel.Accept(PropertyEditorTestHost.ServiceVisitor.For(history.History));
+        var editor = new Beutl.Editor.Components.PropertyEditors.Views.BrushEditor
+        {
+            DataContext = viewModel,
+            Width = 360,
+            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Left,
+            VerticalAlignment = Avalonia.Layout.VerticalAlignment.Top
+        };
+        var window = new Window { Content = editor, Width = 900, Height = 900 };
+        ColorPaletteService.SetService(window, service);
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            ClickWhenReachable(window, editor.BrushPreviewButton);
+            var presenter = window.GetVisualDescendants().OfType<BrushEditorFlyoutPresenter>().Single();
+            ClickWhenReachable(window, presenter.GetVisualDescendants().OfType<Avalonia.Controls.Primitives.ToggleButton>()
+                .Single(b => b.Name == "PaletteTabButton"));
+            ColorPaletteItem teal = presenter.GetVisualDescendants().OfType<ColorPaletteItem>().First(i => i.Color == s_teal);
+            teal.BringIntoView();
+            ClickWhenReachable(window, teal);
+
+            Assert.That(shape.Fill.Value, Is.TypeOf<Beutl.Media.SolidColorBrush>());
+            Assert.That(((Beutl.Media.SolidColorBrush)shape.Fill.Value!).Color.Value,
+                Is.EqualTo(Beutl.Media.Color.FromUInt32(s_teal.ToUInt32())));
+            Assert.That(presenter.GetVisualDescendants().OfType<Avalonia.Controls.Primitives.ToggleButton>()
+                .Single(b => b.Name == "SolidBrushTabButton").IsChecked, Is.True);
+
+            ClickWhenReachable(window, editor.BrushPreviewButton);
+            Assert.That(service.RecentColors, Is.EqualTo(new[] { s_teal }));
+
+            Assert.That(history.History.Undo(), Is.True);
+            Assert.That(shape.Fill.Value, Is.Null, "One Undo takes back the whole pick.");
+            Assert.That(history.History.Redo(), Is.True);
+            Assert.That((shape.Fill.Value as Beutl.Media.SolidColorBrush)?.Color.Value,
+                Is.EqualTo(Beutl.Media.Color.FromUInt32(s_teal.ToUInt32())), "Redo brings the teal brush back.");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    // A host that colors only a brush it has, as the brush editor did before, makes no brush of a color picked without
+    // one. The pick then goes through the solid tab, as choosing that tab and then the color does.
+    [AvaloniaTest]
+    public void A_host_that_makes_no_brush_of_a_picked_color_gets_one_from_the_solid_tab()
+    {
+        var flyout = new BrushEditorFlyout();
+        var target = new Border { Width = 40, Height = 24 };
+        var window = new Window { Content = target, Width = 900, Height = 900 };
+        var brushTypes = new List<BrushType>();
+        var colors = new List<Color>();
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            flyout.ShowAt(target);
+            HeadlessTestHelpers.Render();
+            var presenter = window.GetVisualDescendants().OfType<BrushEditorFlyoutPresenter>().Single();
+
+            // Opened without a brush, the flyout already asked for none; only what the pick asks for counts.
+            flyout.BrushTypeChanged += (_, type) =>
+            {
+                brushTypes.Add(type);
+                if (type != BrushType.SolidColorBrush)
+                    return;
+
+                flyout.Brush = new Avalonia.Media.SolidColorBrush(Avalonia.Media.Colors.White);
+                flyout.OriginalBrush = new Beutl.Media.SolidColorBrush { Color = { Value = Beutl.Media.Colors.White } };
+            };
+            flyout.ColorConfirmed += (_, e) =>
+            {
+                if (flyout.OriginalBrush is Beutl.Media.SolidColorBrush)
+                    colors.Add((Color)e.NewValue);
+            };
+
+            presenter.SetColorPaletteItem(s_teal);
+
+            Assert.That(brushTypes, Is.EqualTo(new[] { BrushType.SolidColorBrush }), "The solid tab asks for a brush once.");
+            Assert.That(colors, Is.EqualTo(new[] { s_teal }), "The color goes to the brush the host made.");
+            Assert.That((Color)((SimpleColorPicker)presenter.Content!).Color, Is.EqualTo(s_teal));
+            Assert.That(presenter.GetVisualDescendants().OfType<Avalonia.Controls.Primitives.ToggleButton>()
+                .Single(b => b.Name == "SolidBrushTabButton").IsChecked, Is.True);
+        }
+        finally
+        {
+            flyout.Hide();
+            window.Close();
+        }
+    }
+
+    // The color buttons of layers, markers, gradient stops and settings open Beutl's picker, palettes included. A
+    // layer's color is opaque, and the button applies the color confirmed, not the one picked before.
+    [AvaloniaTest]
+    public void A_color_button_without_alpha_applies_the_confirmed_color_as_opaque()
+    {
+        var service = new ColorPaletteService(new TestPreferences());
+        Color black = Color.FromUInt32(0xFF000000);
+        var button = new SimpleColorPickerButton
+        {
+            Color = black,
+            IsAlphaEnabled = false,
+            Margin = new Thickness(20),
+        };
+        var confirmed = new List<(Color OldValue, Color NewValue)>();
+        button.ColorConfirmed += (_, args) => confirmed.Add(args);
+        var window = new Window { Content = button, Width = 600, Height = 900, RequestedThemeVariant = ThemeVariant.Dark };
+        ColorPaletteService.SetService(window, service);
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+            ClickWhenReachable(window, button.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "PART_Button"));
+            var presenter = window.GetVisualDescendants().OfType<SimpleColorPickerFlyoutPresenter>().Single();
+            var picker = (SimpleColorPicker)presenter.Content!;
+            Assert.That(presenter.GetVisualDescendants().OfType<TextBox>().Single(b => b.Name == "OpacityBox").IsEffectivelyVisible,
+                Is.False, "A picker without alpha shows no opacity.");
+
+            ClickWhenReachable(window, presenter.GetVisualDescendants().OfType<RadioButton>().Single(b => b.Name == "PaletteTabButton"));
+            HeadlessCapture.SaveIfRequested(presenter, nameof(ColorPaletteViewTests), "color-button-palette-tab");
+            ClickWhenReachable(window, presenter.GetVisualDescendants().OfType<ColorPaletteItem>().First(i => i.Color.A == 0));
+            Assert.That((Color)picker.Color, Is.EqualTo(Color.FromUInt32(0xFFFFFFFF)), "Transparent picks its color, opaque.");
+
+            ColorPaletteItem teal = presenter.GetVisualDescendants().OfType<ColorPaletteItem>().First(i => i.Color == s_teal);
+            teal.BringIntoView();
+            ClickWhenReachable(window, teal);
+            Assert.That(button.Color, Is.EqualTo(black), "Nothing applies before the picker is confirmed.");
+
+            ClickWhenReachable(window, presenter.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "AcceptButton"));
+            Assert.Multiple(() =>
+            {
+                Assert.That(button.Color, Is.EqualTo(s_teal));
+                Assert.That(confirmed, Is.EqualTo(new[] { (black, s_teal) }));
+                Assert.That(service.RecentColors, Is.EqualTo(new[] { s_teal }));
+                Assert.That(window.GetVisualDescendants().OfType<SimpleColorPickerFlyoutPresenter>(), Is.Empty);
+            });
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    // Moves the pointer onto the control first: a slow frame lets the tooltip of what it rested on before open, and
+    // that tooltip can cover a picker that opened under it.
+    private static void ClickWhenReachable(Window window, Control control)
+    {
+        Point center = HeadlessTestHelpers.Center(control, window);
+        window.MouseMove(center);
+        TimelineTestHost.WaitForHitTest(window, control, center);
+        HeadlessTestHelpers.Click(control, ticks: 3);
+    }
+
+    // Recent colors red and teal, a project palette "Brand" with red and teal, and a palette "Mine" with blue.
+    private static ColorPaletteService CreateService()
+    {
+        var service = new ColorPaletteService(new TestPreferences());
+        service.AttachProjectHost(new TestProjectHost(
+            [new ColorPalette("Brand", [new PaletteColor(s_red.ToUInt32(), "Red"), new PaletteColor(s_teal.ToUInt32())])]));
+        service.AddPalette(PaletteScope.User, new ColorPalette("Mine", [new PaletteColor(0xFF0000FF, "Blue")]));
+        service.AddRecentColor(s_teal);
+        service.AddRecentColor(s_red);
+        return service;
+    }
+
+    private static IEnumerable<Grid> Headers(ColorPaletteView view)
+        => view.GetVisualDescendants().OfType<Grid>().Where(g => g.Classes.Contains("palette-header"));
+
+    private static Grid Header(ColorPaletteView view, string name)
+        => Headers(view).Single(g => NameOf(g) == name);
+
+    private static string? NameOf(Grid header)
+        => header.Children.OfType<TextBlock>().Single(t => t.Classes.Contains("palette-name")).Text;
+
+    private static string?[] HeaderNames(ColorPaletteView view) => [.. Headers(view).Select(NameOf)];
+
+    private static string?[] ProjectIcons(ColorPaletteView view)
+        => [.. Headers(view).Where(g => g.Children.Any(c => c.Classes.Contains("palette-project-icon"))).Select(NameOf)];
+
+    private static ColorSwatchPanel[] Panels(ColorPaletteView view)
+        => [.. view.GetVisualDescendants().OfType<ColorSwatchPanel>()];
+
+    private static IEnumerable<ColorPaletteItem> Swatches(ColorPaletteView view)
+        => view.GetVisualDescendants().OfType<ColorPaletteItem>();
+}

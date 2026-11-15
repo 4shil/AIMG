@@ -532,3 +532,538 @@ public class DockTabAddButtonTests
                     Is.True);
             });
 
+            // Enter opens the first pinned tool.
+            bottomPage.SearchBox.Focus();
+            window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+            HeadlessTestHelpers.Settle();
+            Assert.That(
+                (factory.GetAnchoredDock(DockAnchor.Bottom)!.ActiveDockable as BeutlToolDockable)?.ToolContext.Extension,
+                Is.SameAs(ColorScopesTabExtension.Instance));
+
+            NewToolTabDockable third = factory.OpenNewToolTab(factory.GetAnchoredDock(DockAnchor.Left)!);
+            HeadlessTestHelpers.Settle();
+            NewToolTabView thirdPage = view.GetVisualDescendants().OfType<NewToolTabView>()
+                .Single(page => ReferenceEquals(page.DataContext, third));
+            FindPinButton(thirdPage, ColorScopesTabExtension.Instance).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(pins, Is.EqualTo(new[] { NewToolTabDockable.GetPinKey(HistoryTabExtension.Instance) }));
+                Assert.That(third.PinnedItems, Is.Empty, "History is pinned but open.");
+                Assert.That(
+                    third.AvailableItems.Select(item => item.Extension),
+                    Does.Contain(ColorScopesTabExtension.Instance));
+            });
+        }
+        finally
+        {
+            pins.Clear();
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Empty_tab_follows_single_instance_tools_opened_and_closed_elsewhere()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await TestShell.OpenNewSceneEditorAsync("dock-tab-add-live");
+
+        var view = new EditView { DataContext = editor };
+        var window = new Window { Content = view, Width = 900, Height = 700 };
+
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+
+            BeutlDockFactory factory = editor.DockHost.Factory;
+            NewToolTabDockable newTab = factory.OpenNewToolTab(factory.GetAnchoredDock(DockAnchor.Left)!);
+            HeadlessTestHelpers.Settle();
+            NewToolTabView page = view.GetVisualDescendants().OfType<NewToolTabView>().Single();
+
+            Assert.That(FindToolButton(page, HistoryTabExtension.Instance).IsEnabled, Is.True);
+
+            Assert.That(
+                editor.DockHost.OpenToolTabFromExtension(
+                    HistoryTabExtension.Instance, factory.GetAnchoredDock(DockAnchor.Right)),
+                Is.True);
+            HeadlessTestHelpers.Settle();
+
+            Assert.That(FindToolButton(page, HistoryTabExtension.Instance).IsEnabled, Is.False);
+
+            BeutlToolDockable history = factory.EnumerateTools()
+                .Single(tool => tool.ToolContext.Extension == HistoryTabExtension.Instance);
+            editor.DockHost.CloseToolTab(history.ToolContext);
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(FindToolButton(page, HistoryTabExtension.Instance).IsEnabled, Is.True);
+                Assert.That(page.DataContext, Is.SameAs(newTab));
+            });
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Empty_tab_is_saved_and_restored_in_its_place()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await TestShell.OpenNewSceneEditorAsync("dock-tab-add-persist");
+        BeutlDockFactory factory = editor.DockHost.Factory;
+        IToolDock left = factory.GetAnchoredDock(DockAnchor.Left)!;
+        var newTab = new NewToolTabDockable(TestShell.Configuration.ViewConfig);
+        factory.InsertDockable(left, newTab, 0);
+        factory.SetActiveDockable(newTab);
+        int tabCount = left.VisibleDockables!.Count;
+
+        var json = new JsonObject();
+        editor.DockHost.WriteToJson(json);
+
+        var restored = new DockHostViewModel(editor);
+        try
+        {
+            restored.ReadFromJson(json);
+            HeadlessTestHelpers.Settle();
+
+            IToolDock restoredLeft = restored.Factory.GetAnchoredDock(DockAnchor.Left)!;
+            Assert.Multiple(() =>
+            {
+                Assert.That(restoredLeft.VisibleDockables, Has.Count.EqualTo(tabCount));
+                Assert.That(restoredLeft.VisibleDockables![0], Is.InstanceOf<NewToolTabDockable>());
+                Assert.That(restoredLeft.ActiveDockable, Is.SameAs(restoredLeft.VisibleDockables[0]));
+                Assert.That(
+                    ((NewToolTabDockable)restoredLeft.VisibleDockables[0]).FocusOnShow,
+                    Is.False,
+                    "A restored empty tab must not take the keyboard from the editor.");
+            });
+        }
+        finally
+        {
+            restored.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_layout_holding_only_an_empty_tab_restores_without_the_default_tools()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await TestShell.OpenNewSceneEditorAsync("dock-tab-add-only-new-tab");
+        BeutlDockFactory factory = editor.DockHost.Factory;
+        // The empty tab keeps the left dock alive, so the default tools would have a place to go.
+        factory.OpenNewToolTab(factory.GetAnchoredDock(DockAnchor.Left)!);
+        foreach (BeutlToolDockable tool in factory.EnumerateTools().ToArray())
+        {
+            editor.DockHost.CloseToolTab(tool.ToolContext);
+        }
+
+        Assert.That(factory.EnumerateTools(), Is.Empty);
+
+        var json = new JsonObject();
+        editor.DockHost.WriteToJson(json);
+        JsonObject captured = editor.DockHost.CaptureLayout();
+
+        var restored = new DockHostViewModel(editor);
+        try
+        {
+            restored.ReadFromJson(json);
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(restored.Factory.EnumerateTools(), Is.Empty, "The empty tab is the user's layout, not a broken one.");
+                Assert.That(
+                    BeutlDockFactory.Traverse(restored.Layout.Value).OfType<NewToolTabDockable>().Count(),
+                    Is.EqualTo(1));
+            });
+        }
+        finally
+        {
+            restored.Dispose();
+        }
+
+        Assert.That(editor.DockHost.ApplyLayout(captured), Is.True);
+        HeadlessTestHelpers.Settle();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(factory.EnumerateTools(), Is.Empty, "Applying a saved layout keeps it as saved.");
+            Assert.That(
+                BeutlDockFactory.Traverse(editor.DockHost.Layout.Value).OfType<NewToolTabDockable>().Count(),
+                Is.EqualTo(1));
+        });
+    }
+
+    [AvaloniaTest]
+    [TestCase(240, 1)]
+    [TestCase(320, 1)]
+    [TestCase(420, 2)]
+    [TestCase(1100, 3)]
+    public async Task Tool_grid_adds_columns_as_the_page_widens(int width, int columns)
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await TestShell.OpenNewSceneEditorAsync($"dock-tab-add-columns-{width}");
+        CultureInfo previousCulture = CultureInfo.CurrentUICulture;
+        // Japanese names are the longest and need the taller line box.
+        CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo("ja-JP");
+        BeutlDockFactory factory = editor.DockHost.Factory;
+        NewToolTabDockable newTab = factory.OpenNewToolTab(factory.GetAnchoredDock(DockAnchor.Left)!);
+        newTab.Refresh();
+        Assert.That(newTab.AvailableItems, Has.Count.GreaterThanOrEqualTo(8));
+
+        var page = new NewToolTabView { DataContext = newTab };
+        var window = new Window { Content = page, Width = width, Height = 600 };
+
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+
+            Control[] tiles = Enumerable.Range(0, 8)
+                .Select(index => page.AvailableList.TryGetElement(index))
+                .OfType<Control>()
+                .ToArray();
+            Assert.That(tiles, Has.Length.EqualTo(8));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(tiles.Select(tile => Math.Round(tile.Bounds.X)).Distinct().Count(), Is.EqualTo(columns));
+                // Long names wrap rather than widen a tile past its column.
+                Assert.That(tiles.Max(tile => tile.Bounds.Right), Is.LessThanOrEqualTo(page.AvailableList.Bounds.Width + 0.5));
+                Assert.That(tiles.Select(tile => tile.Bounds.Height).Distinct().Count(), Is.EqualTo(1));
+                foreach (TextBlock name in tiles.SelectMany(tile => tile.GetVisualDescendants().OfType<TextBlock>()))
+                {
+                    Assert.That(
+                        name.TextLayout.TextLines.Any(line => line.HasCollapsed),
+                        Is.False,
+                        $"'{name.Text}' should wrap within two lines, not be cut off.");
+                }
+            });
+        }
+        finally
+        {
+            CultureInfo.CurrentUICulture = previousCulture;
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Empty_tab_lists_a_tool_installed_while_it_is_shown()
+    {
+        const int packageId = -42_755;
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await TestShell.OpenNewSceneEditorAsync("dock-tab-add-installed");
+
+        var view = new EditView { DataContext = editor };
+        var window = new Window { Content = view, Width = 900, Height = 700 };
+        var installed = new InstalledToolTabExtension();
+
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+
+            BeutlDockFactory factory = editor.DockHost.Factory;
+            NewToolTabDockable newTab = factory.OpenNewToolTab(factory.GetAnchoredDock(DockAnchor.Left)!);
+            HeadlessTestHelpers.Settle();
+            Assert.That(newTab.AvailableItems.Select(item => item.Extension), Does.Not.Contain(installed));
+
+            // Package installs register from a worker thread.
+            Task.Run(() => TestShell.Extensions.AddExtensions(packageId, [installed])).Wait();
+            HeadlessTestHelpers.Settle();
+            newTab.SearchText = "installed";
+            Assert.Multiple(() =>
+            {
+                Assert.That(newTab.AvailableItems.Select(item => item.Extension), Does.Contain(installed));
+                Assert.That(newTab.References(installed), Is.True);
+            });
+
+            _ = TestShell.Extensions.RemoveExtensions(packageId);
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(newTab.AvailableItems.Select(item => item.Extension), Does.Not.Contain(installed));
+                Assert.That(newTab.References(installed), Is.False, "A removed tool must not stay cached.");
+            });
+        }
+        finally
+        {
+            _ = TestShell.Extensions.RemoveExtensions(packageId);
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_hidden_empty_tab_does_not_hold_on_to_a_removed_tool()
+    {
+        const int packageId = -42_756;
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await TestShell.OpenNewSceneEditorAsync("dock-tab-add-hidden-release");
+
+        var view = new EditView { DataContext = editor };
+        var window = new Window { Content = view, Width = 900, Height = 700 };
+        var installed = new InstalledToolTabExtension();
+
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render();
+
+            BeutlDockFactory factory = editor.DockHost.Factory;
+            IToolDock left = factory.GetAnchoredDock(DockAnchor.Left)!;
+            IDockable neighbour = left.VisibleDockables!.OfType<BeutlToolDockable>().First();
+            NewToolTabDockable newTab = factory.OpenNewToolTab(left);
+            TestShell.Extensions.AddExtensions(packageId, [installed]);
+            HeadlessTestHelpers.Settle();
+            Assert.That(newTab.References(installed), Is.True);
+
+            // Another tab in the dock takes over, so no page shows the empty tab any more.
+            factory.SetActiveDockable(neighbour);
+            HeadlessTestHelpers.Settle();
+            Assert.That(
+                view.GetVisualDescendants().OfType<NewToolTabView>().Any(page => ReferenceEquals(page.DataContext, newTab)),
+                Is.False);
+
+            _ = TestShell.Extensions.RemoveExtensions(packageId);
+            HeadlessTestHelpers.Settle();
+            Assert.That(newTab.References(installed), Is.False, "A hidden tab hears no extension changes.");
+
+            factory.SetActiveDockable(newTab);
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(newTab.AvailableItems, Is.Not.Empty, "Showing the tab again lists the tools again.");
+                Assert.That(newTab.References(installed), Is.False);
+            });
+        }
+        finally
+        {
+            _ = TestShell.Extensions.RemoveExtensions(packageId);
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    [Test]
+    public void Pin_keys_name_the_assembly_but_not_its_version()
+    {
+        Type probe = typeof(PinKeyProbe.PinKeyProbeToolTabExtension);
+        string key = NewToolTabDockable.GetPinKey(new PinKeyProbe.PinKeyProbeToolTabExtension());
+        Assume.That(probe.FullName, Does.Not.Contain(probe.Assembly.GetName().Name));
+
+        Assert.Multiple(() =>
+        {
+            // Same-named types from two packages must not share a pin.
+            Assert.That(key, Does.Contain(probe.Assembly.GetName().Name));
+            // A package update must not drop its pins.
+            Assert.That(key, Does.Not.Contain(probe.Assembly.GetName().Version!.ToString()));
+        });
+    }
+
+    // A pin is read like any other type name, so one saved before the tool's type was renamed or moved still pins
+    // it (FormerPersistedNameAttribute). Unpinning removes that pin, and pinning again saves the current name.
+    [AvaloniaTest]
+    public void A_pin_saved_under_a_former_name_pins_the_tool_until_it_is_unpinned()
+    {
+        IListProperty<string> pins = TestShell.Configuration.ViewConfig.PinnedToolTabs;
+        string[] saved = [.. pins];
+        var extension = new RenamedToolTabExtension();
+        var newTab = new NewToolTabDockable(TestShell.Configuration.ViewConfig);
+        try
+        {
+            pins.Replace([RenamedToolTabExtension.FormerName]);
+            int pinnedAt = NewToolTabDockable.IndexOfPin(pins, extension);
+
+            newTab.TogglePin(extension);
+            string[] afterUnpin = [.. pins];
+            newTab.TogglePin(extension);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(pinnedAt, Is.EqualTo(0));
+                Assert.That(afterUnpin, Is.Empty);
+                Assert.That(pins, Is.EqualTo(new[] { NewToolTabDockable.GetPinKey(extension) }));
+            });
+        }
+        finally
+        {
+            pins.Replace(saved);
+        }
+    }
+
+    // The list can hold both names of a tool, for example after a build that did not read the former name let the
+    // user pin the tool again. Unpinning removes every pin of the tool and keeps the others.
+    [AvaloniaTest]
+    public void Unpinning_removes_every_pin_of_the_tool()
+    {
+        IListProperty<string> pins = TestShell.Configuration.ViewConfig.PinnedToolTabs;
+        string[] saved = [.. pins];
+        var extension = new RenamedToolTabExtension();
+        var newTab = new NewToolTabDockable(TestShell.Configuration.ViewConfig);
+        string other = NewToolTabDockable.GetPinKey(HistoryTabExtension.Instance);
+        try
+        {
+            pins.Replace([RenamedToolTabExtension.FormerName, other, NewToolTabDockable.GetPinKey(extension)]);
+
+            newTab.TogglePin(extension);
+
+            Assert.That(pins, Is.EqualTo(new[] { other }));
+        }
+        finally
+        {
+            pins.Replace(saved);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Extension_returning_success_with_a_null_context_is_rejected()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await TestShell.OpenNewSceneEditorAsync("dock-tab-add-null-context");
+        IToolDock target = editor.DockHost.Factory.GetAnchoredDock(DockAnchor.Left)!;
+
+        bool opened = editor.DockHost.OpenToolTabFromExtension(new NullContextToolTabExtension(), target);
+
+        Assert.That(opened, Is.False);
+    }
+
+    // Hovers the target and checks that the visual fades in for it. The clock stands still in between, as a slow machine takes
+    // longer to get from the move to the check than the fade lasts.
+    internal static void AssertFadesInOnHover(Visual visual, Visual target, Window window)
+    {
+        using var clock = new FrameClock(window);
+        window.MouseMove(HeadlessTestHelpers.Center(target, window));
+        clock.Advance(TimeSpan.FromMilliseconds(50));
+        Assert.That(visual.Opacity, Is.InRange(0.02, 0.98), "It did not fade in.");
+        clock.Advance(TimeSpan.FromMilliseconds(300));
+        Assert.That(visual.Opacity, Is.EqualTo(1));
+    }
+
+    // Renders frames until the visual's opacity, which fades like a list row's actions, reaches the given value.
+    internal static Task UntilOpacity(Visual visual, double opacity)
+    {
+        return HeadlessTestHelpers.WaitUntilAsync(() =>
+        {
+            HeadlessTestHelpers.Render();
+            return visual.Opacity == opacity;
+        }, message: $"The opacity did not reach {opacity}.");
+    }
+
+    private static ToolTabAddButton? FindAddButton(Visual root)
+    {
+        return root.GetVisualDescendants().OfType<ToolTabAddButton>().SingleOrDefault();
+    }
+
+    // The lists virtualize, so a tool scrolled out of view has no row until one is requested.
+    private static Panel FindToolRow(NewToolTabView page, ToolTabExtension extension)
+    {
+        var newTab = (NewToolTabDockable)page.DataContext!;
+        foreach ((IReadOnlyList<NewToolTabItem> items, ItemsRepeater list) in new[]
+                 {
+                     (newTab.PinnedItems, page.PinnedList),
+                     (newTab.AvailableItems, page.AvailableList),
+                     (newTab.OpenItems, page.OpenList),
+                 })
+        {
+            int index = items.ToList().FindIndex(item => ReferenceEquals(item.Extension, extension));
+            if (index < 0) continue;
+
+            var row = (Panel)list.GetOrCreateElement(index);
+            Assert.That(row.DataContext, Is.SameAs(items[index]));
+            return row;
+        }
+
+        Assert.Fail($"{extension.Name} is not listed.");
+        return null!;
+    }
+
+    private static Button FindToolButton(NewToolTabView page, ToolTabExtension extension)
+    {
+        return NewToolTabView.FindToolButton(FindToolRow(page, extension))!;
+    }
+
+    private static Button FindPinButton(NewToolTabView page, ToolTabExtension extension)
+    {
+        return FindToolRow(page, extension).Children.OfType<Button>().Single(button => button.Classes.Contains("pin"));
+    }
+
+    private sealed class InstalledToolTabExtension : ToolTabExtension
+    {
+        public override string Name => "Installed test tool";
+
+        public override string DisplayName => "Installed test tool";
+
+        public override string? Header => "Installed test tool";
+
+        public override bool CanMultiple => true;
+
+        public override bool TryCreateContent(
+            IEditorContext editorContext,
+            [NotNullWhen(true)] out Control? control)
+        {
+            control = null;
+            return false;
+        }
+
+        public override bool TryCreateContext(
+            IEditorContext editorContext,
+            [NotNullWhen(true)] out IToolContext? context)
+        {
+            context = null;
+            return false;
+        }
+    }
+
+    private sealed class NullContextToolTabExtension : ToolTabExtension
+    {
+        public override bool CanMultiple => true;
+
+        public override bool TryCreateContent(
+            IEditorContext editorContext,
+            [NotNullWhen(true)] out Control? control)
+        {
+            control = null;
+            return false;
+        }
+
+        public override bool TryCreateContext(
+            IEditorContext editorContext,
+            [NotNullWhen(true)] out IToolContext? context)
+        {
+            context = null!;
+            return true;
+        }
+    }
+
+    [FormerPersistedName(FormerName)]
+    private sealed class RenamedToolTabExtension : ToolTabExtension
+    {
+        public const string FormerName = "[Beutl.HeadlessUITests]Former.Namespace:FormerToolTabExtension";
+
+        public override bool CanMultiple => false;
+
+        public override bool TryCreateContent(
+            IEditorContext editorContext,
+            [NotNullWhen(true)] out Control? control)
+        {
+            control = null;
+            return false;
+        }
+
+        public override bool TryCreateContext(
+            IEditorContext editorContext,
+            [NotNullWhen(true)] out IToolContext? context)
+        {
+            context = null;
+            return false;
+        }
+    }
+}

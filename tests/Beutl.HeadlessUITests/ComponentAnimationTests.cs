@@ -482,3 +482,488 @@ public class ComponentAnimationTests
 
     [AvaloniaTest]
     public async Task Graph_and_inline_timeline_find_independent_tracks_and_restore_selection()
+    {
+        await TestReset.ResetShellAsync();
+        using var scope = await GraphScope.CreateAsync();
+        var owner = new ComponentTestObject<Vector3>();
+        owner.Value.Value = new Vector3(10, 20, 30);
+        Element element = scope.Model.Element!;
+        element.Objects.Add(owner);
+        var split = ComponentAnimations.Separate(owner.Value);
+        scope.Model.HistoryManager.Commit();
+        using var graph = new GraphEditorTabViewModel(scope.Model.EditorContext);
+        graph.Element.Value = element;
+        var parent = graph.TreeItems.Single(x => x.Children.Any(c => ReferenceEquals(c.Property, owner.Value)))
+            .Children.Single(c => ReferenceEquals(c.Property, owner.Value));
+        Assert.That(parent.Children.Select(c => c.Name.Value), Is.EqualTo(new[] { "X", "Y", "Z" }));
+        graph.EnableAnimation(parent.Children[0]);
+        var x = split.Components[0];
+        var animation = x.GetKeyFrameAnimation()!;
+        Assert.That(animation.KeyFrames.Count, Is.EqualTo(1));
+        Assert.That(split.Components[1].GetKeyFrameAnimation(), Is.Null);
+        Assert.That(graph.Items.Any(item => ReferenceEquals(item.Object, animation)), Is.True);
+
+        using var timeline = new TimelineTabViewModel(scope.Model.EditorContext);
+        timeline.AttachInline((IAnimatablePropertyAdapter)PropertyAdapterFactory.CreateAdapter(x, (CoreObject)split), element);
+        var state = new JsonObject();
+        timeline.WriteToJson(state);
+        using var restored = new TimelineTabViewModel(scope.Model.EditorContext);
+        restored.ReadFromJson(state);
+        Assert.That(restored.Inlines.Select(i => i.Property.Animation), Does.Contain(animation));
+        graph.RemoveAnimation(parent.Children[0]);
+        Assert.That(x.GetKeyFrameAnimation(), Is.Null);
+        Assert.That(owner.Value.GetPropertyAnimation(), Is.SameAs(split));
+    }
+
+    [Test]
+    public void Separation_preserves_expression_chain_and_fixed_components()
+    {
+        var owner = new ComponentTestObject<Vector2>();
+        owner.Value.Value = new Vector2(10, 20);
+        owner.Value.Expression = Expression.Create<Vector2>("new System.Numerics.Vector2(7, 9)");
+        var split = ComponentAnimations.Separate(owner.Value);
+        Assert.That(owner.Value.HasExpression, Is.True);
+        Assert.That(owner.Value.Expression!.Replaced, Is.SameAs(split));
+        var copy = (ComponentTestObject<Vector2>)CoreSerializer.DeserializeFromJsonObject(CoreSerializer.SerializeToJsonObject(owner), typeof(ComponentTestObject<Vector2>));
+        Assert.That(copy.Value.Expression!.Replaced, Is.InstanceOf<IComponentAnimation>());
+        Assert.That(copy.Value.Evaluate(new EvaluationContext(MediaTime.Zero)), Is.EqualTo(new Vector2(7, 9)));
+        copy.Value.Expression = null;
+        Assert.That(copy.Value.HasExpression, Is.False);
+        Assert.That(copy.Value.Evaluate(new EvaluationContext(MediaTime.Zero)), Is.EqualTo(new Vector2(10, 20)));
+    }
+
+    [Test]
+    public void Component_expressions_share_the_owners_evaluation_context()
+    {
+        var owner = new ComponentTestObject<Vector2>();
+        owner.Value.Value = new Vector2(10, 20);
+        var split = ComponentAnimations.Separate(owner.Value);
+        ((IExpressionProperty<float>)split.Components[0]).Expression = new OwnerReference(owner.Value);
+        Assert.That(owner.Value.Evaluate(new EvaluationContext(MediaTime.Zero)), Is.EqualTo(new Vector2(0, 20)));
+    }
+
+    private sealed class OwnerReference(IExpressionProperty<Vector2> owner) : IExpression<float>
+    {
+        public string ExpressionString => "owner.X";
+        public bool Validate(out string? error) { error = null; return true; }
+        public float Evaluate(ExpressionContext context)
+        {
+            Assert.That(context.IsEvaluating(owner), Is.True, "The aggregate must stay on the expression stack.");
+            return owner.Evaluate(context).X;
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Component_expression_timing_matches_rendering_in_both_editors(bool roundTrip)
+    {
+        var owner = new ComponentTestObject<Vector4>();
+        owner.IsTimeAnchor.Value = true;
+        owner.TimeRange.Value = new TimeRange(MediaTime.FromSeconds(5), MediaTime.FromSeconds(10));
+        var split = (IComponentAnimation<Vector4>)ComponentAnimations.Separate(owner.Value);
+        string[] expressions = ["(float)Time", "(float)Start", "(float)Duration", "(float)Progress"];
+        for (int i = 0; i < expressions.Length; i++)
+            ((IExpressionProperty<float>)split.Components[i]).Expression = Expression.Create<float>(expressions[i]);
+        if (roundTrip)
+            owner = (ComponentTestObject<Vector4>)CoreSerializer.DeserializeFromJsonObject(CoreSerializer.SerializeToJsonObject(owner), typeof(ComponentTestObject<Vector4>));
+        ((IModifiableHierarchical)new ComponentTestRoot()).AddChild(owner);
+        split = (IComponentAnimation<Vector4>)owner.Value.GetPropertyAnimation()!;
+        using var time = new ReactivePropertySlim<MediaTime>(MediaTime.FromSeconds(5));
+        var clock = new Mock<IEditorClock>();
+        clock.SetupGet(value => value.CurrentTime).Returns(time);
+        var services = new PropertyEditorTestHost.ServiceVisitor((typeof(IEditorClock), clock.Object));
+        using var combined = new ValueEditorViewModel<Vector4>(new AnimatablePropertyAdapter<Vector4>(owner.Value, owner));
+        combined.Accept(services);
+        var components = split.Components.Select(property => new ValueEditorViewModel<float>(
+            (IPropertyAdapter<float>)PropertyAdapterFactory.CreateAdapter(property, (CoreObject)split))).ToArray();
+        try
+        {
+            foreach (var component in components) component.Accept(services);
+            Check(new Vector4(0, 5, 10, 0));
+            time.Value = MediaTime.FromSeconds(7);
+            Check(new Vector4(2, 5, 10, 0.2f));
+            owner.TimeRange.Value = new TimeRange(MediaTime.FromSeconds(6), MediaTime.FromSeconds(20));
+            Check(new Vector4(1, 6, 20, 0.05f));
+            time.Value = MediaTime.FromSeconds(8);
+            Check(new Vector4(2, 6, 20, 0.1f));
+        }
+        finally
+        {
+            foreach (var component in components) component.Dispose();
+        }
+
+        void Check(Vector4 expected)
+        {
+            Assert.Multiple(() =>
+            {
+                Assert.That(owner.Value.Evaluate(new EvaluationContext(time.Value)), Is.EqualTo(expected), "rendering");
+                Assert.That(split.EvaluateAt(time.Value), Is.EqualTo(expected), "canvas editing");
+                Assert.That(split.GetEditingValue(time.Value), Is.EqualTo(expected), "component editing");
+                Assert.That(combined.Value.Value, Is.EqualTo(expected), "combined editor");
+                Assert.That(components.Select(component => component.Value.Value),
+                    Is.EqualTo(new[] { expected.X, expected.Y, expected.Z, expected.W }), "scalar editors");
+            });
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, "ja")]
+    [TestCase(true, "en")]
+    public void Separated_relative_units_can_change_without_losing_tracks(bool roundTrip, string language)
+    {
+        CultureInfo previousCulture = CultureInfo.CurrentUICulture;
+        CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo(language);
+        try
+        {
+            Check(new RelativePoint(0.25f, 0.5f, RelativeUnit.Relative), new RelativePoint(20, 30, RelativeUnit.Absolute),
+                value => value.Unit, (value, unit) => new RelativePoint(value.Point, unit));
+            Check(new RelativeRect(new Rect(0.25f, 0.5f, 0.75f, 1), RelativeUnit.Relative),
+                new RelativeRect(new Rect(20, 30, 40, 50), RelativeUnit.Absolute),
+                value => value.Unit, (value, unit) => new RelativeRect(value.Rect, unit));
+        }
+        finally { CultureInfo.CurrentUICulture = previousCulture; }
+
+        void Check<T>(T first, T last, Func<T, RelativeUnit> getUnit, Func<T, RelativeUnit, T> withUnit)
+        {
+            var owner = new ComponentTestObject<T>();
+            owner.Value.Value = first;
+            owner.IsTimeAnchor.Value = true;
+            owner.TimeRange.Value = new TimeRange(MediaTime.FromSeconds(5), MediaTime.FromSeconds(10));
+            var animation = new KeyFrameAnimation<T>();
+            animation.KeyFrames.Add(new KeyFrame<T> { Value = { Value = first } });
+            animation.KeyFrames.Add(new KeyFrame<T> { KeyTime = { Value = MediaTime.FromSeconds(2) }, Value = { Value = last } });
+            owner.Value.SetKeyFrameAnimation(animation);
+            var split = (ComponentAnimation<T, float>)ComponentAnimations.Separate(owner.Value);
+            ((IExpressionProperty<float>)split.Components[0]).Expression = Expression.Create<float>("0.25f");
+            if (roundTrip)
+                owner = (ComponentTestObject<T>)CoreSerializer.DeserializeFromJsonObject(CoreSerializer.SerializeToJsonObject(owner), typeof(ComponentTestObject<T>));
+            ((IModifiableHierarchical)new ComponentTestRoot()).AddChild(owner);
+            split = (ComponentAnimation<T, float>)owner.Value.GetPropertyAnimation()!;
+            var unitSource = split.UnitSource.Value;
+            string tracks = TrackSnapshot();
+            using var time = new ReactivePropertySlim<MediaTime>(MediaTime.FromSeconds(5));
+            var clock = new Mock<IEditorClock>();
+            clock.SetupGet(value => value.CurrentTime).Returns(time);
+            using var history = new PropertyEditorTestHost.HistoryScope(owner);
+            var (vm, control) = PropertyEditorTestHost.CreateControl(new AnimatablePropertyAdapter<T>(owner.Value, owner));
+            using (vm)
+            {
+                vm.Accept(new PropertyEditorTestHost.ServiceVisitor((typeof(IEditorClock), clock.Object), (typeof(HistoryManager), history.History)));
+                var window = new Window
+                {
+                    Width = language == "ja" ? 280 : 480,
+                    Height = 480,
+                    Content = control,
+                    RequestedThemeVariant = language == "ja" ? ThemeVariant.Dark : ThemeVariant.Light
+                };
+                try
+                {
+                    window.Show();
+                    HeadlessTestHelpers.Render(3);
+                    Assert.That(control.GetVisualDescendants().OfType<PropertyEditor>()
+                        .Where(editor => editor is RelativePointEditor or RelativeRectEditor).All(editor => !editor.IsEffectivelyVisible), Is.True);
+                    var unitEditor = control.GetVisualDescendants().OfType<EnumEditor>().Single(editor => editor.IsEffectivelyVisible);
+                    var combo = unitEditor.GetVisualDescendants().OfType<ComboBox>().Single();
+                    Assert.That(combo.SelectedIndex, Is.EqualTo((int)RelativeUnit.Relative));
+                    time.Value = MediaTime.FromSeconds(7);
+                    Assert.That(combo.SelectedIndex, Is.EqualTo((int)RelativeUnit.Absolute));
+                    time.Value = MediaTime.FromSeconds(5);
+                    Assert.That(combo.SelectedIndex, Is.EqualTo((int)RelativeUnit.Relative));
+                    Assert.That(split.UnitSource.Value, Is.SameAs(unitSource), "displaying or seeking must not replace the inherited unit schedule");
+
+                    T evaluated = owner.Value.Evaluate(new EvaluationContext(time.Value));
+                    combo.SelectedIndex = (int)RelativeUnit.Absolute;
+                    HeadlessTestHelpers.Render(3);
+                    Assert.That(owner.Value.Evaluate(new EvaluationContext(time.Value)), Is.EqualTo(withUnit(evaluated, RelativeUnit.Absolute)));
+                    Assert.That(split.UnitSource.Value, Is.Null);
+                    Assert.That(TrackSnapshot(), Is.EqualTo(tracks));
+                    history.History.Undo();
+                    HeadlessTestHelpers.Render(3);
+                    Assert.That(split.UnitSource.Value, Is.SameAs(unitSource));
+                    Assert.That(combo.SelectedIndex, Is.EqualTo((int)RelativeUnit.Relative));
+                    history.History.Redo();
+                    HeadlessTestHelpers.Render(3);
+                    Assert.That(split.UnitSource.Value, Is.Null);
+                    Assert.That(combo.SelectedIndex, Is.EqualTo((int)RelativeUnit.Absolute));
+                    var copy = (ComponentTestObject<T>)CoreSerializer.DeserializeFromJsonObject(CoreSerializer.SerializeToJsonObject(owner), typeof(ComponentTestObject<T>));
+                    Assert.That(getUnit(copy.Value.Evaluate(new EvaluationContext(time.Value))), Is.EqualTo(RelativeUnit.Absolute));
+                    combo.SelectedIndex = (int)RelativeUnit.Relative;
+                    HeadlessTestHelpers.Render(3);
+                    Assert.That(owner.Value.Evaluate(new EvaluationContext(time.Value)), Is.EqualTo(evaluated));
+                    Assert.That(TrackSnapshot(), Is.EqualTo(tracks));
+                    if (Environment.GetEnvironmentVariable("BEUTL_COMPONENT_CAPTURE") is { } directory)
+                    {
+                        using var frame = window.CaptureRenderedFrame();
+                        frame!.Save(System.IO.Path.Combine(directory, $"components-{typeof(T).Name}-{language}.png"), Avalonia.Media.Imaging.PngBitmapEncoderOptions.Default);
+                        combo.IsDropDownOpen = true;
+                        HeadlessTestHelpers.Render(3);
+                        using var popup = TopLevel.GetTopLevel(window.OpenedPopups.Last().Child!)!.CaptureRenderedFrame();
+                        popup!.Save(System.IO.Path.Combine(directory, $"components-{typeof(T).Name}-units-{language}.png"), Avalonia.Media.Imaging.PngBitmapEncoderOptions.Default);
+                    }
+                }
+                finally { window.Close(); }
+            }
+
+            string TrackSnapshot()
+            {
+                JsonObject json = CoreSerializer.SerializeToJsonObject(split);
+                json.Remove(nameof(split.BaseValue));
+                json.Remove(nameof(split.UnitSource));
+                return json.ToJsonString();
+            }
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("ja")]
+    [TestCase("en")]
+    public void Separated_color_opens_with_localized_channels_without_the_combined_picker(string language)
+    {
+        CultureInfo previousCulture = CultureInfo.CurrentUICulture;
+        CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo(language);
+        try
+        {
+            var brush = new SolidColorBrush();
+            ComponentAnimations.Separate(brush.Color);
+            var (vm, control) = PropertyEditorTestHost.CreateControl(PropertyAdapterFactory.CreateAdapter(brush.Color, brush));
+            using (vm)
+            {
+                var window = new Window
+                {
+                    Width = 280,
+                    Height = 360,
+                    Content = control,
+                    RequestedThemeVariant = language == "ja" ? ThemeVariant.Light : ThemeVariant.Dark
+                };
+                try
+                {
+                    window.Show();
+                    HeadlessTestHelpers.Render(3);
+                    Assert.That(control.GetVisualDescendants().OfType<ColorEditor>().Single().IsEffectivelyVisible, Is.False);
+                    var split = (IComponentAnimation)brush.Color.GetPropertyAnimation()!;
+                    Assert.That(split.Components.Select(p => p.Name), Is.EqualTo(new[] { "R", "G", "B", "A" }));
+                    Assert.That(control.GetVisualDescendants().OfType<NumberEditor<byte>>()
+                        .Where(editor => editor.IsEffectivelyVisible).Select(editor => editor.Header),
+                        Is.EqualTo(language == "ja" ? new[] { "赤", "緑", "青", "不透明度" } : ["Red", "Green", "Blue", "Opacity"]));
+                    var parentMenu = control.GetVisualDescendants().OfType<PropertyEditorMenu>()
+                        .Single(item => ReferenceEquals(item.DataContext, vm) && item.IsEffectivelyVisible);
+                    var parentButton = parentMenu.GetVisualDescendants().OfType<Button>().First();
+                    parentButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    HeadlessTestHelpers.Render(3);
+                    var parentFlyout = (FAMenuFlyout)parentButton.ContextFlyout!;
+                    AssertComponentMenu(parentFlyout, separated: true);
+                    parentFlyout.Hide();
+                    if (Environment.GetEnvironmentVariable("BEUTL_COMPONENT_CAPTURE") is { } directory)
+                    {
+                        using var frame = window.CaptureRenderedFrame();
+                        frame!.Save(System.IO.Path.Combine(directory, $"components-color-{language}.png"), Avalonia.Media.Imaging.PngBitmapEncoderOptions.Default);
+                    }
+                }
+                finally { window.Close(); }
+            }
+        }
+        finally { CultureInfo.CurrentUICulture = previousCulture; }
+    }
+
+    [AvaloniaTest]
+    [TestCase(280, "ja")]
+    [TestCase(480, "en")]
+    public void Component_editors_render_with_individual_keyframe_menus(int width, string language)
+    {
+        CultureInfo previousCulture = CultureInfo.CurrentUICulture;
+        CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo(language);
+        try
+        {
+            var owner = new ComponentTestObject<Vector3>();
+            owner.Value.Value = new Vector3(10, 20, 30);
+            using var history = new PropertyEditorTestHost.HistoryScope(owner);
+            owner.Value.SetAttributes("Value", [new DisplayAttribute { Name = language == "ja" ? "位置" : "Position" }]);
+            var (vm, control) = PropertyEditorTestHost.CreateControl(new AnimatablePropertyAdapter<Vector3>(owner.Value, owner));
+            using (vm)
+            {
+                vm.Accept(PropertyEditorTestHost.ServiceVisitor.For(history.History, new Element()));
+                var window = new Window
+                {
+                    Width = width,
+                    Height = 360,
+                    Content = control,
+                    RequestedThemeVariant = language == "ja" ? ThemeVariant.Dark : ThemeVariant.Light
+                };
+                try
+                {
+                    window.Show();
+                    HeadlessTestHelpers.Render(3);
+                    var combined = control.GetVisualDescendants().OfType<Vector3Editor<float>>().Single();
+                    Assert.That(combined.IsEffectivelyVisible, Is.True);
+                    var button = ((Control)combined.MenuContent!).GetVisualDescendants().OfType<Button>().First();
+                    button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    var menu = (FAMenuFlyout)button.ContextFlyout!;
+                    HeadlessTestHelpers.Render(3);
+                    AssertComponentMenu(menu, separated: false, uniformVisible: true);
+                    menu.Items.OfType<FAMenuFlyoutItem>().Single(item => item.Name == "separateComponentsItem")
+                        .RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+                    menu.Hide();
+                    HeadlessTestHelpers.Render(3);
+                    Assert.That(combined.IsEffectivelyVisible, Is.False);
+                    Assert.That(control.GetVisualDescendants().OfType<TextBlock>()
+                        .Any(text => text.Text == vm.Header && text.IsEffectivelyVisible), Is.True);
+                    var tree = control.GetVisualDescendants().OfType<TreeLineDecorator>().Single();
+                    Assert.That(tree.IsEffectivelyVisible, Is.True);
+                    Assert.That(tree.LineBrush, Is.Not.Null);
+                    var editors = control.GetVisualDescendants().OfType<NumberEditor<float>>().ToArray();
+                    Assert.That(editors.Select(e => e.Header), Is.EqualTo(new[] { "X", "Y", "Z" }));
+                    Assert.That(editors.All(e => e.MenuContent != null && e.Bounds.Width > 0), Is.True);
+                    var componentButton = ((Control)editors[0].MenuContent!).GetVisualDescendants().OfType<Button>().First();
+                    componentButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    HeadlessTestHelpers.Render(3);
+                    var componentMenu = (FAMenuFlyout)componentButton.ContextFlyout!;
+                    AssertComponentMenu(componentMenu, separated: false, canSeparate: false);
+                    componentMenu.Hide();
+                    var input = editors[0].GetVisualDescendants().OfType<TextBox>().Single();
+                    input.Focus();
+                    input.SelectAll();
+                    window.KeyTextInput("75");
+                    editors[1].GetVisualDescendants().OfType<TextBox>().Single().Focus();
+                    HeadlessTestHelpers.Render(3);
+                    Assert.That(owner.Value.Evaluate(new EvaluationContext(MediaTime.Zero)), Is.EqualTo(new Vector3(75, 20, 30)));
+                    history.History.Undo();
+                    Assert.That(owner.Value.Evaluate(new EvaluationContext(MediaTime.Zero)), Is.EqualTo(new Vector3(10, 20, 30)));
+                    HeadlessTestHelpers.Render(3);
+                    history.History.Undo();
+                    HeadlessTestHelpers.Render(3);
+                    Assert.That(combined.IsEffectivelyVisible, Is.True);
+                    Assert.That(control.GetVisualDescendants().OfType<NumberEditor<float>>(), Is.Empty);
+                    history.History.Redo();
+                    HeadlessTestHelpers.Render(3);
+                    Assert.That(combined.IsEffectivelyVisible, Is.False);
+                    Assert.That(control.GetVisualDescendants().OfType<NumberEditor<float>>().Count(e => e.IsEffectivelyVisible), Is.EqualTo(3));
+                    Assert.That(Beutl.Language.Strings.SeparateComponents, Is.EqualTo(language == "ja" ? "成分を分離" : "Separate Components"));
+                    if (Environment.GetEnvironmentVariable("BEUTL_COMPONENT_CAPTURE") is { } directory)
+                    {
+                        using var frame = window.CaptureRenderedFrame();
+                        frame!.Save(System.IO.Path.Combine(directory, $"components-{width}-{language}.png"), Avalonia.Media.Imaging.PngBitmapEncoderOptions.Default);
+                    }
+
+                    var parentMenu = control.GetVisualDescendants().OfType<PropertyEditorMenu>()
+                        .Single(item => ReferenceEquals(item.DataContext, vm) && item.IsEffectivelyVisible);
+                    var parentButton = parentMenu.GetVisualDescendants().OfType<Button>().First();
+                    parentButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    var parentFlyout = (FAMenuFlyout)parentButton.ContextFlyout!;
+                    HeadlessTestHelpers.Render(3);
+                    AssertComponentMenu(parentFlyout, separated: true);
+                    var unseparate = parentFlyout.Items.OfType<FAMenuFlyoutItem>().Single(item => item.Name == "unseparateComponentsItem");
+                    Assert.That(unseparate.IsVisible, Is.True);
+                    Assert.That(unseparate.Text, Is.EqualTo(language == "ja" ? "成分の分離を解除" : "Unseparate Components"));
+                    if (Environment.GetEnvironmentVariable("BEUTL_COMPONENT_CAPTURE") is { } menuDirectory)
+                    {
+                        using var frame = TopLevel.GetTopLevel(unseparate)!.CaptureRenderedFrame();
+                        frame!.Save(System.IO.Path.Combine(menuDirectory, $"components-menu-{language}.png"), Avalonia.Media.Imaging.PngBitmapEncoderOptions.Default);
+                    }
+                    unseparate.RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+                    parentFlyout.Hide();
+                    HeadlessTestHelpers.Render(3);
+                    Assert.That(combined.IsEffectivelyVisible, Is.True);
+                    Assert.That(tree.IsEffectivelyVisible, Is.False);
+                    Assert.That(control.GetVisualDescendants().OfType<NumberEditor<float>>(), Is.Empty);
+                    button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    HeadlessTestHelpers.Render(3);
+                    AssertComponentMenu(menu, separated: false, uniformVisible: true);
+                    menu.Hide();
+                    history.History.Undo();
+                    HeadlessTestHelpers.Render(3);
+                    Assert.That(combined.IsEffectivelyVisible, Is.False);
+                    Assert.That(tree.IsEffectivelyVisible, Is.True);
+                    Assert.That(control.GetVisualDescendants().OfType<NumberEditor<float>>().Count(e => e.IsEffectivelyVisible), Is.EqualTo(3));
+                    parentButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    HeadlessTestHelpers.Render(3);
+                    AssertComponentMenu(parentFlyout, separated: true);
+                    parentFlyout.Hide();
+                    history.History.Redo();
+                    HeadlessTestHelpers.Render(3);
+                    Assert.That(combined.IsEffectivelyVisible, Is.True);
+                    Assert.That(tree.IsEffectivelyVisible, Is.False);
+                    button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    HeadlessTestHelpers.Render(3);
+                    AssertComponentMenu(menu, separated: false, uniformVisible: true);
+                    menu.Hide();
+
+                    // A pre-existing aggregate expression must not divert the parent button to the expression editor.
+                    owner.Value.Expression = Expression.Create<Vector3>("new System.Numerics.Vector3(7, 8, 9)");
+                    vm.SeparateComponents();
+                    var split = (IComponentAnimation<Vector3>)owner.Value.GetPropertyAnimation()!;
+                    var x = (AnimatableProperty<float>)split.Components[0];
+                    var xAnimation = new KeyFrameAnimation<float>();
+                    xAnimation.KeyFrames.Add(new KeyFrame<float> { Value = { Value = 10 } });
+                    xAnimation.KeyFrames.Add(new KeyFrame<float> { Value = { Value = 20 }, KeyTime = { Value = MediaTime.FromSeconds(2) } });
+                    x.SetKeyFrameAnimation(xAnimation);
+                    ((IExpressionProperty<float>)split.Components[1]).Expression = Expression.Create<float>("40f");
+                    history.History.Commit();
+                    HeadlessTestHelpers.Render(3);
+                    parentButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    HeadlessTestHelpers.Render(3);
+                    AssertComponentMenu(parentFlyout, separated: true, hasAggregateExpression: true);
+                    Assert.That(owner.Value.HasExpression, Is.True);
+                    Assert.That(window.OpenedPopups.Any(popup => popup.Child is ExpressionEditorFlyoutPresenter), Is.False);
+                    var removeExpression = parentFlyout.Items.OfType<FAMenuFlyoutItem>().Single(item => item.Name == "removeExpressionItem");
+                    Assert.That(removeExpression.IsEnabled, Is.True);
+                    if (Environment.GetEnvironmentVariable("BEUTL_COMPONENT_CAPTURE") is { } expressionDirectory)
+                    {
+                        using var frame = TopLevel.GetTopLevel(removeExpression)!.CaptureRenderedFrame();
+                        frame!.Save(System.IO.Path.Combine(expressionDirectory, $"components-existing-expression-{language}.png"), Avalonia.Media.Imaging.PngBitmapEncoderOptions.Default);
+                    }
+                    removeExpression.RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+                    HeadlessTestHelpers.Render(3);
+                    Assert.That(owner.Value.HasExpression, Is.False);
+                    Assert.That(owner.Value.GetPropertyAnimation(), Is.SameAs(split));
+                    Assert.That(x.GetKeyFrameAnimation(), Is.SameAs(xAnimation));
+                    Assert.That(owner.Value.Evaluate(new EvaluationContext(MediaTime.Zero)), Is.EqualTo(new Vector3(10, 40, 30)));
+                    Assert.That(removeExpression.IsVisible, Is.False);
+                    history.History.Undo();
+                    HeadlessTestHelpers.Render(3);
+                    Assert.That(owner.Value.Evaluate(new EvaluationContext(MediaTime.Zero)), Is.EqualTo(new Vector3(7, 8, 9)));
+                    Assert.That(removeExpression.IsVisible, Is.True);
+                    history.History.Redo();
+                    HeadlessTestHelpers.Render(3);
+                    Assert.That(owner.Value.GetPropertyAnimation(), Is.SameAs(split));
+                    Assert.That(xAnimation.KeyFrames.Count, Is.EqualTo(2));
+                    Assert.That(removeExpression.IsVisible, Is.False);
+                    parentFlyout.Hide();
+                }
+                finally { window.Close(); }
+            }
+        }
+        finally { CultureInfo.CurrentUICulture = previousCulture; }
+    }
+
+    private static void AssertComponentMenu(FAMenuFlyout menu, bool separated, bool canSeparate = true, bool uniformVisible = false,
+        bool hasAggregateExpression = false)
+    {
+        Assert.That(menu.IsOpen, Is.True);
+        var items = menu.Items.OfType<Control>().ToDictionary(item => item.Name!);
+        Assert.Multiple(() =>
+        {
+            Assert.That(items["separateComponentsItem"].IsVisible, Is.EqualTo(canSeparate && !separated), "separate components");
+            Assert.That(items["unseparateComponentsItem"].IsVisible, Is.EqualTo(separated), "unseparate components");
+            Assert.That(items["uniformEditorToggle"].IsVisible, Is.EqualTo(uniformVisible), "uniform value");
+            foreach (string name in new[] { "editAnimationItem", "editInlineAnimationItem", "removeAnimationItem", "editExpressionItem" })
+                Assert.That(items[name].IsVisible, Is.EqualTo(!separated), name);
+            Assert.That(items["removeExpressionItem"].IsVisible, Is.EqualTo(!separated || hasAggregateExpression), "remove expression");
+            Assert.That(items["expressionSeparator"].IsVisible, Is.EqualTo(!separated || hasAggregateExpression), "expression separator");
+        });
+    }
+}
+
+public sealed partial class ComponentTestObject<T> : EngineObject
+{
+    public ComponentTestObject() => ScanProperties<ComponentTestObject<T>>();
+    public AnimatableProperty<T> Value { get; } = new(default!);
+}
+
+internal sealed class ComponentTestRoot : Hierarchical, IHierarchicalRoot
+{
+    public event EventHandler<IHierarchical>? DescendantAttached;
+    public event EventHandler<IHierarchical>? DescendantDetached;
+    public void OnDescendantAttached(IHierarchical descendant) => DescendantAttached?.Invoke(this, descendant);
+    public void OnDescendantDetached(IHierarchical descendant) => DescendantDetached?.Invoke(this, descendant);
+}
