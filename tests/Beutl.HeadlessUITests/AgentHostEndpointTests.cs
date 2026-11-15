@@ -391,3 +391,397 @@ public sealed class AgentHostEndpointTests
         try
         {
             await endpoint.StartAsync();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(endpoint.EndpointUri, Is.Not.Null);
+                Assert.That(endpoint.EndpointUri!.Host, Is.EqualTo("127.0.0.1"));
+                Assert.That(endpoint.EndpointUri.Port, Is.EqualTo(preferredPort + 1));
+            });
+        }
+        finally
+        {
+            await endpoint.StopAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Endpoint_increments_port_when_preferred_port_access_is_denied(bool wrapException)
+    {
+        await TestReset.ResetShellAsync();
+        using TcpListener reservedPort = ReserveLoopbackPortWithAvailableSuccessor();
+        int preferredPort = ((IPEndPoint)reservedPort.LocalEndpoint).Port;
+        var attemptedPorts = new List<int>();
+        await using var endpoint = new AgentHostEndpoint(
+            new ProjectService(TestShell.Configuration.ViewConfig, TestShell.FontManager, TestShell.Notifications, TestShell.Sessions), new EditorService(new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.MainViewModel.AppServices, TestShell.Sessions),
+            preferredPort, "test-token",
+            createBoundListenSocket: address =>
+            {
+                int port = ((IPEndPoint)address).Port;
+                attemptedPorts.Add(port);
+                if (port == preferredPort)
+                {
+                    Exception error = new SocketException((int)SocketError.AccessDenied);
+                    throw wrapException ? new IOException("Port access denied.", error) : error;
+                }
+
+                return SocketTransportOptions.CreateDefaultBoundListenSocket(address);
+            });
+
+        await endpoint.StartAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(attemptedPorts, Is.EqualTo(new[] { preferredPort, preferredPort + 1 }));
+            Assert.That(endpoint.IsRunning, Is.True);
+            Assert.That(endpoint.EndpointUri!.Port, Is.EqualTo(preferredPort + 1));
+        });
+        using var client = new HttpClient();
+        using HttpResponseMessage response = await client.GetAsync(endpoint.EndpointUri);
+        Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized));
+    }
+
+    [AvaloniaTest]
+    public async Task Endpoint_stops_retrying_denied_ports_at_the_maximum_port()
+    {
+        await TestReset.ResetShellAsync();
+        var error = new SocketException((int)SocketError.AccessDenied);
+        var attemptedPorts = new List<int>();
+        await using var endpoint = new AgentHostEndpoint(
+            new ProjectService(TestShell.Configuration.ViewConfig, TestShell.FontManager, TestShell.Notifications, TestShell.Sessions), new EditorService(new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.MainViewModel.AppServices, TestShell.Sessions),
+            IPEndPoint.MaxPort - 1, "test-token",
+            createBoundListenSocket: address =>
+            {
+                attemptedPorts.Add(((IPEndPoint)address).Port);
+                throw error;
+            });
+
+        SocketException? actual = await Assert.ThrowsAsync<SocketException>(
+            async () => await endpoint.StartAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(actual, Is.SameAs(error));
+            Assert.That(attemptedPorts, Is.EqualTo(new[] { IPEndPoint.MaxPort - 1, IPEndPoint.MaxPort }));
+            Assert.That(endpoint.IsRunning, Is.False);
+            Assert.That(endpoint.EndpointUri, Is.Null);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Endpoint_rethrows_other_socket_errors_without_retrying()
+    {
+        await TestReset.ResetShellAsync();
+        var error = new SocketException((int)SocketError.NetworkDown);
+        var attemptedPorts = new List<int>();
+        await using var endpoint = new AgentHostEndpoint(
+            new ProjectService(TestShell.Configuration.ViewConfig, TestShell.FontManager, TestShell.Notifications, TestShell.Sessions), new EditorService(new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.MainViewModel.AppServices, TestShell.Sessions),
+            AgentHostEndpoint.DefaultPort, "test-token",
+            createBoundListenSocket: address =>
+            {
+                attemptedPorts.Add(((IPEndPoint)address).Port);
+                throw error;
+            });
+
+        SocketException? actual = await Assert.ThrowsAsync<SocketException>(
+            async () => await endpoint.StartAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(actual, Is.SameAs(error));
+            Assert.That(attemptedPorts, Is.EqualTo(new[] { AgentHostEndpoint.DefaultPort }));
+            Assert.That(endpoint.IsRunning, Is.False);
+            Assert.That(endpoint.EndpointUri, Is.Null);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task ConcurrentStartCallersCancelOnlyTheirOwnWaits()
+    {
+        await TestReset.ResetShellAsync();
+        var startupEntered = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStartup = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var endpoint = new AgentHostEndpoint(
+            new ProjectService(TestShell.Configuration.ViewConfig, TestShell.FontManager, TestShell.Notifications, TestShell.Sessions),
+            new EditorService(new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.MainViewModel.AppServices, TestShell.Sessions),
+            AvailablePort(),
+            "test-token",
+            async token =>
+            {
+                startupEntered.TrySetResult();
+                await releaseStartup.Task.WaitAsync(token);
+            });
+        using var firstCancellation = new CancellationTokenSource();
+        using var laterCancellation = new CancellationTokenSource();
+        Task first = endpoint.StartAsync(firstCancellation.Token);
+        await startupEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Task shared = endpoint.StartAsync();
+        Task later = endpoint.StartAsync(laterCancellation.Token);
+
+        firstCancellation.Cancel();
+        laterCancellation.Cancel();
+        await AssertCanceledAsync(first);
+        await AssertCanceledAsync(later);
+        Assert.That(shared.IsCompleted, Is.False);
+
+        try
+        {
+            releaseStartup.TrySetResult();
+            await shared.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.That(endpoint.IsRunning, Is.True);
+        }
+        finally
+        {
+            releaseStartup.TrySetResult();
+            await endpoint.StopAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task StopAsync_before_start_keeps_the_endpoint_stopped()
+    {
+        await TestReset.ResetShellAsync();
+        var endpoint = new AgentHostEndpoint(new ProjectService(TestShell.Configuration.ViewConfig, TestShell.FontManager, TestShell.Notifications, TestShell.Sessions), new EditorService(new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.MainViewModel.AppServices, TestShell.Sessions));
+
+        // A stop requested before startup must win: StartAsync must not bring the host up afterward.
+        _ = endpoint.StopAsync();
+        await endpoint.StartAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(endpoint.IsRunning, Is.False);
+            Assert.That(endpoint.EndpointUri, Is.Null);
+        });
+
+        await endpoint.StopAsync();
+    }
+
+    [AvaloniaTest]
+    public async Task StopAsync_marks_endpoint_stopped_without_awaiting_host_shutdown()
+    {
+        await TestReset.ResetShellAsync();
+        var endpoint = new AgentHostEndpoint(new ProjectService(TestShell.Configuration.ViewConfig, TestShell.FontManager, TestShell.Notifications, TestShell.Sessions), new EditorService(new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.MainViewModel.AppServices, TestShell.Sessions));
+
+        await endpoint.StartAsync();
+        _ = endpoint.StopAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(endpoint.IsRunning, Is.False);
+            Assert.That(endpoint.EndpointUri, Is.Null);
+        });
+
+        await endpoint.StopAsync();
+    }
+
+    [AvaloniaTest]
+    public async Task StopAsync_joins_background_startup_and_leaves_no_published_endpoint()
+    {
+        await TestReset.ResetShellAsync();
+        var startupEntered = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStartup = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var endpoint = new AgentHostEndpoint(
+            new ProjectService(TestShell.Configuration.ViewConfig, TestShell.FontManager, TestShell.Notifications, TestShell.Sessions),
+            new EditorService(new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.MainViewModel.AppServices, TestShell.Sessions),
+            AvailablePort(),
+            "test-token",
+            async _ =>
+            {
+                startupEntered.TrySetResult();
+                await releaseStartup.Task;
+            });
+
+        endpoint.StartInBackground();
+        await startupEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Task stop = endpoint.StopAsync();
+        Assert.That(stop.IsCompleted, Is.False);
+        releaseStartup.TrySetResult();
+        await stop.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(endpoint.IsRunning, Is.False);
+            Assert.That(endpoint.EndpointUri, Is.Null);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task StopAsync_bounds_a_startup_path_that_does_not_observe_cancellation()
+    {
+        await TestReset.ResetShellAsync();
+        var startupEntered = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStartup = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var endpoint = new AgentHostEndpoint(
+            new ProjectService(TestShell.Configuration.ViewConfig, TestShell.FontManager, TestShell.Notifications, TestShell.Sessions),
+            new EditorService(new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.MainViewModel.AppServices, TestShell.Sessions),
+            AvailablePort(),
+            "test-token",
+            async _ =>
+            {
+                startupEntered.TrySetResult();
+                await releaseStartup.Task;
+            });
+        Task startup = endpoint.StartAsync();
+        await startupEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await endpoint.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(endpoint.IsRunning, Is.False);
+            Assert.That(endpoint.EndpointUri, Is.Null);
+        });
+
+        releaseStartup.TrySetResult();
+        await AssertCanceledAsync(startup);
+    }
+
+    [AvaloniaTest]
+    public async Task Endpoint_tools_list_exposes_editing_and_measurement_without_quality_gates()
+    {
+        await TestReset.ResetShellAsync();
+        var endpoint = new AgentHostEndpoint(
+            new ProjectService(TestShell.Configuration.ViewConfig, TestShell.FontManager, TestShell.Notifications, TestShell.Sessions),
+            new EditorService(new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.MainViewModel.AppServices, TestShell.Sessions),
+            AvailablePort(),
+            "test-token");
+
+        try
+        {
+            await endpoint.StartAsync();
+
+            await using McpClient client = await ConnectAsync(endpoint);
+
+            string[] toolNames = [.. (await client.ListToolsAsync()).Select(tool => tool.Name)];
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(toolNames, Does.Not.Contain("evaluate_edit_quality"));
+                Assert.That(toolNames, Does.Contain("measure_frame_differences"));
+                Assert.That(toolNames, Does.Contain("list_scenes"));
+                Assert.That(toolNames, Does.Contain("apply_edit"));
+                Assert.That(toolNames, Does.Contain("render_still"));
+            });
+        }
+        finally
+        {
+            await endpoint.StopAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Endpoint_serves_skills_without_an_open_scene()
+    {
+        string directory = CreateDirectory("agent-host-skills-");
+        try
+        {
+            var editor = new EditorService(new ExtensionProvider(TestShell.Configuration.ExtensionConfig),
+                TestShell.MainViewModel.AppServices, TestShell.Sessions);
+            await using var endpoint = CreateHost(editor, directory, "test-token");
+            await endpoint.StartAsync();
+            await using McpClient client = await ConnectAsync(endpoint);
+
+#pragma warning disable MCPEXP005 // The SDK marks its Skills extension experimental.
+            Assert.That(client.ServerCapabilities.SupportsSkills(), Is.True);
+            var skills = await client.ListSkillsAsync();
+            var skill = skills.Single(entry => entry.Name == "beutl-agent-source-grounding");
+            var result = await client.ReadSkillResourceAsync(skill, skill.Uri);
+#pragma warning restore MCPEXP005
+            Assert.That(result.Contents.OfType<TextResourceContents>().Single().Text,
+                Does.Contain("# Beutl Runtime Grounding"));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Endpoint_constructs_render_tools_for_tool_calls()
+    {
+        // tools/list alone never constructs tool classes, so only a call catches a DI registration missing from this host.
+        await TestReset.ResetShellAsync();
+        var endpoint = new AgentHostEndpoint(
+            new ProjectService(TestShell.Configuration.ViewConfig, TestShell.FontManager, TestShell.Notifications, TestShell.Sessions),
+            new EditorService(new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.MainViewModel.AppServices, TestShell.Sessions),
+            AvailablePort(),
+            "test-token");
+
+        try
+        {
+            await endpoint.StartAsync();
+
+            await using McpClient client = await ConnectAsync(endpoint);
+
+            CallToolResult result = await client.CallToolAsync(
+                "analyze_audio_rhythm",
+                new Dictionary<string, object?>
+                {
+                    ["path"] = Path.Combine(Path.GetTempPath(), $"does-not-exist-{Guid.NewGuid():N}.wav")
+                });
+
+            string text = string.Join(
+                "\n",
+                result.Content.OfType<TextContentBlock>().Select(block => block.Text));
+            Assert.That(text, Does.Contain("media_not_found"));
+        }
+        finally
+        {
+            await endpoint.StopAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task ListScenes_without_open_editor_returns_an_empty_list()
+    {
+        await TestReset.ResetShellAsync();
+        var editorService = new EditorService(new ExtensionProvider(TestShell.Configuration.ExtensionConfig), TestShell.MainViewModel.AppServices, TestShell.Sessions);
+        var projects = new ProjectService(TestShell.Configuration.ViewConfig, TestShell.FontManager, TestShell.Notifications, TestShell.Sessions);
+        var gateway = new EditorProjectSessionGateway(projects, editorService);
+        var tools = new AgentHostTools(projects, editorService, gateway);
+
+        ToolResult<ListScenesResponse> result = tools.ListScenes();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.IsSuccess, Is.True);
+            Assert.That(result.Value!.Scenes, Is.Empty);
+            Assert.That(result.Value.ActiveSceneId, Is.Null);
+        });
+    }
+
+    private static TcpListener ReserveLoopbackPortWithAvailableSuccessor()
+    {
+        for (int i = 0; i < 50; i++)
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+            if (port < IPEndPoint.MaxPort && CanBindLoopbackPort(port + 1))
+            {
+                return listener;
+            }
+
+            listener.Stop();
+        }
+
+        Assert.Inconclusive("Could not reserve a loopback port with an available successor.");
+        throw new InvalidOperationException();
+    }
+
+    private static async Task AssertCanceledAsync(Task task)
+    {
+        try { await task.WaitAsync(TimeSpan.FromSeconds(5)); }
+        catch (OperationCanceledException) { return; }
+        Assert.Fail("Expected startup cancellation.");
+    }
+}

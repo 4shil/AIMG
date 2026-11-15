@@ -277,3 +277,282 @@ public sealed class AgentFormCardTests
     [AvaloniaTest]
     public async Task Skip_sends_a_short_note_and_the_reopened_thread_shows_the_form_as_skipped()
     {
+        await using var workspace = new AgentTabTestWorkspace();
+        var surface = new AgentUiSurface("pacing", "Pacing", new AgentUiFormNode(
+            [new AgentUiNumberField("gap", "Gap", 0, 500, 10, "ms", 120, Required: true)], SkipLabel: "Decide for me"));
+        workspace.Bridge.Script = (request, _) =>
+        {
+            if (request.Text == "Ask me")
+                EmitPresentUi(workspace, request, surface, "pacing-call");
+            return Task.CompletedTask;
+        };
+
+        using var vm = workspace.CreateWorkspace(workspace.Editor);
+        await vm.InitializeAsync();
+        vm.Prompt = "Ask me";
+        await vm.SendAsync();
+        await HeadlessTestHelpers.WaitUntilAsync(() => !vm.IsRunning && vm.DisplayTimeline.OfType<AgentSurfaceItem>().Any());
+
+        var view = new AgentTabView { DataContext = vm };
+        Window window = AgentTabViewTests.CreateDockWindow(view, ThemeVariant.Dark, 420, 900);
+        try
+        {
+            window.Show();
+            AgentFormCard card = await WaitForFormAsync(view);
+            Assert.That(card.SkipButton.Content, Is.InstanceOf<StackPanel>());
+            Assert.That(((StackPanel)card.SkipButton.Content!).Children.OfType<TextBlock>().Single().Text, Is.EqualTo("Decide for me"));
+
+            Click(card.SkipButton);
+            string expected = AgentFormAnswers.BuildSkipPrompt("Pacing");
+            await HeadlessTestHelpers.WaitUntilAsync(() => !vm.IsRunning && vm.Timeline.OfType<AgentUserItem>().Any(user => user.Text == expected));
+            await HeadlessTestHelpers.WaitUntilAsync(() =>
+            {
+                HeadlessTestHelpers.Render();
+                return card.IsCompleted;
+            }, message: "The form did not complete after it was skipped.");
+            HeadlessTestHelpers.Render(2);
+            Assert.Multiple(() =>
+            {
+                Assert.That(card.IsCompleted, Is.True);
+                Assert.That(card.SubmitButton.IsEffectivelyVisible, Is.False);
+                Assert.That(SummaryState(card), Is.EqualTo(AgentStrings.SurfaceFormSkipped));
+                Assert.That(SummaryValues(card), Is.Empty);
+            });
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+
+        var entries = await workspace.Runtime.LoadTimelineAsync(workspace.ProjectPath, vm.SelectedThread!.Id);
+        AgentUiSurfaceStateChanged state = entries.OfType<AgentUiSurfaceStateChanged>().Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(state.FormSkipped, Is.True);
+            Assert.That(state.FormValues, Is.Null);
+        });
+        var restored = new AgentThreadTimeline();
+        restored.Restore(entries);
+        AgentSurfaceItem restoredItem = restored.Items.OfType<AgentSurfaceItem>().Single();
+        var restoredView = new AgentSurfaceView { DataContext = restoredItem, Surface = restoredItem.Surface };
+        var restoredWindow = new Window { Width = 420, Height = 600, Content = restoredView };
+        try
+        {
+            restoredWindow.Show();
+            HeadlessTestHelpers.Render(2);
+            AgentFormCard card = restoredView.GetVisualDescendants().OfType<AgentFormCard>().Single();
+            Assert.Multiple(() =>
+            {
+                Assert.That(card.IsCompleted, Is.True);
+                Assert.That(SummaryState(card), Is.EqualTo(AgentStrings.SurfaceFormSkipped));
+                Assert.That(card.SubmitButton.IsEffectivelyVisible, Is.False);
+            });
+        }
+        finally
+        {
+            restoredWindow.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    [Test]
+    public void Durations_read_Beutl_timecodes_at_the_frame_rate()
+    {
+        var rate = new Rational(30, 1);
+        Assert.Multiple(() =>
+        {
+            Assert.That(AgentFormAnswers.TryParseDuration("00:00:02.50", rate, out double a) ? a : double.NaN, Is.EqualTo(2.5));
+            Assert.That(AgentFormAnswers.TryParseDuration("00:00:02:15", rate, out double b) ? b : double.NaN, Is.EqualTo(2.5));
+            Assert.That(AgentFormAnswers.TryParseDuration("75f", rate, out double c) ? c : double.NaN, Is.EqualTo(2.5));
+            Assert.That(AgentFormAnswers.TryParseDuration("2.5s", rate, out double d) ? d : double.NaN, Is.EqualTo(2.5));
+            Assert.That(AgentFormAnswers.TryParseDuration("1:05", rate, out double e) ? e : double.NaN, Is.EqualTo(65));
+            Assert.That(AgentFormAnswers.TryParseDuration("00:00:02:15", new Rational(60, 1), out double f) ? f : double.NaN, Is.EqualTo(2.25));
+            Assert.That(AgentFormAnswers.TryParseDuration("+1m", rate, out double g) ? g : double.NaN, Is.EqualTo(60));
+            Assert.That(AgentFormAnswers.TryParseDuration("soon", rate, out _), Is.False);
+            Assert.That(AgentFormAnswers.TryParseDuration("-2s", rate, out _), Is.False);
+            Assert.That(AgentFormAnswers.TryParseDuration("@intro", rate, out _), Is.False);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Escape_and_shift_tab_in_a_field_stay_with_the_form()
+    {
+        await using var workspace = new AgentTabTestWorkspace { DefaultPermissionMode = AgentPermissionMode.Supervised };
+        var surface = new AgentUiSurface("names", "Names", new AgentUiFormNode(
+        [
+            new AgentUiTextField("title", "Title"),
+            new AgentUiTextField("subtitle", "Subtitle")
+        ]));
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        workspace.Bridge.Script = async (request, ct) =>
+        {
+            if (request.Text != "Ask me")
+                return;
+            EmitPresentUi(workspace, request, surface, "names-call");
+            await release.Task.WaitAsync(ct);
+        };
+
+        using var vm = workspace.CreateWorkspace(workspace.Editor);
+        await vm.InitializeAsync();
+        vm.Prompt = "Ask me";
+        Task run = vm.SendAsync();
+        await HeadlessTestHelpers.WaitUntilAsync(() => vm.IsRunning && vm.DisplayTimeline.OfType<AgentSurfaceItem>().Any());
+
+        using var theme = AgentTabViewTests.UseDockTheme(ThemeVariant.Dark);
+        var view = new AgentTabView { DataContext = vm };
+        Window window = AgentTabViewTests.CreateDockWindow(view, ThemeVariant.Dark, 420, 720);
+        try
+        {
+            window.Show();
+            AgentFormCard card = await WaitForFormAsync(view);
+            TextBox title = card.Editor<AgentFormTextEditor>("title").Box;
+            TextBox subtitle = card.Editor<AgentFormTextEditor>("subtitle").Box;
+
+            // A running turn: Escape in the field must not arm the stop shortcut.
+            subtitle.Focus();
+            Press(window, PhysicalKey.Escape);
+            Assert.That(vm.ShowEscapeStopHint, Is.False);
+            Assert.That(vm.IsRunning, Is.True);
+
+            release.SetResult();
+            await run.WaitAsync(TimeSpan.FromSeconds(10));
+            HeadlessTestHelpers.Render(2);
+            subtitle.Focus();
+            Press(window, PhysicalKey.Tab, RawInputModifiers.Shift);
+            Assert.That(title.IsKeyboardFocusWithin, Is.True);
+            // The next presses walk focus back out of the card, and none of them may change the permission mode either.
+            Press(window, PhysicalKey.Tab, RawInputModifiers.Shift);
+            Press(window, PhysicalKey.Tab, RawInputModifiers.Shift);
+            HeadlessCapture.SaveIfRequested(view, "agent-card-keys", "after-three-shift-tabs");
+            Assert.That(vm.SelectedPermissionMode.Mode, Is.EqualTo(AgentPermissionMode.Supervised));
+
+            // In the composer, Shift+Tab still cycles the permission mode.
+            view.FocusComposer();
+            Press(window, PhysicalKey.Tab, RawInputModifiers.Shift);
+            await HeadlessTestHelpers.WaitUntilAsync(() => vm.SelectedPermissionMode.Mode == AgentPermissionMode.AutoAcceptEdits);
+        }
+        finally
+        {
+            window.Close();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    private static void Press(Window window, PhysicalKey key, RawInputModifiers modifiers = RawInputModifiers.None)
+    {
+        window.KeyPressQwerty(key, modifiers);
+        window.KeyReleaseQwerty(key, modifiers);
+        HeadlessTestHelpers.Render(2);
+    }
+
+    private static void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+    private static string? SummaryState(AgentFormCard card)
+        => card.Summary.GetVisualDescendants().OfType<TextBlock>().Single(text => text.Name == "FormSummaryState").Text;
+
+    private static Dictionary<string, string?> SummaryValues(AgentFormCard card)
+        => card.Summary.GetVisualDescendants().OfType<Grid>().Where(grid => grid.Name == "FormSummaryRow")
+            .ToDictionary(
+                grid => grid.Children.OfType<TextBlock>().First().Text!,
+                grid => grid.GetVisualDescendants().OfType<SelectableTextBlock>().Single(text => text.Name == "FormSummaryValue").Text);
+
+    private static JsonObject ExtractJson(string message)
+    {
+        const string fence = "```json";
+        int start = message.IndexOf(fence, StringComparison.Ordinal);
+        Assert.That(start, Is.GreaterThanOrEqualTo(0), message);
+        start += fence.Length;
+        int end = message.IndexOf("```", start, StringComparison.Ordinal);
+        Assert.That(end, Is.GreaterThan(start), message);
+        return JsonNode.Parse(message[start..end])!.AsObject();
+    }
+
+    // A family the headless platform can draw, so its option previews in its own face.
+    internal static string InstalledFontFamily()
+    {
+        IFontCollection fonts = FontManager.Current.SystemFonts;
+        string? name = fonts.Select(family => family.Name).FirstOrDefault(family =>
+            family != MissingFont && fonts.TryGetGlyphTypeface(family, FontStyle.Normal, FontWeight.Normal, FontStretch.Normal, out _));
+        Assume.That(name, Is.Not.Null, "No system font is installed.");
+        return name!;
+    }
+
+    private static void EmitPresentUi(AgentTabTestWorkspace workspace, AgentTurnRequest request, AgentUiSurface surface, string toolCallId)
+    {
+        string envelope = JsonSerializer.Serialize(new
+        {
+            isSuccess = true,
+            value = new { uiVersion = AgentUiSurfaceLimits.CurrentSchemaVersion, surface = AgentUiSurfaceCodec.ToJsonElement(surface) }
+        });
+        var now = DateTimeOffset.UtcNow;
+        workspace.Bridge.Emit(new AgentToolCallStarted(request.ThreadId, request.TurnId, now, toolCallId, "mcp__beutl__present_ui", "beutl"));
+        workspace.Bridge.Emit(new AgentToolCallCompleted(request.ThreadId, request.TurnId, now, toolCallId, AgentToolStatus.Completed,
+            [new AgentToolOutput("text", envelope)]));
+        workspace.Bridge.Emit(new AgentAssistantMessageCompleted(request.ThreadId, request.TurnId, now, "A few questions first."));
+    }
+
+    private static async Task<AgentFormCard> WaitForFormAsync(Visual view)
+    {
+        AgentFormCard? card = null;
+        await HeadlessTestHelpers.WaitUntilAsync(() =>
+        {
+            HeadlessTestHelpers.Render();
+            card = view.GetVisualDescendants().OfType<AgentFormCard>().FirstOrDefault(control => control.IsEffectivelyVisible);
+            return card is not null;
+        });
+        await card!.ImagesLoaded;
+        HeadlessTestHelpers.Render(3);
+        return card;
+    }
+
+    private static string WritePng(string directory, string name, SKColor color)
+    {
+        string path = Path.Combine(directory, name);
+        using var bitmap = new SKBitmap(320, 180);
+        using (var canvas = new SKCanvas(bitmap))
+            canvas.Clear(color);
+        using var image = SKImage.FromBitmap(bitmap);
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        using (var stream = File.Create(path))
+            data.SaveTo(stream);
+        return path;
+    }
+
+    [AvaloniaTest]
+    public void Editors_keep_numbers_on_their_grid_answer_exact_defaults_and_leave_empty_answers_null()
+    {
+        var services = new AgentUiSurfaceServices(new AgentUiSurfaceChoices(), null, _ => Task.FromResult(false),
+            (_, _, _) => Task.FromResult(false), () => new Rational(30, 1), null);
+
+        // A grid that starts at 0.25 keeps its quarter even when Step is a whole number.
+        var number = new AgentFormNumberEditor(new AgentUiNumberField("gain", "Gain", 0.25, 5.25, Step: 1, Default: 0.25));
+        Assert.That(number.GetValue()!.GetValue<double>(), Is.EqualTo(0.25));
+        number.Slider.Value = 5.2;
+        Assert.That(number.GetValue()!.GetValue<double>(), Is.EqualTo(5.25));
+
+        // When the range is not a whole number of steps, the top stays on the grid rather than at Max.
+        var thirds = new AgentFormNumberEditor(new AgentUiNumberField("count", "Count", 0, 11, Step: 3));
+        thirds.Slider.Value = 11;
+        Assert.That(thirds.GetValue()!.GetValue<double>(), Is.EqualTo(9));
+
+        // A decimal Max that is a whole number of steps stays reachable despite floating-point error.
+        var tenths = new AgentFormNumberEditor(new AgentUiNumberField("mix", "Mix", 0, 0.3, Step: 0.1));
+        tenths.Slider.Value = 0.3;
+        Assert.That(tenths.GetValue()!.GetValue<double>(), Is.EqualTo(0.3));
+
+        // The box shows the default rounded to hundredths, but an untouched box answers the exact default.
+        var duration = new AgentFormDurationEditor(new AgentUiDurationField("hold", "Hold", Default: 2.345), services);
+        Assert.That(duration.GetValue()!.GetValue<double>(), Is.EqualTo(2.345));
+
+        // Unanswered optional fields are null, as present_ui documents.
+        var choice = new AgentFormChoiceEditor(new AgentUiChoiceField("looks", "Looks",
+            [new AgentUiChoiceOption("warm", "Warm"), new AgentUiChoiceOption("cool", "Cool")], Multiple: true));
+        var palette = new AgentFormPaletteEditor(new AgentUiPaletteField("palette", "Palette"));
+        Assert.Multiple(() =>
+        {
+            Assert.That(choice.GetValue(), Is.Null);
+            Assert.That(palette.GetValue(), Is.Null);
+        });
+    }
+}

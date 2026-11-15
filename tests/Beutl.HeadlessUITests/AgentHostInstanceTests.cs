@@ -344,3 +344,349 @@ public sealed class AgentHostInstanceTests
                 Is.EquivalentTo(new[] { first.InstanceId, replacement.InstanceId }));
             await replacement.StopAsync();
         }
+        finally
+        {
+            await second.StopAsync();
+            await first.StopAsync();
+            await editor.CloseTabItem(editor.SelectedTabItem.Value!, saveChanges: false);
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Routing_validates_arguments_and_authenticates_instance_discovery()
+    {
+        await TestReset.ResetShellAsync();
+        string directory = CreateDirectory("beutl-instance-tests-");
+        await using var first = CreateHost(new EditorService(TestShell.Extensions, TestShell.MainViewModel.AppServices, TestShell.Sessions), directory, AgentHostInstanceTestWorker.Token);
+        await using var second = CreateHost(new EditorService(TestShell.Extensions, TestShell.MainViewModel.AppServices, TestShell.Sessions), directory, AgentHostInstanceTestWorker.Token);
+        try
+        {
+            await first.StartAsync();
+            await second.StartAsync();
+            await using McpClient client = await ConnectAsync(first);
+            AssertError(await client.CallToolAsync("read_operation_status", new Dictionary<string, object?> { ["instanceId"] = 42 }), "validation_rejected");
+            AssertError(await client.CallToolAsync("read_operation_status", new Dictionary<string, object?> { ["instanceId"] = "not-an-id" }), "validation_rejected");
+            var unknown = Target(second);
+            unknown["unexpected"] = true;
+            AssertError(await client.CallToolAsync("read_operation_status", unknown), "validation_rejected");
+            Success(await client.CallToolAsync("read_operation_status", Target(first)));
+            Success(await client.CallToolAsync("read_operation_status", Target(second)));
+
+            using var http = new HttpClient();
+            Uri infoUri = new(first.EndpointUri!, "/agent-host");
+            using HttpResponseMessage rejected = await http.GetAsync(infoUri);
+            Assert.That(rejected.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized));
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", first.Token);
+            http.DefaultRequestHeaders.Add(AgentHostInstanceRouter.InstanceHeader, second.InstanceId);
+            using HttpResponseMessage wrongInstance = await http.GetAsync(infoUri);
+            Assert.That(wrongInstance.StatusCode, Is.EqualTo(HttpStatusCode.Conflict));
+        }
+        finally
+        {
+            await second.StopAsync();
+            await first.StopAsync();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Test]
+    public void Registry_ignores_malformed_remote_and_reused_process_registrations()
+    {
+        string directory = CreateDirectory("beutl-instance-tests-");
+        var registry = new AgentHostInstanceRegistry(directory);
+        string instanceId = Guid.NewGuid().ToString("N");
+        try
+        {
+            using IDisposable lease = registry.Register(instanceId, new Uri("http://127.0.0.1:59737/mcp"));
+            Assert.That(registry.Read().Select(entry => entry.InstanceId), Is.EqualTo(new[] { instanceId }));
+            string validPath = Path.Combine(directory, instanceId + ".json");
+            JsonObject registration = JsonNode.Parse(File.ReadAllText(validPath))!.AsObject();
+            Assert.That(registration.ContainsKey("token"), Is.False);
+            registration["endpointUri"] = "http://example.com/mcp";
+            File.WriteAllText(validPath, registration.ToJsonString());
+            File.WriteAllText(Path.Combine(directory, "broken.json"), "{");
+            Assert.That(registry.Read(), Is.Empty);
+            registration["endpointUri"] = "http://127.0.0.1:59737/mcp";
+            registration["processStartTime"] = 0;
+            File.WriteAllText(validPath, registration.ToJsonString());
+            Assert.That(registry.Read(), Is.Empty);
+            Assert.That(File.Exists(validPath), Is.False);
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
+    [Test]
+    public void Registry_republishes_the_tools_version_and_removes_the_updated_registration_on_dispose()
+    {
+        string directory = CreateDirectory("beutl-instance-tests-");
+        var registry = new AgentHostInstanceRegistry(directory);
+        string instanceId = Guid.NewGuid().ToString("N");
+        try
+        {
+            AgentHostInstanceLease lease = registry.Register(instanceId, new Uri("http://127.0.0.1:59737/mcp"));
+            AgentHostInstanceRegistration registered = registry.Read().Single();
+            Assert.That(registered.ToolsVersion, Is.EqualTo(0));
+            lease.UpdateTools(2);
+            Assert.That(registry.Read().Single(), Is.EqualTo(registered with { ToolsVersion = 2 }));
+            lease.Dispose();
+            Assert.That(registry.Read(), Is.Empty);
+            Assert.That(Directory.GetFiles(directory), Is.Empty);
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
+    [Test]
+    public void Pruning_and_old_leases_preserve_a_replaced_registration()
+    {
+        string directory = CreateDirectory("beutl-instance-tests-");
+        var registry = new AgentHostInstanceRegistry(directory);
+        string instanceId = Guid.NewGuid().ToString("N");
+        try
+        {
+            using IDisposable lease = registry.Register(instanceId, new Uri("http://127.0.0.1:59737/mcp"));
+            AgentHostInstanceRegistration original = registry.Read().Single();
+            AgentHostInstanceRegistration replacement = original with { EndpointUri = new Uri("http://127.0.0.1:59738/mcp") };
+            string path = Path.Combine(directory, instanceId + ".json");
+            File.WriteAllText(path, JsonSerializer.Serialize(replacement, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+            registry.RemoveIfUnchanged(original);
+            lease.Dispose();
+            Assert.That(registry.Read().Single(), Is.EqualTo(replacement));
+            Assert.That(Directory.GetFiles(directory), Has.Length.EqualTo(1));
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
+    [Test]
+    public void Directory_read_permission_errors_return_no_peers_and_preserve_registrations()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("Unix directory permissions are unavailable on Windows.");
+            return;
+        }
+        string directory = CreateDirectory("beutl-instance-tests-");
+        var registry = new AgentHostInstanceRegistry(directory);
+        UnixFileMode permissions = File.GetUnixFileMode(directory);
+        try
+        {
+            using IDisposable lease = registry.Register(Guid.NewGuid().ToString("N"), new Uri("http://127.0.0.1:59737/mcp"));
+            try
+            {
+                File.SetUnixFileMode(directory, UnixFileMode.UserExecute);
+                Assert.That(registry.Read(), Is.Empty);
+            }
+            finally { File.SetUnixFileMode(directory, permissions); }
+            Assert.That(registry.Read(), Has.Count.EqualTo(1));
+        }
+        finally
+        {
+            File.SetUnixFileMode(directory, permissions);
+            Directory.Delete(directory, true);
+        }
+    }
+
+    // Agents may work on the files of a project that a running editor has loaded, through a file session or their own
+    // tools (#4939). The file session names the instance that has the project, and reload_from_disk there makes that
+    // editor read what was saved, as one edit that undo takes back.
+    [AvaloniaTest]
+    public async Task A_file_session_on_a_loaded_project_names_the_instance_whose_editor_reloads_the_files()
+    {
+        await TestReset.ResetShellAsync();
+        string directory = CreateDirectory("beutl-instance-tests-");
+        string backgroundFile = TwoMainWindows.WriteProject("loaded-background");
+        string shownFile = TwoMainWindows.WriteProject("loaded-shown");
+        await TestShell.Project.OpenProject(backgroundFile);
+        await TestShell.Project.OpenProject(shownFile);
+        HeadlessTestHelpers.Settle();
+        Scene shownScene = TestShell.Project.CurrentProject.Value!.Items.OfType<Scene>().Single();
+        string originalName = shownScene.Name.Value;
+        await using AgentHostEndpoint host = CreateHost(TestShell.Editor, directory, AgentHostInstanceTestWorker.Token);
+        try
+        {
+            await host.StartAsync();
+            await using AgentServerHarness server = await AgentServerHarness.StartAsync(directory);
+            McpClient client = server.Client;
+
+            JsonObject opened = Success(await client.CallToolAsync("open_project", new Dictionary<string, object?> { ["path"] = shownFile }));
+            Success(await client.CallToolAsync("apply_edit", new Dictionary<string, object?>
+            {
+                ["schemaVersion"] = "1",
+                ["patch"] = new JsonObject
+                {
+                    ["Name"] = "edited-in-a-file-session",
+                    ["Elements"] = new JsonArray(new JsonObject
+                    {
+                        ["$type"] = "[Beutl.ProjectSystem]:Element",
+                        ["Start"] = "00:00:00",
+                        ["Length"] = "00:00:04"
+                    })
+                }
+            }));
+            Success(await client.CallToolAsync("save_project"));
+            (string Name, int Elements) beforeReload = (shownScene.Name.Value, shownScene.Children.Count);
+            var target = new Dictionary<string, object?>
+            {
+                ["instanceId"] = host.InstanceId,
+                ["sceneId"] = shownScene.Id.Value.ToString()
+            };
+            JsonObject reloaded = Success(await client.CallToolAsync("reload_from_disk", target));
+            (string Name, int Elements) afterReload = (shownScene.Name.Value, shownScene.Children.Count);
+            Success(await client.CallToolAsync("undo", target));
+            JsonObject background = Success(await client.CallToolAsync("open_project", new Dictionary<string, object?> { ["path"] = backgroundFile }));
+            JsonObject instance = Success(await client.CallToolAsync("list_instances"))["instances"]!.AsArray().Single()!.AsObject();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(opened["source"]!.GetValue<string>(), Is.EqualTo("File"));
+                Assert.That(Warnings(opened), Has.Some.Contains($"instanceId '{host.InstanceId}'"));
+                Assert.That(Warnings(opened), Has.Some.Contains("reload_from_disk"));
+                Assert.That(Warnings(background), Has.Some.Contains(host.InstanceId));
+                Assert.That(beforeReload, Is.EqualTo((originalName, 0)), "The editor keeps its own copy until it reads the files again.");
+                Assert.That(reloaded["changeCount"]!.GetValue<int>(), Is.GreaterThan(0));
+                Assert.That(afterReload, Is.EqualTo(("edited-in-a-file-session", 1)));
+                Assert.That((shownScene.Name.Value, shownScene.Children.Count), Is.EqualTo((originalName, 0)), "Undo takes the reload back.");
+                Assert.That(instance["projects"]!.AsArray().Select(project => project!["projectPath"]!.GetValue<string>()),
+                    Is.EquivalentTo(new[] { backgroundFile, shownFile }));
+            });
+        }
+        finally
+        {
+            await host.StopAsync();
+            Directory.Delete(directory, true);
+        }
+
+        static string[] Warnings(JsonObject response)
+            => [.. response["warnings"]!.AsArray().Select(warning => warning!.GetValue<string>())];
+    }
+
+    private static Dictionary<string, object?> Target(AgentHostEndpoint endpoint, Scene? scene = null)
+    {
+        var arguments = new Dictionary<string, object?> { ["instanceId"] = endpoint.InstanceId };
+        if (scene is not null)
+            arguments["sceneId"] = scene.Id.Value.ToString();
+        return arguments;
+    }
+
+    private static async Task RenameAsync(McpClient client, AgentHostEndpoint endpoint, Scene scene, string name)
+    {
+        var arguments = Target(endpoint, scene);
+        arguments["patch"] = new JsonObject { ["Id"] = scene.Id.Value.ToString(), ["Name"] = name };
+        arguments["schemaVersion"] = "1";
+        Success(await client.CallToolAsync("apply_edit", arguments));
+    }
+
+    // The installed MCP server, wired like Program.cs but over an in-memory stdio pair and pointed
+    // at the test registry and token; the Beutl instances it routes to are real separate processes.
+    private sealed class AgentServerHarness(
+        IHost host, McpClient client, Task watch, CancellationTokenSource cancellation, IReadOnlyList<Stream> streams)
+        : IAsyncDisposable
+    {
+        public McpClient Client => client;
+
+        // optionalSkillGroups stand for the groups the launcher names (AgentToolkitOptionalGroups.EnvironmentVariable).
+        public static async Task<AgentServerHarness> StartAsync(
+            string registryDirectory, TimeSpan? watchInterval = null, IReadOnlySet<string>? optionalSkillGroups = null)
+        {
+            var serverInput = new AnonymousPipeServerStream(PipeDirection.In);
+            var serverOutput = new AnonymousPipeServerStream(PipeDirection.Out);
+            var clientOutput = new AnonymousPipeClientStream(PipeDirection.Out, serverInput.ClientSafePipeHandle);
+            var clientInput = new AnonymousPipeClientStream(PipeDirection.In, serverOutput.ClientSafePipeHandle);
+
+            HostApplicationBuilder builder = Host.CreateApplicationBuilder();
+            builder.Logging.ClearProviders();
+            builder.Services.AddAgentToolkitServer(registryDirectory);
+            builder.Services.AddSingleton(new LiveMcpBroker(
+                new AgentHostInstanceRegistry(registryDirectory), () => AgentHostInstanceTestWorker.Token));
+            builder.Services
+                .AddMcpServer()
+                .WithStreamServerTransport(serverInput, serverOutput)
+                .WithAgentToolkitTools(optionalSkillGroups);
+            IHost host = builder.Build();
+            await host.StartAsync();
+
+            var cancellation = new CancellationTokenSource();
+            Task watch = host.Services.GetRequiredService<LiveMcpBroker>()
+                .WatchAsync(watchInterval ?? TimeSpan.FromMilliseconds(200), cancellation.Token);
+            McpClient client = await McpClient.CreateAsync(new StreamClientTransport(clientOutput, clientInput));
+            return new AgentServerHarness(host, client, watch, cancellation,
+                [serverInput, serverOutput, clientOutput, clientInput]);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await client.DisposeAsync();
+            cancellation.Cancel();
+            try { await watch.WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch (Exception) { }
+            await host.StopAsync();
+            host.Dispose();
+            foreach (Stream stream in streams)
+                await stream.DisposeAsync();
+            cancellation.Dispose();
+        }
+    }
+
+    private sealed class Worker(Process process, JsonObject ready, Task<string> errors) : IAsyncDisposable
+    {
+        private readonly Task<string> _remainingOutput = process.StandardOutput.ReadToEndAsync();
+
+        public Process Process => process;
+        public string InstanceId => ready["InstanceId"]!.GetValue<string>();
+        public string SceneId => ready["SceneId"]!.GetValue<string>();
+        public Uri EndpointUri => new(ready["EndpointUri"]!.GetValue<string>());
+
+        public static async Task<Worker> StartAsync(string directory, string name, int preferredPort)
+        {
+            var info = new ProcessStartInfo("dotnet")
+            {
+                UseShellExecute = false,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            foreach (string argument in new[] { typeof(AgentHostInstanceTests).Assembly.Location,
+                         "--agent-host-instance", directory, name, preferredPort.ToString(System.Globalization.CultureInfo.InvariantCulture) })
+                info.ArgumentList.Add(argument);
+            Process process = Process.Start(info)!;
+            Task<string> errors = process.StandardError.ReadToEndAsync();
+            try
+            {
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                while (await process.StandardOutput.ReadLineAsync(deadline.Token) is { } line)
+                {
+                    if (line.StartsWith(AgentHostInstanceTestWorker.ReadyPrefix, StringComparison.Ordinal))
+                        return new Worker(process, JsonNode.Parse(line[AgentHostInstanceTestWorker.ReadyPrefix.Length..])!.AsObject(), errors);
+                }
+                await process.WaitForExitAsync();
+                throw new InvalidOperationException($"Instance worker exited before startup (exit {process.ExitCode}): " + await errors);
+            }
+            catch
+            {
+                if (!process.HasExited) process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync();
+                process.Dispose();
+                throw;
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (!process.HasExited)
+            {
+                await process.StandardInput.WriteLineAsync("stop");
+                await process.StandardInput.FlushAsync();
+                try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (TimeoutException)
+                {
+                    process.Kill(entireProcessTree: true);
+                    await process.WaitForExitAsync();
+                }
+            }
+            string error = await errors;
+            await _remainingOutput;
+            if (!string.IsNullOrWhiteSpace(error)) TestContext.WriteLine(error);
+            process.Dispose();
+        }
+    }
+}

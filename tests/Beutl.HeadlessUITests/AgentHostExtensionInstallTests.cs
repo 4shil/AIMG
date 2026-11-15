@@ -379,3 +379,385 @@ public sealed class AgentHostExtensionInstallTests
         await using var app = CreateApplication(store, out _);
         var installer = app.GetResource<PackageInstaller>();
         string directory = Helper.ResolveInstalledDirectory(package);
+        PackageUninstallContext context = installer.PrepareForUninstall(directory);
+        var held = new FileStream(Path.Combine(Helper.AppRoot, ".package-file-changes.lock"),
+            FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            Task release = Task.Run(async () =>
+            {
+                await Task.Delay(500);
+                held.Dispose();
+            });
+            Task uninstall = installer.UninstallAsync(context, new Progress<double>());
+
+            Assert.That(uninstall.IsCompleted, Is.False);
+            await uninstall.WaitAsync(TimeSpan.FromSeconds(10));
+            await release;
+            Assert.That(Directory.Exists(directory), Is.False);
+        }
+        finally
+        {
+            held.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Insecure_redirect_of_a_url_archive_is_rejected()
+    {
+        await TestReset.ResetShellAsync();
+        PackageIdentity package = NewPackage();
+        using var store = new PackageStore(package, TestPackages.CreateExtensionNupkg(package))
+        {
+            RedirectToInsecureUrl = true
+        };
+        await using var app = CreateApplication(store, out EditorService editor);
+        await using var host = CreateHost(editor, _directory, "extension-install-token");
+        await host.StartAsync();
+        await using McpClient client = await ConnectAsync(host);
+
+        AssertError(await client.CallToolAsync("install_extension",
+            new Dictionary<string, object?> { ["url"] = DownloadUrl }), "extension_install_failed");
+        Assert.That(new InstalledPackageRepository().ExistsPackage(package), Is.False);
+        Assert.That(Directory.Exists(Helper.PackagePathResolver.GetInstallPath(package)), Is.False);
+        Assert.That(store.Downloads, Is.EqualTo(1));
+        Assert.That(store.InsecureRequests, Is.Zero);
+    }
+
+    // A Store that cannot be reached, or that answers with an error, is not a fault of Beutl: the tools report it as
+    // store_request_failed, as the Store project tools do, and say what an agent can do next.
+    [AvaloniaTest]
+    [TestCase("refused", "could not be reached")]
+    [TestCase("unresolved", "could not be reached")]
+    [TestCase("timeout", "could not be reached")]
+    [TestCase("error", "(503)")]
+    public async Task Store_that_fails_is_reported_as_store_request_failed(string failure, string message)
+    {
+        await TestReset.ResetShellAsync();
+        using HttpMessageHandler store = failure switch
+        {
+            // A real connection, to a local port that nothing listens on.
+            "refused" => new RefusedConnection(),
+            "unresolved" => new PackageStore(NewPackage(), [])
+            {
+                Intercept = _ => throw new HttpRequestException("No such host is known.",
+                    new SocketException((int)SocketError.HostNotFound))
+            },
+            "timeout" => new PackageStore(NewPackage(), [])
+            {
+                Intercept = _ => throw new TaskCanceledException(
+                    "The request was canceled due to the configured HttpClient.Timeout.", new TimeoutException())
+            },
+            _ => new PackageStore(NewPackage(), []) { Intercept = _ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) },
+        };
+        await using var app = CreateApplication(store, out EditorService editor);
+        var tools = new AgentHostExtensionTools(editor, TestShell.Project);
+
+        ToolError?[] errors = [(await tools.SearchExtensions("test")).Error, (await tools.ListStoreExtensions()).Error];
+
+        Assert.Multiple(() =>
+        {
+            foreach (ToolError? error in errors)
+            {
+                Assert.That(error?.Code, Is.EqualTo("store_request_failed"), error?.Message);
+                Assert.That(error?.Message, Does.Contain(message));
+                Assert.That(error?.Hint, Does.Contain("later").And.Contain("install_extension"));
+            }
+        });
+    }
+
+    // The Store is behind a package ID only: a url that cannot be downloaded is not the Store's doing.
+    [AvaloniaTest]
+    [TestCase("packageId", false, "store_request_failed")]
+    [TestCase("packageId", true, "store_request_failed")]
+    [TestCase("url", true, "extension_install_failed")]
+    public async Task Failed_download_is_a_store_failure_only_for_a_package_id(string source, bool downloadOnly, string code)
+    {
+        await TestReset.ResetShellAsync();
+        PackageIdentity package = NewPackage();
+        using var store = new PackageStore(package, TestPackages.CreateExtensionNupkg(package))
+        {
+            // Either every request fails, or only the archive's download does.
+            Intercept = uri =>
+            {
+                if (!downloadOnly || uri.AbsoluteUri == DownloadUrl)
+                    throw new HttpRequestException("The network is unreachable.", new SocketException((int)SocketError.NetworkUnreachable));
+                return null;
+            }
+        };
+        await using var app = CreateApplication(store, out EditorService editor);
+        var tools = new AgentHostExtensionTools(editor, TestShell.Project);
+
+        var result = source == "packageId"
+            ? await tools.InstallExtension(packageId: package.Id)
+            : await tools.InstallExtension(url: DownloadUrl);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Error?.Code, Is.EqualTo(code), result.Error?.Message);
+            if (code == "store_request_failed")
+            {
+                Assert.That(result.Error?.Target, Is.EqualTo(package.Id));
+                Assert.That(result.Error?.Message, Does.Contain("could not be reached"));
+                Assert.That(result.Error?.Hint, Does.Contain("later").And.Contain("install_extension"));
+            }
+            Assert.That(new InstalledPackageRepository().ExistsPackage(package), Is.False);
+        });
+    }
+
+    // The archive's download checks its status itself: an error status is reported as the Store's answer, with the status.
+    [AvaloniaTest]
+    public async Task Download_that_gets_an_error_status_reports_the_status()
+    {
+        await TestReset.ResetShellAsync();
+        PackageIdentity package = NewPackage();
+        using var store = new PackageStore(package, TestPackages.CreateExtensionNupkg(package))
+        {
+            Intercept = uri => uri.AbsoluteUri == DownloadUrl ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : null
+        };
+        await using var app = CreateApplication(store, out EditorService editor);
+        var tools = new AgentHostExtensionTools(editor, TestShell.Project);
+
+        var result = await tools.InstallExtension(packageId: package.Id);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Error?.Code, Is.EqualTo("store_request_failed"), result.Error?.Message);
+            Assert.That(result.Error?.Message, Does.Contain("answered with an error (503)"));
+            Assert.That(new InstalledPackageRepository().ExistsPackage(package), Is.False);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Cancelled_search_is_reported_as_cancelled_not_as_a_store_failure()
+    {
+        await TestReset.ResetShellAsync();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var store = new SilentStore(started);
+        await using var app = CreateApplication(store, out EditorService editor);
+        var tools = new AgentHostExtensionTools(editor, TestShell.Project);
+        using var cancel = new CancellationTokenSource();
+        // The MCP server hands the request's token to the error mapper this way.
+        using IDisposable request = ToolCallCancellationContext.Begin(cancel.Token);
+
+        Task<ToolResult<AgentHostExtensionTools.SearchResponse>> call = tools.SearchExtensions("test", cancellationToken: cancel.Token).AsTask();
+        await started.Task.WaitAsync(s_timeout);
+        await cancel.CancelAsync();
+        var result = await call.WaitAsync(s_timeout);
+
+        Assert.That(result.Error?.Code, Is.EqualTo(ErrorCode.Cancelled), result.Error?.Message);
+    }
+
+    [AvaloniaTest]
+    public async Task Fault_that_is_not_the_stores_is_still_an_internal_error()
+    {
+        await TestReset.ResetShellAsync();
+        // Refit wraps whatever the request pipeline throws in an ApiRequestException, so a bug in it arrives that way too.
+        using var store = new PackageStore(NewPackage(), [])
+        {
+            Intercept = _ => throw new InvalidOperationException("The request pipeline is broken.")
+        };
+        await using var app = CreateApplication(store, out EditorService editor);
+        var tools = new AgentHostExtensionTools(editor, TestShell.Project);
+
+        var result = await tools.SearchExtensions("test");
+
+        Assert.That(result.Error?.Code, Is.EqualTo("internal_error"), result.Error?.Message);
+    }
+
+    private static JsonObject FindExtension(JsonObject response, string packageId)
+        => response["extensions"]!.AsArray().OfType<JsonObject>().Single(item => item["packageId"]!.GetValue<string>() == packageId);
+
+    private static async Task UnloadAsync(BeutlApiApplication app, PackageIdentity package)
+    {
+        var manager = app.GetResource<PackageManager>();
+        await manager.Unload(manager.FindLoadedPackage(package.Id).Single());
+    }
+
+    // Beutl lists a tool of a package under the package's ID.
+    private static string ListedName(PackageIdentity package) => $"{package.Id}.{ToolName}";
+
+    private static BeutlApiApplication CreateApplication(HttpMessageHandler store, out EditorService editor)
+    {
+        var provider = new ExtensionProvider(TestShell.Configuration.ExtensionConfig);
+        var app = new BeutlApiApplication(new HttpClient(store, disposeHandler: false), provider,
+            TestShell.Configuration.ViewConfig, TestShell.Configuration.UpdateConfig, () => new HttpClient(store, disposeHandler: false));
+        editor = new EditorService(provider, TestShell.MainViewModel.AppServices, TestShell.Sessions) { ApiApplication = app };
+        return app;
+    }
+
+    private PackageIdentity NewPackage()
+    {
+        var package = new PackageIdentity($"Agent.Install.{Guid.NewGuid():N}", NuGetVersion.Parse("1.0.0"));
+        _cleanup.Add(Helper.PackagePathResolver.GetInstallPath(package));
+        return package;
+    }
+
+    private string WriteArchive(byte[] archive)
+    {
+        string path = Path.Combine(_directory, $"{Guid.NewGuid():N}.nupkg");
+        File.WriteAllBytes(path, archive);
+        return path;
+    }
+
+    private byte[] CreateToolPackage(PackageIdentity package)
+    {
+        string runtime = Path.Combine(Path.GetDirectoryName(typeof(object).Assembly.Location)!, "System.Runtime.dll");
+        string assembly = TestPackages.Compile(_directory, "InstalledMcpExtension", $$"""
+            using System.Collections.Generic;
+            using System.Threading;
+            using System.Threading.Tasks;
+            using Beutl.Extensibility;
+
+            [Export]
+            public sealed class InstalledExtension : McpToolExtension
+            {
+                public override IReadOnlyList<McpToolDefinition> Tools { get; } =
+                    new McpToolDefinition[] { new("{{ToolName}}", "Runs from an installed extension.") };
+
+                public override ValueTask<McpToolResult> InvokeAsync(McpToolCall call, CancellationToken cancellationToken)
+                    => new(McpToolResult.Text("from the installed extension"));
+            }
+            """, typeof(McpToolExtension).Assembly.Location, typeof(JsonElement).Assembly.Location, runtime);
+        return TestPackages.CreateExtensionNupkg(package, assembly);
+    }
+
+    private sealed class PackageStore(PackageIdentity package, byte[] archive) : HttpMessageHandler
+    {
+        public Func<CancellationToken, Task>? BeforeDownload { get; init; }
+        // Answers a request in the Store's place. It throws what the network would, or returns null to leave the request to the Store.
+        public Func<Uri, HttpResponseMessage?>? Intercept { get; init; }
+        public bool CorrectHash { get; init; } = true;
+        public bool PurchaseRequired { get; init; }
+        public bool RedirectToInsecureUrl { get; init; }
+        public int Downloads { get; private set; }
+        public int InsecureRequests { get; private set; }
+        public string? SearchType { get; private set; }
+        public string FeaturedPackageName => $"{package.Id}.Featured";
+        public string? FeaturedType { get; private set; }
+        public string? FeaturedStart { get; private set; }
+        public string? FeaturedCount { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Uri uri = request.RequestUri!;
+            if (Intercept?.Invoke(uri) is { } intercepted)
+            {
+                // Refit reads the request of a failed response when it makes its exception.
+                intercepted.RequestMessage = request;
+                return intercepted;
+            }
+            string path = uri.AbsolutePath;
+            var release = TestStore.CreateReleaseResponse(package.Version.ToString(), fileId: "archive");
+            HttpContent content;
+            if (uri.AbsoluteUri == DownloadUrl)
+            {
+                Downloads++;
+                if (BeforeDownload is not null) await BeforeDownload(cancellationToken);
+                if (RedirectToInsecureUrl)
+                {
+                    var redirect = new HttpResponseMessage(HttpStatusCode.Redirect);
+                    redirect.Headers.Location = new Uri("http://packages.example.test/insecure.nupkg");
+                    return redirect;
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(archive) };
+            }
+            if (uri.Scheme != Uri.UriSchemeHttps)
+            {
+                InsecureRequests++;
+                var redirect = new HttpResponseMessage(HttpStatusCode.Redirect);
+                redirect.Headers.Location = new Uri("https://packages.example.test/final.nupkg");
+                return redirect;
+            }
+            if (uri.AbsoluteUri == "https://packages.example.test/final.nupkg")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(archive) };
+            }
+            else if (path == "/api/v3/discover/search")
+            {
+                SearchType = System.Web.HttpUtility.ParseQueryString(uri.Query)["type"];
+                content = JsonContent.Create(new[] { TestStore.CreatePackageResponse(package.Id) });
+            }
+            else if (path == "/api/v3/discover/featured")
+            {
+                var query = System.Web.HttpUtility.ParseQueryString(uri.Query);
+                FeaturedType = query["type"];
+                FeaturedStart = query["start"];
+                FeaturedCount = query["count"];
+                content = JsonContent.Create(new[] { TestStore.CreatePackageResponse(FeaturedPackageName) });
+            }
+            else if (path == "/api/v3/files/archive")
+            {
+                content = JsonContent.Create(new
+                {
+                    id = "archive",
+                    name = "test.nupkg",
+                    contentType = "application/octet-stream",
+                    downloadUrl = DownloadUrl,
+                    size = archive.Length,
+                    sha256 = CorrectHash ? Convert.ToHexString(SHA256.HashData(archive)) : new string('0', 64)
+                });
+            }
+            else if (path.EndsWith("/releases", StringComparison.Ordinal))
+            {
+                content = JsonContent.Create(new[] { TestStore.CreateReleaseResponse("2.0.0", fileId: "future", targetVersion: "[999.0.0,)"), release });
+            }
+            else if (path.EndsWith($"/releases/{release.Version}", StringComparison.Ordinal))
+            {
+                content = JsonContent.Create(release);
+            }
+            else if (path == $"/api/v3/packages/{package.Id}")
+            {
+                content = JsonContent.Create(TestStore.CreatePackageResponse(package.Id, paid: PurchaseRequired, owned: !PurchaseRequired));
+            }
+            else
+            {
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        }
+    }
+
+    // Never answers: a request ends only when its caller gives up.
+    private sealed class SilentStore(TaskCompletionSource started) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            throw new InvalidOperationException("The request was not cancelled.");
+        }
+    }
+
+    // Sends every request to a local port that nothing listens on, as a machine with no route to the Store does: the
+    // connection is refused by the network stack itself.
+    private sealed class RefusedConnection : DelegatingHandler
+    {
+        private readonly int _port = FindClosedPort();
+
+        public RefusedConnection()
+            : base(new SocketsHttpHandler())
+        {
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            request.RequestUri = new UriBuilder(request.RequestUri!) { Scheme = Uri.UriSchemeHttp, Host = "127.0.0.1", Port = _port }.Uri;
+            return base.SendAsync(request, cancellationToken);
+        }
+
+        private static int FindClosedPort()
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            try
+            {
+                return ((IPEndPoint)listener.LocalEndpoint).Port;
+            }
+            finally
+            {
+                listener.Stop();
+            }
+        }
+    }
+}
