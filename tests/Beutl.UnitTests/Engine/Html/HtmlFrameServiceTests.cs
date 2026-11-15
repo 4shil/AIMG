@@ -433,3 +433,438 @@ public sealed class HtmlFrameServiceTests
     [Test]
     public void A_question_that_a_tab_of_another_scale_answers_is_held_to_the_end_of_the_page_by_the_length_that_tab_gave()
     {
+        var provider = new FakeHtmlPageProvider
+        {
+            DurationOf = LengthOf,
+            SupportsClipSets = true,
+            PaintOrder = new Dictionary<string, int> { ["a"] = 1 },
+        };
+        HtmlFrameService service = HtmlFrameService.For(provider);
+
+        // The page is open at twice the density, and said 3 s for these values there.
+        Frame(service, 0, Three, Request(scale: 2f)).Release();
+
+        // A clip at the ordinary density asks about its clips at 20 s: no tab of its own is open, and the one that is answers it, as it
+        // answers it without a page of its own to open. The length that tab gave is the page's, at any density, and the frame that the clip
+        // asks for next is held to it as well.
+        service.GetClips(Request(scale: 1f), 1, 20, 30, Three, includeStyles: false, CancellationToken.None);
+        Frame(service, 20, Three, Request(scale: 1f)).Release();
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(provider.ClipQueries.Select(q => q.Seconds), Is.EqualTo(new[] { 3.0 }).Within(1e-9));
+            Assert.That(provider.Renders.Select(r => r.Seconds).Last(), Is.EqualTo(3.0).Within(1e-9));
+            Assert.That(provider.Opened, Has.Count.EqualTo(2), "The question opened no page; the frame at the other density did.");
+        }
+    }
+
+    [Test]
+    public void An_answer_that_is_kept_for_the_end_of_the_page_is_found_for_a_later_time_without_opening_the_page()
+    {
+        var provider = new FakeHtmlPageProvider
+        {
+            DurationOf = LengthOf,
+            SupportsClipSets = true,
+            PaintOrder = new Dictionary<string, int> { ["a"] = 1 },
+        };
+        HtmlFrameService service = HtmlFrameService.For(provider);
+        service.MaxOpenPages = 1;
+
+        // The first question is at the end of the page, which the page says when it is opened, and it is kept for that time.
+        service.GetClips(Request(), 1, 20, 30, Three, includeStyles: false, CancellationToken.None);
+        // Another page takes the only place, and the first is closed.
+        Frame(service, 0, "{}", new HtmlPageRequest("folder", "other.html", 8, 8)).Release();
+        int opened = provider.Opened.Count;
+
+        // A later time past the end is the same answer, and it is found where it was kept: the page is not opened to look.
+        service.GetClips(Request(), 1, 25, 30, Three, includeStyles: false, CancellationToken.None);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(provider.Opened, Has.Count.EqualTo(opened), "The page that was closed was not opened for an answer that is kept.");
+            Assert.That(provider.ClipQueries.Select(q => q.Seconds), Is.EqualTo(new[] { 3.0 }).Within(1e-9));
+        }
+    }
+
+    [Test]
+    public void A_length_that_the_limit_let_go_of_comes_back_with_the_frame_that_is_kept()
+    {
+        var provider = new FakeHtmlPageProvider { DurationOf = LengthOf };
+        HtmlFrameService service = HtmlFrameService.For(provider);
+        service.MaxDurations = 2;
+
+        // A clip that does not move is drawn once, and its frame is kept.
+        Frame(service, 0.5, Three).Release();
+        // A clip whose values animate fills the limit, and every length goes, the first clip's too.
+        Frame(service, 0, "{\"n\":1}").Release();
+        Frame(service, 0, "{\"n\":2}").Release();
+        bool goneBefore = service.TryGetKnownDuration("folder", "index.html", Three, out _);
+        int drawn = provider.RenderCount;
+
+        // The page is not asked for the first clip's frame again, which is served from the cache, and the length is there again all the same.
+        Frame(service, 0.5, Three).Release();
+        bool back = service.TryGetKnownDuration("folder", "index.html", Three, out double seconds);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(goneBefore, Is.False, "The limit let it go.");
+            Assert.That(provider.RenderCount, Is.EqualTo(drawn), "The frame was served from the cache.");
+            Assert.That(back, Is.True);
+            Assert.That(seconds, Is.EqualTo(3));
+        }
+    }
+
+    [Test]
+    public void A_frame_over_a_backdrop_with_new_values_learns_the_length_for_them()
+    {
+        var provider = new FakeHtmlPageProvider { DurationOf = LengthOf, SupportsClipSets = true, SupportsBackdrop = true };
+        HtmlFrameService service = HtmlFrameService.For(provider);
+        Frame(service, 0, Three).Release();
+        using var backdrop = new Bitmap(8, 8, BitmapColorType.Bgra8888, BitmapAlphaType.Premul, BitmapColorSpace.Srgb);
+
+        service.GetFrameOver(Request(), 1, 0, 30, Eight, HtmlClipSet.ForClip("a"), backdrop, CancellationToken.None).Release();
+        bool known = service.TryGetKnownDuration("folder", "index.html", Eight, out double seconds);
+        service.GetFrameOver(Request(), 1, 20, 30, Eight, HtmlClipSet.ForClip("a"), backdrop, CancellationToken.None).Release();
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(known, Is.True);
+            Assert.That(seconds, Is.EqualTo(8));
+            Assert.That(provider.RenderedOver.Select(r => r.Seconds), Is.EqualTo(new[] { 0.0, 8 }).Within(1e-9));
+        }
+    }
+
+    [Test]
+    public void The_length_that_a_page_is_asked_for_is_the_one_for_the_values_of_the_request()
+    {
+        var provider = new FakeHtmlPageProvider { DurationOf = LengthOf };
+        HtmlFrameService service = HtmlFrameService.For(provider);
+        HtmlPageRequest three = Request() with { VariablesJson = Three };
+        HtmlPageRequest eight = Request() with { VariablesJson = Eight };
+
+        double? opened = service.GetDuration(three, 1, CancellationToken.None);
+        double? notDrawnWithThese = service.GetDuration(eight, 1, CancellationToken.None);
+        Frame(service, 0, Eight).Release();
+        double? drawnWithThese = service.GetDuration(eight, 1, CancellationToken.None);
+        double? firstAgain = service.GetDuration(three, 1, CancellationToken.None);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(opened, Is.EqualTo(3));
+            Assert.That(notDrawnWithThese, Is.Null, "The page is open, and has not been drawn with these values.");
+            Assert.That(drawnWithThese, Is.EqualTo(8));
+            Assert.That(firstAgain, Is.EqualTo(3));
+            Assert.That(provider.Opened, Has.Count.EqualTo(1));
+        }
+    }
+
+    [Test]
+    public void The_lengths_that_are_kept_are_let_go_of_when_there_would_be_too_many()
+    {
+        var provider = new FakeHtmlPageProvider { DurationOf = static _ => 5 };
+        HtmlFrameService service = HtmlFrameService.For(provider);
+        service.MaxDurations = 3;
+
+        // A clip whose values animate has a set for each of its frames.
+        for (int n = 1; n <= 5; n++)
+        {
+            Frame(service, 0, "{\"n\":" + n + "}").Release();
+        }
+
+        // The first three filled it, the fourth let them go, and the last two are kept.
+        bool[] known = [.. Enumerable.Range(1, 5).Select(n => service.TryGetKnownDuration("folder", "index.html", "{\"n\":" + n + "}", out _))];
+
+        Assert.That(known, Is.EqualTo(new[] { false, false, false, true, true }));
+    }
+
+    [Test]
+    public void The_length_of_a_page_is_known_once_it_has_been_opened()
+    {
+        var provider = new FakeHtmlPageProvider { Duration = 3.5 };
+        HtmlFrameService service = HtmlFrameService.For(provider);
+
+        Assert.That(service.TryGetKnownDuration("folder", "index.html", out _), Is.False);
+        Frame(service, 0).Release();
+        bool known = service.TryGetKnownDuration("folder", "index.html", out double seconds);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(known, Is.True);
+            Assert.That(seconds, Is.EqualTo(3.5));
+            Assert.That(service.TryGetKnownDuration("folder", "other.html", out _), Is.False);
+        }
+    }
+
+    [Test]
+    public void The_variables_are_part_of_what_a_frame_is()
+    {
+        var provider = new FakeHtmlPageProvider();
+        HtmlFrameService service = HtmlFrameService.For(provider);
+
+        Frame(service, 0, "{\"a\":1}").Release();
+        Frame(service, 0, "{\"a\":2}").Release();
+        Frame(service, 0, "{\"a\":1}").Release();
+
+        Assert.That(provider.Renders.Select(r => r.Variables), Is.EqualTo(new[] { "{\"a\":1}", "{\"a\":2}" }));
+    }
+
+    [Test]
+    public void The_page_opens_with_the_variables_of_the_first_frame()
+    {
+        var provider = new FakeHtmlPageProvider();
+        HtmlFrameService service = HtmlFrameService.For(provider);
+
+        Frame(service, 0, "{\"title\":\"x\"}").Release();
+
+        Assert.That(provider.Opened[0].VariablesJson, Is.EqualTo("{\"title\":\"x\"}"));
+    }
+
+    [Test]
+    public void A_changed_file_is_not_shown_from_the_frames_of_the_old_one()
+    {
+        var provider = new FakeHtmlPageProvider();
+        HtmlFrameService service = HtmlFrameService.For(provider);
+
+        Frame(service, 0, revision: 1).Release();
+        Frame(service, 0, revision: 2).Release();
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(provider.RenderCount, Is.EqualTo(2));
+            Assert.That(provider.Opened, Has.Count.EqualTo(2));
+        }
+    }
+
+    [Test]
+    public void A_failed_drawing_drops_the_page_and_the_next_frame_opens_it_again()
+    {
+        int attempts = 0;
+        var provider = new FakeHtmlPageProvider
+        {
+            RenderFailure = (_, _) => ++attempts == 2 ? new HtmlPageException("The worker stopped.") : null,
+        };
+        HtmlFrameService service = HtmlFrameService.For(provider);
+
+        Frame(service, 0).Release();
+        HtmlPageException? failure = Assert.Throws<HtmlPageException>(() => Frame(service, 1));
+        int openPagesAfterFailure = service.OpenPageCount;
+        Counter<HtmlFrame> recovered = Frame(service, 2);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(failure!.Message, Is.EqualTo("The worker stopped."));
+            Assert.That(openPagesAfterFailure, Is.Zero);
+            Assert.That(provider.DisposedPages, Is.EqualTo(1));
+            Assert.That(provider.Opened, Has.Count.EqualTo(2));
+            Assert.That(recovered.Value.IsDisposed, Is.False);
+        }
+
+        recovered.Release();
+    }
+
+    [Test]
+    public void A_failure_that_is_not_the_providers_own_is_reported_as_one()
+    {
+        var provider = new FakeHtmlPageProvider { RenderFailure = (_, _) => new IOException("pipe broken") };
+        HtmlFrameService service = HtmlFrameService.For(provider);
+
+        HtmlPageException? failure = Assert.Throws<HtmlPageException>(() => Frame(service, 0));
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(failure!.Failure, Is.EqualTo(HtmlPageFailure.Failed));
+            Assert.That(failure.InnerException, Is.TypeOf<IOException>());
+            Assert.That(service.OpenPageCount, Is.Zero);
+        }
+    }
+
+    [Test]
+    public void A_page_that_cannot_be_opened_is_not_asked_for_again_at_once()
+    {
+        var provider = new FakeHtmlPageProvider
+        {
+            OpenFailure = _ => new HtmlPageException("The page did not load.", HtmlPageFailure.Failed),
+        };
+        HtmlFrameService service = HtmlFrameService.For(provider);
+
+        HtmlPageException? first = Assert.Throws<HtmlPageException>(() => Frame(service, 0));
+        HtmlPageException? second = Assert.Throws<HtmlPageException>(() => Frame(service, 1));
+        int openedWhileWaiting = provider.Opened.Count;
+
+        service.OpenRetryDelay = TimeSpan.Zero;
+        provider.OpenFailure = null;
+        Counter<HtmlFrame> opened = Frame(service, 2);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(first!.Failure, Is.EqualTo(HtmlPageFailure.Failed));
+            Assert.That(second!.Message, Is.EqualTo("The page did not load."));
+            Assert.That(openedWhileWaiting, Is.EqualTo(1));
+            Assert.That(provider.Opened, Has.Count.EqualTo(2));
+        }
+
+        opened.Release();
+    }
+
+    [TestCase(HtmlPageFailure.RendererMissing, TestName = "A_browser_that_is_not_installed_is_asked_again_by_the_next_frame")]
+    [TestCase(HtmlPageFailure.RendererInstalling, TestName = "A_browser_that_is_being_downloaded_is_asked_again_by_the_next_frame")]
+    public void A_browser_that_is_not_there_yet_is_asked_again_by_the_next_frame(HtmlPageFailure kind)
+    {
+        var provider = new FakeHtmlPageProvider
+        {
+            OpenFailure = _ => new HtmlPageException("No browser.", kind),
+        };
+        HtmlFrameService service = HtmlFrameService.For(provider);
+
+        HtmlPageException? first = Assert.Throws<HtmlPageException>(() => Frame(service, 0));
+        HtmlPageException? second = Assert.Throws<HtmlPageException>(() => Frame(service, 1));
+        // The browser is installed between two frames.
+        provider.OpenFailure = null;
+        Counter<HtmlFrame> installed = Frame(service, 2);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(first!.Failure, Is.EqualTo(kind));
+            Assert.That(second!.Failure, Is.EqualTo(kind));
+            Assert.That(provider.Opened, Has.Count.EqualTo(3));
+            Assert.That(installed.Value.IsDisposed, Is.False);
+        }
+
+        installed.Release();
+    }
+
+    [Test]
+    public void The_frames_kept_stay_within_the_budget_and_a_held_frame_outlives_its_place_in_it()
+    {
+        var provider = new FakeHtmlPageProvider { Duration = 10 };
+        HtmlFrameService service = HtmlFrameService.For(provider);
+        service.FrameBudgetBytes = 8 * 8 * 4 * 2;
+
+        Counter<HtmlFrame> held = Frame(service, 0);
+        Frame(service, 1).Release();
+        Frame(service, 2).Release();
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(service.CachedFrameCount, Is.EqualTo(2));
+            Assert.That(held.Value.IsDisposed, Is.False, "Somebody still draws the frame.");
+        }
+
+        // The oldest frame left the cache, so it is drawn again.
+        Frame(service, 0).Release();
+        Assert.That(provider.RenderCount, Is.EqualTo(4));
+
+        // The cache let go of it when it left, so the last holder lets the picture go.
+        Bitmap bitmap = held.Value.Bitmap!;
+        held.Release();
+        Assert.That(bitmap.IsDisposed, Is.True);
+    }
+
+    [Test]
+    public void The_page_used_longest_ago_closes_when_there_are_too_many()
+    {
+        var provider = new FakeHtmlPageProvider();
+        HtmlFrameService service = HtmlFrameService.For(provider);
+        service.MaxOpenPages = 2;
+
+        Frame(service, 0, request: Request(width: 8)).Release();
+        Frame(service, 0, request: Request(width: 9)).Release();
+        Frame(service, 0, request: Request(width: 10)).Release();
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(service.OpenPageCount, Is.EqualTo(2));
+            Assert.That(provider.DisposedPages, Is.EqualTo(1));
+        }
+    }
+
+    [Test]
+    public void Clips_that_ask_for_one_page_together_open_it_once()
+    {
+        var provider = new FakeHtmlPageProvider { Duration = 10 };
+        HtmlFrameService service = HtmlFrameService.For(provider);
+
+        Parallel.For(0, 16, i => Frame(service, i % 4).Release());
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(provider.Opened, Has.Count.EqualTo(1));
+            Assert.That(provider.RenderCount, Is.EqualTo(4));
+        }
+    }
+
+    [Test]
+    public void A_frame_that_waits_for_a_page_that_is_closed_meanwhile_opens_it_again_instead_of_failing()
+    {
+        var provider = new FakeHtmlPageProvider
+        {
+            Duration = 100,
+            Draw = (request, seconds, _) =>
+            {
+                Thread.Sleep(2);
+                return new Bitmap(request.Width, request.Height, BitmapColorType.Bgra8888, BitmapAlphaType.Premul, BitmapColorSpace.Srgb);
+            },
+        };
+        HtmlFrameService service = HtmlFrameService.For(provider);
+        using var stop = new CancellationTokenSource();
+        Task closer = Task.Run(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                service.Clear();
+                Thread.Sleep(1);
+            }
+        });
+
+        try
+        {
+            Parallel.For(0, 120, new ParallelOptions { MaxDegreeOfParallelism = 4 }, i => Frame(service, 1 + (i % 40)).Release());
+        }
+        finally
+        {
+            stop.Cancel();
+            closer.Wait();
+        }
+
+        Assert.That(provider.RenderCount, Is.GreaterThan(0));
+    }
+
+    [Test]
+    public void Closing_the_service_closes_the_pages_and_lets_go_of_the_frames()
+    {
+        var provider = new FakeHtmlPageProvider();
+        HtmlFrameService service = HtmlFrameService.For(provider);
+        Counter<HtmlFrame> held = Frame(service, 0);
+
+        service.Clear();
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(service.OpenPageCount, Is.Zero);
+            Assert.That(service.CachedFrameCount, Is.Zero);
+            Assert.That(provider.DisposedPages, Is.EqualTo(1));
+            Assert.That(held.Value.IsDisposed, Is.False);
+        }
+
+        held.Release();
+    }
+
+    private static IReadOnlyDictionary<string, HtmlClipPaintInfo>? Clips(
+        HtmlFrameService service, HtmlPageRequest request, long revision, double seconds, string variablesJson, bool includeStyles = false)
+        => service.GetClips(request, revision, seconds, 30, variablesJson, includeStyles, CancellationToken.None);
+
+    // The ranks of the clips, as the planner reads them, from what the page says of them.
+    private static IReadOnlyDictionary<string, int>? PaintOrder(
+        HtmlFrameService service,
+        HtmlPageRequest request,
+        long revision,
+        double seconds,
+        double frameRate,
+        string variablesJson,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyDictionary<string, HtmlClipPaintInfo>? clips = service.GetClips(
+            request, revision, seconds, frameRate, variablesJson, includeStyles: false, cancellationToken);
+        return clips?.ToDictionary(static pair => pair.Key, static pair => pair.Value.PaintOrder, StringComparer.Ordinal);
+    }
+}

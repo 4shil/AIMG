@@ -309,3 +309,315 @@ public class PartColorMapTests
             Is.EqualTo(new Rect?[] { new Rect(0, 0, 11, 7) }));
     }
 
+    // The material's own map is empty on its left half, which a cut-out material shows as a hole. A part that
+    // supplies its map does not show that map, so it has no hole there either.
+    [TestCase(false)]
+    [TestCase(true)]
+    public void APartThatSuppliesItsMap_TakesNoHolesFromItsMaterialsMap(bool suppliesMap)
+    {
+        var obj = new TwoPartTestObject3D
+        {
+            FirstMesh = { Value = Quad() },
+            Material =
+            {
+                Value = new UnlitMaterial
+                {
+                    AlphaMode = { Value = AlphaMode.Mask },
+                    ColorMap = { Value = Map(2, 1, static x => x == 0 ? SKColors.Empty : SKColors.White) },
+                },
+            },
+            FirstColorMap = { Value = suppliesMap ? SolidMap(SKColors.Red) : null },
+        };
+        using var resource = (Object3D.Resource)obj.ToResource(CompositionContext.Default);
+        using Camera3D.Resource camera = Object3DPartTests.CreateDefaultCamera();
+
+        // A 1080 px tall frame shows the quad at one unit per pixel, so these rays go through the middle of each half.
+        Object3D.Resource? throughTheLeftHalf = HitTester3D.HitTest(
+            new Point(960 - (QuadWidth / 4), 540), 1920, 1080, camera, [resource]);
+        Object3D.Resource? throughTheRightHalf = HitTester3D.HitTest(
+            new Point(960 + (QuadWidth / 4), 540), 1920, 1080, camera, [resource]);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(resource.GetPartCutout(0).HasValue, Is.EqualTo(!suppliesMap));
+            Assert.That(throughTheLeftHalf, Is.SameAs(suppliesMap ? resource : null), "where the material's own map is empty");
+            Assert.That(throughTheRightHalf, Is.SameAs(resource), "where the material's own map is opaque");
+        }
+    }
+
+    // Both casters draw with one cut-out material whose own map is empty everywhere, so it cuts the whole of a part
+    // away. The first part supplies its map and casts its whole shadow, on the left half of the frame.
+    [TestCase("Directional")]
+    [TestCase("Point")]
+    public void APartThatSuppliesItsMap_CastsItsWholeShadow(string lightType)
+    {
+        IGraphicsContext graphics = Object3DPartTests.RequireRenderer();
+
+        (int Left, int Right) shadowed = Object3DPartTests.CountShadowedPixels(graphics, lightType, () =>
+        {
+            TwoPartTestObject3D casters = Object3DPartTests.ShadowCasters();
+            casters.Material.Value = new UnlitMaterial
+            {
+                AlphaMode = { Value = AlphaMode.Mask },
+                ColorMap = { Value = SolidMap(SKColors.Empty) },
+            };
+            casters.FirstColorMap.Value = SolidMap(SKColors.Red);
+            return casters;
+        });
+
+        TestContext.Out.WriteLine($"{lightType}: {shadowed}");
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(shadowed.Left, Is.GreaterThan(300), "The part that supplies its map casts a shadow.");
+            Assert.That(shadowed.Right, Is.LessThan(shadowed.Left / 50), "The part its material cuts away casts none.");
+        }
+    }
+
+    // A card's content map makes an unlit material double-sided and stops its depth writes. A part's map does
+    // neither: the part belongs to a solid.
+    [Test]
+    public void AnUnlitPartThatSuppliesItsMap_StillCullsItsBackFacesAndWritesDepth()
+    {
+        IGraphicsContext graphics = Object3DPartTests.RequireRenderer();
+        TwoPartTestObject3D Create(bool facingAway) => new()
+        {
+            FirstMesh = { Value = Quad(z: -100, facingAway) },
+            // Drawn after the first part and behind it, so it shows only where the first part wrote no depth.
+            SecondMesh = { Value = Quad() },
+            Material = { Value = new UnlitMaterial() },
+            SecondMaterial = { Value = new UnlitMaterial { Color = { Value = Colors.Blue } } },
+            FirstColorMap = { Value = SolidMap(SKColors.Red) },
+        };
+        using (var resource = (TwoPartTestObject3D.Resource)Create(facingAway: false).ToResource(CompositionContext.Default))
+        {
+            Material3D.Resource material = resource.GetPartMaterial(0)!;
+            Assert.That((material.IsDoubleSided, material.WritesDepth), Is.EqualTo((false, true)));
+        }
+
+        using Bitmap facing = Object3DPartTests.Render(
+            graphics, new PerspectiveCamera(), [Create(facingAway: false)], [], s_background, FrameWidth, FrameHeight);
+        using Bitmap away = Object3DPartTests.Render(
+            graphics, new PerspectiveCamera(), [Create(facingAway: true)], [], s_background, FrameWidth, FrameHeight);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Object3DPartTests.AssertColorAt(facing, (FrameWidth / 2, FrameHeight / 2), (255, 0, 0), "the part facing the camera");
+            Object3DPartTests.AssertColorAt(away, (FrameWidth / 2, FrameHeight / 2), (0, 0, 255), "the part facing away");
+        }
+    }
+
+    private static Material3D CreateMaterial(string kind, Color color, TextureSource? ownMap = null)
+    {
+        switch (kind)
+        {
+            case "PBR":
+                return new PBRMaterial { Albedo = { Value = color }, AlbedoMap = { Value = ownMap } };
+            case "Basic":
+                return new BasicMaterial { DiffuseColor = { Value = color }, DiffuseMap = { Value = ownMap } };
+            case "Transparent":
+                return new TransparentMaterial { Color = { Value = color }, ColorMap = { Value = ownMap } };
+            default:
+                string mode = kind["Unlit".Length..];
+                return new UnlitMaterial
+                {
+                    Color = { Value = color },
+                    ColorMap = { Value = ownMap },
+                    AlphaMode = { Value = mode.Length == 0 ? AlphaMode.Auto : Enum.Parse<AlphaMode>(mode) },
+                };
+        }
+    }
+
+    // Dim enough that no lit color reaches the top of the frame's range, where a difference would not show.
+    private static Light3D[] Lights() =>
+    [
+        new DirectionalLight3D { Direction = { Value = Vector3.Normalize(new Vector3(1, 1, 2)) }, Intensity = { Value = 0.5f } },
+    ];
+
+    private ImageTextureSource BandMap()
+    {
+        return Map(BandMapWidth, 2, static x => (x * 3 / BandMapWidth) switch
+        {
+            0 => new SKColor(255, 0, 0, 255),
+            1 => new SKColor(255, 0, 0, 128),
+            _ => SKColors.Empty,
+        });
+    }
+
+    private ImageTextureSource SolidMap(SKColor color) => Map(2, 2, _ => color);
+
+    // A color map read from an image file of unpremultiplied pixels, one color per column.
+    private ImageTextureSource Map(int width, int height, Func<int, SKColor> column)
+    {
+        string path = Path.Combine(_directory.FullName, $"{Guid.NewGuid():N}.png");
+        using (var bitmap = new SKBitmap(new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Unpremul)))
+        {
+            for (int y = 0; y < height; y++)
+            {
+                for (int x = 0; x < width; x++)
+                    bitmap.SetPixel(x, y, column(x));
+            }
+
+            using SKData data = bitmap.Encode(SKEncodedImageFormat.Png, 100);
+            using FileStream stream = File.Create(path);
+            data.SaveTo(stream);
+        }
+
+        var image = new ImageSource();
+        image.ReadFrom(new Uri(path));
+        return new ImageTextureSource { Source = { Value = image } };
+    }
+
+    // A quad of QuadWidth x QuadHeight on the plane at z, centred on the camera's axis. U runs from its left edge to
+    // its right edge and V from its top to its bottom.
+    private static ModelMesh Quad(float z = 0, bool facingAway = false)
+    {
+        float right = QuadWidth / 2;
+        // Y points down the frame.
+        float bottom = QuadHeight / 2;
+        var normal = new Vector3(0, 0, facingAway ? 1 : -1);
+        Vertex3D[] vertices =
+        [
+            new(new Vector3(-right, -bottom, z), normal, new Vector2(0, 0)),
+            new(new Vector3(right, -bottom, z), normal, new Vector2(1, 0)),
+            new(new Vector3(right, bottom, z), normal, new Vector2(1, 1)),
+            new(new Vector3(-right, bottom, z), normal, new Vector2(0, 1)),
+        ];
+        // The winding normal of a front face points away from the viewer, as in Beutl's own meshes.
+        uint[] indices = facingAway ? [0, 2, 1, 0, 3, 2] : [0, 1, 2, 0, 2, 3];
+        return new ModelMesh { Vertices = { Value = [.. vertices] }, Indices = { Value = [.. indices] } };
+    }
+
+    // The quad alone, drawn with material, its map supplied by the part when partMap is given.
+    private static Bitmap RenderQuad(
+        IGraphicsContext graphics, Material3D material, TextureSource? partMap, Light3D[] lights, float ambientIntensity = 0.3f)
+    {
+        var obj = new TwoPartTestObject3D
+        {
+            FirstMesh = { Value = Quad() },
+            Material = { Value = material },
+            FirstColorMap = { Value = partMap },
+        };
+        return Object3DPartTests.Render(
+            graphics, new PerspectiveCamera(), [obj], lights, s_background, FrameWidth, FrameHeight, ambientIntensity);
+    }
+
+    private static Bitmap RenderParts(IGraphicsContext graphics, TwoPartTestObject3D obj)
+    {
+        return Object3DPartTests.Render(
+            graphics, new PerspectiveCamera(), [obj], Lights(), s_background, FrameWidth, FrameHeight, ambientIntensity: 0.3f);
+    }
+
+    private readonly record struct Region(int Left, int Top, int Right, int Bottom);
+
+    private static Region WholeFrame => new(0, 0, FrameWidth, FrameHeight);
+
+    // The pixels of the quad that show one third of the band map, without those within twelve pixels of the next
+    // band. Linear filtering spreads a band half a texel into the next one.
+    private static Region Band(int index)
+    {
+        const int Inset = 12;
+        Vector2 topLeft = ToFrame((QuadWidth * index / 3) - (QuadWidth / 2), -QuadHeight / 2);
+        Vector2 bottomRight = ToFrame((QuadWidth * (index + 1) / 3) - (QuadWidth / 2), QuadHeight / 2);
+        return new Region(
+            (int)MathF.Ceiling(topLeft.X) + Inset,
+            (int)MathF.Ceiling(topLeft.Y) + Inset,
+            (int)MathF.Floor(bottomRight.X) - Inset,
+            (int)MathF.Floor(bottomRight.Y) - Inset);
+    }
+
+    private static (int X, int Y) Center(Region region) => ((region.Left + region.Right) / 2, (region.Top + region.Bottom) / 2);
+
+    // Where a point of the z = 0 plane shows in a frame of the default camera.
+    private static Vector2 ToFrame(float x, float y)
+    {
+        using Camera3D.Resource camera = Object3DPartTests.CreateDefaultCamera();
+        Matrix4x4 viewProjection = camera.GetViewMatrix() * camera.GetProjectionMatrix((float)FrameWidth / FrameHeight);
+        Vector4 clip = Vector4.Transform(new Vector4(x, y, 0, 1), viewProjection);
+        // As hit testing maps the frame to normalized device coordinates.
+        return new Vector2((clip.X / clip.W + 1) / 2 * FrameWidth, (1 - clip.Y / clip.W) / 2 * FrameHeight);
+    }
+
+    private static string DescribeBands(Bitmap frame)
+        => string.Join(" | ", Enumerable.Range(0, 3).Select(band => Describe(frame, Center(Band(band)))));
+
+    // The pixel as (R, G, B, A).
+    private static string Describe(Bitmap frame, (int X, int Y) pixel)
+    {
+        Span<byte> row = frame.GetRow(pixel.Y);
+        int offset = pixel.X * 4;
+        return $"({row[offset + 2]}, {row[offset + 1]}, {row[offset]}, {row[offset + 3]})";
+    }
+
+    private static bool IsDrawn(Span<byte> bgraRow, int x)
+    {
+        return Math.Abs(bgraRow[x * 4] - s_background.B) > 16
+            || Math.Abs(bgraRow[x * 4 + 1] - s_background.G) > 16
+            || Math.Abs(bgraRow[x * 4 + 2] - s_background.R) > 16;
+    }
+
+    // A comparison of two frames proves nothing where neither drew anything.
+    private static void AssertDrawn(Bitmap frame, Region region, string what)
+    {
+        int drawn = 0;
+        for (int y = region.Top; y < region.Bottom; y++)
+        {
+            Span<byte> row = frame.GetRow(y);
+            for (int x = region.Left; x < region.Right; x++)
+            {
+                if (IsDrawn(row, x))
+                    drawn++;
+            }
+        }
+
+        Assert.That(drawn, Is.GreaterThan(500), $"The frame of {what} must show it.");
+    }
+
+    private static void AssertPartsDrawn(Bitmap frame)
+    {
+        // Object3DPartTests.FrontOf answers for a frame half as wide, with the same center row.
+        foreach (float x in (float[])[-300, 300])
+        {
+            (int X, int Y) pixel = ((int)ToFrame(x, 0).X, FrameHeight / 2);
+            Assert.That(IsDrawn(frame.GetRow(pixel.Y), pixel.X), Is.True, $"The part at {x} must show at {pixel}.");
+        }
+    }
+
+    private static void AssertDiffers(Bitmap first, Bitmap second, Region region, string what)
+    {
+        (int X, int Y) center = Center(region);
+        Span<byte> a = first.GetRow(center.Y).Slice(center.X * 4, 4);
+        Span<byte> b = second.GetRow(center.Y).Slice(center.X * 4, 4);
+        int largest = 0;
+        for (int channel = 0; channel < 4; channel++)
+            largest = Math.Max(largest, Math.Abs(a[channel] - b[channel]));
+
+        Assert.That(largest, Is.GreaterThan(32),
+            $"{what} must differ to tell them apart: {Describe(first, center)} and {Describe(second, center)} at {center}.");
+    }
+
+    // Compares premultiplied linear BGRA bytes: two renders of the same picture may differ by rounding.
+    private static void AssertMatches(Bitmap actual, Bitmap expected, Region region, string what)
+    {
+        int largest = 0;
+        (int X, int Y) at = default;
+        int channelAt = 0;
+        for (int y = region.Top; y < region.Bottom; y++)
+        {
+            Span<byte> actualRow = actual.GetRow(y);
+            Span<byte> expectedRow = expected.GetRow(y);
+            for (int x = region.Left; x < region.Right; x++)
+            {
+                for (int channel = 0; channel < 4; channel++)
+                {
+                    int difference = Math.Abs(actualRow[x * 4 + channel] - expectedRow[x * 4 + channel]);
+                    if (difference > largest)
+                        (largest, at, channelAt) = (difference, (x, y), channel);
+                }
+            }
+        }
+
+        Assert.That(largest, Is.LessThanOrEqualTo(2),
+            $"{what}: the largest difference is {largest} at pixel {at}, channel {channelAt}, "
+            + $"(R, G, B, A) {Describe(actual, at)} against {Describe(expected, at)}.");
+    }
+}

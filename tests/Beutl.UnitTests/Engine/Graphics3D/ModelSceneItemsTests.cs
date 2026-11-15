@@ -548,3 +548,553 @@ public sealed class ModelSceneItemsTests
         source.ReadFrom(new Uri(path));
         var light = (PointLight3D)ModelSceneItems.CreateLights(source, Matrix4x4.Identity).Single();
         float d = MathF.Sqrt(3f);
+        Assert.Multiple(() =>
+        {
+            AssertVector(light.Position.Value, new Vector3(0, -1, 0));
+            Assert.That(light.QuadraticAttenuation.Value, Is.EqualTo(1f / (d * d)).Within(1e-5f));
+            Assert.That(light.ConstantAttenuation.Value, Is.EqualTo(0f).Within(1e-6f));
+            Assert.That(light.Intensity.Value, Is.EqualTo(1f));
+            Assert.That(light.Range.Value, Is.EqualTo(5000f).Within(1e-3f));
+        });
+    }
+
+    [Test]
+    public void A_large_floor_does_not_make_a_lamp_too_bright_for_the_other_meshes()
+    {
+        string path = WriteGltf(
+            "floor.gltf",
+            [
+                Node("Lamp", light: 0, translation: [0, 2, 0]),
+                Node("Floor", mesh: 0, scale: [1000, 1000, 1000]),
+                Node("Part", mesh: 0),
+                Node("Other part", mesh: 0),
+            ],
+            [0, 1, 2, 3],
+            lights: [Light("point", [1, 1, 1], 1)],
+            positions: [-1, 0, 0, 1, 0, 0, -1, 0, 0]);
+        var source = new ModelSource();
+        source.ReadFrom(new Uri(path));
+
+        var light = (PointLight3D)ModelSceneItems.CreateLights(source, Matrix4x4.CreateScale(100f)).Single();
+
+        // Intensity 1 at the parts, 2 units below.
+        Assert.That(light.Intensity.Value, Is.EqualTo(1f));
+        Assert.That(light.QuadraticAttenuation.Value * 200f * 200f, Is.EqualTo(1f).Within(1e-4f));
+    }
+
+    [Test]
+    public void One_gltf_light_used_by_three_nodes_becomes_three_lights_and_unnamed_nodes_have_no_name()
+    {
+        string path = WriteGltf(
+            "shared-light.gltf",
+            [
+                Node("Lamp", light: 0, translation: [1, 0, 0]),
+                Node(light: 0, translation: [2, 0, 0]),
+                Node("nodes[99]", light: 0, translation: [3, 0, 0]),
+            ],
+            [0, 1, 2],
+            lights: [Light("point", [1, 1, 1], 1)]);
+        var source = new ModelSource();
+        source.ReadFrom(new Uri(path));
+        Assert.That(source.Lights, Has.Count.EqualTo(3));
+        Assert.Multiple(() =>
+        {
+            Assert.That(source.Lights[0].Name, Is.EqualTo("Lamp"));
+            Assert.That(source.Lights[1].Name, Is.Null);
+            Assert.That(source.Lights[2].Name, Is.Null);
+            AssertVector(source.Lights[0].Position, new Vector3(1, 0, 0));
+            AssertVector(source.Lights[1].Position, new Vector3(2, 0, 0));
+            AssertVector(source.Lights[2].Position, new Vector3(3, 0, 0));
+        });
+        IReadOnlyList<Light3D> lights = ModelSceneItems.CreateLights(source, Matrix4x4.Identity);
+        Assert.That(lights, Has.Count.EqualTo(3));
+        Assert.That(lights.Cast<PointLight3D>().Select(light => light.Position.Value),
+            Is.EqualTo(new Vector3[] { new(1, 0, 0), new(2, 0, 0), new(3, 0, 0) }));
+    }
+
+    [Test]
+    public void Gltf_lights_used_in_another_order_than_in_the_file_stay_with_their_nodes()
+    {
+        string path = WriteGltf(
+            "light-order.gltf",
+            [
+                Node("Uses 3", light: 3, children: [1]),
+                Node("Uses 1", light: 1),
+                Node("Uses 2", light: 2),
+                Node("Uses 3 too", light: 3),
+            ],
+            [2, 0, 3],
+            lights:
+            [
+                Light("directional", [1, 1, 1], 100),
+                Light("point", [1, 1, 1], 101),
+                SpotLight([1, 1, 1], 102, 0.2, 0.4),
+                Light("directional", [1, 1, 1], 103),
+            ]);
+        var source = new ModelSource();
+
+        source.ReadFrom(new Uri(path));
+
+        Assert.That(source.Lights.Select(light => (light.Name, light.Type, light.Color.X)), Is.EqualTo(new[]
+        {
+            ("Uses 2", LightType.Spot, 102f),
+            ("Uses 3", LightType.Directional, 103f),
+            ("Uses 1", LightType.Point, 101f),
+            ("Uses 3 too", LightType.Directional, 103f),
+        }));
+    }
+
+    [Test]
+    public void More_than_eight_lights_are_ordered_brightest_first_stably()
+    {
+        var lights = new List<JsonObject>();
+        var nodes = new List<JsonObject>();
+        double[] intensities = [1, 2, 3, 4, 5, 6, 7, 8, 10, 10];
+        for (int i = 0; i < intensities.Length; i++)
+        {
+            string name = i == 8 ? "BrightA" : i == 9 ? "BrightB" : $"L{i}";
+            lights.Add(Light("point", [1, 1, 1], intensities[i]));
+            nodes.Add(Node(name, light: i));
+        }
+
+        string path = WriteGltf("many-lights.gltf", [.. nodes], [.. Enumerable.Range(0, nodes.Count)],
+            lights: [.. lights]);
+        var source = new ModelSource();
+        source.ReadFrom(new Uri(path));
+        IReadOnlyList<Light3D> placed = ModelSceneItems.CreateLights(source, Matrix4x4.Identity);
+        Assert.That(placed, Has.Count.EqualTo(10));
+        string[] names = [.. placed.Select(light => light.Name.Value)];
+        Assert.That(names, Is.EqualTo(new[]
+        {
+            "BrightA", "BrightB", "L7", "L6", "L5", "L4", "L3", "L2", "L1", "L0",
+        }));
+        Assert.That(placed.Select(light => light.Intensity.Value),
+            Is.EqualTo(new[] { 1f, 1f, 0.8f, 0.7f, 0.6f, 0.5f, 0.4f, 0.3f, 0.2f, 0.1f }));
+    }
+
+    [Test]
+    public void RelinkFrom_and_CaptureState_carry_cameras_and_lights()
+    {
+        string firstPath = WriteGltf(
+            "first.gltf",
+            [Node("FirstCam", camera: 0), Node("FirstLight", light: 0)],
+            [0, 1],
+            cameras: [PerspectiveCamera(60, 1, 0.1, 100)],
+            lights: [Light("point", [1, 1, 1], 1)]);
+        string secondPath = WriteGltf(
+            "second.gltf",
+            [
+                Node("SecondCamA", camera: 0, light: 0),
+                Node("SecondCamB", camera: 1),
+                Node("SecondLightB", light: 1),
+            ],
+            [0, 1, 2],
+            cameras:
+            [
+                PerspectiveCamera(45, 1, 0.2, 200),
+                OrthographicCamera(3, 2, 0.1, 50),
+            ],
+            lights:
+            [
+                SpotLight([1, 0.5f, 0.25f], 2, 0.1f, 0.3f, range: 8),
+                Light("point", [0.5f, 0.5f, 0.5f], 3),
+            ]);
+        var source = new ModelSource();
+        source.ReadFrom(new Uri(firstPath));
+        Assert.That(source.Cameras, Has.Count.EqualTo(1));
+        Assert.That(source.Lights, Has.Count.EqualTo(1));
+
+        var loaded = new ModelSource();
+        loaded.ReadFrom(new Uri(secondPath));
+        source.RelinkFrom(loaded);
+        Assert.That(source.Cameras, Has.Count.EqualTo(2));
+        Assert.That(source.Lights, Has.Count.EqualTo(2));
+        Assert.That(source.Cameras[0].Name, Is.EqualTo("SecondCamA"));
+        Assert.That(source.Cameras[1].OrthographicWidth, Is.EqualTo(6f).Within(1e-4f));
+        Assert.That(source.Lights[0].Name, Is.EqualTo("SecondCamA"));
+        Assert.That(source.Lights[1].Name, Is.EqualTo("SecondLightB"));
+
+        ModelSource snapshot = source.CaptureState();
+        Assert.Multiple(() =>
+        {
+            Assert.That(snapshot.Cameras, Has.Count.EqualTo(2));
+            Assert.That(snapshot.Lights, Has.Count.EqualTo(2));
+            Assert.That(snapshot.Cameras[0], Is.EqualTo(source.Cameras[0]));
+            Assert.That(snapshot.Cameras[1], Is.EqualTo(source.Cameras[1]));
+            Assert.That(snapshot.Lights[0], Is.EqualTo(source.Lights[0]));
+            Assert.That(snapshot.Lights[1], Is.EqualTo(source.Lights[1]));
+        });
+    }
+
+    [Test]
+    public void Reading_a_file_without_cameras_or_lights_clears_the_previous_lists()
+    {
+        string withPath = WriteGltf(
+            "with.gltf",
+            [Node("Cam", camera: 0), Node("Light", light: 0)],
+            [0, 1],
+            cameras: [PerspectiveCamera(60)],
+            lights: [Light("directional", [1, 1, 1], 1)]);
+        string withoutPath = WriteGltf(
+            "without.gltf",
+            [Node("MeshNode", mesh: 0)],
+            [0],
+            positions: [0, 0, 0, 1, 0, 0, 0, 1, 0]);
+        var source = new ModelSource();
+        source.ReadFrom(new Uri(withPath));
+        Assert.That(source.Cameras, Has.Count.EqualTo(1));
+        Assert.That(source.Lights, Has.Count.EqualTo(1));
+        source.ReadFrom(new Uri(withoutPath));
+        Assert.That(source.Cameras, Is.Empty);
+        Assert.That(source.Lights, Is.Empty);
+    }
+
+    private static Vector3 Direction(Camera3D camera)
+        => Vector3.Normalize(camera.Target.Value - camera.Position.Value);
+
+    private static void AssertVector(Vector3 actual, Vector3 expected, float tolerance = 1e-3f, string? message = null)
+        => Assert.That(Vector3.Distance(actual, expected), Is.LessThan(tolerance),
+            message ?? $"{actual} != {expected}");
+
+    private static JsonObject Node(
+        string? name = null,
+        int? mesh = null,
+        int[]? children = null,
+        double[]? translation = null,
+        double[]? rotation = null,
+        double[]? scale = null,
+        int? camera = null,
+        int? light = null)
+    {
+        var node = new JsonObject();
+        if (name != null) node["name"] = name;
+        if (mesh != null) node["mesh"] = mesh.Value;
+        if (children != null)
+            node["children"] = new JsonArray([.. children.Select(i => (JsonNode)i)]);
+        if (translation != null)
+            node["translation"] = new JsonArray([.. translation.Select(v => (JsonNode)v)]);
+        if (rotation != null)
+            node["rotation"] = new JsonArray([.. rotation.Select(v => (JsonNode)v)]);
+        if (scale != null)
+            node["scale"] = new JsonArray([.. scale.Select(v => (JsonNode)v)]);
+        if (camera != null) node["camera"] = camera.Value;
+        if (light != null)
+        {
+            node["extensions"] = new JsonObject
+            {
+                ["KHR_lights_punctual"] = new JsonObject { ["light"] = light.Value },
+            };
+        }
+
+        return node;
+    }
+
+    private static double[] QuaternionY(double degrees)
+    {
+        double half = degrees * Math.PI / 360;
+        return [0, Math.Sin(half), 0, Math.Cos(half)];
+    }
+
+    private static JsonObject PerspectiveCamera(
+        double yfovDegrees, double? aspectRatio = null, double znear = 0.1, double? zfar = null)
+    {
+        var perspective = new JsonObject
+        {
+            ["yfov"] = yfovDegrees * Math.PI / 180,
+            ["znear"] = znear,
+        };
+        if (aspectRatio != null) perspective["aspectRatio"] = aspectRatio.Value;
+        if (zfar != null) perspective["zfar"] = zfar.Value;
+        return new JsonObject { ["type"] = "perspective", ["perspective"] = perspective };
+    }
+
+    private static JsonObject OrthographicCamera(double xmag, double ymag, double znear, double zfar)
+        => new()
+        {
+            ["type"] = "orthographic",
+            ["orthographic"] = new JsonObject
+            {
+                ["xmag"] = xmag,
+                ["ymag"] = ymag,
+                ["znear"] = znear,
+                ["zfar"] = zfar,
+            },
+        };
+
+    private static JsonObject Light(
+        string type, double[] color, double intensity,
+        double? range = null, double? innerRad = null, double? outerRad = null)
+    {
+        var light = new JsonObject
+        {
+            ["type"] = type,
+            ["color"] = new JsonArray([.. color.Select(c => (JsonNode)c)]),
+            ["intensity"] = intensity,
+        };
+        if (range != null) light["range"] = range.Value;
+        if (innerRad != null || outerRad != null)
+        {
+            var spot = new JsonObject();
+            if (innerRad != null) spot["innerConeAngle"] = innerRad.Value;
+            if (outerRad != null) spot["outerConeAngle"] = outerRad.Value;
+            light["spot"] = spot;
+        }
+
+        return light;
+    }
+
+    private static JsonObject SpotLight(
+        double[] color, double intensity, double innerRad, double outerRad, double? range = null)
+        => Light("spot", color, intensity, range, innerRad, outerRad);
+
+    private string WriteGltf(
+        string fileName,
+        JsonObject[] nodes,
+        int[] roots,
+        JsonObject[]? cameras = null,
+        JsonObject[]? lights = null,
+        float[]? positions = null)
+    {
+        if (positions == null)
+        {
+            var withMesh = new List<JsonObject>(nodes) { Node("DummyMeshNode", mesh: 0) };
+            nodes = [.. withMesh];
+            roots = [.. roots, nodes.Length - 1];
+            positions = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+        }
+
+        var root = new JsonObject
+        {
+            ["asset"] = new JsonObject { ["version"] = "2.0" },
+            ["scene"] = 0,
+            ["scenes"] = new JsonArray(new JsonObject
+            {
+                ["nodes"] = new JsonArray([.. roots.Select(i => (JsonNode)i)]),
+            }),
+            ["nodes"] = new JsonArray([.. nodes.Select(n => (JsonNode)n)]),
+        };
+        if (cameras != null)
+            root["cameras"] = new JsonArray([.. cameras.Select(c => (JsonNode)c)]);
+        if (lights != null)
+        {
+            root["extensionsUsed"] = new JsonArray("KHR_lights_punctual");
+            root["extensions"] = new JsonObject
+            {
+                ["KHR_lights_punctual"] = new JsonObject
+                {
+                    ["lights"] = new JsonArray([.. lights.Select(l => (JsonNode)l)]),
+                },
+            };
+        }
+
+        if (positions != null)
+        {
+            byte[] buffer = positions.SelectMany(BitConverter.GetBytes).ToArray();
+            var min = new Vector3(float.PositiveInfinity);
+            var max = new Vector3(float.NegativeInfinity);
+            for (int i = 0; i < positions.Length; i += 3)
+            {
+                var p = new Vector3(positions[i], positions[i + 1], positions[i + 2]);
+                min = Vector3.Min(min, p);
+                max = Vector3.Max(max, p);
+            }
+
+            root["meshes"] = new JsonArray(new JsonObject
+            {
+                ["primitives"] = new JsonArray(new JsonObject
+                {
+                    ["attributes"] = new JsonObject { ["POSITION"] = 0 },
+                    ["mode"] = 4,
+                }),
+            });
+            root["buffers"] = new JsonArray(new JsonObject
+            {
+                ["uri"] = "data:application/octet-stream;base64," + Convert.ToBase64String(buffer),
+                ["byteLength"] = buffer.Length,
+            });
+            root["bufferViews"] = new JsonArray(new JsonObject
+            {
+                ["buffer"] = 0,
+                ["byteOffset"] = 0,
+                ["byteLength"] = buffer.Length,
+                ["target"] = 34962,
+            });
+            root["accessors"] = new JsonArray(new JsonObject
+            {
+                ["bufferView"] = 0,
+                ["componentType"] = 5126,
+                ["count"] = positions.Length / 3,
+                ["type"] = "VEC3",
+                ["min"] = new JsonArray(min.X, min.Y, min.Z),
+                ["max"] = new JsonArray(max.X, max.Y, max.Z),
+            });
+        }
+
+        string path = Path.Combine(_root, fileName);
+        File.WriteAllText(path, root.ToJsonString());
+        return path;
+    }
+
+    private string WriteFbxCamera(string fileName, string translation, string rotation)
+        => WriteFbx(fileName, $$"""
+            	Model: 2000, "Model::CamNode", "Camera" {
+            		Version: 232
+            		Properties70:  {
+            			P: "Lcl Translation", "Lcl Translation", "", "A",{{translation}}
+            			P: "Lcl Rotation", "Lcl Rotation", "", "A",{{rotation}}
+            		}
+            	}
+            """ + FbxCameraAttribute, "C: \"OO\",2000,0", "C: \"OO\",3000,2000");
+
+    private string WriteFbxMirroredCamera(string fileName)
+        => WriteFbx(fileName, """
+            	Model: 2002, "Model::MirrorParent", "Null" {
+            		Version: 232
+            		Properties70:  {
+            			P: "Lcl Translation", "Lcl Translation", "", "A",10,20,30
+            			P: "Lcl Scaling", "Lcl Scaling", "", "A",-1,1,1
+            		}
+            	}
+            	Model: 2000, "Model::CamNode", "Camera" {
+            		Version: 232
+            		Properties70:  {
+            			P: "Lcl Translation", "Lcl Translation", "", "A",1,0,0
+            		}
+            	}
+            """ + FbxCameraAttribute, "C: \"OO\",2002,0", "C: \"OO\",2000,2002", "C: \"OO\",3000,2000");
+
+    private string WriteFbxSpot(string fileName, double innerAngle, double outerAngle, string translation)
+        => WriteFbx(fileName, $$"""
+            	Model: 2000, "Model::LightNode", "Light" {
+            		Version: 232
+            		Properties70:  {
+            			P: "Lcl Translation", "Lcl Translation", "", "A",{{translation}}
+            		}
+            	}
+            	NodeAttribute: 3000, "NodeAttribute::MyLight", "Light" {
+            		TypeFlags: "Light"
+            		Properties70:  {
+            			P: "LightType", "enum", "", "", 2
+            			P: "Color", "ColorRGB", "Color", "", 1, 1, 1
+            			P: "Intensity", "double", "Number", "", 100
+            			P: "InnerAngle", "double", "Number", "", {{innerAngle}}
+            			P: "OuterAngle", "double", "Number", "", {{outerAngle}}
+            		}
+            	}
+            """, "C: \"OO\",2000,0", "C: \"OO\",3000,2000");
+
+    private const string FbxCameraAttribute = """
+
+            	NodeAttribute: 3000, "NodeAttribute::MyCam", "Camera" {
+            		TypeFlags: "Camera"
+            		Properties70:  {
+            			P: "FieldOfView", "Number", "Number", "",40
+            			P: "AspectWidth", "double", "Number", "",16
+            			P: "AspectHeight", "double", "Number", "",9
+            			P: "NearPlane", "double", "Number", "",0.5
+            			P: "FarPlane", "double", "Number", "",50
+            		}
+            	}
+            """;
+
+    private string WriteFbx(string fileName, string objects, params string[] connections)
+    {
+        string path = Path.Combine(_root, fileName);
+        File.WriteAllText(path, $$"""
+            ; FBX 7.4.0 project file
+            FBXHeaderExtension:  {
+            	FBXHeaderVersion: 1003
+            	FBXVersion: 7400
+            }
+            GlobalSettings:  {
+            	Version: 1000
+            	Properties70:  {
+            		P: "UpAxis", "int", "Integer", "",1
+            		P: "UpAxisSign", "int", "Integer", "",1
+            	}
+            }
+            Objects:  {
+            	Geometry: 1000, "Geometry::DummyMesh", "Mesh" {
+            		Vertices: *9 {
+            			a: 0,0,0,1,0,0,0,1,0
+            		}
+            		PolygonVertexIndex: *3 {
+            			a: 0,1,-3
+            		}
+            		GeometryVersion: 124
+            	}
+            	Model: 2001, "Model::Dummy", "Mesh" {
+            		Version: 232
+            	}
+            {{objects}}
+            }
+            Connections:  {
+            	C: "OO",2001,0
+            	C: "OO",1000,2001
+            	{{string.Join("\n\t", connections)}}
+            }
+            """);
+        return path;
+    }
+
+    private string WriteZUpColladaCamera(string fileName)
+    {
+        string path = Path.Combine(_root, fileName);
+        File.WriteAllText(path, """
+            <?xml version="1.0" encoding="utf-8"?>
+            <COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+              <asset><up_axis>Z_UP</up_axis></asset>
+              <library_cameras>
+                <camera id="cam1" name="CamNode">
+                  <optics>
+                    <technique_common>
+                      <perspective>
+                        <yfov>40</yfov>
+                        <znear>0.5</znear>
+                        <zfar>50</zfar>
+                      </perspective>
+                    </technique_common>
+                  </optics>
+                </camera>
+              </library_cameras>
+              <library_geometries>
+                <geometry id="tri-mesh" name="Tri">
+                  <mesh>
+                    <source id="tri-positions">
+                      <float_array id="tri-positions-array" count="9">0 0 0 1 0 0 0 1 0</float_array>
+                      <technique_common>
+                        <accessor source="#tri-positions-array" count="3" stride="3">
+                          <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+                        </accessor>
+                      </technique_common>
+                    </source>
+                    <vertices id="tri-vertices">
+                      <input semantic="POSITION" source="#tri-positions"/>
+                    </vertices>
+                    <triangles count="1">
+                      <input semantic="VERTEX" source="#tri-vertices" offset="0"/>
+                      <p>0 1 2</p>
+                    </triangles>
+                  </mesh>
+                </geometry>
+              </library_geometries>
+              <library_visual_scenes>
+                <visual_scene id="Scene" name="Scene">
+                  <node id="Dummy" name="Dummy">
+                    <instance_geometry url="#tri-mesh"/>
+                  </node>
+                  <node id="Parent" name="Parent">
+                    <translate>10 20 30</translate>
+                    <node id="Child" name="Child">
+                      <translate>1 2 3</translate>
+                      <instance_camera url="#cam1"/>
+                    </node>
+                  </node>
+                </visual_scene>
+              </library_visual_scenes>
+              <scene><instance_visual_scene url="#Scene"/></scene>
+            </COLLADA>
+            """);
+        return path;
+    }
+}

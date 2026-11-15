@@ -297,3 +297,302 @@ public class FFmpegWorkerProcessLifetimeTests
             catch (Exception ex) { startupFailure = ex; }
 
             // This host runs directly as a subprocess, so each failure must throw to reach Main.
+            Assert.That(startupFailure, Is.TypeOf<ObjectDisposedException>());
+            Assert.That(worker.IsRunning, Is.False,
+                "A startup which resumes after Dispose must not publish a ready connection.");
+            Assert.That(worker.WorkerPid, Is.Zero,
+                "A disposed worker must not retain a process launched by in-flight startup.");
+            AssertRetiredWorkerFields(worker);
+        }
+        finally
+        {
+            releaseConfiguration.Set();
+            try { await startup.WaitAsync(TimeSpan.FromSeconds(10)); }
+            catch (Exception) { }
+            worker.Dispose();
+        }
+    }
+
+    private static async Task VerifyDisposalDuringHandshakeAsync()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        string gateName = $"beutl-dh-{Guid.NewGuid():N}";
+        using var gate = new NamedPipeServerStream(
+            gateName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var worker = CreateWorker(start =>
+        {
+            start.ArgumentList.Add("--handshake-gate");
+            start.ArgumentList.Add(gateName);
+        });
+        Task<IpcConnection> first = worker.EnsureStartedAsync(timeout.Token);
+        Task<IpcConnection>? second = null;
+        try
+        {
+            await gate.WaitForConnectionAsync(timeout.Token);
+            using var ownedProcess = System.Diagnostics.Process.GetProcessById(worker.WorkerPid);
+            Console.WriteLine($"Disposing worker during handshake: pid={ownedProcess.Id}");
+            second = worker.EnsureStartedAsync(timeout.Token);
+            Assert.That(first.IsCompleted, Is.False);
+            Assert.That(second.IsCompleted, Is.False);
+
+            worker.Dispose();
+            await Assert.CatchAsync<ObjectDisposedException>(async () => await first.WaitAsync(timeout.Token));
+            await Assert.CatchAsync<ObjectDisposedException>(async () => await second.WaitAsync(timeout.Token));
+            await ownedProcess.WaitForExitAsync(timeout.Token);
+            Assert.That(ownedProcess.HasExited, Is.True);
+            Assert.That(worker.IsRunning, Is.False);
+            Assert.That(worker.WorkerPid, Is.Zero);
+            AssertRetiredWorkerFields(worker);
+            Assert.Throws<ObjectDisposedException>(() => worker.EnsureStarted());
+            await Assert.CatchAsync<ObjectDisposedException>(async () => await worker.EnsureStartedAsync());
+        }
+        finally
+        {
+            worker.Dispose();
+            try
+            {
+                await first.WaitAsync(TimeSpan.FromSeconds(10));
+                if (second != null)
+                    await second.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            catch (Exception) { }
+        }
+    }
+
+    private static async Task VerifyDisposalDuringNotificationAsync()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var worker = CreateWorker();
+        System.Diagnostics.Process? ownedProcess = null;
+        FFmpegLibraryState.RecordMissingObserved();
+        EventHandler onAvailability = (_, _) =>
+        {
+            ownedProcess = System.Diagnostics.Process.GetProcessById(worker.WorkerPid);
+            Console.WriteLine($"Disposing worker in availability callback: pid={ownedProcess.Id}");
+            worker.Dispose();
+        };
+        FFmpegLibraryState.AvailabilityChanged += onAvailability;
+        try
+        {
+            await Assert.CatchAsync<ObjectDisposedException>(async () =>
+                await worker.EnsureStartedAsync(timeout.Token).WaitAsync(timeout.Token));
+            Assert.That(ownedProcess, Is.Not.Null, "The availability callback must execute.");
+            await ownedProcess!.WaitForExitAsync(timeout.Token);
+            Assert.That(ownedProcess.HasExited, Is.True);
+            Assert.That(worker.IsRunning, Is.False);
+            Assert.That(worker.WorkerPid, Is.Zero);
+            AssertRetiredWorkerFields(worker);
+        }
+        finally
+        {
+            FFmpegLibraryState.AvailabilityChanged -= onAvailability;
+            worker.Dispose();
+            ownedProcess?.Dispose();
+        }
+    }
+
+    private static async Task VerifyDisposalWhileNotificationIsBlockedAsync(bool synchronous)
+    {
+        var worker = CreateWorker();
+        using var releaseNotification = new ManualResetEventSlim();
+        var notificationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        System.Diagnostics.Process? ownedProcess = null;
+        IpcConnection? connection = null;
+        FFmpegLibraryState.RecordMissingObserved();
+        EventHandler onAvailability = (_, _) =>
+        {
+            ownedProcess = System.Diagnostics.Process.GetProcessById(worker.WorkerPid);
+            connection = worker.EnsureStarted();
+            notificationEntered.SetResult();
+            if (!releaseNotification.Wait(TimeSpan.FromSeconds(10)))
+                throw new TimeoutException("The test did not release the availability notification.");
+        };
+        FFmpegLibraryState.AvailabilityChanged += onAvailability;
+        Task<IpcConnection> startup = synchronous
+            ? Task.Run(worker.EnsureStarted)
+            : Task.Run(() => worker.EnsureStartedAsync());
+        try
+        {
+            await notificationEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await Task.Run(worker.Dispose).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.That(startup.IsCompleted, Is.False, "The subscriber is still blocked.");
+            Assert.That(worker.WorkerPid, Is.Zero,
+                "Dispose must retire the process before an availability subscriber returns.");
+            AssertRetiredWorkerFields(worker);
+            await ownedProcess!.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.That(connection!.IsConnected, Is.False);
+            Assert.That(worker.IsRunning, Is.False);
+        }
+        finally
+        {
+            releaseNotification.Set();
+            FFmpegLibraryState.AvailabilityChanged -= onAvailability;
+            try { await startup.WaitAsync(TimeSpan.FromSeconds(10)); }
+            catch (ObjectDisposedException) { }
+            worker.Dispose();
+            ownedProcess?.Dispose();
+        }
+    }
+
+    private static async Task VerifyRestartDuringNotificationAsync(bool synchronous)
+    {
+        using var worker = CreateWorker();
+        IpcConnection? replacement = null;
+        Task<IpcConnection>? restart = null;
+        FFmpegLibraryState.RecordMissingObserved();
+        EventHandler onAvailability = (_, _) =>
+        {
+            using var originalProcess = System.Diagnostics.Process.GetProcessById(worker.WorkerPid);
+            originalProcess.Kill();
+            Assert.That(originalProcess.WaitForExit(5000), Is.True);
+            restart = Task.Run(worker.EnsureStarted);
+            replacement = restart.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+        };
+        FFmpegLibraryState.AvailabilityChanged += onAvailability;
+        try
+        {
+            IpcConnection connection = synchronous
+                ? await Task.Run(worker.EnsureStarted).WaitAsync(TimeSpan.FromSeconds(10))
+                : await worker.EnsureStartedAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.That(replacement, Is.Not.Null);
+            Assert.That(connection, Is.SameAs(replacement));
+            Assert.That(worker.IsRunning, Is.True);
+            IpcMessage response = await connection.SendAndReceiveAsync(
+                    IpcMessage.CreateSimple(connection.NextId(), MessageType.CloseReader))
+                .AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.That(response.Type, Is.EqualTo(MessageType.CloseReaderResult));
+        }
+        finally
+        {
+            FFmpegLibraryState.AvailabilityChanged -= onAvailability;
+            worker.Dispose();
+            if (restart is not null)
+            {
+                try { await restart.WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (ObjectDisposedException) { }
+            }
+        }
+    }
+
+    private static async Task VerifyBackgroundRestartDuringNotificationAsync(bool synchronous, bool failReplacement)
+    {
+        using var releaseReplacement = new ManualResetEventSlim();
+        var replacementEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int launchCount = 0;
+        using var worker = CreateWorker(_ =>
+        {
+            if (Interlocked.Increment(ref launchCount) != 2) return;
+            replacementEntered.SetResult();
+            if (!releaseReplacement.Wait(TimeSpan.FromSeconds(10)))
+                throw new TimeoutException("The test did not release replacement startup.");
+            if (failReplacement)
+                throw new InvalidOperationException("Configured replacement startup failure.");
+        });
+        Task<IpcConnection>? restart = null;
+        FFmpegLibraryState.RecordMissingObserved();
+        EventHandler onAvailability = (_, _) =>
+        {
+            using var originalProcess = System.Diagnostics.Process.GetProcessById(worker.WorkerPid);
+            originalProcess.Kill();
+            Assert.That(originalProcess.WaitForExit(5000), Is.True);
+            // Return from the observer while replacement startup has cleared the old connection
+            // and is still blocked before publishing its process/handshake.
+            restart = Task.Run(() => worker.EnsureStartedAsync());
+            replacementEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        };
+        FFmpegLibraryState.AvailabilityChanged += onAvailability;
+        Task<IpcConnection> startup = synchronous
+            ? Task.Run(worker.EnsureStarted)
+            : Task.Run(() => worker.EnsureStartedAsync());
+        try
+        {
+            await replacementEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await Task.WhenAny(startup, Task.Delay(200));
+            Assert.That(startup.IsCompleted, Is.False,
+                "The original call must await replacement readiness instead of returning a null/unready connection.");
+            releaseReplacement.Set();
+            if (failReplacement)
+            {
+                InvalidOperationException? failure = await Assert.CatchAsync<InvalidOperationException>(async () =>
+                    await startup.WaitAsync(TimeSpan.FromSeconds(10)));
+                Assert.That(failure?.InnerException?.Message, Is.EqualTo("Configured replacement startup failure."));
+                await Assert.CatchAsync<InvalidOperationException>(async () =>
+                    await restart!.WaitAsync(TimeSpan.FromSeconds(10)));
+                Assert.That(worker.IsRunning, Is.False);
+                AssertRetiredWorkerFields(worker);
+            }
+            else
+            {
+                IpcConnection connection = await startup.WaitAsync(TimeSpan.FromSeconds(10));
+                IpcConnection replacement = await restart!.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.That(connection, Is.SameAs(replacement));
+                Assert.That(worker.IsRunning, Is.True);
+                IpcMessage response = await connection.SendAndReceiveAsync(
+                        IpcMessage.CreateSimple(connection.NextId(), MessageType.CloseReader))
+                    .AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.That(response.Type, Is.EqualTo(MessageType.CloseReaderResult));
+            }
+        }
+        finally
+        {
+            releaseReplacement.Set();
+            FFmpegLibraryState.AvailabilityChanged -= onAvailability;
+            try { await startup.WaitAsync(TimeSpan.FromSeconds(10)); }
+            catch (InvalidOperationException) when (failReplacement) { }
+            if (restart is not null)
+            {
+                try { await restart.WaitAsync(TimeSpan.FromSeconds(10)); }
+                catch (InvalidOperationException) when (failReplacement) { }
+            }
+        }
+    }
+
+    private static void AssertRetiredWorkerFields(FFmpegWorkerProcess worker)
+    {
+        const System.Reflection.BindingFlags flags =
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        foreach (string fieldName in new[] { "_process", "_connection", "_logPump" })
+            Assert.That(typeof(FFmpegWorkerProcess).GetField(fieldName, flags)!.GetValue(worker), Is.Null, fieldName);
+    }
+
+    private static FFmpegWorkerProcess CreateWorker(Action<System.Diagnostics.ProcessStartInfo>? afterConfigure = null) => new(true, start =>
+    {
+        start.FileName = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet";
+        start.ArgumentList.Add("exec");
+        start.ArgumentList.Add(typeof(TestWorkerProgram).Assembly.Location);
+        start.ArgumentList.Add(TestWorkerProgram.FFmpegLifetimeWorkerArgument);
+        afterConfigure?.Invoke(start);
+    });
+
+    internal static async Task RunWorkerAsync(string[] arguments)
+    {
+        int pipeArgument = Array.IndexOf(arguments, "--pipe");
+        if (pipeArgument < 0 || pipeArgument + 1 >= arguments.Length)
+            throw new ArgumentException("Missing pipe argument.", nameof(arguments));
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var pipe = new NamedPipeClientStream(
+            ".", arguments[pipeArgument + 1], PipeDirection.InOut, PipeOptions.Asynchronous);
+        await pipe.ConnectAsync(timeout.Token);
+        int gateArgument = Array.IndexOf(arguments, "--handshake-gate");
+        if (gateArgument >= 0)
+        {
+            using var gate = new NamedPipeClientStream(
+                ".", arguments[gateArgument + 1], PipeDirection.InOut, PipeOptions.Asynchronous);
+            await gate.ConnectAsync(timeout.Token);
+            await gate.ReadExactlyAsync(new byte[1], timeout.Token);
+        }
+
+        await MessageSerializer.WriteMessageAsync(pipe,
+            IpcMessage.Create(0, MessageType.HandshakeAck, new HandshakeMessage()), timeout.Token);
+
+        while (await MessageSerializer.ReadMessageAsync(pipe, timeout.Token) is { } request)
+        {
+            if (request.Type == MessageType.Shutdown)
+                return;
+
+            await MessageSerializer.WriteMessageAsync(pipe,
+                IpcMessage.CreateSimple(request.Id, MessageType.CloseReaderResult), timeout.Token);
+        }
+    }
+}
