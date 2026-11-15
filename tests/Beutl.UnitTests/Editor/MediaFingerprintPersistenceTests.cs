@@ -330,3 +330,336 @@ public class MediaFingerprintPersistenceTests
     {
         (Scene scene, string media) = CreateSceneWithImage(_root);
         var service = new MissingMediaService(TestFonts.Manager, new Beutl.Media.Decoding.DecoderRegistry(new()));
+        await service.UpdateFingerprintsAsync(scene, force: true);
+        CoreSerializer.StoreToUri(scene, scene.Uri!);
+        string path = MediaFingerprintFile.GetPath(scene.Uri!.LocalPath);
+        var entries = (JsonObject)ReadFingerprints(path).DeepClone();
+        File.WriteAllText(path, content switch
+        {
+            // As a merge can leave it.
+            "conflict markers" => Conflict,
+            // The same entries without the version around them.
+            "no version" => entries.ToJsonString(),
+            _ => new JsonObject { ["Version"] = "1", ["Fingerprints"] = entries }.ToJsonString(),
+        });
+
+        Scene restored = CoreSerializer.RestoreFromUri<Scene>(scene.Uri);
+        int loaded = restored.MediaFingerprints.Count;
+        await service.UpdateFingerprintsAsync(restored, force: true);
+        CoreSerializer.StoreToUri(restored, scene.Uri);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(restored.Children, Has.Count.EqualTo(1));
+            Assert.That(loaded, Is.Zero);
+            Assert.That(ReadJson(path)["Version"]!.GetValue<int>(), Is.EqualTo(1));
+            Assert.That(ReadFingerprints(path)["image.png"]!["Sha256"]!.GetValue<string>(),
+                Is.EqualTo(scene.MediaFingerprints[new Uri(media).AbsoluteUri].Sha256));
+        });
+    }
+
+    [Test]
+    public async Task AFingerprintFileWithALaterVersion_IsNeitherUsedNorRewrittenNorDeleted()
+    {
+        (Scene scene, _) = CreateSceneWithImage(_root);
+        var service = new MissingMediaService(TestFonts.Manager, new Beutl.Media.Decoding.DecoderRegistry(new()));
+        await service.UpdateFingerprintsAsync(scene, force: true);
+        CoreSerializer.StoreToUri(scene, scene.Uri!);
+        string path = MediaFingerprintFile.GetPath(scene.Uri!.LocalPath);
+        // What a later version of Beutl could write: a format this version does not know.
+        JsonObject later = ReadJson(path);
+        later["Version"] = 2;
+        later["Moved"] = new JsonObject { ["clip.mp4"] = "footage/clip.mp4" };
+        File.WriteAllText(path, later.ToJsonString(JsonHelper.SerializerOptions));
+        byte[] written = File.ReadAllBytes(path);
+
+        Scene restored = CoreSerializer.RestoreFromUri<Scene>(scene.Uri);
+        int loaded = restored.MediaFingerprints.Count;
+        bool kept = restored.MediaFingerprintFile is { IsFromLaterVersion: true };
+        await service.UpdateFingerprintsAsync(restored, force: true);
+        int afterTheScan = restored.MediaFingerprints.Count;
+        // The background update and a save after the media are hashed again, then a save with none left.
+        bool updated = MediaFingerprintFile.Update(scene.Uri, restored.Id.Value, restored.MediaFingerprints, null);
+        CoreSerializer.StoreToUri(restored, scene.Uri);
+        restored.SetMediaFingerprints([]);
+        CoreSerializer.StoreToUri(restored, scene.Uri);
+        // An embedded copy, as in the agent toolkit's snapshots, keeps the version and nothing else.
+        JsonObject embedded = CoreSerializer.SerializeToJsonObject(restored, new CoreSerializerOptions
+        {
+            BaseUri = scene.Uri,
+            Mode = CoreSerializationMode.Write | CoreSerializationMode.EmbedReferencedObjects,
+        })["MediaFingerprintFile"]!.AsObject();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(loaded, Is.Zero);
+            Assert.That(kept, Is.True);
+            Assert.That(afterTheScan, Is.Zero, "The scene uses none of the fingerprints of such a file.");
+            Assert.That(updated, Is.False);
+            Assert.That(ReadJson(scene.Uri.LocalPath)["MediaFingerprintFile"]!.GetValue<string>(), Is.EqualTo("media-fingerprints.json"),
+                "The scene file keeps the reference, so the version that wrote the file still finds it.");
+            Assert.That(File.ReadAllBytes(path), Is.EqualTo(written));
+            Assert.That(embedded["Version"]!.GetValue<int>(), Is.EqualTo(2));
+            Assert.That(embedded.ContainsKey("Fingerprints"), Is.False);
+        });
+    }
+
+    [TestCase("null dependency")]
+    [TestCase("null hash")]
+    [TestCase("empty hash")]
+    public async Task AnIncompleteFingerprint_IsSkippedOnLoading_AndTheNextSaveRewritesTheFile(string gap)
+    {
+        (Scene scene, string media) = CreateSceneWithImage(_root);
+        await new MissingMediaService(TestFonts.Manager, new Beutl.Media.Decoding.DecoderRegistry(new())).UpdateFingerprintsAsync(scene, force: true);
+        CoreSerializer.StoreToUri(scene, scene.Uri!);
+        string path = MediaFingerprintFile.GetPath(scene.Uri!.LocalPath);
+        // Valid JSON, as a hand edit or a merge can leave it: null for a model's dependency, or a fingerprint without
+        // a hash, directly and one level down.
+        (string direct, string nested) = gap switch
+        {
+            "null dependency" => (
+                """{"Length":1,"Sha256":"AA","Dependencies":{"direct.bin":null}}""",
+                """{"Length":2,"Sha256":"BB","Dependencies":{"nested.bin":{"Length":3,"Sha256":"CC","Dependencies":{"deeper.bin":null}}}}"""),
+            "null hash" => (
+                """{"Length":1,"Sha256":null}""",
+                """{"Length":2,"Sha256":"BB","Dependencies":{"nested.bin":{"Length":3,"Sha256":null}}}"""),
+            _ => (
+                """{"Length":1,"Sha256":""}""",
+                """{"Length":2,"Sha256":"BB","Dependencies":{"nested.bin":{"Length":3,"Sha256":""}}}"""),
+        };
+        var fingerprints = (JsonObject)ReadFingerprints(path).DeepClone();
+        fingerprints["direct.gltf"] = JsonNode.Parse(direct);
+        fingerprints["nested.gltf"] = JsonNode.Parse(nested);
+        File.WriteAllText(path, new JsonObject { ["Version"] = 1, ["Fingerprints"] = fingerprints }.ToJsonString());
+
+        Scene restored = CoreSerializer.RestoreFromUri<Scene>(scene.Uri);
+        string[] loaded = [.. restored.MediaFingerprints.Keys];
+        CoreSerializer.StoreToUri(restored, scene.Uri);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(loaded, Is.EqualTo(new[] { new Uri(media).AbsoluteUri }));
+            Assert.That(ReadFingerprints(path).Select(pair => pair.Key), Is.EqualTo(new[] { "image.png" }));
+        });
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task AFailedSave_PutsTheFingerprintFileBack(bool removeEveryFingerprint)
+    {
+        (Scene scene, string media) = CreateSceneWithImage(_root);
+        await new MissingMediaService(TestFonts.Manager, new Beutl.Media.Decoding.DecoderRegistry(new())).UpdateFingerprintsAsync(scene, force: true);
+        CoreSerializer.StoreToUri(scene, scene.Uri!);
+        string path = MediaFingerprintFile.GetPath(scene.Uri!.LocalPath);
+        byte[] saved = File.ReadAllBytes(path);
+        string key = new Uri(media).AbsoluteUri;
+        if (removeEveryFingerprint)
+        {
+            scene.SetMediaFingerprints([]);
+        }
+        else
+        {
+            scene.SetMediaFingerprints(new Dictionary<string, MediaFileFingerprint>(scene.MediaFingerprints)
+            {
+                [key] = scene.MediaFingerprints[key] with { Sha256 = "CHANGED" },
+            });
+        }
+
+        // Saving skips an unchanged scene file. Change the scene so the injected scene write runs.
+        scene.Duration.Value += MediaTime.FromSeconds(1);
+
+        // As EditViewModel.SaveAsync does it: one transaction, the fingerprint file before the scene file, which
+        // it stores without SaveReferencedObjects.
+        void SaveAsTheEditorDoes()
+        {
+            scene.SaveMediaFingerprintFile();
+            CoreSerializer.StoreToUri(scene, scene.Uri, CoreSerializationMode.Write);
+        }
+
+        using (StorageWriteTransaction transaction = StorageWriteTransaction.Begin())
+        using (StorageWriteTransaction.InjectFaultsForTesting((step, file) =>
+               {
+                   if (step == StorageWriteStep.Replace && file == Path.GetFullPath(scene.Uri.LocalPath))
+                       throw new IOException("Injected scene write failure.");
+               }))
+        {
+            Assert.Throws<IOException>(SaveAsTheEditorDoes);
+            transaction.Rollback();
+        }
+
+        byte[] afterFailure = File.ReadAllBytes(path);
+        SaveAsTheEditorDoes();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(afterFailure, Is.EqualTo(saved));
+            if (removeEveryFingerprint)
+                Assert.That(File.Exists(path), Is.False, "A scene without fingerprints has no file.");
+            else
+                Assert.That(ReadFingerprints(path)["image.png"]!["Sha256"]!.GetValue<string>(), Is.EqualTo("CHANGED"));
+        });
+    }
+
+    [Test]
+    public void AnEmbeddedSceneCarriesItsFingerprints_AndWritesNoFile()
+    {
+        // As the agent toolkit's documents and snapshot clones serialize a scene and read it back.
+        var sceneUri = new Uri(Path.Combine(_root, "scene.scene"));
+        var scene = new Scene(64, 64, "Scene") { Uri = sceneUri };
+        scene.SetMediaFingerprints(new Dictionary<string, MediaFileFingerprint>
+        {
+            [MediaUri("a.png")] = new MediaFileFingerprint(1, "AA"),
+        });
+
+        JsonObject json = CoreSerializer.SerializeToJsonObject(scene, new CoreSerializerOptions
+        {
+            BaseUri = sceneUri,
+            Mode = CoreSerializationMode.Write | CoreSerializationMode.EmbedReferencedObjects,
+        });
+        JsonObject embedded = json["MediaFingerprintFile"]!.AsObject();
+        json["Uri"] = sceneUri.ToString();
+        var clone = (Scene)CoreSerializer.DeserializeFromJsonObject(json, typeof(Scene), new CoreSerializerOptions
+        {
+            BaseUri = sceneUri,
+            Mode = CoreSerializationMode.Read | CoreSerializationMode.EmbedReferencedObjects,
+        });
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(embedded["Uri"]!.GetValue<string>(), Is.EqualTo("media-fingerprints.json"));
+            Assert.That(embedded["Fingerprints"]!.AsObject().Select(pair => pair.Key), Is.EqualTo(new[] { "a.png" }));
+            Assert.That(clone.MediaFingerprints.Keys, Is.EqualTo(new[] { MediaUri("a.png") }));
+            Assert.That(clone.MediaFingerprints[MediaUri("a.png")], Is.EqualTo(new MediaFileFingerprint(1, "AA")));
+            Assert.That(Directory.GetFiles(_root), Is.Empty);
+        });
+    }
+
+    [Test]
+    public async Task ForcedPass_KeepsTheCachedHash_UntilTheLengthOrTimeChanges()
+    {
+        // An overwrite that keeps both keeps its old hash, the accepted cost of not reading unchanged files.
+        (Scene scene, string media) = CreateSceneWithImage(_root);
+        var service = new MissingMediaService(TestFonts.Manager, new Beutl.Media.Decoding.DecoderRegistry(new()));
+        await service.UpdateFingerprintsAsync(scene, force: true, cacheHashes: true);
+        string key = new Uri(media).AbsoluteUri;
+        string first = scene.MediaFingerprints[key].Sha256;
+        DateTime time = OverwriteKeepingLengthAndTime(media);
+
+        await service.UpdateFingerprintsAsync(scene, force: true, cacheHashes: true);
+        string kept = scene.MediaFingerprints[key].Sha256;
+        File.SetLastWriteTimeUtc(media, time.AddSeconds(1));
+        await service.UpdateFingerprintsAsync(scene, force: true, cacheHashes: true);
+        string hash = await MissingMediaService.HashFileAsync(media, default);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(kept, Is.EqualTo(first));
+            Assert.That(hash, Is.Not.EqualTo(first));
+            Assert.That(scene.MediaFingerprints[key].Sha256, Is.EqualTo(hash));
+        });
+    }
+
+    [Test]
+    public async Task ForcedPass_ReadsAFileWithoutAFingerprint_EvenWhenItsHashIsCached()
+    {
+        (Scene scene, string media) = CreateSceneWithImage(_root);
+        var service = new MissingMediaService(TestFonts.Manager, new Beutl.Media.Decoding.DecoderRegistry(new()));
+        await service.UpdateFingerprintsAsync(scene, force: true, cacheHashes: true);
+        string key = new Uri(media).AbsoluteUri;
+        OverwriteKeepingLengthAndTime(media);
+        // As the repair tool does when it relinks a source to this file.
+        scene.RemoveMediaFingerprint(key);
+
+        await service.UpdateFingerprintsAsync(scene, force: true, cacheHashes: true);
+
+        Assert.That(scene.MediaFingerprints[key].Sha256, Is.EqualTo(await MissingMediaService.HashFileAsync(media, default)));
+    }
+
+    [Test]
+    public async Task ForcedPass_KeepsOnlyTheScenesCurrentFilesInTheCache()
+    {
+        (Scene scene, string media) = CreateSceneWithImage(_root);
+        string other = Path.Combine(_root, "other.png");
+        var element = new Element { Length = { Value = MediaTime.FromSeconds(1) }, Uri = new Uri(Path.Combine(_root, "other.belm")) };
+        element.Objects.Add(new SourceImage { Source = { Value = TestImages.WriteImage(other) } });
+        scene.Children.Add(element);
+        var service = new MissingMediaService(TestFonts.Manager, new Beutl.Media.Decoding.DecoderRegistry(new()));
+        string cache = Path.Combine(_root, ".beutl", "media-hashes.json");
+
+        await service.UpdateFingerprintsAsync(scene, force: true);
+        bool writtenWithoutTheOption = File.Exists(cache);
+        await service.UpdateFingerprintsAsync(scene, force: true, cacheHashes: true);
+        string[] both = [.. ReadJson(cache).Select(pair => pair.Key)];
+        scene.Children.Remove(element);
+        await service.UpdateFingerprintsAsync(scene, force: true, cacheHashes: true);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(writtenWithoutTheOption, Is.False);
+            Assert.That(both, Is.EqualTo(new[] { Path.GetFullPath(media), Path.GetFullPath(other) }));
+            Assert.That(ReadJson(cache).Select(pair => pair.Key), Is.EqualTo(new[] { Path.GetFullPath(media) }));
+        });
+    }
+
+    [TestCase("")]
+    [TestCase(Conflict)]
+    [TestCase("{\"image.png\": {\"Length\": \"4\"}}")]
+    public async Task AnUnreadableCache_ReadsAsEmpty_AndThePassReplacesIt(string content)
+    {
+        (Scene scene, string media) = CreateSceneWithImage(_root);
+        string cache = Path.Combine(_root, ".beutl", "media-hashes.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(cache)!);
+        File.WriteAllText(cache, content);
+
+        await new MissingMediaService(TestFonts.Manager, new Beutl.Media.Decoding.DecoderRegistry(new())).UpdateFingerprintsAsync(scene, force: true, cacheHashes: true);
+
+        string hash = await MissingMediaService.HashFileAsync(media, default);
+        Assert.Multiple(() =>
+        {
+            Assert.That(scene.MediaFingerprints[new Uri(media).AbsoluteUri].Sha256, Is.EqualTo(hash));
+            Assert.That(ReadJson(cache)[Path.GetFullPath(media)]!["Sha256"]!.GetValue<string>(), Is.EqualTo(hash));
+        });
+    }
+
+    private string MediaUri(string name) => new Uri(Path.Combine(_root, name)).AbsoluteUri;
+
+    private static JsonObject ReadJson(string path) => JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+
+    private static JsonObject ReadFingerprints(string path) => ReadJson(path)["Fingerprints"]!.AsObject();
+
+    private static void CopyDirectory(string source, string destination)
+    {
+        foreach (string directory in Directory.GetDirectories(source, "*", SearchOption.AllDirectories))
+            Directory.CreateDirectory(Path.Combine(destination, Path.GetRelativePath(source, directory)));
+        Directory.CreateDirectory(destination);
+        foreach (string file in Directory.GetFiles(source, "*", SearchOption.AllDirectories))
+            File.Copy(file, Path.Combine(destination, Path.GetRelativePath(source, file)));
+    }
+
+    // Changes the last byte and puts the time back, so only the content differs.
+    private static DateTime OverwriteKeepingLengthAndTime(string path)
+    {
+        DateTime time = File.GetLastWriteTimeUtc(path);
+        byte[] bytes = File.ReadAllBytes(path);
+        bytes[^1] ^= 0xFF;
+        File.WriteAllBytes(path, bytes);
+        File.SetLastWriteTimeUtc(path, time);
+        return time;
+    }
+
+    private static (Scene Scene, string Media) CreateSceneWithImage(string directory)
+    {
+        Directory.CreateDirectory(directory);
+        string media = Path.Combine(directory, "image.png");
+        ImageSource source = TestImages.WriteImage(media);
+        var scene = new Scene(64, 64, "Scene") { Uri = new Uri(Path.Combine(directory, "scene.scene")) };
+        var element = new Element
+        {
+            Length = { Value = MediaTime.FromSeconds(1) },
+            Uri = new Uri(Path.Combine(directory, "image.belm")),
+        };
+        element.Objects.Add(new SourceImage { Source = { Value = source } });
+        scene.Children.Add(element);
+        return (scene, media);
+    }
+}

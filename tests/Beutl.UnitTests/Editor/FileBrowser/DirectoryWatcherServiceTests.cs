@@ -565,3 +565,571 @@ public class DirectoryWatcherServiceTests
         finally
         {
             service.ClearCache();
+        }
+    }
+
+    [Test]
+    [NonParallelizable]
+    public void Template_thumbnail_scope_resolves_a_bare_relative_file_path()
+    {
+        string previousDirectory = Environment.CurrentDirectory;
+        using var templates = new Beutl.Editor.Services.ObjectTemplateService(TestFonts.RenderServices);
+        using FileThumbnailService service = new(new DecoderRegistry(new()), templates);
+        service.ClearCache();
+        try
+        {
+            Environment.CurrentDirectory = _projectRoot;
+            Assert.That(
+                service.IsObjectTemplateFile("template.json", _projectRoot),
+                Is.True);
+        }
+        finally
+        {
+            Environment.CurrentDirectory = previousDirectory;
+            service.ClearCache();
+        }
+    }
+
+    [Test]
+    public void Template_root_retarget_invalidates_cached_directory_membership()
+    {
+        string firstTarget = Path.Combine(_projectRoot, "template-root-first");
+        string secondTarget = Path.Combine(_projectRoot, "template-root-second");
+        string templateAlias = Path.Combine(_projectRoot, "template-root-alias");
+        Directory.CreateDirectory(firstTarget);
+        Directory.CreateDirectory(secondTarget);
+        using var templates = new Beutl.Editor.Services.ObjectTemplateService(TestFonts.RenderServices);
+        using FileThumbnailService service = new(new DecoderRegistry(new()), templates);
+        service.ClearCache();
+        try
+        {
+            SymbolicLinks.CreateOrIgnore(templateAlias, firstTarget, directory: true);
+            string candidate = Path.Combine(secondTarget, "template.json");
+            Assert.That(
+                service.IsObjectTemplateFile(candidate, templateAlias),
+                Is.False);
+
+            Directory.Delete(templateAlias);
+            SymbolicLinks.CreateOrIgnore(templateAlias, secondTarget, directory: true);
+
+            Assert.That(
+                service.IsObjectTemplateFile(candidate, templateAlias),
+                Is.True);
+        }
+        finally
+        {
+            service.ClearCache();
+            if (Directory.Exists(templateAlias)) Directory.Delete(templateAlias);
+        }
+    }
+
+    [Test]
+    public void Watcher_template_root_retarget_invalidates_cached_directory_membership()
+    {
+        string firstTarget = Path.Combine(_projectRoot, "watcher-template-root-first");
+        string secondTarget = Path.Combine(_projectRoot, "watcher-template-root-second");
+        string templateAlias = Path.Combine(_projectRoot, "watcher-template-root-alias");
+        string materialsRoot = Path.Combine(_projectRoot, "watcher-materials-root");
+        Directory.CreateDirectory(firstTarget);
+        Directory.CreateDirectory(secondTarget);
+        Directory.CreateDirectory(materialsRoot);
+        try
+        {
+            SymbolicLinks.CreateOrIgnore(templateAlias, firstTarget, directory: true);
+            string candidate = Path.Combine(secondTarget, "template.bep");
+            using var service = CreateService();
+            Assert.That(
+                service.ShouldExcludePath(candidate, templateAlias, materialsRoot),
+                Is.True);
+
+            Directory.Delete(templateAlias);
+            SymbolicLinks.CreateOrIgnore(templateAlias, secondTarget, directory: true);
+
+            Assert.That(
+                service.ShouldExcludePath(candidate, templateAlias, materialsRoot),
+                Is.False);
+        }
+        finally
+        {
+            if (Directory.Exists(templateAlias)) Directory.Delete(templateAlias);
+        }
+    }
+
+    [Test]
+    public void Deleted_special_root_keeps_its_last_live_filesystem_identity()
+    {
+        string target = Path.Combine(_projectRoot, "configured-template-target");
+        string templateAlias = Path.Combine(_projectRoot, "configured-template-alias");
+        string materialsRoot = Path.Combine(_projectRoot, "configured-materials-root");
+        Directory.CreateDirectory(target);
+        Directory.CreateDirectory(materialsRoot);
+        try
+        {
+            SymbolicLinks.CreateOrIgnore(templateAlias, target, directory: true);
+            using var service = CreateService();
+            Assert.That(
+                service.ShouldExcludePath(
+                    Path.Combine(templateAlias, "template.bep"),
+                    templateAlias,
+                    materialsRoot),
+                Is.False);
+
+            Directory.Delete(templateAlias);
+
+            Assert.That(
+                service.ShouldExcludePath(target, templateAlias, materialsRoot),
+                Is.False);
+        }
+        finally
+        {
+            if (Directory.Exists(templateAlias)) Directory.Delete(templateAlias);
+        }
+    }
+
+    [Test]
+    public void Retargeted_directory_alias_recomputes_template_and_watcher_membership()
+    {
+        string templatesRoot = BeutlEnvironment.GetTemplatesDirectoryPath();
+        string templateTarget = Path.Combine(templatesRoot, $"retarget-{Guid.NewGuid():N}");
+        string outsideTarget = Path.Combine(_projectRoot, "outside");
+        string alias = Path.Combine(_projectRoot, "alias");
+        Directory.CreateDirectory(templateTarget);
+        Directory.CreateDirectory(outsideTarget);
+        SymbolicLinks.CreateOrIgnore(alias, templateTarget, directory: true);
+        using var templates = new Beutl.Editor.Services.ObjectTemplateService(TestFonts.RenderServices);
+        using FileThumbnailService thumbnails = new(new DecoderRegistry(new()), templates);
+        thumbnails.ClearCache();
+        using var watcher = CreateService();
+
+        try
+        {
+            Assert.Multiple(() =>
+            {
+                Assert.That(watcher.ShouldExcludePath(Path.Combine(alias, "item.bep")), Is.False);
+                Assert.That(thumbnails.IsObjectTemplateFile(Path.Combine(alias, "item.json"), templatesRoot), Is.True);
+            });
+
+            Directory.Delete(alias);
+            SymbolicLinks.CreateOrIgnore(alias, outsideTarget, directory: true);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(watcher.ShouldExcludePath(Path.Combine(alias, "item.bep")), Is.True);
+                Assert.That(thumbnails.IsObjectTemplateFile(Path.Combine(alias, "item.json"), templatesRoot), Is.False);
+            });
+        }
+        finally
+        {
+            thumbnails.ClearCache();
+            if (Directory.Exists(alias)) Directory.Delete(alias);
+            Directory.Delete(templateTarget, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task Same_target_navigation_refreshes_the_alias_used_for_error_rearm()
+    {
+        string firstTarget = Path.Combine(_projectRoot, "first-target");
+        string secondTarget = Path.Combine(_projectRoot, "second-target");
+        string firstAlias = Path.Combine(_projectRoot, "first-alias");
+        string secondAlias = Path.Combine(_projectRoot, "second-alias");
+        Directory.CreateDirectory(firstTarget);
+        Directory.CreateDirectory(secondTarget);
+        SymbolicLinks.CreateOrIgnore(firstAlias, firstTarget, directory: true);
+        SymbolicLinks.CreateOrIgnore(secondAlias, firstTarget, directory: true);
+        var startedPaths = new List<string>();
+        using var service = new DirectoryWatcherService(
+            TimeSpan.Zero,
+            static action => action(),
+            watcher => startedPaths.Add(watcher.Path));
+
+        await service.WatchAsync(firstAlias);
+        await service.WatchAsync(secondAlias);
+        Directory.Delete(secondAlias);
+        SymbolicLinks.CreateOrIgnore(secondAlias, secondTarget, directory: true);
+
+        Assert.That(await service.TryRearmAfterErrorAsync(), Is.True);
+        Assert.That(startedPaths.Last(), Is.EqualTo(FilePathComparison.ResolveCanonicalPath(secondTarget)));
+    }
+
+    [Test]
+    public void Nested_directory_link_retarget_invalidates_the_cached_identity()
+    {
+        string templatesRoot = BeutlEnvironment.GetTemplatesDirectoryPath();
+        string templateTarget = Path.Combine(templatesRoot, $"nested-{Guid.NewGuid():N}");
+        string outsideTarget = Path.Combine(_projectRoot, "nested-outside");
+        string intermediate = Path.Combine(_projectRoot, "intermediate");
+        string alias = Path.Combine(_projectRoot, "nested-alias");
+        Directory.CreateDirectory(templateTarget);
+        Directory.CreateDirectory(outsideTarget);
+
+        try
+        {
+            SymbolicLinks.CreateOrIgnore(intermediate, templateTarget, directory: true);
+            SymbolicLinks.CreateOrIgnore(alias, intermediate, directory: true);
+            using var service = CreateService();
+            Assert.That(service.ShouldExcludePath(Path.Combine(alias, "item.bep")), Is.False);
+
+            Directory.Delete(intermediate);
+            SymbolicLinks.CreateOrIgnore(intermediate, outsideTarget, directory: true);
+
+            Assert.That(service.ShouldExcludePath(Path.Combine(alias, "item.bep")), Is.True);
+        }
+        finally
+        {
+            if (Directory.Exists(alias)) Directory.Delete(alias);
+            if (Directory.Exists(intermediate)) Directory.Delete(intermediate);
+            if (Directory.Exists(templateTarget)) Directory.Delete(templateTarget, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task Rearms_the_watcher_after_an_error()
+    {
+        using var service = CreateService();
+        await service.WatchAsync(_projectRoot);
+
+        bool rearmed = await service.TryRearmAfterErrorAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rearmed, Is.True);
+            Assert.That(service.IsWatching, Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Error_rearm_preserves_nonrecursive_watching()
+    {
+        var scopes = new List<bool>();
+        using var service = new DirectoryWatcherService(TimeSpan.Zero, _ => { },
+            watcher => scopes.Add(watcher.IncludeSubdirectories));
+
+        await service.WatchAsync(_projectRoot, includeSubdirectories: false);
+        Assert.That(await service.TryRearmAfterErrorAsync(), Is.True);
+
+        Assert.That(scopes, Is.EqualTo(new[] { false, false }));
+    }
+
+    [Test]
+    public async Task Stops_rearming_once_the_retry_budget_is_spent()
+    {
+        using var service = CreateService();
+        await service.WatchAsync(_projectRoot);
+
+        var results = new List<bool>();
+        for (int i = 0; i < 5; i++)
+        {
+            results.Add(await service.TryRearmAfterErrorAsync());
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(results, Is.EqualTo(new[] { true, true, true, false, false }));
+            Assert.That(service.IsWatching, Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Navigating_to_another_folder_restores_the_retry_budget()
+    {
+        using var service = CreateService();
+        string other = Path.Combine(_projectRoot, "other");
+        Directory.CreateDirectory(other);
+        await service.WatchAsync(_projectRoot);
+        while (await service.TryRearmAfterErrorAsync())
+        {
+        }
+
+        await service.WatchAsync(other);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(service.IsWatching, Is.True);
+            Assert.That(await service.TryRearmAfterErrorAsync(), Is.True);
+        }
+    }
+
+    [Test]
+    public async Task Watching_the_same_path_twice_keeps_the_original_watcher()
+    {
+        int starts = 0;
+        int deliveries = 0;
+        FileSystemWatcher? active = null;
+        var posted = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+        using var service = new DirectoryWatcherService(
+            TimeSpan.Zero,
+            posted.Enqueue,
+            watcher => { active = watcher; starts++; });
+        service.Changed += () => deliveries++;
+        await service.WatchAsync(_projectRoot);
+        await service.WatchAsync(_projectRoot);
+        service.OnFileSystemEvent(active!, new FileSystemEventArgs(WatcherChangeTypes.Changed, _projectRoot, "file.txt"));
+        TakePostedAction(posted)();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(service.IsWatching, Is.True);
+            Assert.That(starts, Is.EqualTo(1));
+            Assert.That(deliveries, Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public async Task Watching_the_same_path_does_not_restore_spent_retries()
+    {
+        using var service = CreateService();
+        await service.WatchAsync(_projectRoot);
+        while (await service.TryRearmAfterErrorAsync())
+        {
+        }
+
+        await service.WatchAsync(_projectRoot);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(service.IsWatching, Is.True);
+            Assert.That(await service.TryRearmAfterErrorAsync(), Is.False);
+            Assert.That(service.IsWatching, Is.False);
+        }
+    }
+
+    [Test]
+    public async Task A_watcher_that_delivers_again_gets_its_retries_back()
+    {
+        var posted = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+        using var service = new DirectoryWatcherService(TimeSpan.Zero, posted.Enqueue);
+        await service.WatchAsync(_projectRoot);
+        await service.TryRearmAfterErrorAsync();
+        await service.TryRearmAfterErrorAsync();
+
+        service.NotifyPathChanged(Path.Combine(_projectRoot, "clip.png"));
+        TakePostedAction(posted)();
+
+        var results = new List<bool>();
+        for (int i = 0; i < 4; i++)
+        {
+            results.Add(await service.TryRearmAfterErrorAsync());
+        }
+
+        Assert.That(results, Is.EqualTo(new[] { true, true, true, false }));
+    }
+
+    [Test]
+    public async Task A_rebuild_that_cannot_construct_a_watcher_spends_the_whole_budget()
+    {
+        using var service = CreateService();
+        string doomed = Path.Combine(_projectRoot, "doomed");
+        Directory.CreateDirectory(doomed);
+        await service.WatchAsync(doomed);
+        Directory.Delete(doomed);
+
+        bool rearmed = await service.TryRearmAfterErrorAsync();
+
+        // Re-Watching does not restore the budget — the path is still the failing one.
+        Directory.CreateDirectory(doomed);
+        await service.WatchAsync(doomed);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(rearmed, Is.False);
+            Assert.That(service.IsWatching, Is.True);
+            Assert.That(await service.TryRearmAfterErrorAsync(), Is.False);
+        }
+    }
+
+    [Test]
+    public async Task Watching_after_disposal_cannot_rearm_the_watcher()
+    {
+        var service = CreateService();
+        await service.WatchAsync(_projectRoot);
+        service.Dispose();
+        await service.WatchAsync(_projectRoot);
+        Assert.That(service.IsWatching, Is.False);
+        Assert.That(await service.TryRearmAfterErrorAsync(), Is.False);
+    }
+
+    [Test]
+    public async Task Events_watch_and_disposal_can_contend_without_rearming_or_throwing()
+    {
+        for (int iteration = 0; iteration < 100; iteration++)
+        {
+            var service = CreateService();
+            await service.WatchAsync(_projectRoot);
+            service.NotifyPathChanged(Path.Combine(_projectRoot, "before.txt"));
+            using var start = new ManualResetEventSlim();
+            Task callbacks = Task.Run(() =>
+            {
+                start.Wait();
+                for (int i = 0; i < 10; i++)
+                    service.NotifyPathChanged(Path.Combine(_projectRoot, "event.txt"));
+            });
+            Task watch = Task.Run(async () => { start.Wait(); await service.WatchAsync(_projectRoot); });
+            Task dispose = Task.Run(() => { start.Wait(); service.Dispose(); });
+            start.Set();
+            await Task.WhenAll(callbacks, watch, dispose).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.That(service.IsWatching, Is.False);
+        }
+    }
+
+    [Test]
+    public async Task Watching_a_missing_path_leaves_nothing_armed()
+    {
+        using var service = CreateService();
+
+        await service.WatchAsync(Path.Combine(_projectRoot, "does-not-exist"));
+
+        Assert.That(service.IsWatching, Is.False);
+    }
+
+    [Test]
+    public async Task Failed_watcher_start_does_not_publish_a_disposed_instance()
+    {
+        using var service = new DirectoryWatcherService(
+            TimeSpan.Zero,
+            _ => { },
+            _ => throw new IOException("Injected watcher start failure."));
+
+        await service.WatchAsync(_projectRoot);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(service.IsWatching, Is.False);
+            Assert.That(await service.TryRearmAfterErrorAsync(), Is.False);
+        }
+    }
+
+    [Test]
+    public async Task Retargeted_symbolic_link_rebuilds_the_watcher_for_the_new_identity()
+    {
+        string firstTarget = Path.Combine(_projectRoot, "first-target");
+        string secondTarget = Path.Combine(_projectRoot, "second-target");
+        string alias = Path.Combine(_projectRoot, "alias");
+        Directory.CreateDirectory(firstTarget);
+        Directory.CreateDirectory(secondTarget);
+        SymbolicLinks.CreateOrIgnore(alias, firstTarget, directory: true);
+
+        var startedPaths = new List<string>();
+        using var service = new DirectoryWatcherService(
+            TimeSpan.Zero,
+            _ => { },
+            watcher =>
+            {
+                startedPaths.Add(watcher.Path);
+                watcher.EnableRaisingEvents = true;
+            });
+
+        await service.WatchAsync(alias);
+        Directory.Delete(alias);
+        Directory.CreateSymbolicLink(alias, secondTarget);
+        await service.WatchAsync(alias);
+
+        Assert.That(
+            startedPaths,
+            Is.EqualTo(new[]
+            {
+                FilePathComparison.ResolveCanonicalPath(firstTarget),
+                FilePathComparison.ResolveCanonicalPath(secondTarget),
+            }));
+    }
+
+    [Test]
+    public async Task Error_rearm_resolves_the_original_symbolic_link_again()
+    {
+        string firstTarget = Path.Combine(_projectRoot, "first-error-target");
+        string secondTarget = Path.Combine(_projectRoot, "second-error-target");
+        string alias = Path.Combine(_projectRoot, "error-alias");
+        Directory.CreateDirectory(firstTarget);
+        Directory.CreateDirectory(secondTarget);
+        SymbolicLinks.CreateOrIgnore(alias, firstTarget, directory: true);
+
+        var startedPaths = new List<string>();
+        using var service = new DirectoryWatcherService(
+            TimeSpan.Zero,
+            _ => { },
+            watcher => startedPaths.Add(watcher.Path));
+        await service.WatchAsync(alias);
+        Directory.Delete(alias);
+        Directory.CreateSymbolicLink(alias, secondTarget);
+
+        bool rearmed = await service.TryRearmAfterErrorAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rearmed, Is.True);
+            Assert.That(startedPaths, Has.Count.EqualTo(2));
+            Assert.That(startedPaths[1],
+                Is.EqualTo(FilePathComparison.ResolveCanonicalPath(secondTarget)));
+        });
+    }
+
+    [Test]
+    public async Task Concurrent_rearms_cannot_exceed_the_retry_budget()
+    {
+        int starts = 0;
+        using var service = new DirectoryWatcherService(
+            TimeSpan.Zero,
+            _ => { },
+            _ => Interlocked.Increment(ref starts));
+        await service.WatchAsync(_projectRoot);
+        var failures = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+
+        await Task.WhenAll(Enumerable.Range(0, 128).Select(async _ =>
+        {
+            try
+            {
+                await service.TryRearmAfterErrorAsync();
+            }
+            catch (Exception ex)
+            {
+                failures.Enqueue(ex);
+            }
+        }));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(failures, Is.Empty);
+            Assert.That(Volatile.Read(ref starts), Is.LessThanOrEqualTo(4));
+        });
+    }
+
+    [Test]
+    public async Task Navigating_to_a_symbolic_link_cycle_does_not_escape_path_comparison()
+    {
+        string cycle = Path.Combine(_projectRoot, "cycle");
+        SymbolicLinks.CreateOrIgnore(cycle, cycle, directory: true);
+
+        using var service = CreateService();
+        await service.WatchAsync(_projectRoot);
+        Assert.That(service.IsWatching, Is.True);
+
+        await service.WatchAsync(cycle);
+        Assert.That(service.IsWatching, Is.False);
+    }
+
+    // Avoid the default Dispatcher.UIThread delivery in unit tests: background debounce/error callbacks
+    // would otherwise lazily initialize Avalonia's Dispatcher.UIThread on a ThreadPool thread.
+    private static DirectoryWatcherService CreateService()
+        => new(TimeSpan.FromMilliseconds(300), static _ => { });
+
+    private string CreateFile(string relativePath)
+    {
+        string path = Path.Combine(
+            _projectRoot,
+            relativePath.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, "content");
+        return path;
+    }
+
+    private static Action TakePostedAction(
+        System.Collections.Concurrent.ConcurrentQueue<Action> posted)
+    {
+        Assert.That(
+            SpinWait.SpinUntil(() => !posted.IsEmpty, TimeSpan.FromSeconds(5)),
+            Is.True,
+            "A debounce delivery was not posted.");
+        Assert.That(posted.TryDequeue(out Action? callback), Is.True);
+        return callback!;
+    }
+}

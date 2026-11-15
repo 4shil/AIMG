@@ -444,3 +444,450 @@ public class HistoryManagerIntegrationTests
         var spline = new SplineEasing(0.25f, 0.1f, 0.25f, 1f);
         using var harness = new HistoryHarness(new KeyFrame<float> { Easing = { Value = spline } });
 
+        spline.X1 = 0.6f;
+        spline.Y1 = 0.4f;
+        spline.X1 = 0.25f;
+        spline.Y1 = 0.1f;
+
+        Assert.That(harness.History.HasPendingOperations, Is.False);
+    }
+
+    [Test]
+    public void AnimationSetBackToTheSameInstance_LeavesNothingToCommit()
+    {
+        var model = new TestEngineModel();
+        using var harness = new HistoryHarness(model);
+        var original = new KeyFrameAnimation<float>();
+        model.Value.SetKeyFrameAnimation(original);
+        harness.History.Commit("Animate");
+
+        model.Value.SetKeyFrameAnimation(new KeyFrameAnimation<float>());
+        model.Value.SetKeyFrameAnimation(original);
+
+        Assert.That(harness.History.HasPendingOperations, Is.False);
+    }
+
+    // An engine property replaces its expression by reference, so swapping in an equal expression
+    // that is not the same instance is still a change that undo has to revert.
+    [Test]
+    public void ExpressionReplacedByEqualInstance_StaysUndoable()
+    {
+        var model = new TestEngineModel();
+        using var harness = new HistoryHarness(model);
+        var original = new EquatableExpression(1f);
+        model.Value.Expression = original;
+        harness.History.Commit("Set expression");
+
+        model.Value.Expression = null;
+        model.Value.Expression = new EquatableExpression(1f);
+        Assert.That(harness.History.HasPendingOperations, Is.True);
+        harness.History.Commit("Replace expression");
+
+        Assert.That(harness.History.Undo(), Is.True);
+        Assert.That(model.Value.Expression, Is.SameAs(original));
+    }
+
+    #endregion
+
+    #region Complex Scenarios
+
+    [Test]
+    public void ComplexScenario_MultipleUndoRedoWithIntermediateChanges()
+    {
+        _root.IntValue.Value = 0;
+
+        _root.IntValue.Value = 10;
+        _historyManager.Commit("Step 1");
+
+        _root.IntValue.Value = 20;
+        _historyManager.Commit("Step 2");
+
+        _root.IntValue.Value = 30;
+        _historyManager.Commit("Step 3");
+
+        // Undo twice
+        _historyManager.Undo(); // 30 -> 20
+        _historyManager.Undo(); // 20 -> 10
+
+        Assert.That(_root.IntValue.Value, Is.EqualTo(10));
+        Assert.That(_historyManager.RedoCount, Is.EqualTo(2));
+
+        _root.IntValue.Value = 15;
+        _historyManager.Commit("New branch");
+
+        Assert.That(_root.IntValue.Value, Is.EqualTo(15));
+        Assert.That(_historyManager.RedoCount, Is.EqualTo(0));
+        Assert.That(_historyManager.UndoCount, Is.EqualTo(2)); // Step 1 + New branch
+    }
+
+    [Test]
+    public void ComplexScenario_NestedObjectWithMultipleProperties()
+    {
+        var nested = new TestNestedModel { NestedIntValue = { Value = 0 }, NestedStringValue = { Value = "Initial" } };
+        _root.NestedObject.Value = nested;
+        _historyManager.Commit("Set nested");
+
+        nested.NestedIntValue.Value = 100;
+        nested.NestedStringValue.Value = "Modified";
+        _historyManager.Commit("Change nested properties");
+
+        Assert.That(_historyManager.UndoCount, Is.EqualTo(2));
+
+        // Undo nested changes
+        _historyManager.Undo();
+        Assert.Multiple(() =>
+        {
+            Assert.That(nested.NestedIntValue.Value, Is.EqualTo(0));
+            Assert.That(nested.NestedStringValue.Value, Is.EqualTo("Initial"));
+        });
+
+        // Redo
+        _historyManager.Redo();
+        Assert.Multiple(() =>
+        {
+            Assert.That(nested.NestedIntValue.Value, Is.EqualTo(100));
+            Assert.That(nested.NestedStringValue.Value, Is.EqualTo("Modified"));
+        });
+    }
+
+    #endregion
+
+    #region Collection Operations Tests
+
+    [Test]
+    public void CollectionAdd_ShouldBeRecorded_AndUndoable()
+    {
+        var modelWithList = new TestModelWithList();
+        using var harness = new HistoryHarness(modelWithList);
+
+        modelWithList.Items.Value.Add(new TestItem { Value = { Value = "Item1" } });
+        harness.History.Commit("Add item");
+
+        Assert.That(modelWithList.Items.Value.Count, Is.EqualTo(1));
+        Assert.That(harness.History.CanUndo, Is.True);
+
+        // Undo
+        harness.History.Undo();
+        Assert.That(modelWithList.Items.Value.Count, Is.EqualTo(0));
+    }
+
+    [Test]
+    public void CollectionAddMultiple_ShouldBeRecorded_AndUndoable()
+    {
+        var modelWithList = new TestModelWithList();
+        using var harness = new HistoryHarness(modelWithList);
+
+        modelWithList.Items.Value.Add(new TestItem { Value = { Value = "Item1" } });
+        modelWithList.Items.Value.Add(new TestItem { Value = { Value = "Item2" } });
+        modelWithList.Items.Value.Add(new TestItem { Value = { Value = "Item3" } });
+        harness.History.Commit("Add items");
+
+        Assert.That(modelWithList.Items.Value.Count, Is.EqualTo(3));
+
+        // Undo
+        harness.History.Undo();
+        Assert.That(modelWithList.Items.Value.Count, Is.EqualTo(0));
+    }
+
+    [Test]
+    public void CollectionRemove_ShouldBeRecorded_AndUndoable()
+    {
+        var modelWithList = new TestModelWithList();
+        var item1 = new TestItem { Value = { Value = "Item1" } };
+        var item2 = new TestItem { Value = { Value = "Item2" } };
+        modelWithList.Items.Value.Add(item1);
+        modelWithList.Items.Value.Add(item2);
+
+        using var harness = new HistoryHarness(modelWithList);
+
+        modelWithList.Items.Value.Remove(item1);
+        harness.History.Commit("Remove item");
+
+        Assert.That(modelWithList.Items.Value.Count, Is.EqualTo(1));
+        Assert.That(modelWithList.Items.Value[0].Value.Value, Is.EqualTo("Item2"));
+
+        // Undo
+        harness.History.Undo();
+        Assert.That(modelWithList.Items.Value.Count, Is.EqualTo(2));
+        Assert.That(modelWithList.Items.Value[0].Value.Value, Is.EqualTo("Item1"));
+    }
+
+    [Test]
+    public void CollectionInsertAt_ShouldBeRecorded_AndUndoable()
+    {
+        var modelWithList = new TestModelWithList();
+        modelWithList.Items.Value.Add(new TestItem { Value = { Value = "Item1" } });
+        modelWithList.Items.Value.Add(new TestItem { Value = { Value = "Item3" } });
+
+        using var harness = new HistoryHarness(modelWithList);
+
+        modelWithList.Items.Value.Insert(1, new TestItem { Value = { Value = "Item2" } });
+        harness.History.Commit("Insert item");
+
+        Assert.That(modelWithList.Items.Value.Count, Is.EqualTo(3));
+        Assert.That(modelWithList.Items.Value[1].Value.Value, Is.EqualTo("Item2"));
+
+        // Undo
+        harness.History.Undo();
+        Assert.That(modelWithList.Items.Value.Count, Is.EqualTo(2));
+        Assert.That(modelWithList.Items.Value[1].Value.Value, Is.EqualTo("Item3"));
+    }
+
+    [Test]
+    public void CollectionMove_ShouldBeRecorded_AndUndoable()
+    {
+        var modelWithList = new TestModelWithList();
+        modelWithList.Items.Value.Add(new TestItem { Value = { Value = "Item1" } });
+        modelWithList.Items.Value.Add(new TestItem { Value = { Value = "Item2" } });
+        modelWithList.Items.Value.Add(new TestItem { Value = { Value = "Item3" } });
+
+        using var harness = new HistoryHarness(modelWithList);
+
+        modelWithList.Items.Value.Move(0, 2);
+        harness.History.Commit("Move item");
+
+        Assert.That(modelWithList.Items.Value[0].Value.Value, Is.EqualTo("Item2"));
+        Assert.That(modelWithList.Items.Value[1].Value.Value, Is.EqualTo("Item3"));
+        Assert.That(modelWithList.Items.Value[2].Value.Value, Is.EqualTo("Item1"));
+
+        // Undo
+        harness.History.Undo();
+        Assert.That(modelWithList.Items.Value[0].Value.Value, Is.EqualTo("Item1"));
+        Assert.That(modelWithList.Items.Value[1].Value.Value, Is.EqualTo("Item2"));
+        Assert.That(modelWithList.Items.Value[2].Value.Value, Is.EqualTo("Item3"));
+    }
+
+    [Test]
+    public void CollectionUndoRedo_FindsItemsThatAnUnrecordedChangeMoved()
+    {
+        var modelWithList = new TestModelWithList();
+        var a = new TestItem { Value = { Value = "A" } };
+        var b = new TestItem { Value = { Value = "B" } };
+        var c = new TestItem { Value = { Value = "C" } };
+        modelWithList.Items.Value.Add(a);
+        modelWithList.Items.Value.Add(b);
+        using var harness = new HistoryHarness(modelWithList);
+
+        modelWithList.Items.Value.Insert(1, c);
+        harness.History.Commit("Insert");
+        modelWithList.Items.Value.Move(0, 2);
+        harness.History.Commit("Move");
+        using (harness.History.SuppressRecording())
+        {
+            modelWithList.Items.Value.Move(2, 0);
+        }
+
+        Assert.That(harness.History.Undo(), Is.True);
+        Assert.That(modelWithList.Items.Value, Is.EqualTo(new[] { a, c, b }));
+        Assert.That(harness.History.Undo(), Is.True);
+        Assert.That(modelWithList.Items.Value, Is.EqualTo(new[] { a, b }));
+        Assert.That(harness.History.Redo(), Is.True);
+        Assert.That(harness.History.Redo(), Is.True);
+        Assert.That(modelWithList.Items.Value, Is.EqualTo(new[] { c, b, a }));
+    }
+
+    [Test]
+    public void CollectionClear_ShouldBeRecorded_AndUndoable([Values] ResetBehavior resetBehavior)
+    {
+        var modelWithList = new TestModelWithList();
+        // With ResetBehavior.Remove, Clear() notifies the removed items. With ResetBehavior.Reset
+        // (the default), it notifies a Reset without them. Both must be recorded.
+        modelWithList.Items.Value.ResetBehavior = resetBehavior;
+        modelWithList.Items.Value.Add(new TestItem { Value = { Value = "Item1" } });
+        modelWithList.Items.Value.Add(new TestItem { Value = { Value = "Item2" } });
+        modelWithList.Items.Value.Add(new TestItem { Value = { Value = "Item3" } });
+
+        using var harness = new HistoryHarness(modelWithList);
+
+        modelWithList.Items.Value.Clear();
+        harness.History.Commit("Clear items");
+
+        Assert.That(modelWithList.Items.Value.Count, Is.EqualTo(0));
+
+        // Undo
+        Assert.That(harness.History.Undo(), Is.True);
+        Assert.That(modelWithList.Items.Value.Select(item => item.Value.Value), Is.EqualTo(new[] { "Item1", "Item2", "Item3" }));
+
+        // Redo
+        Assert.That(harness.History.Redo(), Is.True);
+        Assert.That(modelWithList.Items.Value, Is.Empty);
+    }
+
+    [Test]
+    public void CollectionClearThenAdd_InOneTransaction_ShouldBeUndoable([Values] ResetBehavior resetBehavior)
+    {
+        // The agent's document applier rebuilds Scene.Groups this way
+        var modelWithList = new TestModelWithList();
+        modelWithList.Items.Value.ResetBehavior = resetBehavior;
+        var item1 = new TestItem { Value = { Value = "Item1" } };
+        var item2 = new TestItem { Value = { Value = "Item2" } };
+        var item3 = new TestItem { Value = { Value = "Item3" } };
+        modelWithList.Items.Value.Add(item1);
+        modelWithList.Items.Value.Add(item2);
+
+        using var harness = new HistoryHarness(modelWithList);
+
+        // Item2 is cleared and added back
+        harness.History.ExecuteInTransaction(() =>
+        {
+            modelWithList.Items.Value.Clear();
+            modelWithList.Items.Value.Add(item2);
+            modelWithList.Items.Value.Add(item3);
+        }, "Rebuild items");
+
+        Assert.That(modelWithList.Items.Value, Is.EqualTo(new[] { item2, item3 }));
+
+        // Undo
+        Assert.That(harness.History.Undo(), Is.True);
+        Assert.That(modelWithList.Items.Value, Is.EqualTo(new[] { item1, item2 }));
+
+        // Redo
+        Assert.That(harness.History.Redo(), Is.True);
+        Assert.That(modelWithList.Items.Value, Is.EqualTo(new[] { item2, item3 }));
+    }
+
+    [Test]
+    public void CollectionClearThenAdd_ThatFails_ShouldBeRolledBack([Values] ResetBehavior resetBehavior)
+    {
+        var modelWithList = new TestModelWithList();
+        modelWithList.Items.Value.ResetBehavior = resetBehavior;
+        var item1 = new TestItem { Value = { Value = "Item1" } };
+        var item2 = new TestItem { Value = { Value = "Item2" } };
+        modelWithList.Items.Value.Add(item1);
+        modelWithList.Items.Value.Add(item2);
+
+        using var harness = new HistoryHarness(modelWithList);
+
+        Assert.Throws<InvalidOperationException>(() => harness.History.ExecuteInTransaction(() =>
+        {
+            modelWithList.Items.Value.Clear();
+            modelWithList.Items.Value.Add(new TestItem { Value = { Value = "Item3" } });
+            throw new InvalidOperationException("Injected failure.");
+        }, "Rebuild items"));
+
+        // The rollback reverts the Clear as well as the Add
+        Assert.That(modelWithList.Items.Value, Is.EqualTo(new[] { item1, item2 }));
+    }
+
+    [Test]
+    public void CollectionItemPropertyChange_ShouldBeRecorded_AndUndoable()
+    {
+        var modelWithList = new TestModelWithList();
+        var item = new TestItem { Value = { Value = "Original" } };
+        modelWithList.Items.Value.Add(item);
+
+        using var harness = new HistoryHarness(modelWithList);
+        harness.History.Commit("Add item");
+
+        item.Value.Value = "Modified";
+        harness.History.Commit("Modify item");
+
+        Assert.That(item.Value.Value, Is.EqualTo("Modified"));
+
+        // Undo
+        harness.History.Undo();
+        Assert.That(item.Value.Value, Is.EqualTo("Original"));
+    }
+
+    [Test]
+    public void CollectionReplace_ShouldBeRecorded_AndUndoable()
+    {
+        var modelWithList = new TestModelWithList();
+        var item1 = new TestItem { Value = { Value = "Item1" } };
+        var item2 = new TestItem { Value = { Value = "NewItem" } };
+        modelWithList.Items.Value.Add(item1);
+
+        using var harness = new HistoryHarness(modelWithList);
+
+        modelWithList.Items.Value[0] = item2;
+        harness.History.Commit("Replace item");
+
+        Assert.That(modelWithList.Items.Value[0].Value.Value, Is.EqualTo("NewItem"));
+
+        // Undo
+        harness.History.Undo();
+        Assert.That(modelWithList.Items.Value[0].Value.Value, Is.EqualTo("Item1"));
+    }
+
+    #endregion
+
+    #region Test Models
+
+    private class TestModel : CoreObject
+    {
+        public TestModel()
+        {
+            ScanProperties<TestModel>();
+        }
+
+        public IProperty<int> IntValue { get; } = new ValueOnlyProperty<int>(0);
+
+        public IProperty<string?> StringValue { get; } = new ValueOnlyProperty<string?>(null);
+
+        public IProperty<double> DoubleValue { get; } = new ValueOnlyProperty<double>(0.0);
+
+        public IProperty<int?> NullableValue { get; } = new ValueOnlyProperty<int?>(null);
+
+        public IProperty<TestNestedModel?> NestedObject { get; } = new ValueOnlyProperty<TestNestedModel?>(null);
+    }
+
+    private class TestNestedModel : CoreObject
+    {
+        public TestNestedModel()
+        {
+            ScanProperties<TestNestedModel>();
+        }
+
+        public IProperty<int> NestedIntValue { get; } = new ValueOnlyProperty<int>(0);
+
+        public IProperty<string?> NestedStringValue { get; } = new ValueOnlyProperty<string?>(null);
+    }
+
+    private class TestModelWithList : CoreObject
+    {
+        public IProperty<CoreList<TestItem>> Items { get; } = new ValueOnlyProperty<CoreList<TestItem>>(null!);
+
+        public TestModelWithList()
+        {
+            ScanProperties<TestModelWithList>();
+            Items.Value = new CoreList<TestItem>();
+        }
+    }
+
+    private class TestItem : CoreObject
+    {
+        public TestItem()
+        {
+            ScanProperties<TestItem>();
+        }
+
+        public IProperty<string?> Value { get; } = new ValueOnlyProperty<string?>(null);
+    }
+
+    [SuppressResourceClassGeneration]
+    private class TestEngineModel : EngineObject
+    {
+        public TestEngineModel()
+        {
+            Value = Property.CreateAnimatable(0f);
+            ScanProperties<TestEngineModel>();
+        }
+
+        public IExpressionProperty<float> Value { get; }
+    }
+
+    private sealed record EquatableExpression(float Value) : IExpression<float>
+    {
+        public string ExpressionString => string.Empty;
+
+        public float Evaluate(ExpressionContext context) => Value;
+
+        public bool Validate(out string? error)
+        {
+            error = null;
+            return true;
+        }
+    }
+
+    #endregion
+}

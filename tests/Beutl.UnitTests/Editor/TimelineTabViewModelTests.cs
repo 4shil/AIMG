@@ -323,3 +323,328 @@ public class TimelineTabViewModelTests
         File.WriteAllText(uri.LocalPath, """
             {
               "Layers": [
+                { "ZIndex": 0, "Name": "0", "Color": "Red" },
+                { "ZIndex": 1, "Name": "7" },
+                { "ZIndex": 2, "Name": "02" },
+                { "ZIndex": 12, "Name": "12" },
+                { "ZIndex": 3, "Name": "Titles" }
+              ]
+            }
+            """);
+
+        Scene scene = CoreSerializer.RestoreFromUri<Scene>(uri);
+        using var history = new HistoryHarness(scene);
+        using var timeline = CreateViewModel(scene, new LayerMoveService(history.History));
+        timeline.Options.Value = timeline.Options.Value with { MaxLayerCount = 4 };
+
+        Assert.That(scene.Layers.Select(layer => layer.Name.Value), Is.EqualTo(new[] { "", "7", "02", "", "Titles" }));
+        Assert.That(timeline.LayerHeaders[0].Name.Value, Is.EqualTo("0"));
+        timeline.LayerHeaders[0].MoveTo(2, []);
+        Assert.That(timeline.LayerHeaders[2].Name.Value, Is.EqualTo("2"));
+        Assert.That(timeline.LayerHeaders[2].Color.Value, Is.EqualTo(Avalonia.Media.Colors.Red));
+        CoreSerializer.StoreToUri(scene, uri);
+        Assert.That(CoreSerializer.RestoreFromUri<Scene>(uri).Layers[0].Name.Value, Is.Empty);
+
+        Assert.That(history.History.Undo(), Is.True);
+        Assert.That(timeline.LayerHeaders[0].Color.Value, Is.EqualTo(Avalonia.Media.Colors.Red));
+        Assert.That(scene.Layers[0].Name.Value, Is.Empty);
+        Assert.That(history.History.CanUndo, Is.False);
+    }
+
+    private static void AssertHeaderNames(TimelineTabViewModel viewModel, int? namedRow)
+    {
+        Assert.Multiple(() =>
+        {
+            for (int row = 0; row < viewModel.LayerHeaders.Count; row++)
+            {
+                Assert.That(viewModel.LayerHeaders[row].Name.Value, Is.EqualTo(row == namedRow ? "Named" : $"{row}"),
+                    $"the name on row {row}");
+            }
+
+            Assert.That(viewModel.Scene.Layers.Where(layer => layer.Name.Value == "Named").Select(layer => layer.ZIndex.Value),
+                namedRow is { } named ? Is.EqualTo(new[] { named }) : Is.Empty, "the row of the layer with the name");
+        });
+    }
+
+    [Test]
+    public void LayerTops_follow_height_changes_and_shrink_then_grow()
+    {
+        using TimelineTabViewModel model = CreateViewModel();
+        double rowHeight = model.CalculateLayerTop(1);
+        Assert.That(model.CalculateLayerTop(2000), Is.EqualTo(2000 * rowHeight));
+        double observed = 0;
+        using IDisposable subscription = model.GetTrackedLayerTopObservable(1500).Subscribe(top => observed = top);
+
+        model.LayerHeaders[2].Height.Value += rowHeight;
+        Assert.That(observed, Is.EqualTo(1501 * rowHeight));
+        Assert.That(model.ToLayerNumber(observed), Is.EqualTo(1499), "The exact edge belongs to the preceding row.");
+        Assert.That(model.ToLayerNumber(observed + 1), Is.EqualTo(1500));
+
+        model.Options.Value = model.Options.Value with { MaxLayerCount = 10 };
+        Assert.That(model.CalculateLayerTop(2000), Is.EqualTo(2001 * rowHeight));
+        model.LayerHeaders[2].Height.Value = rowHeight;
+        Assert.That(model.CalculateLayerTop(2000), Is.EqualTo(2000 * rowHeight));
+    }
+
+    [Test]
+    public void Scrolling_does_not_publish_scale_but_zoom_does()
+    {
+        using TimelineTabViewModel model = CreateViewModel();
+        var values = new List<float>();
+        using IDisposable subscription = model.Scale.Subscribe(values.Add);
+        model.Options.Value = model.Options.Value with { Offset = new Vector2(500, 800) };
+        model.Options.Value = model.Options.Value with { Scale = 0.5f };
+        model.Options.Value = model.Options.Value with { Offset = Vector2.Zero };
+        Assert.That(values, Is.EqualTo(new[] { 1f, 0.5f }));
+    }
+
+    [Test]
+    public void PanelWidth_UsesTheViewportWidthAtAnyScale_WithAMinimumOf500Pixels()
+    {
+        MediaTime end = MediaTime.FromSeconds(30);
+        using TimelineTabViewModel model = CreateViewModel(new Scene { Duration = { Value = end } });
+        Assert.That(model.PanelWidth.Value, Is.EqualTo(end.TimeToPixel(1) + 500));
+
+        model.ViewportWidth.Value = 1600;
+        Assert.That(model.PanelWidth.Value, Is.EqualTo(end.TimeToPixel(1) + 1600));
+
+        model.Options.Value = model.Options.Value with { Scale = TimelineOptions.MaxScale };
+        Assert.That(model.PanelWidth.Value, Is.EqualTo(end.TimeToPixel(TimelineOptions.MaxScale) + 1600));
+
+        model.ViewportWidth.Value = 480;
+        Assert.That(model.PanelWidth.Value, Is.EqualTo(end.TimeToPixel(TimelineOptions.MaxScale) + 500));
+    }
+
+    [Test]
+    public void GetViewModelFor_CreatesOneOnFirstUseOnlyForAnElementOfTheScene()
+    {
+        var scene = new Scene();
+        var element = new Element();
+        scene.Children.Add(element);
+        using TimelineTabViewModel model = CreateViewModel(scene);
+        Assert.Multiple(() =>
+        {
+            Assert.That(model.RealizedElements, Is.Empty);
+            Assert.That(model.FindViewModelFor(element), Is.Null);
+            Assert.That(model.GetViewModelFor(new Element()), Is.Null);
+        });
+
+        ElementViewModel viewModel = model.GetViewModelFor(element)!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(model.GetViewModelFor(element), Is.SameAs(viewModel));
+            Assert.That(model.RealizedElements, Is.EqualTo(new[] { viewModel }));
+        });
+
+        scene.Children.Remove(element);
+        Assert.Multiple(() =>
+        {
+            Assert.That(model.RealizedElements, Is.Empty);
+            Assert.That(model.GetViewModelFor(element), Is.Null);
+        });
+    }
+
+    [Test]
+    public void FindLayerRange_ClampsToTheRowsThatExistWithoutAddingAny()
+    {
+        using TimelineTabViewModel model = CreateViewModel();
+        model.Options.Value = model.Options.Value with { MaxLayerCount = 4 };
+        double row = model.LayerHeaders[0].Height.Value;
+        Assert.Multiple(() =>
+        {
+            Assert.That(model.FindLayerRange(-10, row / 2), Is.EqualTo((0, 0)));
+            Assert.That(model.FindLayerRange(row * 1.5, row * 2.5), Is.EqualTo((1, 2)));
+            Assert.That(model.FindLayerRange(row * 3.5, row * 100), Is.EqualTo((3, 3)));
+            Assert.That(model.LayerHeaders, Has.Count.EqualTo(4));
+        });
+    }
+
+    [Test]
+    public void SelectRange_SelectsExactlyTheElementsInRangeOnTheLayers()
+    {
+        var scene = new Scene();
+        var random = new Random(3721);
+        for (int i = 0; i < 2000; i++)
+        {
+            scene.Children.Add(new Element
+            {
+                Start = { Value = MediaTime.FromSeconds(random.NextDouble() * 100) },
+                Length = { Value = MediaTime.FromSeconds(random.NextDouble() * 3) },
+                ZIndex = { Value = random.Next(10) },
+            });
+        }
+
+        using TimelineTabViewModel model = CreateViewModel(scene);
+        ICoreList<Element> selection = model.EditorContext.GetRequiredService<IEditorSelection>().SelectedElements;
+        for (int i = 0; i < 50; i++)
+        {
+            var range = TimeRange.FromSeconds(random.NextDouble() * 100, random.NextDouble() * 20);
+            int first = random.Next(10);
+            int last = random.Next(first, 10);
+
+            model.SelectRange(range, first, last);
+
+            Element[] expected = [.. scene.Children.Where(e =>
+                first <= e.ZIndex.Value && e.ZIndex.Value <= last && range.Intersects(e.Range))];
+            Assert.That(selection, Is.EquivalentTo(expected));
+            Assert.That(model.SelectedElements.Select(e => e.Model), Is.EquivalentTo(expected));
+        }
+
+        model.SelectRange(TimeRange.FromSeconds(1000, 1), 0, 9);
+        Assert.That(selection, Is.Empty);
+    }
+
+    [Test]
+    public void CalculateLayersBottom_FollowsRowHeightsWithoutAddingRows()
+    {
+        using TimelineTabViewModel model = CreateViewModel();
+        model.Options.Value = model.Options.Value with { MaxLayerCount = 3 };
+        double rowHeight = model.LayerHeaders[0].Height.Value;
+        Assert.That(model.CalculateLayersBottom(), Is.EqualTo(3 * rowHeight));
+        Assert.That(model.LayerHeaders, Has.Count.EqualTo(3));
+
+        model.LayerHeaders[1].Height.Value = rowHeight * 2;
+        Assert.That(model.CalculateLayersBottom(), Is.EqualTo(4 * rowHeight));
+
+        model.Options.Value = model.Options.Value with { MaxLayerCount = 1 };
+        Assert.That(model.CalculateLayersBottom(), Is.EqualTo(rowHeight));
+    }
+
+    // Snapping looks only at the elements near the time, and has to pick what a look at all of them picks, also
+    // where two edges are equally near and the one first in the scene wins.
+    [Test]
+    public void SnapTime_PicksWhatALookAtEveryElementPicks()
+    {
+        using var harness = new SceneHistoryHarness("beutl_snap");
+        Scene scene = harness.Scene;
+        var random = new Random(1);
+        static MediaTime Frames(int count) => MediaTime.FromSeconds(count / 30.0);
+        for (int i = 0; i < 200; i++)
+            harness.AddElement(Frames(random.Next(0, 900)), Frames(random.Next(1, 120)), random.Next(0, 5));
+        using TimelineTabViewModel viewModel = CreateViewModel(scene);
+
+        void AssertSameAsEveryElement()
+        {
+            for (int i = 0; i < 500; i++)
+            {
+                MediaTime time = MediaTime.FromSeconds(random.Next(-30, 2100) / 60.0);
+                float scale = random.Next(1, 8) / 4f;
+                Element exclude = scene.Children[random.Next(scene.Children.Count)];
+                SnapResult expected = SnapHelper.Snap(time,
+                    SnapHelper.CollectElementCandidates(scene.Children, exclude)
+                        .Concat(SnapHelper.CollectSceneCandidates(scene, viewModel.EditorContext
+                            .GetRequiredService<IEditorClock>().CurrentTime.Value)),
+                    viewModel.Options.Value.BpmGrid, scene.GetFrameRate(), scale);
+
+                Assert.That(viewModel.SnapTime(time, scale, disabled: false, exclude), Is.EqualTo(expected),
+                    $"at {time} with scale {scale}");
+            }
+        }
+
+        AssertSameAsEveryElement();
+
+        for (int i = 0; i < 50; i++)
+            scene.Children[random.Next(scene.Children.Count)].Start.Value = Frames(random.Next(0, 900));
+        AssertSameAsEveryElement();
+
+        scene.Children.Move(0, scene.Children.Count - 1);
+        scene.Children.RemoveAt(3);
+        AssertSameAsEveryElement();
+    }
+
+    internal static TimelineTabViewModel CreateViewModel(
+        Scene? scene = null,
+        ILayerMoveService? layerMoveService = null,
+        IElementNudgeService? nudgeService = null,
+        IElementGapService? gapService = null,
+        ILayerAttributeService? layerAttributeService = null, Beutl.Services.INotificationService? notifications = null)
+    {
+        scene ??= new Scene();
+        var editorContext = new TestEditorContext(scene, notifications: notifications);
+        editorContext.AddService<ITimelineOptionsProvider>(new TestTimelineOptionsProvider(scene));
+        editorContext.AddService<IEditorClock>(new TestEditorClock());
+        editorContext.AddService<IBufferStatus>(new TestBufferStatus());
+        editorContext.AddService<IEditorSelection>(new TestEditorSelection());
+        if (layerMoveService is not null)
+            editorContext.AddService(layerMoveService);
+        if (layerAttributeService is not null)
+            editorContext.AddService(layerAttributeService);
+        if (nudgeService is not null)
+            editorContext.AddService(nudgeService);
+        if (gapService is not null)
+            editorContext.AddService(gapService);
+        return new TimelineTabViewModel(editorContext);
+    }
+
+    private sealed class TestTimelineOptionsProvider(Scene scene) : ITimelineOptionsProvider
+    {
+        public Scene Scene { get; } = scene;
+
+        public IReactiveProperty<TimelineOptions> Options { get; } =
+            new ReactiveProperty<TimelineOptions>(new TimelineOptions { MaxLayerCount = 0 });
+
+        public IObservable<float> Scale => Options.Select(x => x.Scale);
+
+        public IObservable<Vector2> Offset => Options.Select(x => x.Offset);
+    }
+
+    private sealed class TestEditorClock : IEditorClock
+    {
+        private readonly ReactivePropertySlim<MediaTime> _currentTime = new(MediaTime.Zero);
+
+        public IReadOnlyReactiveProperty<MediaTime> CurrentTime => _currentTime;
+
+        public IReadOnlyReactiveProperty<MediaTime> MaximumTime { get; } =
+            new ReactivePropertySlim<MediaTime>(MediaTime.FromSeconds(30));
+
+        public void Seek(MediaTime time) => _currentTime.Value = time;
+    }
+
+    private sealed class TestEditorSelection : IEditorSelection
+    {
+        private readonly ReactivePropertySlim<CoreObject?> _selectedObject = new();
+
+        public IReadOnlyReactiveProperty<CoreObject?> SelectedObject => _selectedObject;
+
+        public IReadOnlyReactiveProperty<int?> SelectedLayerNumber { get; } = new ReactivePropertySlim<int?>();
+
+        public ICoreList<Element> SelectedElements { get; } = new CoreList<Element>();
+
+        public void Select(CoreObject? obj, bool notifyIfSelected = false) => _selectedObject.Value = obj;
+    }
+
+    private sealed class TestBufferStatus : IBufferStatus
+    {
+        public IReadOnlyReactiveProperty<double> Start { get; } = new ReactivePropertySlim<double>(0);
+
+        public IReadOnlyReactiveProperty<double> End { get; } = new ReactivePropertySlim<double>(0);
+
+        public IReadOnlyReactiveProperty<CacheBlock[]> CacheBlocks { get; } =
+            new ReactivePropertySlim<CacheBlock[]>([]);
+
+        public void UpdateBlocks()
+        {
+        }
+
+        public void ClearCache()
+        {
+        }
+
+        public void LockCache(int startFrame, int endFrame)
+        {
+        }
+
+        public void UnlockCache(int startFrame, int endFrame)
+        {
+        }
+
+        public void DeleteCache(int startFrame, int endFrame)
+        {
+        }
+
+        public long CalculateCacheByteCount(int startFrame, int endFrame)
+        {
+            return 0;
+        }
+    }
+}

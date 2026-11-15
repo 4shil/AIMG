@@ -662,3 +662,668 @@ public class ProxySourceEnumeratorTests
         first.Source.Property!.SetValue(CreateVideoSource("shared-layer.mov"));
         second.Source.Property!.SetValue(CreateVideoSource("second-local.mov"));
         var layer = new LayerInputNode();
+        var drawable = new NodeGraphDrawable();
+        GraphModel graph = drawable.Model.Value!;
+        graph.Nodes.AddRange([first, second, layer]);
+        Assert.That(layer.AddNodePort(first.Source, out var firstConnection), Is.True);
+        var secondConnection = graph.Connect(second.Source, layer.Items.OfType<IOutputPort>().Single());
+        first.Source.Property.SetValue(CreateVideoSource("first-local.mov"));
+        Element element = ElementWith(drawable);
+
+        Assert.That(FileNames(element), Is.EqualTo(new[] { "shared-layer.mov" }));
+        graph.Disconnect(firstConnection!);
+        Assert.That(FileNames(element), Is.EquivalentTo(new[] { "first-local.mov", "shared-layer.mov" }));
+        graph.Disconnect(secondConnection);
+        Assert.That(FileNames(element), Is.EquivalentTo(new[] { "first-local.mov", "second-local.mov" }));
+    }
+
+    [Test]
+    public void LayerOutputWithOnlyRejectedConsumersDoesNotSupplyRenderableMedia()
+    {
+        var brush = new ImageBrush { Source = { Value = CreateImageSource("unused-layer.png") } };
+        var node = new GeometryShapeNode();
+        node.Fill.Property!.SetValue(brush);
+        var layer = new LayerInputNode();
+        var drawable = new NodeGraphDrawable();
+        GraphModel graph = drawable.Model.Value!;
+        graph.Nodes.AddRange([node, layer]);
+        var port = NestedPort(node, brush.Source);
+        Assert.That(layer.AddNodePort(port, out var connection), Is.True);
+        brush.Source.Value = CreateImageSource("base-local.png");
+        var animation = new KeyFrameAnimation<Brush?>();
+        animation.KeyFrames.Add(new KeyFrame<Brush?>
+        {
+            Value = { Value = new ImageBrush { Source = { Value = CreateImageSource("animated-local.png") } } }
+        });
+        ((IAnimatablePropertyAdapter<Brush?>)node.Fill.Property).Animation = animation;
+        Assert.That(node.CanConnectInput(port), Is.False);
+        Assert.That(port.Connection.Value.Value, Is.SameAs(connection));
+        Element element = ElementWith(drawable);
+        Scene scene = CreateScene("rejected-layer-output.scene");
+        scene.Children.Add(element);
+
+        var files = Files(element);
+        var missing = Missing(scene, MediaTime.Zero);
+
+        Assert.That(files, Is.EquivalentTo(new[] { "base-local.png", "animated-local.png" }));
+        Assert.That(missing.Select(Path.GetFileName), Is.EqualTo(new[] { "animated-local.png" }));
+        Assert.That(ProxySourceEnumerator.EnumerateFileSources(scene).Select(Path.GetFileName),
+            Does.Contain("unused-layer.png"), "Stored output values must remain available to the asset scan.");
+    }
+
+    [TestCase(false, false, false)]
+    [TestCase(false, false, true)]
+    [TestCase(false, true, false)]
+    [TestCase(false, true, true)]
+    [TestCase(true, false, false)]
+    [TestCase(true, false, true)]
+    [TestCase(true, true, false)]
+    [TestCase(true, true, true)]
+    public void DynamicLayerOutputsReportCopiedMediaForNestedInputs(bool video, bool group, bool windowed)
+    {
+        var node = new FactoryNode<DrawableGroup>();
+        IProperty property;
+        if (video)
+        {
+            var child = new SourceVideo();
+            child.Source.Value = CreateVideoSource("layer-output.mov");
+            node.Object.Value.Children.Add(child);
+            property = child.Source;
+        }
+        else
+        {
+            var child = new SourceImage();
+            child.Source.Value = CreateImageSource("layer-output.png");
+            node.Object.Value.Children.Add(child);
+            property = child.Source;
+        }
+        var drawable = new NodeGraphDrawable();
+        GraphModel graph = drawable.Model.Value!;
+        if (group)
+        {
+            var container = new GroupNode();
+            graph.Nodes.Add(container);
+            graph = container.Group.Value;
+        }
+        var layer = new LayerInputNode();
+        graph.Nodes.AddRange([node, layer]);
+        var port = NestedPort(node, property);
+        Assert.That(layer.AddNodePort(port, out var connection), Is.True);
+        Assert.That(connection, Is.Not.Null);
+        // The dynamic output keeps the copied value after its destination's base value changes.
+        port.Property!.SetValue(video ? CreateVideoSource("stale-destination.mov") : CreateImageSource("stale-destination.png"));
+        Element element = ElementWith(drawable);
+        Scene scene = CreateScene("layer-output.scene");
+        scene.Children.Add(element);
+        string expected = video ? "layer-output.mov" : "layer-output.png";
+
+        var files = Files(element, windowed ? new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(1)) : null);
+        var missing = Missing(scene, MediaTime.Zero);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(files, Is.EqualTo(new[] { expected }));
+            Assert.That(missing.Select(Path.GetFileName), Is.EqualTo(new[] { expected }));
+            Assert.That(FileNames(element), Is.EqualTo(video ? new[] { expected } : Array.Empty<string>()));
+        });
+
+        graph.Disconnect(connection!);
+        Assert.That(layer.Items.OfType<LayerInputNode.ILayerInputPort>().Count(), Is.EqualTo(1));
+        string fallback = video ? "stale-destination.mov" : "stale-destination.png";
+        files = Files(element);
+        missing = Missing(scene, MediaTime.Zero);
+        Assert.That(files, Is.EqualTo(new[] { fallback }));
+        Assert.That(missing.Select(Path.GetFileName), Is.EqualTo(new[] { fallback }));
+        Assert.That(ProxySourceEnumerator.EnumerateFileSources(scene).Select(Path.GetFileName), Does.Contain(expected));
+    }
+
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void FindsVideoSettingsThroughGroupInputs(bool layerInput, bool nestedGroup)
+    {
+        var drawable = new NodeGraphDrawable();
+        Element element = ElementWith(drawable);
+        ((IModifiableHierarchical)new TestHierarchicalRoot()).AddChild(element);
+        GraphModel graph = drawable.Model.Value!;
+        var group = new GroupNode();
+        graph.Nodes.Add(group);
+        var boundary = new GroupInput();
+        group.Group.Value.Nodes.Add(boundary);
+
+        var node = new FactoryNode<DrawableGroup>();
+        var clip = new SourceVideo();
+        node.Object.Value.Children.Add(clip);
+        clip.Source.Value = CreateVideoSource("group-video.mov");
+        clip.DeinterlaceMode.Value = DeinterlaceMode.On;
+        clip.DeinterlaceFieldOrder.Value = DeinterlaceFieldOrder.BottomFieldFirst;
+        if (nestedGroup)
+        {
+            var nested = new GroupNode();
+            group.Group.Value.Nodes.Add(nested);
+            var innerBoundary = new GroupInput();
+            nested.Group.Value.Nodes.AddRange([innerBoundary, node]);
+            Assert.That(innerBoundary.AddNodePort(NestedPort(node, clip.Source), out _), Is.True);
+            Assert.That(boundary.AddNodePort(nested.Items.OfType<IInputPort>().Single(), out _), Is.True);
+        }
+        else
+        {
+            group.Group.Value.Nodes.Add(node);
+            Assert.That(boundary.AddNodePort(NestedPort(node, clip.Source), out _), Is.True);
+        }
+
+        if (layerInput)
+        {
+            var layer = new LayerInputNode();
+            graph.Nodes.Add(layer);
+            Assert.That(layer.AddNodePort(group.Items.OfType<IInputPort>().Single(), out _), Is.True);
+        }
+
+        var use = ProxySourceEnumerator.EnumerateVideoSourceUses(element).Single();
+        Assert.That(Path.GetFileName(use.Source.Uri.LocalPath), Is.EqualTo("group-video.mov"));
+        Assert.That(use.Deinterlace, Is.EqualTo(clip.GetDeinterlaceOptions()));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FindsVideoSettingsThroughGroupOutputs(bool nestedGroup)
+    {
+        var drawable = new NodeGraphDrawable();
+        Element element = ElementWith(drawable);
+        ((IModifiableHierarchical)new TestHierarchicalRoot()).AddChild(element);
+        GraphModel graph = drawable.Model.Value!;
+        var group = new GroupNode();
+        graph.Nodes.Add(group);
+        var sourceGroup = group;
+        if (nestedGroup)
+        {
+            sourceGroup = new GroupNode();
+            group.Group.Value.Nodes.Add(sourceGroup);
+        }
+
+        var layer = new LayerInputNode();
+        var boundary = new GroupOutput();
+        sourceGroup.Group.Value.Nodes.AddRange([layer, boundary]);
+        var media = new LayerInputNode.LayerInputPort<VideoSource?>();
+        media.SetupProperty(nameof(SourceVideo.Source));
+        media.Property!.SetValue(CreateVideoSource("group-output.mov"));
+        layer.Items.Add(media);
+        Assert.That(boundary.AddNodePort(media, out _), Is.True);
+        var output = sourceGroup.Items.OfType<IOutputPort>().Single();
+        if (nestedGroup)
+        {
+            var outerBoundary = new GroupOutput();
+            group.Group.Value.Nodes.Add(outerBoundary);
+            Assert.That(outerBoundary.AddNodePort(output, out _), Is.True);
+            output = group.Items.OfType<IOutputPort>().Single();
+        }
+
+        var node = new FactoryNode<DrawableGroup>();
+        var clip = new SourceVideo();
+        node.Object.Value.Children.Add(clip);
+        clip.DeinterlaceMode.Value = DeinterlaceMode.On;
+        clip.DeinterlaceFieldOrder.Value = DeinterlaceFieldOrder.BottomFieldFirst;
+        graph.Nodes.Add(node);
+        graph.Connect(NestedPort(node, clip.Source), output);
+
+        var use = ProxySourceEnumerator.EnumerateVideoSourceUses(element).Single();
+        Assert.That(FileName(use.Source), Is.EqualTo("group-output.mov"));
+        Assert.That(use.Deinterlace, Is.EqualTo(clip.GetDeinterlaceOptions()));
+    }
+
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void RejectedNestedSourcesKeepTheirLocalMediaBeforeAndAfterEvaluation(bool windowed, bool evaluated)
+    {
+        var brush = new ImageBrush();
+        brush.Source.Value = CreateImageSource("restored-local.png");
+        var otherBrush = new ImageBrush();
+        otherBrush.Source.Value = CreateImageSource("replaced-local.png");
+        var first = new GeometryShapeNode();
+        var second = new GeometryShapeNode();
+        first.Fill.Property!.SetValue(brush);
+        second.Fill.Property!.SetValue(otherBrush);
+        var upstream = new FileSourcePassThroughNode();
+        var otherUpstream = new FileSourcePassThroughNode();
+        upstream.Input.Property!.SetValue(CreateImageSource("upstream.png"));
+        otherUpstream.Input.Property!.SetValue(CreateImageSource("other-upstream.png"));
+        var drawable = new NodeGraphDrawable();
+        GraphModel graph = drawable.Model.Value!;
+        graph.Nodes.AddRange([first, second, upstream, otherUpstream]);
+        var firstPort = NestedPort(first, brush.Source);
+        var secondPort = NestedPort(second, otherBrush.Source);
+        graph.Connect(firstPort, upstream.Output);
+        graph.Connect(secondPort, otherUpstream.Output);
+        second.Fill.Property.SetValue(brush);
+        Assert.That(first.CanConnectInput(firstPort), Is.False);
+        Assert.That(second.CanConnectInput(secondPort), Is.False);
+        if (evaluated)
+        {
+            using var snapshot = new GraphSnapshot();
+            snapshot.Build(graph, CompositionContext.Default);
+            snapshot.Evaluate(CompositionContext.Default);
+        }
+        IExpression? expressionBeforeWalk = brush.Source.Expression;
+        Element element = ElementWith(drawable);
+        Scene scene = CreateScene("rejected-input.scene");
+        scene.Children.Add(element);
+        // The graph still evaluates every upstream node, as well as the restored local source.
+        string[] expected = ["restored-local.png", "upstream.png", "other-upstream.png"];
+
+        var files = Files(element, windowed ? new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(1)) : null);
+        var missing = Missing(scene, MediaTime.Zero);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(files, Is.EquivalentTo(expected));
+            Assert.That(missing.Select(Path.GetFileName), Is.EquivalentTo(expected));
+            Assert.That(brush.Source.Expression, Is.SameAs(expressionBeforeWalk), "Discovery must not mutate the graph.");
+        });
+    }
+
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void ConnectedNestedSourcesExcludeTheirBaseButKeepSiblings(bool group, bool windowed)
+    {
+        var brush = new ImageBrush();
+        brush.Source.Value = CreateImageSource("stale.png");
+        var sibling = new ImageBrush();
+        sibling.Source.Value = CreateImageSource("sibling.png");
+        var pen = new Pen();
+        pen.Brush.Value = brush;
+        var node = new GeometryShapeNode();
+        node.Pen.Property!.SetValue(pen);
+        node.Fill.Property!.SetValue(sibling);
+        var drawable = new NodeGraphDrawable();
+        GraphModel graph = drawable.Model.Value!;
+        if (group)
+        {
+            var container = new GroupNode();
+            graph.Nodes.Add(container);
+            graph = container.Group.Value;
+        }
+        graph.Nodes.Add(node);
+        var upstream = new FileSourcePassThroughNode();
+        upstream.Input.Property!.SetValue(CreateImageSource("upstream.png"));
+        graph.Nodes.Add(upstream);
+        var port = NestedPort(node, brush.Source);
+        graph.Connect(port, upstream.Output);
+        Element element = ElementWith(drawable);
+
+        var files = Files(element, windowed ? new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(1)) : null);
+
+        Assert.That(files, Is.EquivalentTo(new[] { "upstream.png", "sibling.png" }));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ConnectedDrawableBrushPropertiesDoNotLeakSourcesThroughTheStructuralWalk(bool wholeObject)
+    {
+        var original = new SourceImage();
+        original.Source.Value = CreateImageSource("stale-drawable.png");
+        var brush = new DrawableBrush();
+        brush.Drawable.Value = original;
+        var node = new GeometryShapeNode();
+        node.Fill.Property!.SetValue(brush);
+        var drawable = new NodeGraphDrawable();
+        GraphModel graph = drawable.Model.Value!;
+        graph.Nodes.Add(node);
+        IOutputPort output;
+        IProperty target;
+        if (wholeObject)
+        {
+            var upstream = new FactoryNode<SourceImage>();
+            upstream.Object.Value.Source.Value = CreateImageSource("upstream.png");
+            graph.Nodes.Add(upstream);
+            output = upstream.Items.OfType<IOutputPort>().Single();
+            target = brush.Drawable;
+        }
+        else
+        {
+            var upstream = new FileSourcePassThroughNode();
+            upstream.Input.Property!.SetValue(CreateImageSource("upstream.png"));
+            graph.Nodes.Add(upstream);
+            output = upstream.Output;
+            target = original.Source;
+        }
+        graph.Connect(NestedPort(node, target), output);
+
+        var files = Files(ElementWith(drawable));
+
+        Assert.That(files, Is.EqualTo(new[] { "upstream.png" }));
+    }
+
+    [Test]
+    public void ConnectedListPropertiesDoNotSuppressTheSameFileOnAnUnconnectedSibling()
+    {
+        var shared = CreateImageSource("shared.png");
+        var first = new ImageBrush();
+        var second = new ImageBrush();
+        first.Source.Value = shared;
+        second.Source.Value = shared;
+        var node = new FactoryNode<ImageBrushList>();
+        node.Object.Value.Brushes.AddRange([first, second]);
+        var drawable = new NodeGraphDrawable();
+        GraphModel graph = drawable.Model.Value!;
+        graph.Nodes.Add(node);
+        var upstream = new FileSourcePassThroughNode();
+        upstream.Input.Property!.SetValue(CreateImageSource("upstream.png"));
+        graph.Nodes.Add(upstream);
+        graph.Connect(NestedPort(node, first.Source), upstream.Output);
+        Element element = ElementWith(drawable);
+
+        Assert.That(Files(element), Is.EquivalentTo(new[] { "upstream.png", "shared.png" }));
+
+        second.Source.Value = CreateImageSource("sibling.png");
+        node.Object.Value.Brushes.Move(0, 1);
+        Assert.That(Files(element), Is.EquivalentTo(new[] { "upstream.png", "sibling.png" }));
+    }
+
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void DescendantConnectionsOverrideOuterAliasesRegardlessOfNodeOrder(bool groupFirst, bool windowed)
+    {
+        var alias = new FactoryNode<ImageBrush>();
+        alias.Object.Value.Source.Value = CreateImageSource("stale-outer-alias.png");
+        var group = new GroupNode();
+        var nestedGroup = new GroupNode();
+        group.Group.Value.Nodes.Add(nestedGroup);
+        var node = new GeometryShapeNode();
+        node.Fill.Property!.SetValue(alias.Object.Value);
+        var upstream = new FileSourcePassThroughNode();
+        upstream.Input.Property!.SetValue(CreateImageSource("inner-upstream.png"));
+        nestedGroup.Group.Value.Nodes.AddRange([node, upstream]);
+        var drawable = new NodeGraphDrawable();
+        GraphModel graph = drawable.Model.Value!;
+        graph.Nodes.AddRange(groupFirst ? new GraphNode[] { group, alias } : [alias, group]);
+        nestedGroup.Group.Value.Connect(NestedPort(node, alias.Object.Value.Source), upstream.Output);
+        Element element = ElementWith(drawable);
+        Scene scene = CreateScene("outer-alias.scene");
+        scene.Children.Add(element);
+
+        var files = Files(element, windowed ? new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(1)) : null);
+        var missing = Missing(scene, MediaTime.Zero);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(files, Is.EqualTo(new[] { "inner-upstream.png" }));
+            Assert.That(missing.Select(Path.GetFileName), Is.EqualTo(new[] { "inner-upstream.png" }));
+            Assert.That(ProxySourceEnumerator.EnumerateFileSources(scene).Select(Path.GetFileName),
+                Does.Contain("stale-outer-alias.png"), "The broad asset scan must retain stored media for later disconnection.");
+        });
+    }
+
+    [Test]
+    public void ConnectedNestedPropertyAlsoOverridesAnAliasedRootInput()
+    {
+        var alias = new FactoryNode<ImageBrush>();
+        alias.Object.Value.Source.Value = CreateImageSource("stale-alias.png");
+        var node = new GeometryShapeNode();
+        node.Fill.Property!.SetValue(alias.Object.Value);
+        var upstream = new FileSourcePassThroughNode();
+        upstream.Input.Property!.SetValue(CreateImageSource("upstream.png"));
+        var drawable = new NodeGraphDrawable();
+        GraphModel graph = drawable.Model.Value!;
+        graph.Nodes.AddRange([alias, node, upstream]);
+        graph.Connect(NestedPort(node, alias.Object.Value.Source), upstream.Output);
+
+        var files = Files(ElementWith(drawable));
+
+        Assert.That(files, Is.EqualTo(new[] { "upstream.png" }));
+    }
+
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void DrawableListsInGraphInputsReportRenderableMedia(bool decorator, bool connected)
+    {
+        GraphNode node;
+        IListProperty<Drawable> children;
+        if (decorator)
+        {
+            var factory = new FactoryNode<DrawableDecorator>();
+            node = factory;
+            children = factory.Object.Value.Children;
+        }
+        else
+        {
+            var factory = new FactoryNode<DrawableGroup>();
+            node = factory;
+            children = factory.Object.Value.Children;
+        }
+        var image = new SourceImage();
+        image.Source.Value = CreateImageSource("list-image.png");
+        var video = new SourceVideo();
+        video.Source.Value = CreateVideoSource("list-video.mov");
+        var disabled = new SourceImage { IsEnabled = { Value = false } };
+        disabled.Source.Value = CreateImageSource("disabled.png");
+        var nested = new DrawableGroup();
+        nested.Children.AddRange([image, video, disabled]);
+        children.Add(nested);
+        var drawable = new NodeGraphDrawable();
+        GraphModel graph = drawable.Model.Value!;
+        graph.Nodes.Add(node);
+        if (connected)
+        {
+            var upstream = new FileSourcePassThroughNode();
+            upstream.Input.Property!.SetValue(CreateImageSource("replacement.png"));
+            graph.Nodes.Add(upstream);
+            graph.Connect(NestedPort(node, image.Source), upstream.Output);
+        }
+        Element element = ElementWith(drawable);
+        string[] expected = [connected ? "replacement.png" : "list-image.png", "list-video.mov"];
+
+        var files = ProxySourceEnumerator.EnumerateFileSources(element, skipDisabledElements: true)
+            .Select(source => Path.GetFileName(source.Uri.LocalPath)).ToArray();
+        Assert.That(files, Is.EquivalentTo(expected));
+        Assert.That(FileNames(element), Is.EqualTo(new[] { "list-video.mov" }));
+
+        Scene scene = CreateScene("drawable-list.scene");
+        scene.Children.Add(element);
+        var missing = Missing(scene, MediaTime.Zero);
+        Assert.That(missing.Select(Path.GetFileName), Is.EquivalentTo(expected));
+    }
+
+    [Test]
+    public void DrawableListsInGraphInputsTerminateOnPresenterCycles()
+    {
+        var node = new FactoryNode<DrawableGroup>();
+        var video = new SourceVideo();
+        video.Source.Value = CreateVideoSource("list-cycle.mov");
+        var presenter = new DrawablePresenter();
+        node.Object.Value.Children.AddRange([video, presenter]);
+        SetPropertyValueSilently(presenter.Target, node.Object.Value);
+        var drawable = new NodeGraphDrawable();
+        drawable.Model.Value!.Nodes.Add(node);
+
+        Assert.That(FileNames(ElementWith(drawable)), Is.EqualTo(new[] { "list-cycle.mov" }));
+    }
+
+    // A reference-expression makes IExpressionProperty.Evaluate return another object's value ahead of the
+    // base/animation, so the render opens whatever file source it resolves to. Preflight must resolve
+    // the reference (by id, no evaluation) and enumerate the target's sources.
+    [Test]
+    public void EnumerateFileSources_CoversReferenceExpressionTarget()
+    {
+        var referenced = new SourceImage();
+        referenced.Source.Value = CreateImageSource("expr-target.png");
+
+        var driven = new SourceImage();
+        driven.Source.Expression = Expression.CreateReference<ImageSource>(referenced.Id.Value, "Source");
+
+        Scene root = CreateScene("expr.scene");
+        root.Children.Add(ElementWith(referenced));
+        root.Children.Add(ElementWith(driven));
+
+        IReadOnlySet<string> collected = ProxySourceEnumerator.EnumerateFileSources(root);
+
+        Assert.That(collected.Select(Path.GetFileName), Does.Contain("expr-target.png"));
+    }
+
+    // An IFileSource property with a keyframe animation referencing a different file must include
+    // the animated file, so a proxy for media referenced only from a keyframe is protected.
+    [Test]
+    public void EnumerateFileSources_IncludesAnimatedKeyframeSources()
+    {
+        var drawable = new SourceVideo();
+        drawable.Source.Value = CreateVideoSource("current.mov");
+        var animation = new KeyFrameAnimation<VideoSource?>();
+        animation.KeyFrames.Add(new KeyFrame<VideoSource?>
+        {
+            KeyTime = { Value = MediaTime.FromSeconds(1) },
+            Value = { Value = CreateVideoSource("animated.mov") },
+        });
+        drawable.Source.SetKeyFrameAnimation(animation);
+        Scene scene = CreateScene("animated.scene");
+        scene.Children.Add(ElementWith(drawable));
+
+        IReadOnlySet<string> collected = ProxySourceEnumerator.EnumerateFileSources(scene);
+
+        Assert.That(
+            collected.Select(Path.GetFileName),
+            Is.SupersetOf(new[] { "current.mov", "animated.mov" }));
+    }
+
+    [Test]
+    public void EnumerateVideoSources_FollowsAVideoInputThatAClipLinksTo()
+    {
+        Scene scene = CreateScene("input-video.scene");
+        var holder = new SourceVideo();
+        holder.Source.Value = CreateVideoSource("input-video.mov");
+        var input = new SceneInput { Name = { Value = "Video" } };
+        input.PropertyNames.Add(nameof(SourceVideo.Source));
+        input.Holder.Value = holder;
+        scene.Inputs.Add(input);
+
+        var linked = new SourceVideo();
+        linked.Source.Expression = new ReferenceExpression<VideoSource?>(holder.Id.Value, nameof(SourceVideo.Source));
+        Element element = ElementWith(linked);
+        scene.Children.Add(element);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(FileNames(element), Is.EqualTo(new[] { "input-video.mov" }));
+            Assert.That(ProxySourceEnumerator.EnumerateFileSources(scene).Select(Path.GetFileName), Does.Contain("input-video.mov"));
+        });
+    }
+
+    [Test]
+    public void TheKeyframesOfAnInputAreReadAtSceneTime()
+    {
+        Scene scene = CreateScene("input-keyframes.scene");
+        var holder = new SourceVideo();
+        var animation = new KeyFrameAnimation<VideoSource?>();
+        animation.KeyFrames.Add(new KeyFrame<VideoSource?> { KeyTime = { Value = MediaTime.FromSeconds(5) }, Value = { Value = CreateVideoSource("at-5.mov") } });
+        animation.KeyFrames.Add(new KeyFrame<VideoSource?> { KeyTime = { Value = MediaTime.FromSeconds(6) }, Value = { Value = CreateVideoSource("at-6.mov") } });
+        holder.Source.SetKeyFrameAnimation(animation);
+        var input = new SceneInput { Name = { Value = "Video" } };
+        input.PropertyNames.Add(nameof(SourceVideo.Source));
+        input.Holder.Value = holder;
+        scene.Inputs.Add(input);
+
+        var linked = new SourceVideo();
+        linked.Source.Expression = new ReferenceExpression<VideoSource?>(holder.Id.Value, nameof(SourceVideo.Source));
+        Element element = ElementWith(linked);
+        element.Start.Value = MediaTime.FromSeconds(5);
+        element.Length.Value = MediaTime.FromSeconds(3);
+        scene.Children.Add(element);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(Missing(scene, MediaTime.FromSeconds(5)).Select(Path.GetFileName), Is.EqualTo(new[] { "at-5.mov" }));
+            Assert.That(Missing(scene, MediaTime.FromSeconds(7)).Select(Path.GetFileName), Is.EqualTo(new[] { "at-6.mov" }));
+            Assert.That(Files(element, new TimeRange(MediaTime.FromSeconds(2), MediaTime.Zero)), Is.EqualTo(new[] { "at-6.mov" }));
+        });
+    }
+
+    private static IEnumerable<string> FileNames(Element element)
+        => ProxySourceEnumerator.EnumerateVideoSources(element).Select(FileName);
+
+    private static string FileName(VideoSource source) => Path.GetFileName(source.Uri.LocalPath);
+
+    private static string[] Files(Element element, TimeRange? window = null)
+        => ProxySourceEnumerator.EnumerateFileSources(element, localRange: window)
+            .Select(source => Path.GetFileName(source.Uri.LocalPath)).Distinct().ToArray();
+
+    private static IReadOnlyList<string> Missing(Scene scene, MediaTime time)
+        => ExportSourceValidator.GetMissingPaths(ExportSourceValidator.CollectRenderableSources(scene, time));
+
+    private static INestedInputPort NestedPort(GraphNode node, IProperty property)
+        => node.NestedInputPorts.Single(p => ReferenceEquals(p.Property!.GetEngineProperty(), property));
+
+    private static VideoSource CreateVideoSource(string fileName)
+    {
+        var source = new VideoSource();
+        source.ReadFrom(new Uri(Path.Combine(TestContext.CurrentContext.WorkDirectory, fileName)));
+        return source;
+    }
+
+    private static SoundSource CreateSoundSource(string fileName)
+    {
+        var source = new SoundSource();
+        source.ReadFrom(new Uri(Path.Combine(TestContext.CurrentContext.WorkDirectory, fileName)));
+        return source;
+    }
+
+    private static ImageSource CreateImageSource(string fileName)
+    {
+        var source = new ImageSource();
+        source.ReadFrom(new Uri(Path.Combine(TestContext.CurrentContext.WorkDirectory, fileName)));
+        return source;
+    }
+
+    private static Element ElementWith(params EngineObject[] objects)
+    {
+        var element = new Element
+        {
+            Start = { Value = MediaTime.Zero },
+            Length = { Value = MediaTime.FromSeconds(1) },
+            IsEnabled = { Value = true },
+            Uri = new Uri(Path.Combine(TestContext.CurrentContext.WorkDirectory, $"{Guid.NewGuid():N}.layer")),
+        };
+        foreach (EngineObject obj in objects)
+            element.AddObject(obj);
+
+        return element;
+    }
+
+    private static Scene CreateScene(string name)
+    {
+        return new Scene(1920, 1080, string.Empty)
+        {
+            Uri = new Uri(Path.Combine(TestContext.CurrentContext.WorkDirectory, name)),
+        };
+    }
+}
+
+internal sealed partial class FileSourcePassThroughNode : GraphNode
+{
+    public FileSourcePassThroughNode()
+    {
+        Input = AddInput<ImageSource?>("Input");
+        Output = AddOutput<ImageSource?>("Output");
+    }
+
+    public InputPort<ImageSource?> Input { get; }
+
+    public OutputPort<ImageSource?> Output { get; }
+
+    public partial class Resource
+    {
+        public override void Update(GraphCompositionContext context) => Output = Input;
+    }
+}
+
+public sealed partial class ImageBrushList : EngineObject
+{
+    public ImageBrushList() => ScanProperties<ImageBrushList>();
+
+    public IListProperty<ImageBrush> Brushes { get; } = Property.CreateList<ImageBrush>();
+}

@@ -840,3 +840,845 @@ public sealed class ProxiesTabViewModelTests
         ProxyClipViewModel rebuilt = viewModel.Clips.Single();
         Assert.Multiple(() =>
         {
+            Assert.That(rebuilt.Path, Is.EqualTo(target), "the row now uses the target spelling");
+            Assert.That(rebuilt.Preset.Value, Is.EqualTo(ProxyPreset.Half),
+                "the explicit choice re-associates by AbsolutePath despite the changed Path spelling");
+        });
+    }
+
+    // Generate All / Delete act on Clips, so the list must track project edits made while the tab
+    // is open — not just proxy store/queue events.
+    [Test]
+    public void SceneEdited_AddingAndRemovingVideoElements_RebuildsClipList()
+    {
+        string root = CreateRoot();
+        string firstPath = CreateSourceFile(root, "first.mov", 1024);
+        string secondPath = CreateSourceFile(root, "second.mov", 1024);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        Scene scene = CreateScene(root, "test.scene");
+        AddSourceVideo(scene, root, firstPath);
+
+        using var viewModel = CreateViewModel(CreateContext(scene, store), synchronousRefresh: true);
+        Assert.That(viewModel.Clips, Has.Count.EqualTo(1));
+
+        Element added = AddSourceVideo(scene, root, secondPath);
+        Assert.That(viewModel.Clips, Has.Count.EqualTo(2));
+
+        scene.Children.Remove(added);
+        Assert.That(viewModel.Clips, Has.Count.EqualTo(1));
+    }
+
+    [Test]
+    public void Delete_WhenProxyFileCannotBeDeleted_SurfacesFailureInStatusMessage()
+    {
+        string root = CreateRoot();
+        string sourcePath = CreateSourceFile(root, "clip.mov", 1024);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        ProxyFingerprint fingerprint = ProxyFingerprint.FromFile(sourcePath);
+        RegisterProxyEntry(store, ReadyEntry(fingerprint));
+
+        var notifications = new List<Notification>();
+        using var viewModel = CreateViewModel(CreateContext(root, new UndeletableStore(store), sourcePath), notify: notifications.Add);
+        ProxyClipViewModel clip = viewModel.Clips.Single();
+
+        viewModel.Delete(clip);
+
+        Assert.That(notifications.Single().Message, Is.EqualTo(Strings.ProxyDeleteFailedSingular));
+        Assert.That(notifications.Single().Type, Is.EqualTo(NotificationType.Error));
+    }
+
+    // The store removes the index entry before reclaiming the file. A preview reader pins the proxy, so
+    // the store retires it and unlinks it when the last reader unpins it; that deferred cleanup must not
+    // be reported as an in-use failure. Otherwise the entry is already gone when the user reads the error,
+    // and a second click "succeeds" only because there is nothing left to delete.
+    [Test]
+    public void Delete_PinnedProxy_ReportsSuccessAndDefersFileCleanup()
+    {
+        string root = CreateRoot();
+        string sourcePath = CreateSourceFile(root, "clip.mov", 1024);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        ProxyFingerprint fingerprint = ProxyFingerprint.FromFile(sourcePath);
+        ProxyEntry entry = ReadyEntry(fingerprint);
+        RegisterProxyEntry(store, entry);
+        string proxyPath = Path.Combine(
+            store.StoreRootPath,
+            entry.ProxyFileRelative.Replace('/', Path.DirectorySeparatorChar));
+
+        var resolver = new ProxyResolver(store);
+        var resolution = new ProxyResolution(
+            proxyPath,
+            entry.Source,
+            entry.Preset,
+            entry.OriginalLogicalFrameSize,
+            entry.ProxyDecodedFrameSize);
+        using IDisposable pin = resolver.Pin(resolution);
+        using var reader = new FileStream(proxyPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+        var notifications = new List<Notification>();
+        using var viewModel = CreateViewModel(CreateContext(root, store, sourcePath), notify: notifications.Add);
+        ProxyClipViewModel clip = viewModel.Clips.Single();
+
+        viewModel.Delete(clip);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(notifications, Is.Empty);
+            Assert.That(store.TryGet(fingerprint, ProxyPreset.Quarter), Is.Null);
+            Assert.That(File.Exists(proxyPath), Is.True, "the pinned file is retired, not deleted synchronously");
+        });
+    }
+
+    // A file that survives a successful Delete for any other reason (for example an external sharing
+    // violation) is also pending reclaim, not a failure of the index removal.
+    [Test]
+    public void Delete_WhenProxyFileSurvivesDelete_DoesNotReportFailure()
+    {
+        string root = CreateRoot();
+        string sourcePath = CreateSourceFile(root, "clip.mov", 1024);
+        var inner = new ProxyStore(Path.Combine(root, "proxies"));
+        ProxyFingerprint fingerprint = ProxyFingerprint.FromFile(sourcePath);
+        RegisterProxyEntry(inner, ReadyEntry(fingerprint));
+
+        var notifications = new List<Notification>();
+        using var viewModel = CreateViewModel(CreateContext(root, new RestoreFileOnDeleteStore(inner), sourcePath), notify: notifications.Add);
+        ProxyClipViewModel clip = viewModel.Clips.Single();
+
+        viewModel.Delete(clip);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(notifications, Is.Empty);
+            Assert.That(inner.TryGet(fingerprint, ProxyPreset.Quarter), Is.Null);
+        });
+    }
+
+    [Test]
+    public void Delete_WhenEntryAlreadyGone_DoesNotReportFailure()
+    {
+        string root = CreateRoot();
+        string sourcePath = CreateSourceFile(root, "clip.mov", 1024);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+
+        var notifications = new List<Notification>();
+        using var viewModel = CreateViewModel(CreateContext(root, store, sourcePath), notify: notifications.Add);
+        ProxyClipViewModel clip = viewModel.Clips.Single();
+
+        // No entry is registered, so Delete returns false for "not found" — a benign race,
+        // not an in-use failure the user must be told about.
+        viewModel.Delete(clip);
+
+        Assert.That(notifications, Is.Empty);
+    }
+
+    [Test]
+    public void Delete_CancelsJobKeyedOnStaleEntrySource()
+    {
+        string root = CreateRoot();
+        string sourcePath = CreateSourceFile(root, "clip.mov", 1024);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+
+        // A store entry left over from a prior version of the file: same path, older size/mtime, so it
+        // matches the current clip by AbsolutePath but is a distinct fingerprint (the clip's EntrySource).
+        ProxyFingerprint current = ProxyFingerprint.FromFile(sourcePath);
+        ProxyFingerprint stale = current with
+        {
+            FileSizeBytes = current.FileSizeBytes + 4096,
+            MtimeUtc = current.MtimeUtc.AddMinutes(-5),
+        };
+        RegisterProxyEntry(store, ReadyEntry(stale));
+
+        var job = new ProxyJob(stale, ProxyPreset.Quarter);
+        var queue = new TestProxyJobQueue(job);
+        using var viewModel = CreateViewModel(CreateContext(root, store, queue, sourcePath));
+        ProxyClipViewModel clip = viewModel.Clips.Single();
+        Assume.That(clip.EntrySource, Is.EqualTo(stale));
+        Assume.That(clip.Source, Is.Not.EqualTo(stale));
+
+        viewModel.Delete(clip);
+
+        // A job keyed on the stale EntrySource (not the current Source) must still be cancelled, or it
+        // would re-register the deleted proxy on success.
+        Assert.That(queue.CanceledJobIds, Does.Contain(job.JobId));
+    }
+
+    [Test]
+    public void ToggleSelection_InvertsClipSelection()
+    {
+        string root = CreateRoot();
+        string sourcePath = CreateSourceFile(root, "clip.mov", 1024);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+
+        using var viewModel = CreateViewModel(CreateContext(root, store, sourcePath));
+
+        ProxyClipViewModel clip = viewModel.Clips.Single();
+        clip.ToggleSelection();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(clip.IsSelected.Value, Is.True);
+            Assert.That(viewModel.SelectionSummary.Value, Is.EqualTo(Strings.ProxySelectedSingular));
+        });
+
+        clip.ToggleSelection();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(clip.IsSelected.Value, Is.False);
+            Assert.That(
+                viewModel.SelectionSummary.Value,
+                Is.EqualTo(string.Format(CultureInfo.CurrentCulture, Strings.ProxySelectedPlural, 0)));
+        });
+    }
+
+    [Test]
+    public async Task DeleteAllForProject_DeletesSharedCacheEntriesWhenConfirmed()
+    {
+        string root = CreateRoot();
+        string sourcePath = CreateSourceFile(root, "clip.mov", 2048);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        ProxyFingerprint fingerprint = ProxyFingerprint.FromFile(sourcePath);
+        ProxyEntry entry = ReadyEntry(fingerprint, bytes: 1536);
+        RegisterProxyEntry(store, entry);
+
+        using var viewModel = CreateViewModel(CreateContext(root, store, sourcePath));
+        int? confirmedCount = null;
+        viewModel.ConfirmDeleteAllForProjectAsync = count =>
+        {
+            confirmedCount = count;
+            return Task.FromResult(true);
+        };
+
+        await viewModel.DeleteAllForProjectCommand.ExecuteAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(confirmedCount, Is.EqualTo(1));
+            Assert.That(store.TryGet(entry.Source, entry.Preset), Is.Null);
+        });
+    }
+
+    [Test]
+    public async Task DeleteAllForProject_DeletesProxyRegisteredDuringConfirmation()
+    {
+        string root = CreateRoot();
+        string sourcePath = CreateSourceFile(root, "clip.mov", 2048);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        ProxyFingerprint fingerprint = ProxyFingerprint.FromFile(sourcePath);
+        ProxyEntry quarter = ReadyEntry(fingerprint, bytes: 1536);
+        RegisterProxyEntry(store, quarter);
+
+        using var viewModel = CreateViewModel(CreateContext(root, store, sourcePath));
+
+        ProxyEntry half = ReadyEntry(fingerprint, ProxyPreset.Half, 3072);
+        viewModel.ConfirmDeleteAllForProjectAsync = _ =>
+        {
+            // A project job finishes while the confirmation dialog is open and registers a new proxy.
+            RegisterProxyEntry(store, half);
+            return Task.FromResult(true);
+        };
+
+        await viewModel.DeleteAllForProjectCommand.ExecuteAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(store.TryGet(quarter.Source, quarter.Preset), Is.Null);
+            Assert.That(store.TryGet(half.Source, half.Preset), Is.Null,
+                "a proxy registered during confirmation must be re-snapshotted and deleted");
+        });
+    }
+
+    [Test]
+    public async Task DeleteAllForProject_CancelsJobsForCurrentProjectFingerprints()
+    {
+        string root = CreateRoot();
+        string sourcePath = CreateSourceFile(root, "clip.mov", 2048);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        ProxyFingerprint current = ProxyFingerprint.FromFile(sourcePath);
+        ProxyFingerprint stale = current with
+        {
+            FileSizeBytes = current.FileSizeBytes + 4096,
+            MtimeUtc = current.MtimeUtc.AddMinutes(-5),
+        };
+        ProxyEntry entry = ReadyEntry(stale, bytes: 1536);
+        RegisterProxyEntry(store, entry);
+        var currentJob = new ProxyJob(current, ProxyPreset.Quarter);
+        var queue = new TestProxyJobQueue(currentJob);
+
+        using var viewModel = CreateViewModel(CreateContext(root, store, queue, sourcePath));
+        viewModel.ConfirmDeleteAllForProjectAsync = _ => Task.FromResult(true);
+
+        await viewModel.DeleteAllForProjectCommand.ExecuteAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(queue.CanceledJobIds, Does.Contain(currentJob.JobId));
+            Assert.That(store.TryGet(entry.Source, entry.Preset), Is.Null);
+        });
+    }
+
+    [Test]
+    public async Task DeleteAllForProject_KeepsEntriesWhenConfirmationDeclined()
+    {
+        string root = CreateRoot();
+        string sourcePath = CreateSourceFile(root, "clip.mov", 2048);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        ProxyFingerprint fingerprint = ProxyFingerprint.FromFile(sourcePath);
+        ProxyEntry entry = ReadyEntry(fingerprint, bytes: 1536);
+        RegisterProxyEntry(store, entry);
+
+        using var viewModel = CreateViewModel(CreateContext(root, store, sourcePath));
+        bool confirmationRequested = false;
+        viewModel.ConfirmDeleteAllForProjectAsync = _ =>
+        {
+            confirmationRequested = true;
+            return Task.FromResult(false);
+        };
+
+        await viewModel.DeleteAllForProjectCommand.ExecuteAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(confirmationRequested, Is.True);
+            Assert.That(store.TryGet(entry.Source, entry.Preset), Is.EqualTo(entry));
+        });
+    }
+
+    [Test]
+    public async Task PresetChange_CancelsInFlightJobForPreviousPreset()
+    {
+        string root = CreateRoot();
+        string sourcePath = CreateSourceFile(root, "clip.mov", 2048);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        ProxyFingerprint fingerprint = ProxyFingerprint.FromFile(sourcePath);
+        var queue = new TestProxyJobQueue();
+
+        using var viewModel = CreateViewModel(CreateContext(root, store, queue, sourcePath));
+        ProxyClipViewModel clip = viewModel.Clips.Single();
+
+        clip.Preset.Value = ProxyPreset.Quarter;
+        ProxyJob job = await queue.EnqueueAsync(fingerprint, ProxyPreset.Quarter);
+        Assert.That(clip.HasJob.Value, Is.True);
+
+        clip.Preset.Value = ProxyPreset.Half;
+
+        Assert.That(queue.CanceledJobIds, Does.Contain(job.JobId));
+    }
+
+    // After an in-place replace, the store holds a stale small-dimension entry for the old
+    // fingerprint. It must not drive bulk eligibility for the current (heavy) source — the
+    // file-size fallback should make the replaced 4K-but-small-metadata clip eligible.
+    // A benign mtime-only change (touch/re-copy, same path + size) must keep using the stored
+    // dimensions for bulk eligibility rather than falling back to the coarse file-size floor.
+    [Test]
+    public async Task GenerateAll_MtimeOnlyChange_StillUsesStoredDimensions()
+    {
+        string root = CreateRoot();
+        string path = CreateSourceFile(root, "touched.mov", 4096);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        ProxyFingerprint current = ProxyFingerprint.FromFile(path);
+        // Same path + size, older mtime: an mtime-only difference from the current fingerprint.
+        ProxyFingerprint touched = current with { MtimeUtc = current.MtimeUtc.AddMinutes(-5) };
+        DateTime now = DateTime.UtcNow;
+        RegisterProxyEntry(store, new ProxyEntry(
+            touched,
+            ProxyPreset.Quarter,
+            ProxyState.Ready,
+            "hash/touched.mp4",
+            1024,
+            new PixelSize(3840, 2160),
+            new PixelSize(960, 540),
+            now,
+            now,
+            null));
+        var queue = new TestProxyJobQueue();
+
+        using var viewModel = CreateViewModel(CreateContext(root, store, queue, path));
+
+        await viewModel.GenerateAllCommand.ExecuteAsync();
+
+        // 3840x2160 clears the pixel floor even though the 4 KB file is far below the size floor.
+        Assert.That(queue.Pending().Select(static job => job.Source), Does.Contain(current));
+    }
+
+    [Test]
+    public async Task GenerateAll_StaleSamePathDimensions_DoNotSuppressHeavyClip()
+    {
+        string root = CreateRoot();
+        string path = Path.Combine(root, "replaced.mov");
+        using (FileStream fs = File.Create(path))
+            fs.SetLength(33L * 1024 * 1024); // >= MinBulkSourceFileBytes, sparse (no real 33 MB write)
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        ProxyFingerprint current = ProxyFingerprint.FromFile(path);
+        ProxyFingerprint outdated = current with { FileSizeBytes = 1000, MtimeUtc = current.MtimeUtc.AddMinutes(-5) };
+        DateTime now = DateTime.UtcNow;
+        RegisterProxyEntry(store, new ProxyEntry(
+            outdated,
+            ProxyPreset.Quarter,
+            ProxyState.Ready,
+            "hash/old.mp4",
+            1024,
+            new PixelSize(640, 480),
+            new PixelSize(160, 120),
+            now,
+            now,
+            null));
+        var queue = new TestProxyJobQueue();
+
+        using var viewModel = CreateViewModel(CreateContext(root, store, queue, path));
+        viewModel.ProbeSourceFrameSizeAsync = _ => Task.FromResult<PixelSize?>(null);
+
+        await viewModel.GenerateAllCommand.ExecuteAsync();
+
+        Assert.That(queue.Pending().Select(static job => job.Source), Does.Contain(current));
+    }
+
+    [Test]
+    public async Task GenerateAll_SkipsSubFloorClipsButSingleGenerateStillEnqueues()
+    {
+        string root = CreateRoot();
+        string heavyPath = CreateSourceFile(root, "heavy.mov", 4096);
+        string lightPath = CreateSourceFile(root, "light.mov", 4096);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        ProxyFingerprint heavyFingerprint = ProxyFingerprint.FromFile(heavyPath);
+        ProxyFingerprint lightFingerprint = ProxyFingerprint.FromFile(lightPath);
+        DateTime now = DateTime.UtcNow;
+        RegisterProxyEntry(store, new ProxyEntry(
+            heavyFingerprint,
+            ProxyPreset.Quarter,
+            ProxyState.Ready,
+            "hash/heavy.mp4",
+            1024,
+            new PixelSize(3840, 2160),
+            new PixelSize(960, 540),
+            now,
+            now,
+            null));
+        RegisterProxyEntry(store, new ProxyEntry(
+            lightFingerprint,
+            ProxyPreset.Quarter,
+            ProxyState.Ready,
+            "hash/light.mp4",
+            1024,
+            new PixelSize(640, 480),
+            new PixelSize(160, 120),
+            now,
+            now,
+            null));
+        var queue = new TestProxyJobQueue();
+
+        using var viewModel = CreateViewModel(CreateContext(root, store, queue, heavyPath, lightPath));
+
+        await viewModel.GenerateAllCommand.ExecuteAsync();
+
+        Assert.That(
+            queue.Pending().Select(static job => job.Source),
+            Is.EquivalentTo(new[] { heavyFingerprint }));
+
+        ProxyClipViewModel lightClip = viewModel.Clips.Single(static c => c.FileName == "light.mov");
+        await viewModel.GenerateAsync(lightClip);
+
+        Assert.That(
+            queue.Pending().Select(static job => job.Source),
+            Is.EquivalentTo(new[] { heavyFingerprint, lightFingerprint }));
+    }
+
+    [Test]
+    public async Task GenerateAsync_UserInitiatedJumpsAheadOfEarlierBulkEnqueue()
+    {
+        string root = CreateRoot();
+        string heavyPath = CreateSourceFile(root, "heavy.mov", 4096);
+        string foregroundPath = CreateSourceFile(root, "foreground.mov", 4096);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        ProxyFingerprint heavyFingerprint = ProxyFingerprint.FromFile(heavyPath);
+        DateTime now = DateTime.UtcNow;
+        RegisterProxyEntry(store, new ProxyEntry(
+            heavyFingerprint,
+            ProxyPreset.Quarter,
+            ProxyState.Ready,
+            "hash/heavy.mp4",
+            1024,
+            new PixelSize(3840, 2160),
+            new PixelSize(960, 540),
+            now,
+            now,
+            null));
+        ProxyFingerprint foregroundFingerprint = ProxyFingerprint.FromFile(foregroundPath);
+        var queue = new TestProxyJobQueue();
+
+        using var viewModel = CreateViewModel(CreateContext(root, store, queue, heavyPath, foregroundPath));
+        viewModel.ProbeSourceFrameSizeAsync = _ => Task.FromResult<PixelSize?>(null);
+
+        await viewModel.GenerateAllCommand.ExecuteAsync();
+        ProxyClipViewModel foregroundClip = viewModel.Clips.Single(static c => c.FileName == "foreground.mov");
+        await viewModel.GenerateAsync(foregroundClip);
+
+        ProxyJob bulkJob = queue.Pending().Single(job => job.Source.AbsolutePath == heavyFingerprint.AbsolutePath);
+        ProxyJob foregroundJob = queue.Pending().Single(job => job.Source.AbsolutePath == foregroundFingerprint.AbsolutePath);
+        Assert.That(
+            foregroundJob.Priority,
+            Is.GreaterThan(bulkJob.Priority),
+            "the user-initiated clip must enqueue ahead of the earlier bulk sweep");
+    }
+
+    [Test]
+    public async Task GenerateAll_AllLightProject_ReportsNoEligibleClipsAndEnqueuesNothing()
+    {
+        string root = CreateRoot();
+        string firstPath = CreateSourceFile(root, "light-a.mov", 4096);
+        string secondPath = CreateSourceFile(root, "light-b.mov", 4096);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        var queue = new TestProxyJobQueue();
+
+        var notifications = new List<Notification>();
+        using var viewModel = CreateViewModel(CreateContext(root, store, queue, firstPath, secondPath), notify: notifications.Add);
+        viewModel.ProbeSourceFrameSizeAsync = _ => Task.FromResult<PixelSize?>(null);
+
+        await viewModel.GenerateAllCommand.ExecuteAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.Clips, Has.Count.EqualTo(2));
+            Assert.That(queue.Pending(), Is.Empty);
+            Assert.That(notifications.Single().Message, Is.EqualTo(Strings.ProxyBulkNoEligibleClips));
+            Assert.That(notifications.Single().Type, Is.EqualTo(NotificationType.Information));
+        });
+    }
+
+    // A never-proxied clip has no store entry to record its dimensions, so the size floor alone would
+    // classify a short 4K clip (well under 32 MB) as light and skip it.
+    [Test]
+    public async Task GenerateAll_ProbesHeavySourceWhenNoProxyEntryExists()
+    {
+        string root = CreateRoot();
+        string path = CreateSourceFile(root, "short-4k.mov", 4096);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        var queue = new TestProxyJobQueue();
+        var notifications = new List<Notification>();
+        using var viewModel = CreateViewModel(CreateContext(root, store, queue, path), notify: notifications.Add);
+        ProxyFingerprint fingerprint = ProxyFingerprint.FromFile(path);
+        string? probedPath = null;
+        viewModel.ProbeSourceFrameSizeAsync = sourcePath =>
+        {
+            probedPath = sourcePath;
+            return Task.FromResult<PixelSize?>(new PixelSize(3840, 2160));
+        };
+
+        await viewModel.GenerateAllCommand.ExecuteAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(probedPath, Is.EqualTo(fingerprint.SourcePath));
+            Assert.That(queue.Pending().Select(static job => job.Source), Does.Contain(fingerprint));
+            Assert.That(notifications, Is.Empty);
+        });
+    }
+
+    [Test]
+    public async Task GenerateAll_ProbedSubHdSource_RemainsIneligible()
+    {
+        string root = CreateRoot();
+        string path = CreateSourceFile(root, "short-720p.mov", 4096);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        var queue = new TestProxyJobQueue();
+        var notifications = new List<Notification>();
+        using var viewModel = CreateViewModel(CreateContext(root, store, queue, path), notify: notifications.Add);
+        viewModel.ProbeSourceFrameSizeAsync = _ => Task.FromResult<PixelSize?>(new PixelSize(1280, 720));
+
+        await viewModel.GenerateAllCommand.ExecuteAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(queue.Pending(), Is.Empty);
+            Assert.That(notifications.Single().Message, Is.EqualTo(Strings.ProxyBulkNoEligibleClips));
+        });
+    }
+
+    // Resolution wins over the size floor: a long 720p source is cheap to decode even when its file
+    // is well above 32 MB, so the probe must run before the fallback.
+    [Test]
+    public async Task GenerateAll_ProbedSubHdLargeFile_RemainsIneligible()
+    {
+        string root = CreateRoot();
+        string path = Path.Combine(root, "long-720p.mov");
+        using (FileStream fs = File.Create(path))
+            fs.SetLength(33L * 1024 * 1024); // >= MinBulkSourceFileBytes, sparse (no real 33 MB write)
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        var queue = new TestProxyJobQueue();
+        var notifications = new List<Notification>();
+        using var viewModel = CreateViewModel(CreateContext(root, store, queue, path), notify: notifications.Add);
+        viewModel.ProbeSourceFrameSizeAsync = _ => Task.FromResult<PixelSize?>(new PixelSize(1280, 720));
+
+        await viewModel.GenerateAllCommand.ExecuteAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(queue.Pending(), Is.Empty);
+            Assert.That(notifications.Single().Message, Is.EqualTo(Strings.ProxyBulkNoEligibleClips));
+        });
+    }
+
+    // Probing is asynchronous, so a scene/store edit can rebuild Clips while it runs. The action must
+    // queue the rows that exist afterward, with their current presets, not the pre-await snapshot.
+    [Test]
+    public async Task GenerateAll_ReconcilesCurrentRowsAfterProbing()
+    {
+        string root = CreateRoot();
+        string keptPath = CreateSourceFile(root, "kept.mov", 4096);
+        string removedPath = CreateSourceFile(root, "removed.mov", 4096);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        var queue = new TestProxyJobQueue();
+        Scene scene = CreateScene(root, "test.scene");
+        AddSourceVideo(scene, root, keptPath);
+        Element removed = AddSourceVideo(scene, root, removedPath);
+
+        using var viewModel = CreateViewModel(CreateContext(scene, store, queue), synchronousRefresh: true);
+        var probeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var probeResult = new TaskCompletionSource<PixelSize?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        viewModel.ProbeSourceFrameSizeAsync = _ =>
+        {
+            probeStarted.TrySetResult();
+            return probeResult.Task;
+        };
+
+        Task generation = viewModel.GenerateAllCommand.ExecuteAsync();
+        await probeStarted.Task;
+
+        // Both probes are pending: one source disappears, and the surviving row switches preset.
+        scene.Children.Remove(removed);
+        ProxyClipViewModel kept = viewModel.Clips.Single();
+        kept.Preset.Value = ProxyPreset.Half;
+
+        probeResult.SetResult(new PixelSize(3840, 2160));
+        await generation;
+
+        Assert.That(
+            queue.Pending().Select(static job => (job.Source, job.Preset)),
+            Is.EquivalentTo(new[] { (ProxyFingerprint.FromFile(keptPath), ProxyPreset.Half) }));
+    }
+
+    // Unit tests run without a pumping Avalonia dispatcher. Even when Dispatcher.UIThread was pinned
+    // to a different thread earlier in the test host (so CheckAccess() returns false here), the test
+    // inline UI runner must still populate and update Clips.
+    [Test]
+    public void Refresh_PopulatesClipsWhenDispatcherUiThreadBelongsToAnotherThread()
+    {
+        string root = CreateRoot();
+        string sourcePath = CreateSourceFile(root, "clip.mov", 1024);
+        var store = new ProxyStore(Path.Combine(root, "proxies"));
+        ProxyFingerprint fingerprint = ProxyFingerprint.FromFile(sourcePath);
+        RegisterProxyEntry(store, ReadyEntry(fingerprint));
+
+        // Ensure Dispatcher.UIThread is initialized before spawning a fresh thread, which is
+        // guaranteed not to be Dispatcher.UIThread's loop thread.
+        _ = Avalonia.Threading.Dispatcher.UIThread;
+
+        Exception? threadFailure = null;
+        var worker = new Thread(() =>
+        {
+            try
+            {
+                Assert.That(Avalonia.Threading.Dispatcher.UIThread.CheckAccess(), Is.False);
+                using ProxiesTabViewModel viewModel = CreateViewModel(
+                    CreateContext(root, store, sourcePath),
+                    synchronousRefresh: true);
+                Assert.That(viewModel.Clips.Single().Source, Is.EqualTo(fingerprint));
+
+                store.Delete(fingerprint, ProxyPreset.Quarter);
+                _testConfiguration.ProxyStoreConfig.DefaultPreset.Value = (int)ProxyPreset.Half;
+                Assert.That(viewModel.Clips.Single().Preset.Value, Is.EqualTo(ProxyPreset.Half));
+            }
+            catch (Exception ex)
+            {
+                threadFailure = ex;
+            }
+        });
+        worker.Start();
+        worker.Join();
+
+        if (threadFailure != null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(threadFailure).Throw();
+    }
+
+    private static ProxiesTabViewModel CreateViewModel(
+        TestEditorContext context,
+        bool synchronousRefresh = false,
+        Action<Notification>? notify = null)
+    {
+        var viewModel = new ProxiesTabViewModel(context, runOnUI: static action => action())
+        {
+            RefreshScheduler = synchronousRefresh ? static action => action() : static _ => { },
+        };
+        if (notify != null)
+            viewModel.Notify = notify;
+        return viewModel;
+    }
+
+    private TestEditorContext CreateContext(string root, IProxyStore store, params string[] sourcePaths)
+        => CreateContext(root, store, queue: null, sourcePaths);
+
+    private TestEditorContext CreateContext(
+        string root,
+        IProxyStore store,
+        IProxyJobQueue? queue,
+        params string[] sourcePaths)
+    {
+        Scene scene = CreateScene(root, "test.scene");
+        foreach (string sourcePath in sourcePaths)
+        {
+            AddSourceVideo(scene, root, sourcePath);
+        }
+
+        return CreateContext(scene, store, queue);
+    }
+
+    private TestEditorContext CreateGraphContext(string root, ProxyStore store, string sourcePath)
+    {
+        Scene scene = CreateScene(root, "test.scene");
+        var node = new VideoSourceNode();
+        node.Source.Property!.SetValue(CreateVideoSource(sourcePath));
+        var drawable = new NodeGraphDrawable();
+        drawable.Model.Value!.Nodes.Add(node);
+        AddObject(scene, root, drawable);
+        return CreateContext(scene, store);
+    }
+
+    private TestEditorContext CreateContext(Scene scene, IProxyStore store, IProxyJobQueue? queue = null)
+    {
+        var context = new TestEditorContext(scene, _testConfiguration);
+        context.AddService(scene);
+        context.AddService<IProxyStore>(store);
+        if (queue != null)
+        {
+            context.AddService(queue);
+        }
+
+        return context;
+    }
+
+    private static Scene CreateScene(string root, string fileName)
+    {
+        return new Scene(1920, 1080, string.Empty)
+        {
+            Uri = new Uri(Path.Combine(root, fileName)),
+        };
+    }
+
+    private static Element AddSourceVideo(Scene scene, string root, string sourcePath)
+    {
+        var drawable = new SourceVideo();
+        drawable.Source.Value = CreateVideoSource(sourcePath);
+        return AddObject(scene, root, drawable);
+    }
+
+    private static Element AddObject(Scene scene, string root, EngineObject obj)
+    {
+        var element = new Element
+        {
+            Start = { Value = MediaTime.Zero },
+            Length = { Value = MediaTime.FromSeconds(1) },
+            Uri = new Uri(Path.Combine(root, $"{Guid.NewGuid():N}.layer")),
+        };
+        element.AddObject(obj);
+        scene.Children.Add(element);
+        return element;
+    }
+
+    private static VideoSource CreateVideoSource(string sourcePath)
+    {
+        var source = new VideoSource();
+        source.ReadFrom(new Uri(sourcePath));
+        return source;
+    }
+
+    // A ready proxy of a 1920x1080 source at the preset's size.
+    private static ProxyEntry ReadyEntry(ProxyFingerprint source, ProxyPreset preset = ProxyPreset.Quarter, long bytes = 512)
+    {
+        (string file, PixelSize size) = preset switch
+        {
+            ProxyPreset.Half => ("hash/half.mp4", new PixelSize(960, 540)),
+            ProxyPreset.Quarter => ("hash/quarter.mp4", new PixelSize(480, 270)),
+            _ => throw new ArgumentOutOfRangeException(nameof(preset)),
+        };
+        DateTime now = DateTime.UtcNow;
+        return new ProxyEntry(source, preset, ProxyState.Ready, file, bytes, new PixelSize(1920, 1080), size, now, now, null);
+    }
+
+    private string CreateRoot()
+    {
+        string root = Path.Combine(TestContext.CurrentContext.WorkDirectory, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        _roots.Add(root);
+        return root;
+    }
+
+    private static string CreateSourceFile(string root, string fileName, int bytes)
+    {
+        string path = Path.Combine(root, fileName);
+        File.WriteAllBytes(path, Enumerable.Repeat((byte)7, bytes).ToArray());
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow);
+        return path;
+    }
+
+    // Simulates a Windows sharing violation: the entry stays registered because its file could not
+    // be deleted, which is exactly the shape the ViewModel must report to the user.
+    private sealed class UndeletableStore(IProxyStore inner) : DelegatingProxyStore(inner)
+    {
+        public override bool Delete(ProxyFingerprint source, ProxyPreset preset, VideoDeinterlaceOptions deinterlace = default) => false;
+    }
+
+    private static void RegisterProxyEntry(ProxyStore store, ProxyEntry entry)
+    {
+        string proxyPath = Path.Combine(
+            store.StoreRootPath,
+            entry.ProxyFileRelative.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(proxyPath)!);
+        File.WriteAllBytes(proxyPath, Enumerable.Repeat((byte)1, checked((int)entry.ProxyFileSizeBytes)).ToArray());
+        store.Register(entry);
+    }
+
+    private sealed class TestProxyJobQueue(params ProxyJob[] pendingJobs) : IProxyJobQueue
+    {
+        private readonly List<ProxyJob> _pendingJobs = [.. pendingJobs];
+
+        public int MaxConcurrency => 1;
+
+        public List<Guid> CanceledJobIds { get; } = [];
+
+        public event EventHandler<ProxyJobChangedEventArgs>? JobChanged;
+
+        public ValueTask<ProxyJob> EnqueueAsync(
+            ProxyFingerprint source,
+            ProxyPreset preset,
+            int priority = 0,
+            CancellationToken cancellationToken = default, VideoDeinterlaceOptions deinterlace = default)
+        {
+            var job = new ProxyJob(source, preset, priority: priority, deinterlace: deinterlace);
+            _pendingJobs.Add(job);
+            JobChanged?.Invoke(this, new ProxyJobChangedEventArgs
+            {
+                Job = job,
+                Kind = ProxyJobChangeKind.Enqueued,
+            });
+            return ValueTask.FromResult(job);
+        }
+
+        public IReadOnlyList<ProxyJob> Pending() => _pendingJobs;
+
+        public void Cancel(Guid jobId)
+        {
+            CanceledJobIds.Add(jobId);
+        }
+
+        public void CancelAll()
+        {
+            CanceledJobIds.AddRange(_pendingJobs.Select(static job => job.JobId));
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class TestProxyStoreCapInfo(long maxTotalBytes) : IProxyStoreCapInfo
+    {
+        public long MaxTotalBytes { get; } = maxTotalBytes;
+    }
+}
