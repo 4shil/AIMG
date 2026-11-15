@@ -537,3 +537,542 @@ public sealed class NestedTargetAndCleanupFailureTests
         });
     }
 
+    [Test]
+    public void AtomicCacheTransfer_CommitsTheWholeReplacementBeforeOldStorageCleanupFailure()
+    {
+        var oldDisposalFailure = new InvalidOperationException("old-cache-dispose-primary");
+        using var node = new CacheableChildNode(throwOnExecute: false);
+        using (var seedRequest = FailureTestSupport.CreateFrameRequest(useRenderCache: false))
+        {
+            RecordedRenderGraph seedGraph = new RenderRequestRecorder(seedRequest).Record(node);
+            RenderFragmentReference seedRoot = RenderRequestCompiler.ResolveRoots(seedGraph).Single();
+            var seedIdentity = new RenderOutputCacheIdentity(
+                "deliberately-stale-cache-identity",
+                RenderFragmentOutputIdentity.Create(seedRoot, seedGraph.RequestId),
+                s_bounds,
+                RequiredRegion.Region(s_bounds),
+                density: 1,
+                RenderCacheFormatIdentity.LinearPremultipliedRgba16Float,
+                RenderIntent.Preview,
+                RenderRequestPurpose.Frame,
+                FusionMode.Enabled,
+                new RenderCacheDeviceContextIdentity("stale-device", "stale-context"));
+            RenderNodeCache.PublishAtomically(
+            [
+                new RenderNodeCachePublication(
+                    node.Cache,
+                    seedIdentity,
+                    [new RenderNodeCachedValue(
+                        new FailureTestRenderTarget(new PixelSize(8, 8), oldDisposalFailure),
+                        s_bounds,
+                        EffectiveScale.At(1),
+                        PixelRect.FromRect(s_bounds, 1))]),
+            ]);
+        }
+        node.Cache.RecordStableRequests();
+        using var renderer = FailureTestSupport.CreateRenderer(
+            node,
+            useRenderCache: true,
+            purpose: RenderRequestPurpose.Frame);
+
+        InvalidOperationException? failure = Assert.Throws<InvalidOperationException>(() => renderer.Rasterize());
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(failure, Is.SameAs(oldDisposalFailure));
+            Assert.That(node.ExecuteCalls, Is.EqualTo(1));
+            Assert.That(node.Cache.IsCached, Is.True);
+            Assert.That(node.Cache.TryGetCachedOutput(node.Cache.CurrentCacheIdentity(), out RenderNodeCachedOutput? cached));
+            Assert.That(cached?.Values, Has.Count.EqualTo(1));
+            Assert.That(renderer.TargetPoolStatistics.LeasedTargets, Is.Zero);
+        });
+    }
+
+    [Test]
+    public void NestedPostCommitCleanupFailure_ReconcilesEveryFamilyDiagnosticScope()
+    {
+        using var owner = new RenderRequestOwner();
+        var options = new RenderRequestOptions(
+            RenderIntent.Preview,
+            RenderRequestPurpose.Frame,
+            targetDomain: s_bounds,
+            requestedRegion: s_bounds,
+            outputScale: 1,
+            maxWorkingScale: 1,
+            cachePolicy: RenderCacheOptions.Enabled,
+            owner: owner);
+        var oldDisposalFailure = new InvalidOperationException("nested-old-cache-dispose-primary");
+        var executionOrder = new List<string>();
+        using var child = new NestedExecutionNode("child-cache-cleanup", executionOrder);
+        SeedThrowingStaleCache(child, oldDisposalFailure);
+        child.Cache.RecordStableRequests();
+        using var parent = new NestedExecutionNode("parent-cache-cleanup", executionOrder, nestedRoot: child);
+        using var request = new RenderRequest(options);
+        RecordedRenderGraph graph = new RenderRequestRecorder(request).Record(parent);
+        RecordedNestedRenderTarget nested = parent.NestedRequest
+            ?? throw new AssertionException("The parent did not record its nested request.");
+        using RenderRequest nestedRequest = nested.Recording.Request;
+        using CompiledRenderRequest compiled = new RenderRequestCompiler(
+            renderCacheContext: FailureTestSupport.CacheResolutionContext).Compile(request, graph);
+        using FailureTestExecution execution = FailureTestSupport.BeginExecution();
+
+        InvalidOperationException? failure = Assert.Throws<InvalidOperationException>(
+            () => execution.Execute(compiled));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(failure, Is.SameAs(oldDisposalFailure));
+            Assert.That(child.Cache.IsCached, Is.True);
+        });
+    }
+
+    private static void SeedThrowingStaleCache(RenderNode node, Exception disposalFailure)
+    {
+        using var seedRequest = FailureTestSupport.CreateFrameRequest(useRenderCache: false);
+        RecordedRenderGraph seedGraph = new RenderRequestRecorder(seedRequest).Record(node);
+        RenderFragmentReference seedRoot = RenderRequestCompiler.ResolveRoots(seedGraph).Single();
+        var seedIdentity = new RenderOutputCacheIdentity(
+            "nested-deliberately-stale-cache-identity",
+            RenderFragmentOutputIdentity.Create(seedRoot, seedGraph.RequestId),
+            s_bounds,
+            RequiredRegion.Region(s_bounds),
+            density: 1,
+            RenderCacheFormatIdentity.LinearPremultipliedRgba16Float,
+            RenderIntent.Preview,
+            RenderRequestPurpose.Frame,
+            FusionMode.Enabled,
+            new RenderCacheDeviceContextIdentity("nested-stale-device", "nested-stale-context"));
+        RenderNodeCache.PublishAtomically(
+        [
+            new RenderNodeCachePublication(
+                node.Cache,
+                seedIdentity,
+                [new RenderNodeCachedValue(
+                    new FailureTestRenderTarget(new PixelSize(8, 8), disposalFailure),
+                    s_bounds,
+                    EffectiveScale.At(1),
+                    PixelRect.FromRect(s_bounds, 1))]),
+        ]);
+    }
+
+    private sealed class FirstCandidateHitLookup(RenderTarget target) : IRenderCacheLookup
+    {
+        public bool TryGet(
+            RenderCacheCandidate candidate,
+            RenderOutputCacheIdentity identity,
+            out RenderCacheEntry? entry)
+        {
+            if (candidate.Id.Value != 1)
+            {
+                entry = null;
+                return false;
+            }
+
+            entry = new RenderCacheEntry(
+                identity,
+                new RenderNodeCachedOutput(
+                [
+                    new RenderNodeCachedValue(
+                        target,
+                        identity.Bounds,
+                        EffectiveScale.At(identity.Density),
+                        PixelRect.FromRect(identity.Bounds, identity.Density)),
+                ]));
+            return true;
+        }
+    }
+
+    public enum TargetCallbackFailure
+    {
+        CommandCallback,
+        UndeclaredTargetReadback,
+        MissingTargetReadback,
+        UndeclaredInputReadback,
+        DuplicateInputReadback,
+        ScopeCallback,
+        ScopeMissingReplay,
+        ScopeDoubleReplay,
+        RawCommandCallback,
+        RawScopeCallback,
+        RawScopeMissingReplay,
+        RawScopeDoubleReplay,
+    }
+
+    public enum TransientMaterializationKind
+    {
+        Layer,
+        TargetLayerScope,
+    }
+
+    private sealed class TransientMaterializationFailureNode(
+        TransientMaterializationKind kind,
+        Func<int> getLeasedTargetCount) : RenderNode
+    {
+        public InvalidOperationException PrimaryFailure { get; } =
+            new($"transient-{kind}-failure");
+
+        public int? LeasedTargetsObservedBySource { get; private set; }
+
+        public int? LeasedTargetsObservedByCaller { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle source = context.OpaqueSource(FailureTestSupport.SourceDescription(
+                execute: _ =>
+                {
+                    LeasedTargetsObservedBySource = getLeasedTargetCount();
+                    throw PrimaryFailure;
+                }));
+            RenderFragmentHandle transient = kind switch
+            {
+                TransientMaterializationKind.Layer => context.Layer([source], s_bounds),
+                TransientMaterializationKind.TargetLayerScope => context.TargetLayerScope(
+                    [source],
+                    TargetRegion.Region(s_bounds)),
+                _ => throw new ArgumentOutOfRangeException(),
+            };
+            TargetScopeDescription caller = TargetScopeDescription.CreateRequestLocal(
+                session =>
+                {
+                    try
+                    {
+                        session.Canvas.Use(_ => session.ReplayInput());
+                    }
+                    catch (InvalidOperationException ex) when (ReferenceEquals(ex, PrimaryFailure))
+                    {
+                        LeasedTargetsObservedByCaller = getLeasedTargetCount();
+                        throw;
+                    }
+                },
+                RenderBoundsContract.Identity,
+                RenderHitTestContract.AnyInput,
+                RenderScaleContract.PreserveInputSupply,
+                deviceGridSensitivity: RenderDeviceGridSensitivity.PhaseDependent);
+            context.Publish(context.TargetScope(transient, caller));
+        }
+    }
+
+    private sealed class TargetCallbackFailureNode(TargetCallbackFailure failurePoint) : RenderNode
+    {
+        public int CallbackEntries { get; private set; }
+
+        public Action? VerifyRetainedSession { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            if (failurePoint is TargetCallbackFailure.RawCommandCallback)
+            {
+                RawTargetCommandDescription rawCommand = RawTargetCommandDescription.CreateRequestLocal(
+                    session =>
+                    {
+                        CallbackEntries++;
+                        VerifyRetainedSession = () => _ = session.Intent;
+                        throw new InvalidOperationException("raw-command-primary");
+                    },
+                    s_bounds,
+                    RenderHitTestContract.OutputBounds);
+                context.Publish(context.RawTargetCommand(rawCommand));
+                return;
+            }
+
+            RenderFragmentHandle source = context.OpaqueSource(FailureTestSupport.SourceDescription());
+            if (failurePoint is TargetCallbackFailure.CommandCallback
+                or TargetCallbackFailure.UndeclaredTargetReadback
+                or TargetCallbackFailure.MissingTargetReadback
+                or TargetCallbackFailure.UndeclaredInputReadback
+                or TargetCallbackFailure.DuplicateInputReadback)
+            {
+                bool targetReadback = failurePoint == TargetCallbackFailure.MissingTargetReadback;
+                bool inputReadback = failurePoint == TargetCallbackFailure.DuplicateInputReadback;
+                TargetCommandDescription command = TargetCommandDescription.CreateRequestLocal(
+                    session =>
+                    {
+                        CallbackEntries++;
+                        VerifyRetainedSession = () => _ = session.Intent;
+                        switch (failurePoint)
+                        {
+                            case TargetCallbackFailure.CommandCallback:
+                                throw new InvalidOperationException("target-command-primary");
+                            case TargetCallbackFailure.UndeclaredTargetReadback:
+                                session.UseSnapshot(static _ => { });
+                                break;
+                            case TargetCallbackFailure.MissingTargetReadback:
+                                break;
+                            case TargetCallbackFailure.UndeclaredInputReadback:
+                                session.Inputs.Single().UseSnapshot(static _ => { });
+                                break;
+                            case TargetCallbackFailure.DuplicateInputReadback:
+                                session.Inputs.Single().UseSnapshot(static _ => { });
+                                session.Inputs.Single().UseSnapshot(static _ => { });
+                                break;
+                        }
+                    },
+                    TargetRegion.Region(s_bounds),
+                    s_bounds,
+                    RenderHitTestContract.OutputBounds,
+                    targetReadback ? TargetAccess.Readback : TargetAccess.ReadWrite,
+                    inputReadbacks: inputReadback ? [RenderInputReadback.All] : null);
+                context.Publish(source);
+                context.Publish(context.TargetCommand([source], command));
+                return;
+            }
+
+            if (failurePoint is TargetCallbackFailure.ScopeCallback
+                or TargetCallbackFailure.ScopeMissingReplay
+                or TargetCallbackFailure.ScopeDoubleReplay)
+            {
+                TargetScopeDescription scope = TargetScopeDescription.CreateRequestLocal(
+                    session =>
+                    {
+                        CallbackEntries++;
+                        VerifyRetainedSession = () => _ = session.Intent;
+                        switch (failurePoint)
+                        {
+                            case TargetCallbackFailure.ScopeCallback:
+                                throw new InvalidOperationException("target-scope-primary");
+                            case TargetCallbackFailure.ScopeMissingReplay:
+                                break;
+                            case TargetCallbackFailure.ScopeDoubleReplay:
+                                session.Canvas.Use(_ =>
+                                {
+                                    session.ReplayInput();
+                                    session.ReplayInput();
+                                });
+                                break;
+                        }
+                    },
+                    RenderBoundsContract.Identity,
+                    RenderHitTestContract.AnyInput,
+                    RenderScaleContract.PreserveInputSupply,
+                    deviceGridSensitivity: RenderDeviceGridSensitivity.PhaseDependent);
+                context.Publish(context.TargetScope(source, scope));
+                return;
+            }
+
+            RawTargetScopeDescription rawScope = RawTargetScopeDescription.CreateRequestLocal(
+                session =>
+                {
+                    CallbackEntries++;
+                    VerifyRetainedSession = () => _ = session.Intent;
+                    switch (failurePoint)
+                    {
+                        case TargetCallbackFailure.RawScopeCallback:
+                            throw new InvalidOperationException("raw-scope-primary");
+                        case TargetCallbackFailure.RawScopeMissingReplay:
+                            break;
+                        case TargetCallbackFailure.RawScopeDoubleReplay:
+                            session.ReplayInput();
+                            session.ReplayInput();
+                            break;
+                        default:
+                            throw new ArgumentOutOfRangeException();
+                    }
+                },
+                RenderBoundsContract.Identity,
+                RenderHitTestContract.AnyInput,
+                RenderScaleContract.PreserveInputSupply);
+            context.Publish(context.RawTargetScope(source, rawScope));
+        }
+    }
+
+    private sealed class TargetCaptureNode : RenderNode
+    {
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle capture = context.TargetCapture(TargetCaptureDescription.Create(
+                TargetRegion.Region(s_bounds),
+                s_bounds,
+                RenderHitTestContract.OutputBounds,
+                TargetCaptureScaleContract.MaterializeAtWorkingScale));
+            context.Publish(context.ContributeValues(capture));
+        }
+    }
+
+    private sealed class NestedPlanningFailureParentNode(RenderNode child) : RenderNode
+    {
+        public int ExecuteCalls { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            _ = context.RecordNestedTargetAtScale(child, s_bounds, 1);
+            context.Publish(context.OpaqueSource(FailureTestSupport.SourceDescription(
+                session =>
+                {
+                    ExecuteCalls++;
+                    using OpaqueRenderOutput output = session.CreateOutput(s_bounds);
+                    output.Canvas.Use(canvas => canvas.Clear(Colors.CornflowerBlue));
+                    session.Publish(output);
+                })));
+        }
+    }
+
+    private sealed class NestedRegionAnalysisFailureNode : RenderNode
+    {
+        public static InvalidOperationException PrimaryFailure { get; } =
+            new("nested-region-analysis-primary");
+
+        public int ExecuteCalls { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle source = context.OpaqueSource(FailureTestSupport.SourceDescription(
+                session =>
+                {
+                    ExecuteCalls++;
+                    using OpaqueRenderOutput output = session.CreateOutput(s_bounds);
+                    output.Canvas.Use(canvas => canvas.Clear(Colors.CornflowerBlue));
+                    session.Publish(output);
+                }));
+            RenderBoundsContract bounds = RenderBoundsContract.Create(
+                PrimaryFailure,
+                static (_, value) => value,
+                static (failure, _) => throw failure);
+            GeometryDescription geometry = GeometryDescription.CreateRequestLocal(
+                static _ => { },
+                bounds,
+                RenderHitTestContract.AnyInput);
+            context.Publish(context.Geometry(source, geometry));
+        }
+    }
+
+    private sealed class NestedExecutionNode(
+        string name,
+        ICollection<string> executionOrder,
+        RenderNode? nestedRoot = null,
+        Exception? failure = null) : RenderNode
+    {
+        public int ExecuteCalls { get; private set; }
+
+        public RecordedNestedRenderTarget? NestedRequest { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            if (nestedRoot is not null)
+            {
+                NestedRequest = context.RecordNestedTargetAtScale(nestedRoot, s_bounds, 1);
+            }
+
+            context.Publish(context.OpaqueSource(FailureTestSupport.SourceDescription(
+                session =>
+                {
+                    ExecuteCalls++;
+                    executionOrder.Add(name);
+                    using OpaqueRenderOutput output = session.CreateOutput(s_bounds);
+                    output.Canvas.Use(canvas => canvas.Clear(Colors.Cyan));
+                    if (failure is not null)
+                        throw failure;
+                    session.Publish(output);
+                })));
+        }
+    }
+
+    private sealed class NestedContainerNode : ContainerRenderNode
+    {
+        private readonly RenderNode _nestedRoot;
+
+        public NestedContainerNode(
+            RenderNode nestedRoot,
+            params RenderNode[] parentChildren)
+        {
+            _nestedRoot = nestedRoot;
+            foreach (RenderNode child in parentChildren)
+                AddChild(child);
+        }
+
+        public RecordedNestedRenderTarget? NestedRequest { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            NestedRequest = context.RecordNestedTargetAtScale(_nestedRoot, s_bounds, 1);
+            context.PassThrough();
+        }
+    }
+
+    private sealed class PrimaryAndCleanupFailureNode : RenderNode
+    {
+        private readonly List<string> _order;
+        private readonly InvalidOperationException _primary;
+
+        public PrimaryAndCleanupFailureNode(
+            List<string> order,
+            InvalidOperationException primary,
+            InvalidOperationException cleanup)
+        {
+            _order = order;
+            _primary = primary;
+            Resources =
+            [
+                new OrderedDisposable("first", order),
+                new OrderedDisposable("throwing", order, cleanup),
+                new OrderedDisposable("last", order),
+            ];
+        }
+
+        public OrderedDisposable[] Resources { get; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            for (int index = 0; index < Resources.Length; index++)
+                _ = context.Own(Resources[index]);
+            context.Publish(context.OpaqueSource(FailureTestSupport.SourceDescription(
+                _ => throw _primary)));
+        }
+    }
+
+    private sealed class CacheableChildNode(bool throwOnExecute) : RenderNode
+    {
+        public int ExecuteCalls { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            context.Publish(context.OpaqueSource(FailureTestSupport.SourceDescription(
+                session =>
+                {
+                    ExecuteCalls++;
+                    if (throwOnExecute)
+                        throw new InvalidOperationException("later-cache-candidate-failure");
+                    using OpaqueRenderOutput output = session.CreateOutput(s_bounds);
+                    output.Canvas.Use(canvas => canvas.Clear(Colors.Purple));
+                    session.Publish(output);
+                })));
+        }
+    }
+
+    private sealed class CleanupFailureCacheableNode : RenderNode
+    {
+        public CleanupFailureCacheableNode(List<string> order, InvalidOperationException cleanup)
+        {
+            Resources =
+            [
+                new OrderedDisposable("first", order),
+                new OrderedDisposable("throwing", order, cleanup),
+                new OrderedDisposable("last", order),
+            ];
+        }
+
+        public OrderedDisposable[] Resources { get; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            for (int index = 0; index < Resources.Length; index++)
+                _ = context.Own(Resources[index]);
+            context.Publish(context.OpaqueSource(FailureTestSupport.SourceDescription()));
+        }
+    }
+
+    private sealed class OrderedDisposable(
+        string name,
+        ICollection<string> order,
+        Exception? failure = null) : IDisposable
+    {
+        public int DisposeCalls { get; private set; }
+
+        public void Dispose()
+        {
+            DisposeCalls++;
+            order.Add(name);
+            if (failure is not null)
+                throw failure;
+        }
+    }
+}

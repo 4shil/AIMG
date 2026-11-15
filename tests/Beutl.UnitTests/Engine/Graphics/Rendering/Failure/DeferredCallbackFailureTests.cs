@@ -335,3 +335,340 @@ public sealed class DeferredCallbackFailureTests
         Expand,
     }
 
+    public enum DynamicOutputFailure
+    {
+        MissingRequiredOutput,
+        ExceedsMaximum,
+        OutOfDeclaredBounds,
+    }
+
+    public enum HiddenRendererCall
+    {
+        Render,
+        Rasterize,
+        Measure,
+        HitTest,
+    }
+
+    private sealed class HiddenRendererLaunchNode(
+        RenderNode hiddenRoot,
+        RenderNodeRenderer? preconstructed,
+        HiddenRendererCall call) : RenderNode
+    {
+        public int CallbackEntries { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            context.Publish(context.OpaqueSource(FailureTestSupport.SourceDescription(
+                ExecuteDeferred)));
+        }
+
+        private void ExecuteDeferred(OpaqueRenderSession session)
+        {
+            CallbackEntries++;
+            using OpaqueRenderOutput output = session.CreateOutput(s_bounds);
+            output.Canvas.Use(canvas =>
+            {
+                RenderNodeRenderer renderer = preconstructed ?? FailureTestSupport.CreateRenderer(hiddenRoot);
+                try
+                {
+                    switch (call)
+                    {
+                        case HiddenRendererCall.Render:
+                            renderer.Render(canvas);
+                            break;
+                        case HiddenRendererCall.Rasterize:
+                            using (renderer.Rasterize())
+                            {
+                            }
+                            break;
+                        case HiddenRendererCall.Measure:
+                            _ = renderer.Measure();
+                            break;
+                        case HiddenRendererCall.HitTest:
+                            _ = renderer.HitTest(new Point(1, 1));
+                            break;
+                        default:
+                            throw new ArgumentOutOfRangeException();
+                    }
+                }
+                finally
+                {
+                    if (preconstructed is null)
+                        renderer.Dispose();
+                }
+            });
+            session.Publish(output);
+        }
+    }
+
+    private sealed class GuardedCanvasViolationNode(GuardedCanvasViolation violation) : RenderNode
+    {
+        public int CallbackEntries { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            context.Publish(context.OpaqueSource(FailureTestSupport.SourceDescription(
+                session =>
+                {
+                    CallbackEntries++;
+                    using OpaqueRenderOutput output = session.CreateOutput(s_bounds);
+                    using SKSurface hiddenSurface = SKSurface.Create(new SKImageInfo(1, 1));
+                    output.Canvas.Use(canvas => InvokeViolation(canvas, hiddenSurface));
+                    session.Publish(output);
+                })));
+        }
+
+
+        private void InvokeViolation(ImmediateCanvas canvas, SKSurface hiddenSurface)
+        {
+            switch (violation)
+            {
+                case GuardedCanvasViolation.AuthorDispose:
+                    canvas.Dispose();
+                    break;
+                case GuardedCanvasViolation.Snapshot:
+                    _ = canvas.Snapshot();
+                    break;
+                case GuardedCanvasViolation.NestedDraw:
+                    canvas.DrawNode(this);
+                    break;
+                case GuardedCanvasViolation.SaveLayer:
+                    canvas.PushLayer().Dispose();
+                    break;
+                case GuardedCanvasViolation.OpacityLayer:
+                    canvas.PushOpacity(0.5f).Dispose();
+                    break;
+                case GuardedCanvasViolation.BlendLayer:
+                    canvas.PushBlendMode(BlendMode.Multiply).Dispose();
+                    break;
+                case GuardedCanvasViolation.MaskLayer:
+                    canvas.PushOpacityMask(Brushes.Resource.White, s_bounds).Dispose();
+                    break;
+                case GuardedCanvasViolation.PaintLayer:
+                    using (var paint = new SKPaint())
+                        canvas.PushPaint(paint).Dispose();
+                    break;
+                case GuardedCanvasViolation.NativeTarget:
+                    using (RenderTarget.GetRenderTarget(canvas))
+                    {
+                    }
+                    break;
+                case GuardedCanvasViolation.HiddenAllocation:
+                    using (canvas.CreateExecutionView())
+                    {
+                    }
+                    break;
+                case GuardedCanvasViolation.HiddenFlush:
+                    canvas.DrawSurface(hiddenSurface, default);
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException();
+            }
+        }
+    }
+
+    private sealed class GeometryFailureNode(GeometryFailure failurePoint) : RenderNode
+    {
+        public int CallbackEntries { get; private set; }
+
+        public GeometrySession? RetainedSession { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle source = context.OpaqueSource(FailureTestSupport.SourceDescription());
+            bool readback = failurePoint == GeometryFailure.DuplicateInputReadback;
+            GeometryDescription description = GeometryDescription.CreateRequestLocal(
+                session =>
+                {
+                    CallbackEntries++;
+                    RetainedSession = session;
+                    switch (failurePoint)
+                    {
+                        case GeometryFailure.UndeclaredInputReadback:
+                            session.Input.UseSnapshot(static _ => { });
+                            break;
+                        case GeometryFailure.DuplicateInputReadback:
+                            session.Input.UseSnapshot(static _ => { });
+                            session.Input.UseSnapshot(static _ => { });
+                            break;
+                        case GeometryFailure.Callback:
+                            throw new InvalidOperationException("geometry-callback-primary");
+                        case GeometryFailure.InvalidShrink:
+                            session.SetOutputBounds(new Rect(-1, -1, 12, 12));
+                            break;
+                        case GeometryFailure.SecondCanvasOpen:
+                            session.Canvas.Use(static canvas => canvas.Clear(Colors.Red));
+                            session.Canvas.Use(static canvas => canvas.Clear(Colors.Blue));
+                            break;
+                        case GeometryFailure.UseAfterCanvasClose:
+                            {
+                                ImmediateCanvas? retained = null;
+                                session.Canvas.Use(canvas => retained = canvas);
+                                retained!.Clear();
+                                break;
+                            }
+                        default:
+                            throw new ArgumentOutOfRangeException();
+                    }
+                },
+                RenderBoundsContract.Identity,
+                RenderHitTestContract.AnyInput,
+                requiresReadback: readback);
+            context.Publish(context.Geometry(source, description));
+        }
+    }
+
+    private sealed class OpaqueTopologyFailureNode(
+        OpaqueTopology topology,
+        InvalidOperationException failure) : RenderNode
+    {
+        public int FaultingCallbackEntries { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            void Fail(OpaqueRenderSession _)
+            {
+                FaultingCallbackEntries++;
+                throw failure;
+            }
+
+            if (topology == OpaqueTopology.Source)
+            {
+                context.Publish(context.OpaqueSource(OpaqueRenderDescription.CreateRequestLocal(
+                    Fail,
+                    OpaqueRenderBoundsContract.Source(s_bounds),
+                    RenderHitTestContract.OutputBounds,
+                    RenderValueCardinality.Single,
+                    RenderScaleContract.MaterializeAtWorkingScale)));
+                return;
+            }
+
+            RenderFragmentHandle first = context.OpaqueSource(FailureTestSupport.SourceDescription());
+            if (topology == OpaqueTopology.Map)
+            {
+                OpaqueRenderDescription map = OpaqueRenderDescription.CreateRequestLocal(
+                    Fail,
+                    OpaqueRenderBoundsContract.Map(RenderBoundsContract.Identity),
+                    RenderHitTestContract.AnyInput,
+                    RenderValueCardinality.Single,
+                    RenderScaleContract.PreserveInputSupply);
+                context.Publish(context.OpaqueMap(first, map));
+                return;
+            }
+
+            RenderFragmentHandle second = context.OpaqueSource(FailureTestSupport.SourceDescription());
+            OpaqueRenderDescription many = OpaqueRenderDescription.CreateRequestLocal(
+                Fail,
+                OpaqueRenderBoundsContract.FullInputs(
+                    static bounds => bounds.Aggregate(default(Rect), static (result, value) => result.Union(value))),
+                RenderHitTestContract.AnyInput,
+                topology == OpaqueTopology.Combine ? RenderValueCardinality.Single : RenderValueCardinality.Dynamic,
+                RenderScaleContract.Vector);
+            RenderFragmentHandle output = topology == OpaqueTopology.Combine
+                ? context.OpaqueCombine([first, second], many)
+                : context.OpaqueExpand([first, second], many);
+            context.Publish(output);
+        }
+    }
+
+    private sealed class DynamicOutputFailureNode(DynamicOutputFailure failurePoint) : RenderNode
+    {
+        public int CallbackEntries { get; private set; }
+
+        public DynamicOutputFailure? ReachedFailurePoint { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            OpaqueRenderDescription description = OpaqueRenderDescription.CreateRequestLocal(
+                session =>
+                {
+                    CallbackEntries++;
+                    ReachedFailurePoint = failurePoint;
+                    switch (failurePoint)
+                    {
+                        case DynamicOutputFailure.MissingRequiredOutput:
+                            return;
+                        case DynamicOutputFailure.ExceedsMaximum:
+                            {
+                                using OpaqueRenderOutput first = session.CreateOutput(new Rect(0, 0, 4, 8));
+                                using OpaqueRenderOutput second = session.CreateOutput(new Rect(4, 0, 4, 8));
+                                session.Publish(first);
+                                session.Publish(second);
+                                return;
+                            }
+                        case DynamicOutputFailure.OutOfDeclaredBounds:
+                            using (session.CreateOutput(new Rect(-1, 0, 9, 8)))
+                            {
+                            }
+                            return;
+                        default:
+                            throw new ArgumentOutOfRangeException();
+                    }
+                },
+                OpaqueRenderBoundsContract.Source(s_bounds),
+                RenderHitTestContract.OutputBounds,
+                failurePoint == DynamicOutputFailure.ExceedsMaximum
+                    ? RenderValueCardinality.Range(0, 1)
+                    : RenderValueCardinality.Single,
+                RenderScaleContract.MaterializeAtWorkingScale);
+            context.Publish(context.OpaqueSource(description));
+        }
+    }
+
+    private sealed class UndeclaredResourceNode : RenderNode
+    {
+        public FailureTestDisposable Borrowed { get; } = new();
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderResource<FailureTestDisposable> borrowed = context.Borrow(
+                Borrowed);
+            OpaqueRenderDescription description = OpaqueRenderDescription.CreateRequestLocal(
+                session => session.UseResource(borrowed, static _ => { }),
+                OpaqueRenderBoundsContract.Source(s_bounds),
+                RenderHitTestContract.OutputBounds,
+                RenderValueCardinality.Single,
+                RenderScaleContract.MaterializeAtWorkingScale);
+            context.Publish(context.OpaqueSource(description));
+        }
+    }
+
+    private sealed class RetainedFacadeNode : RenderNode
+    {
+        public OpaqueRenderSession? Session { get; private set; }
+
+        public RenderExecutionInput? Input { get; private set; }
+
+        public OpaqueRenderOutput? Output { get; private set; }
+
+        public RenderCallbackCanvas? CanvasFacade { get; private set; }
+
+        public ImmediateCanvas? ImmediateCanvas { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle source = context.OpaqueSource(FailureTestSupport.SourceDescription());
+            OpaqueRenderDescription map = OpaqueRenderDescription.CreateRequestLocal(
+                session =>
+                {
+                    Session = session;
+                    Input = session.Inputs.Single();
+                    OpaqueRenderOutput output = session.CreateOutput(s_bounds);
+                    Output = output;
+                    CanvasFacade = output.Canvas;
+                    output.Canvas.Use(canvas =>
+                    {
+                        ImmediateCanvas = canvas;
+                        session.Inputs.Single().Draw(canvas);
+                    });
+                    session.Publish(output);
+                },
+                OpaqueRenderBoundsContract.Map(RenderBoundsContract.Identity),
+                RenderHitTestContract.AnyInput,
+                RenderValueCardinality.Single,
+                RenderScaleContract.PreserveInputSupply);
+            context.Publish(context.OpaqueMap(source, map));
+        }
+    }
+}

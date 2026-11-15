@@ -510,3 +510,516 @@ public sealed class GpuPassFusionScaleRegionTests
         return RenderFragmentOutputIdentity.Create(reference, request.Id);
     }
 
+    /// <summary>CPU oracle for the <c>color * color.a</c> CurrentPixel stage over premultiplied RGBA16F.</summary>
+    private static Bitmap MultiplyByOwnAlpha(Bitmap source)
+    {
+        var result = new Bitmap(
+            source.Width,
+            source.Height,
+            BitmapColorType.RgbaF16,
+            BitmapAlphaType.Premul,
+            BitmapColorSpace.LinearSrgb);
+        for (int y = 0; y < source.Height; y++)
+        {
+            ReadOnlySpan<ushort> sourceRow = source.GetRow<ushort>(y);
+            Span<ushort> resultRow = result.GetRow<ushort>(y);
+            for (int x = 0; x < source.Width; x++)
+            {
+                int offset = x * 4;
+                var alpha = (float)BitConverter.UInt16BitsToHalf(sourceRow[offset + 3]);
+                for (int channel = 0; channel < 4; channel++)
+                {
+                    var value = (float)BitConverter.UInt16BitsToHalf(sourceRow[offset + channel]);
+                    resultRow[offset + channel] = BitConverter.HalfToUInt16Bits((Half)(value * alpha));
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private static Bitmap RenderThinStroke(RenderNode node, FusionMode mode)
+    {
+        const int width = 192;
+        const int height = 108;
+        using RenderTarget target = RenderTarget.Create(width, height)
+            ?? throw new InvalidOperationException("Could not allocate the thin-stroke target.");
+        using (var canvas = new ImmediateCanvas(target, RenderIntent.Preview, 1, 2, new Size(width, height)))
+        {
+            canvas.Clear();
+            using var renderer = new RenderNodeRenderer(node, new RenderNodeRenderRequest
+            {
+                Intent = RenderIntent.Preview,
+                TargetDomain = new Rect(0, 0, width, height),
+                OutputScale = 1,
+                MaxWorkingScale = 2,
+                CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+                FusionMode = mode,
+            });
+            renderer.Render(canvas);
+        }
+
+        Bitmap result = target.Snapshot();
+        Assert.That(
+            FusionBoundaryExecutionTestSupport.CountFractionalAlphaPixels(result),
+            Is.GreaterThan(0),
+            $"The {mode} thin-stroke fixture must contain antialiased coverage before parity is evaluated.");
+        return result;
+    }
+
+    public enum CaptureContainer
+    {
+        FiniteLayer,
+        TargetLayerScope,
+    }
+
+    private sealed class MixedDensityNode : RenderNode
+    {
+        private readonly RenderNode _lowDensity = ScaleRecordingTestHelper.Source(EffectiveScale.At(0.5f));
+        private readonly RenderNode _highDensity = ScaleRecordingTestHelper.Source(EffectiveScale.At(4));
+        private readonly RectangleRenderNode _vector = new(
+            new Rect(4, 6, 60, 38),
+            Brushes.Resource.White,
+            null);
+        private readonly FormattedText _text;
+        private readonly TextRenderNode _textNode;
+
+        public MixedDensityNode()
+        {
+            Typeface typeface = TypefaceProvider.Typeface();
+            _text = new FormattedText(TestFonts.Manager)
+            {
+                Font = typeface.FontFamily,
+                Style = typeface.Style,
+                Weight = typeface.Weight,
+                Size = 18,
+                Text = "density",
+            };
+            _textNode = new TextRenderNode(_text, Brushes.Resource.White, null);
+        }
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle[] inputs =
+            [
+                context.RecordNode(_lowDensity, [])[0],
+                context.RecordNode(_highDensity, [])[0],
+                context.RecordNode(_vector, [])[0],
+                context.RecordNode(_textNode, [])[0],
+            ];
+            context.Publish(context.OpaqueCombine(inputs, CreateCombineDescription()));
+        }
+
+        protected override void OnDispose(bool disposing)
+        {
+            _lowDensity.Dispose();
+            _highDensity.Dispose();
+            _vector.Dispose();
+            _textNode.Dispose();
+            _text.Dispose();
+            base.OnDispose(disposing);
+        }
+    }
+
+    private sealed class ShiftedCallbackNode(Rect bounds) : RenderNode
+    {
+        public int CallbackCount { get; private set; }
+
+        public Rect ObservedOutputBounds { get; private set; }
+
+        public Rect ObservedRequiredRegion { get; private set; }
+
+        public PixelRect ObservedSessionDeviceBounds { get; private set; }
+
+        public Rect ObservedCanvasBounds { get; private set; }
+
+        public PixelRect ObservedCanvasDeviceBounds { get; private set; }
+
+        public Point ObservedCanvasOrigin { get; private set; }
+
+        public float ObservedDensity { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            OpaqueRenderDescription description = OpaqueRenderDescription.CreateRequestLocal(
+                execute: session =>
+                {
+                    CallbackCount++;
+                    ObservedOutputBounds = session.OutputBounds;
+                    ObservedRequiredRegion = session.OutputPlacement.LogicalBounds;
+                    ObservedSessionDeviceBounds = session.OutputPlacement.DeviceBounds;
+                    ObservedDensity = session.OutputPlacement.Scale.Value;
+                    using OpaqueRenderOutput output = session.CreateOutput(session.OutputPlacement.LogicalBounds);
+                    ObservedCanvasBounds = output.Canvas.Placement.LogicalBounds;
+                    ObservedCanvasDeviceBounds = output.Canvas.Placement.DeviceBounds;
+                    ObservedCanvasOrigin = output.Canvas.Placement.LogicalOrigin;
+                    output.Canvas.Use(static _ => { });
+                    session.Publish(output);
+                },
+                bounds: OpaqueRenderBoundsContract.Source(bounds),
+                hitTest: RenderHitTestContract.OutputBounds,
+                valueCardinality: RenderValueCardinality.Single,
+                scale: RenderScaleContract.Custom(static _ => 2));
+            context.Publish(context.OpaqueSource(description));
+        }
+    }
+
+    private sealed class TypedValueRoiNode(Rect bounds) : RenderNode
+    {
+        public int TotalCallbackCount { get; private set; }
+
+        public Rect GeometryOutputBounds { get; private set; }
+
+        public Rect GeometryRequiredRegion { get; private set; }
+
+        public PixelRect GeometryDeviceBounds { get; private set; }
+
+        public Rect GeometryCanvasBounds { get; private set; }
+
+        public Rect ShaderInputBounds { get; private set; }
+
+        public Rect ShaderOutputBounds { get; private set; }
+
+        public Rect ShaderRequiredRegion { get; private set; }
+
+        public PixelRect ShaderDeviceBounds { get; private set; }
+
+        public Rect TargetScopeOutputBounds { get; private set; }
+
+        public Rect TargetScopeRequiredRegion { get; private set; }
+
+        public Rect TargetScopeCanvasBounds { get; private set; }
+
+        public PixelRect TargetScopeCanvasDeviceBounds { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle source = context.OpaqueSource(CreateRoiSourceDescription(bounds));
+            GeometryDescription geometry = GeometryDescription.CreateRequestLocal(
+                session =>
+                {
+                    TotalCallbackCount++;
+                    GeometryOutputBounds = session.OutputBounds;
+                    GeometryRequiredRegion = session.OutputPlacement.LogicalBounds;
+                    GeometryDeviceBounds = session.OutputPlacement.DeviceBounds;
+                    GeometryCanvasBounds = session.Canvas.Placement.LogicalBounds;
+                    session.Canvas.Use(session.Input.Draw);
+                },
+                RenderBoundsContract.Identity,
+                RenderHitTestContract.AnyInput);
+            RenderFragmentHandle current = context.Geometry(source, geometry);
+            ShaderDescription shader = ShaderDescription.CurrentPixel(
+                "uniform float gain; half4 apply(half4 color) { return color * gain; }",
+                bindings => bindings.Uniform(
+                    "gain",
+                    1f,
+                    (writer, value, execution) =>
+                    {
+                        TotalCallbackCount++;
+                        ShaderInputBounds = execution.InputBounds;
+                        ShaderOutputBounds = execution.OutputBounds;
+                        ShaderRequiredRegion = execution.RequiredRegion;
+                        ShaderDeviceBounds = execution.OutputPlacement.DeviceBounds;
+                        writer.Set(value);
+                    }));
+            current = context.Shader(current, shader);
+            TargetScopeDescription scope = TargetScopeDescription.CreateRequestLocal(
+                session =>
+                {
+                    TotalCallbackCount++;
+                    TargetScopeOutputBounds = session.OutputBounds;
+                    TargetScopeRequiredRegion = session.RequiredRegion;
+                    TargetScopeCanvasBounds = session.Canvas.Placement.LogicalBounds;
+                    TargetScopeCanvasDeviceBounds = session.Canvas.Placement.DeviceBounds;
+                    session.Canvas.Use(_ => session.ReplayInput());
+                },
+                RenderBoundsContract.Identity,
+                RenderHitTestContract.AnyInput,
+                RenderScaleContract.PreserveInputSupply,
+                deviceGridSensitivity: RenderDeviceGridSensitivity.PhaseDependent,
+                // It replays its input where it is. A scope that keeps the default, Remapped, has its input widened
+                // by a filter margin (#4086).
+                deviceGridMapping: RenderDeviceGridMapping.Preserved);
+            context.Publish(context.TargetScope(current, scope));
+        }
+    }
+
+    private sealed class TargetReadbackRoiNode(Rect bounds) : RenderNode
+    {
+        public int CallbackCount { get; private set; }
+
+        public Rect SourceRequiredRegion { get; private set; }
+
+        public Rect AffectedBounds { get; private set; }
+
+        public Rect RequiredRegion { get; private set; }
+
+        public Rect CanvasBounds { get; private set; }
+
+        public PixelRect CanvasDeviceBounds { get; private set; }
+
+        public PixelSize SnapshotSize { get; private set; }
+
+        public float SnapshotCornerAlpha { get; private set; }
+
+        public float SnapshotCornerRed { get; private set; }
+
+        public float SnapshotCornerBlue { get; private set; }
+
+        public int SnapshotOpaquePixelCount { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle source = context.OpaqueSource(OpaqueRenderDescription.CreateRequestLocal(
+                session =>
+                {
+                    SourceRequiredRegion = session.OutputPlacement.LogicalBounds;
+                    using OpaqueRenderOutput output = session.CreateOutput(session.OutputPlacement.LogicalBounds);
+                    output.Canvas.Use(static canvas => canvas.Clear(Colors.CornflowerBlue));
+                    session.Publish(output);
+                },
+                OpaqueRenderBoundsContract.Source(bounds),
+                RenderHitTestContract.OutputBounds,
+                RenderValueCardinality.Single,
+                RenderScaleContract.Custom(static _ => 2)));
+            context.Publish(source);
+            context.Publish(context.TargetCommand(
+                [],
+                TargetCommandDescription.CreateRequestLocal(
+                    session =>
+                    {
+                        CallbackCount++;
+                        AffectedBounds = session.AffectedBounds;
+                        RequiredRegion = session.RequiredRegion;
+                        CanvasBounds = session.Canvas.Placement.LogicalBounds;
+                        CanvasDeviceBounds = session.Canvas.Placement.DeviceBounds;
+                        session.UseSnapshot(bitmap =>
+                        {
+                            SnapshotSize = new PixelSize(bitmap.Width, bitmap.Height);
+                            Span<ushort> firstRow = bitmap.GetRow<ushort>(0);
+                            SnapshotCornerRed = (float)BitConverter.UInt16BitsToHalf(firstRow[0]);
+                            SnapshotCornerBlue = (float)BitConverter.UInt16BitsToHalf(firstRow[2]);
+                            SnapshotCornerAlpha = (float)BitConverter.UInt16BitsToHalf(firstRow[3]);
+                            for (int y = 0; y < bitmap.Height; y++)
+                            {
+                                Span<ushort> row = bitmap.GetRow<ushort>(y);
+                                for (int x = 0; x < bitmap.Width; x++)
+                                {
+                                    if ((float)BitConverter.UInt16BitsToHalf(row[(x * 4) + 3]) > 0.99f)
+                                        SnapshotOpaquePixelCount++;
+                                }
+                            }
+                        });
+                    },
+                    TargetRegion.Region(bounds),
+                    Rect.Empty,
+                    RenderHitTestContract.None,
+                    TargetAccess.Readback)));
+        }
+    }
+
+    private sealed class ClipBlurTargetNode(Rect bounds) : RenderNode
+    {
+        public int CallbackCount { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            context.Publish(context.OpaqueSource(OpaqueRenderDescription.CreateRequestLocal(
+                session =>
+                {
+                    using OpaqueRenderOutput output = session.CreateOutput(session.OutputPlacement.LogicalBounds);
+                    output.Canvas.Use(static canvas => canvas.Clear(Colors.CornflowerBlue));
+                    session.Publish(output);
+                },
+                OpaqueRenderBoundsContract.Source(bounds),
+                RenderHitTestContract.OutputBounds,
+                RenderValueCardinality.Single,
+                RenderScaleContract.Custom(static _ => 1))));
+            context.Publish(context.TargetCommand(
+                [],
+                TargetCommandDescription.CreateRequestLocal(
+                    session =>
+                    {
+                        CallbackCount++;
+                        session.UseSnapshot(bitmap => session.Canvas.Use(canvas =>
+                        {
+                            using SKImage image = SKImage.FromBitmap(bitmap.SKBitmap);
+                            using SKImageFilter blur = SKImageFilter.CreateBlur(3, 3);
+                            using var paint = new SKPaint
+                            {
+                                BlendMode = SKBlendMode.Src,
+                                ImageFilter = blur,
+                            };
+                            canvas.Canvas.DrawImage(image, 0, 0, SKSamplingOptions.Default, paint);
+                        }));
+                    },
+                    TargetRegion.Region(bounds),
+                    bounds,
+                    RenderHitTestContract.OutputBounds,
+                    TargetAccess.Readback)));
+        }
+    }
+
+    private static OpaqueRenderDescription CreateRoiSourceDescription(Rect bounds)
+        => OpaqueRenderDescription.CreateRequestLocal(
+            session =>
+            {
+                using OpaqueRenderOutput output = session.CreateOutput(session.OutputPlacement.LogicalBounds);
+                output.Canvas.Use(static canvas => canvas.Clear(Colors.CornflowerBlue));
+                session.Publish(output);
+            },
+            OpaqueRenderBoundsContract.Source(bounds),
+            RenderHitTestContract.OutputBounds,
+            RenderValueCardinality.Single,
+            RenderScaleContract.Custom(static _ => 2));
+
+    private sealed class CaptureDensityNode(CaptureContainer container)
+        : RenderNode, IBuiltInBackdropCaptureSink
+    {
+        private readonly RenderNode _localSource = ScaleRecordingTestHelper.Source(EffectiveScale.Unbounded, s_domain);
+        private readonly RenderNode _denseSource = ScaleRecordingTestHelper.Source(EffectiveScale.At(2), s_domain);
+        private Bitmap? _committedBackdrop;
+
+        public float PublicCaptureInputDensity { get; private set; }
+
+        public float BuiltInCaptureInputDensity { get; private set; }
+
+        public float CommittedBackdropDensity { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle source = context.RecordNode(_localSource, [])[0];
+            RenderFragmentHandle publicCapture = context.TargetCapture(TargetCaptureDescription.Create(
+                TargetRegion.Region(s_domain),
+                s_domain,
+                RenderHitTestContract.None,
+                TargetCaptureScaleContract.MaterializeAtWorkingScale));
+            RenderFragmentHandle publicReplay = context.ContributeValues(
+                context.OpaqueMap(publicCapture, CreateCaptureObserver(CaptureKind.Public)));
+
+            RenderFragmentHandle builtInCapture = context.BuiltInBackdropCapture(this);
+            RenderFragmentHandle builtInReplay = context.ContributeValues(
+                context.OpaqueMap(builtInCapture, CreateCaptureObserver(CaptureKind.BuiltIn)));
+            RenderFragmentHandle[] localInputs =
+                [source, publicCapture, publicReplay, builtInCapture, builtInReplay];
+
+            RenderFragmentHandle layer = container switch
+            {
+                CaptureContainer.FiniteLayer => context.Layer(localInputs, s_domain),
+                CaptureContainer.TargetLayerScope => context.Layer(
+                    [context.TargetLayerScope(localInputs, TargetRegion.Region(s_domain))],
+                    s_domain),
+                _ => throw new ArgumentOutOfRangeException(),
+            };
+            RenderFragmentHandle dense = context.RecordNode(_denseSource, [])[0];
+            context.Publish(context.OpaqueCombine([layer, dense], CreateCombineDescription()));
+        }
+
+        bool IBuiltInBackdropCaptureSink.TryCommitBackdropCapture(Bitmap bitmap, float density)
+        {
+            _committedBackdrop?.Dispose();
+            _committedBackdrop = bitmap;
+            CommittedBackdropDensity = density;
+            return true;
+        }
+
+        protected override void OnDispose(bool disposing)
+        {
+            _committedBackdrop?.Dispose();
+            _committedBackdrop = null;
+            _localSource.Dispose();
+            _denseSource.Dispose();
+            base.OnDispose(disposing);
+        }
+
+        private OpaqueRenderDescription CreateCaptureObserver(CaptureKind kind)
+        {
+            return OpaqueRenderDescription.CreateRequestLocal(
+                execute: session =>
+                {
+                    float density = session.Inputs.Single().Placement.Scale.Value;
+                    if (kind == CaptureKind.Public)
+                        PublicCaptureInputDensity = density;
+                    else
+                        BuiltInCaptureInputDensity = density;
+
+                    using OpaqueRenderOutput output = session.CreateOutput(session.OutputBounds);
+                    output.Canvas.Use(session.Inputs[0].Draw);
+                    session.Publish(output);
+                },
+                bounds: OpaqueRenderBoundsContract.Map(RenderBoundsContract.Identity),
+                hitTest: RenderHitTestContract.AnyInput,
+                valueCardinality: RenderValueCardinality.Single,
+                scale: RenderScaleContract.PreserveInputSupply);
+        }
+
+        private enum CaptureKind
+        {
+            Public,
+            BuiltIn,
+        }
+    }
+
+    private sealed class ThinStrokeShaderNode : RenderNode
+    {
+        private static readonly ShaderDescription s_colorTimesAlpha = ShaderDescription.CurrentPixel(
+            "half4 apply(half4 color) { return color * color.a; }");
+
+        private readonly PathGeometry _geometry;
+        private readonly Geometry.Resource _geometryResource;
+        private readonly Pen.Resource _penResource;
+        private readonly GeometryRenderNode _source;
+
+        public ThinStrokeShaderNode()
+        {
+            _geometry = PathGeometry.Parse(
+                "M18.25,83.6 C51.75,12.4 119.5,96.2 174.4,22.75");
+            _geometryResource = _geometry.ToResource(new CompositionContext(MediaTime.Zero) { Fonts = TestFonts.Manager });
+            var pen = new Pen
+            {
+                Thickness = { Value = 1.25f },
+                Brush = { Value = new SolidColorBrush(new Color(205, 225, 85, 30)) },
+                StrokeCap = { Value = StrokeCap.Round },
+                StrokeJoin = { Value = StrokeJoin.Round },
+            };
+            _penResource = pen.ToResource(new CompositionContext(MediaTime.Zero) { Fonts = TestFonts.Manager });
+            _source = new GeometryRenderNode(_geometryResource, null, _penResource);
+        }
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle source = context.RecordNode(_source, [])[0];
+            context.Publish(context.Shader(source, s_colorTimesAlpha));
+        }
+
+        internal RenderNode SourceWithoutShader => _source;
+
+        protected override void OnDispose(bool disposing)
+        {
+            _source.Dispose();
+            _penResource.Dispose();
+            _geometryResource.Dispose();
+            base.OnDispose(disposing);
+        }
+    }
+
+    private static OpaqueRenderDescription CreateCombineDescription()
+    {
+        return OpaqueRenderDescription.CreateRequestLocal(
+            execute: static session =>
+            {
+                using OpaqueRenderOutput output = session.CreateOutput(session.OutputBounds);
+                output.Canvas.Use(canvas =>
+                {
+                    foreach (RenderExecutionInput input in session.Inputs)
+                        input.Draw(canvas);
+                });
+                session.Publish(output);
+            },
+            bounds: OpaqueRenderBoundsContract.FullInputs(
+                static inputs => inputs.Aggregate(Rect.Empty, static (result, input) => result.Union(input))),
+            hitTest: RenderHitTestContract.AnyInput,
+            valueCardinality: RenderValueCardinality.Single,
+            scale: RenderScaleContract.MaterializeAtWorkingScale);
+    }
+}

@@ -464,3 +464,469 @@ public sealed class RenderTargetPoolTests
         var third = new InvalidOperationException("third");
         session.RecordCleanupFailure(first);
         RenderTargetCleanupFailureCheckpoint checkpoint = session.CaptureCleanupFailureCheckpoint();
+
+        session.RecordCleanupFailure(second);
+        session.RecordCleanupFailure(third);
+
+        Assert.That(
+            session.GetCleanupFailuresSince(checkpoint),
+            Is.EqualTo(new[] { second, third }));
+    }
+
+    [Test]
+    public void Session_CachesItsProgramContextIdentity()
+    {
+        using var pool = new RenderTargetPool(factory: null);
+        using RenderTargetLeaseSession session = pool.BeginSession(RenderIntent.Preview);
+
+        object first = session.CacheDeviceContextIdentity.ContextIdentity;
+        object second = session.CacheDeviceContextIdentity.ContextIdentity;
+
+        Assert.That(second, Is.SameAs(first));
+    }
+
+    [Test]
+    public void ReleasedSlot_DoesNotRetainItsSessionLeaseOrBorrowedDestination()
+    {
+        using var pool = new RenderTargetPool(new TrackingTargetFactory());
+        (WeakReference Session, WeakReference Lease, WeakReference Destination) references =
+            CreateReleasedWeakReferences(pool);
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(references.Session.IsAlive, Is.False);
+            Assert.That(references.Lease.IsAlive, Is.False);
+            Assert.That(references.Destination.IsAlive, Is.False);
+            Assert.That(pool.Statistics.AvailableTargets, Is.EqualTo(1));
+        });
+        GC.KeepAlive(pool);
+    }
+
+    [Test]
+    public void DeferredGpuDraw_PreservesSnapshotAcrossSameSlotReuse()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            using var pool = new RenderTargetPool(factory: null);
+            using RenderTargetLeaseSession request = pool.BeginSession(RenderIntent.Delivery);
+            RenderTargetLease source = request.Acquire(new PixelSize(4, 4));
+            using RenderTargetLease destination = request.Acquire(new PixelSize(4, 4));
+            RenderTarget releasedTarget = source.Target;
+            releasedTarget.Value.Canvas.Clear(SKColors.Red);
+            destination.Target.Value.Canvas.Clear(SKColors.Transparent);
+            using var canvas = ImmediateCanvas.CreateExecutorManaged(
+                destination.Target,
+                density: 1f,
+                maxWorkingScale: float.PositiveInfinity,
+                logicalSize: new Size(4, 4),
+                intent: RenderIntent.Preview);
+            var observedFlushes = new List<ImmediateCanvasFlushKind>();
+
+            using (ImmediateCanvas.ObserveFlushes(observedFlushes.Add))
+            {
+                canvas.DrawRenderTargetPixelsWithoutFlush(releasedTarget, 0, 0);
+                source.Dispose();
+                using RenderTargetLease reused = request.Acquire(new PixelSize(4, 4));
+                Assert.That(reused.Target, Is.SameAs(releasedTarget));
+                reused.Target.Value.Canvas.Clear(SKColors.Blue);
+                Assert.That(observedFlushes, Is.Empty,
+                    "Recording the draw and reusing its source slot must not add an executor-managed flush.");
+
+                using Bitmap snapshot = destination.Target.Snapshot();
+                ReadOnlySpan<ushort> pixels = snapshot.GetPixelSpan<ushort>();
+                float red = (float)BitConverter.UInt16BitsToHalf(pixels[0]);
+                float blue = (float)BitConverter.UInt16BitsToHalf(pixels[2]);
+                float alpha = (float)BitConverter.UInt16BitsToHalf(pixels[3]);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(red, Is.GreaterThan(0.99f));
+                    Assert.That(blue, Is.LessThan(0.01f));
+                    Assert.That(alpha, Is.GreaterThan(0.99f));
+                });
+            }
+        });
+    }
+
+    [Test]
+    public void BoundCpuContext_IsForwardedToSubsequentTargetlessFactoryMiss()
+    {
+        var factory = new TrackingTargetFactory();
+        using var pool = new RenderTargetPool(factory);
+        using var destination = new TrackingRenderTarget(2, 2);
+
+        using (RenderTargetLeaseSession request = pool.BeginSession(RenderIntent.Delivery, destination))
+            request.Acquire(new PixelSize(2, 2)).Dispose();
+        using (RenderTargetLeaseSession request = pool.BeginSession(RenderIntent.Delivery))
+            request.Acquire(new PixelSize(3, 3)).Dispose();
+
+        Assert.That(factory.Allocations, Has.Count.EqualTo(2));
+        Assert.That(factory.Allocations, Has.All.Matches<RenderTargetAllocationDescriptor>(allocation =>
+            allocation.GraphicsContext is null
+            && allocation.GraphicsContextHandle == 0));
+    }
+
+    [Test]
+    public void TargetlessGpuBinding_ForwardsLiveContextOnLaterMiss()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            var factory = new DescriptorTargetFactory();
+            using var pool = new RenderTargetPool(factory);
+            GRRecordingContext firstContext;
+
+            using (RenderTargetLeaseSession request = pool.BeginSession(RenderIntent.Delivery))
+            {
+                using RenderTargetLease lease = request.Acquire(new PixelSize(2, 2));
+                firstContext = lease.Target.Value.Context
+                    ?? throw new AssertionException("The first target-less allocation must bind a GPU context.");
+            }
+
+            factory.ExpectedContext = firstContext;
+            using (RenderTargetLeaseSession request = pool.BeginSession(RenderIntent.Delivery))
+                request.Acquire(new PixelSize(3, 3)).Dispose();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(factory.Observations, Has.Count.EqualTo(2));
+                Assert.That(factory.Observations, Has.All.Matches<AllocationObservation>(observation =>
+                    observation.ContextMatchedExpectation));
+                Assert.That(factory.Observations[0].HasGraphicsContext, Is.False);
+                Assert.That(factory.Observations[0].GraphicsContextHandle, Is.Null);
+                Assert.That(factory.Observations[0].GraphicsBackend, Is.Null);
+                Assert.That(factory.Observations[1].HasGraphicsContext, Is.True);
+                Assert.That(factory.Observations[1].GraphicsContextHandle, Is.EqualTo(firstContext.Handle));
+                Assert.That(factory.Observations[1].GraphicsBackend, Is.EqualTo(firstContext.Backend));
+            });
+        });
+    }
+
+    [Test]
+    public void FactoryTarget_MustMatchSizeAndRgba16fContract()
+    {
+        var wrongSizeFactory = new TrackingTargetFactory(
+            (_, _) => new TrackingRenderTarget(2, 2));
+        using (var pool = new RenderTargetPool(wrongSizeFactory))
+        using (RenderTargetLeaseSession request = pool.BeginSession(RenderIntent.Delivery))
+        {
+            Assert.That(
+                () => request.Acquire(new PixelSize(3, 3)),
+                Throws.InvalidOperationException.With.Message.Contains("exact device size"));
+            Assert.That(wrongSizeFactory.Created.Single().IsDisposed, Is.True);
+        }
+
+        var wrongFormatFactory = new TrackingTargetFactory(
+            (size, _) => new TrackingRenderTarget(size.Width, size.Height, SKColorType.Rgba8888));
+        using (var pool = new RenderTargetPool(wrongFormatFactory))
+        using (RenderTargetLeaseSession request = pool.BeginSession(RenderIntent.Delivery))
+        {
+            Assert.That(
+                () => request.Acquire(new PixelSize(3, 3)),
+                Throws.InvalidOperationException.With.Message.Contains("RGBA16F"));
+            Assert.That(wrongFormatFactory.Created.Single().IsDisposed, Is.True);
+        }
+    }
+
+    [Test]
+    public void FactoryCannotReturnBorrowedDestination_AndPoolDoesNotDisposeIt()
+    {
+        using var external = new TrackingRenderTarget(4, 4);
+        var factory = new TrackingTargetFactory((_, _) => external);
+        using var pool = new RenderTargetPool(factory);
+        using RenderTargetLeaseSession request = pool.BeginSession(RenderIntent.Delivery, external);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                () => request.Acquire(new PixelSize(4, 4)),
+                Throws.InvalidOperationException.With.Message.Contains("borrowed destination"));
+            Assert.That(external.IsDisposed, Is.False);
+            Assert.That(external.DisposeCalls, Is.Zero);
+        });
+    }
+
+    [Test]
+    public void FactoryCannotReturnAnAlreadyLeasedTarget()
+    {
+        TrackingRenderTarget? shared = null;
+        var factory = new TrackingTargetFactory(
+            (size, _) => shared ??= new TrackingRenderTarget(size.Width, size.Height));
+        using var pool = new RenderTargetPool(factory);
+        using RenderTargetLeaseSession request = pool.BeginSession(RenderIntent.Delivery);
+        RenderTargetLease first = request.Acquire(new PixelSize(4, 4));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                () => request.Acquire(new PixelSize(5, 4)),
+                Throws.InvalidOperationException.With.Message.Contains("already owned"));
+            Assert.That(first.Target.IsDisposed, Is.False);
+            Assert.That(first.State, Is.EqualTo(RenderTargetLeaseState.Leased));
+        });
+    }
+
+    [Test]
+    public void AcceptedCacheTransfer_RemovesTargetFromPoolOwnershipExactlyOnce()
+    {
+        using var pool = new RenderTargetPool(new TrackingTargetFactory());
+        TrackingRenderTarget target;
+        using (RenderTargetLeaseSession request = pool.BeginSession(RenderIntent.Delivery))
+        {
+            RenderTargetLease lease = request.Acquire(new PixelSize(4, 4));
+            target = (TrackingRenderTarget)lease.TransferToAcceptedCache();
+            Assert.Multiple(() =>
+            {
+                Assert.That(lease.State, Is.EqualTo(RenderTargetLeaseState.CacheTransferred));
+                Assert.That(pool.Statistics.OwnedTargets, Is.Zero);
+                Assert.That(pool.Statistics.LeasedTargets, Is.Zero);
+                Assert.That(
+                    () => lease.TransferToAcceptedCache(),
+                    Throws.InvalidOperationException.With.Message.Contains("already been discharged"));
+            });
+        }
+
+        pool.Dispose();
+        Assert.That(target.IsDisposed, Is.False);
+        target.Dispose();
+    }
+
+    [Test]
+    public void PoolDisposal_ContinuesAfterEveryTargetFailure()
+    {
+        var factory = new TrackingTargetFactory(
+            (size, index) => new TrackingRenderTarget(
+                size.Width,
+                size.Height,
+                disposeFailure: new InvalidOperationException($"dispose-{index}")));
+        var pool = new RenderTargetPool(factory);
+        using (RenderTargetLeaseSession request = pool.BeginSession(RenderIntent.Delivery))
+        {
+            request.Acquire(new PixelSize(2, 2)).Dispose();
+            request.Acquire(new PixelSize(3, 3)).Dispose();
+        }
+
+        AggregateException? failure = Assert.Throws<AggregateException>(() => pool.Dispose());
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                failure!.InnerExceptions.Select(static exception => exception.Message),
+                Is.EquivalentTo(new[] { "dispose-0", "dispose-1" }));
+            Assert.That(factory.Created.Cast<TrackingRenderTarget>().Select(static target => target.DisposeCalls),
+                Is.All.EqualTo(1));
+        });
+
+        Assert.DoesNotThrow(() => pool.Dispose());
+    }
+
+    [Test]
+    public void TargetlessDefaultAllocation_EvictsRetainedTargets_WhenTheSharedContextIsReplaced()
+    {
+        // GraphicsContextFactory.Shutdown is public, so the context a target-less request allocated on can be
+        // replaced while this pool still retains that context's surfaces.
+        IGraphicsContext first = Mock.Of<IGraphicsContext>();
+        IGraphicsContext replacement = Mock.Of<IGraphicsContext>();
+        using var pool = new RenderTargetPool(factory: null);
+        RenderTarget retained;
+
+        using (RenderTargetLeaseSession request = pool.BeginImplicitSession(RenderIntent.Delivery, first))
+        {
+            using RenderTargetLease lease = request.Acquire(new PixelSize(4, 4));
+            retained = lease.Target;
+        }
+
+        Assert.That(
+            pool.Statistics.AvailableTargets,
+            Is.EqualTo(1),
+            "the fixture must retain a slot, or the eviction it asserts is unobservable");
+
+        using RenderTargetLeaseSession replaced = pool.BeginImplicitSession(RenderIntent.Delivery, replacement);
+        using RenderTargetLease reallocated = replaced.Acquire(new PixelSize(4, 4));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(reallocated.Target, Is.Not.SameAs(retained));
+            Assert.That(retained.IsDisposed, Is.True);
+            Assert.That(pool.Statistics.Evictions, Is.EqualTo(1));
+            Assert.That(pool.Statistics.Creates, Is.EqualTo(2));
+        });
+    }
+
+    [Test]
+    public void TargetlessDefaultAllocation_ReusesRetainedTargets_WhileTheSharedContextIsUnchanged()
+    {
+        IGraphicsContext shared = Mock.Of<IGraphicsContext>();
+        using var pool = new RenderTargetPool(factory: null);
+        RenderTarget retained;
+
+        using (RenderTargetLeaseSession request = pool.BeginImplicitSession(RenderIntent.Delivery, shared))
+        {
+            using RenderTargetLease lease = request.Acquire(new PixelSize(4, 4));
+            retained = lease.Target;
+        }
+
+        using RenderTargetLeaseSession second = pool.BeginImplicitSession(RenderIntent.Delivery, shared);
+        using RenderTargetLease reused = second.Acquire(new PixelSize(4, 4));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(reused.Target, Is.SameAs(retained));
+            Assert.That(pool.Statistics.Evictions, Is.Zero);
+            Assert.That(pool.Statistics.Creates, Is.EqualTo(1));
+        });
+    }
+
+    private sealed class TrackingTargetFactory(
+        Func<PixelSize, int, RenderTarget>? create = null) : IRenderTargetFactory
+    {
+        public List<RenderTarget> Created { get; } = [];
+
+        public List<RenderTargetAllocationDescriptor> Allocations { get; } = [];
+
+        public RenderTarget? Create(RenderTargetAllocationDescriptor allocation)
+        {
+            PixelSize deviceSize = allocation.DeviceSize;
+            Allocations.Add(allocation);
+            RenderTarget target = create?.Invoke(deviceSize, Created.Count)
+                ?? new TrackingRenderTarget(deviceSize.Width, deviceSize.Height);
+            Created.Add(target);
+            return target;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Session, WeakReference Lease, WeakReference Destination)
+        CreateReleasedWeakReferences(RenderTargetPool pool)
+    {
+        var destination = new TrackingRenderTarget(8, 8);
+        RenderTargetLeaseSession session = pool.BeginSession(RenderIntent.Preview, destination);
+        RenderTargetLease lease = session.Acquire(new PixelSize(4, 4));
+        lease.Dispose();
+        session.Dispose();
+        return (new WeakReference(session), new WeakReference(lease), new WeakReference(destination));
+    }
+
+    private sealed class SizeRejectingTargetFactory(int rejectedWidth) : IRenderTargetFactory
+    {
+        public RenderTarget? Create(RenderTargetAllocationDescriptor allocation)
+            => allocation.DeviceSize.Width == rejectedWidth
+                ? null
+                : new TrackingRenderTarget(allocation.DeviceSize.Width, allocation.DeviceSize.Height);
+    }
+
+    private sealed class BudgetedTargetFactory(long budgetBytes) : IRenderTargetFactory
+    {
+        private readonly List<TrackingRenderTarget> _live = [];
+
+        public int DeclinedRequests { get; private set; }
+
+        public RenderTarget? Create(RenderTargetAllocationDescriptor allocation)
+        {
+            PixelSize deviceSize = allocation.DeviceSize;
+            _live.RemoveAll(static target => target.IsDisposed);
+            long requested = (long)deviceSize.Width * deviceSize.Height * 8;
+            long live = _live.Sum(static target => (long)target.Width * target.Height * 8);
+            if (live + requested > budgetBytes)
+            {
+                DeclinedRequests++;
+                return null;
+            }
+
+            var created = new TrackingRenderTarget(deviceSize.Width, deviceSize.Height);
+            _live.Add(created);
+            return created;
+        }
+    }
+
+    private sealed class DescriptorTargetFactory : IRenderTargetFactory
+    {
+        public GRRecordingContext? ExpectedContext { get; set; }
+
+        public List<AllocationObservation> Observations { get; } = [];
+
+        public RenderTarget? Create(RenderTargetAllocationDescriptor allocation)
+        {
+            Observations.Add(new AllocationObservation(
+                allocation.GraphicsContext is not null,
+                allocation.GraphicsContextHandle,
+                allocation.GraphicsBackend,
+                ReferenceEquals(allocation.GraphicsContext, ExpectedContext)));
+            PixelSize size = allocation.DeviceSize;
+            if (allocation.GraphicsContext is null)
+                return RenderTarget.Create(size.Width, size.Height);
+
+            SKSurface? surface = SKSurface.Create(
+                allocation.GraphicsContext,
+                false,
+                new SKImageInfo(
+                    size.Width,
+                    size.Height,
+                    SKColorType.RgbaF16,
+                    SKAlphaType.Premul,
+                    SKColorSpace.CreateSrgbLinear()));
+            return surface is null ? null : new TrackingRenderTarget(surface, size.Width, size.Height);
+        }
+    }
+
+    private readonly record struct AllocationObservation(
+        bool HasGraphicsContext,
+        nint? GraphicsContextHandle,
+        GRBackend? GraphicsBackend,
+        bool ContextMatchedExpectation);
+
+    private sealed class TrackingRenderTarget : RenderTarget
+    {
+        private readonly Exception? _disposeFailure;
+
+        public TrackingRenderTarget(SKSurface surface, int width, int height)
+            : base(surface, width, height)
+        {
+        }
+
+        public TrackingRenderTarget(
+            int width,
+            int height,
+            SKColorType colorType = SKColorType.RgbaF16,
+            Exception? disposeFailure = null)
+            : base(
+                SKSurface.Create(new SKImageInfo(
+                    width,
+                    height,
+                    colorType,
+                    SKAlphaType.Premul,
+                    SKColorSpace.CreateSrgbLinear())),
+                width,
+                height)
+        {
+            _disposeFailure = disposeFailure;
+        }
+
+        public int DisposeCalls { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            bool fail = disposing && !IsDisposed && _disposeFailure is not null;
+            if (disposing && !IsDisposed)
+                DisposeCalls++;
+            base.Dispose(disposing);
+            if (fail)
+                throw _disposeFailure!;
+        }
+    }
+
+    private static unsafe void AssertTargetIsTransparent(RenderTarget target)
+    {
+        using Bitmap snapshot = target.Snapshot();
+        for (int y = 0; y < snapshot.Height; y++)
+        {
+            var row = new ReadOnlySpan<Half>(
+                (byte*)snapshot.Data + (long)y * snapshot.RowBytes,
+                snapshot.Width * 4);
+            Assert.That(row.ToArray(), Is.All.EqualTo((Half)0));
+        }
+    }
+}

@@ -431,3 +431,436 @@ public sealed class CrossNodeShaderFusionTests
             using RenderNodeRasterization missRaster = cached.Rasterize();
             RenderExecutionStatistics missStatistics = cached.LastExecutionStatistics;
             using RenderNodeRasterization hitRaster = cached.Rasterize();
+
+            Assert.That(directRaster.Bitmap, Is.Not.Null);
+            Assert.That(missRaster.Bitmap, Is.Not.Null);
+            Assert.That(hitRaster.Bitmap, Is.Not.Null);
+            RgbaMaximumError missParity = ImageMetrics.MaximumAbsoluteErrorPerChannel(
+                directRaster.Bitmap!,
+                missRaster.Bitmap!);
+            RgbaMaximumError hitParity = ImageMetrics.MaximumAbsoluteErrorPerChannel(
+                directRaster.Bitmap!,
+                hitRaster.Bitmap!);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(directNode.OutputScale.IsUnbounded, Is.True);
+                Assert.That(direct.LastExecutionStatistics.ShaderRunExecutions, Is.EqualTo(1));
+                Assert.That(direct.LastExecutionStatistics.IntermediateTargetAcquisitions, Is.EqualTo(1),
+                    "Only the vector coverage input should materialize; the terminal Shader writes the root target.");
+                Assert.That(cachedNode.Cache.IsCached, Is.True);
+                Assert.That(missStatistics.IntermediateTargetAcquisitions, Is.GreaterThan(1),
+                    "A selected cache capture must force a materialized terminal Shader value.");
+                Assert.That(missParity.Maximum, Is.LessThanOrEqualTo(0.02));
+                Assert.That(hitParity.Maximum, Is.LessThanOrEqualTo(0.02));
+            });
+        });
+    }
+
+    [Test]
+    public void PublishedShaderFanOut_DisablesTerminalDirectDraw()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            using var node = new VectorTerminalShaderNode(publishTwice: true);
+            using var renderer = CreateRenderer(node, FusionMode.Enabled);
+
+            using RenderNodeRasterization result = renderer.Rasterize();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(result.Bitmap, Is.Not.Null);
+                Assert.That(node.OutputScale.IsUnbounded, Is.True);
+                Assert.That(renderer.LastExecutionStatistics.ShaderRunExecutions, Is.EqualTo(1));
+                Assert.That(renderer.LastExecutionStatistics.IntermediateTargetAcquisitions, Is.EqualTo(2),
+                    "Fan-out must materialize both the vector input and terminal Shader output exactly once.");
+            });
+        });
+    }
+
+    [Test]
+    public void TerminalDirectDraw_PreservesActiveDestinationState_WithCacheMissAsReference()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            using RenderTarget source = CreateSourceTarget();
+            using var directNode = new PrimaryChainNode(source, s_bounds);
+            using var cachedNode = new PrimaryChainNode(source, s_bounds);
+            cachedNode.Cache.RecordStableRequests();
+            using var direct = CreateRenderer(directNode, FusionMode.Enabled);
+            using var cached = CreateRenderer(cachedNode, FusionMode.Enabled, useRenderCache: true);
+
+            using Bitmap directBitmap = RenderWithDestinationTranslation(direct, 2, 1);
+            using Bitmap cachedBitmap = RenderWithDestinationTranslation(cached, 2, 1);
+            using Bitmap background = CreateActiveDestinationBackground();
+            RgbaMaximumError parity = ImageMetrics.MaximumAbsoluteErrorPerChannel(
+                directBitmap,
+                cachedBitmap);
+            RgbaMaximumError directChange = ImageMetrics.MaximumAbsoluteErrorPerChannel(
+                directBitmap,
+                background);
+            RgbaMaximumError cachedChange = ImageMetrics.MaximumAbsoluteErrorPerChannel(
+                cachedBitmap,
+                background);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(direct.LastExecutionStatistics.IntermediateTargetAcquisitions, Is.Zero);
+                Assert.That(cached.LastExecutionStatistics.IntermediateTargetAcquisitions, Is.GreaterThan(0));
+                Assert.That(cachedNode.Cache.IsCached, Is.True);
+                Assert.That(directChange.Maximum, Is.GreaterThan(0.02),
+                    "The terminal direct draw must modify the cleared destination.");
+                Assert.That(cachedChange.Maximum, Is.GreaterThan(0.02),
+                    "The cache-materialized terminal draw must modify the cleared destination.");
+                Assert.That(parity.Maximum, Is.LessThanOrEqualTo(0.02));
+            });
+        });
+    }
+
+    [Test]
+    public void TerminalDirectDraw_FractionalDestinationFallsBackToMaterializedComposite()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            using RenderTarget source = CreateSourceTarget();
+            using var directNode = new PrimaryChainNode(source, s_bounds);
+            using var cachedNode = new PrimaryChainNode(source, s_bounds);
+            cachedNode.Cache.RecordStableRequests();
+            using var direct = CreateRenderer(directNode, FusionMode.Enabled);
+            using var cached = CreateRenderer(cachedNode, FusionMode.Enabled, useRenderCache: true);
+
+            using Bitmap directBitmap = RenderWithDestinationTranslation(direct, 2.25f, 1.5f);
+            using Bitmap cachedBitmap = RenderWithDestinationTranslation(cached, 2.25f, 1.5f);
+            RgbaMaximumError parity = ImageMetrics.MaximumAbsoluteErrorPerChannel(
+                directBitmap,
+                cachedBitmap);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(direct.LastExecutionStatistics.IntermediateTargetAcquisitions, Is.GreaterThan(0),
+                    "A fractional device origin must disable the terminal direct draw.");
+                Assert.That(cached.LastExecutionStatistics.IntermediateTargetAcquisitions, Is.GreaterThan(0));
+                Assert.That(parity.Maximum, Is.LessThanOrEqualTo(0.02));
+            });
+        });
+    }
+
+    private static RenderNodeRenderer CreateRenderer(
+        RenderNode node,
+        FusionMode fusionMode,
+        bool useRenderCache = false)
+        => new(node, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = s_bounds,
+            OutputScale = 1,
+            MaxWorkingScale = 1,
+            CacheOptions = new Beutl.Graphics.Rendering.Cache.RenderCacheOptions(useRenderCache, Beutl.Graphics.Rendering.Cache.RenderCacheRules.Default),
+            FusionMode = fusionMode,
+            Purpose = RenderRequestPurpose.Frame,
+        }, targetFactory: null, programCaches: RenderProgramCaches.Create());
+
+    private static RenderNodeRenderer CreateCpuRenderer(
+        RenderNode node,
+        FusionMode fusionMode,
+        IRenderTargetFactory targetFactory)
+        => new(node, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = s_bounds,
+            OutputScale = 1,
+            MaxWorkingScale = 1,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+            FusionMode = fusionMode,
+            Purpose = RenderRequestPurpose.Frame,
+        }, targetFactory, RenderProgramCaches.Create());
+
+    private static Bitmap CreateActiveDestinationBackground()
+    {
+        using RenderTarget target = RenderTarget.Create(32, 24)
+            ?? throw new InvalidOperationException("Could not allocate the active-state background control.");
+        target.Value.Canvas.Clear(new SKColor(26, 48, 72, 255));
+        return target.Snapshot();
+    }
+
+    private static Bitmap RenderWithDestinationTranslation(
+        RenderNodeRenderer renderer,
+        float x,
+        float y)
+    {
+        using RenderTarget target = RenderTarget.Create(32, 24)
+            ?? throw new InvalidOperationException("Could not allocate the active-state destination.");
+        using var canvas = new ImmediateCanvas(target, RenderIntent.Preview, logicalSize: new Size(32, 24));
+        canvas.Clear(new Color(255, 26, 48, 72));
+        using (canvas.PushTransform(Matrix.CreateTranslation(x, y)))
+        using (canvas.PushClip(new Rect(4, 5, 10, 7)))
+        using (canvas.PushOpacity(0.625f))
+        using (canvas.PushBlendMode(BlendMode.Screen))
+        {
+            renderer.Render(canvas);
+        }
+
+        return target.Snapshot();
+    }
+
+    private static RenderTarget CreateSourceTarget()
+    {
+        RenderTarget target = RenderTarget.Create((int)s_bounds.Width, (int)s_bounds.Height)
+            ?? throw new InvalidOperationException("Could not allocate the deterministic fusion source.");
+        using var paint = new SKPaint
+        {
+            Color = new SKColor(48, 112, 216, 176),
+            IsAntialias = false,
+        };
+        target.Value.Canvas.Clear(new SKColor(12, 24, 40, 96));
+        target.Value.Canvas.DrawRect(SKRect.Create(2, 1, 8, 6), paint);
+        return target;
+    }
+
+    private static RenderTarget CreateContextTarget(
+        IGraphicsContext context,
+        int width,
+        int height)
+    {
+        ITexture2D texture = context.CreateTexture2D(
+            width,
+            height,
+            TextureFormat.RGBA16Float);
+        try
+        {
+            return new TextureRenderTarget(texture);
+        }
+        catch
+        {
+            texture.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class PrimaryChainNode : RenderNode
+    {
+        private static readonly ShaderDescription s_gamma = ShaderDescription.CurrentPixel(
+            "half4 apply(half4 color) { return half4(sqrt(max(color.rgb, half3(0))), color.a); }");
+
+        private static readonly ShaderDescription s_invert = ShaderDescription.CurrentPixel(
+            "half4 apply(half4 color) { return half4(color.a - color.rgb, color.a); }");
+
+        private readonly MaterializedSourceNode _source;
+        private readonly ShaderStageNode _gamma = new(s_gamma);
+        private readonly OpacityRenderNode _opacity;
+        private readonly ShaderStageNode _invert = new(s_invert);
+
+        public PrimaryChainNode(RenderTarget source, Rect bounds, float opacity = 0.625f)
+        {
+            _source = new MaterializedSourceNode(source, bounds);
+            _opacity = new OpacityRenderNode(opacity);
+        }
+
+        public int[] ProcessCounts =>
+        [
+            _source.ProcessCalls,
+            _gamma.ProcessCalls,
+            _invert.ProcessCalls,
+        ];
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle current = context.RecordNode(_source, []).Single();
+            current = context.RecordNode(_gamma, [current]).Single();
+            current = context.RecordNode(_opacity, [current]).Single();
+            current = context.RecordNode(_invert, [current]).Single();
+            context.Publish(current);
+        }
+
+        protected override void OnDispose(bool disposing)
+        {
+            _invert.Dispose();
+            _opacity.Dispose();
+            _gamma.Dispose();
+            _source.Dispose();
+            base.OnDispose(disposing);
+        }
+    }
+
+    private sealed class MaterializedSourceNode(RenderTarget source, Rect bounds) : RenderNode
+    {
+        public int ProcessCalls { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            ProcessCalls++;
+            context.Publish(FusionBoundaryExecutionTestSupport.BorrowMaterializedInput(context, source, bounds));
+        }
+    }
+
+    private sealed class ShaderStageNode(ShaderDescription description) : RenderNode
+    {
+        public int ProcessCalls { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            ProcessCalls++;
+            Assert.That(context.Inputs, Has.Exactly(1).Items);
+            context.Publish(context.Shader(context.Inputs[0], description));
+        }
+    }
+
+    private sealed class LongShaderChainNode : RenderNode
+    {
+        private static readonly ShaderDescription s_shader = ShaderDescription.CurrentPixel(
+            "uniform float gain; half4 apply(half4 color) { return color * gain; }",
+            static bindings => bindings.Uniform("gain", 1f));
+
+        private readonly RectangleRenderNode _source = new(
+            new Rect(3, 5, 12, 8),
+            Brushes.Resource.White,
+            pen: null);
+        private readonly ShaderStageNode[] _stages;
+
+        public LongShaderChainNode(int stageCount, bool bindLastStage = false)
+        {
+            _stages = Enumerable.Range(0, stageCount)
+                .Select(index => new ShaderStageNode(
+                    bindLastStage && index == stageCount - 1
+                        ? CreateCallbackShader()
+                        : s_shader))
+                .ToArray();
+        }
+
+        public int BindingCalls { get; private set; }
+
+        private ShaderDescription CreateCallbackShader()
+            => ShaderDescription.CurrentPixel(
+                "uniform float gain; half4 apply(half4 color) { return color * gain; }",
+                bindings => bindings.Uniform(
+                    "gain",
+                    1f,
+                    (writer, value, _) =>
+                    {
+                        BindingCalls++;
+                        writer.Set(value);
+                    }));
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle current = context.RecordNode(_source, []).Single();
+            foreach (ShaderStageNode stage in _stages)
+                current = context.RecordNode(stage, [current]).Single();
+            context.Publish(current);
+        }
+
+        protected override void OnDispose(bool disposing)
+        {
+            foreach (ShaderStageNode stage in _stages)
+                stage.Dispose();
+            _source.Dispose();
+            base.OnDispose(disposing);
+        }
+    }
+
+    private sealed class TextureRenderTarget : RenderTarget
+    {
+        private ITexture2D? _texture;
+
+        public TextureRenderTarget(ITexture2D texture)
+            : base(texture.CreateSkiaSurface(), texture.Width, texture.Height)
+        {
+            _texture = texture;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            try
+            {
+                base.Dispose(disposing);
+            }
+            finally
+            {
+                if (disposing)
+                    Interlocked.Exchange(ref _texture, null)?.Dispose();
+            }
+        }
+    }
+
+    private sealed class VectorTerminalShaderNode(bool publishTwice) : RenderNode
+    {
+        private static readonly ShaderDescription s_shader = ShaderDescription.CurrentPixel(
+            "half4 apply(half4 color) { return half4(color.bgr, color.a); }");
+
+        private readonly EllipseRenderNode _source = new(
+            new Rect(4.25f, 6.5f, 9.5f, 5.75f),
+            Brushes.Resource.White,
+            pen: null);
+        private readonly ShaderStageNode _shader = new(s_shader);
+
+        public EffectiveScale OutputScale { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle current = context.RecordNode(_source, []).Single();
+            current = context.RecordNode(_shader, [current]).Single();
+            if (!current.TryGetMetadata(out RenderFragmentMetadata metadata))
+                throw new InvalidOperationException("The finite shader output must expose concrete metadata.");
+            OutputScale = metadata.EffectiveScale;
+            context.Publish(current);
+            if (publishTwice)
+                context.Publish(current);
+        }
+
+        protected override void OnDispose(bool disposing)
+        {
+            _shader.Dispose();
+            _source.Dispose();
+            base.OnDispose(disposing);
+        }
+    }
+
+    private static CompiledRenderRequest CompilePrimaryChain(
+        FusionMode fusionMode,
+        bool publishFirstShader = false)
+        => CompileGraph(
+            new RenderRequestOptions(
+                RenderIntent.Preview,
+                RenderRequestPurpose.Frame,
+                fusionMode: fusionMode),
+            requestId =>
+            {
+                RenderFragmentReference source = Fragment(
+                    RenderFragmentKind.MaterializedInput,
+                    s_bounds,
+                    EffectiveScale.At(1),
+                    payload: null);
+                ShaderDescription gamma = ShaderDescription.CurrentPixel(
+                    "half4 apply(half4 color) { return half4(sqrt(color.rgb), color.a); }");
+                RenderFragmentReference firstShader = Fragment(
+                    RenderFragmentKind.Shader,
+                    s_bounds,
+                    EffectiveScale.At(1),
+                    new ShaderRenderFragmentPayload(gamma),
+                    source);
+                RenderFragmentReference opacity = Fragment(
+                    RenderFragmentKind.Opacity,
+                    s_bounds,
+                    EffectiveScale.At(1),
+                    new OpacityRenderFragmentPayload(
+                        0.625f,
+                        OpacityRenderNode.CreateFusionDescription(0.625f)),
+                    firstShader);
+                ShaderDescription invert = ShaderDescription.CurrentPixel(
+                    "half4 apply(half4 color) { return half4(color.a - color.rgb, color.a); }");
+                RenderFragmentReference secondShader = Fragment(
+                    RenderFragmentKind.Shader,
+                    s_bounds,
+                    EffectiveScale.At(1),
+                    new ShaderRenderFragmentPayload(invert),
+                    opacity);
+
+                return BuildGraph(
+                    requestId,
+                    [source, firstShader, opacity, secondShader],
+                    publishFirstShader ? [firstShader, secondShader] : [secondShader]);
+            });
+}

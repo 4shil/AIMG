@@ -390,3 +390,396 @@ public sealed class LosslessCompositeCoverageTests
 
     [Test]
     public void ScaledComposite_StaysInsideTheSourceRange()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            using RenderTarget source = RenderTarget.Create(16, 16)
+                                        ?? throw new InvalidOperationException("RenderTarget.Create returned null.");
+            using (var sourceCanvas = new ImmediateCanvas(source, RenderIntent.Preview, 1f, logicalSize: new Size(16, 16)))
+            {
+                sourceCanvas.Clear();
+                using var dark = new SKPaint { IsAntialias = false, Color = new SKColor(64, 64, 64) };
+                using var bright = new SKPaint { IsAntialias = false, Color = new SKColor(192, 192, 192) };
+                sourceCanvas.Canvas.DrawRect(SKRect.Create(0, 0, 16, 8), dark);
+                sourceCanvas.Canvas.DrawRect(SKRect.Create(0, 8, 16, 8), bright);
+            }
+
+            using RenderTarget destination = RenderTarget.Create(64, 64)
+                                             ?? throw new InvalidOperationException(
+                                                 "RenderTarget.Create returned null.");
+            using (var canvas = new ImmediateCanvas(destination, RenderIntent.Preview, 1f, logicalSize: new Size(64, 64)))
+            {
+                canvas.Clear();
+                canvas.DrawRenderTargetScaled(source, new Rect(4, 4, 40, 40));
+            }
+
+            using Bitmap result = destination.Snapshot();
+            double darkPlateau = ReadRed(result, 22, 10);
+            double brightPlateau = ReadRed(result, 22, 38);
+            double minimum = double.PositiveInfinity;
+            double maximum = double.NegativeInfinity;
+            for (int y = 6; y < 42; y++)
+            {
+                for (int x = 6; x < 42; x++)
+                {
+                    double value = ReadRed(result, x, y);
+                    minimum = Math.Min(minimum, value);
+                    maximum = Math.Max(maximum, value);
+                }
+            }
+
+            // One RgbaF16 step near the bright plateau is ~4.9e-4, so only a real kernel lobe clears this.
+            const double halfFloatTolerance = 1e-3;
+            TestContext.WriteLine(
+                $"plateaus [{darkPlateau:F6}, {brightPlateau:F6}], resampled [{minimum:F6}, {maximum:F6}]");
+            Assert.Multiple(() =>
+            {
+                Assert.That(darkPlateau, Is.GreaterThan(0),
+                    "The scaled composite must retain the nonzero dark source plateau.");
+                Assert.That(brightPlateau, Is.GreaterThan(darkPlateau + halfFloatTolerance),
+                    "The scaled composite must retain two distinct source plateaus.");
+                Assert.That(maximum, Is.LessThanOrEqualTo(brightPlateau + halfFloatTolerance),
+                    "The resample kernel overshot the brightest sample it interpolated.");
+                Assert.That(minimum, Is.GreaterThanOrEqualTo(darkPlateau - halfFloatTolerance),
+                    "The resample kernel undershot the darkest sample it interpolated.");
+            });
+        });
+    }
+
+    private static double ReadRed(Bitmap bitmap, int x, int y)
+        => (double)BitConverter.UInt16BitsToHalf(bitmap.GetPixelSpan<ushort>()[((y * bitmap.Width) + x) * 4]);
+
+    /// <summary>
+    /// Byte identity, except one half-float step at partially covered pixels on devices that truncate half
+    /// writes (AMD Radeon on Windows); the step comes from rasterizing the same edge at another absolute position.
+    /// </summary>
+    private static void AssertIdenticalUpToHalfWriteTruncation(Bitmap expected, Bitmap actual, string scenario)
+    {
+        int edgeSteps = DeviceTruncatesHalfWrites() ? 1 : 0;
+        int differing = 0;
+        int exceeding = 0;
+        int largestSteps = 0;
+        ReadOnlySpan<ushort> a = expected.GetPixelSpan<ushort>();
+        ReadOnlySpan<ushort> b = actual.GetPixelSpan<ushort>();
+        for (int pixel = 0; pixel < a.Length; pixel += 4)
+        {
+            float expectedAlpha = (float)BitConverter.UInt16BitsToHalf(a[pixel + 3]);
+            int allowedSteps = expectedAlpha is > 0 and < 1 ? edgeSteps : 0;
+            for (int index = pixel; index < pixel + 4; index++)
+            {
+                int steps = ImageMetrics.StorageCodeDistance(a[index], b[index]);
+                if (steps == 0)
+                    continue;
+                differing++;
+                if (steps > allowedSteps)
+                    exceeding++;
+                largestSteps = Math.Max(largestSteps, steps);
+            }
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(actual.Width, Is.EqualTo(expected.Width));
+            Assert.That(actual.Height, Is.EqualTo(expected.Height));
+            Assert.That(exceeding, Is.Zero,
+                $"{scenario}: {differing} channels differ, by up to {largestSteps} half-float steps; {exceeding} "
+                + $"exceed the allowance ({edgeSteps} at anti-aliased edges on this device, none elsewhere).");
+        });
+    }
+
+    /// <summary>
+    /// Writes the float just below 0.625, which half represents exactly, and reads back which half it became.
+    /// </summary>
+    private static bool DeviceTruncatesHalfWrites()
+    {
+        const string source = "uniform float value; half4 main(float2 p) { return float4(value, value, value, 1.0); }";
+        using SKRuntimeEffect effect = SKRuntimeEffect.CreateShader(source, out string? error)
+                                       ?? throw new InvalidOperationException(error);
+        using var uniforms = new SKRuntimeEffectUniforms(effect) { ["value"] = MathF.BitDecrement(0.625f) };
+        using SKShader shader = effect.ToShader(uniforms);
+        using RenderTarget target = RenderTarget.Create(1, 1)
+                                    ?? throw new InvalidOperationException("RenderTarget.Create returned null.");
+        using var paint = new SKPaint { Shader = shader, BlendMode = SKBlendMode.Src };
+        target.Value.Canvas.DrawRect(SKRect.Create(1, 1), paint);
+        using Bitmap result = target.Snapshot();
+        return result.GetPixelSpan<ushort>()[0] != BitConverter.HalfToUInt16Bits((Half)0.625f);
+    }
+
+    private static Drawable.Resource CreateEllipse(FilterEffect? effect)
+    {
+        var shape = new EllipseShape();
+        shape.Width.Value = 120;
+        shape.Height.Value = 80;
+        return Configure(shape, effect);
+    }
+
+    private static Drawable.Resource CreateRectangle(FilterEffect? effect)
+        => CreateRectangle(120, 80, effect);
+
+    private static Drawable.Resource CreateRectangle(
+        float width,
+        float height,
+        FilterEffect? effect,
+        AlignmentX alignmentX = AlignmentX.Center,
+        AlignmentY alignmentY = AlignmentY.Center)
+    {
+        var shape = new RectShape();
+        shape.Width.Value = width;
+        shape.Height.Value = height;
+        shape.AlignmentX.Value = alignmentX;
+        shape.AlignmentY.Value = alignmentY;
+        return Configure(shape, effect);
+    }
+
+    private static Drawable.Resource CreateDevicePixelStripes(
+        PixelSize frame,
+        float density,
+        bool alongY,
+        FilterEffect? effect)
+    {
+        // A period of two device pixels puts every pixel centre a quarter period inside a stop.
+        float period = 2 / density;
+        var stripes = new LinearGradientBrush();
+        stripes.StartPoint.Value = new RelativePoint(0, 0, RelativeUnit.Absolute);
+        stripes.EndPoint.Value = alongY
+            ? new RelativePoint(0, period, RelativeUnit.Absolute)
+            : new RelativePoint(period, 0, RelativeUnit.Absolute);
+        stripes.SpreadMethod.Value = GradientSpreadMethod.Repeat;
+        stripes.GradientStops.Add(new GradientStop(Colors.White, 0));
+        stripes.GradientStops.Add(new GradientStop(Colors.White, 0.5f));
+        stripes.GradientStops.Add(new GradientStop(Colors.Black, 0.5f));
+        stripes.GradientStops.Add(new GradientStop(Colors.Black, 1));
+        var shape = new RectShape();
+        shape.Width.Value = frame.Width;
+        shape.Height.Value = frame.Height;
+        shape.AlignmentX.Value = AlignmentX.Left;
+        shape.AlignmentY.Value = AlignmentY.Top;
+        shape.Fill.Value = stripes;
+        if (effect is not null)
+            shape.FilterEffect.Value = effect;
+        return shape.ToResource(new CompositionContext(MediaTime.Zero) { Fonts = TestFonts.Manager });
+    }
+
+    private static int CountDarkPixels(Bitmap bitmap)
+    {
+        ReadOnlySpan<ushort> pixels = bitmap.GetPixelSpan<ushort>();
+        int dark = 0;
+        for (int index = 0; index < pixels.Length; index += 4)
+        {
+            if ((float)BitConverter.UInt16BitsToHalf(pixels[index]) < 0.5f)
+                dark++;
+        }
+
+        return dark;
+    }
+
+    private static Drawable.Resource CreateText(FilterEffect? effect)
+    {
+        Typeface typeface = TypefaceProvider.Typeface();
+        var text = new TextBlock();
+        text.AlignmentX.Value = AlignmentX.Center;
+        text.AlignmentY.Value = AlignmentY.Center;
+        text.FontFamily.Value = typeface.FontFamily;
+        text.FontStyle.Value = typeface.Style;
+        text.FontWeight.Value = typeface.Weight;
+        text.Size.Value = 160;
+        text.Fill.Value = Brushes.White;
+        text.Text.Value = "Phase";
+        if (effect is not null)
+            text.FilterEffect.Value = effect;
+        return text.ToResource(new CompositionContext(MediaTime.Zero) { Fonts = TestFonts.Manager });
+    }
+
+    private static Drawable.Resource Configure(Shape shape, FilterEffect? effect)
+    {
+        shape.AlignmentX.Value = AlignmentX.Center;
+        shape.AlignmentY.Value = AlignmentY.Center;
+        shape.Fill.Value = Brushes.White;
+        if (effect is not null)
+            shape.FilterEffect.Value = effect;
+        return shape.ToResource(new CompositionContext(MediaTime.Zero) { Fonts = TestFonts.Manager });
+    }
+
+    private static FilterEffect.Resource CreateIdentityEffectResource(bool typedShader)
+    {
+        FilterEffect effect;
+        if (typedShader)
+        {
+            effect = new IdentityTypedShaderEffect();
+        }
+        else
+        {
+            var brightness = new Brightness();
+            brightness.Amount.Value = 100;
+            effect = brightness;
+        }
+
+        return effect.ToResource(new CompositionContext(MediaTime.Zero) { Fonts = TestFonts.Manager });
+    }
+
+    private static TransformRenderNode CreateCachedEffectTree(
+        FilterEffect.Resource effect,
+        float translation,
+        bool enableCaches = true)
+    {
+        var source = new RectangleRenderNode(
+            new Rect(20, 20, 101, 81),
+            Brushes.Resource.White,
+            pen: null);
+        var filter = new FilterEffectRenderNode(effect);
+        filter.AddChild(source);
+        var transform = new TransformRenderNode(
+            Matrix.CreateTranslation(translation, translation),
+            TransformOperator.Prepend);
+        transform.AddChild(filter);
+        if (enableCaches)
+        {
+            source.Cache.RecordStableRequests();
+            filter.Cache.RecordStableRequests();
+            transform.Cache.RecordStableRequests();
+        }
+
+        return transform;
+    }
+
+    private static RenderNodeRenderer CreateNodeRenderer(
+        RenderNode root,
+        bool useRenderCache,
+        FusionMode fusionMode = FusionMode.Enabled,
+        float maxWorkingScale = 1)
+        => new(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Delivery,
+            TargetDomain = new Rect(0, 0, 180, 140),
+            OutputScale = 1,
+            MaxWorkingScale = maxWorkingScale,
+            CacheOptions = new Beutl.Graphics.Rendering.Cache.RenderCacheOptions(useRenderCache, Beutl.Graphics.Rendering.Cache.RenderCacheRules.Default),
+            FusionMode = fusionMode,
+            Purpose = RenderRequestPurpose.Frame,
+        });
+
+    private static Bitmap RenderNodeRendererToBitmap(
+        RenderNodeRenderer renderer,
+        float destinationTranslation = 0)
+    {
+        using RenderTarget target = RenderTarget.Create(180, 140)
+            ?? throw new InvalidOperationException("RenderTarget.Create returned null.");
+        using var canvas = new ImmediateCanvas(target, RenderIntent.Preview, logicalSize: new Size(180, 140));
+        canvas.Clear();
+        using (canvas.PushTransform(
+                   Matrix.CreateTranslation(destinationTranslation, destinationTranslation)))
+        {
+            renderer.Render(canvas);
+        }
+
+        return target.Snapshot();
+    }
+
+    private static TransformRenderNode WrapInFractionalTranslation(RenderNode child)
+    {
+        var transform = new TransformRenderNode(
+            Matrix.CreateTranslation(0.75f, 0.75f),
+            TransformOperator.Prepend);
+        transform.AddChild(child);
+        return transform;
+    }
+
+    private readonly record struct ShaderFootprintObservation(
+        PixelRect DeviceBounds,
+        PixelSize DeviceSize,
+        Point LogicalOrigin,
+        Vector DeviceGridOffset,
+        float WorkingScale);
+
+    private sealed class FootprintObservingShaderChainNode : ContainerRenderNode
+    {
+        public FootprintObservingShaderChainNode()
+        {
+            AddChild(new RectangleRenderNode(
+                new Rect(20, 20, 101, 81),
+                Brushes.Resource.White,
+                pen: null));
+        }
+
+        public List<ShaderFootprintObservation> Observations { get; } = [];
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle current = context.Inputs.Single();
+            for (int stage = 0; stage < 2; stage++)
+            {
+                int capturedStage = stage;
+                ShaderDescription description = ShaderDescription.CurrentPixel(
+                    "uniform float gain; half4 apply(half4 color) { return color * gain; }",
+                    bindings => bindings.Uniform(
+                        "gain",
+                        1f,
+                        (writer, value, execution) =>
+                        {
+                            Observations.Add(new ShaderFootprintObservation(
+                                execution.OutputPlacement.DeviceBounds,
+                                execution.OutputPlacement.DeviceSize,
+                                execution.OutputPlacement.LogicalOrigin,
+                                execution.OutputPlacement.DeviceGridOffset,
+                                execution.OutputPlacement.Scale.Value));
+                            writer.Set(value);
+                        }));
+                current = context.Shader(current, description);
+            }
+
+            context.Publish(current);
+        }
+    }
+
+    private static Bitmap RenderDirect(Drawable.Resource resource, float density)
+    {
+        var shapeResource = (Shape.Resource)resource;
+        Size frameSize = s_frame.ToSize(1);
+        Size shapeSize = resource.Measure(frameSize);
+        Matrix transform = resource.GetTransformMatrix(frameSize, shapeSize);
+        Geometry.Resource geometry = shapeResource.GetGeometry()
+                                     ?? throw new InvalidOperationException("The shape produced no geometry.");
+
+        using RenderTarget target = CreateFrameTarget(density);
+        using var canvas = new ImmediateCanvas(target, RenderIntent.Preview, density, logicalSize: frameSize);
+        canvas.Clear();
+        using (canvas.PushTransform(transform))
+        {
+            canvas.DrawGeometry(geometry, shapeResource.Fill, shapeResource.Pen);
+        }
+
+        return target.Snapshot();
+    }
+
+    private static Bitmap RenderThroughPipeline(Drawable.Resource resource, float density)
+        => RenderThroughPipeline(resource, density, s_frame);
+
+    private static Bitmap RenderThroughPipeline(
+        Drawable.Resource resource,
+        float density,
+        PixelSize frame)
+        => GoldenImageHarness.RenderAtScale(
+            resource,
+            frame,
+            density,
+            clearColor: Colors.Transparent,
+            maxWorkingScale: density,
+            purpose: RenderRequestPurpose.Frame);
+
+    private static RenderTarget CreateFrameTarget(float density)
+        => RenderTarget.Create(
+               (int)MathF.Ceiling(s_frame.Width * density),
+               (int)MathF.Ceiling(s_frame.Height * density))
+           ?? throw new InvalidOperationException("RenderTarget.Create returned null.");
+}
+
+internal sealed partial class IdentityTypedShaderEffect : FilterEffect
+{
+    public new partial class Resource
+    {
+        protected override void ApplyTo(FilterEffectContext context)
+            => context.Shader(ShaderDescription.CurrentPixel(
+                "half4 apply(half4 color) { return color; }"));
+    }
+}

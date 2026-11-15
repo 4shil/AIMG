@@ -399,3 +399,404 @@ public class EffectScaleParityTests
                     ImageMetrics.FirstNonFinite(("effect-free-control", control)),
                     Is.Null,
                     $"{name}: the effect-free non-vacuity control must be finite");
+                if (refNonFinite is not null || scaledNonFinite is not null)
+                {
+                    TestContext.WriteLine(
+                        $"[{name}] non-finite render on attempt {attempt}: ref={refNonFinite ?? "ok"}; scaled={scaledNonFinite ?? "ok"}");
+                    attempts.Add((refNonFinite, scaledNonFinite));
+                    if (attempt < maxAttempts)
+                        continue;
+
+                    return;
+                }
+
+                // Parity is measurable: discard earlier transient non-finite records.
+                attempts.Clear();
+                Assert.That(
+                    ImageMetrics.HasFiniteVisibleContent(r1),
+                    $"{name}: the 1:1 reference must render finite visible content.");
+                double effectDelta = Math.Max(
+                    ImageMetrics.MeanAbsoluteError(r1, control),
+                    1 - ImageMetrics.Ssim(r1, control));
+                Assert.That(
+                    effectDelta,
+                    Is.GreaterThan(EffectNonVacuityTolerance),
+                    $"{name}: the fixture is indistinguishable from its effect-free control.");
+                double ssim = ImageMetrics.Ssim(r1, delivered);
+                // Windowed SSIM logged as diagnostic only (no universal floor; structural effects can be low).
+                double windowed = ImageMetrics.WindowedSsim(r1, delivered, 16);
+                TestContext.WriteLine($"[{name}] {scale}x-delivered vs 1:1 SSIM={ssim:F4} windowed-min={windowed:F4}");
+                Assert.That(ssim, Is.GreaterThan(0.95),
+                    $"{name}: supersampled diverged from 1:1 — an absolute-px parameter is not scaled by the working density");
+                return;
+            }
+        });
+
+        if (attempts.Count == maxAttempts)
+        {
+            // Reference finite on at least one attempt means baseline is trustworthy.
+            bool refEverFinite = attempts.Any(a => a.Ref is null);
+
+            // Compare location only (strip value), not the exact NaN/Inf bit pattern.
+            bool scaledDeterministic = HasStableNonFiniteLocation(attempts.Select(static item => item.Scaled));
+            bool refDeterministic = HasStableNonFiniteLocation(attempts.Select(static item => item.Ref));
+            if (refDeterministic)
+            {
+                Assert.Fail($"{name}: the 1x reference produced a non-finite pixel at the same location on all "
+                    + $"{maxAttempts} attempts [{attempts[0].Ref}]; deterministic invalid reference output is a "
+                    + "renderer defect, not a run-varying software-Vulkan artifact.");
+            }
+
+            // Deterministic non-finite in scaled render with finite reference = real scale defect.
+            if (scaledDeterministic && refEverFinite)
+            {
+                Assert.Fail($"{name}: the SCALED render produced a non-finite pixel at the SAME location on all "
+                    + $"{maxAttempts} attempts [{attempts.First(a => a.Scaled is not null).Scaled}] while the 1:1 "
+                    + "reference was finite — a deterministic NaN/Inf confined to the scale path is a scale-parity "
+                    + "defect (an absolute-px parameter is not scaled by the working density), not an environmental "
+                    + "artifact.");
+            }
+
+            // Non-finite 1:1 reference or run-varying scaled NaN = inconclusive (SwiftShader artifact).
+            bool refBroken = attempts.All(a => a.Ref is not null);
+            string detail = refBroken
+                ? "the 1:1 (w=1) reference is non-finite on every attempt — the byte-identity baseline is broken "
+                  + "by a software-Vulkan (SwiftShader) blur artifact, so parity cannot be measured against it"
+                : "a non-finite pixel persisted at a run-varying location — a software-Vulkan (SwiftShader) blur "
+                  + "artifact (nondeterministic)";
+            InconclusiveOnSoftwareVulkan($"{name}: persistent non-finite pixels across {maxAttempts} attempts ["
+                + string.Join("; ", attempts.Select(a => $"ref={a.Ref ?? "ok"}|scaled={a.Scaled ?? "ok"}"))
+                + $"] — {detail}; parity is verified on a hardware GPU.");
+        }
+    }
+
+    /// <summary>
+    /// Skips a run-varying non-finite result as a software-Vulkan artifact, and fails it on a hardware GPU.
+    /// </summary>
+    /// <remarks>
+    /// Non-finite pixels are exactly what the scratch-memory initialization in the Vulkan backend exists to
+    /// prevent. Only a software device such as SwiftShader explains them away, so on a hardware GPU swallowing
+    /// them would hide the regression this suite is here to catch.
+    /// </remarks>
+    private static void InconclusiveOnSoftwareVulkan(string message)
+    {
+        TestGpu.RequireHardwareGpu(message);
+        Assert.Fail(message
+            + " The device is a hardware GPU, so a non-finite pixel is a defect, not a software-Vulkan artifact.");
+    }
+
+    [TestCase(0f)]
+    [TestCase(36.5f)]
+    [TestCase(-36.5f)]
+    public void DiagonalClipping_PartialRequestPreservesTheBoundary(float width)
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            var region = new Rect(50, 70, 80, 70);
+            using Drawable.Resource resource = RotatedRect(() => MakeDiagonalClipping(width));
+            using Bitmap full = RenderAtScale(resource, Frame, 2, clearColor: Colors.Transparent);
+            using Bitmap partial = RenderAtScale(resource, Frame, 2, requestedRegion: region, clearColor: Colors.Transparent);
+            using Bitmap expected = full.ExtractSubset(PixelRect.FromRect(region, 2));
+            using Bitmap actual = partial.ExtractSubset(PixelRect.FromRect(region, 2));
+            float[] alpha = expected.GetPixelSpan<ushort>().ToArray()
+                .Where((_, index) => index % 4 == 3).Select(bits => (float)BitConverter.UInt16BitsToHalf(bits)).ToArray();
+            Assert.Multiple(() =>
+            {
+                // Changing the device origin affects rotated-source GPU sampling by about 0.004 in alpha.
+                Assert.That(ImageMetrics.MaximumAbsoluteErrorPerChannel(expected, actual).Maximum, Is.LessThanOrEqualTo(0.005));
+                Assert.That(alpha.Count(value => value > 0.99f), Is.GreaterThan(100));
+                Assert.That(alpha.Count(value => value < 0.01f), Is.GreaterThan(100));
+            });
+        });
+    }
+
+    private static DiagonalClipping MakeDiagonalClipping(float width) => new()
+    {
+        Angle = { Value = 31f },
+        Position = { Value = 17.25f },
+        Width = { Value = width },
+    };
+
+    [TestCase(PolarCoordinatesDirection.RectangularToPolar, false)]
+    [TestCase(PolarCoordinatesDirection.PolarToRectangular, false)]
+    [TestCase(PolarCoordinatesDirection.RectangularToPolar, true)]
+    [TestCase(PolarCoordinatesDirection.PolarToRectangular, true)]
+    public void PolarCoordinates_PartialRequestPreservesTheMapping(PolarCoordinatesDirection direction, bool useAbsoluteCenter)
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            var region = new Rect(50, 70, 80, 70);
+            Func<FilterEffect> makeEffect = useAbsoluteCenter
+                ? () => MakePolarCoordinatesAbsoluteCenter(direction)
+                : () => MakePolarCoordinates(direction);
+            using Drawable.Resource resource = RotatedRect(makeEffect, MakePolarCoordinatesGradient());
+            using Bitmap full = RenderAtScale(resource, Frame, 2, clearColor: Colors.Transparent);
+            using Bitmap partial = RenderAtScale(resource, Frame, 2, requestedRegion: region, clearColor: Colors.Transparent);
+            using Bitmap expected = full.ExtractSubset(PixelRect.FromRect(region, 2));
+            using Bitmap actual = partial.ExtractSubset(PixelRect.FromRect(region, 2));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(ImageMetrics.HasFiniteVisibleContent(expected), Is.True);
+                Assert.That(ImageMetrics.MaximumAbsoluteErrorPerChannel(expected, actual).Maximum, Is.LessThanOrEqualTo(0.005));
+            });
+        });
+    }
+
+    private static PolarCoordinates MakePolarCoordinates(PolarCoordinatesDirection direction) => new()
+    {
+        Direction = { Value = direction },
+    };
+
+    private static PolarCoordinates MakePolarCoordinatesAbsoluteCenter(PolarCoordinatesDirection direction) => new()
+    {
+        Direction = { Value = direction },
+        InnerRadius = { Value = 18f },
+        Scale = { Value = 90f },
+        Angle = { Value = 55f },
+        Swirl = { Value = 120f },
+        SweepAngle = { Value = 270f },
+        Center = { Value = new RelativePoint(62f, 44f, RelativeUnit.Absolute) },
+        InvertRadius = { Value = true },
+        ReverseAngle = { Value = true },
+        Repeat = { Value = 2f },
+        Mirror = { Value = true },
+        EdgeMode = { Value = PolarCoordinatesEdgeMode.Mirror },
+    };
+
+    private static LinearGradientBrush MakePolarCoordinatesGradient()
+    {
+        var brush = new LinearGradientBrush
+        {
+            StartPoint = { Value = RelativePoint.TopLeft },
+            EndPoint = { Value = RelativePoint.BottomRight },
+        };
+        brush.GradientStops.Add(new GradientStop(Colors.Blue, 0f));
+        brush.GradientStops.Add(new GradientStop(Colors.Orange, 1f));
+        return brush;
+    }
+
+    [TestCase(1.5f)]
+    [TestCase(2f)]
+    public void Vignette_PartialRequestPreservesThePattern(float scale)
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            var region = new Rect(50, 70, 80, 70);
+            PixelRect deviceRegion = PixelRect.FromRect(region, scale);
+            using Drawable.Resource resource = RotatedRect(() => MakeVignette(100f, -70f), Brushes.DarkGray);
+            using Drawable.Resource controlResource = RotatedRect(() => new FilterEffectGroup(), Brushes.DarkGray);
+            using Bitmap full = RenderAtScale(resource, Frame, scale, clearColor: Colors.Transparent);
+            using Bitmap partial = RenderAtScale(resource, Frame, scale, requestedRegion: region, clearColor: Colors.Transparent);
+            using Bitmap control = RenderAtScale(controlResource, Frame, scale, clearColor: Colors.Transparent);
+            using Bitmap expected = full.ExtractSubset(deviceRegion);
+            using Bitmap actual = partial.ExtractSubset(deviceRegion);
+            using Bitmap unfiltered = control.ExtractSubset(deviceRegion);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(ImageMetrics.MaximumAbsoluteErrorPerChannel(expected, actual).Maximum, Is.LessThanOrEqualTo(0.005));
+                Assert.That(ImageMetrics.MeanAbsoluteError(expected, unfiltered), Is.GreaterThan(0.02),
+                    "the cropped region must contain visible darkening");
+            });
+        });
+    }
+
+    private static Vignette MakeVignette(float amount, float roundness) => new()
+    {
+        Amount = { Value = amount },
+        Midpoint = { Value = 43f },
+        Roundness = { Value = roundness },
+        Feather = { Value = 65f },
+        Center = { Value = new RelativePoint(0.38f, 0.62f, RelativeUnit.Relative) },
+    };
+
+    [TestCase(1.5f)]
+    [TestCase(2f)]
+    public void LensChromaticAberration_PartialRequestPreservesTheFringe(float scale)
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            var region = new Rect(179, 94, 10, 14);
+            PixelRect deviceRegion = PixelRect.FromRect(region, scale);
+            using Drawable.Resource resource = RotatedRect(() => MakeLensChromaticAberration(repeatEdgePixels: false));
+            using Drawable.Resource controlResource = RotatedRect(() => new FilterEffectGroup());
+            using Bitmap full = RenderAtScale(resource, Frame, scale, clearColor: Colors.Transparent);
+            using Bitmap partial = RenderAtScale(resource, Frame, scale, requestedRegion: region, clearColor: Colors.Transparent);
+            using Bitmap control = RenderAtScale(controlResource, Frame, scale, clearColor: Colors.Transparent);
+            using Bitmap expected = full.ExtractSubset(deviceRegion);
+            using Bitmap actual = partial.ExtractSubset(deviceRegion);
+            using Bitmap unfiltered = control.ExtractSubset(deviceRegion);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(ImageMetrics.MaximumAbsoluteErrorPerChannel(expected, actual).Maximum, Is.LessThanOrEqualTo(0.005));
+                Assert.That(ImageMetrics.MeanAbsoluteError(expected, unfiltered), Is.GreaterThan(0.02),
+                    "the requested region must contain a visible fringe");
+            }
+        });
+    }
+
+    private static LensChromaticAberration MakeLensChromaticAberration(bool repeatEdgePixels) => new()
+    {
+        Amount = { Value = 10f },
+        Center = { Value = new RelativePoint(0.38f, 0.62f, RelativeUnit.Relative) },
+        RepeatEdgePixels = { Value = repeatEdgePixels },
+    };
+
+    private static Drawable.Resource MakeForCase(string name, Func<FilterEffect> makeEffect)
+    {
+        if (name.StartsWith("InnerShadow", StringComparison.Ordinal))
+            return MakeInnerShadowFixture(makeEffect);
+        // Repeated edge pixels matter where a picture fills its bounds.
+        if (name.StartsWith("LensChromaticAberration-RepeatEdgePixels", StringComparison.Ordinal))
+            return MakeFullFrameFixture(makeEffect, MakeStripes(20));
+        if (name.StartsWith("PolarCoordinates", StringComparison.Ordinal))
+            return RotatedRect(makeEffect, MakePolarCoordinatesGradient());
+        if (name.StartsWith("Vignette", StringComparison.Ordinal))
+            return RotatedRect(makeEffect, Brushes.DarkGray);
+
+        Brush fill = name.StartsWith("PartsSplit", StringComparison.Ordinal)
+            ? MakeAlphaStripes(60)
+            : name.StartsWith("Mosaic-AbsoluteOrigin", StringComparison.Ordinal)
+              || name.StartsWith("DisplacementMap-DrawableMap", StringComparison.Ordinal)
+                ? MakeStripes(20)
+                : Brushes.White;
+        return RotatedRect(makeEffect, fill);
+    }
+
+    private static Drawable.Resource MakeFullFrameFixture(Func<FilterEffect> makeEffect, Brush fill)
+    {
+        var shape = new RectShape();
+        shape.AlignmentX.Value = AlignmentX.Center;
+        shape.AlignmentY.Value = AlignmentY.Center;
+        shape.Width.Value = Frame.Width;
+        shape.Height.Value = Frame.Height;
+        shape.Fill.Value = fill;
+        shape.FilterEffect.Value = makeEffect();
+        return shape.ToResource(CompositionContext.Default);
+    }
+
+    private static Drawable.Resource MakeInnerShadowFixture(Func<FilterEffect> makeEffect)
+    {
+        // Reuse the finite axis-aligned InnerShadow survey input so this fixture isolates density scaling;
+        // transformed-edge rendering is a separate renderer contract.
+        var shape = new EllipseShape();
+        shape.AlignmentX.Value = AlignmentX.Center;
+        shape.AlignmentY.Value = AlignmentY.Center;
+        shape.TransformOrigin.Value = RelativePoint.Center;
+        shape.Width.Value = 150;
+        shape.Height.Value = 110;
+        shape.Fill.Value = Brushes.White;
+        shape.FilterEffect.Value = makeEffect();
+        return shape.ToResource(CompositionContext.Default);
+    }
+
+    private static Func<FilterEffect> ControlForCase(string name)
+        => name.StartsWith("PartsSplit", StringComparison.Ordinal)
+            ? MakePartsSplitDifferentiator
+            : static () => new FilterEffectGroup();
+
+    public static IEnumerable<TestCaseData> RepresentativeEffectsWithScales()
+    {
+        float[] scales = [1.5f, 3f];
+        string[] names = ["InnerShadow", "StrokeEffect-Offset", "Mosaic-AbsoluteOrigin", "FlatShadow", "Vignette-Darken", "LensChromaticAberration",
+            "LensChromaticAberration-RepeatEdgePixels"];
+        Dictionary<string, Func<FilterEffect>> effects = Effects().ToDictionary(
+            static testCase => (string)testCase.Arguments[0]!,
+            static testCase => (Func<FilterEffect>)testCase.Arguments[1]!);
+        foreach (float s in scales)
+            foreach (string name in names)
+                yield return new TestCaseData($"{name}@{s:F1}x", s, effects[name]);
+    }
+
+    [TestCaseSource(nameof(RepresentativeEffectsWithScales))]
+    public void Effect_Supersampled_AtVariousScales(string label, float scale, Func<FilterEffect> makeEffect)
+        => AssertSupersampleParity(label, scale, makeEffect);
+
+    // Vacuity guard: the SKSL border must compile and visibly change the render.
+    [Test]
+    public void SkslBorderScript_CompilesAndApplies()
+    {
+        Assert.That(new SKSLScriptEffect().ValidateScript(SkslBorderScript).Error, Is.Null, "SKSL border script must compile");
+
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            using Drawable.Resource borderedResource = RotatedRect(MakeSkslBorderEffect);
+            using Bitmap bordered = GoldenImageHarness.RenderAtScale(borderedResource, Frame, 1f);
+            // An empty FilterEffectGroup is an identity effect: same fixture, no shader.
+            using Drawable.Resource plainResource = RotatedRect(() => new FilterEffectGroup());
+            using Bitmap plain = GoldenImageHarness.RenderAtScale(
+                plainResource, Frame, 1f);
+            (int redBorderPixels, int preservedInteriorPixels) = CountSkslBorderPixels(bordered);
+            double ssim = ImageMetrics.Ssim(bordered, plain);
+            TestContext.WriteLine($"[SKSLScript guard] bordered vs plain SSIM={ssim:F4}");
+            Assert.Multiple(() =>
+            {
+                Assert.That(
+                    ImageMetrics.FirstNonFinite(("bordered", bordered), ("plain", plain)),
+                    Is.Null,
+                    "the SKSL vacuity guard requires finite output");
+                Assert.That(redBorderPixels, Is.GreaterThan(0),
+                    "the SKSL output must contain the expected opaque red border");
+                Assert.That(preservedInteriorPixels, Is.GreaterThan(0),
+                    "the SKSL output must preserve visible interior source content");
+                Assert.That(ssim, Is.LessThan(0.99),
+                    "SKSL border did not change the render — the script likely failed to compile/apply, which would make the SKSLScript-Border parity case vacuous");
+            });
+        });
+    }
+
+    private static (int RedBorderPixels, int PreservedInteriorPixels) CountSkslBorderPixels(Bitmap bitmap)
+    {
+        ReadOnlySpan<ushort> pixels = bitmap.GetPixelSpan<ushort>();
+        int redBorderPixels = 0;
+        int preservedInteriorPixels = 0;
+        for (int index = 0; index < pixels.Length; index += 4)
+        {
+            float red = (float)BitConverter.UInt16BitsToHalf(pixels[index]);
+            float green = (float)BitConverter.UInt16BitsToHalf(pixels[index + 1]);
+            float blue = (float)BitConverter.UInt16BitsToHalf(pixels[index + 2]);
+            float alpha = (float)BitConverter.UInt16BitsToHalf(pixels[index + 3]);
+            if (alpha > 0.9f && red > 0.9f && green < 0.1f && blue < 0.1f)
+                redBorderPixels++;
+            if (alpha > 0.9f && red > 0.8f && green > 0.8f && blue > 0.8f)
+                preservedInteriorPixels++;
+        }
+        return (redBorderPixels, preservedInteriorPixels);
+    }
+
+    [Test]
+    public void NonFiniteClassifier_DistinguishesStableFromRunVaryingLocations()
+    {
+        Assert.Multiple(() =>
+        {
+            Assert.That(HasStableNonFiniteLocation([
+                "1:1 @(4,5) = NaN",
+                "1:1 @(4,5) = Infinity",
+                "1:1 @(4,5) = NaN",
+            ]), Is.True);
+            Assert.That(HasStableNonFiniteLocation([
+                "1:1 @(4,5) = NaN",
+                "1:1 @(6,5) = NaN",
+                "1:1 @(4,5) = NaN",
+            ]), Is.False);
+            Assert.That(HasStableNonFiniteLocation(["1:1 @(4,5) = NaN", null, null]), Is.False);
+        });
+    }
+
+    private static bool HasStableNonFiniteLocation(IEnumerable<string?> samples)
+    {
+        string?[] values = samples.ToArray();
+        return values.Length > 0
+               && values.All(static value => value is not null)
+               && values.Select(static value => value!.Split(" = ", StringSplitOptions.None)[0])
+                   .Distinct(StringComparer.Ordinal)
+                   .Count() == 1;
+    }
+}
