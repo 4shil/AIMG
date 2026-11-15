@@ -421,3 +421,426 @@ public sealed class OutputPresetMergeOnSaveTests
         int saved = 0;
         b.Saved += () => saved++;
 
+        JsonArray entries = b.ReadEntries()!;
+        entries.Add(Entry("Synced", "synced"));
+        bool replaced = b.ReplaceEntries(entries);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(replaced, Is.True);
+            Assert.That(
+                UserPresets(Start()),
+                Is.EqualTo(new[] { ("Web", "web"), ("Mobile", "mobile"), ("Synced", "synced") }));
+            Assert.That(UserPresets(b), Is.EqualTo(new[] { ("Web", "web"), ("Synced", "synced") }));
+            Assert.That(saved, Is.Zero, "what sync applies is no edit of the user's");
+        });
+    }
+
+    // Both instances sync, so a change in the cloud reaches each of them, and the second one saves it into a file
+    // that has it already.
+    [Test]
+    public void A_change_that_settings_sync_brings_to_both_instances_is_written_once()
+    {
+        (OutputPresetService a, OutputPresetService b) = StartTwo(Entry("Web", "web"), Entry("Archive", "archive"));
+
+        foreach (OutputPresetService service in new[] { a, b })
+        {
+            // A changed preset, a removed one and a new one.
+            JsonArray entries = service.ReadEntries()!;
+            entries[IndexOf(entries, "Web")] = Entry("Web", "web-from-the-cloud");
+            entries.RemoveAt(IndexOf(entries, "Archive"));
+            entries.Add(Entry("Synced", "synced"));
+            Assert.That(service.ReplaceEntries(entries), Is.True);
+        }
+
+        Assert.That(UserEntries(), Is.EqualTo(new[] { ("Web", "web-from-the-cloud"), ("Synced", "synced") }));
+    }
+
+    // A preset that changed under its name is found by the name, which is what settings sync takes a preset by.
+    [Test]
+    public void When_both_instances_change_one_preset_under_its_name_the_later_save_wins()
+    {
+        (OutputPresetService a, OutputPresetService b) = StartTwo(Entry("Web", "web"), Entry("Archive", "archive"));
+
+        foreach ((OutputPresetService service, string marker) in new[] { (a, "web-then"), (b, "web-now") })
+        {
+            JsonArray entries = service.ReadEntries()!;
+            entries[IndexOf(entries, "Web")] = Entry("Web", marker);
+            Assert.That(service.ReplaceEntries(entries), Is.True);
+        }
+
+        Assert.That(UserEntries(), Is.EqualTo(new[] { ("Web", "web-now"), ("Archive", "archive") }));
+    }
+
+    // A preset made of an output keeps the output's destination file, which settings sync does not carry. So the
+    // instance that made the preset saves it with the path, and the other one gets it from the cloud without.
+    [Test]
+    public void A_preset_that_comes_from_the_cloud_without_its_destination_file_is_the_one_the_file_has()
+    {
+        (OutputPresetService a, OutputPresetService b) = StartTwo(Entry("Web", "web"));
+        a.Items.Add(new OutputPresetItem(
+            SceneOutputExtension.Instance,
+            new JsonObject { ["Marker"] = "mobile", ["DestinationFile"] = "/home/me/mobile.mp4" },
+            "Mobile"));
+        a.SaveItems();
+
+        JsonArray entries = b.ReadEntries()!;
+        entries.Add(Entry("Mobile", "mobile"));
+        Assert.That(b.ReplaceEntries(entries), Is.True);
+        JsonArray applied = FileEntries();
+        Rename(b, Find(b, "Mobile"), "Phone");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(UserEntries(applied), Is.EqualTo(new[] { ("Web", "web"), ("Mobile", "mobile") }));
+            Assert.That(applied[^1]!["Json"]!["DestinationFile"]!.GetValue<string>(), Is.EqualTo("/home/me/mobile.mp4"));
+            Assert.That(UserEntries(), Is.EqualTo(new[] { ("Web", "web"), ("Phone", "mobile") }));
+        });
+    }
+
+    // Every start on a home without presets creates the presets a home starts with, and the settings of each
+    // start's presets have ids of their own. A's start and first save fall into B's start, after B found no file.
+    [Test]
+    public void Two_instances_that_start_on_a_home_without_presets_save_one_copy_of_each_preset()
+    {
+        OutputPresetService? a = null;
+        var b = new OutputPresetService(FilePath, new InterruptingPreferences(() =>
+        {
+            a = new OutputPresetService(FilePath, new SettingsSyncOutputPresetsTests.MemoryPreferences());
+            Add(a, "Mobile", "mobile");
+        }));
+
+        Add(b, "Archive", "archive");
+
+        OutputPresetService next = Start();
+        Assert.Multiple(() =>
+        {
+            Assert.That(next.Items.Select(item => item.Name.Value), Is.Unique);
+            Assert.That(next.Items, Has.Count.EqualTo(a!.Items.Count + 1), "A's presets, and the one B added");
+            Assert.That(next.Items.Select(item => item.Name.Value), Is.SupersetOf(new[] { "High Quality", "Mobile", "Archive" }));
+            Assert.That(b.Items.Select(item => item.Name.Value), Does.Contain("High Quality").And.Not.Contain("Mobile"));
+        });
+    }
+
+    // A file saved before the platform presets had keys: each start finds them by name, gives them their key and
+    // saves. A's start falls into B's, after B read the file.
+    [Test]
+    public void Two_instances_that_update_a_platform_preset_at_their_start_save_it_once()
+    {
+        new JsonArray(
+        [
+            Entry(Strings.Preset_YouTube_1080p60, "platform"),
+            .. PlatformEntries().Skip(1),
+            Entry("Web", "web"),
+        ]).JsonSave(FilePath);
+        OutputPresetService? a = null;
+        var b = new OutputPresetService(FilePath, new InterruptingPreferences(
+            () => a = new OutputPresetService(FilePath, new SettingsSyncOutputPresetsTests.MemoryPreferences())));
+
+        Add(b, "Archive", "archive");
+
+        JsonArray file = FileEntries();
+        Assert.Multiple(() =>
+        {
+            Assert.That(a!.Items[0].PresetKey, Is.EqualTo(s_platformKeys[0]), "A updated the preset first");
+            Assert.That(b.Items[0].PresetKey, Is.EqualTo(s_platformKeys[0]), "and so did B");
+            Assert.That(file.Select(entry => entry!["PresetKey"]?.GetValue<string>()).Where(key => key is not null),
+                Is.EqualTo(s_platformKeys));
+            Assert.That(UserEntries(file), Is.EqualTo(new[] { ("Web", "web"), ("Archive", "archive") }));
+        });
+    }
+
+    // Each instance that finds a platform preset missing at its start creates one, as when FFmpeg was installed since
+    // the last start, and the settings of the two have ids of their own.
+    [Test]
+    public void A_platform_preset_the_other_instance_created_as_well_is_not_added_again()
+    {
+        JsonObject theirs = Entry("YouTube", "the-ids-of-the-other-instance", presetKey: s_platformKeys[0]);
+
+        JsonArray merged = OutputPresetFileMerge.Apply(
+            file: [Entry("Web", "web"), theirs.DeepClone()],
+            baseline: [Entry("Web", "web")],
+            memory: [Entry("Web", "web"), Entry("YouTube", "the-ids-of-this-instance", presetKey: s_platformKeys[0])]);
+
+        Assert.That(
+            merged.ToJsonString(),
+            Is.EqualTo(new JsonArray(Entry("Web", "web"), theirs).ToJsonString()));
+    }
+
+    [Test]
+    public void A_save_that_fails_leaves_its_edit_to_the_next_save()
+    {
+        (OutputPresetService a, OutputPresetService b) = StartTwo(Entry("Web", "web"));
+        Add(a, "Mobile", "mobile");
+        int saved = 0;
+        b.Saved += () => saved++;
+
+        WhileTheFileCannotBeWritten(() =>
+        {
+            b.Items.Add(NewItem("Archive", "archive"));
+            Assert.That(b.SaveItems, Throws.Exception);
+        });
+        int savedByTheFailure = saved;
+        Add(b, "Master", "master");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(savedByTheFailure, Is.Zero);
+            Assert.That(
+                UserPresets(Start()),
+                Is.EqualTo(new[] { ("Web", "web"), ("Mobile", "mobile"), ("Archive", "archive"), ("Master", "master") }));
+        });
+    }
+
+    [Test]
+    public void Entries_from_settings_sync_that_cannot_be_written_are_not_taken()
+    {
+        (OutputPresetService a, OutputPresetService b) = StartTwo(Entry("Web", "web"));
+        Add(a, "Mobile", "mobile");
+        JsonArray entries = b.ReadEntries()!;
+        entries.Add(Entry("Synced", "synced"));
+
+        bool replaced = true;
+        WhileTheFileCannotBeWritten(() => replaced = b.ReplaceEntries(entries));
+        (string, string)[] kept = UserPresets(b);
+        Add(b, "Archive", "archive");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(replaced, Is.False);
+            Assert.That(kept, Is.EqualTo(new[] { ("Web", "web") }));
+            Assert.That(
+                UserPresets(Start()),
+                Is.EqualTo(new[] { ("Web", "web"), ("Mobile", "mobile"), ("Archive", "archive") }));
+        });
+    }
+
+    // A save of the only instance on a home writes its whole list, as every save did before #5235: the entries as a
+    // load makes them, in the order of the list, without the entries that are null.
+    [Test]
+    public void One_instance_alone_writes_its_whole_list_as_before()
+    {
+        JsonObject legacy = Entry("Legacy", "legacy");
+        // What a load reads one way and a save writes another.
+        legacy["Unknown"] = new JsonObject { ["k"] = 1.0 };
+        legacy["PresetKey"] = null;
+        JsonObject oldPlatform = Entry("Old platform", "old-platform", presetKey: s_platformKeys[0]);
+        oldPlatform["Json"]!.AsObject().Remove(OutputViewModel.AppliesFrameSizeAndRatesKey);
+        JsonArray file =
+        [
+            oldPlatform,
+            .. PlatformEntries().Skip(1),
+            null,
+            Entry("Fancy", "fancy", extension: NotInstalled),
+            legacy,
+            Entry("Web", "web"),
+        ];
+        File.WriteAllText(FilePath, file.ToJsonString());
+        var saves = new List<(string Step, byte[] Written, byte[] Whole)>();
+
+        // The load updates the old platform preset and saves.
+        OutputPresetService service = Start();
+        saves.Add(Saved("load", service));
+        Add(service, "Mobile", "mobile");
+        saves.Add(Saved("add", service));
+        Rename(service, Find(service, "Web"), "Web 1080p");
+        saves.Add(Saved("rename", service));
+        Remove(service, Find(service, "Legacy"));
+        saves.Add(Saved("remove", service));
+        JsonArray replaced = service.ReadEntries()!;
+        replaced.Add(Entry("Synced", "synced"));
+        Assert.That(service.ReplaceEntries(replaced), Is.True);
+        saves.Add(Saved("replace", service));
+        // Only a save of the whole list writes a new order, which tells it from a save of an edit.
+        MoveLastEntryFirst(service);
+        saves.Add(Saved("reorder", service));
+
+        Assert.Multiple(() =>
+        {
+            foreach ((string step, byte[] written, byte[] whole) in saves)
+            {
+                Assert.That(written, Is.EqualTo(whole), step);
+            }
+
+            Assert.That(
+                UserPresets(Start()),
+                Is.EqualTo(new[] { ("Synced", "synced"), ("Web 1080p", "web"), ("Mobile", "mobile") }));
+        });
+    }
+
+    // The presets a home starts with hold what an encoder's settings do: numbers, nulls, ids and nested settings. A
+    // save compares the file with what this instance wrote last, and one that took a value's form in the file for
+    // another instance's change would write an edit, which leaves a new order out.
+    [Test]
+    public void One_instance_alone_on_a_new_home_writes_its_whole_list_as_before()
+    {
+        var saves = new List<(string Step, byte[] Written, byte[] Whole)>();
+
+        var service = new OutputPresetService(FilePath, new SettingsSyncOutputPresetsTests.MemoryPreferences());
+        Add(service, "Mobile", "mobile");
+        saves.Add(Saved("add", service));
+        MoveLastEntryFirst(service);
+        saves.Add(Saved("reorder", service));
+        Rename(service, Find(service, "Mobile"), "Phone");
+        saves.Add(Saved("rename", service));
+        // A start that reads what the first one wrote.
+        service = Start();
+        MoveLastEntryFirst(service);
+        saves.Add(Saved("reorder after a restart", service));
+
+        Assert.Multiple(() =>
+        {
+            foreach ((string step, byte[] written, byte[] whole) in saves)
+            {
+                Assert.That(written, Is.EqualTo(whole), step);
+            }
+
+            Assert.That(FileEntries()[1]!["Name"]!.GetValue<string>(), Is.EqualTo("Phone"));
+            Assert.That(Start().Items.Select(item => item.Name.Value), Does.Contain("High Quality"));
+        });
+    }
+
+    // An instance that loads the file as it is now.
+    private OutputPresetService Start() => new(FilePath, Matched());
+
+    // Two instances that load one file, which has the platform presets and then the entries.
+    private (OutputPresetService A, OutputPresetService B) StartTwo(params JsonObject[] entries)
+    {
+        Seed(entries);
+        return (Start(), Start());
+    }
+
+    private void Seed(params JsonObject[] entries)
+        => new JsonArray([.. PlatformEntries(), .. entries]).JsonSave(FilePath);
+
+    private static JsonObject[] PlatformEntries()
+        => [.. s_platformKeys.Select(key => Entry(key, "platform", presetKey: key))];
+
+    // The preferences of a home whose platform presets were matched by name already, as after its first start.
+    private static SettingsSyncOutputPresetsTests.MemoryPreferences Matched()
+    {
+        var preferences = new SettingsSyncOutputPresetsTests.MemoryPreferences();
+        preferences.Set(OutputPresetService.PlatformPresetNamesMatchedKey, true);
+        return preferences;
+    }
+
+    private static JsonObject Entry(string name, string marker, string? presetKey = null, string? extension = null)
+    {
+        var json = new JsonObject { ["Marker"] = marker };
+        var entry = new JsonObject { ["Extension"] = extension ?? s_sceneOutput, ["Json"] = json, ["Name"] = name };
+        if (presetKey != null)
+        {
+            // As a platform preset is saved: it applies the frame size and rates it is named after.
+            json[OutputViewModel.AppliesFrameSizeAndRatesKey] = true;
+            entry["PresetKey"] = presetKey;
+        }
+
+        return entry;
+    }
+
+    private static OutputPresetItem NewItem(string name, string marker)
+        => new(SceneOutputExtension.Instance, new JsonObject { ["Marker"] = marker }, name);
+
+    // The three edits of the view: each changes Items and then saves.
+    private static void Add(OutputPresetService service, string name, string marker)
+    {
+        service.Items.Add(NewItem(name, marker));
+        service.SaveItems();
+    }
+
+    private static void Rename(OutputPresetService service, OutputPresetItem item, string name)
+    {
+        item.Name.Value = name;
+        service.SaveItems();
+    }
+
+    private static void Remove(OutputPresetService service, OutputPresetItem item)
+    {
+        service.Items.Remove(item);
+        service.SaveItems();
+    }
+
+    // A new order of the list, as settings sync can give it. No edit of the view makes one.
+    private static void MoveLastEntryFirst(OutputPresetService service)
+    {
+        JsonArray entries = service.ReadEntries()!;
+        JsonNode? last = entries[^1];
+        entries.RemoveAt(entries.Count - 1);
+        entries.Insert(0, last);
+        Assert.That(service.ReplaceEntries(entries), Is.True);
+    }
+
+    // What the last save wrote, beside the whole list of the instance as a save wrote it before #5235.
+    private (string Step, byte[] Written, byte[] Whole) Saved(string step, OutputPresetService service)
+    {
+        service.ReadEntries()!.JsonSave(OtherPath);
+        return (step, File.ReadAllBytes(FilePath), File.ReadAllBytes(OtherPath));
+    }
+
+    // A directory in the file's place keeps a save from replacing the file, as a folder that cannot be written does.
+    // Afterwards the file is as it was.
+    private void WhileTheFileCannotBeWritten(Action action)
+    {
+        string aside = FilePath + ".aside";
+        File.Move(FilePath, aside);
+        Directory.CreateDirectory(FilePath);
+        try
+        {
+            action();
+        }
+        finally
+        {
+            Directory.Delete(FilePath);
+            File.Move(aside, FilePath);
+        }
+    }
+
+    private static OutputPresetItem Find(OutputPresetService service, string name)
+        => service.Items.First(item => item.PresetKey == null && item.Name.Value == name);
+
+    private static string Marker(OutputPresetItem item) => item.Json["Marker"]!.GetValue<string>();
+
+    // The user's presets in an instance's list, each with what tells it apart.
+    private static (string Name, string Marker)[] UserPresets(OutputPresetService service)
+        => [.. service.Items.Where(item => item.PresetKey == null).Select(item => (item.Name.Value, Marker(item)))];
+
+    private JsonArray FileEntries() => JsonNode.Parse(File.ReadAllText(FilePath))!.AsArray();
+
+    private (string Name, string Marker)[] UserEntries() => UserEntries(FileEntries());
+
+    // The entries that are the user's, each with what tells it apart.
+    private static (string Name, string Marker)[] UserEntries(JsonArray entries)
+        =>
+        [
+            .. entries.Where(entry => entry is not null && entry["PresetKey"] is null)
+                .Select(entry => (entry!["Name"]!.GetValue<string>(), entry["Json"]!["Marker"]!.GetValue<string>())),
+        ];
+
+    // Where the entries have the user's preset of a name.
+    private static int IndexOf(JsonArray entries, string name)
+    {
+        for (int i = 0; i < entries.Count; i++)
+        {
+            if (entries[i] is { } entry && entry["PresetKey"] is null && entry["Name"]!.GetValue<string>() == name)
+                return i;
+        }
+
+        throw new InvalidOperationException($"The entries have no preset named {name}.");
+    }
+
+    // Preferences whose first read runs an action. A load reads them after it read the file and before it saves,
+    // which is where the start or the save of another instance can fall.
+    private sealed class InterruptingPreferences(Action interrupt) : IPreferences
+    {
+        private readonly SettingsSyncOutputPresetsTests.MemoryPreferences _values = new();
+        private Action? _interrupt = interrupt;
+
+        public void Set<T>(string key, T value) => _values.Set(key, value);
+
+        public T Get<T>(string key, T defaultValue)
+        {
+            Interlocked.Exchange(ref _interrupt, null)?.Invoke();
+            return _values.Get(key, defaultValue);
+        }
+    }
+}

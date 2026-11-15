@@ -346,3 +346,351 @@ public sealed class OutputBatchUiTests
                     "Nothing takes room between the toolbar and the form during a run.");
                 Assert.That(TopOf(content, view), Is.EqualTo(idleTop).Within(0.01), "A run must not move the form.");
             });
+        }
+        finally
+        {
+            await EndAsync(tab, contexts);
+            Close(window);
+        }
+    }
+
+    // Export and Stop have one fixed width, so the toolbar stays put when one turns into the other and when the
+    // numbers get longer.
+    [AvaloniaTest]
+    public async Task Export_and_stop_keep_one_width_whatever_the_numbers()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await TestShell.OpenNewSceneEditorAsync("batch-ui-width");
+        using var tab = new OutputTabViewModel(editor);
+        // Two profiles for a first run, and ten more for a second one that reaches two digits.
+        FakeOutputContext[] contexts = Enumerable.Range(1, 12)
+            .Select(number => new FakeOutputContext($"profile-{number:00}"))
+            .ToArray();
+        OutputProfileItem[] items = contexts.Select(context => AddChecked(tab, editor, context)).ToArray();
+        foreach (OutputProfileItem item in items.Skip(2))
+        {
+            item.IsChecked.Value = false;
+        }
+
+        (Window window, OutputTabView view) = Show(tab);
+        try
+        {
+            Button export = view.FindControl<Button>("ExportCheckedButton")!;
+            Button stop = view.FindControl<Button>("StopExportingButton")!;
+            DropDownButton profiles = view.FindControl<DropDownButton>("ProfilesButton")!;
+            TextBlock count = view.FindControl<TextBlock>("CheckedCountText")!;
+            TextBlock progress = view.FindControl<TextBlock>("ExportingProgressText")!;
+            // The buttons right of the two are held by the bar's right edge, so the profile name's column is what a
+            // change of width would move.
+            var states = new List<(string? Text, double Width, double NameWidth)>();
+            void Record(Button button, TextBlock text)
+            {
+                HeadlessTestHelpers.Render();
+                states.Add((text.Text, button.Bounds.Width, profiles.Bounds.Width));
+            }
+
+            Record(export, count);
+
+            ClickWhereShown(window, export);
+            OutputBatchRun run = tab.CheckedRun.Value!;
+            await contexts[0].Started.WaitAsync(s_timeout);
+            Record(stop, progress);
+
+            ClickWhereShown(window, stop);
+            await run.Completion.WaitAsync(s_timeout);
+            for (int i = 0; i < items.Length; i++)
+            {
+                items[i].IsChecked.Value = i >= 2;
+            }
+
+            Record(export, count);
+
+            ClickWhereShown(window, export);
+            await contexts[2].Started.WaitAsync(s_timeout);
+            Record(stop, progress);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(states.Select(state => state.Text), Is.EqualTo(new[] { "2", "1/2", "10", "1/10" }));
+                Assert.That(states.Select(state => state.Width), Is.All.EqualTo(states[0].Width),
+                    "Export and Stop have one width, whatever they show.");
+                Assert.That(states.Select(state => state.NameWidth), Is.All.EqualTo(states[0].NameWidth),
+                    "The profile name beside them keeps its room.");
+            });
+        }
+        finally
+        {
+            await EndAsync(tab, contexts);
+            Close(window);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Stop_after_current_profile_lets_it_finish_and_starts_no_more()
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await TestShell.OpenNewSceneEditorAsync("batch-ui-after");
+        using var tab = new OutputTabViewModel(editor);
+        FakeOutputContext[] contexts = [new("alpha"), new("beta")];
+        foreach (FakeOutputContext context in contexts)
+        {
+            AddChecked(tab, editor, context);
+        }
+
+        (Window window, OutputTabView view) = Show(tab);
+        try
+        {
+            FAMenuFlyoutItem idleItem = OpenMoreMenuItem(window, view);
+            Assert.That(idleItem.IsEffectivelyEnabled, Is.False, "There is no run to stop.");
+            CloseMoreMenu(view);
+
+            ClickWhereShown(window, view.FindControl<Button>("ExportCheckedButton")!);
+            OutputBatchRun run = tab.CheckedRun.Value!;
+            await contexts[0].Started.WaitAsync(s_timeout);
+
+            FAMenuFlyoutItem item = OpenMoreMenuItem(window, view);
+            Assert.Multiple(() =>
+            {
+                Assert.That(item.IsEffectivelyEnabled, Is.True);
+                Assert.That(UsageTracking.GetFeature(item), Is.EqualTo("Output.StopExportCheckedAfterCurrent"));
+            });
+            ClickWhereShown(window, item);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(run.IsStopRequested.Value, Is.True);
+                Assert.That(contexts[0].CancellationRequested, Is.False);
+                Assert.That(tab.CanStopExportingAfterCurrent.Value, Is.False);
+            });
+
+            contexts[0].Finish();
+            await run.Completion.WaitAsync(s_timeout);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(run.ExportedCount, Is.EqualTo(1));
+                Assert.That(contexts[1].RunCount, Is.Zero);
+            });
+        }
+        finally
+        {
+            await EndAsync(tab, contexts);
+            Close(window);
+        }
+    }
+
+    private static (Window Window, OutputTabView View) Show(OutputTabViewModel tab)
+    {
+        var view = new OutputTabView { DataContext = tab };
+        var window = new Window { Content = view, Width = 380, Height = 640 };
+        window.Show();
+        HeadlessTestHelpers.Render();
+        return (window, view);
+    }
+
+    private static void Close(Window window)
+    {
+        window.Close();
+        HeadlessTestHelpers.Settle();
+    }
+
+    // Opens the picker and switches it to its profiles; SetUp has it open on the presets.
+    private static OutputPickerFlyoutPresenter OpenPicker(Window window, OutputTabView view)
+    {
+        ClickWhereShown(window, view.FindControl<DropDownButton>("ProfilesButton")!);
+        OutputPickerFlyoutPresenter presenter = PickerOf(window)
+            ?? throw new AssertionException("The profile picker did not open.");
+        HeadlessTestHelpers.Render(2);
+        ClickWhereShown(window, presenter.GetVisualDescendants().OfType<ToggleButton>()
+            .Single(button => button.Name == "ProfilesTabButton"));
+        Assert.That(presenter.ShowPresets, Is.False);
+        HeadlessTestHelpers.Render(2);
+        return presenter;
+    }
+
+    private static ListBox ListOf(OutputPickerFlyoutPresenter presenter, string name)
+        => presenter.GetVisualDescendants().OfType<ListBox>().Single(list => list.Name == name);
+
+    private static OutputPickerFlyoutPresenter? PickerOf(Window window)
+        => window.OpenedPopups.Select(popup => popup.Child).OfType<OutputPickerFlyoutPresenter>().SingleOrDefault();
+
+    private static CheckBox[] CheckBoxesIn(OutputPickerFlyoutPresenter presenter, string listName)
+        => ListOf(presenter, listName)
+            .GetVisualDescendants().OfType<CheckBox>()
+            .Where(box => box.Name == "CheckButton")
+            .ToArray();
+
+    private static CheckBox[] VisibleCheckBoxes(OutputPickerFlyoutPresenter presenter, string listName)
+        => CheckBoxesIn(presenter, listName).Where(box => box.IsEffectivelyVisible).ToArray();
+
+    private static CheckBox CheckBoxOf(OutputPickerFlyoutPresenter presenter, OutputProfileItem profile)
+        => VisibleCheckBoxes(presenter, "PART_ProfileListBox")
+            .Single(box => box.DataContext is PinnableLibraryItem item && ReferenceEquals(item.UserData, profile));
+
+    private static ToggleButton ToggleButtonOf(OutputPickerFlyoutPresenter presenter, OutputProfileItem profile, string name)
+        => presenter.GetVisualDescendants().OfType<ToggleButton>()
+            .Single(button => button.Name == name
+                              && button.DataContext is PinnableLibraryItem item
+                              && ReferenceEquals(item.UserData, profile));
+
+    // Renders until the control is what a click at its center reaches, then clicks there.
+    private static void ClickWhereShown(Window window, Control control)
+    {
+        for (int i = 0; i < 10 && !IsHit(window, control); i++)
+        {
+            HeadlessTestHelpers.Render();
+        }
+
+        Assert.That(IsHit(window, control), Is.True, $"{control.Name} is not under the pointer.");
+        HeadlessTestHelpers.Click(control);
+    }
+
+    private static bool IsHit(Window window, Control control)
+    {
+        TopLevel? topLevel = TopLevel.GetTopLevel(control);
+        if (topLevel == null) return false;
+        Point center = HeadlessTestHelpers.Center(control, topLevel);
+        return topLevel.InputHitTest(center) is Visual hit
+               && (ReferenceEquals(hit, control) || hit.GetVisualAncestors().Contains(control));
+    }
+
+    private static FAMenuFlyoutItem OpenMoreMenuItem(Window window, OutputTabView view)
+    {
+        Button more = view.FindControl<Button>("MoreButton")!;
+        ClickWhereShown(window, more);
+        HeadlessTestHelpers.Render(2);
+        return ((FAMenuFlyout)more.Flyout!).Items.OfType<FAMenuFlyoutItem>()
+            .Single(item => item.Text == Strings.Output_StopAfterCurrentProfile);
+    }
+
+    private static void CloseMoreMenu(OutputTabView view)
+    {
+        view.FindControl<Button>("MoreButton")!.Flyout!.Hide();
+        HeadlessTestHelpers.Render();
+    }
+
+    // The Stop button's tip: the command, and under it what the run is exporting.
+    private static string StopTip(int number, int count, string name)
+        => $"{Strings.Output_StopExporting}\n{Format(Strings.Output_ExportingProfile, number, count, name)}";
+
+    private static double TopOf(Visual visual, Visual relativeTo)
+        => visual.TranslatePoint(default, relativeTo)!.Value.Y;
+
+    private static double BottomOf(Visual visual, Visual relativeTo)
+        => TopOf(visual, relativeTo) + visual.Bounds.Height;
+
+    private static OutputProfileItem AddChecked(OutputTabViewModel tab, EditViewModel editor, FakeOutputContext context)
+    {
+        var item = new OutputProfileItem(context, editor, TestShell.Editor.ActiveWorkspace.Value);
+        tab.Items.Add(item);
+        item.IsChecked.Value = true;
+        return item;
+    }
+
+    private static async Task EndAsync(OutputTabViewModel tab, IEnumerable<FakeOutputContext> contexts)
+    {
+        OutputBatchRun? run = tab.CheckedRun.Value;
+        run?.StopNow();
+        foreach (FakeOutputContext context in contexts)
+        {
+            context.Finish();
+        }
+
+        if (run != null)
+        {
+            await run.Completion.WaitAsync(s_timeout);
+        }
+    }
+
+    private static void RemovePreset(OutputTabViewModel tab, string name)
+    {
+        foreach (OutputPresetItem preset in tab.Presets.Items.Where(preset => preset.Name.Value == name).ToArray())
+        {
+            tab.Presets.Items.Remove(preset);
+        }
+    }
+
+    private static bool[] SavedChecks(EditViewModel editor)
+        => JsonNode.Parse(File.ReadAllText(ProfilePath(editor)))!.AsArray()
+            .Select(entry => entry!.AsObject().TryGetPropertyValue("Checked", out JsonNode? value)
+                             && value!.GetValue<bool>())
+            .ToArray();
+
+    private static string ProfilePath(EditViewModel editor)
+        => Path.Combine(TestShell.ProjectRoot(editor), EditorConstants.BeutlFolder, "output-profile.json");
+
+    private static string Format(string format, params object[] args)
+        => string.Format(CultureInfo.CurrentCulture, format, args);
+
+    private sealed class TestCoreObject : CoreObject;
+
+    // Shows a plain border in the tab instead of the form of a real profile.
+    private sealed class FakeOutputExtension : OutputExtension
+    {
+        public static FakeOutputExtension Instance { get; } = new();
+
+        public override bool IsSupported(Type type) => false;
+
+        public override bool TryCreateControl(
+            IEditorContext editorContext,
+            IOutputContext context,
+            IOutputExecutionController execution,
+            [NotNullWhen(true)] out Control? control)
+        {
+            control = new Border();
+            return true;
+        }
+
+        public override bool TryCreateContext(
+            IEditorContext editorContext,
+            [NotNullWhen(true)] out IOutputContext? context)
+        {
+            context = null;
+            return false;
+        }
+    }
+
+    private sealed class FakeOutputContext(string name) : IOutputContext
+    {
+        private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _finish = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private CancellationToken _cancellationToken;
+
+        public OutputExtension Extension => FakeOutputExtension.Instance;
+
+        public CoreObject Object { get; } = new TestCoreObject
+        {
+            Uri = new Uri(Path.Combine(BeutlHomeIsolation.CurrentHome!, $"{name}.scene"))
+        };
+
+        public IReactiveProperty<string> Name { get; } = new ReactivePropertySlim<string>(name);
+
+        public int RunCount { get; private set; }
+
+        public Task Started => _started.Task;
+
+        public bool CancellationRequested => _cancellationToken.IsCancellationRequested;
+
+        public void Finish() => _finish.TrySetResult();
+
+        public Task RunAsync(CancellationToken cancellationToken)
+        {
+            RunCount++;
+            _cancellationToken = cancellationToken;
+            _started.TrySetResult();
+            return _finish.Task.WaitAsync(cancellationToken);
+        }
+
+        public void Dispose()
+        {
+        }
+
+        public void WriteToJson(JsonObject json)
+        {
+        }
+
+        public void ReadFromJson(JsonObject json)
+        {
+        }
+    }
+}

@@ -615,3 +615,621 @@ public sealed class PlayerViewControlsTests
             double fit = view.ScreenZoom!.Value;
             Assert.That(fit, Is.GreaterThan(0.25).And.LessThan(0.5), "The steps below assume this fit.");
             Point center = PreviewCenter(view, window);
+
+            player.RequestPreviewZoom(PreviewZoomAction.ZoomIn);
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(view.ScreenZoom, Is.EqualTo(0.5).Within(1e-3));
+                Assert.That(view.ZoomLabel, Is.EqualTo("50%"));
+                // Layout rounding can leave the image half a pixel off the panel's center, which the zoom scales.
+                Assert.That(PreviewCenter(view, window).X, Is.EqualTo(center.X).Within(1));
+                Assert.That(PreviewCenter(view, window).Y, Is.EqualTo(center.Y).Within(1));
+            });
+
+            player.RequestPreviewZoom(PreviewZoomAction.ZoomIn);
+            HeadlessTestHelpers.Settle();
+            Assert.That(view.ScreenZoom, Is.EqualTo(1).Within(1e-3));
+
+            player.RequestPreviewZoom(PreviewZoomAction.ZoomOut);
+            player.RequestPreviewZoom(PreviewZoomAction.ZoomOut);
+            HeadlessTestHelpers.Settle();
+            Assert.That(view.ScreenZoom, Is.EqualTo(0.25).Within(1e-3));
+
+            player.RequestPreviewZoom(PreviewZoomAction.Fit);
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(player.FrameMatrix.Value, Is.EqualTo(BtlMatrix.Identity));
+                Assert.That(view.ScreenZoom, Is.EqualTo(fit).Within(1e-6));
+            });
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task The_zoom_box_offers_fit_and_the_levels_and_follows_the_zoom()
+    {
+        EditViewModel editor = await OpenEditor();
+        PlayerViewModel player = editor.Player;
+        var view = new PlayerView { DataContext = player };
+        var window = new Window { Content = view, Width = 800, Height = 600 };
+        try
+        {
+            await Prepare(view, window);
+            ComboBox zoom = view.zoomComboBox;
+            PreviewZoomOption[] options = [.. zoom.Items.Cast<PreviewZoomOption>()];
+            Assert.That(options.Select(option => option.Label),
+                Is.EqualTo(new[] { Strings.PreviewZoomFit, "10%", "25%", "50%", "100%", "200%", "400%", "800%" }));
+            Assert.Multiple(() =>
+            {
+                Assert.That(zoom.SelectedItem, Is.SameAs(options[0]));
+                Assert.That(ShownText(zoom), Does.EndWith("%").And.Not.EqualTo("100%"), "Fitting still shows the zoom it comes to.");
+            });
+
+            Choose(zoom, window, 4);
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(view.ScreenZoom, Is.EqualTo(1).Within(1e-3));
+                Assert.That(zoom.SelectedItem, Is.SameAs(options[4]));
+                Assert.That(ShownText(zoom), Is.EqualTo("100%"));
+            });
+
+            player.FrameMatrix.Value *= BtlMatrix.CreateScale(1.5f, 1.5f);
+            HeadlessTestHelpers.Settle();
+            HeadlessTestHelpers.Render();
+            Assert.Multiple(() =>
+            {
+                Assert.That(zoom.SelectedItem, Is.Null, "No level matches this zoom.");
+                Assert.That(ShownText(zoom), Is.EqualTo("150%"));
+            });
+
+            Choose(zoom, window, 0);
+            HeadlessTestHelpers.Settle();
+            Assert.That(player.FrameMatrix.Value, Is.EqualTo(BtlMatrix.Identity));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    // The list keeps its items between openings, and a shortcut can change in the key map meanwhile.
+    [AvaloniaTest]
+    public async Task The_zoom_list_shows_the_current_shortcut_each_time_it_opens()
+    {
+        EditViewModel editor = await OpenEditor();
+        var view = new PlayerView { DataContext = editor.Player };
+        var window = new Window { Content = view, Width = 800, Height = 600 };
+        ContextCommandManager manager = TestShell.MainViewModel.ContextCommandManager!;
+        OSPlatform platform = OperatingSystem.IsMacOS() ? OSPlatform.OSX
+            : OperatingSystem.IsWindows() ? OSPlatform.Windows : OSPlatform.Linux;
+        ContextCommandEntry fit = manager.GetDefinitions<SceneEditorExtension>()
+            .Single(command => command.Definition.Id == "editor.previewZoomFit");
+        KeyGesture original = fit.KeyGestures.First(item => item.Platform == platform).KeyGesture!;
+        var changed = KeyGesture.Parse("Alt+D9");
+        try
+        {
+            await Prepare(view, window);
+            ComboBox zoom = view.zoomComboBox;
+
+            string?[] ShownInTheList()
+            {
+                zoom.IsDropDownOpen = true;
+                HeadlessTestHelpers.Render(2);
+                string?[] texts = [.. ((Control)zoom.ContainerFromIndex(0)!).GetVisualDescendants().OfType<TextBlock>().Select(text => text.Text)];
+                zoom.IsDropDownOpen = false;
+                HeadlessTestHelpers.Render(2);
+                return texts;
+            }
+
+            Assert.That(ShownInTheList(), Does.Contain(original.ToString("p", null)));
+
+            manager.ChangeKeyGesture(fit, changed, platform);
+
+            Assert.That(ShownInTheList(), Does.Contain(changed.ToString("p", null)));
+        }
+        finally
+        {
+            manager.ChangeKeyGesture(fit, original, platform);
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task The_zoom_commands_keep_the_zoom_box_in_step()
+    {
+        EditViewModel editor = await OpenEditor();
+        PlayerViewModel player = editor.Player;
+        var view = new PlayerView { DataContext = player };
+        var window = new Window { Content = view, Width = 800, Height = 600 };
+        try
+        {
+            await Prepare(view, window);
+            MediaTime time = player.CurrentFrame.Value;
+            BtlMatrix before = player.FrameMatrix.Value;
+
+            player.RequestPreviewZoom(PreviewZoomAction.ZoomIn);
+            HeadlessTestHelpers.Settle();
+            var selected = (PreviewZoomOption?)view.zoomComboBox.SelectedItem;
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(selected?.Level, Is.EqualTo(0.5));
+                Assert.That(player.FrameMatrix.Value, Is.Not.EqualTo(before));
+                Assert.That(view.ScreenZoom, Is.EqualTo(0.5).Within(1e-3), "Selecting the option in step must not zoom again.");
+                Assert.That(player.CurrentFrame.Value, Is.EqualTo(time));
+            });
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(RawInputModifiers.Control)]
+    [TestCase(RawInputModifiers.Meta)]
+    public async Task The_command_key_and_the_wheel_zoom_with_every_tool(RawInputModifiers modifier)
+    {
+        EditViewModel editor = await OpenEditor();
+        PlayerViewModel player = editor.Player;
+        var view = new PlayerView { DataContext = player };
+        var window = new Window { Content = view, Width = 800, Height = 600 };
+        try
+        {
+            await Prepare(view, window);
+            Point point = PreviewCenter(view, window);
+
+            foreach (Action selectTool in new Action[]
+                     {
+                         () => player.IsMoveMode.Value = true,
+                         () => player.IsCropMode.Value = true,
+                         () => player.IsCameraMode.Value = true,
+                         () => player.IsHandMode.Value = true,
+                     })
+            {
+                player.IsMoveMode.Value = player.IsCropMode.Value = player.IsCameraMode.Value = player.IsHandMode.Value = false;
+                selectTool();
+                player.FrameMatrix.Value = BtlMatrix.Identity;
+
+                window.MouseWheel(point, new Vector(0, 1), modifier);
+
+                Assert.That(player.FrameMatrix.Value.M11, Is.EqualTo(1.2f).Within(1e-3));
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task The_zoom_stops_at_its_limits()
+    {
+        EditViewModel editor = await OpenEditor();
+        PlayerViewModel player = editor.Player;
+        var view = new PlayerView { DataContext = player };
+        var window = new Window { Content = view, Width = 800, Height = 600 };
+        try
+        {
+            await Prepare(view, window);
+            Point point = PreviewCenter(view, window);
+
+            window.MouseWheel(point, new Vector(0, 200), RawInputModifiers.Control);
+            Assert.That(player.FrameMatrix.Value.M11, Is.EqualTo(64f));
+
+            window.MouseWheel(point, new Vector(0, -200), RawInputModifiers.Control);
+            Assert.That(player.FrameMatrix.Value.M11, Is.EqualTo(0.05f));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task The_plain_wheel_pans_a_zoomed_frame_and_leaves_a_fitted_one_alone()
+    {
+        EditViewModel editor = await OpenEditor();
+        PlayerViewModel player = editor.Player;
+        var view = new PlayerView { DataContext = player };
+        var window = new Window { Content = view, Width = 800, Height = 600 };
+        try
+        {
+            await Prepare(view, window);
+            Point point = PreviewCenter(view, window);
+
+            window.MouseWheel(point, new Vector(0, 1));
+            Assert.That(player.FrameMatrix.Value, Is.EqualTo(BtlMatrix.Identity));
+
+            player.RequestPreviewZoom(PreviewZoomAction.ZoomIn);
+            BtlMatrix zoomed = player.FrameMatrix.Value;
+            window.MouseWheel(point, new Vector(0, 1));
+            Assert.Multiple(() =>
+            {
+                Assert.That(player.FrameMatrix.Value.M11, Is.EqualTo(zoomed.M11));
+                Assert.That(player.FrameMatrix.Value.M32, Is.EqualTo(zoomed.M32 + 24).Within(1e-3));
+            });
+
+            zoomed = player.FrameMatrix.Value;
+            player.IsMoveMode.Value = false;
+            player.IsCameraMode.Value = true;
+            window.MouseWheel(point, new Vector(0, 1));
+            Assert.That(player.FrameMatrix.Value, Is.EqualTo(zoomed), "In camera mode the wheel belongs to the camera.");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task The_alt_keys_zoom_the_preview()
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("preview-zoom-keys", 1920, 1080);
+        // EditorHostView attaches the editor's commands this way.
+        var editView = new EditView { DataContext = editor };
+        TestShell.MainViewModel.ContextCommandManager.Attach(editView, SceneEditorExtension.Instance);
+        var window = new Window { Content = editView, Width = 1400, Height = 900 };
+        window.Show();
+        try
+        {
+            HeadlessTestHelpers.Render(3);
+            PlayerView view = window.GetVisualDescendants().OfType<PlayerView>().Single();
+            view.framePanel.Focus();
+            double fit = view.ScreenZoom!.Value;
+
+            window.KeyPress(Key.OemPlus, RawInputModifiers.Alt, PhysicalKey.Equal, "=");
+            window.KeyRelease(Key.OemPlus, RawInputModifiers.Alt, PhysicalKey.Equal, "=");
+            double zoomedIn = view.ScreenZoom!.Value;
+            Assert.That(zoomedIn, Is.GreaterThan(fit));
+
+            window.KeyPress(Key.OemPlus, RawInputModifiers.Alt | RawInputModifiers.Shift, PhysicalKey.Equal, "+");
+            window.KeyRelease(Key.OemPlus, RawInputModifiers.Alt | RawInputModifiers.Shift, PhysicalKey.Equal, "+");
+            Assert.That(view.ScreenZoom, Is.GreaterThan(zoomedIn));
+
+            window.KeyPress(Key.OemMinus, RawInputModifiers.Alt, PhysicalKey.Minus, "-");
+            window.KeyRelease(Key.OemMinus, RawInputModifiers.Alt, PhysicalKey.Minus, "-");
+            Assert.That(view.ScreenZoom, Is.EqualTo(zoomedIn).Within(1e-3));
+
+            window.KeyPress(Key.D0, RawInputModifiers.Alt, PhysicalKey.Digit0, "0");
+            window.KeyRelease(Key.D0, RawInputModifiers.Alt, PhysicalKey.Digit0, "0");
+            Assert.That(editor.Player.FrameMatrix.Value, Is.EqualTo(BtlMatrix.Identity));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(Key.Right, 1)]
+    [TestCase(Key.Left, -1)]
+    public async Task The_arrow_keys_step_one_frame_after_the_seek_bar_was_clicked(Key key, int frames)
+    {
+        (_, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync(
+            "preview-seek-keys", 1920, 1080, duration: MediaTime.FromSeconds(60));
+        var editView = new EditView { DataContext = editor };
+        TestShell.MainViewModel.ContextCommandManager.Attach(editView, SceneEditorExtension.Instance);
+        var window = new Window { Content = editView, Width = 1400, Height = 900 };
+        window.Show();
+        try
+        {
+            HeadlessTestHelpers.Render(3);
+            PlayerView view = window.GetVisualDescendants().OfType<PlayerView>().Single();
+            Slider slider = Part<Slider>(view.Player, "PART_Slider");
+            Point point = HeadlessTestHelpers.Center(slider, window);
+            TimelineTestHost.WaitForHitTest(window, slider, point);
+
+            window.MouseDown(point, MouseButton.Left);
+            window.MouseUp(point, MouseButton.Left);
+            HeadlessTestHelpers.Settle();
+            MediaTime sought = editor.Player.CurrentFrame.Value;
+            Assert.That(sought, Is.GreaterThan(MediaTime.Zero), "The click must seek.");
+
+            PhysicalKey physical = key == Key.Right ? PhysicalKey.ArrowRight : PhysicalKey.ArrowLeft;
+            window.KeyPress(key, RawInputModifiers.None, physical, null);
+            window.KeyRelease(key, RawInputModifiers.None, physical, null);
+            HeadlessTestHelpers.Settle();
+
+            Assert.That(editor.Player.CurrentFrame.Value,
+                Is.EqualTo(sought + MediaTime.FromFrames(frames, editor.Player.GetFrameRate())));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task The_frame_outline_stays_one_screen_pixel_outside_the_image()
+    {
+        EditViewModel editor = await OpenEditor();
+        PlayerViewModel player = editor.Player;
+        var view = new PlayerView { DataContext = player };
+        var window = new Window { Content = view, Width = 800, Height = 600 };
+        try
+        {
+            await Prepare(view, window);
+            foreach (float zoom in new[] { 1f, 2f, 0.5f })
+            {
+                player.FrameMatrix.Value = BtlMatrix.CreateScale(zoom, zoom);
+                HeadlessTestHelpers.Settle();
+
+                Assert.Multiple(() =>
+                {
+                    Assert.That(view.imageBackground.BoxShadow[0].Spread, Is.EqualTo(1 / zoom).Within(1e-6));
+                    Assert.That(view.imageBackground.Bounds, Is.EqualTo(view.image.Bounds));
+                });
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Changing_the_resolution_pauses_first_and_keeping_it_does_not()
+    {
+        EditViewModel editor = await OpenEditor();
+        PlayerViewModel player = editor.Player;
+        var view = new PlayerView { DataContext = player };
+        var window = new Window { Content = view, Width = 800, Height = 600 };
+        try
+        {
+            await Prepare(view, window);
+            player.IsPlaying.Value = true;
+
+            await view.ChangePreviewScaleAsync(player, RenderScale.Full);
+            Assert.That(player.IsPlaying.Value, Is.True);
+
+            Choose(view.resolutionComboBox, window, Array.IndexOf(editor.PreviewScaleOptions, RenderScale.Half));
+            await HeadlessTestHelpers.WaitUntilAsync(() => editor.PreviewScale.Value == RenderScale.Half);
+            HeadlessTestHelpers.Settle();
+            HeadlessTestHelpers.Render();
+            Assert.Multiple(() =>
+            {
+                Assert.That(player.IsPlaying.Value, Is.False);
+                Assert.That(ShownText(view.resolutionComboBox), Is.EqualTo(Strings.RenderScale_Half));
+            });
+
+            editor.PreviewScale.Value = RenderScale.FitToPreviewer;
+            HeadlessTestHelpers.Settle();
+            HeadlessTestHelpers.Render();
+            Assert.That(ShownText(view.resolutionComboBox), Is.EqualTo(Strings.RenderScale_FitToPreviewer_Short));
+        }
+        finally
+        {
+            await player.Pause();
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task The_last_resolution_chosen_during_a_pause_wins()
+    {
+        EditViewModel editor = await OpenEditor();
+        PlayerViewModel player = editor.Player;
+        var view = new PlayerView { DataContext = player };
+        var window = new Window { Content = view, Width = 800, Height = 600 };
+        try
+        {
+            await Prepare(view, window);
+
+            // The first choice waits for the pause, and the second comes back to the scale in use.
+            player.IsPlaying.Value = true;
+            await Task.WhenAll(
+                view.ChangePreviewScaleAsync(player, RenderScale.Half),
+                view.ChangePreviewScaleAsync(player, RenderScale.Full));
+            HeadlessTestHelpers.Settle();
+            Assert.That(editor.PreviewScale.Value, Is.EqualTo(RenderScale.Full));
+
+            player.IsPlaying.Value = true;
+            await Task.WhenAll(
+                view.ChangePreviewScaleAsync(player, RenderScale.Half),
+                view.ChangePreviewScaleAsync(player, RenderScale.Quarter));
+            HeadlessTestHelpers.Settle();
+            Assert.That(editor.PreviewScale.Value, Is.EqualTo(RenderScale.Quarter));
+        }
+        finally
+        {
+            await player.Pause();
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task The_resolution_box_goes_back_when_the_pause_fails()
+    {
+        EditViewModel editor = await OpenEditor();
+        PlayerViewModel player = editor.Player;
+        var view = new PlayerView { DataContext = player };
+        var window = new Window { Content = view, Width = 800, Height = 600 };
+        try
+        {
+            await Prepare(view, window);
+            RenderScale inUse = editor.PreviewScale.Value;
+            // A pause still running is what the next caller waits for.
+            FieldInfo pauseTask = typeof(PlayerViewModel).GetField("_pauseTask", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var pause = new TaskCompletionSource();
+            pauseTask.SetValue(player, pause.Task);
+
+            view.resolutionComboBox.SelectedItem = RenderScale.Half;
+            HeadlessTestHelpers.Settle();
+            Assert.That(view.resolutionComboBox.SelectedItem, Is.EqualTo(RenderScale.Half));
+
+            pause.SetException(new InvalidOperationException("The pause failed."));
+            await pause.Task.ContinueWith(static _ => { }, TaskScheduler.Default);
+            HeadlessTestHelpers.Settle();
+            HeadlessTestHelpers.Render();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(editor.PreviewScale.Value, Is.EqualTo(inUse));
+                Assert.That(view.resolutionComboBox.SelectedItem, Is.EqualTo(inUse));
+                Assert.That(pauseTask.GetValue(player), Is.SameAs(pause.Task), "Going back must not start another pause.");
+            });
+        }
+        finally
+        {
+            await player.Pause();
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task The_checkerboard_command_turns_the_setting_on_and_off()
+    {
+        EditorConfig config = TestShell.Configuration.EditorConfig;
+        bool saved = config.IsPreviewCheckerboardEnabled.Value;
+        config.IsPreviewCheckerboardEnabled.Value = false;
+        EditViewModel editor = await OpenEditor();
+        var toggle = new ContextCommandExecution("editor.togglePreviewCheckerboard");
+        try
+        {
+            await SceneEditorExtension.Instance.RunAsync(editor, toggle);
+            bool on = config.IsPreviewCheckerboardEnabled.Value;
+            await SceneEditorExtension.Instance.RunAsync(editor, toggle);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(on, Is.True);
+                Assert.That(config.IsPreviewCheckerboardEnabled.Value, Is.False);
+            });
+        }
+        finally
+        {
+            config.IsPreviewCheckerboardEnabled.Value = saved;
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task The_view_toggles_and_the_settings_stay_in_step()
+    {
+        EditorConfig config = TestShell.Configuration.EditorConfig;
+        bool guides = config.IsPreviewGuideEnabled.Value;
+        bool onion = config.IsOnionSkinEnabled.Value;
+        bool checkerboard = config.IsPreviewCheckerboardEnabled.Value;
+        config.IsPreviewGuideEnabled.Value = false;
+        config.IsOnionSkinEnabled.Value = false;
+        config.IsPreviewCheckerboardEnabled.Value = false;
+        EditViewModel editor = await OpenEditor();
+        var view = new PlayerView { DataContext = editor.Player };
+        var window = new Window { Content = view, Width = 800, Height = 600 };
+        try
+        {
+            await Prepare(view, window);
+
+            view.guidesToggle.IsChecked = true;
+            view.onionSkinToggle.IsChecked = true;
+            view.checkerboardToggle.IsChecked = true;
+            HeadlessTestHelpers.Render();
+            Assert.Multiple(() =>
+            {
+                Assert.That(config.IsPreviewGuideEnabled.Value, Is.True);
+                Assert.That(config.IsOnionSkinEnabled.Value, Is.True);
+                Assert.That(config.IsPreviewCheckerboardEnabled.Value, Is.True);
+            });
+
+            config.IsPreviewGuideEnabled.Value = false;
+            config.IsOnionSkinEnabled.Value = false;
+            config.IsPreviewCheckerboardEnabled.Value = false;
+            HeadlessTestHelpers.Render();
+            Assert.Multiple(() =>
+            {
+                Assert.That(view.guidesToggle.IsChecked, Is.False);
+                Assert.That(view.onionSkinToggle.IsChecked, Is.False);
+                Assert.That(view.checkerboardToggle.IsChecked, Is.False);
+            });
+        }
+        finally
+        {
+            window.Close();
+            config.IsPreviewGuideEnabled.Value = guides;
+            config.IsOnionSkinEnabled.Value = onion;
+            config.IsPreviewCheckerboardEnabled.Value = checkerboard;
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_part_of_the_preview_copied_as_an_image_goes_to_the_clipboard()
+    {
+        EditViewModel editor = await OpenEditor();
+        var view = new PlayerView { DataContext = editor.Player };
+        var window = new Window { Content = view, Width = 1200, Height = 800 };
+        FAMenuFlyoutItem? copyAsImage = null;
+        using IDisposable opened = Control.LoadedEvent.AddClassHandler<FAMenuFlyoutItem>((item, _) =>
+        {
+            if (item.Text == Strings.CopyAsImage)
+                copyAsImage = item;
+        });
+        try
+        {
+            await Prepare(view, window);
+            // The part is copied at the scene's scale, not at the preview's. Its upper half is red and green.
+            double scale = editor.Scene.FrameSize.Value.Width / view.image.Bounds.Width;
+            var quarter = new Size(40 * scale, 22.5 * scale);
+            AddRectangle(editor.Scene, BtlColors.Red, new Rect(quarter));
+            AddRectangle(editor.Scene, BtlColors.Lime, new Rect(new Point(quarter.Width, 0), quarter));
+
+            editor.Player.SelectPreviewTool(PreviewTool.Crop);
+            HeadlessTestHelpers.Render();
+            Point start = PreviewCenter(view, window);
+            Point end = start + new Vector(80, 45);
+            window.MouseDown(start, MouseButton.Left);
+            window.MouseMove(end, RawInputModifiers.LeftMouseButton);
+            window.MouseUp(end, MouseButton.Left);
+            await HeadlessTestHelpers.WaitUntilAsync(() => copyAsImage is not null);
+
+            await window.Clipboard!.ClearAsync();
+            copyAsImage!.RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+            Avalonia.Media.Imaging.Bitmap? copied = null;
+            for (int attempt = 0; copied is null && attempt < 200; attempt++)
+            {
+                await Task.Delay(20);
+                copied = await window.Clipboard!.TryGetBitmapAsync();
+            }
+
+            Assert.That(copied, Is.Not.Null);
+            using var stream = new MemoryStream();
+            copied!.Save(stream, Avalonia.Media.Imaging.PngBitmapEncoderOptions.Default);
+            stream.Position = 0;
+            using SKBitmap picture = SKBitmap.Decode(stream);
+            Assert.Multiple(() =>
+            {
+                Assert.That(picture.Width, Is.EqualTo(80 * scale).Within(1.5));
+                Assert.That(picture.Height, Is.EqualTo(45 * scale).Within(1.5));
+                Assert.That(picture.GetPixel(picture.Width / 4, picture.Height / 4), Is.EqualTo(SKColors.Red));
+                Assert.That(picture.GetPixel(picture.Width * 3 / 4, picture.Height / 4), Is.EqualTo(SKColors.Lime));
+                Assert.That(picture.GetPixel(picture.Width / 2, picture.Height * 3 / 4).Alpha, Is.Zero);
+            });
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    // The bounds count from the middle of the frame.
+    private static void AddRectangle(Scene scene, BtlColor color, Rect bounds)
+    {
+        var element = new Element { Length = { Value = scene.Duration.Value }, ZIndex = { Value = scene.Children.Count } };
+        element.AddObject(new RectShape
+        {
+            Width = { Value = (float)bounds.Width },
+            Height = { Value = (float)bounds.Height },
+            Fill = { Value = new Beutl.Media.SolidColorBrush(color) },
+            Transform =
+            {
+                Value = new TranslateTransform { X = { Value = (float)bounds.Center.X }, Y = { Value = (float)bounds.Center.Y } }
+            }
+        });
+        scene.Children.Add(element);
+    }
+}

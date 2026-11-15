@@ -1188,3 +1188,1193 @@ public class PathEditorInteractionTests
         editor.Key(Key.P);
         editor.MouseDown(new(350, 220), MouseButton.Left);
         editor.MouseMove(new(370, 230), RawInputModifiers.LeftMouseButton);
+        editor.Key(Key.Escape);
+        editor.MouseUp(new(370, 230), MouseButton.Left);
+        Assert.That(editor.Figure.Segments, Has.Count.EqualTo(3));
+        Assert.That(editor.Editor.HistoryManager.UndoCount, Is.Zero);
+    }
+
+    [AvaloniaTest]
+    [TestCase(Key.F8, true)]
+    [TestCase(Key.Escape, false)]
+    public async Task Only_the_configured_cancel_key_rolls_back_a_point_drag(Key key, bool cancels)
+    {
+        using var editor = await Fixture.Create();
+        var manager = new ContextCommandManager(new ContextCommandSettingsStore([], persist: false), new NotificationService());
+        manager.Register(PathEditorTabExtension.Instance);
+        var cancel = manager.GetDefinitions<PathEditorTabExtension>().Single(entry => entry.Definition.Id == "pathEditor.cancel");
+        manager.ChangeKeyGesture(cancel, new KeyGesture(Key.F8), ContextCommandManager.CurrentPlatform);
+
+        var previous = AppHelper.GetContextCommandManager;
+        AppHelper.GetContextCommandManager = () => manager;
+        try
+        {
+            var point = editor.Figure.Segments[0].GetEndPoint();
+            editor.MouseDown(new(80, 100), MouseButton.Left);
+            editor.MouseMove(new(110, 120), RawInputModifiers.LeftMouseButton);
+            Assert.That(point.Value, Is.EqualTo(new BtlPoint(110, 120)));
+
+            editor.Key(key);
+            editor.MouseUp(new(110, 120), MouseButton.Left);
+            Assert.Multiple(() =>
+            {
+                Assert.That(point.Value, Is.EqualTo(cancels ? new BtlPoint(80, 100) : new BtlPoint(110, 120)));
+                Assert.That(editor.Editor.HistoryManager.UndoCount, Is.EqualTo(cancels ? 0 : 1));
+                Assert.That(editor.View.SkipUpdatePosition, Is.False);
+            });
+        }
+        finally
+        {
+            AppHelper.GetContextCommandManager = previous;
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Escape_keeps_a_nudge_made_just_before_the_gesture_in_its_own_entry(bool pen)
+    {
+        using var editor = await Fixture.Create();
+        Element element = editor.Editor.Scene.Children.Single();
+        MediaTime start = element.Start.Value;
+        Point from = pen ? new(350, 220) : new(80, 100);
+        if (pen) editor.Key(Key.P);
+
+        ((IElementNudgeService)editor.Editor.GetService(typeof(IElementNudgeService))!)
+            .Nudge(editor.Editor.Scene, [element], 1);
+        editor.MouseDown(from, MouseButton.Left);
+        editor.MouseMove(from + new Vector(30, 20), RawInputModifiers.LeftMouseButton);
+        editor.Key(Key.Escape);
+        editor.MouseUp(from + new Vector(30, 20), MouseButton.Left);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(editor.Figure.Segments, Has.Count.EqualTo(3));
+            Assert.That(editor.Figure.Segments[0].GetEndPoint().Value, Is.EqualTo(new BtlPoint(80, 100)));
+            Assert.That(element.Start.Value, Is.GreaterThan(start));
+            Assert.That(editor.Editor.HistoryManager.UndoCount, Is.EqualTo(1));
+            Assert.That(editor.Editor.HistoryManager.PeekUndo()!.Name, Is.EqualTo("CommandNames.MoveElement"));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Finishing_path_editing_clears_the_inspector_and_shows_the_empty_state()
+    {
+        using var editor = await Fixture.Create();
+        editor.Click(80, 100);
+        editor.Model.FigureContext.Value = null;
+        HeadlessTestHelpers.Render(3);
+        Assert.That(editor.View.FindControl<Canvas>("canvas")!.Children.OfType<Thumb>(), Is.Empty);
+        Assert.That(editor.View.FindControl<Vector2Editor<float>>("PointPosition")!.IsEnabled, Is.False);
+        Assert.That(editor.View.FindControl<Avalonia.Controls.TextBlock>("EmptyHint")!.IsVisible, Is.True);
+    }
+
+    [AvaloniaTest]
+    public async Task Coordinate_fields_move_selected_points_and_fit_keeps_them_visible()
+    {
+        using var editor = await Fixture.Create();
+        editor.Click(80, 100);
+        editor.Click(180, 100, RawInputModifiers.Shift);
+        var positionEditor = editor.View.FindControl<Vector2Editor<float>>("PointPosition")!;
+        Assert.That(positionEditor.FirstValue, Is.EqualTo(130));
+        var input = positionEditor.GetVisualDescendants().OfType<TextBox>().Single(t => t.Name == "PART_InnerFirstTextBox");
+        input.Focus();
+        input.SelectAll();
+        editor.Window.KeyTextInput("150");
+        editor.View.Focus();
+        HeadlessTestHelpers.Render(2);
+        Assert.That(editor.Figure.Segments[0].GetEndPoint().Value.X, Is.EqualTo(100));
+        Assert.That(editor.Figure.Segments[1].GetEndPoint().Value.X, Is.EqualTo(200));
+        Assert.That(editor.Editor.HistoryManager.UndoCount, Is.EqualTo(1));
+        editor.Key(Key.D2, RawInputModifiers.Shift);
+        foreach (var thumb in editor.View.GetSelectedAnchors())
+        {
+            var position = PathEditorHelper.GetCanvasPosition(thumb);
+            Assert.That(position.X, Is.InRange(30, editor.View.Bounds.Width - 30));
+            Assert.That(position.Y, Is.InRange(30, editor.View.Bounds.Height - 30));
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("Escape")]
+    [TestCase("Undo")]
+    [TestCase("Release")]
+    public async Task A_header_drag_of_the_selection_position_is_one_gesture(string end)
+    {
+        using PointerLockScope pointerLock = PointerLockScope.Off(TestShell.Configuration.EditorConfig);
+        using var editor = await Fixture.Create();
+        // The window reads the pointer lock setting through this.
+        Beutl.Controls.ControlConfiguration.SetConfiguration(editor.Window, TestShell.Configuration);
+        HistoryManager history = editor.Editor.HistoryManager;
+        editor.Click(80, 100);
+        editor.Click(180, 100, RawInputModifiers.Shift);
+        // An earlier edit, which an Undo during the drag must keep.
+        editor.Key(Key.Right);
+        string before = CoreSerializer.SerializeToJsonObject(editor.Figure).ToJsonString();
+        int undoCount = history.UndoCount;
+        var header = editor.View.FindControl<Vector2Editor<float>>("PointPosition")!
+            .GetVisualDescendants().OfType<Avalonia.Controls.TextBlock>()
+            .Single(t => t.Name == "PART_HeaderFirstTextBlock");
+        HeadlessTestHelpers.Render(2);
+        Point start = header.TranslatePoint(new(header.Bounds.Width / 2, header.Bounds.Height / 2), editor.Window)!.Value;
+        editor.Window.MouseDown(start, MouseButton.Left);
+        editor.Window.MouseMove(start + new Point(40, 0), RawInputModifiers.LeftMouseButton);
+        HeadlessTestHelpers.Render(2);
+        Assert.That(CoreSerializer.SerializeToJsonObject(editor.Figure).ToJsonString(), Is.Not.EqualTo(before),
+            "precondition: the drag moved the points");
+
+        if (end == "Escape")
+            editor.Window.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.None, null);
+        else if (end == "Undo")
+            await editor.Editor.UndoAsync();
+        if (end != "Release")
+        {
+            // A cancelled drag is over: the pointer moving on writes nothing.
+            editor.Window.MouseMove(start + new Point(80, 0), RawInputModifiers.LeftMouseButton);
+        }
+
+        editor.Window.MouseUp(start + new Point(80, 0), MouseButton.Left);
+        HeadlessTestHelpers.Render(3);
+
+        if (end == "Release")
+        {
+            Assert.That(history.UndoCount, Is.EqualTo(undoCount + 1), "The drag is one entry.");
+            await editor.Editor.UndoAsync();
+            HeadlessTestHelpers.Render(3);
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(CoreSerializer.SerializeToJsonObject(editor.Figure).ToJsonString(), Is.EqualTo(before));
+            Assert.That(history.UndoCount, Is.EqualTo(undoCount));
+            Assert.That(editor.Selected, Has.Length.EqualTo(2), "The points stay selected.");
+            // A cancel shows the reverted position in the box.
+            if (end != "Release")
+                Assert.That(editor.View.FindControl<Vector2Editor<float>>("PointPosition")!.FirstValue, Is.EqualTo(131));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task The_selection_position_follows_changes_it_did_not_make()
+    {
+        using var editor = await Fixture.Create();
+        HistoryManager history = editor.Editor.HistoryManager;
+        editor.Click(80, 100);
+        editor.Click(180, 100, RawInputModifiers.Shift);
+        var box = editor.View.FindControl<Vector2Editor<float>>("PointPosition")!;
+        var first = (LineSegment)editor.Figure.Segments[0];
+        Task Shows(float x, string change) => HeadlessTestHelpers.WaitUntilAsync(
+            () => box.FirstValue == x, message: $"The box shows {box.FirstValue}, not {x}, after {change}.");
+        await Shows(130, "the selection");
+
+        // As another tab's property editor records it.
+        first.Point.Value = new BtlPoint(60, 100);
+        history.Commit();
+        await Shows(120, "an edit made elsewhere");
+        await editor.Editor.UndoAsync();
+        await Shows(130, "Undo");
+        await editor.Editor.RedoAsync();
+        await Shows(120, "Redo");
+
+        first.Point.SetKeyFrameAnimation(new KeyFrameAnimation<BtlPoint>
+        {
+            KeyFrames =
+            {
+                new KeyFrame<BtlPoint> { Value = { Value = new(60, 100) }, KeyTime = { Value = MediaTime.Zero } },
+                new KeyFrame<BtlPoint> { Value = { Value = new(0, 100) }, KeyTime = { Value = MediaTime.FromSeconds(2) } },
+            },
+        });
+        history.Commit();
+        ((IEditorClock)editor.Editor.GetService(typeof(IEditorClock))!).Seek(MediaTime.FromSeconds(2));
+        await Shows(90, "a key frame moved the point");
+    }
+
+    // The renders that the typed digits cause read the box back while it is being typed in.
+    [AvaloniaTest]
+    public async Task Typing_a_selection_position_is_not_rewritten_by_the_renders_it_causes()
+    {
+        using var editor = await Fixture.Create();
+        editor.Click(80, 100);
+        editor.Click(180, 100, RawInputModifiers.Shift);
+        var box = editor.View.FindControl<Vector2Editor<float>>("PointPosition")!;
+        TextBox text = box.GetVisualDescendants().OfType<TextBox>().Single(t => t.Name == "PART_InnerFirstTextBox");
+        HeadlessTestHelpers.Render(2);
+        text.Focus();
+        text.SelectAll();
+
+        foreach (string typed in new[] { "1", "5", ".", "2", "5" })
+        {
+            editor.Window.KeyTextInput(typed);
+            for (int i = 0; i < 3; i++)
+            {
+                HeadlessTestHelpers.Render();
+                await Beutl.Graphics.Rendering.RenderThread.Dispatcher.InvokeAsync(static () => { });
+            }
+
+            HeadlessTestHelpers.Render();
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(text.Text, Is.EqualTo("15.25"));
+            Assert.That(((LineSegment)editor.Figure.Segments[0]).Point.Value.X, Is.EqualTo(15.25f - 50));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Bend_drag_on_an_edge_follows_the_pointer_and_undo_restores_the_line()
+    {
+        using var editor = await Fixture.Create();
+        editor.Key(Key.B);
+        editor.Drag(new(130, 100), new(130, 145));
+        var segment = editor.Figure.Segments[1];
+        Assert.That(segment, Is.TypeOf<CubicBezierSegment>());
+        var middle = PathEditingOperations.Evaluate(new BtlPoint(80, 100), segment, .5f, new CompositionContext(MediaTime.Zero) { Fonts = TestShell.FontManager });
+        Assert.That(middle.Y, Is.EqualTo(145).Within(.1));
+        Assert.That(editor.Editor.HistoryManager.UndoCount, Is.EqualTo(1));
+        editor.Editor.HistoryManager.Undo();
+        Assert.That(editor.Figure.Segments[1], Is.TypeOf<LineSegment>());
+    }
+
+    [AvaloniaTest]
+    public async Task Point_inspector_uses_only_related_control_points_and_standard_menus()
+    {
+        using var editor = await Fixture.Create();
+        editor.Key(Key.B);
+        editor.Click(180, 100);
+        editor.Key(Key.V);
+        var curve = (CubicBezierSegment)editor.Figure.Segments[1];
+        var list = editor.View.FindControl<ItemsControl>("PointPropertyList")!;
+        var properties = editor.Model.PointProperties.Value;
+        var controls = list.GetVisualDescendants().OfType<Vector2Editor<float>>().ToArray();
+        var next = (CubicBezierSegment)editor.Figure.Segments[2];
+        Assert.That(controls.Select(c => ((PropertyEditorViewModel)c.DataContext!).PropertyAdapter.GetEngineProperty()),
+            Is.EqualTo(new Beutl.IProperty[] { curve.EndPoint, curve.ControlPoint2, next.ControlPoint1 }));
+        Assert.That(controls.Select(c => c.Header), Is.EqualTo(new[]
+        {
+            GraphicsStrings.Position, Strings.PathEditor_IncomingControlPoint, Strings.PathEditor_OutgoingControlPoint
+        }));
+        foreach (var control in controls)
+        {
+            Assert.That(control.EditorStyle, Is.EqualTo(PropertyEditorStyle.Normal));
+            Assert.That(control.MenuContent, Is.TypeOf<PropertyEditorMenu>());
+            Assert.That(control.Margin, Is.EqualTo(new Thickness(4, 0)));
+            Assert.That(((PropertyEditorViewModel)control.DataContext!).GetService(typeof(Element)),
+                Is.SameAs(editor.Model.Element.Value));
+        }
+        Assert.That(editor.View.FindControl<Border>("PointProperties")!.Padding.Left, Is.Zero);
+        Assert.That(editor.View.FindControl<Vector2Editor<float>>("PointPosition")!.IsVisible, Is.False);
+
+        var controlPoint = controls.Single(c => ReferenceEquals(
+            ((PropertyEditorViewModel)c.DataContext!).PropertyAdapter.GetEngineProperty(), curve.ControlPoint2));
+        var context = (PropertyEditorViewModel)controlPoint.DataContext!;
+        var input = controlPoint.GetVisualDescendants().OfType<TextBox>().Single(t => t.Name == "PART_InnerFirstTextBox");
+        int undo = editor.Editor.HistoryManager.UndoCount;
+        BtlPoint previous = curve.ControlPoint2.Value;
+        input.BringIntoView();
+        HeadlessTestHelpers.Render(2);
+        input.Focus();
+        input.SelectAll();
+        editor.Window.KeyTextInput("115");
+        editor.View.Focus();
+        HeadlessTestHelpers.Render(2);
+        Assert.That(curve.ControlPoint2.Value, Is.EqualTo(new BtlPoint(115, previous.Y)));
+        Assert.That(editor.Editor.HistoryManager.UndoCount, Is.EqualTo(undo + 1));
+        Assert.That(editor.Model.PointProperties.Value, Is.SameAs(properties));
+        var controlThumb = editor.View.FindThumb(curve, curve.ControlPoint2)!;
+        Assert.That(PathEditorHelper.GetCanvasPosition(controlThumb).X, Is.EqualTo(115));
+
+        var menu = (PropertyEditorMenu)controlPoint.MenuContent!;
+        var button = menu.GetVisualDescendants().OfType<Button>().Single();
+        editor.ClickControl(button);
+        var flyout = (FAMenuFlyout)button.ContextFlyout!;
+        Assert.That(flyout.IsOpen, Is.True);
+        var reset = flyout.Items.OfType<FAMenuFlyoutItem>().Single(item => item.Text == Strings.Reset);
+        Assert.That(reset.Command, Is.Not.Null);
+        Assert.That(reset.IsEnabled, Is.True);
+        editor.ClickControl(reset);
+        Assert.That(curve.ControlPoint2.Value, Is.EqualTo(default(BtlPoint)));
+        Assert.That(editor.Editor.HistoryManager.UndoCount, Is.EqualTo(undo + 2));
+        editor.Editor.HistoryManager.Undo();
+        HeadlessTestHelpers.Render(2);
+        Assert.That(curve.ControlPoint2.Value, Is.EqualTo(new BtlPoint(115, previous.Y)));
+
+        context.PrepareToEditAnimation();
+        HeadlessTestHelpers.Render(2);
+        Assert.That(curve.ControlPoint2.GetKeyFrameAnimation(), Is.Not.Null);
+        Assert.That(controlPoint.KeyFrameCount, Is.GreaterThan(0));
+        Assert.That(controlPoint.MenuContent, Is.SameAs(menu));
+        editor.Click(80, 100);
+        Assert.That(context.IsDisposed, Is.True);
+        Assert.That(((PropertyEditorViewModel)editor.Model.PointProperties.Value[0]).PropertyAdapter.GetEngineProperty(),
+            Is.SameAs(editor.Figure.Segments[0].GetEndPoint()));
+    }
+
+    [AvaloniaTest]
+    public async Task Clicking_an_outgoing_handle_keeps_its_anchor_and_related_properties()
+    {
+        using var editor = await Fixture.Create();
+        editor.Key(Key.B);
+        editor.Click(180, 100);
+        editor.Key(Key.V);
+        var anchor = editor.Figure.Segments[1];
+        var outgoing = (CubicBezierSegment)editor.Figure.Segments[2];
+        var properties = editor.Model.PointProperties.Value;
+        BtlPoint point = outgoing.ControlPoint1.Value;
+        editor.Click(point.X, point.Y);
+        Assert.That(editor.Model.SelectedOperation.Value, Is.SameAs(anchor));
+        Assert.That(editor.Model.PointProperties.Value, Is.SameAs(properties));
+        Assert.That(((PropertyEditorViewModel)properties[0]).PropertyAdapter.GetEngineProperty(), Is.SameAs(anchor.GetEndPoint()));
+        Assert.That(((PropertyEditorViewModel)properties[2]).PropertyAdapter.GetEngineProperty(), Is.SameAs(outgoing.ControlPoint1));
+    }
+
+    [AvaloniaTest]
+    public async Task Editing_the_outgoing_control_does_not_edit_unrelated_points_in_either_segment()
+    {
+        using var editor = await Fixture.Create();
+        editor.Key(Key.B);
+        editor.Click(180, 100);
+        editor.Key(Key.V);
+        var anchor = (CubicBezierSegment)editor.Figure.Segments[1];
+        var next = (CubicBezierSegment)editor.Figure.Segments[2];
+        BtlPoint unrelated = anchor.ControlPoint1.Value;
+        BtlPoint otherHandle = next.ControlPoint2.Value;
+        BtlPoint previous = next.ControlPoint1.Value;
+        var control = editor.View.FindControl<ItemsControl>("PointPropertyList")!
+            .GetVisualDescendants().OfType<Vector2Editor<float>>().Last();
+        var input = control.GetVisualDescendants().OfType<TextBox>().Single(t => t.Name == "PART_InnerFirstTextBox");
+        input.BringIntoView();
+        input.Focus();
+        input.SelectAll();
+        editor.Window.KeyTextInput("220");
+        editor.View.Focus();
+        HeadlessTestHelpers.Render(3);
+        Assert.That(next.ControlPoint1.Value, Is.EqualTo(new BtlPoint(220, previous.Y)));
+        Assert.That(anchor.ControlPoint1.Value, Is.EqualTo(unrelated));
+        Assert.That(next.ControlPoint2.Value, Is.EqualTo(otherHandle));
+        Assert.That(anchor.EndPoint.Value, Is.EqualTo(new BtlPoint(180, 100)));
+        Assert.That(next.EndPoint.Value, Is.EqualTo(new BtlPoint(280, 180)));
+        editor.Editor.HistoryManager.Undo();
+        Assert.That(next.ControlPoint1.Value, Is.EqualTo(previous));
+    }
+
+    [AvaloniaTest]
+    public async Task A_handle_click_changes_the_active_point_without_losing_the_group_selection()
+    {
+        using var editor = await Fixture.Create();
+        editor.Key(Key.B);
+        editor.Click(180, 100);
+        editor.Key(Key.V);
+        editor.Click(80, 100, RawInputModifiers.Shift);
+        var next = (CubicBezierSegment)editor.Figure.Segments[1];
+        var point = next.ControlPoint1.Value;
+        editor.Click(point.X, point.Y);
+        Assert.That(editor.View.GetSelectedAnchors(), Has.Length.EqualTo(2));
+        Assert.That(editor.Model.SelectedOperation.Value, Is.SameAs(editor.Figure.Segments[0]));
+        Assert.That(editor.Model.PointProperties.Value, Has.Count.EqualTo(2));
+        Assert.That(((PropertyEditorViewModel)editor.Model.PointProperties.Value[1]).PropertyAdapter.GetEngineProperty(),
+            Is.SameAs(next.ControlPoint1));
+    }
+
+    [AvaloniaTest]
+    public async Task Point_inspector_updates_when_the_adjacent_segment_changes_and_undo_restores_it()
+    {
+        using var editor = await Fixture.Create();
+        editor.Key(Key.B);
+        editor.Click(180, 100);
+        editor.Key(Key.V);
+        var anchor = (CubicBezierSegment)editor.Figure.Segments[1];
+        var next = (CubicBezierSegment)editor.Figure.Segments[2];
+        var outgoingEditor = (PropertyEditorViewModel)editor.Model.PointProperties.Value[2];
+        editor.Editor.HistoryManager.ExecuteInTransaction(() =>
+            editor.Figure.Segments[2] = new LineSegment(280, 180));
+        HeadlessTestHelpers.Render(3);
+        Assert.That(editor.Model.SelectedOperation.Value, Is.SameAs(anchor));
+        Assert.That(editor.Model.PointProperties.Value, Has.Count.EqualTo(2));
+        Assert.That(outgoingEditor.IsDisposed, Is.True);
+        editor.Editor.HistoryManager.Undo();
+        HeadlessTestHelpers.Render(3);
+        Assert.That(editor.Model.PointProperties.Value, Has.Count.EqualTo(3));
+        Assert.That(((PropertyEditorViewModel)editor.Model.PointProperties.Value[2]).PropertyAdapter.GetEngineProperty(),
+            Is.SameAs(next.ControlPoint1));
+    }
+
+    [Test]
+    public void Point_relationships_respect_open_endpoints_and_closed_path_representation()
+    {
+        var figure = new PathFigure();
+        var first = PathEditingOperations.Cubic(new(10, 20), new(30, 40), new(50, 60));
+        var middle = PathEditingOperations.Cubic(new(70, 80), new(90, 100), new(110, 120));
+        var last = PathEditingOperations.Cubic(new(130, 140), new(150, 160), new(170, 180));
+        figure.Segments.Add(first);
+        figure.Segments.Add(middle);
+        figure.Segments.Add(last);
+        Check(first, first.EndPoint, middle.ControlPoint1);
+        Check(middle, middle.EndPoint, middle.ControlPoint2, last.ControlPoint1);
+        Check(last, last.EndPoint, last.ControlPoint2);
+        figure.IsClosed.Value = true;
+        Check(first, first.EndPoint, first.ControlPoint2, middle.ControlPoint1);
+        Check(last, last.EndPoint, last.ControlPoint2, first.ControlPoint1);
+        figure.StartPoint.Value = new(-10, -10);
+        Check(last, last.EndPoint, last.ControlPoint2);
+        figure.IsClosed.Value = false;
+        Check(first, first.EndPoint, first.ControlPoint2, middle.ControlPoint1);
+
+        void Check(PathSegment anchor, params Beutl.IProperty<BtlPoint>[] expected)
+        {
+            var actual = PathPointProperties.Get(figure, anchor, new CompositionContext(MediaTime.Zero) { Fonts = TestShell.FontManager });
+            Assert.That(actual.Select(p => p.Property), Is.EqualTo(expected));
+        }
+    }
+
+    [Test]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Shared_quadratic_and_conic_control_points_are_listed_once(bool conic)
+    {
+        var figure = new PathFigure();
+        PathSegment segment = conic ? new ConicSegment(new(30, 50), new(90, 10), .5f)
+            : new QuadraticBezierSegment(new(30, 50), new(90, 10));
+        figure.Segments.Add(segment);
+        figure.IsClosed.Value = true;
+        var properties = PathPointProperties.Get(figure, segment, new CompositionContext(MediaTime.Zero) { Fonts = TestShell.FontManager });
+        Assert.That(properties.Select(p => p.Property), Is.EqualTo(new[]
+        {
+            segment.GetEndPoint(), PathEditorHelper.GetControlPointProperties(segment).Single()
+        }));
+        Assert.That(properties[1].Role, Is.EqualTo(PathPointPropertyRole.Shared));
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public async Task Bend_creates_real_endpoint_handles_that_can_be_dragged_and_undone(bool last, bool independent)
+    {
+        using var editor = await Fixture.CreateCollapsed(last);
+        var anchor = (CubicBezierSegment)editor.Figure.Segments[last ? 2 : 0];
+        var next = (CubicBezierSegment)editor.Figure.Segments[last ? 0 : 1];
+        BtlPoint point = anchor.EndPoint.Value;
+        var incoming = editor.View.FindThumb(anchor, anchor.ControlPoint2)!;
+        var outgoing = editor.View.FindThumb(next, next.ControlPoint1)!;
+        var anchorThumb = editor.View.FindAnchorThumb(anchor)!;
+        Point position = PathEditorHelper.GetCanvasPosition(anchorThumb);
+        Assert.That(PathEditorHelper.GetCanvasPosition(incoming), Is.EqualTo(position));
+        Assert.That(PathEditorHelper.GetCanvasPosition(outgoing), Is.EqualTo(position));
+        Assert.That(editor.Editor.HistoryManager.UndoCount, Is.Zero);
+
+        editor.Key(Key.B);
+        editor.Click(position.X, position.Y);
+        editor.Key(Key.V);
+        BtlPoint bentIncoming = anchor.ControlPoint2.Value;
+        BtlPoint bentOutgoing = next.ControlPoint1.Value;
+        Assert.That(anchor.EndPoint.Value, Is.EqualTo(point));
+        Assert.That(bentIncoming, Is.Not.EqualTo(point));
+        Assert.That(bentOutgoing, Is.Not.EqualTo(point));
+        Assert.That(incoming.IsVisible && outgoing.IsVisible, Is.True);
+        Assert.That(editor.Editor.HistoryManager.UndoCount, Is.EqualTo(1));
+        Point from = PathEditorHelper.GetCanvasPosition(incoming);
+        Point to = from + new Vector(-26, -15);
+        Point expected = editor.View.Matrix.Invert().Transform(to);
+        editor.Drag(from, to, independent ? RawInputModifiers.Alt : RawInputModifiers.None);
+        Assert.That(anchor.EndPoint.Value, Is.EqualTo(point));
+        Assert.That(anchor.ControlPoint2.Value.X, Is.EqualTo(expected.X).Within(.02));
+        Assert.That(anchor.ControlPoint2.Value.Y, Is.EqualTo(expected.Y).Within(.02));
+        Assert.That(next.ControlPoint1.Value, independent ? Is.EqualTo(bentOutgoing) : Is.Not.EqualTo(bentOutgoing));
+        Assert.That(editor.Editor.HistoryManager.UndoCount, Is.EqualTo(2));
+        editor.Editor.HistoryManager.Undo();
+        Assert.That(anchor.ControlPoint2.Value, Is.EqualTo(bentIncoming));
+        Assert.That(next.ControlPoint1.Value, Is.EqualTo(bentOutgoing));
+        editor.Editor.HistoryManager.Undo();
+        editor.View.Refresh();
+        HeadlessTestHelpers.Render(3);
+        Assert.That(anchor.ControlPoint2.Value, Is.EqualTo(point));
+        Assert.That(next.ControlPoint1.Value, Is.EqualTo(point));
+        Assert.That(PathEditorHelper.GetCanvasPosition(incoming), Is.EqualTo(position));
+        Assert.That(PathEditorHelper.GetCanvasPosition(outgoing), Is.EqualTo(position));
+    }
+
+    [AvaloniaTest]
+    [TestCase("static")]
+    [TestCase("animated-anchor")]
+    [TestCase("animated-handles")]
+    [TestCase("coincident-neighbors")]
+    [TestCase("nearly-collapsed")]
+    public async Task Bend_toolbar_click_expands_collapsed_handles(string scenario)
+    {
+        using var editor = await Fixture.CreateCollapsed(false);
+        var anchor = (CubicBezierSegment)editor.Figure.Segments[0];
+        var next = (CubicBezierSegment)editor.Figure.Segments[1];
+        BtlPoint point = anchor.EndPoint.Value;
+        var context = new CompositionContext(MediaTime.Zero) { Fonts = TestShell.FontManager };
+        var animation = new KeyFrameAnimation<BtlPoint>();
+        animation.KeyFrames.Add(new KeyFrame<BtlPoint> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = point } });
+        var later = new KeyFrame<BtlPoint> { KeyTime = { Value = MediaTime.FromSeconds(1) }, Value = { Value = new(220, -70) } };
+        animation.KeyFrames.Add(later);
+        using (editor.Editor.HistoryManager.SuppressRecording())
+        {
+            if (scenario == "animated-anchor") anchor.EndPoint.SetKeyFrameAnimation(animation);
+            if (scenario == "animated-handles") anchor.ControlPoint2.SetKeyFrameAnimation(animation);
+            if (scenario == "coincident-neighbors")
+                editor.Figure.Segments[^1].GetEndPoint().Value = next.EndPoint.Value;
+            if (scenario == "nearly-collapsed")
+                anchor.ControlPoint2.Value = point + new Beutl.Graphics.Vector(.001f, -.001f);
+        }
+        BtlPoint originalIncoming = anchor.ControlPoint2.Evaluate(context);
+        editor.View.Refresh();
+        HeadlessTestHelpers.Render(3);
+        var tool = editor.View.GetVisualDescendants().OfType<StackPanel>().Single(p => p.Name == "PathTools")
+            .Children.OfType<RadioButton>().ElementAt(2);
+        editor.ClickControl(tool);
+        Assert.That(editor.View.Tool, Is.EqualTo(PathEditorTool.Bend));
+        Point position = PathEditorHelper.GetCanvasPosition(editor.View.FindAnchorThumb(anchor)!);
+        editor.Click(position.X, position.Y);
+        Assert.That(anchor.ControlPoint2.Evaluate(context), Is.Not.EqualTo(point), "incoming handle must expand");
+        Assert.That(next.ControlPoint1.Evaluate(context), Is.Not.EqualTo(point), "outgoing handle must expand");
+        Assert.That(anchor.EndPoint.Evaluate(context), Is.EqualTo(point));
+        Assert.That(later.Value.Value, Is.EqualTo(new BtlPoint(220, -70)), "a different keyframe must stay unchanged");
+        foreach (var property in PathPointProperties.Get(editor.Figure, anchor, context).Skip(1))
+        {
+            var thumb = editor.View.FindThumb(property.Owner, property.Property)!;
+            Assert.That(thumb.IsVisible, Is.True);
+            Assert.That(((Vector)(PathEditorHelper.GetCanvasPosition(thumb) - position)).Length, Is.GreaterThan(8));
+        }
+        Assert.That(editor.Editor.HistoryManager.UndoCount, Is.EqualTo(1));
+        editor.Editor.HistoryManager.Undo();
+        Assert.That(anchor.ControlPoint2.Evaluate(context), Is.EqualTo(originalIncoming));
+        Assert.That(next.ControlPoint1.Evaluate(context), Is.EqualTo(point));
+        if (scenario == "animated-anchor") Assert.That(anchor.EndPoint.GetKeyFrameAnimation(), Is.SameAs(animation));
+        if (scenario == "animated-handles") Assert.That(anchor.ControlPoint2.GetKeyFrameAnimation(), Is.SameAs(animation));
+    }
+
+    [AvaloniaTest]
+    public async Task Bend_at_an_explicit_closed_endpoint_toggles_only_its_own_handle()
+    {
+        using var editor = await Fixture.CreateCollapsed(last: true);
+        using (editor.Editor.HistoryManager.SuppressRecording())
+            editor.Figure.StartPoint.Value = new(190, 160);
+        editor.View.Refresh();
+        HeadlessTestHelpers.Render(3);
+        var anchor = (CubicBezierSegment)editor.Figure.Segments[^1];
+        var first = (CubicBezierSegment)editor.Figure.Segments[0];
+        BtlPoint unrelated = first.ControlPoint1.Value;
+        Point position = PathEditorHelper.GetCanvasPosition(editor.View.FindAnchorThumb(anchor)!);
+        editor.Key(Key.B);
+        editor.Click(position.X, position.Y);
+        Assert.That(anchor.ControlPoint2.Value, Is.Not.EqualTo(anchor.EndPoint.Value));
+        Assert.That(first.ControlPoint1.Value, Is.EqualTo(unrelated));
+        editor.Click(position.X, position.Y);
+        Assert.That(anchor.ControlPoint2.Value, Is.EqualTo(anchor.EndPoint.Value));
+        Assert.That(first.ControlPoint1.Value, Is.EqualTo(unrelated));
+        Assert.That(editor.Editor.HistoryManager.UndoCount, Is.EqualTo(2));
+    }
+
+    [AvaloniaTest]
+    public async Task Selecting_a_corner_does_not_expand_it_and_escape_cancels_only_the_handle_drag()
+    {
+        using var editor = await Fixture.CreateCollapsed(false);
+        var anchor = (CubicBezierSegment)editor.Figure.Segments[0];
+        var next = (CubicBezierSegment)editor.Figure.Segments[1];
+        BtlPoint original = anchor.EndPoint.Value;
+        var thumb = editor.View.FindThumb(anchor, anchor.ControlPoint2)!;
+        Point position = PathEditorHelper.GetCanvasPosition(thumb);
+        Assert.That(anchor.ControlPoint2.Value, Is.EqualTo(original));
+        Assert.That(next.ControlPoint1.Value, Is.EqualTo(original));
+        Assert.That(editor.Editor.HistoryManager.UndoCount, Is.Zero);
+        editor.Key(Key.B);
+        editor.Click(position.X, position.Y);
+        editor.Key(Key.V);
+        BtlPoint incoming = anchor.ControlPoint2.Value;
+        BtlPoint outgoing = next.ControlPoint1.Value;
+        Point from = PathEditorHelper.GetCanvasPosition(thumb);
+        editor.MouseDown(from, MouseButton.Left);
+        editor.MouseMove(from + new Vector(-30, -10), RawInputModifiers.LeftMouseButton);
+        editor.Key(Key.Escape);
+        editor.MouseUp(from + new Vector(-30, -10), MouseButton.Left);
+        HeadlessTestHelpers.Render(3);
+        Assert.That(anchor.ControlPoint2.Value, Is.EqualTo(incoming));
+        Assert.That(next.ControlPoint1.Value, Is.EqualTo(outgoing));
+        Assert.That(editor.Editor.HistoryManager.UndoCount, Is.EqualTo(1));
+        Assert.That(editor.Editor.HistoryManager.HasPendingOperations, Is.False);
+    }
+
+    [AvaloniaTest]
+    public async Task Bend_handles_under_zoom_and_rotation_follow_their_actual_coordinates()
+    {
+        using var editor = await Fixture.CreateCollapsed(false);
+        editor.View.Matrix = Matrix.CreateRotation(.2) * Matrix.CreateScale(1.3, 1.3) * Matrix.CreateTranslation(-130, 150);
+        HeadlessTestHelpers.Render(3);
+        var anchor = (CubicBezierSegment)editor.Figure.Segments[0];
+        Point position = PathEditorHelper.GetCanvasPosition(editor.View.FindAnchorThumb(anchor)!);
+        editor.Key(Key.B);
+        editor.Click(position.X, position.Y);
+        editor.Key(Key.V);
+        var thumb = editor.View.FindThumb(anchor, anchor.ControlPoint2)!;
+        Point from = PathEditorHelper.GetCanvasPosition(thumb);
+        Point to = from + new Vector(-30, 15);
+        Point expected = editor.View.Matrix.Invert().Transform(to);
+        editor.Drag(from, to);
+        Assert.That(anchor.ControlPoint2.Value.X, Is.EqualTo(expected.X).Within(.02));
+        Assert.That(anchor.ControlPoint2.Value.Y, Is.EqualTo(expected.Y).Within(.02));
+        Point actual = thumb.TranslatePoint(new Point(thumb.Bounds.Width / 2, thumb.Bounds.Height / 2),
+            editor.View.FindControl<Canvas>("canvas")!)!.Value;
+        Assert.That(actual.X, Is.EqualTo(to.X).Within(.51));
+        Assert.That(actual.Y, Is.EqualTo(to.Y).Within(.51));
+    }
+
+    [AvaloniaTest]
+    public async Task Preview_overlay_keeps_corner_handles_at_the_anchor_until_bend_is_used()
+    {
+        using var editor = await Fixture.CreateCollapsed(false);
+        var model = editor.Editor.Player.PathEditor;
+        model.FigureContext.Value = editor.Model.FigureContext.Value;
+        var overlay = new PathEditorView { DataContext = model };
+        editor.Window.Content = overlay;
+        HeadlessTestHelpers.Render(3);
+        var anchor = (CubicBezierSegment)editor.Figure.Segments[0];
+        model.SelectedOperation.Value = anchor;
+        HeadlessTestHelpers.Render(3);
+        var thumb = overlay.FindThumb(anchor, anchor.ControlPoint2)!;
+        var anchorThumb = overlay.GetSelectedAnchors().Single();
+        Point position = PathEditorHelper.GetCanvasPosition(anchorThumb);
+        Assert.That(PathEditorHelper.GetCanvasPosition(thumb), Is.EqualTo(position));
+        Assert.That(anchor.ControlPoint2.Value, Is.EqualTo(anchor.EndPoint.Value));
+        Assert.That(editor.Editor.HistoryManager.UndoCount, Is.Zero);
+        overlay.Tool = PathEditorTool.Bend;
+        editor.WaitForCanvasHit(anchorThumb, position);
+        editor.Click(position.X, position.Y);
+        Assert.That(anchor.ControlPoint2.Value, Is.Not.EqualTo(anchor.EndPoint.Value));
+        Assert.That(thumb.IsVisible, Is.True);
+        overlay.DataContext = null;
+        model.FigureContext.Value = null;
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Selecting_open_endpoints_shows_their_canvas_handle_at_the_actual_position(bool last)
+    {
+        using var editor = await Fixture.Create();
+        editor.Key(Key.B);
+        editor.Click(180, 100);
+        editor.Key(Key.V);
+        var curve = (CubicBezierSegment)editor.Figure.Segments[last ? 2 : 1];
+        var property = last ? curve.ControlPoint2 : curve.ControlPoint1;
+        editor.Click(last ? 280 : 80, last ? 180 : 100);
+        HeadlessTestHelpers.Render(3);
+        var thumb = editor.View.FindThumb(curve, property)!;
+        Assert.That(editor.Model.PointProperties.Value, Has.Count.EqualTo(2));
+        Assert.That(thumb.IsVisible, Is.True);
+        Assert.That(thumb.Bounds.Width, Is.GreaterThan(0));
+        Point point = thumb.TranslatePoint(new Point(thumb.Bounds.Width / 2, thumb.Bounds.Height / 2),
+            editor.View.FindControl<Canvas>("canvas")!)!.Value;
+        Assert.That(point.X, Is.EqualTo(property.Value.X).Within(.51));
+        Assert.That(point.Y, Is.EqualTo(property.Value.Y).Within(.51));
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Endpoints_of_a_pen_drawn_curve_keep_visible_handles_when_reselected(bool last)
+    {
+        using var editor = await Fixture.Create(empty: true);
+        editor.Key(Key.P);
+        editor.Drag(new(80, 100), new(115, 70));
+        editor.Drag(new(180, 120), new(215, 120));
+        editor.Drag(new(280, 180), new(310, 150));
+        editor.Key(Key.Enter);
+        editor.Click(last ? 280 : 80, last ? 180 : 100);
+        var segment = (CubicBezierSegment)editor.Figure.Segments[last ? 2 : 1];
+        var property = last ? segment.ControlPoint2 : segment.ControlPoint1;
+        Assert.That(editor.View.FindThumb(segment, property)!.IsVisible, Is.True);
+        Assert.That(editor.Model.PointProperties.Value, Has.Count.EqualTo(2));
+    }
+
+    [AvaloniaTest]
+    public async Task Geometry_overlay_stays_out_of_hit_testing_after_playback()
+    {
+        using var editor = await Fixture.Create();
+        var player = (PlayerViewModel)editor.Editor.GetService(typeof(IPreviewPlayer))!;
+        player.IsPlaying.Value = true;
+        player.IsPlaying.Value = false;
+        HeadlessTestHelpers.Render(3);
+        Assert.That(editor.View.FindControl<PathGeometryControl>("view")!.IsHitTestVisible, Is.False);
+    }
+
+    [AvaloniaTest]
+    public async Task Closing_a_path_adds_only_the_last_points_outgoing_handle()
+    {
+        using var editor = await Fixture.Create();
+        CubicBezierSegment first = PathEditingOperations.Cubic(new(40, 60), new(60, 80), new(80, 100));
+        CubicBezierSegment last = PathEditingOperations.Cubic(new(210, 100), new(250, 150), new(280, 180));
+        using (editor.Editor.HistoryManager.SuppressRecording())
+        {
+            editor.Figure.Segments[0] = first;
+            editor.Figure.Segments[2] = last;
+        }
+        HeadlessTestHelpers.Render(3);
+        editor.Click(280, 180);
+        Assert.That(editor.Model.PointProperties.Value, Has.Count.EqualTo(2));
+        editor.Figure.IsClosed.Value = true;
+        HeadlessTestHelpers.Render(3);
+        Assert.That(editor.Model.PointProperties.Value, Has.Count.EqualTo(3));
+        Assert.That(((PropertyEditorViewModel)editor.Model.PointProperties.Value[2]).PropertyAdapter.GetEngineProperty(),
+            Is.SameAs(first.ControlPoint1));
+        Assert.That(editor.View.FindThumb(first, first.ControlPoint1)!.IsVisible, Is.True);
+        editor.Figure.IsClosed.Value = false;
+        HeadlessTestHelpers.Render(3);
+        Assert.That(editor.Model.PointProperties.Value, Has.Count.EqualTo(2));
+        Assert.That(editor.View.FindThumb(first, first.ControlPoint1)!.IsVisible, Is.False);
+    }
+
+    [AvaloniaTest]
+    [TestCase(640)]
+    [TestCase(320)]
+    public async Task Render_single_curve_inspector_with_control_points_and_menus(int width)
+    {
+        using var editor = await Fixture.Create();
+        editor.Window.Width = width;
+        editor.Window.Height = width < 560 ? 420 : 560;
+        HeadlessTestHelpers.Render(2);
+        editor.Key(Key.B);
+        editor.Click(180, 100);
+        editor.Key(Key.V);
+        HeadlessTestHelpers.Render(3);
+        if (width < 560) editor.ClickControl(editor.View.FindControl<Button>("CompactSettingsButton")!);
+        var list = editor.View.FindControl<ItemsControl>("PointPropertyList")!;
+        var controls = list.GetVisualDescendants().OfType<Vector2Editor<float>>().ToArray();
+        Assert.That(controls, Has.Length.EqualTo(3));
+        foreach (var control in controls)
+        {
+            var menu = (PropertyEditorMenu)control.MenuContent!;
+            Point left = control.TranslatePoint(default, list)!.Value;
+            Point right = menu.TranslatePoint(new Point(menu.Bounds.Width, 0), list)!.Value;
+            Assert.That(left.X, Is.EqualTo(4).Within(1));
+            Assert.That(right.X, Is.LessThanOrEqualTo(list.Bounds.Width));
+        }
+    }
+
+    [Test]
+    [TestCase(140, 90, 0, false, true, .5f)]
+    [TestCase(140, 90, 25, true, true, .3f)]
+    [TestCase(140, 90, 25, true, false, .7f)]
+    [TestCase(140, 90, -40, false, false, .2f)]
+    [TestCase(30, 10, 35, true, true, .5f)]
+    [TestCase(30, 10, -15, false, false, .3f)]
+    [TestCase(0, 90, 0, false, true, .5f)]
+    public void Arc_insertion_preserves_the_native_rendered_path(float rx, float ry, float rotation,
+        bool large, bool clockwise, float t)
+    {
+        var figure = new PathFigure { StartPoint = { Value = new(80, 100) } };
+        figure.Segments.Add(new ArcSegment
+        {
+            Radius = { Value = new(rx, ry) },
+            RotationAngle = { Value = rotation },
+            IsLargeArc = { Value = large },
+            SweepClockwise = { Value = clockwise },
+            Point = { Value = new(280, 180) }
+        });
+        using var before = Draw();
+        Assert.That(PathEditingOperations.Split(figure, 0, t, new CompositionContext(MediaTime.Zero) { Fonts = TestShell.FontManager }), Is.Not.Null);
+        using var after = Draw();
+        using var original = new SKPathMeasure(before.NativeObject, resScale: 100);
+        using var split = new SKPathMeasure(after.NativeObject, resScale: 100);
+        Assert.That(split.Length, Is.EqualTo(original.Length).Within(.05));
+        for (int i = 0; i <= 100; i++)
+        {
+            var expected = original.GetPosition(original.Length * i / 100);
+            var actual = split.GetPosition(split.Length * i / 100);
+            Assert.That(SKPoint.Distance(expected, actual), Is.LessThan(.08), $"path position {i}%");
+        }
+
+        GeometryContext Draw()
+        {
+            var context = new GeometryContext();
+            context.MoveTo(figure.StartPoint.Value);
+            foreach (var segment in figure.Segments)
+            {
+                if (segment is ArcSegment arc)
+                    context.ArcTo(arc.Radius.Value, arc.RotationAngle.Value,
+                        arc.IsLargeArc.Value, arc.SweepClockwise.Value, arc.Point.Value);
+                else context.LineTo(segment.GetEndPoint().Value);
+            }
+            return context;
+        }
+    }
+
+    [Test]
+    public void Cubic_split_preserves_curve_and_rejects_animated_topology_edits()
+    {
+        var figure = new PathFigure();
+        figure.Segments.Add(new LineSegment(0, 0));
+        var cubic = PathEditingOperations.Cubic(new(30, 100), new(70, -20), new(100, 60));
+        figure.Segments.Add(cubic);
+        var context = new CompositionContext(MediaTime.Zero) { Fonts = TestShell.FontManager };
+        BtlPoint[] expected = Enumerable.Range(0, 101).Select(i => PathEditingOperations.Evaluate(default, cubic, i / 100f, context)).ToArray();
+        var inserted = PathEditingOperations.Split(figure, 1, .4f, context)!;
+        for (int i = 0; i <= 100; i++)
+        {
+            float t = i / 100f;
+            var actual = t <= .4f ? PathEditingOperations.Evaluate(default, inserted, t / .4f, context)
+                : PathEditingOperations.Evaluate(inserted.GetEndPoint().Value, cubic, (t - .4f) / .6f, context);
+            Assert.That(((Beutl.Graphics.Vector)(actual - expected[i])).Length, Is.LessThan(.001));
+        }
+        cubic.EndPoint.SetKeyFrameAnimation(new KeyFrameAnimation<BtlPoint>());
+        Assert.That(PathEditingOperations.Split(figure, 2, .5f, context), Is.Null);
+        Assert.That(figure.Segments, Has.Count.EqualTo(3));
+    }
+
+    // A locked clip keeps its path: presses still select, and drags, keys, tools and fields change nothing.
+    [AvaloniaTest]
+    public async Task A_locked_clips_path_stays_as_it_is_under_drags_keys_tools_and_fields()
+    {
+        using var editor = await Fixture.Create();
+        editor.Model.Element.Value!.IsLocked.Value = true;
+        editor.Editor.HistoryManager.Commit();
+        int undoCount = editor.Editor.HistoryManager.UndoCount;
+        string before = CoreSerializer.SerializeToJsonObject(editor.Figure).ToJsonString();
+
+        editor.Click(80, 100);
+        editor.Click(180, 100, RawInputModifiers.Shift);
+        Assert.That(editor.Selected, Has.Length.EqualTo(2), "Selecting still works.");
+        editor.Drag(new(80, 100), new(120, 117));
+        editor.Key(Key.Right);
+        var input = editor.View.FindControl<Vector2Editor<float>>("PointPosition")!
+            .GetVisualDescendants().OfType<TextBox>().Single(t => t.Name == "PART_InnerFirstTextBox");
+        input.Focus();
+        input.SelectAll();
+        editor.Window.KeyTextInput("150");
+        editor.View.Focus();
+        HeadlessTestHelpers.Render(2);
+        editor.Key(Key.Delete);
+        editor.Key(Key.P);
+        editor.Click(130, 100);
+        editor.Click(300, 300);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(CoreSerializer.SerializeToJsonObject(editor.Figure).ToJsonString(), Is.EqualTo(before));
+            Assert.That(editor.Editor.HistoryManager.UndoCount, Is.EqualTo(undoCount));
+        });
+    }
+
+    // A segment whose type did not load is left out of path editing: it gets no anchor, and the points around it are
+    // edited as if it were not there, as it draws nothing.
+    [AvaloniaTest]
+    public async Task A_segment_whose_type_did_not_load_is_left_out_of_path_editing()
+    {
+        using var editor = await Fixture.Create();
+        using (editor.Editor.HistoryManager.SuppressRecording())
+        {
+            editor.Figure.Segments.Insert(1, new FallbackPathSegment());
+            editor.Figure.Segments.Add(new FallbackPathSegment());
+        }
+        HeadlessTestHelpers.Render(3);
+
+        editor.MouseMove(new Point(130, 104));
+        editor.Key(Key.P);
+        editor.Click(130, 100);
+        editor.Click(300, 300);
+        var appended = (CubicBezierSegment)editor.Figure.Segments[^1];
+        FallbackPathSegment unloaded = editor.Figure.Segments.OfType<FallbackPathSegment>().First();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(editor.View.FindControl<Canvas>("canvas")!.Children.OfType<Thumb>()
+                .Any(thumb => thumb.DataContext is FallbackPathSegment), Is.False, "No anchor or handle for it.");
+            Assert.That(editor.Figure.Segments.OfType<FallbackPathSegment>().Count(), Is.EqualTo(2));
+            Assert.That(editor.Figure.Segments[2], Is.TypeOf<LineSegment>(), "The pen inserted a point on the edge past it.");
+            Assert.That(editor.Figure.Segments[2].GetEndPoint().Value, Is.EqualTo(new BtlPoint(130, 100)));
+            Assert.That(appended.ControlPoint1.Value,
+                Is.EqualTo(PathEditingOperations.Lerp(new BtlPoint(280, 180), new BtlPoint(300, 300), 1f / 3)),
+                "The pen continued from the last point that loaded.");
+            Assert.That(PathPointProperties.Get(editor.Figure, unloaded, new CompositionContext(MediaTime.Zero) { Fonts = TestShell.FontManager }), Is.Empty,
+                "A handle drag looking for its anchor passes over it.");
+        });
+    }
+
+    // On a closed figure with an implicit start, the first edge past segments that did not load starts at the last point
+    // that did, as the figure draws, so it can be hovered and split there.
+    [AvaloniaTest]
+    public async Task The_first_edge_past_segments_that_did_not_load_starts_where_a_closed_figure_draws_it()
+    {
+        using var editor = await Fixture.Create();
+        using (editor.Editor.HistoryManager.SuppressRecording())
+        {
+            editor.Figure.IsClosed.Value = true;
+            editor.Figure.Segments.Insert(0, new FallbackPathSegment());
+        }
+        HeadlessTestHelpers.Render(3);
+
+        editor.MouseMove(new Point(180, 140));
+        editor.Key(Key.P);
+        editor.Click(180, 140);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(editor.Figure.Segments, Has.Count.EqualTo(5));
+            Assert.That(editor.Figure.Segments[1], Is.TypeOf<LineSegment>(), "The pen split the edge from (280, 180).");
+            Assert.That(editor.Figure.Segments[1].GetEndPoint().Value, Is.EqualTo(new BtlPoint(180, 140)));
+            Assert.That(editor.Figure.Segments[2].GetEndPoint().Value, Is.EqualTo(new BtlPoint(80, 100)));
+        });
+    }
+
+    // On an open figure with an implicit start, the first segment that loaded is only the start point, so a bend there
+    // bends the edge leaving it and nothing leading into it.
+    [AvaloniaTest]
+    public async Task A_bend_at_the_start_of_an_open_figure_past_segments_that_did_not_load_bends_only_the_edge_leaving_it()
+    {
+        using var editor = await Fixture.Create();
+        using (editor.Editor.HistoryManager.SuppressRecording())
+        {
+            editor.Figure.Segments.Insert(0, new FallbackPathSegment());
+        }
+        HeadlessTestHelpers.Render(3);
+
+        editor.Key(Key.B);
+        editor.Click(80, 100);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(editor.Figure.Segments[1], Is.TypeOf<LineSegment>(), "No edge leads into the start.");
+            Assert.That(editor.Figure.Segments[2], Is.TypeOf<CubicBezierSegment>(), "The edge leaving the start bends.");
+            Assert.That(editor.Figure.Segments.OfType<CubicBezierSegment>()
+                    .SelectMany(cubic => new[] { cubic.ControlPoint1.Value, cubic.ControlPoint2.Value }),
+                Has.None.Matches<BtlPoint>(handle => handle.IsInvalid));
+        });
+    }
+
+    // With an implicit start and only segments that did not load there is no point to draw from, so a segment added
+    // from the canvas menu gets its handles on its own point.
+    [AvaloniaTest]
+    [TestCase("Cubic")]
+    [TestCase("Quad")]
+    [TestCase("Conic")]
+    public async Task A_segment_the_menu_adds_past_segments_that_did_not_load_gets_no_NaN_handles(string tag)
+    {
+        using var editor = await Fixture.Create(empty: true);
+        using (editor.Editor.HistoryManager.SuppressRecording())
+        {
+            editor.Figure.Segments.Add(new FallbackPathSegment());
+        }
+        HeadlessTestHelpers.Render(3);
+        PathSegment? added = null;
+        Mock.Get(editor.Model.FigureContext.Value!)
+            .Setup(context => context.AddSegment(It.IsAny<PathSegment>()))
+            .Callback<PathSegment>(segment => added = segment);
+
+        editor.MouseDown(new Point(200, 150), MouseButton.Right);
+        editor.MouseUp(new Point(200, 150), MouseButton.Right);
+        var menu = (FAMenuFlyout)editor.View.FindControl<Canvas>("canvas")!.ContextFlyout!;
+        menu.Items.OfType<FAMenuFlyoutItem>().Single(item => Equals(item.Tag, tag))
+            .RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+
+        Assert.That(added, Is.Not.Null, "The menu added no segment.");
+        Assert.That(PathEditorHelper.GetControlPointProperties(added!).Select(property => property.Value),
+            Has.All.Matches<BtlPoint>(handle => MathF.Abs(handle.X - 200) < 0.01f && MathF.Abs(handle.Y - 150) < 0.01f));
+    }
+
+    internal sealed class Fixture : IDisposable
+    {
+        public required EditViewModel Editor { get; init; }
+        public required PathEditorTabViewModel Model { get; init; }
+        public required PathFigure Figure { get; init; }
+        public required PathEditorTabView View { get; init; }
+        public required Window Window { get; init; }
+        private readonly List<IDisposable> _properties = [];
+        private PathEditorView? _overlay;
+        public PathSegment[] Selected => View.GetSelectedAnchors().Select(t => (PathSegment)t.DataContext!).ToArray();
+
+        public static async Task<Fixture> Create(bool empty = false, PathFigure? pathFigure = null)
+        {
+            (_, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("path-edit");
+            var figure = pathFigure ?? new PathFigure();
+            if (!empty && pathFigure == null)
+            {
+                figure.Segments.Add(new LineSegment(80, 100));
+                figure.Segments.Add(new LineSegment(180, 100));
+                figure.Segments.Add(new LineSegment(280, 180));
+            }
+            var geometry = new PathGeometry();
+            geometry.Figures.Add(figure);
+            var shape = new GeometryShape { Data = { Value = geometry } };
+            var element = new Element { Start = { Value = MediaTime.Zero }, Length = { Value = MediaTime.FromSeconds(10) } };
+            element.AddObject(shape);
+            scene.Children.Add(element);
+            editor.HistoryManager.Commit();
+            editor.HistoryManager.Clear();
+            var parent = new Mock<IGeometryEditorContext>();
+            var geometryValue = Observable.Return<Beutl.Media.Geometry?>(geometry).Concat(Observable.Never<Beutl.Media.Geometry?>()).ToReadOnlyReactiveProperty();
+            parent.SetupGet(p => p.Value).Returns(geometryValue);
+            parent.Setup(p => p.GetService(typeof(Element))).Returns(element);
+            var context = new Mock<IPathFigureEditorContext>();
+            var figureValue = new ReadOnlyReactiveProperty<PathFigure>(Observable.Return(figure).Concat(Observable.Never<PathFigure>()), initialValue: figure);
+            context.SetupGet(p => p.Value).Returns(figureValue);
+            context.Setup(p => p.GetParentContext()).Returns(parent.Object);
+            var model = new PathEditorTabViewModel(editor);
+            model.FigureContext.Value = context.Object;
+            var view = new PathEditorTabView { DataContext = model };
+            var window = new Window
+            {
+                Content = view,
+                Width = 640,
+                Height = 420,
+                RequestedThemeVariant = ThemeVariant.Dark
+            };
+            window.Show();
+            HeadlessTestHelpers.Render(3);
+            Assert.That(model.FigureContext.Value, Is.SameAs(context.Object), "figure context");
+            Assert.That(model.PathFigure.Value, Is.SameAs(figure), "path figure");
+            Assert.That(model.PathGeometry.Value, Is.SameAs(geometry), "geometry");
+            Assert.That(view.FindControl<Canvas>("canvas")!.Children.OfType<Thumb>().Count(), Is.GreaterThanOrEqualTo(figure.Segments.Count), "anchors");
+            view.Focus();
+            var result = new Fixture { Editor = editor, Model = model, Figure = figure, View = view, Window = window };
+            result._properties.Add(geometryValue);
+            result._properties.Add(figureValue);
+            return result;
+        }
+
+        public static async Task<Fixture> CreateCollapsed(bool last)
+        {
+            var fixture = await Create(empty: true);
+            var first = PathEditingOperations.Cubic(new(170, 90), new(203.16f, -83.08f), new(203.16f, -83.08f));
+            var second = PathEditingOperations.Cubic(first.EndPoint.Value, new(440, -90), new(430, -20));
+            var third = PathEditingOperations.Cubic(new(430, 85), new(310, 155), new(250, 140));
+            using (fixture.Editor.HistoryManager.SuppressRecording())
+            {
+                fixture.Figure.IsClosed.Value = true;
+                fixture.Figure.Segments.Add(first);
+                fixture.Figure.Segments.Add(second);
+                fixture.Figure.Segments.Add(third);
+                if (last)
+                {
+                    third.ControlPoint2.Value = third.EndPoint.Value;
+                    first.ControlPoint1.Value = third.EndPoint.Value;
+                }
+            }
+            fixture.View.Matrix = Matrix.CreateTranslation(-120, 140);
+            HeadlessTestHelpers.Render(3);
+            BtlPoint selected = last ? third.EndPoint.Value : first.EndPoint.Value;
+            fixture.Click(selected.X - 120, selected.Y + 140);
+            HeadlessTestHelpers.Render(3);
+            return fixture;
+        }
+
+        // Shows the player's path editor for the figure in place of the tab. Dispose takes it down.
+        public PathEditorView UsePreviewOverlay()
+        {
+            Editor.Player.PathEditor.FigureContext.Value = Model.FigureContext.Value;
+            _overlay = new PathEditorView { DataContext = Editor.Player.PathEditor };
+            Window.Content = _overlay;
+            HeadlessTestHelpers.Render(3);
+            return _overlay;
+        }
+
+        // The anchor thumb of segment in view, the tab or the preview overlay.
+        public static Thumb FindAnchor(IPathEditorView view, PathSegment segment)
+            => ((Control)view).FindControl<Canvas>("canvas")!.Children.OfType<Thumb>()
+                .Single(t => ReferenceEquals(t.DataContext, segment) && !t.Classes.Contains("control"));
+
+        private Point WindowPoint(Point point) => ((Control)Window.Content!).FindControl<Canvas>("canvas")!.TranslatePoint(point, Window)!.Value;
+
+        // The headless hit test answers nothing until the window has rendered a frame. Wait for the
+        // exact canvas point to reach the control before pressing there.
+        public void WaitForCanvasHit(Control target, Point point)
+            => TimelineTestHost.WaitForHitTest(Window, target, WindowPoint(point));
+
+        public void MouseDown(Point point, MouseButton button, RawInputModifiers modifiers = RawInputModifiers.None)
+            => Window.MouseDown(WindowPoint(point), button, modifiers);
+
+        public void MouseUp(Point point, MouseButton button, RawInputModifiers modifiers = RawInputModifiers.None)
+            => Window.MouseUp(WindowPoint(point), button, modifiers);
+
+        public void MouseMove(Point point, RawInputModifiers modifiers = RawInputModifiers.None)
+            => Window.MouseMove(WindowPoint(point), modifiers);
+
+        public void MouseWheel(Point point, Vector delta, RawInputModifiers modifiers = RawInputModifiers.None)
+            => Window.MouseWheel(WindowPoint(point), delta, modifiers);
+
+        public bool Pinch(Point point, double delta)
+        {
+            // The pinch finds its target by hit testing, which answers nothing until a frame has been rendered.
+            Point windowPoint = WindowPoint(point);
+            TimelineTestHost.WaitForHitTest(Window, View, windowPoint);
+            bool handled = Beutl.Editor.Components.Helpers.NativeScrollInput.RaiseMagnify(
+                Window, windowPoint, delta, KeyModifiers.None, 1);
+            HeadlessTestHelpers.Render();
+            return handled;
+        }
+
+        public void ClickControl(Control control, RawInputModifiers modifiers = RawInputModifiers.None, Action? beforePress = null)
+        {
+            control.BringIntoView();
+            HeadlessTestHelpers.Render(2);
+            var top = TopLevel.GetTopLevel(control)!;
+            var hitTarget = control.IsHitTestVisible ? control
+                : control.GetVisualAncestors().OfType<Control>().First(ancestor => ancestor.IsHitTestVisible);
+            Point point = ReadyPoint();
+            beforePress?.Invoke();
+            top.MouseDown(point, MouseButton.Left, modifiers);
+            top.MouseUp(point, MouseButton.Left, modifiers);
+            HeadlessTestHelpers.Render(3);
+
+            Point ReadyPoint()
+            {
+                // MouseMove pumps dispatcher/render work. A preview matrix or hover layout
+                // can move the target in that work, and compositor hit data may lag layout.
+                for (int attempt = 0; attempt < 20; attempt++)
+                {
+                    HeadlessTestHelpers.Render(2);
+                    Point before = control.TranslatePoint(new Point(control.Bounds.Width / 2, control.Bounds.Height / 2), top)!.Value;
+                    top.MouseMove(before, modifiers);
+                    Point after = control.TranslatePoint(new Point(control.Bounds.Width / 2, control.Bounds.Height / 2), top)!.Value;
+                    var hit = top.InputHitTest(after) as Visual;
+                    if (before == after && (!control.IsEffectivelyEnabled || ReferenceEquals(hit, hitTarget)
+                        || hit?.GetVisualAncestors().Contains(hitTarget) == true)) return after;
+                }
+                throw new AssertionException($"The rendered hit target did not settle on {control.GetType().Name} ({control.Name}).");
+            }
+        }
+
+        public void Click(double x, double y, RawInputModifiers modifiers = RawInputModifiers.None)
+        {
+            Point point = new(x, y);
+            MouseMove(point);
+            MouseDown(point, MouseButton.Left, modifiers);
+            MouseUp(point, MouseButton.Left, modifiers);
+            HeadlessTestHelpers.Render(2);
+        }
+
+        public void Drag(Point start, Point end, RawInputModifiers modifiers = RawInputModifiers.None, MouseButton button = MouseButton.Left)
+        {
+            MouseMove(start);
+            MouseDown(start, button, modifiers);
+            MouseMove(end, modifiers | (button == MouseButton.Left ? RawInputModifiers.LeftMouseButton : RawInputModifiers.MiddleMouseButton));
+            HeadlessTestHelpers.Render();
+            MouseUp(end, button, modifiers);
+            HeadlessTestHelpers.Render(2);
+        }
+
+        public void Key(Key key, RawInputModifiers modifiers = RawInputModifiers.None)
+        {
+            View.Focus();
+            Window.KeyPress(key, modifiers, PhysicalKey.None, null);
+            Window.KeyRelease(key, modifiers, PhysicalKey.None, null);
+            HeadlessTestHelpers.Render(2);
+        }
+
+        public void Dispose()
+        {
+            if (_overlay != null)
+            {
+                _overlay.DataContext = null;
+                Editor.Player.PathEditor.FigureContext.Value = null;
+            }
+            View.DataContext = null;
+            Window.Close();
+            Model.Dispose();
+            foreach (var property in _properties) property.Dispose();
+        }
+    }
+}
