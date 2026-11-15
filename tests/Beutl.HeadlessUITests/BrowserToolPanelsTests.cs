@@ -433,3 +433,438 @@ public class BrowserToolPanelsTests
             picks[0].SetResult("/old-folder");
             Dispatcher.UIThread.RunJobs();
             Assert.That(options.CustomDirectory, Is.EqualTo("/new-folder"));
+            Assert.That(BrowserDownloadOptionsView.RememberedCustomDirectory, Is.EqualTo("/new-folder"));
+        }
+        finally
+        {
+            window.Close();
+            BrowserDownloadOptionsView.RememberedCustomDirectory = remembered;
+        }
+    }
+
+    [AvaloniaTest]
+    public void CanceledConfirmPicker_DoesNotConfirmAfterBrowsePick()
+    {
+        string? remembered = BrowserDownloadOptionsView.RememberedCustomDirectory;
+        BrowserDownloadOptionsView.RememberedCustomDirectory = null;
+        var options = new BrowserDownloadOptionsView(new Uri("https://example.com/media.mp4"), "/project", "/materials", true);
+        var window = new Window { Content = options, Width = 480, Height = 640 };
+        try
+        {
+            window.Show();
+            bool confirmed = false;
+            options.Confirmed += () => confirmed = true;
+            var browse = options.FindControl<Button>("BrowseCustomDestinationButton")!;
+            var confirm = options.FindControl<Button>("ConfirmDownloadButton")!;
+            var picks = new List<TaskCompletionSource<string?>>();
+            options.FolderPicker = () =>
+            {
+                var pick = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                picks.Add(pick);
+                return pick.Task;
+            };
+
+            // Confirm starts a picker, then Browse supersedes it with its own.
+            options.FindControl<RadioButton>("CustomDestination")!.IsChecked = true;
+            confirm.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            browse.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+            Assert.That(picks, Has.Count.EqualTo(2));
+
+            picks[1].SetResult("/b-folder");
+            Dispatcher.UIThread.RunJobs();
+            Assert.That(options.CustomDirectory, Is.EqualTo("/b-folder"));
+
+            // Canceling the confirm picker's own request must not confirm with the Browse pick's folder.
+            picks[0].SetResult(null);
+            Dispatcher.UIThread.RunJobs();
+            Assert.That(confirmed, Is.False);
+            Assert.That(options.CustomDirectory, Is.EqualTo("/b-folder"));
+
+            // With a folder now picked, confirming again needs no picker and confirms.
+            confirm.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+            Assert.That(picks, Has.Count.EqualTo(2));
+            Assert.That(confirmed, Is.True);
+        }
+        finally
+        {
+            window.Close();
+            BrowserDownloadOptionsView.RememberedCustomDirectory = remembered;
+        }
+    }
+
+    [AvaloniaTest]
+    public void WindowFolderPicker_SelectsTheCustomDestination()
+    {
+        string? remembered = BrowserDownloadOptionsView.RememberedCustomDirectory;
+        BrowserDownloadOptionsView.RememberedCustomDirectory = null;
+        string picked = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(picked);
+        var folder = new Mock<IStorageFolder>();
+        folder.SetupGet(x => x.Path).Returns(new Uri(picked));
+        var storage = new Mock<IStorageProvider>(MockBehavior.Strict);
+        storage.Setup(x => x.OpenFolderPickerAsync(It.IsAny<FolderPickerOpenOptions>()))
+            .ReturnsAsync(new[] { folder.Object });
+        var options = new BrowserDownloadOptionsView(new Uri("https://example.com/media.mp4"), "/project", "/materials", true);
+        var window = new Window { Content = options, Width = 480, Height = 640 };
+        TestStorageProviderFactory.SetProvider(window, storage.Object);
+        try
+        {
+            window.Show();
+            // No FolderPicker seam: Browse must go through the window's storage provider.
+            options.FindControl<Button>("BrowseCustomDestinationButton")!
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            HeadlessTestHelpers.Settle();
+
+            Assert.That(options.CustomDirectory, Is.EqualTo(picked));
+            Assert.That(options.SelectedDirectory, Is.EqualTo(picked));
+            storage.Verify(x => x.OpenFolderPickerAsync(It.Is<FolderPickerOpenOptions>(
+                pickerOptions => !pickerOptions.AllowMultiple)), Times.Once);
+        }
+        finally
+        {
+            window.Close();
+            BrowserDownloadOptionsView.RememberedCustomDirectory = remembered;
+            Directory.Delete(picked);
+        }
+    }
+
+    [AvaloniaTest]
+    public void FolderPickerFailure_LeavesCustomDestinationUnpickedAndUnconfirmed()
+    {
+        string? remembered = BrowserDownloadOptionsView.RememberedCustomDirectory;
+        BrowserDownloadOptionsView.RememberedCustomDirectory = null;
+        var options = new BrowserDownloadOptionsView(new Uri("https://example.com/media.mp4"), "/project", "/materials", true);
+        var window = new Window { Content = options, Width = 480, Height = 640 };
+        try
+        {
+            window.Show();
+            bool confirmed = false;
+            options.Confirmed += () => confirmed = true;
+            options.FolderPicker = () => Task.FromException<string?>(new InvalidOperationException("picker failed"));
+
+            options.FindControl<Button>("BrowseCustomDestinationButton")!
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+            Assert.That(options.CustomDirectory, Is.Null);
+            Assert.That(options.SelectedDirectory, Is.Null);
+
+            options.FindControl<Button>("ConfirmDownloadButton")!
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+            Assert.That(confirmed, Is.False);
+        }
+        finally
+        {
+            window.Close();
+            BrowserDownloadOptionsView.RememberedCustomDirectory = remembered;
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task PendingDownloadsShowProgressAndCanBeCanceledThenDismissed()
+    {
+        string root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        using var client = new HttpClient(new PendingMediaHandler());
+        using var vm = new WebBrowserTabViewModel(CreateContext(root), new Uri("https://example.com/"),
+            new BrowserProfile(Path.Combine(root, "profile.json")));
+        using var view = new WebBrowserTabView(uri => new NativeWebView { Source = uri }, () => (true, null, false)) { OpensPageDownloadOptionsDirectly = false };
+        view.DataContext = vm;
+        vm.CompleteNavigation(vm.CurrentUri, true, false, false);
+        view.MediaDownloader = new BrowserMediaDownload(client);
+        view.DownloadOptionsSelector = (_, _) => Task.FromResult<WebBrowserTabView.BrowserDownloadOptions?>(new(root, false));
+        var window = new Window { Content = view, Width = 320, Height = 220, RequestedThemeVariant = ThemeVariant.Dark };
+        try
+        {
+            window.Show();
+            Rect pageBounds = view.FindControl<ContentControl>("WebViewHost")!.Bounds;
+            Task pending = view.DownloadMediaAsync(new Uri("https://example.com/video.mp4"), null);
+            // The progress banner floats over the page in a popup instead of resizing it.
+            Assert.Multiple(() =>
+            {
+                Assert.That(view.FindControl<Popup>("BannerPopup")!.IsOpen, Is.True);
+                Assert.That(view.FindControl<ContentControl>("WebViewHost")!.Bounds, Is.EqualTo(pageBounds));
+                // The banner cards float over the page, so their own fills must be opaque solids; the
+                // translucent card fill used inside the window would show the page through them.
+                Assert.That(BackgroundAlpha(view.FindControl<Grid>("DownloadStatusPanel")!), Is.EqualTo(255));
+                Assert.That(BackgroundAlpha(view.FindControl<Grid>("AgentPanel")!), Is.EqualTo(255));
+                Assert.That(BackgroundAlpha(view.FindControl<Border>("ErrorBanner")!), Is.EqualTo(255));
+                Assert.That(BackgroundAlpha(view.FindControl<Border>("FindPanel")!), Is.EqualTo(255));
+            });
+            Assert.That(view.FindControl<ProgressBar>("DownloadProgressBar")!.IsIndeterminate, Is.True);
+            Assert.That(view.FindControl<ProgressBar>("DownloadProgressBar")!.IsVisible, Is.True);
+            Assert.That(view.FindControl<Button>("DismissDownloadStatusButton")!.IsVisible, Is.False);
+            // The banner fades and grows in on showing, like the command palette; capture it at rest.
+            var bannerScroll = view.FindControl<ScrollViewer>("BannerScroll")!;
+            await HeadlessTestHelpers.WaitUntilAsync(
+                () => { HeadlessTestHelpers.Render(); return bannerScroll.Opacity == 1 && bannerScroll.RenderTransform is null; },
+                message: "The progress banner did not settle open.");
+            HeadlessCapture.SaveIfRequested(window, nameof(BrowserToolPanelsTests), "download-progress-320");
+            view.FindControl<Button>("DownloadCancelButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await pending;
+            Assert.That(view.FindControl<ProgressBar>("DownloadProgressBar")!.IsVisible, Is.False);
+            Assert.That(view.FindControl<Button>("DismissDownloadStatusButton")!.IsVisible, Is.True);
+            view.FindControl<Button>("DismissDownloadStatusButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.That(view.FindControl<Grid>("DownloadStatusPanel")!.IsVisible, Is.False);
+        }
+        finally { window.Close(); if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [AvaloniaTest]
+    public void MenuBookmarksTheCurrentPageUnderItsTitleOrHost()
+    {
+        string root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        string file = Path.Combine(root, "profile.json");
+        var uri = new Uri("https://example.com/page");
+        var profile = new BrowserProfile(file);
+        using var vm = new WebBrowserTabViewModel(CreateContext(root), WebBrowserTabViewModel.BlankPage, profile);
+        using var view = new WebBrowserTabView(_ => new NativeWebView(), () => (false, null, false)) { DataContext = vm, OpensPageDownloadOptionsDirectly = false };
+        var window = new Window { Content = view, Width = 640, Height = 480 };
+        using var notifications = new NotificationCapture(TestShell.Notifications);
+        try
+        {
+            window.Show();
+            Assert.That(IsMenuItemEnabled(view, Strings.BrowserBookmarkThisPage), Is.False);
+            OpenMenu(view, Strings.BrowserBookmarkThisPage);
+            Assert.That(profile.Bookmarks, Is.Empty);
+
+            vm.CompleteNavigation(uri, true, false, false);
+            vm.SetPageTitle(uri, "Example Page");
+            Assert.That(IsMenuItemEnabled(view, Strings.BrowserBookmarkThisPage), Is.True);
+            OpenMenu(view, Strings.BrowserBookmarkThisPage);
+            Assert.That(profile.Bookmarks, Is.EqualTo(new[] { new BrowserBookmark(uri.AbsoluteUri, "Example Page") }));
+            Notification notification = notifications.All.Single();
+            Assert.Multiple(() =>
+            {
+                Assert.That(notification.Type, Is.EqualTo(NotificationType.Success));
+                Assert.That(notification.Message, Is.EqualTo(string.Format(Strings.BrowserBookmarkAdded, "Example Page")));
+            });
+
+            vm.SetPageTitle(uri, null);
+            OpenMenu(view, Strings.BrowserBookmarkThisPage);
+            Assert.That(new BrowserProfile(file).Bookmarks,
+                Is.EqualTo(new[] { new BrowserBookmark(uri.AbsoluteUri, "example.com") }));
+        }
+        finally
+        {
+            window.Close();
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    [AvaloniaTest]
+    public void BookmarkSaveFailuresAreReportedWithoutReplacingAPendingDownloadOffer()
+    {
+        string root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        var uri = new Uri("https://example.com/page");
+        var profile = new BrowserProfile(Path.Combine(root, "profile.json"), _ => throw new IOException("write denied"));
+        using var vm = new WebBrowserTabViewModel(CreateContext(root), uri, profile);
+        using var view = new WebBrowserTabView(_ => new NativeWebView(), () => (false, null, false)) { DataContext = vm, OpensPageDownloadOptionsDirectly = false };
+        vm.CompleteNavigation(uri, true, false, false);
+        view.OnNativeDownloadRequested(new Uri("https://files.example/movie.mp4"), "movie.mp4", new IdleDownloadSource());
+        Dispatcher.UIThread.RunJobs();
+        Assert.That(view.FindControl<Button>("ConfirmPageDownloadButton")!.IsVisible, Is.True);
+        using var notifications = new NotificationCapture(TestShell.Notifications);
+        try
+        {
+            OpenMenu(view, Strings.BrowserBookmarkThisPage);
+            Notification notification = notifications.All.Single();
+            Assert.Multiple(() =>
+            {
+                Assert.That(profile.Bookmarks, Is.Empty);
+                Assert.That(notification.Type, Is.EqualTo(NotificationType.Error));
+                Assert.That(notification.Message, Is.EqualTo(string.Format(Strings.BrowserStorageError, "write denied")));
+                Assert.That(view.FindControl<Button>("ConfirmPageDownloadButton")!.IsVisible, Is.True);
+                Assert.That(view.FindControl<TextBlock>("DownloadStatusText")!.Text, Is.EqualTo(Strings.BrowserPageDownloadRequest));
+            });
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    [AvaloniaTest]
+    public void HistoryOpensOnlyMediaDirectly()
+    {
+        using var temporary = new TemporaryDirectory();
+        Directory.CreateDirectory(temporary.Path);
+        string media = Path.Combine(temporary.Path, "clip.mp4");
+        string program = Path.Combine(temporary.Path, "Setup.exe");
+        File.WriteAllText(media, "media");
+        File.WriteAllText(program, "program");
+        var profile = new BrowserProfile(Path.Combine(temporary.Path, "profile.json"));
+        profile.AddDownload(new Uri("https://files.example/clip.mp4"), media);
+        profile.AddDownload(new Uri("https://files.example/Setup.exe"), program);
+        var uri = new Uri("https://example.com/");
+        using var vm = new WebBrowserTabViewModel(CreateContext(temporary.Path), uri, profile);
+        using var view = new WebBrowserTabView(url => new NativeWebView { Source = url }, () => (true, null, false)) { OpensPageDownloadOptionsDirectly = false };
+        view.DataContext = vm;
+        vm.CompleteNavigation(uri, true, false, false);
+        var window = new Window { Content = view, Width = 640, Height = 640 };
+        try
+        {
+            window.Show();
+            OpenMenu(view, Strings.BrowserDownloads);
+            Dispatcher.UIThread.RunJobs();
+            Button Find(string file, string feature) => view.GetVisualDescendants().OfType<Button>().Single(button =>
+                button.Tag is BrowserDownloadRecord record && record.FilePath == file
+                && Beutl.Editor.Components.Helpers.UsageTracking.GetFeature(button) == feature);
+
+            // Opening hands the file to the system, which would run a program; other files keep the folder button.
+            Assert.Multiple(() =>
+            {
+                Assert.That(Find(media, "WebBrowser.OpenHistoryFile").IsVisible, Is.True);
+                Assert.That(Find(program, "WebBrowser.OpenHistoryFile").IsVisible, Is.False);
+                Assert.That(Find(program, "WebBrowser.OpenHistoryFolder").IsVisible, Is.True);
+            });
+        }
+        finally { window.Close(); }
+    }
+
+    [AvaloniaTest]
+    public void HistoryOffersNoRetryForAFileThePageGenerated()
+    {
+        using var temporary = new TemporaryDirectory();
+        Directory.CreateDirectory(temporary.Path);
+        string media = Path.Combine(temporary.Path, "clip.mp4");
+        string readme = Path.Combine(temporary.Path, "README.md");
+        File.WriteAllText(media, "media");
+        File.WriteAllText(readme, "# Beutl");
+        var page = new Uri("https://github.com/b-editor/beutl/blob/main/README.md");
+        var profile = new BrowserProfile(Path.Combine(temporary.Path, "profile.json"));
+        profile.AddDownload(new Uri("https://files.example/clip.mp4"), media);
+        profile.AddDownload(page, readme, generated: true);
+        var uri = new Uri("https://example.com/");
+        using var vm = new WebBrowserTabViewModel(CreateContext(temporary.Path), uri, profile);
+        using var view = new WebBrowserTabView(url => new NativeWebView { Source = url }, () => (true, null, false)) { OpensPageDownloadOptionsDirectly = false };
+        view.DataContext = vm;
+        vm.CompleteNavigation(uri, true, false, false);
+        var window = new Window { Content = view, Width = 640, Height = 640 };
+        try
+        {
+            window.Show();
+            OpenMenu(view, Strings.BrowserDownloads);
+            Dispatcher.UIThread.RunJobs();
+            Button Find(string file, string feature) => view.GetVisualDescendants().OfType<Button>().Single(button =>
+                button.Tag is BrowserDownloadRecord record && record.FilePath == file
+                && Beutl.Editor.Components.Helpers.UsageTracking.GetFeature(button) == feature);
+
+            // Retrying requests the recorded address, which for a generated file is the page that made it.
+            Assert.Multiple(() =>
+            {
+                Assert.That(Find(media, "WebBrowser.RetryHistory").IsVisible, Is.True);
+                Assert.That(Find(readme, "WebBrowser.RetryHistory").IsVisible, Is.False);
+                Assert.That(Find(readme, "WebBrowser.OpenHistoryFolder").IsVisible, Is.True);
+            });
+        }
+        finally { window.Close(); }
+    }
+
+    [AvaloniaTest]
+    public void HistoryCardsCanBeDraggedOutAsFiles()
+    {
+        using var temporary = new TemporaryDirectory();
+        Directory.CreateDirectory(temporary.Path);
+        string media = Path.Combine(temporary.Path, "clip.mp4");
+        File.WriteAllText(media, "media");
+        var profile = new BrowserProfile(Path.Combine(temporary.Path, "profile.json"));
+        profile.AddDownload(new Uri("https://files.example/clip.mp4"), media);
+        var uri = new Uri("https://example.com/");
+        using var vm = new WebBrowserTabViewModel(CreateContext(temporary.Path), uri, profile);
+        using var view = new WebBrowserTabView(url => new NativeWebView { Source = url }, () => (true, null, false)) { OpensPageDownloadOptionsDirectly = false };
+        view.DataContext = vm;
+        vm.CompleteNavigation(uri, true, false, false);
+        var window = new Window { Content = view, Width = 640, Height = 640 };
+        try
+        {
+            window.Show();
+            OpenMenu(view, Strings.BrowserDownloads);
+            Dispatcher.UIThread.RunJobs();
+
+            var behaviors = view.GetVisualDescendants().OfType<Border>()
+                .Where(border => border.DataContext is BrowserDownloadHistoryItem item && item.Record.FilePath == media)
+                .SelectMany(Interaction.GetBehaviors)
+                .OfType<BrowserDownloadDragBehavior>();
+            Assert.That(behaviors, Has.Exactly(1).Items);
+        }
+        finally { window.Close(); }
+    }
+
+    private static IEditorContext CreateContext(string root)
+    {
+        var project = new Project { Uri = new Uri(Path.Combine(root, "project.bep")) };
+        var scene = new Scene { Uri = new Uri(Path.Combine(root, "scene.scene")) };
+        project.Items.Add(scene);
+        var context = TestShell.CreateEditorContextMock();
+        context.Setup(x => x.GetService(typeof(Beutl.Configuration.GlobalConfiguration))).Returns(TestShell.Configuration);
+        context.Setup(x => x.GetService(typeof(Beutl.Media.FontManager))).Returns(TestShell.FontManager);
+        context.Setup(x => x.GetService(typeof(Beutl.Media.Decoding.DecoderRegistry))).Returns(TestShell.Decoders);
+        context.Setup(x => x.GetService(typeof(Beutl.Services.INotificationService))).Returns(TestShell.Notifications);
+        context.SetupGet(value => value.Object).Returns(scene);
+        context.Setup(value => value.GetService(typeof(IElementAdder))).Returns(new Mock<IElementAdder>().Object);
+        return context.Object;
+    }
+
+    private static void OpenMenu(WebBrowserTabView view, string text)
+    {
+        var menu = (FAMenuFlyout)view.FindControl<Button>("BrowserMenuButton")!.Flyout!;
+        menu.Items.OfType<FAMenuFlyoutItem>().Single(item => item.Text == text).RaiseEvent(new RoutedEventArgs(FAMenuFlyoutItem.ClickEvent));
+    }
+
+    private static bool IsMenuItemEnabled(WebBrowserTabView view, string text)
+    {
+        Button button = view.FindControl<Button>("BrowserMenuButton")!;
+        var menu = (FAMenuFlyout)button.Flyout!;
+        menu.ShowAt(button);
+        HeadlessTestHelpers.Render();
+        try
+        {
+            return menu.Items.OfType<FAMenuFlyoutItem>().Single(item => item.Text == text).IsEffectivelyEnabled;
+        }
+        finally
+        {
+            menu.Hide();
+            HeadlessTestHelpers.Settle();
+        }
+    }
+
+    // The alpha of the first bordered card under (or being) the control.
+    private static byte BackgroundAlpha(Control control)
+    {
+        Border border = control as Border ?? control.GetVisualDescendants().OfType<Border>().First();
+        return ((ISolidColorBrush)border.Background!).Color.A;
+    }
+
+    private static void AssertFits(WebBrowserTabView view)
+    {
+        view.UpdateLayout();
+        foreach (var control in view.GetVisualDescendants().OfType<Control>()
+                     .Where(control => control is Button or TextBlock && control.IsEffectivelyVisible && control.Bounds.Width > 0))
+        {
+            Point position = control.TranslatePoint(default, view)!.Value;
+            Assert.That(position.X, Is.GreaterThanOrEqualTo(-1), control.Name);
+            Assert.That(position.X + control.Bounds.Width, Is.LessThanOrEqualTo(view.Bounds.Width + 1), control.Name);
+        }
+    }
+
+    private sealed class IdleDownloadSource : IBrowserDownloadSource
+    {
+        public Task<string> SaveAsync(string directory, IProgress<(long Received, long? Total)>? progress, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private sealed class PendingMediaHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            throw new InvalidOperationException("The pending request should be canceled.");
+        }
+    }
+}

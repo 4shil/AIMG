@@ -262,3 +262,267 @@ public class BrowserNewTabReferrerTests
     {
         using var temporary = new TemporaryDirectory();
         var profile = new BrowserProfile(Path.Combine(temporary.Path, "profile.json"));
+        using WebBrowserTabViewModel opened = OpenFrom(profile, s_page, s_downloadPage,
+            view => view.OnNativeNewWindowRequested(new Uri("https://downloads.example/other"), s_page.AbsoluteUri));
+
+        Assert.That(opened.TakeOpenerReferrer(), Is.Null);
+    }
+
+    // On Linux the downloader requests a file again when the first navigation turns into one.
+    [AvaloniaTest]
+    public async Task ADownloadTheFirstNavigationTurnsIntoSendsTheOpenersOrigin()
+    {
+        using var temporary = new TemporaryDirectory();
+        var profile = new BrowserProfile(Path.Combine(temporary.Path, "profile.json"));
+        using WebBrowserTabViewModel opened = OpenFrom(profile, s_page, s_downloadPage);
+        var media = new Uri("https://cdn.example/files/123.mp3");
+        NativeWebView? native = null;
+        // WebKitGTK reports redirects through NavigationStarted, and nothing turns a media response into a download.
+        using var view = new WebBrowserTabView(uri => native = new NativeWebView { Source = uri }, () => (true, null, false),
+            navigationStartedIncludesSubframes: true, handlesMediaResponsesNatively: false,
+            navigateWithReferrer: (_, _, _) => true)
+        { DataContext = opened, OpensPageDownloadOptionsDirectly = false };
+        using var handler = new ReferrerHandler();
+        using var client = new HttpClient(handler);
+        view.MediaDownloader = new BrowserMediaDownload(client);
+        view.DownloadOptionsSelector = (_, _) => Task.FromResult<WebBrowserTabView.BrowserDownloadOptions?>(new(temporary.Path, false));
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        profile.Downloads.CollectionChanged += (_, _) => completed.TrySetResult();
+        var window = new Window { Width = 320, Height = 600, Content = view };
+        try
+        {
+            window.Show();
+            view.OnAdapterCreated(native, new WebViewAdapterEventArgs(null));
+            view.OnNavigationStarted(native, new WebViewNavigationStartingEventArgs { Request = s_downloadPage });
+            var redirect = new WebViewNavigationStartingEventArgs { Request = media };
+            view.OnNavigationStarted(native, redirect);
+            Assert.That(redirect.Cancel, Is.True);
+            Dispatcher.UIThread.RunJobs();
+            var confirm = view.FindControl<Button>("ConfirmPageDownloadButton")!;
+            Assert.That(confirm.IsVisible, Is.True);
+            confirm.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.That(handler.Referrer, Is.EqualTo(s_origin));
+        }
+        finally { window.Close(); }
+    }
+
+    [AvaloniaTest]
+    public async Task AdBlockingHoldsTheFirstNavigationUntilItsRulesAreInPlace()
+    {
+        using var temporary = new TemporaryDirectory();
+        using var filters = new HttpClient(new BrowserAdBlockTestRules.FilterResponseHandler());
+        var store = new BrowserAdBlockFilterStore(Path.Combine(temporary.Path, "filters.json"), filters);
+        await store.UpdateAsync([BrowserAdBlockFilterStore.EasyListUrl], CancellationToken.None);
+        var profile = new BrowserProfile(Path.Combine(temporary.Path, "profile.json"), adBlockFilters: store);
+        profile.UpdateSettings(BrowserSearchEngine.Google, true, true, true);
+        using WebBrowserTabViewModel opened = OpenFrom(profile, s_page, s_downloadPage);
+        NativeWebView? native = null;
+        using var view = new WebBrowserTabView(uri => native = new NativeWebView { Source = uri }, () => (true, null, false),
+            navigateWithReferrer: (_, _, _) => throw new AssertionException("The session starts the navigation after its rules."))
+        { DataContext = opened, OpensPageDownloadOptionsDirectly = false };
+
+        view.OnAdapterCreated(native, new WebViewAdapterEventArgs(null));
+
+        Assert.That(native!.Source, Is.EqualTo(WebBrowserTabViewModel.BlankPage));
+    }
+
+    // A handle of no known web view ends the rules' preparation as their being in place does, so the session resumes.
+    // The error it reports along the way is the tab's to show.
+    [AvaloniaTest]
+    public async Task TheHeldFirstNavigationGoesOutWithTheOpenersOriginOnceTheRulesAreSettled()
+    {
+        using var temporary = new TemporaryDirectory();
+        using var filters = new HttpClient(new BrowserAdBlockTestRules.FilterResponseHandler());
+        BrowserProfile profile = await CreateAdBlockingProfileAsync(temporary.Path, filters);
+        using WebBrowserTabViewModel opened = OpenFrom(profile, s_page, s_downloadPage);
+        var navigations = new List<(Uri Uri, Uri Referrer)>();
+        NativeWebView? native = null;
+        using var view = new WebBrowserTabView(uri => native = new NativeWebView { Source = uri }, () => (true, null, false),
+            navigateWithReferrer: (_, uri, referrer) =>
+            {
+                navigations.Add((uri, referrer));
+                return true;
+            })
+        { DataContext = opened, OpensPageDownloadOptionsDirectly = false };
+        view.OnAdapterCreated(native, new WebViewAdapterEventArgs(null));
+        Assert.That(navigations, Is.Empty);
+
+        AdBlockSessionOf(view).Attach(s_unknownWebView);
+        await HeadlessTestHelpers.WaitUntilAsync(() => navigations.Count > 0);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(navigations, Is.EqualTo(new[] { (s_downloadPage, s_origin) }));
+            Assert.That(native!.Source, Is.EqualTo(WebBrowserTabViewModel.BlankPage), "A Source would drop the referrer.");
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task AddressEnteredDuringWindowsAdapterStartupReplacesTheAdBlockSessionsInitialAddress()
+    {
+        using var temporary = new TemporaryDirectory();
+        using var filters = new HttpClient(new BrowserAdBlockTestRules.FilterResponseHandler());
+        BrowserProfile profile = await CreateAdBlockingProfileAsync(temporary.Path, filters);
+        using var vm = new WebBrowserTabViewModel(new BrowserEditorContext(), s_page, profile);
+        var native = new NativeWebView();
+        using var view = new WebBrowserTabView(_ => native, () => (true, null, false)) { DataContext = vm };
+        view.OnAdapterDestroyed(native, new WebViewAdapterEventArgs(Mock.Of<IWindowsWebView2PlatformHandle>()));
+
+        vm.Address.Value = s_downloadPage.AbsoluteUri;
+        view.NavigateFromAddress();
+        view.OnAdapterCreated(native, new WebViewAdapterEventArgs(null));
+        BrowserAdBlockSession session = AdBlockSessionOf(view);
+        session.Attach(s_unknownWebView);
+        await HeadlessTestHelpers.WaitUntilAsync(() => !session.IsPreparing);
+
+        Assert.That(native.Source, Is.EqualTo(s_downloadPage));
+    }
+
+    [AvaloniaTest]
+    public async Task RebindingToBlankReplacesTheHeldAdapterAddress()
+    {
+        using var temporary = new TemporaryDirectory();
+        using var filters = new HttpClient(new BrowserAdBlockTestRules.FilterResponseHandler());
+        BrowserProfile profile = await CreateAdBlockingProfileAsync(temporary.Path, filters);
+        var context = new BrowserEditorContext();
+        using var first = new WebBrowserTabViewModel(context, s_page, profile);
+        using var second = new WebBrowserTabViewModel(context, WebBrowserTabViewModel.BlankPage, profile);
+        var native = new NativeWebView();
+        using var view = new WebBrowserTabView(uri =>
+        {
+            native.Source = uri;
+            return native;
+        }, () => (true, null, false))
+        { DataContext = first };
+        view.OnAdapterDestroyed(native, new WebViewAdapterEventArgs(Mock.Of<IWindowsWebView2PlatformHandle>()));
+        Assert.That(native.Source, Is.EqualTo(second.CurrentUri));
+
+        view.DataContext = second;
+        view.OnAdapterCreated(native, new WebViewAdapterEventArgs(null));
+        BrowserAdBlockSession session = AdBlockSessionOf(view);
+        session.Attach(s_unknownWebView);
+        await HeadlessTestHelpers.WaitUntilAsync(() => !session.IsPreparing);
+
+        Assert.That(native.Source, Is.EqualTo(WebBrowserTabViewModel.BlankPage));
+    }
+
+    [AvaloniaTest]
+    public async Task AnotherHeldNavigationGoesOutThroughTheSource()
+    {
+        using var temporary = new TemporaryDirectory();
+        using var filters = new HttpClient(new BrowserAdBlockTestRules.FilterResponseHandler());
+        BrowserProfile profile = await CreateAdBlockingProfileAsync(temporary.Path, filters);
+        using WebBrowserTabViewModel opened = OpenFrom(profile, s_page, s_downloadPage);
+        var other = new Uri("https://other.example/page");
+        NativeWebView? native = null;
+        using var view = new WebBrowserTabView(uri => native = new NativeWebView { Source = uri }, () => (true, null, false),
+            navigateWithReferrer: (_, _, _) => throw new AssertionException("This page is not the one the opener asked for."))
+        { DataContext = opened, OpensPageDownloadOptionsDirectly = false };
+        view.OnAdapterCreated(native, new WebViewAdapterEventArgs(null));
+
+        var started = new WebViewNavigationStartingEventArgs { Request = other };
+        BrowserAdBlockSession session = AdBlockSessionOf(view);
+        session.OnNavigationStarted(native, started);
+        session.Attach(s_unknownWebView);
+        await HeadlessTestHelpers.WaitUntilAsync(() => native!.Source == other);
+
+        Assert.That(started.Cancel, Is.True, "It waits for the rules.");
+    }
+
+    // Going back, forward or reloading leaves the page this tab was opened for, so a new adapter must not return to it.
+    [AvaloniaTest]
+    [TestCase(true, 1)]
+    [TestCase(false, 2)]
+    public void ANativeNavigationBeforeThePageLoadsEndsTheOpenersNavigation(bool started, int expectedNavigations)
+    {
+        using var temporary = new TemporaryDirectory();
+        var profile = new BrowserProfile(Path.Combine(temporary.Path, "profile.json"));
+        using WebBrowserTabViewModel opened = OpenFrom(profile, s_page, s_downloadPage);
+        NativeWebView? native = null;
+        int navigations = 0;
+        using var view = new WebBrowserTabView(uri => native = new NativeWebView { Source = uri }, () => (true, null, false),
+            navigateWithReferrer: (_, _, _) =>
+            {
+                navigations++;
+                return true;
+            })
+        { DataContext = opened, OpensPageDownloadOptionsDirectly = false };
+        var adapter = new WebViewAdapterEventArgs(null);
+        view.OnAdapterCreated(native, adapter);
+        Assert.That(navigations, Is.EqualTo(1));
+
+        // What the Back, Forward and Refresh buttons call; without an adapter NativeWebView reports that nothing started.
+        typeof(WebBrowserTabView).GetMethod("StartNativePageNavigation", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(view, [new Func<bool>(() => started)]);
+        view.OnAdapterDestroyed(native, adapter);
+        view.OnAdapterCreated(native, adapter);
+
+        Assert.That(navigations, Is.EqualTo(expectedNavigations));
+    }
+
+    // WebView2's ad blocking matches the page's requests against the page, which NativeWebView names only once it has
+    // loaded. The tab was opened for that page, so the view names it first.
+    [AvaloniaTest]
+    public void AdBlockingMatchesTheFirstPagesRequestsAgainstThatPage()
+    {
+        using var temporary = new TemporaryDirectory();
+        var profile = new BrowserProfile(Path.Combine(temporary.Path, "profile.json"));
+        using WebBrowserTabViewModel opened = OpenFrom(profile, s_page, s_downloadPage);
+        NativeWebView? native = null;
+        using var view = new WebBrowserTabView(uri => native = new NativeWebView { Source = uri }, () => (true, null, false),
+            navigateWithReferrer: (_, _, _) => true)
+        { DataContext = opened, OpensPageDownloadOptionsDirectly = false };
+        view.OnAdapterCreated(native, new WebViewAdapterEventArgs(null));
+
+        Assert.That(native!.Source, Is.EqualTo(WebBrowserTabViewModel.BlankPage));
+        Assert.That(view.AdBlockPage(native), Is.EqualTo(s_downloadPage));
+
+        // Once the page has loaded, the address NativeWebView names is the page's own.
+        view.OnNavigationCompleted(native, new WebViewNavigationCompletedEventArgs { Request = s_downloadPage, IsSuccess = true });
+        Assert.That(view.AdBlockPage(native), Is.EqualTo(native.Source));
+    }
+
+    private static async Task<BrowserProfile> CreateAdBlockingProfileAsync(string directory, HttpClient filters)
+    {
+        var store = new BrowserAdBlockFilterStore(Path.Combine(directory, "filters.json"), filters);
+        await store.UpdateAsync([BrowserAdBlockFilterStore.EasyListUrl], CancellationToken.None);
+        var profile = new BrowserProfile(Path.Combine(directory, "profile.json"), adBlockFilters: store);
+        profile.UpdateSettings(BrowserSearchEngine.Google, true, true, true);
+        return profile;
+    }
+
+    // A headless test has no adapter to raise AdapterCreated, which is what hands the session its handle.
+    private static BrowserAdBlockSession AdBlockSessionOf(WebBrowserTabView view) =>
+        (BrowserAdBlockSession)typeof(WebBrowserTabView)
+            .GetField("_adBlockSession", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(view)!;
+
+    // An editor that opens every tab a browser tab asks for and keeps the latest one.
+    private sealed class TabOpeningEditor
+    {
+        internal TabOpeningEditor()
+        {
+            Mock.Setup(x => x.OpenToolTab(It.IsAny<IToolContext>()))
+                .Callback<IToolContext>(context => Opened = (WebBrowserTabViewModel)context)
+                .Returns(true);
+        }
+
+        internal Mock<IEditorContext> Mock { get; } = new();
+
+        internal WebBrowserTabViewModel? Opened { get; private set; }
+    }
+
+    private sealed class ReferrerHandler : HttpMessageHandler
+    {
+        internal Uri? Referrer { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Referrer = request.Headers.Referrer;
+            var content = new ByteArrayContent([1, 2, 3]);
+            content.Headers.ContentType = new MediaTypeHeaderValue("audio/mpeg");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content, RequestMessage = request });
+        }
+    }
+}

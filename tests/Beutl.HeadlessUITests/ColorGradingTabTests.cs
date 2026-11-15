@@ -639,3 +639,644 @@ public sealed class ColorGradingTabTests
         {
             Assert.That(inOneMove, Is.Not.EqualTo(GradingColor.Zero));
             Assert.That(inOneMove.R, Is.EqualTo(inTwo.R).Within(1e-5));
+            Assert.That(inOneMove.G, Is.EqualTo(inTwo.G).Within(1e-5));
+            Assert.That(inOneMove.B, Is.EqualTo(inTwo.B).Within(1e-5));
+        });
+    }
+
+    [AvaloniaTest]
+    public void A_double_click_on_the_pad_removes_only_the_chroma()
+    {
+        var start = new GradingColor(0.05f, 0f, -0.05f);
+        using var host = new WheelHost(effect => effect.Lift, start);
+        AvaPoint center = host.PadCenter() + new Vector(10, 10);
+        host.Window.MouseDown(center, MouseButton.Left);
+        host.Window.MouseUp(center, MouseButton.Left);
+        host.Window.MouseDown(center, MouseButton.Left);
+        host.Window.MouseUp(center, MouseButton.Left);
+        HeadlessTestHelpers.Render();
+        GradingColor value = host.Property.Value;
+        float luma = ColorBalance.Luma(start);
+        Assert.Multiple(() =>
+        {
+            Assert.That(value.R, Is.EqualTo(luma).Within(1e-6));
+            Assert.That(value.G, Is.EqualTo(luma).Within(1e-6));
+            Assert.That(value.B, Is.EqualTo(luma).Within(1e-6));
+            Assert.That(host.History.UndoCount, Is.EqualTo(1));
+        });
+    }
+
+    [AvaloniaTest]
+    public void A_slider_spans_the_range_from_the_default_and_a_double_click_returns_there()
+    {
+        using var host = new SliderHost(effect => effect.ContrastPivot);
+        Assert.Multiple(() =>
+        {
+            Assert.That(host.Editor.Minimum, Is.Zero);
+            Assert.That(host.Editor.Maximum, Is.EqualTo(1));
+            Assert.That(host.Editor.Origin, Is.EqualTo(0.5));
+        });
+
+        AvaPoint quarter = host.PointAt(0.25);
+        host.Window.MouseDown(quarter, MouseButton.Left);
+        host.Window.MouseUp(quarter, MouseButton.Left);
+        HeadlessTestHelpers.Render();
+        Assert.Multiple(() =>
+        {
+            Assert.That(host.Property.Value, Is.EqualTo(0.25f).Within(0.006));
+            Assert.That(host.Property.Value * 100, Is.EqualTo(MathF.Round(host.Property.Value * 100)).Within(1e-3),
+                "The slider moves in steps of the property's small change.");
+            Assert.That(host.History.UndoCount, Is.EqualTo(1));
+        });
+
+        // The press right after the last one at the same point is the second of a double click.
+        host.Window.MouseDown(quarter, MouseButton.Left);
+        host.Window.MouseUp(quarter, MouseButton.Left);
+        HeadlessTestHelpers.Render();
+        Assert.Multiple(() =>
+        {
+            Assert.That(host.Property.Value, Is.EqualTo(0.5f));
+            Assert.That(host.History.UndoCount, Is.EqualTo(2));
+        });
+
+        // A drag of the thumb follows the pointer in several moves and is one undo step.
+        host.Window.MouseMove(host.PointAt(0.5));
+        host.Window.MouseDown(host.PointAt(0.5), MouseButton.Left);
+        host.Window.MouseMove(host.PointAt(0.6), RawInputModifiers.LeftMouseButton);
+        host.Window.MouseMove(host.PointAt(0.7), RawInputModifiers.LeftMouseButton);
+        host.Window.MouseMove(host.PointAt(0.75), RawInputModifiers.LeftMouseButton);
+        host.Window.MouseUp(host.PointAt(0.75), MouseButton.Left);
+        HeadlessTestHelpers.Render();
+        Assert.Multiple(() =>
+        {
+            Assert.That(host.Property.Value, Is.EqualTo(0.75f).Within(0.006));
+            Assert.That(host.History.UndoCount, Is.EqualTo(3));
+        });
+        Assert.That(host.History.Undo(), Is.True);
+        Assert.That(host.Property.Value, Is.EqualTo(0.5f));
+    }
+
+    // A press just below zero rounds to -0, which the box used to show as "-0".
+    [AvaloniaTest]
+    public void A_slider_stopped_just_below_zero_shows_zero()
+    {
+        using var host = new SliderHost(effect => effect.Temperature, start: -20);
+        AvaPoint below = host.PointAt(-0.2 * host.Editor.SmallChange);
+        host.Window.MouseDown(below, MouseButton.Left);
+        host.Window.MouseUp(below, MouseButton.Left);
+        HeadlessTestHelpers.Render();
+        Assert.Multiple(() =>
+        {
+            Assert.That(host.Property.Value, Is.Zero);
+            Assert.That(float.IsNegative(host.Property.Value), Is.False);
+            Assert.That(host.Editor.Text, Is.EqualTo("0"));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Reset_all_returns_every_property_in_one_undo_step()
+    {
+        (EditViewModel editor, ColorGrading grading) = await OpenGradingAsync("grading-reset-all");
+        editor.HistoryManager.ExecuteInTransaction(() =>
+        {
+            grading.Temperature.Value = 20;
+            grading.Exposure.Value = 1;
+            grading.Gain.Value = new GradingColor(1.2f, 1f, 0.9f);
+            grading.LowRange.Value = 25;
+        }, "Setup");
+        int before = editor.HistoryManager.UndoCount;
+        using var model = new ColorGradingTabViewModel(editor);
+        model.Effect.Value = grading;
+
+        model.ResetAll();
+        Assert.Multiple(() =>
+        {
+            Assert.That(grading.Temperature.Value, Is.Zero);
+            Assert.That(grading.Exposure.Value, Is.Zero);
+            Assert.That(grading.Gain.Value, Is.EqualTo(GradingColor.One));
+            Assert.That(grading.LowRange.Value, Is.EqualTo(40));
+            Assert.That(editor.HistoryManager.UndoCount, Is.EqualTo(before + 1));
+        });
+
+        Assert.That(await editor.UndoAsync(), Is.True);
+        Assert.Multiple(() =>
+        {
+            Assert.That(grading.Temperature.Value, Is.EqualTo(20));
+            Assert.That(grading.Gain.Value, Is.EqualTo(new GradingColor(1.2f, 1f, 0.9f)));
+            Assert.That(grading.LowRange.Value, Is.EqualTo(25));
+        });
+    }
+
+    // A press on the tonal range bar brings a handle under the pointer, as a press beside a slider's thumb does, so the
+    // bar keeps the default arrow as the sliders do; a resize cursor marks a drag that moves by the pointer's travel.
+    [AvaloniaTest]
+    public void The_tonal_range_bar_keeps_the_default_arrow_as_the_sliders_do()
+    {
+        var range = new TonalRangeSlider();
+        var slider = new ValueSlider();
+        var window = new Window { Content = new StackPanel { Children = { range, slider } }, Width = 360, Height = 120 };
+        Beutl.Controls.ControlConfiguration.SetConfiguration(window, TestShell.Configuration);
+        Beutl.Controls.ControlFonts.SetFonts(window, TestShell.FontManager);
+        Beutl.Controls.ControlNotifications.SetNotifications(window, TestShell.Notifications);
+        window.Show();
+        try
+        {
+            HeadlessTestHelpers.Render(2);
+            Assert.Multiple(() =>
+            {
+                Assert.That(range.Cursor, Is.Null);
+                Assert.That(slider.Cursor, Is.Null);
+            });
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    // A high range between steps, as typed or animated, still stops the low handle: rounding to a whole step must not
+    // carry it past.
+    [AvaloniaTest]
+    [TestCase(60f)]
+    [TestCase(60.6f)]
+    public async Task The_tonal_range_handles_edit_the_ranges_and_stop_at_each_other(float high)
+    {
+        using TabHost host = await TabHost.OpenAsync(
+            $"grading-tonal-range-{high}", 960, 640, mode: 0,
+            setup: (editor, grading) => editor.HistoryManager.ExecuteInTransaction(() => grading.HighRange.Value = high, "Setup"));
+        int before = host.Editor.HistoryManager.UndoCount;
+        TonalRangeSlider range = host.View.FindControl<TonalRangeSlider>("TonalRangeSlider")!;
+        Assert.That((range.Low, range.High), Is.EqualTo((40.0, (double)high)));
+
+        AvaPoint low = range.TranslatePoint(new AvaPoint(range.XOf(40), 18), host.Window)!.Value;
+        AvaPoint far = range.TranslatePoint(new AvaPoint(range.XOf(90), 18), host.Window)!.Value;
+        host.Window.MouseDown(low, MouseButton.Left);
+        host.Window.MouseMove(far, RawInputModifiers.LeftMouseButton);
+        host.Window.MouseUp(far, MouseButton.Left);
+        HeadlessTestHelpers.Render();
+        Assert.Multiple(() =>
+        {
+            Assert.That(host.Grading.LowRange.Value, Is.EqualTo(high), "The low handle stops at the high one.");
+            Assert.That(host.Grading.HighRange.Value, Is.EqualTo(high));
+            Assert.That(range.Low, Is.EqualTo(high).Within(1e-5));
+            Assert.That(host.Editor.HistoryManager.UndoCount, Is.EqualTo(before + 1));
+        });
+    }
+
+    [AvaloniaTest]
+    [TestCase(DragEnd.Escape)]
+    [TestCase(DragEnd.Undo)]
+    [TestCase(DragEnd.Playback)]
+    public async Task A_tonal_range_drag_ends_before_the_pointer_is_released(DragEnd end)
+    {
+        using TabHost host = await TabHost.OpenAsync($"grading-range-interrupt-{end}", 960, 640, mode: 0,
+            setup: (editor, grading) => editor.HistoryManager.ExecuteInTransaction(() => grading.Temperature.Value = 20, "Setup"));
+        HistoryManager history = host.Editor.HistoryManager;
+        int before = history.UndoCount;
+        TonalRangeSlider range = host.View.FindControl<TonalRangeSlider>("TonalRangeSlider")!;
+        AvaPoint PointAt(double value) => range.TranslatePoint(new AvaPoint(range.XOf(value), 18), host.Window)!.Value;
+        host.Window.MouseDown(PointAt(40), MouseButton.Left);
+        host.Window.MouseMove(PointAt(52), RawInputModifiers.LeftMouseButton);
+        Assert.That(host.Grading.LowRange.Value, Is.EqualTo(52f));
+        Assert.That(history.IsEditing, Is.True);
+
+        if (end == DragEnd.Escape)
+            HeadlessCapture.SaveIfRequested(host.Window, nameof(ColorGradingTabTests), "tonal-range-dragging");
+
+        if (end == DragEnd.Undo)
+            Assert.That(await host.Editor.UndoAsync(), Is.True);
+        else
+            InterruptDrag(end, host.Window, history, host.Editor.Player.IsPlaying);
+
+        Assert.That(history.IsEditing, Is.False);
+        host.Window.MouseMove(PointAt(58), RawInputModifiers.LeftMouseButton);
+        host.Window.MouseUp(PointAt(58), MouseButton.Left);
+        HeadlessTestHelpers.Render();
+        HeadlessCapture.SaveIfRequested(host.Window, nameof(ColorGradingTabTests), $"tonal-range-{end}");
+
+        float expected = end == DragEnd.Playback ? 52 : 40;
+        Assert.Multiple(() =>
+        {
+            Assert.That(host.Grading.LowRange.Value, Is.EqualTo(expected));
+            Assert.That(range.Low, Is.EqualTo(expected));
+            Assert.That(host.Grading.HighRange.Value, Is.EqualTo(60f));
+            Assert.That(host.Grading.Temperature.Value, Is.EqualTo(20f));
+            Assert.That(history.UndoCount, Is.EqualTo(before + (end == DragEnd.Playback ? 1 : 0)));
+        });
+    }
+
+    private static void InterruptDrag(DragEnd end, Window window, HistoryManager history, ReactivePropertySlim<bool> playing, IPointer? pointer = null)
+    {
+        switch (end)
+        {
+            case DragEnd.CaptureLoss:
+                pointer!.Capture(null);
+                break;
+            case DragEnd.Playback:
+                playing.Value = true;
+                playing.Value = false;
+                break;
+            case DragEnd.Escape:
+                window.KeyPress(Key.Escape, RawInputModifiers.LeftMouseButton, PhysicalKey.Escape, null);
+                window.KeyRelease(Key.Escape, RawInputModifiers.LeftMouseButton, PhysicalKey.Escape, null);
+                break;
+            case DragEnd.Undo:
+                Assert.That(history.TryCancelGesture(), Is.True);
+                break;
+        }
+    }
+
+    // A tab docked at the bottom is wide and low: the sliders stand in a column beside the wheels, which keep one row
+    // as the tonal wheels do. In a low tab too narrow for that column only the sliders' names and boxes stand beside
+    // the wheels, and elsewhere the sliders stay above. In every shape the wheels stay inside the tab.
+    [AvaloniaTest]
+    [TestCase(1080, 360, 1, "Beside", true)]
+    [TestCase(1080, 360, 0, "Beside", true)]
+    [TestCase(1920, 360, 1, "Beside", true)]
+    [TestCase(420, 900, 0, "Above", false)]
+    [TestCase(560, 720, 1, "Above", false)]
+    [TestCase(800, 360, 1, "Compact", false)]
+    [TestCase(800, 360, 0, "Compact", true)]
+    [TestCase(767, 410, 0, "Compact", true)]
+    public async Task The_wheels_and_sliders_fit_the_tab(int width, int height, int mode, string placement, bool oneRow)
+    {
+        using TabHost host = await TabHost.OpenAsync($"grading-layout-{width}", width, height, mode);
+        ColorGradingTabView view = host.View;
+        ColorWheelsPanel wheels = host.Wheels;
+        ColorGradingWheel[] shown = [.. wheels.Children.OfType<ColorGradingWheel>()];
+        GradingAdjustmentsPanel groups = view.GetVisualDescendants().OfType<GradingAdjustmentsPanel>().Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(view.CurrentPlacement.ToString(), Is.EqualTo(placement));
+            if (placement != "Above")
+                Assert.That(groups.UsedColumns, Is.EqualTo(1), "Beside the wheels, the groups stack.");
+            if (oneRow)
+                Assert.That(wheels.Columns, Is.EqualTo(shown.Length), "The wheels keep one row.");
+        });
+
+        foreach (TextBox box in groups.GetVisualDescendants().OfType<TextBox>())
+        {
+            AvaPoint right = box.TranslatePoint(new AvaPoint(box.Bounds.Width, 0), view)!.Value;
+            Assert.That(right.X, Is.LessThanOrEqualTo(view.Bounds.Width + 0.5), "Every number stays inside the tab.");
+        }
+
+        ValueSlider[] sliders = [.. groups.GetVisualDescendants().OfType<ValueSlider>()];
+        if (placement == "Compact")
+            Assert.That(sliders.Where(slider => slider.IsEffectivelyVisible), Is.Empty, "Only the names and boxes stand beside the wheels.");
+        else
+            Assert.That(sliders.Select(slider => slider.Bounds.Width), Has.All.GreaterThanOrEqualTo(48));
+
+        foreach (ColorGradingWheel wheel in shown)
+        {
+            ColorBalancePad pad = wheel.GetVisualDescendants().OfType<ColorBalancePad>().Single();
+            AvaPoint bottomRight = wheel.TranslatePoint(new AvaPoint(wheel.Bounds.Width, wheel.Bounds.Height), view)!.Value;
+            Assert.Multiple(() =>
+            {
+                // Font metrics move this by tens of pixels between platforms; it only rules out a collapsed pad.
+                Assert.That(pad.DiskBounds.Width, Is.GreaterThanOrEqualTo(60), wheel.Header);
+                Assert.That(bottomRight.X, Is.LessThanOrEqualTo(view.Bounds.Width + 0.5), wheel.Header);
+                Assert.That(bottomRight.Y, Is.LessThanOrEqualTo(view.Bounds.Height + 0.5), wheel.Header);
+            });
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(600, 280, 1)]
+    [TestCase(480, 240, 0)]
+    public async Task The_lower_wheel_fields_can_be_reached_by_scrolling(int width, int height, int mode)
+    {
+        using TabHost host = await TabHost.OpenAsync($"grading-overflow-{mode}", width, height, mode);
+        ColorWheelsPanel wheels = host.Wheels;
+        var lastField = wheels.Children[^1].GetVisualDescendants().OfType<TextBox>().Last();
+        var toolbar = host.View.FindControl<Control>("ToolBar")!;
+        var contentScroller = host.View.FindControl<ScrollViewer>("ContentScroller")!;
+        var adjustmentsScroller = host.View.FindControl<ScrollViewer>("AdjustmentsScroller")!;
+        AvaPoint? toolbarPosition = toolbar.TranslatePoint(default, host.Window);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(contentScroller.Extent.Height, Is.GreaterThan(contentScroller.Viewport.Height));
+            Assert.That(adjustmentsScroller.Extent.Height, Is.LessThanOrEqualTo(adjustmentsScroller.Viewport.Height));
+        });
+        HeadlessCapture.SaveIfRequested(host.View, nameof(ColorGradingTabTests), $"overflow-{mode}-top");
+        host.Window.MouseWheel(FieldCenter(NumberField("TemperatureEditor")), new Vector(0, -10));
+        HeadlessTestHelpers.Render(3);
+        HeadlessCapture.SaveIfRequested(host.View, nameof(ColorGradingTabTests), $"overflow-{mode}-bottom");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(contentScroller.Offset.Y, Is.EqualTo(contentScroller.Extent.Height - contentScroller.Viewport.Height));
+            AssertReachable(lastField, "The last wheel's RGB field");
+            AssertReachable(NumberField("HueEditor"), "The last adjustment field");
+            Assert.That(toolbar.TranslatePoint(default, host.Window), Is.EqualTo(toolbarPosition));
+
+            if (mode == 0)
+            {
+                foreach (string name in new[] { "LowRangeEditor", "HighRangeEditor" })
+                    AssertReachable(NumberField(name), name);
+            }
+        });
+
+        host.Window.Width = 1080;
+        host.Window.Height = 360;
+        HeadlessTestHelpers.Render(3);
+        Assert.Multiple(() =>
+        {
+            Assert.That(contentScroller.Extent.Height, Is.LessThanOrEqualTo(contentScroller.Viewport.Height));
+            Assert.That(contentScroller.Offset.Y, Is.Zero);
+        });
+
+        TextBox NumberField(string name)
+            => host.View.FindControl<StringEditorBase>(name)!.GetVisualDescendants().OfType<TextBox>().Single();
+
+        AvaPoint FieldCenter(TextBox field)
+            => field.TranslatePoint(new Rect(field.Bounds.Size).Center, host.Window)!.Value;
+
+        void AssertReachable(TextBox field, string description)
+        {
+            AvaPoint center = FieldCenter(field);
+            Assert.That(host.Window.InputHitTest(center) is Visual hit && (hit == field || field.IsVisualAncestorOf(hit)),
+                Is.True, $"{description} at {center} should be reachable.");
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(420, 560)]
+    [TestCase(550, 674)]
+    public async Task The_wrapped_tonal_range_leaves_room_for_the_pads_after_redocking(int width, int height)
+    {
+        using TabHost host = await TabHost.OpenAsync("grading-wrapped-range", width, height, mode: 0);
+        var scroller = host.View.FindControl<ScrollViewer>("AdjustmentsScroller")!;
+        var contentScroller = host.View.FindControl<ScrollViewer>("ContentScroller")!;
+        var range = host.View.FindControl<Grid>("TonalRangeRow")!;
+        var boxes = host.View.FindControl<WrapPanel>("TonalRangeEditors")!;
+        AssertWrappedLayout();
+
+        host.Window.Width = 1080;
+        host.Window.Height = 360;
+        HeadlessTestHelpers.Render(3);
+        Assert.That(host.View.CurrentPlacement, Is.EqualTo(ColorGradingTabView.AdjustmentsPlacement.Beside));
+
+        host.Model.WheelMode.Value = host.Model.AvailableWheelModes[1];
+        host.Window.Width = width;
+        host.Window.Height = height;
+        HeadlessTestHelpers.Render(3);
+        Assert.That(range.IsEffectivelyVisible, Is.False);
+        host.Model.WheelMode.Value = host.Model.AvailableWheelModes[0];
+        HeadlessTestHelpers.Render(3);
+        AssertWrappedLayout();
+
+        void AssertWrappedLayout()
+        {
+            Assert.That(host.View.CurrentPlacement, Is.EqualTo(ColorGradingTabView.AdjustmentsPlacement.Above));
+            Assert.That(Grid.GetRow(boxes), Is.EqualTo(1));
+            Assert.That(scroller.Extent.Height, Is.GreaterThan(scroller.Viewport.Height));
+            Assert.That(contentScroller.Extent.Height, Is.LessThanOrEqualTo(contentScroller.Viewport.Height));
+            Assert.That(host.Wheels.PadSize, Is.GreaterThanOrEqualTo(95.5));
+            foreach (ColorGradingWheel wheel in host.Wheels.Children.OfType<ColorGradingWheel>())
+            {
+                AvaPoint bottom = wheel.TranslatePoint(new AvaPoint(0, wheel.Bounds.Height), range)!.Value;
+                Assert.That(bottom.Y, Is.LessThanOrEqualTo(0), wheel.Header);
+            }
+        }
+    }
+
+    // A drag that lengthened a wheel's numbers used to widen its boxes and break the row of wheels. The wheels now stay
+    // where they are, in the middle of the height they have, and the numbers are whole.
+    [AvaloniaTest]
+    public async Task Long_numbers_leave_the_wheels_in_place_and_the_wheels_stand_in_the_middle()
+    {
+        using TabHost host = await TabHost.OpenAsync("grading-long-numbers", 745, 409, mode: 1, adjustments: false);
+        ColorWheelsPanel wheels = host.Wheels;
+        ColorGradingWheel[] shown = [.. wheels.Children.OfType<ColorGradingWheel>()];
+        Rect[] before = [.. shown.Select(wheel => wheel.Bounds)];
+        var area = (Control)wheels.GetVisualParent()!;
+        AvaPoint top = wheels.TranslatePoint(default, area)!.Value;
+        Assert.Multiple(() =>
+        {
+            Assert.That(wheels.Columns, Is.EqualTo(shown.Length));
+            Assert.That(top.Y, Is.GreaterThan(1), "A row lower than the tab leaves room above it.");
+            Assert.That(area.Bounds.Height - wheels.Bounds.Height - top.Y, Is.EqualTo(top.Y).Within(1), "The row stands in the middle.");
+        });
+
+        host.Grading.Lift.Value = new GradingColor(-0.38806236f, 0.12035069f, -0.049484196f);
+        HeadlessTestHelpers.Render(3);
+        GradingColorComponentsEditor boxes = shown[0].GetVisualDescendants().OfType<GradingColorComponentsEditor>().Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(wheels.Columns, Is.EqualTo(shown.Length));
+            Assert.That(shown.Select(wheel => wheel.Bounds), Is.EqualTo(before));
+            Assert.That(boxes.FirstText, Is.EqualTo((-39).ToString(CultureInfo.CurrentCulture)));
+            Assert.That(boxes.ThirdText, Is.EqualTo((-5).ToString(CultureInfo.CurrentCulture)));
+        });
+
+        // Numbers too long for the boxes, as typed ones can be, leave the wheels in place too.
+        host.Grading.Lift.Value = new GradingColor(-12.3456f, 9.8765f, -10.5f);
+        HeadlessTestHelpers.Render(3);
+        Assert.Multiple(() =>
+        {
+            Assert.That(wheels.Columns, Is.EqualTo(shown.Length));
+            Assert.That(shown.Select(wheel => wheel.Bounds), Is.EqualTo(before));
+        });
+
+        // A value that rounds to zero shows no sign.
+        host.Grading.Lift.Value = new GradingColor(-0.0004f, 0, 0);
+        HeadlessTestHelpers.Render();
+        Assert.That(boxes.FirstText, Is.EqualTo("0"));
+    }
+
+    // A new scene with a shape that has a ColorGrading, for the tab and its captures.
+    internal static async Task<(EditViewModel Editor, ColorGrading Grading)> OpenGradingAsync(string name)
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync(name);
+        var grading = new ColorGrading();
+        var shape = new RectShape();
+        shape.FilterEffect.Value = grading;
+        await TestShell.AddElementAsync(editor, () => shape, MediaTime.Zero, MediaTime.FromSeconds(2));
+        return (editor, grading);
+    }
+
+    // The tab on a ColorGrading of its own, in a dark window; setup runs on the effect before the tab opens, and mode
+    // indexes AvailableWheelModes.
+    private sealed class TabHost : IDisposable
+    {
+        private TabHost(EditViewModel editor, ColorGrading grading, ColorGradingTabViewModel model, int width, int height)
+        {
+            Editor = editor;
+            Grading = grading;
+            Model = model;
+            View = new ColorGradingTabView { DataContext = model };
+            Window = new Window { Content = View, Width = width, Height = height, RequestedThemeVariant = ThemeVariant.Dark };
+            Beutl.Controls.ControlConfiguration.SetConfiguration(Window, TestShell.Configuration);
+            Beutl.Controls.ControlFonts.SetFonts(Window, TestShell.FontManager);
+            Beutl.Controls.ControlNotifications.SetNotifications(Window, TestShell.Notifications);
+            Window.Show();
+            HeadlessTestHelpers.Render(3);
+        }
+
+        public EditViewModel Editor { get; }
+
+        public ColorGrading Grading { get; }
+
+        public ColorGradingTabViewModel Model { get; }
+
+        public ColorGradingTabView View { get; }
+
+        public Window Window { get; }
+
+        public ColorWheelsPanel Wheels => View.GetVisualDescendants().OfType<ColorWheelsPanel>().Single(panel => panel.IsEffectivelyVisible);
+
+        public static async Task<TabHost> OpenAsync(
+            string name, int width, int height, int mode, bool adjustments = true, Action<EditViewModel, ColorGrading>? setup = null)
+        {
+            (EditViewModel editor, ColorGrading grading) = await OpenGradingAsync(name);
+            setup?.Invoke(editor, grading);
+            var model = new ColorGradingTabViewModel(editor);
+            model.Effect.Value = grading;
+            model.WheelMode.Value = model.AvailableWheelModes[mode];
+            model.IsNumberEditorsVisible.Value = adjustments;
+            return new TabHost(editor, grading, model, width, height);
+        }
+
+        public void Dispose()
+        {
+            Window.Close();
+            Model.Dispose();
+        }
+    }
+
+    // A slider row on one number of a ColorGrading, with a history.
+    private sealed class SliderHost : IDisposable
+    {
+        private readonly HistoryScope _history;
+        private readonly NumberEditorViewModel<float> _viewModel;
+
+        public SliderHost(Func<ColorGrading, IProperty<float>> pick, float? start = null)
+        {
+            var effect = new ColorGrading();
+            Property = pick(effect);
+            if (start is { } value)
+                Property.Value = value;
+
+            _history = new HistoryScope(effect);
+            _viewModel = new NumberEditorViewModel<float>(new AnimatablePropertyAdapter<float>((AnimatableProperty<float>)Property, effect));
+            var player = new Mock<IPreviewPlayer>();
+            player.SetupGet(x => x.IsPlaying).Returns(Playing);
+            _viewModel.Accept(new ServiceVisitor((typeof(HistoryManager), _history.History), (typeof(IPreviewPlayer), player.Object)));
+            Editor = new NumberSliderEditor<float> { Theme = (ControlTheme)Application.Current!.FindResource("NumberSliderEditorTheme")! };
+            PropertyEditorControls.Attach(_viewModel, Editor);
+            Window = new Window { Content = new Border { Focusable = true, Child = Editor }, Width = 420, Height = 80 };
+            Beutl.Controls.ControlConfiguration.SetConfiguration(Window, TestShell.Configuration);
+            Beutl.Controls.ControlFonts.SetFonts(Window, TestShell.FontManager);
+            Beutl.Controls.ControlNotifications.SetNotifications(Window, TestShell.Notifications);
+            Window.Show();
+            HeadlessTestHelpers.Render(3);
+            Slider = Editor.GetVisualDescendants().OfType<ValueSlider>().Single();
+        }
+
+        public IProperty<float> Property { get; }
+
+        public HistoryManager History => _history.History;
+
+        public ReactivePropertySlim<bool> Playing { get; } = new(false);
+
+        public NumberSliderEditor<float> Editor { get; }
+
+        public ValueSlider Slider { get; }
+
+        public Window Window { get; }
+
+        // Where in the window the slider shows value.
+        public AvaPoint PointAt(double value)
+            => Slider.TranslatePoint(new AvaPoint(Slider.XOf(value), Slider.Bounds.Height / 2), Window)!.Value;
+
+        public void Dispose()
+        {
+            Window.Close();
+            _viewModel.Dispose();
+            _history.Dispose();
+        }
+    }
+
+    // A wheel on one property of a ColorGrading, with a history and a player that can start. The pointer lock is off,
+    // since a drag on the pad would otherwise hide the real cursor and read the real mouse instead of the test's moves.
+    private sealed class WheelHost : IDisposable
+    {
+        private readonly HistoryScope _history;
+        private readonly GradingColorEditorViewModel _viewModel;
+        private readonly PointerLockScope _pointerLock = PointerLockScope.Off(TestShell.Configuration.EditorConfig);
+
+        public WheelHost(Func<ColorGrading, IProperty<GradingColor>> pick, GradingColor? start = null, string? expression = null)
+        {
+            var effect = new ColorGrading();
+            Property = (AnimatableProperty<GradingColor>)pick(effect);
+            if (start is { } value)
+                Property.Value = value;
+            if (expression != null)
+                Property.Expression = new StringExpression<GradingColor>(expression);
+
+            _history = new HistoryScope(effect);
+            var player = new Mock<IPreviewPlayer>();
+            player.SetupGet(x => x.IsPlaying).Returns(Playing);
+            var clock = new Mock<IEditorClock>();
+            clock.SetupGet(x => x.CurrentTime).Returns(CurrentTime);
+            _viewModel = new GradingColorEditorViewModel(
+                new AnimatablePropertyAdapter<GradingColor>(Property, effect));
+            _viewModel.Accept(new ServiceVisitor((typeof(HistoryManager), _history.History),
+                (typeof(IPreviewPlayer), player.Object), (typeof(IEditorClock), clock.Object)));
+            Wheel = new ColorGradingWheel { Header = Property.Name };
+            _viewModel.Accept(Wheel);
+            Window = new Window { Content = new Border { Focusable = true, Child = Wheel }, Width = 260, Height = 380 };
+            Beutl.Controls.ControlConfiguration.SetConfiguration(Window, TestShell.Configuration);
+            Beutl.Controls.ControlFonts.SetFonts(Window, TestShell.FontManager);
+            Beutl.Controls.ControlNotifications.SetNotifications(Window, TestShell.Notifications);
+            Window.Show();
+            HeadlessTestHelpers.Render(3);
+            Pad = Wheel.GetVisualDescendants().OfType<ColorBalancePad>().Single();
+        }
+
+        public AnimatableProperty<GradingColor> Property { get; }
+
+        public HistoryManager History => _history.History;
+
+        public ReactivePropertySlim<bool> IsLivePreviewEnabled => _viewModel.IsLivePreviewEnabled;
+
+        public ReactivePropertySlim<bool> Playing { get; } = new(false);
+
+        public ReactivePropertySlim<MediaTime> CurrentTime { get; } = new(MediaTime.Zero);
+
+        public ColorGradingWheel Wheel { get; }
+
+        public ColorBalancePad Pad { get; }
+
+        public Window Window { get; }
+
+        public TextBox[] Boxes() => [.. Wheel.GetVisualDescendants().OfType<TextBox>()];
+
+        public void Blur()
+        {
+            ((Border)Window.Content!).Focus();
+            HeadlessTestHelpers.Render();
+        }
+
+        public AvaPoint PadCenter() => Pad.TranslatePoint(Pad.DiskBounds.Center, Window)!.Value;
+
+        public void Drag(AvaPoint from, AvaPoint to)
+        {
+            Window.MouseMove(from);
+            Window.MouseDown(from, MouseButton.Left);
+            Window.MouseMove(from + ((to - from) / 2), RawInputModifiers.LeftMouseButton);
+            Window.MouseMove(to, RawInputModifiers.LeftMouseButton);
+            Window.MouseUp(to, MouseButton.Left);
+            HeadlessTestHelpers.Render();
+        }
+
+        public void Dispose()
+        {
+            Window.Close();
+            _viewModel.Dispose();
+            _history.Dispose();
+            _pointerLock.Dispose();
+        }
+    }
+}
