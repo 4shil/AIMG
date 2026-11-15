@@ -435,3 +435,441 @@ public class EngineObjectHelperTests
             using (source
                        .SwitchToEngineVersionedResource<ProbeObject, CountingResource>(
                            _time,
+                           (_, _) => new CountingResource(),
+                           dispatcher)
+                       .Subscribe(published.Add))
+            {
+                Assert.That(published, Has.Count.EqualTo(1));
+                Assert.That(published[0], Is.Null);
+            }
+        }
+        finally
+        {
+            ShutDownAndJoin(dispatcher);
+        }
+    }
+
+    // Moving off an object has to release its resource: the dispatcher keeps rebuilding it on every tick for as long as
+    // the owning subscription lives.
+    [Test]
+    public void Moving_the_source_off_an_object_publishes_an_empty_handle_and_releases_its_resource()
+    {
+        var source = new BehaviorSubject<ProbeObject?>(_probe);
+        using var published = new ManualResetEventSlim();
+        Dispatcher dispatcher = Dispatcher.Spawn();
+        CountingResource? created = null;
+        EngineResourceHandle<CountingResource>? latest = null;
+
+        try
+        {
+            using (source
+                       .SwitchToEngineVersionedResource<ProbeObject, CountingResource>(
+                           _time,
+                           (_, _) => created = new CountingResource(),
+                           dispatcher)
+                       .Subscribe(h =>
+                       {
+                           latest = h;
+                           if (h.HasValue)
+                               published.Set();
+                       }))
+            {
+                Assert.That(published.Wait(TimeSpan.FromSeconds(30)), Is.True, "no resource was ever published");
+
+                source.OnNext(null);
+
+                Assert.That(latest, Is.Null, "the empty source kept publishing the previous object's handle");
+                Assert.That(
+                    () => created!.IsDisposed, Is.True.After(30_000, 50),
+                    "the resource outlived the object the source moved off");
+            }
+        }
+        finally
+        {
+            ShutDownAndJoin(dispatcher);
+            created?.Dispose();
+        }
+    }
+
+    // On its own thread a dispatcher runs the cleanup inline and the gate's lock is re-entrant, so disposing from
+    // inside a read must defer the release until the read ends rather than free the resource the reader still holds.
+    [Test]
+    public void Disposing_the_subscription_from_inside_a_read_leaves_the_resource_alive_until_the_read_ends()
+    {
+        using var published = new ManualResetEventSlim();
+        using var readFinished = new ManualResetEventSlim();
+        Dispatcher dispatcher = Dispatcher.Spawn();
+        EngineResourceHandle<CountingResource>? handle = null;
+        CountingResource? created = null;
+        IDisposable? subscription = null;
+        bool wasRead = false;
+        bool disposedOnEntry = true;
+        bool disposedAcrossTheRelease = true;
+        bool disposedOnceTheReadEnded = false;
+
+        try
+        {
+            subscription = _probe
+                .SubscribeEngineVersionedResource<ProbeObject, CountingResource>(
+                    _time,
+                    (_, _) => created = new CountingResource(),
+                    dispatcher)
+                .Subscribe(CaptureFirst<CountingResource>(published, h => handle = h));
+
+            Assert.That(published.Wait(TimeSpan.FromSeconds(30)), Is.True, "no resource was ever published");
+
+            // On the dispatcher's own thread, which is what makes the release run inline instead of queueing.
+            dispatcher.Dispatch(() =>
+            {
+                wasRead = handle!.Value.Read(r =>
+                {
+                    disposedOnEntry = r.IsDisposed;
+                    subscription!.Dispose();
+                    disposedAcrossTheRelease = r.IsDisposed;
+                });
+
+                disposedOnceTheReadEnded = created!.IsDisposed;
+                readFinished.Set();
+            });
+
+            Assert.That(readFinished.Wait(TimeSpan.FromSeconds(30)), Is.True, "the read never finished");
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(wasRead, Is.True, "the handle reported itself empty");
+                Assert.That(disposedOnEntry, Is.False, "the resource was already gone when the read started");
+                Assert.That(
+                    disposedAcrossTheRelease, Is.False,
+                    "the release ran under the reader and disposed the resource it was still holding");
+                Assert.That(
+                    disposedOnceTheReadEnded, Is.True,
+                    "the reader left without running the release it had held off");
+                Assert.That(
+                    created!.DisposeCalls, Is.EqualTo(1),
+                    "the deferred release ran on top of one that had already happened");
+            });
+        }
+        finally
+        {
+            subscription?.Dispose();
+            ShutDownAndJoin(dispatcher);
+            created?.Dispose();
+        }
+    }
+
+    // The control for the case above: off the dispatcher the release is queued and blocks on the lock the reader holds,
+    // so nothing is deferred or disposed early, which pins the fix to the re-entrant path.
+    [Test]
+    public void Disposing_the_subscription_off_the_dispatcher_waits_for_the_reader_at_the_gate()
+    {
+        using var published = new ManualResetEventSlim();
+        using var disposeReturned = new ManualResetEventSlim();
+        Dispatcher dispatcher = Dispatcher.Spawn();
+        EngineResourceHandle<CountingResource>? handle = null;
+        CountingResource? created = null;
+        IDisposable? subscription = null;
+        bool disposeReturnedInTime = false;
+        bool disposedInsideTheRead = true;
+
+        try
+        {
+            subscription = _probe
+                .SubscribeEngineVersionedResource<ProbeObject, CountingResource>(
+                    _time,
+                    (_, _) => created = new CountingResource(),
+                    dispatcher)
+                .Subscribe(CaptureFirst<CountingResource>(published, h => handle = h));
+
+            Assert.That(published.Wait(TimeSpan.FromSeconds(30)), Is.True, "no resource was ever published");
+
+            IDisposable toDispose = subscription;
+            var disposer = new Thread(() =>
+            {
+                toDispose.Dispose();
+                disposeReturned.Set();
+            });
+
+            // This thread is neither the dispatcher's nor the disposer's, so the read below holds the gate
+            // while the queued release waits for it.
+            bool wasRead = handle!.Value.Read(r =>
+            {
+                disposer.Start();
+                disposeReturnedInTime = disposeReturned.Wait(TimeSpan.FromSeconds(30));
+                disposedInsideTheRead = r.IsDisposed;
+            });
+            Assert.That(disposer.Join(TimeSpan.FromSeconds(30)), Is.True);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(wasRead, Is.True, "the handle reported itself empty");
+                Assert.That(disposeReturnedInTime, Is.True, "the off-thread dispose never returned");
+                Assert.That(
+                    disposedInsideTheRead, Is.False,
+                    "the queued release reached the resource while a reader was holding the gate");
+            });
+
+            Assert.That(
+                () => created!.IsDisposed, Is.True.After(30_000, 50),
+                "the queued release never reached the resource");
+        }
+        finally
+        {
+            subscription?.Dispose();
+            ShutDownAndJoin(dispatcher);
+            created?.Dispose();
+        }
+    }
+
+    // The deferred release runs from the reader's own stack, past ReleaseResource's try/catch, so a throwing Dispose
+    // must be contained there rather than unwind the render loop inside a reader that did nothing wrong.
+    [Test]
+    public void A_throwing_dispose_deferred_behind_a_reader_stays_out_of_the_read()
+    {
+        using var published = new ManualResetEventSlim();
+        using var readFinished = new ManualResetEventSlim();
+        Dispatcher dispatcher = Dispatcher.Spawn();
+        EngineResourceHandle<ThrowingCountingResource>? handle = null;
+        ThrowingCountingResource? created = null;
+        IDisposable? subscription = null;
+        Exception? escaped = null;
+        bool wasRead = false;
+
+        try
+        {
+            subscription = _probe
+                .SubscribeEngineVersionedResource<ProbeObject, ThrowingCountingResource>(
+                    _time,
+                    (_, _) => created = new ThrowingCountingResource(),
+                    dispatcher)
+                .Subscribe(CaptureFirst<ThrowingCountingResource>(published, h => handle = h));
+
+            Assert.That(published.Wait(TimeSpan.FromSeconds(30)), Is.True, "no resource was ever published");
+
+            // On the dispatcher's own thread, so the release runs inline and defers to this reader.
+            dispatcher.Dispatch(() =>
+            {
+                try
+                {
+                    wasRead = handle!.Value.Read(_ => subscription!.Dispose());
+                }
+                catch (Exception ex)
+                {
+                    // Caught rather than left to unwind: an escaping exception would take the dispatcher's
+                    // loop with it and the assertions below would never be reached.
+                    escaped = ex;
+                }
+
+                readFinished.Set();
+            });
+
+            Assert.That(readFinished.Wait(TimeSpan.FromSeconds(30)), Is.True, "the read never finished");
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(escaped, Is.Null, "the deferred release threw into the reader");
+                Assert.That(wasRead, Is.True, "the handle reported itself empty");
+                Assert.That(
+                    created!.DisposeCalls, Is.EqualTo(1),
+                    "the deferred release never reached the resource");
+                Assert.That(
+                    created.IsDisposed, Is.False,
+                    "Resource.Dispose() sets IsDisposed only after Dispose(true) returns");
+            });
+
+            using var stillAlive = new ManualResetEventSlim();
+            dispatcher.Dispatch(stillAlive.Set);
+            Assert.That(
+                stillAlive.Wait(TimeSpan.FromSeconds(30)), Is.True,
+                "the dispatcher stopped taking work after the deferred release");
+        }
+        finally
+        {
+            subscription?.Dispose();
+            ShutDownAndJoin(dispatcher);
+        }
+    }
+
+    private static void ShutDownAndJoin(Dispatcher dispatcher)
+    {
+        if (!dispatcher.HasShutdownStarted)
+            dispatcher.Shutdown();
+        Assert.That(dispatcher.Thread.Join(TimeSpan.FromSeconds(30)), Is.True);
+    }
+
+    // Keeps only the first handle. Only the dispatcher thread publishes, so a later rebuild's publication cannot
+    // race the test's reads of the captured handle.
+    private static Action<EngineResourceHandle<T>> CaptureFirst<T>(
+        ManualResetEventSlim published, Action<EngineResourceHandle<T>> capture)
+        where T : EngineObject.Resource
+        => h =>
+        {
+            if (published.IsSet)
+                return;
+
+            capture(h);
+            published.Set();
+        };
+
+    [SuppressResourceClassGeneration]
+    private sealed class ProbeObject : EngineObject;
+
+    private sealed class ThrowingResource : EngineObject.Resource
+    {
+        // The base finalizer calls Dispose(false); throwing from there would kill the process rather
+        // than exercise the explicit-release path under test.
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                throw new InvalidOperationException("this resource refuses to be released");
+        }
+    }
+
+    private sealed class FailingUpdateResource : EngineObject.Resource
+    {
+        public const string ReleaseFailure = "the resource of a failed update refuses to be released";
+
+        public override void Reconcile(EngineObject obj, CompositionContext context, ref bool versionBumped)
+            => throw new InvalidOperationException("the update failed");
+
+        // Only the explicit release may throw; the base finalizer also routes here.
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                throw new InvalidOperationException(ReleaseFailure);
+        }
+    }
+
+    // Both halves of the throwing case at once. The call count is the only trace a deferred release leaves,
+    // because Resource.Dispose() never reaches IsDisposed when Dispose(true) throws.
+    private sealed class ThrowingCountingResource : EngineObject.Resource
+    {
+        private int _disposeCalls;
+
+        public int DisposeCalls => Volatile.Read(ref _disposeCalls);
+
+        // The base finalizer routes here too, and it does run for this resource: a throwing Dispose never
+        // reaches GC.SuppressFinalize. Only the explicit release may throw.
+        protected override void Dispose(bool disposing)
+        {
+            if (!disposing)
+                return;
+
+            Interlocked.Increment(ref _disposeCalls);
+            throw new InvalidOperationException("this resource refuses to be released");
+        }
+    }
+
+    private sealed class CountingResource : EngineObject.Resource
+    {
+        private int _disposeCalls;
+
+        public int DisposeCalls => Volatile.Read(ref _disposeCalls);
+
+        // The base finalizer also routes here; only the explicit release is under test.
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                Interlocked.Increment(ref _disposeCalls);
+        }
+    }
+
+    private sealed class RebuildingResource : EngineObject.Resource
+    {
+        public const int ItemCount = 8;
+
+        public RebuildingResource()
+        {
+            Fill();
+        }
+
+        public List<int> Items { get; } = [];
+
+        public bool RebuildCompleted { get; private set; }
+
+        public ManualResetEventSlim RebuildEntered { get; } = new();
+
+        public ManualResetEventSlim ReaderArrived { get; } = new();
+
+        public override void Reconcile(EngineObject obj, CompositionContext context, ref bool versionBumped)
+        {
+            base.Reconcile(obj, context, ref versionBumped);
+
+            RebuildCompleted = false;
+            Items.Clear();
+            RebuildEntered.Set();
+
+            // Bounded so the fixed hand-off, which holds the reader off until this returns, cannot deadlock.
+            // The wait only decides how long that case takes; the verdict comes from what the reader saw.
+            ReaderArrived.Wait(TimeSpan.FromSeconds(2));
+
+            Fill();
+            RebuildCompleted = true;
+            Version++;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                RebuildEntered.Dispose();
+                ReaderArrived.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+
+        private void Fill()
+        {
+            for (int i = 0; i < ItemCount; i++)
+            {
+                Items.Add(i);
+            }
+        }
+    }
+
+    // Stands in for ResourceReconciler.ReconcileChild's replace path: the dropped child is disposed and a fresh
+    // one takes its place, all inside the Reconcile the subscription runs under its gate.
+    private sealed class ReplacingParentResource : EngineObject.Resource
+    {
+        public CountingResource Child { get; private set; } = new();
+
+        public override void Reconcile(EngineObject obj, CompositionContext context, ref bool versionBumped)
+        {
+            base.Reconcile(obj, context, ref versionBumped);
+
+            CountingResource dropped = Child;
+            Child = new CountingResource();
+            Version++;
+            dropped.Dispose();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                Child.Dispose();
+
+            base.Dispose(disposing);
+        }
+    }
+
+    // The other half of that contract: a rebuild that moves the parent's version while the child it owns
+    // stays exactly where it was.
+    private sealed class RetainingParentResource : EngineObject.Resource
+    {
+        public CountingResource Child { get; } = new();
+
+        public override void Reconcile(EngineObject obj, CompositionContext context, ref bool versionBumped)
+        {
+            base.Reconcile(obj, context, ref versionBumped);
+            Version++;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                Child.Dispose();
+
+            base.Dispose(disposing);
+        }
+    }
+}

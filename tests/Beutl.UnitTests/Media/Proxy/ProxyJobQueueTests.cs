@@ -723,3 +723,729 @@ public class ProxyJobQueueTests
         });
     }
 
+    [Test]
+    public async Task UnavailableGenerator_RequeuedJob_CarriesUnavailabilityReason()
+    {
+        ProxyFingerprint parked = CreateFingerprint("parked-reason.mov");
+        var generator = new SourceScopedUnavailableGenerator(parked);
+        await using var queue = new ProxyJobQueue(
+            generator,
+            store: null,
+            minUnavailableBackoff: TimeSpan.FromSeconds(30),
+            maxUnavailableBackoff: TimeSpan.FromSeconds(30));
+
+        ProxyJob job = await queue.EnqueueAsync(parked, ProxyPreset.Quarter);
+        await generator.FirstUnavailable.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // The requeue happens after FirstUnavailable fires (inside GenerateAsync), so poll briefly.
+        await WaitUntilAsync(() => job.StatusMessage is not null);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(job.Status, Is.EqualTo(ProxyJobStatus.Queued));
+            Assert.That(job.StatusMessage, Is.EqualTo("scoped unavailable"),
+                "A job parked on generator unavailability must expose the reason, not render as a plain backlog entry.");
+        });
+    }
+
+    [Test]
+    public async Task Cancel_ParkedUnavailableJob_WakesDrainLoopWithoutWaitingBackoff()
+    {
+        ProxyFingerprint parked = CreateFingerprint("parked.mov");
+        ProxyFingerprint follower = CreateFingerprint("follower.mov");
+        var generator = new SourceScopedUnavailableGenerator(parked);
+        await using var queue = new ProxyJobQueue(
+            generator,
+            store: null,
+            minUnavailableBackoff: TimeSpan.FromSeconds(30),
+            maxUnavailableBackoff: TimeSpan.FromSeconds(30));
+
+        ProxyJob parkedJob = await queue.EnqueueAsync(parked, ProxyPreset.Quarter);
+        await generator.FirstUnavailable.WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitUntilAsync(() => parkedJob.Status == ProxyJobStatus.Queued);
+        ProxyJob followerJob = await queue.EnqueueAsync(follower, ProxyPreset.Quarter);
+
+        queue.Cancel(parkedJob.JobId);
+
+        // Canceling the parked job must wake the single drain loop so the follower runs; without it
+        // the loop would sleep the full 30s backoff and this wait would time out.
+        await WaitForTerminalAsync(followerJob);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(parkedJob.Status, Is.EqualTo(ProxyJobStatus.Canceled));
+            Assert.That(followerJob.Status, Is.EqualTo(ProxyJobStatus.Succeeded));
+        });
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    [Repeat(100)]
+    public async Task Cancel_DuringGeneratorRequeue_RetiresJobExactlyOnce(bool cancelAll)
+    {
+        ProxyFingerprint parked = CreateFingerprint("requeue-cancel.mov");
+        var generator = new SourceScopedUnavailableGenerator(parked);
+        await using var queue = new ProxyJobQueue(
+            generator,
+            store: null,
+            minUnavailableBackoff: TimeSpan.FromSeconds(30),
+            maxUnavailableBackoff: TimeSpan.FromSeconds(30));
+        int canceledNotifications = 0;
+        queue.JobChanged += (_, e) =>
+        {
+            if (e.Job.Source == parked && e.Kind == ProxyJobChangeKind.Canceled)
+                Interlocked.Increment(ref canceledNotifications);
+        };
+
+        ProxyJob parkedJob = await queue.EnqueueAsync(parked, ProxyPreset.Quarter);
+        await generator.FirstUnavailable.WaitAsync(TimeSpan.FromSeconds(5));
+        if (cancelAll)
+            queue.CancelAll();
+        else
+            queue.Cancel(parkedJob.JobId);
+
+        ProxyJob follower = await queue.EnqueueAsync(CreateFingerprint("requeue-follower.mov"), ProxyPreset.Quarter);
+        await WaitForTerminalAsync(follower);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(parkedJob.Status, Is.EqualTo(ProxyJobStatus.Canceled));
+            Assert.That(follower.Status, Is.EqualTo(ProxyJobStatus.Succeeded));
+            Assert.That(queue.Pending(), Is.Empty);
+            Assert.That(queue.IsGenerating(parked, ProxyPreset.Quarter), Is.False);
+            Assert.That(canceledNotifications, Is.EqualTo(1));
+        });
+
+        ProxyJob replacement = await queue.EnqueueAsync(parked, ProxyPreset.Quarter);
+        Assert.That(replacement, Is.Not.SameAs(parkedJob));
+    }
+
+    [Test]
+    public async Task Cancel_BeforeGeneratorRetry_WaitsForCancellationCallbacks()
+    {
+        var callbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var terminal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseCallback = new ManualResetEventSlim();
+        await using var queue = new ProxyJobQueue(() => null, store: null);
+        Task cancellation = Task.CompletedTask;
+        CancellationTokenRegistration registration = default;
+        queue.JobChanged += (_, e) =>
+        {
+            if (e.Kind == ProxyJobChangeKind.Canceled)
+                terminal.TrySetResult();
+            if (e.Kind != ProxyJobChangeKind.Started)
+                return;
+
+            registration = e.Job.CancellationToken.Register(() =>
+            {
+                callbackStarted.TrySetResult();
+                releaseCallback.Wait();
+            });
+            cancellation = Task.Run(() => queue.Cancel(e.Job.JobId));
+            callbackStarted.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        };
+
+        ProxyJob job = await queue.EnqueueAsync(CreateFingerprint("retry-callback.mov"), ProxyPreset.Quarter);
+        try
+        {
+            await callbackStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.WhenAny(terminal.Task, Task.Delay(100));
+            Assert.Multiple(() =>
+            {
+                Assert.That(terminal.Task.IsCompleted, Is.False);
+                Assert.That(job.Status, Is.EqualTo(ProxyJobStatus.Running));
+                Assert.That(queue.Pending(), Does.Contain(job));
+            });
+        }
+        finally
+        {
+            releaseCallback.Set();
+            await cancellation.WaitAsync(TimeSpan.FromSeconds(5));
+            registration.Dispose();
+        }
+
+        await terminal.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Multiple(() =>
+        {
+            Assert.That(job.Status, Is.EqualTo(ProxyJobStatus.Canceled));
+            Assert.That(queue.Pending(), Is.Empty);
+        });
+    }
+
+    [Test]
+    public async Task LazyProvider_NullThenGenerator_RetainsQueuedJobUntilRegistration()
+    {
+        var generator = new RecordingGenerator();
+        int providerCallCount = 0;
+        IProxyGenerator? Provider()
+        {
+            int n = Interlocked.Increment(ref providerCallCount);
+            return n == 1 ? null : generator;
+        }
+
+        await using var queue = new ProxyJobQueue(
+            (Func<IProxyGenerator?>)Provider,
+            store: null,
+            minUnavailableBackoff: TimeSpan.FromMilliseconds(20),
+            maxUnavailableBackoff: TimeSpan.FromMilliseconds(40));
+        ProxyFingerprint firstSource = CreateFingerprint("lazy-first.mov");
+
+        ProxyJob firstJob = await queue.EnqueueAsync(firstSource, ProxyPreset.Quarter);
+        await WaitForTerminalAsync(firstJob);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(firstJob.Status, Is.EqualTo(ProxyJobStatus.Succeeded));
+            Assert.That(generator.Sources, Does.Contain(firstSource));
+        });
+    }
+
+    // A concurrent enqueue burst must leave no job stranded at Queued: every item gets a wake permit
+    // (unbounded write) and is published before it is written, so the single drain dispatches each one.
+    [Test]
+    public async Task EnqueueAsync_ConcurrentBurst_AllJobsReachTerminal()
+    {
+        var generator = new RecordingGenerator();
+        await using var queue = new ProxyJobQueue(generator);
+
+        Task<ProxyJob>[] enqueues = [.. Enumerable.Range(0, 16)
+            .Select(n => queue.EnqueueAsync(CreateFingerprint($"burst-{n}.mov"), ProxyPreset.Quarter).AsTask())];
+
+        ProxyJob[] jobs = await Task.WhenAll(enqueues);
+        foreach (ProxyJob job in jobs)
+        {
+            await WaitForTerminalAsync(job);
+        }
+
+        Assert.That(jobs.Select(static j => j.Status), Is.All.EqualTo(ProxyJobStatus.Succeeded));
+    }
+
+    [Test]
+    public async Task DisposeAsync_RacingEnqueues_LeavesNoJobNonTerminal()
+    {
+        for (int i = 0; i < 50; i++)
+        {
+            var generator = new RecordingGenerator();
+            var queue = new ProxyJobQueue(generator);
+            var seenJobs = new List<ProxyJob>();
+            queue.JobChanged += (_, e) =>
+            {
+                lock (seenJobs)
+                {
+                    seenJobs.Add(e.Job);
+                }
+            };
+
+            int iteration = i;
+            Task<ProxyJob?>[] enqueues = [.. Enumerable.Range(0, 4).Select(n => Task.Run(async () =>
+            {
+                try
+                {
+                    return (ProxyJob?)await queue.EnqueueAsync(
+                        CreateFingerprint($"race-{iteration}-{n}.mov"), ProxyPreset.Quarter);
+                }
+                catch (Exception ex) when (ex is ObjectDisposedException or ChannelClosedException or OperationCanceledException)
+                {
+                    return null;
+                }
+            }))];
+
+            await Task.Delay(1);
+            await queue.DisposeAsync();
+            ProxyJob?[] returned = await Task.WhenAll(enqueues);
+
+            ProxyJob[] observed;
+            lock (seenJobs)
+            {
+                observed = [.. returned.OfType<ProxyJob>().Concat(seenJobs).Distinct()];
+            }
+
+            foreach (ProxyJob job in observed)
+            {
+                Assert.That(
+                    job.Status,
+                    Is.AnyOf(ProxyJobStatus.Succeeded, ProxyJobStatus.Failed, ProxyJobStatus.Canceled, ProxyJobStatus.Skipped),
+                    $"iteration {iteration}: job for {job.Source.AbsolutePath} left at {job.Status}");
+            }
+        }
+    }
+
+    [Test]
+    public async Task JobChanged_ThrowingSubscriber_DoesNotKillQueueOrStarveOtherSubscribers()
+    {
+        var generator = new RecordingGenerator();
+        await using var queue = new ProxyJobQueue(generator);
+        var seenKinds = new List<(ProxyJob Job, ProxyJobChangeKind Kind)>();
+        queue.JobChanged += (_, _) => throw new InvalidOperationException("bad subscriber");
+        queue.JobChanged += (_, e) =>
+        {
+            lock (seenKinds)
+            {
+                seenKinds.Add((e.Job, e.Kind));
+            }
+        };
+
+        ProxyJob first = await queue.EnqueueAsync(CreateFingerprint("subscriber-a.mov"), ProxyPreset.Quarter);
+        ProxyJob second = await queue.EnqueueAsync(CreateFingerprint("subscriber-b.mov"), ProxyPreset.Quarter);
+
+        // Wait on the recorded events, not job status: Status turns Succeeded before the
+        // Succeeded notification fans out, so a status poll can win the race.
+        await WaitUntilAsync(() =>
+        {
+            lock (seenKinds)
+            {
+                return seenKinds.Contains((first, ProxyJobChangeKind.Succeeded))
+                    && seenKinds.Contains((second, ProxyJobChangeKind.Succeeded));
+            }
+        });
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(first.Status, Is.EqualTo(ProxyJobStatus.Succeeded));
+            Assert.That(second.Status, Is.EqualTo(ProxyJobStatus.Succeeded));
+        });
+    }
+
+    [Test]
+    public async Task GeneratorThrowsOceWithoutCancellation_ReportsFailedNotCanceled()
+    {
+        string root = ProxyTestScope.CreateRoot();
+        var store = new ProxyStore(root);
+        await using var queue = new ProxyJobQueue(new OceThrowingGenerator(), store);
+        ProxyFingerprint source = CreateFingerprint("spurious-oce.mov");
+
+        ProxyJob job = await queue.EnqueueAsync(source, ProxyPreset.Quarter);
+        await WaitForTerminalAsync(job);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(job.Status, Is.EqualTo(ProxyJobStatus.Failed));
+            Assert.That(job.Error, Is.InstanceOf<OperationCanceledException>());
+            Assert.That(store.TryGet(source, ProxyPreset.Quarter)?.State,
+                Is.EqualTo(ProxyState.Failed));
+        });
+    }
+
+    [Test]
+    public async Task LazyProviderThrows_FailsJobInsteadOfKillingDrainLoop()
+    {
+        await using var queue = new ProxyJobQueue(
+            (Func<IProxyGenerator?>)(() => throw new InvalidOperationException("provider fault")),
+            store: null);
+
+        ProxyJob first = await queue.EnqueueAsync(CreateFingerprint("provider-a.mov"), ProxyPreset.Quarter);
+        await WaitForTerminalAsync(first);
+        ProxyJob second = await queue.EnqueueAsync(CreateFingerprint("provider-b.mov"), ProxyPreset.Quarter);
+        await WaitForTerminalAsync(second);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(first.Status, Is.EqualTo(ProxyJobStatus.Failed));
+            Assert.That(second.Status, Is.EqualTo(ProxyJobStatus.Failed));
+            Assert.That(second.Error, Is.InstanceOf<InvalidOperationException>());
+        });
+    }
+
+    [Test]
+    public async Task InvalidateGenerator_ReResolvesProviderAndDropsPreviousGenerator()
+    {
+        var first = new RecordingGenerator();
+        var second = new RecordingGenerator();
+        int calls = 0;
+        IProxyGenerator? Provider()
+        {
+            int n = Interlocked.Increment(ref calls);
+            return n == 1 ? first : second;
+        }
+
+        await using var queue = new ProxyJobQueue((Func<IProxyGenerator?>)Provider, store: null);
+        ProxyFingerprint beforeSource = CreateFingerprint("before-invalidate.mov");
+        ProxyFingerprint afterSource = CreateFingerprint("after-invalidate.mov");
+
+        ProxyJob before = await queue.EnqueueAsync(beforeSource, ProxyPreset.Quarter);
+        await WaitForTerminalAsync(before);
+
+        // Simulates a proxy extension unloading: the cached generator must be dropped so the next
+        // dispatch re-resolves from the provider instead of rooting/invoking the removed generator.
+        queue.InvalidateGenerator();
+
+        ProxyJob after = await queue.EnqueueAsync(afterSource, ProxyPreset.Quarter);
+        await WaitForTerminalAsync(after);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(before.Status, Is.EqualTo(ProxyJobStatus.Succeeded));
+            Assert.That(after.Status, Is.EqualTo(ProxyJobStatus.Succeeded));
+            Assert.That(first.Sources, Does.Contain(beforeSource));
+            Assert.That(first.Sources, Does.Not.Contain(afterSource),
+                "after invalidation the queue must not reuse the first generator");
+            Assert.That(second.Sources, Does.Contain(afterSource),
+                "the re-resolved generator must handle the post-invalidation job");
+        });
+    }
+
+    private static async Task WaitForTerminalAsync(ProxyJob job)
+    {
+        // 10 s: generous against the suite's worst observed scheduling stall — the queue logic
+        // under test completes in tens of milliseconds.
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (!cts.IsCancellationRequested
+               && job.Status is not (ProxyJobStatus.Succeeded or ProxyJobStatus.Failed or ProxyJobStatus.Canceled or ProxyJobStatus.Skipped))
+        {
+            await Task.Delay(10, cts.Token);
+        }
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!condition())
+        {
+            await Task.Delay(10, cts.Token);
+        }
+    }
+
+    private static ProxyFingerprint CreateFingerprint(string fileName)
+    {
+        string path = Path.Combine(TestContext.CurrentContext.WorkDirectory, fileName);
+        return new ProxyFingerprint(path, 1, DateTime.UtcNow);
+    }
+
+    private static ProxyEntry CreateReadyEntry(string root, ProxyFingerprint source)
+    {
+        string relativePath = $"{Guid.NewGuid():N}/quarter.mp4";
+        string proxyPath = Path.Combine(root, relativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(proxyPath)!);
+        File.WriteAllBytes(proxyPath, [1, 2, 3]);
+
+        var now = DateTime.UtcNow;
+        return new ProxyEntry(
+            source,
+            ProxyPreset.Quarter,
+            ProxyState.Ready,
+            relativePath,
+            3,
+            new PixelSize(1920, 1080),
+            new PixelSize(480, 270),
+            now,
+            now,
+            null);
+    }
+
+    private sealed class CancellationCallbackGenerator(Action callback) : IProxyGenerator
+    {
+        public TaskCompletionSource Started { get; } = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async ValueTask GenerateAsync(ProxyJob job)
+        {
+            using CancellationTokenRegistration registration =
+                job.CancellationToken.Register(callback);
+            Started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, job.CancellationToken);
+        }
+    }
+
+    private sealed class RecordingGenerator : IProxyGenerator
+    {
+        private readonly TaskCompletionSource _two = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly List<ProxyFingerprint> _sources = [];
+
+        public IReadOnlyList<ProxyFingerprint> Sources
+        {
+            get
+            {
+                lock (_sources)
+                {
+                    return [.. _sources];
+                }
+            }
+        }
+
+        public ValueTask GenerateAsync(ProxyJob job)
+        {
+            lock (_sources)
+            {
+                _sources.Add(job.Source);
+                if (_sources.Count == 2)
+                    _two.TrySetResult();
+            }
+
+            return ValueTask.CompletedTask;
+        }
+
+        public Task WaitForTwoGenerationsAsync() => _two.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    private sealed class BlockingGenerator : IProxyGenerator
+    {
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _startedCount;
+
+        public int StartedCount => Volatile.Read(ref _startedCount);
+
+        public async ValueTask GenerateAsync(ProxyJob job)
+        {
+            Interlocked.Increment(ref _startedCount);
+            await _release.Task.WaitAsync(job.CancellationToken);
+        }
+
+        public void Release()
+        {
+            _release.TrySetResult();
+        }
+    }
+
+    private sealed class OceThrowingGenerator : IProxyGenerator
+    {
+        public ValueTask GenerateAsync(ProxyJob job)
+            => throw new OperationCanceledException("internal token, not the job's");
+    }
+
+    private sealed class SkippingGenerator : IProxyGenerator
+    {
+        public ValueTask GenerateAsync(ProxyJob job)
+        {
+            throw new ProxyGenerationSkippedException("ineligible");
+        }
+    }
+
+    private sealed class FailingGenerator : IProxyGenerator
+    {
+        public ValueTask GenerateAsync(ProxyJob job)
+        {
+            throw new InvalidOperationException("encode failed");
+        }
+    }
+
+    // Throws unavailable but exposes no IProxyGeneratorAvailability, so the queue can never learn it
+    // recovered (mirrors a build without FFmpeg).
+    private sealed class PermanentlyUnavailableGenerator : IProxyGenerator
+    {
+        public ValueTask GenerateAsync(ProxyJob job)
+        {
+            throw new ProxyGeneratorUnavailableException("permanently unavailable");
+        }
+    }
+
+    // Simulates a generator swap racing an in-flight job: invalidates itself (as the registry-changed
+    // callback would) and then throws unavailable, with no IProxyGeneratorAvailability.
+    private sealed class InvalidatingUnavailableGenerator(Action invalidate) : IProxyGenerator
+    {
+        public ValueTask GenerateAsync(ProxyJob job)
+        {
+            invalidate();
+            throw new ProxyGeneratorUnavailableException("swapped out mid-generate");
+        }
+    }
+
+    // Reports availability but throws unavailable for one specific source (which therefore parks on
+    // backoff) while succeeding for any other source. IsAvailable stays false so the parked job keeps
+    // waiting until something wakes the drain loop; no availability event is ever raised.
+    private sealed class SourceScopedUnavailableGenerator(ProxyFingerprint unavailableSource)
+        : IProxyGenerator, IProxyGeneratorAvailability
+    {
+        private readonly TaskCompletionSource _firstUnavailable = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool IsAvailable => false;
+
+        public Task FirstUnavailable => _firstUnavailable.Task;
+
+#pragma warning disable CS0067 // Never raised: this test drives recovery via cancellation, not the event.
+        public event EventHandler? AvailabilityChanged;
+#pragma warning restore CS0067
+
+        public ValueTask GenerateAsync(ProxyJob job)
+        {
+            if (job.Source == unavailableSource)
+            {
+                _firstUnavailable.TrySetResult();
+                throw new ProxyGeneratorUnavailableException("scoped unavailable");
+            }
+
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class ToggleAvailabilityGenerator : IProxyGenerator, IProxyGeneratorAvailability
+    {
+        private readonly List<ProxyFingerprint> _succeededSources = [];
+        private readonly TaskCompletionSource _unavailableHit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private volatile bool _available;
+
+        public bool IsAvailable => _available;
+
+        public Task UnavailableHit => _unavailableHit.Task;
+
+        public IReadOnlyList<ProxyFingerprint> SucceededSources
+        {
+            get
+            {
+                lock (_succeededSources)
+                {
+                    return [.. _succeededSources];
+                }
+            }
+        }
+
+        public event EventHandler? AvailabilityChanged;
+
+        public int AvailabilityChangedSubscriberCount => AvailabilityChanged?.GetInvocationList().Length ?? 0;
+
+        public ValueTask GenerateAsync(ProxyJob job)
+        {
+            if (!IsAvailable)
+            {
+                _unavailableHit.TrySetResult();
+                throw new ProxyGeneratorUnavailableException("missing ffmpeg");
+            }
+
+            lock (_succeededSources)
+            {
+                _succeededSources.Add(job.Source);
+            }
+
+            return ValueTask.CompletedTask;
+        }
+
+        public void SetAvailable()
+        {
+            _available = true;
+            AvailabilityChanged?.Invoke(this, EventArgs.Empty);
+        }
+
+        public void MakeAvailableSilently() => _available = true;
+    }
+
+    private sealed class ThrowingRegisterStore()
+        : StubProxyStore(Path.Combine(TestContext.CurrentContext.WorkDirectory, "throwing-store"))
+    {
+        public override void Register(ProxyEntry entry) => throw new InvalidOperationException("index locked");
+    }
+
+    private sealed class ThrowingDeleteStore(Action onRegister) : StubProxyStore(Path.GetTempPath())
+    {
+        private ProxyEntry? _entry;
+
+        public override ProxyEntry? TryGet(ProxyFingerprint source, ProxyPreset preset, VideoDeinterlaceOptions deinterlace = default) => _entry;
+
+        public override IReadOnlyList<ProxyEntry> Enumerate() => _entry is null ? [] : [_entry];
+
+        public override void Register(ProxyEntry entry)
+        {
+            _entry = entry;
+            onRegister();
+        }
+
+        public override bool Delete(ProxyFingerprint source, ProxyPreset preset, VideoDeinterlaceOptions deinterlace = default) => throw new IOException("delete failed");
+    }
+
+    private sealed class MutatingThenThrowStore(Action onRegister) : StubProxyStore(Path.GetTempPath())
+    {
+        private ProxyEntry? _entry;
+        private bool _throwOnRegister = true;
+
+        public override ProxyEntry? TryGet(ProxyFingerprint source, ProxyPreset preset, VideoDeinterlaceOptions deinterlace = default) => _entry;
+
+        public override IReadOnlyList<ProxyEntry> Enumerate() => _entry is null ? [] : [_entry];
+
+        public override void Register(ProxyEntry entry)
+        {
+            _entry = entry;
+            onRegister();
+            if (_throwOnRegister)
+            {
+                _throwOnRegister = false;
+                throw new InvalidOperationException("persistence failed after mutation");
+            }
+        }
+
+        public override bool Delete(ProxyFingerprint source, ProxyPreset preset, VideoDeinterlaceOptions deinterlace = default)
+        {
+            bool removed = _entry is not null;
+            _entry = null;
+            return removed;
+        }
+    }
+
+    private sealed class ControlledBlockingGenerator : IProxyGenerator
+    {
+        private readonly Lock _lock = new();
+        private readonly Queue<TaskCompletionSource> _releases = [];
+        private readonly List<ProxyFingerprint> _startedSources = [];
+        private TaskCompletionSource _startedChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _startedCount;
+
+        public IReadOnlyList<ProxyFingerprint> StartedSources
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return [.. _startedSources];
+                }
+            }
+        }
+
+        public async ValueTask GenerateAsync(ProxyJob job)
+        {
+            TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_lock)
+            {
+                _releases.Enqueue(release);
+                _startedSources.Add(job.Source);
+                _startedCount++;
+                _startedChanged.TrySetResult();
+                _startedChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+
+            await release.Task.WaitAsync(job.CancellationToken);
+        }
+
+        public async Task WaitForStartedCountAsync(int count)
+        {
+            while (true)
+            {
+                Task waitTask;
+                lock (_lock)
+                {
+                    if (_startedCount >= count)
+                        return;
+
+                    waitTask = _startedChanged.Task;
+                }
+
+                await waitTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+
+        public void ReleaseOne()
+        {
+            TaskCompletionSource? release = null;
+            lock (_lock)
+            {
+                if (_releases.TryDequeue(out TaskCompletionSource? queued))
+                    release = queued;
+            }
+
+            release?.TrySetResult();
+        }
+
+        public void ReleaseAll()
+        {
+            while (true)
+            {
+                TaskCompletionSource? release = null;
+                lock (_lock)
+                {
+                    if (!_releases.TryDequeue(out TaskCompletionSource? queued))
+                        return;
+
+                    release = queued;
+                }
+
+                release.TrySetResult();
+            }
+        }
+    }
+}

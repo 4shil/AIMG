@@ -427,3 +427,433 @@ public partial class TransitionRenderTests
         Assert.That(ReadPixels(last).All(IsBlue), Is.True, "including corners");
     }
 
+    [Test]
+    public void ZoomDirection_ExpandsOrShrinksAnInsetWithoutFillingItsTransparentSurroundings(
+        [Values(typeof(ZoomTransition), typeof(ZoomBlurTransition))] Type type,
+        [Values(1f, 0.5f)] float scale,
+        [Values] GradientSpreadMethod tileMode)
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            var transition = (ClipTransition)Activator.CreateInstance(type)!;
+            ZoomTileModeOf(transition).Value = tileMode;
+            (Scene scene, RectShape incoming) = CreateScene(transition, withOutgoing: false);
+            incoming.Width.Value = incoming.Height.Value = 16;
+            incoming.Fill.Value = new SolidColorBrush(Color.FromArgb(128, 0, 0, 255));
+            using var renderer = new SceneRenderer(scene, TestFonts.RenderServices, RenderIntent.Delivery, renderScale: scale);
+            foreach (ZoomTransitionDirection direction in new[] { ZoomTransitionDirection.In, ZoomTransitionDirection.Out, ZoomTransitionDirection.In })
+            {
+                if (transition is ZoomTransition zoom) zoom.Direction.Value = direction;
+                else ((ZoomBlurTransition)transition).Direction.Value = direction;
+
+                foreach (double progress in new[] { 0, 0.5, 1 })
+                {
+                    renderer.Render(renderer.Compositor.EvaluateGraphics(TimeAt(progress)));
+                    using Bitmap snapshot = renderer.Snapshot();
+                    using Bitmap bitmap = snapshot.Convert(BitmapColorType.Bgra8888, BitmapAlphaType.Unpremul, BitmapColorSpace.Srgb);
+                    Assert.That(Pixel(bitmap, (int)(12 * scale), (int)(16 * scale)).A, Is.Zero,
+                        "tile the frame's transparent margins, not the inset's tight bounds");
+                    if (tileMode == GradientSpreadMethod.Decal)
+                        Assert.That(Pixel(bitmap, 0, 0).A, Is.Zero, "decal must not introduce repeated copies");
+                    if (progress == 0)
+                        Assert.That(bitmap.GetPixelSpan<Bgra8888>().ToArray().All(p => p.A == 0), Is.True);
+                    else if (progress == 1)
+                        Assert.That(bitmap.GetPixelSpan<Bgra8888>().ToArray().Count(p => p.A > 0), Is.EqualTo(256 * scale * scale));
+                    else
+                    {
+                        Assert.That(Pixel(bitmap, (int)(32 * scale), (int)(16 * scale)).A, Is.InRange(62, 66), "the clip's alpha is preserved");
+                        if (direction == ZoomTransitionDirection.In)
+                            Assert.That(Pixel(bitmap, (int)(22 * scale), (int)(16 * scale)).A, Is.GreaterThan(16), "expands past the original left edge at 24");
+                        else
+                            Assert.That(Pixel(bitmap, (int)(25 * scale), (int)(16 * scale)).A, Is.LessThan(8), "shrinks inside that edge");
+                    }
+                }
+            }
+        });
+    }
+
+    [TestCase(ClipTransitionOrientation.Horizontal)]
+    [TestCase(ClipTransitionOrientation.Vertical)]
+    public void Split_OpensABandThroughTheCentre(ClipTransitionOrientation orientation)
+    {
+        using Bitmap bitmap = Render(new SplitTransition { Orientation = { Value = orientation } }, progress: 0.5);
+        bool horizontal = orientation == ClipTransitionOrientation.Horizontal;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(IsBlue(Pixel(bitmap, Width / 2, Height / 2)), Is.True, "inside the band");
+            Assert.That(IsRed(horizontal ? Pixel(bitmap, 4, Height / 2) : Pixel(bitmap, Width / 2, 2)), Is.True, "before the band");
+            Assert.That(IsRed(horizontal ? Pixel(bitmap, Width - 5, Height / 2) : Pixel(bitmap, Width / 2, Height - 3)), Is.True, "after the band");
+        });
+    }
+
+    // A transition defined outside the engine, as an extension would, draws itself instead of falling back
+    // to a cross dissolve.
+    [Test]
+    public void ATransitionDefinedOutsideTheEngine_DrawsItself()
+    {
+        Bgra8888 early = RenderCenter(new CutAtTheMiddleTransition(), progress: 0.25);
+        Bgra8888 late = RenderCenter(new CutAtTheMiddleTransition(), progress: 0.75);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(IsRed(early), Is.True, $"before the middle {early}");
+            Assert.That(IsBlue(late), Is.True, $"after the middle {late}");
+        });
+    }
+
+    // The incoming clip is a left half drawn first and a small square in the top right drawn last; a click
+    // selects whichever is under it, and the outgoing clip where neither is.
+    [Test]
+    public void HitTest_InsideATransitionSelectsTheDrawableUnderThePoint()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            (Scene scene, RectShape outgoingShape, RectShape? leftHalf, RectShape corner) =
+                CreateCornerScene(new CrossDissolveTransition(), withLeftHalf: true);
+
+            using var renderer = new SceneRenderer(scene, TestFonts.RenderServices, RenderIntent.Preview);
+            var frame = renderer.Compositor.EvaluateGraphics(TimeAt(0.5));
+            renderer.Render(frame);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(renderer.HitTest(frame, new Point(4, Height / 2f)), Is.SameAs(leftHalf));
+                Assert.That(renderer.HitTest(frame, new Point(Width - 3, 3)), Is.SameAs(corner));
+                Assert.That(renderer.HitTest(frame, new Point((Width * 3) / 4f, Height - 3)), Is.SameAs(outgoingShape));
+            });
+        });
+    }
+
+    // Halfway through a push the incoming clip is drawn half a frame to the left, so its top-right square
+    // shows just left of the centre and its left half is out of the frame.
+    [Test]
+    public void HitTest_InsideAMovingTransitionFollowsWhereTheDrawableIsShown()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            (Scene scene, RectShape outgoingShape, _, RectShape corner) =
+                CreateCornerScene(new PushTransition(), withLeftHalf: true);
+
+            using var renderer = new SceneRenderer(scene, TestFonts.RenderServices, RenderIntent.Preview);
+            var frame = renderer.Compositor.EvaluateGraphics(TimeAt(0.5));
+            renderer.Render(frame);
+
+            Rect? cornerBounds = renderer.GetBoundary(corner);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(renderer.HitTest(frame, new Point((Width / 2f) - 3, 3)), Is.SameAs(corner));
+                Assert.That(renderer.HitTest(frame, new Point((Width * 3) / 4f, Height / 2f)), Is.SameAs(outgoingShape));
+                Assert.That(cornerBounds?.Left, Is.EqualTo((Width / 2f) - 8).Within(0.5f), "the selection follows the push");
+                Assert.That(cornerBounds?.Width, Is.EqualTo(8).Within(0.5f));
+            });
+        });
+    }
+
+    // Halfway through each of these the incoming clip shows around the middle of the frame and to its left, not
+    // in the top-right corner, so a click there selects the outgoing clip it can see rather than the hidden square.
+    [Test]
+    public void HitTest_InsideARevealIgnoresWhatTheRevealHides(
+        [Values("Wipe", "BoxWipe", "Iris")] string name)
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            ClipTransition transition = name switch
+            {
+                "Wipe" => new WipeTransition(),
+                "BoxWipe" => new WipeTransition { Shape = { Value = WipeTransitionShape.Box } },
+                _ => new IrisTransition()
+            };
+            (Scene scene, RectShape outgoingShape, RectShape? leftHalf, _) =
+                CreateCornerScene(transition, withLeftHalf: true);
+
+            using var renderer = new SceneRenderer(scene, TestFonts.RenderServices, RenderIntent.Preview);
+            var frame = renderer.Compositor.EvaluateGraphics(TimeAt(0.5));
+            renderer.Render(frame);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(renderer.HitTest(frame, new Point(Width - 3, 3)), Is.SameAs(outgoingShape));
+                Assert.That(renderer.HitTest(frame, new Point((Width / 2f) - 2, Height / 2f)), Is.SameAs(leftHalf));
+            });
+        });
+    }
+
+    // Closing, the iris shows the incoming clip outside a shrinking disc: its mask applies inverted.
+    [Test]
+    public void HitTest_InsideAClosingIrisSelectsTheIncomingClipOutsideTheDisc()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            (Scene scene, RectShape outgoingShape, _, RectShape corner) = CreateCornerScene(
+                new IrisTransition { Direction = { Value = IrisTransitionDirection.Out } }, withLeftHalf: true);
+
+            using var renderer = new SceneRenderer(scene, TestFonts.RenderServices, RenderIntent.Preview);
+            var frame = renderer.Compositor.EvaluateGraphics(TimeAt(0.5));
+            renderer.Render(frame);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(renderer.HitTest(frame, new Point(Width - 3, 3)), Is.SameAs(corner));
+                Assert.That(renderer.HitTest(frame, new Point((Width / 2f) - 2, Height / 2f)), Is.SameAs(outgoingShape));
+            });
+        });
+    }
+
+    // The preview's transform handles sit on the box a drawable draws in its own space, so inside a moving
+    // transition that box has to be placed through the transition too.
+    [Test]
+    public void LocalBoundary_InsideAMovingTransitionIsPlacedWhereTheDrawableIsShown()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            (Scene scene, _, _, RectShape corner) = CreateCornerScene(new PushTransition(), withLeftHalf: false);
+
+            using var renderer = new SceneRenderer(scene, TestFonts.RenderServices, RenderIntent.Preview);
+            renderer.Render(renderer.Compositor.EvaluateGraphics(TimeAt(0.5)));
+
+            (Rect Bounds, Matrix Transform)? local = renderer.GetLocalBoundary(corner);
+
+            Assert.That(local, Is.Not.Null);
+            (Rect bounds, Matrix transform) = local!.Value;
+            Point topLeft = transform.Transform(bounds.TopLeft);
+            Point bottomRight = transform.Transform(bounds.BottomRight);
+            Assert.Multiple(() =>
+            {
+                Assert.That(bounds.Width, Is.EqualTo(8).Within(0.5f));
+                Assert.That(bounds.Height, Is.EqualTo(8).Within(0.5f));
+                Assert.That(topLeft.X, Is.EqualTo((Width / 2f) - 8).Within(0.5f), "the box follows the push");
+                Assert.That(topLeft.Y, Is.EqualTo(0).Within(0.5f));
+                Assert.That(bottomRight.X, Is.EqualTo(Width / 2f).Within(0.5f));
+                Assert.That(bottomRight.Y, Is.EqualTo(8).Within(0.5f));
+            });
+        });
+    }
+
+    // A split clips the incoming clip to a band and the outgoing clip to the rest. A drawable sized by the frame
+    // gets its layout box rather than either part, so it keeps the same box on whichever side of the split it is.
+    [Test]
+    public void LocalBoundary_InsideASplitIsNotCutToTheSplitsBand()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            var scene = new Scene(Width, Height, string.Empty);
+            var outgoing = new Element { Start = { Value = MediaTime.Zero }, Length = { Value = MediaTime.FromSeconds(1) } };
+            outgoing.Objects.Add(CreateRect(s_red));
+            scene.Children.Add(outgoing);
+
+            RectShape fillsTheFrame = CreateRect(s_blue);
+            fillsTheFrame.Width.Value = 16;
+            fillsTheFrame.Height.Value = 8;
+            var effect = new TransformEffect();
+            effect.Transform.Value = new RotationTransform(10);
+            ((FilterEffectGroup)fillsTheFrame.FilterEffect.Value!).Children.Add(effect);
+            var incoming = new Element { Start = { Value = MediaTime.FromSeconds(1) }, Length = { Value = MediaTime.FromSeconds(2) } };
+            incoming.Objects.Add(fillsTheFrame);
+            incoming.EnterTransition.Value = new SplitTransition { Duration = { Value = MediaTime.FromSeconds(1) } };
+            scene.Children.Add(incoming);
+
+            using var renderer = new SceneRenderer(scene, TestFonts.RenderServices, RenderIntent.Preview);
+            renderer.Render(renderer.Compositor.EvaluateGraphics(TimeAt(0.5)));
+
+            (Rect Bounds, Matrix Transform)? local = renderer.GetLocalBoundary(fillsTheFrame);
+
+            Assert.That(local, Is.Not.Null);
+            Rect box = local!.Value.Bounds.TransformToAABB(local.Value.Transform);
+            // The 16 x 8 rectangle sits at the frame's centre; the band is the middle 32 px of the frame.
+            Assert.Multiple(() =>
+            {
+                Assert.That(box.X, Is.EqualTo((Width - 16) / 2f).Within(0.5f), "the box is not cut to the band");
+                Assert.That(box.Y, Is.EqualTo((Height - 8) / 2f).Within(0.5f));
+                Assert.That(box.Width, Is.EqualTo(16).Within(0.5f));
+                Assert.That(box.Height, Is.EqualTo(8).Within(0.5f));
+            });
+        });
+    }
+
+    private static ClipTransition CreateDirectional(Type type, ClipTransitionDirection direction)
+    {
+        if (type == typeof(PushTransition)) return new PushTransition { Direction = { Value = direction } };
+        if (type == typeof(SlideTransition)) return new SlideTransition { Direction = { Value = direction } };
+        return new WipeTransition { Direction = { Value = direction } };
+    }
+
+    private static Bgra8888 Pixel(Bitmap bitmap, int x, int y) => bitmap.GetRow<Bgra8888>(y)[x];
+
+    private static RectShape CreateLeftHalf(Color color)
+    {
+        RectShape shape = CreateRect(color);
+        shape.Width.Value = Width / 2;
+        shape.AlignmentX.Value = AlignmentX.Left;
+        return shape;
+    }
+
+    private static bool IsRed(Bgra8888 pixel) => pixel is { A: 255, R: > 240, B: < 16 };
+
+    private static bool IsBlue(Bgra8888 pixel) => pixel is { A: 255, B: > 240, R: < 16 };
+
+    private static Bgra8888 RenderCenter(ClipTransition transition, double progress)
+    {
+        using Bitmap bitmap = Render(transition, progress);
+        return bitmap.GetRow<Bgra8888>(Height / 2)[Width / 2];
+    }
+
+    // The outgoing clip is red and the incoming clip blue, both covering the whole frame over a transparent
+    // background; the result is read back unpremultiplied in sRGB.
+    private static Bitmap Render(ClipTransition transition, double progress, bool withOutgoing = true, RectShape? outgoing = null)
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        return VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            (Scene scene, _) = CreateScene(transition, withOutgoing, outgoing);
+            return RenderScene(scene, progress);
+        });
+    }
+
+    private static Bitmap RenderScene(Scene scene, double progress)
+    {
+        using var renderer = new SceneRenderer(scene, TestFonts.RenderServices, RenderIntent.Delivery);
+        renderer.Render(renderer.Compositor.EvaluateGraphics(TimeAt(progress)));
+        using Bitmap snapshot = renderer.Snapshot();
+        return snapshot.Convert(BitmapColorType.Bgra8888, BitmapAlphaType.Unpremul, BitmapColorSpace.Srgb);
+    }
+
+    // The transition is the incoming clip's one-second enter transition, which starts at one second.
+    private static MediaTime TimeAt(double progress)
+        => MediaTime.FromSeconds(1 + progress) - (progress >= 1 ? MediaTime.FromTimeSpan(TimeSpan.FromTicks(1)) : MediaTime.Zero);
+
+    private static (Scene Scene, RectShape Incoming) CreateScene(
+        ClipTransition transition, bool withOutgoing, RectShape? outgoing = null)
+    {
+        var scene = new Scene(Width, Height, string.Empty);
+        if (withOutgoing)
+        {
+            var outgoingElement = new Element { Start = { Value = MediaTime.Zero }, Length = { Value = MediaTime.FromSeconds(1) } };
+            outgoingElement.Objects.Add(outgoing ?? CreateRect(s_red));
+            scene.Children.Add(outgoingElement);
+        }
+
+        RectShape incoming = CreateRect(s_blue);
+        var incomingElement = new Element { Start = { Value = MediaTime.FromSeconds(1) }, Length = { Value = MediaTime.FromSeconds(2) } };
+        incomingElement.Objects.Add(incoming);
+        transition.Duration.Value = MediaTime.FromSeconds(1);
+        incomingElement.EnterTransition.Value = transition;
+        scene.Children.Add(incomingElement);
+        return (scene, incoming);
+    }
+
+    // A red outgoing clip and an incoming clip with an 8 px square at its top right and, if asked, a left half.
+    private static (Scene Scene, RectShape Outgoing, RectShape? LeftHalf, RectShape Corner) CreateCornerScene(
+        ClipTransition transition, bool withLeftHalf)
+    {
+        var scene = new Scene(Width, Height, string.Empty);
+        RectShape outgoingShape = CreateRect(s_red);
+        var outgoing = new Element { Start = { Value = MediaTime.Zero }, Length = { Value = MediaTime.FromSeconds(1) } };
+        outgoing.Objects.Add(outgoingShape);
+        scene.Children.Add(outgoing);
+
+        RectShape? leftHalf = withLeftHalf ? CreateLeftHalf(s_blue) : null;
+        RectShape corner = CreateRect(s_blue);
+        corner.Width.Value = 8;
+        corner.Height.Value = 8;
+        corner.AlignmentX.Value = AlignmentX.Right;
+        corner.AlignmentY.Value = AlignmentY.Top;
+        var incoming = new Element { Start = { Value = MediaTime.FromSeconds(1) }, Length = { Value = MediaTime.FromSeconds(2) } };
+        if (leftHalf is not null)
+            incoming.Objects.Add(leftHalf);
+        incoming.Objects.Add(corner);
+        transition.Duration.Value = MediaTime.FromSeconds(1);
+        incoming.EnterTransition.Value = transition;
+        scene.Children.Add(incoming);
+        return (scene, outgoingShape, leftHalf, corner);
+    }
+
+    // Red fills the frame until two seconds and blue from then on, or red throughout when continuous. Above
+    // it two backdrops meet at two seconds, each inverting and clearing what it takes, with half a second of
+    // the transition on each side.
+    private static (Scene Scene, SourceBackdrop Incoming) CreateBackdropSceneChange(Func<ClipTransition> transition, bool continuous)
+    {
+        var scene = new Scene(Width, Height, string.Empty);
+        AddClip(scene, CreateRect(s_red), 0, continuous ? 4 : 2, 0);
+        if (!continuous) AddClip(scene, CreateRect(s_blue), 2, 2, 0);
+        var incomingBackdrop = CreateInvertingBackdrop();
+        Element outgoing = AddClip(scene, CreateInvertingBackdrop(), 0, 2, 1);
+        Element incoming = AddClip(scene, incomingBackdrop, 2, 2, 1);
+        ClipTransition exit = transition();
+        exit.Duration.Value = MediaTime.FromSeconds(0.5);
+        outgoing.ExitTransition.Value = exit;
+        ClipTransition enter = transition();
+        enter.Duration.Value = MediaTime.FromSeconds(0.5);
+        incoming.EnterTransition.Value = enter;
+        return (scene, incomingBackdrop);
+    }
+
+    private static Bgra8888 RenderBackdropSceneChange(Func<ClipTransition> transition, double seconds, bool continuous = false)
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        return VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            (Scene scene, _) = CreateBackdropSceneChange(transition, continuous);
+            using var renderer = new SceneRenderer(scene, TestFonts.RenderServices, RenderIntent.Delivery);
+            renderer.Render(renderer.Compositor.EvaluateGraphics(MediaTime.FromSeconds(seconds)));
+            using Bitmap snapshot = renderer.Snapshot();
+            using Bitmap srgb = snapshot.Convert(BitmapColorType.Bgra8888, BitmapAlphaType.Unpremul, BitmapColorSpace.Srgb);
+            return srgb.GetRow<Bgra8888>(Height / 2)[Width / 2];
+        });
+    }
+
+    private static SourceBackdrop CreateInvertingBackdrop()
+    {
+        var backdrop = new SourceBackdrop { Clear = { Value = true } };
+        backdrop.FilterEffect.Value = new Invert();
+        return backdrop;
+    }
+
+    private static Element AddClip(Scene scene, Drawable drawable, double start, double length, int zIndex)
+    {
+        var element = new Element
+        {
+            Start = { Value = MediaTime.FromSeconds(start) },
+            Length = { Value = MediaTime.FromSeconds(length) },
+            ZIndex = { Value = zIndex },
+        };
+        element.Objects.Add(drawable);
+        scene.Children.Add(element);
+        return element;
+    }
+
+    private static RectShape CreateRect(Color color)
+    {
+        var shape = new RectShape();
+        shape.Width.Value = Width;
+        shape.Height.Value = Height;
+        shape.Fill.Value = new SolidColorBrush(color);
+        return shape;
+    }
+}
+
+// Draws the outgoing clip up to the middle of the transition and the incoming clip after it, through the
+// same public hook an extension's transition overrides.
+public sealed partial class CutAtTheMiddleTransition : ClipTransition
+{
+    public CutAtTheMiddleTransition()
+    {
+        ScanProperties<CutAtTheMiddleTransition>();
+    }
+
+    public new partial class Resource
+    {
+        public override void Draw(ClipTransitionContext context)
+        {
+            context.DrawClip(context.Progress < 0.5f ? context.From : context.To);
+        }
+    }
+}

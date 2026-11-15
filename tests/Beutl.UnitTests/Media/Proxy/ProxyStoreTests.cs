@@ -542,3 +542,548 @@ public sealed class ProxyStoreTests
         };
         store.Register(failed);
         WriteSidecar(root, ready);
+
+        await store.ReconcileAsync(CancellationToken.None);
+
+        var reloaded = new ProxyStore(root);
+        Assert.Multiple(() =>
+        {
+            Assert.That(store.TryGet(ready.Source, ready.Preset), Is.EqualTo(ready));
+            Assert.That(reloaded.TryGet(ready.Source, ready.Preset), Is.EqualTo(ready));
+        });
+    }
+
+    [Test]
+    public void Register_RejectsProxyPathEscapingStoreRoot()
+    {
+        string root = ProxyTestScope.CreateRoot();
+        var store = new ProxyStore(root);
+        ProxyEntry entry = CreateEntry(root, "safe/quarter.mp4") with
+        {
+            ProxyFileRelative = "../outside.mp4",
+        };
+
+        Assert.Throws<ArgumentException>(() => store.Register(entry));
+    }
+
+    [Test]
+    public void LoadIndex_IgnoresProxyPathEscapingStoreRoot()
+    {
+        string root = ProxyTestScope.CreateRoot();
+        ProxyEntry entry = CreateEntry(root, "safe/quarter.mp4") with
+        {
+            ProxyFileRelative = "../outside.mp4",
+        };
+        var index = new ProxyStoreIndex { Entries = [entry] };
+        File.WriteAllText(Path.Combine(root, "index.json"), JsonSerializer.Serialize(index, s_jsonOptions));
+
+        var store = new ProxyStore(root);
+
+        Assert.That(store.Enumerate(), Is.Empty);
+    }
+
+    [Test]
+    public void Delete_RemovesSidecarMetadataEntry()
+    {
+        string root = ProxyTestScope.CreateRoot();
+        var store = new ProxyStore(root);
+        ProxyEntry entry = CreateEntry(root, "hash/quarter.mp4");
+        string metadataPath = WriteSidecar(root, entry);
+        store.Register(entry);
+
+        store.Delete(entry.Source, entry.Preset);
+
+        Assert.That(File.Exists(metadataPath), Is.False);
+    }
+
+    [Test]
+    public void Register_DoesNotWaitForAnIndexLock()
+    {
+        string root = ProxyTestScope.CreateRoot();
+        ProxyEntry entry = CreateEntry(root, "hash/quarter.mp4");
+        string lockPath = Path.Combine(root, "index.lock");
+        var store = new ProxyStore(root);
+
+        using (new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.DoesNotThrow(() => store.Register(entry));
+            Assert.Multiple(() =>
+            {
+                Assert.That(store.TryGet(entry.Source, entry.Preset), Is.EqualTo(entry));
+                Assert.That(store.IsPersistenceDegraded, Is.False);
+                Assert.That(File.Exists(Path.Combine(root, "index.json")), Is.True);
+            });
+        }
+
+        var reloaded = new ProxyStore(root);
+        Assert.Multiple(() =>
+        {
+            Assert.That(store.IsPersistenceDegraded, Is.False);
+            Assert.That(reloaded.TryGet(entry.Source, entry.Preset), Is.EqualTo(entry));
+        });
+    }
+
+    [Test]
+    public async Task ReconcileAsync_ReclaimsOldOrphanProxyAndPreservesTrackedFreshAndInFlightFiles()
+    {
+        string root = ProxyTestScope.CreateRoot();
+        var store = new ProxyStore(root);
+        ProxyEntry tracked = CreateEntry(root, $"{new string('a', 64)}/quarter.mp4");
+        store.Register(tracked);
+
+        ProxyEntry generating = CreateEntry(root, $"{new string('d', 64)}/quarter.mp4") with
+        {
+            State = ProxyState.Generating,
+        };
+        store.Register(generating);
+        string generatingPath = Path.Combine(root, generating.ProxyFileRelative);
+        File.SetLastWriteTimeUtc(generatingPath, DateTime.UtcNow.AddHours(-2));
+
+        string orphanDir = Path.Combine(root, new string('b', 64));
+        Directory.CreateDirectory(orphanDir);
+        string oldOrphan = Path.Combine(orphanDir, "quarter.mp4");
+        File.WriteAllBytes(oldOrphan, [1, 2, 3]);
+        File.SetLastWriteTimeUtc(oldOrphan, DateTime.UtcNow.AddHours(-25));
+
+        string freshDir = Path.Combine(root, new string('c', 64));
+        Directory.CreateDirectory(freshDir);
+        string freshOrphan = Path.Combine(freshDir, "quarter.mp4");
+        File.WriteAllBytes(freshOrphan, [4, 5, 6]);
+
+        await store.ReconcileAsync(CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(File.Exists(Path.Combine(root, tracked.ProxyFileRelative)), Is.True);
+            Assert.That(File.Exists(generatingPath), Is.True);
+            Assert.That(File.Exists(oldOrphan), Is.False);
+            Assert.That(File.Exists(freshOrphan), Is.True);
+        });
+    }
+
+    [Test]
+    public void Register_DegradesGracefullyWhenIndexWriteFailsAndReplaysOnceWritable()
+    {
+        string root = ProxyTestScope.CreateRoot();
+        ProxyEntry entry = CreateEntry(root, "hash/quarter.mp4");
+        var store = new ProxyStore(root);
+        string indexPath = Path.Combine(root, "index.json");
+
+        // A directory at index.json forces the atomic file replacement to fail.
+        Directory.CreateDirectory(indexPath);
+
+        Assert.DoesNotThrow(() => store.Register(entry));
+        Assert.Multiple(() =>
+        {
+            Assert.That(store.TryGet(entry.Source, entry.Preset), Is.EqualTo(entry));
+            Assert.That(store.IsPersistenceDegraded, Is.True);
+        });
+
+        Directory.Delete(indexPath);
+        store.FlushAsync(CancellationToken.None).GetAwaiter().GetResult();
+
+        var reloaded = new ProxyStore(root);
+        Assert.Multiple(() =>
+        {
+            Assert.That(store.IsPersistenceDegraded, Is.False);
+            Assert.That(reloaded.TryGet(entry.Source, entry.Preset), Is.EqualTo(entry));
+        });
+    }
+
+    [Test]
+    public void Register_StoreRootWithoutWritePermission_DegradesAndReplaysAfterRestore()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Revoking directory write permission via UnixFileMode is not supported on Windows.");
+
+        // Root bypasses the permission check, so under a root container the store never degrades and the
+        // IsPersistenceDegraded check fails loudly rather than passing vacuously; CI runners are non-root.
+
+        string root = ProxyTestScope.CreateRoot();
+        ProxyEntry entry = CreateEntry(root, "hash/quarter.mp4");
+        var store = new ProxyStore(root);
+
+        static void SetMode(string path, UnixFileMode mode)
+        {
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(path, mode);
+        }
+
+        UnixFileMode readOnly = UnixFileMode.UserRead | UnixFileMode.UserExecute;
+        UnixFileMode writable = readOnly | UnixFileMode.UserWrite;
+        SetMode(root, readOnly);
+        try
+        {
+            Assert.DoesNotThrow(() => store.Register(entry));
+            Assert.Multiple(() =>
+            {
+                Assert.That(store.TryGet(entry.Source, entry.Preset), Is.EqualTo(entry));
+                Assert.That(store.IsPersistenceDegraded, Is.True);
+            });
+        }
+        finally
+        {
+            SetMode(root, writable);
+        }
+
+        store.FlushAsync(CancellationToken.None).GetAwaiter().GetResult();
+
+        var reloaded = new ProxyStore(root);
+        Assert.Multiple(() =>
+        {
+            Assert.That(store.IsPersistenceDegraded, Is.False);
+            Assert.That(reloaded.TryGet(entry.Source, entry.Preset), Is.EqualTo(entry));
+        });
+    }
+
+    [Test]
+    public void Register_WhenChangedSubscriberThrows_StillCommitsAndNotifiesOtherSubscribers()
+    {
+        string root = ProxyTestScope.CreateRoot();
+        var store = new ProxyStore(root);
+        ProxyEntry entry = CreateEntry(root, "hash/quarter.mp4");
+        bool otherNotified = false;
+        store.Changed += (_, _) => throw new InvalidOperationException("bad subscriber");
+        store.Changed += (_, _) => otherNotified = true;
+
+        Assert.DoesNotThrow(() => store.Register(entry));
+        Assert.Multiple(() =>
+        {
+            Assert.That(store.TryGet(entry.Source, entry.Preset), Is.EqualTo(entry));
+            Assert.That(otherNotified, Is.True, "a throwing subscriber must not starve later subscribers");
+        });
+    }
+
+    [TestCase(ProxyState.Generating)]
+    [TestCase(ProxyState.Partial)]
+    public async Task GetTotalBytes_ExcludesRetiredGeneratingAndPartialEntries(ProxyState state)
+    {
+        string root = ProxyTestScope.CreateRoot();
+        var store = new ProxyStore(root);
+        ProxyEntry ready = CreateEntry(root, "ready.mp4");
+        ProxyEntry transient = CreateEntry(root, "transient.mp4") with { State = state };
+        store.Register(ready);
+        store.Register(transient);
+        string replacementPath = Path.Combine(root, "replacement.mp4");
+        File.WriteAllBytes(replacementPath, [8, 8, 8]);
+        ProxyEntry replacement = transient with { ProxyFileRelative = "replacement.mp4", State = ProxyState.Ready };
+
+        string indexPath = Path.Combine(root, "index.json");
+        string savedIndex = indexPath + ".saved";
+        File.Move(indexPath, savedIndex);
+        Directory.CreateDirectory(indexPath);
+        try
+        {
+            store.Register(replacement);
+            Assert.Multiple(() =>
+            {
+                Assert.That(File.Exists(Path.Combine(root, transient.ProxyFileRelative)), Is.True);
+                Assert.That(store.GetTotalBytes(), Is.EqualTo(ready.ProxyFileSizeBytes + replacement.ProxyFileSizeBytes));
+                Assert.That(store.GetTotalBytes(new HashSet<string> { transient.Source.AbsolutePath }), Is.EqualTo(replacement.ProxyFileSizeBytes));
+            });
+        }
+        finally
+        {
+            Directory.Delete(indexPath);
+            File.Move(savedIndex, indexPath);
+        }
+
+        await store.FlushAsync(CancellationToken.None);
+        Assert.That(File.Exists(Path.Combine(root, transient.ProxyFileRelative)), Is.False);
+    }
+
+    [Test]
+    public void GetTotalBytes_SumsOnlyReadyStaleAndFailedEntries()
+    {
+        string root = ProxyTestScope.CreateRoot();
+        var store = new ProxyStore(root);
+
+        ProxyEntry ready = CreateEntry(root, "ready/quarter.mp4");
+        ProxyEntry stale = CreateEntry(root, "stale/quarter.mp4") with { State = ProxyState.Stale, ProxyFileSizeBytes = 10 };
+        File.WriteAllBytes(Path.Combine(root, "stale", "quarter.mp4"), new byte[10]);
+        ProxyEntry failed = CreateEntry(root, "failed/quarter.mp4") with { State = ProxyState.Failed, ProxyFileSizeBytes = 100 };
+        ProxyEntry generating = CreateEntry(root, "generating/quarter.mp4") with { State = ProxyState.Generating, ProxyFileSizeBytes = 1000 };
+        store.Register(ready);
+        store.Register(stale);
+        store.Register(failed);
+        store.Register(generating);
+
+        Assert.That(store.GetTotalBytes(), Is.EqualTo(ready.ProxyFileSizeBytes + 10 + 100));
+    }
+
+    [Test]
+    public void ConcurrentMixedOperations_DoNotThrowOrLoseEntries()
+    {
+        string root = ProxyTestScope.CreateRoot();
+        var store = new ProxyStore(root);
+
+        const int EntryCount = 40;
+        const int DistinctCount = 30;
+        var entries = new ProxyEntry[EntryCount];
+        for (int i = 0; i < EntryCount; i++)
+            entries[i] = CreateEntry(root, $"hash{i}/quarter.mp4");
+
+        var exceptions = new ConcurrentQueue<Exception>();
+        var distinctEntries = entries.Take(DistinctCount).ToArray();
+        var sharedEntries = entries.Skip(DistinctCount).ToArray();
+
+        Parallel.For(0, EntryCount, i =>
+        {
+            try
+            {
+                store.Register(entries[i]);
+            }
+            catch (Exception ex)
+            {
+                exceptions.Enqueue(ex);
+            }
+        });
+
+        Parallel.Invoke(
+            () =>
+            {
+                foreach (ProxyEntry entry in distinctEntries)
+                {
+                    for (int j = 0; j < 5; j++)
+                    {
+                        try
+                        {
+                            store.Touch(entry.Source, entry.Preset, DateTime.UtcNow);
+                        }
+                        catch (Exception ex)
+                        {
+                            exceptions.Enqueue(ex);
+                        }
+                    }
+                }
+            },
+            () =>
+            {
+                foreach (ProxyEntry entry in entries)
+                {
+                    for (int j = 0; j < 5; j++)
+                    {
+                        try
+                        {
+                            store.TryGet(entry.Source, entry.Preset);
+                        }
+                        catch (Exception ex)
+                        {
+                            exceptions.Enqueue(ex);
+                        }
+                    }
+                }
+            },
+            () =>
+            {
+                foreach (ProxyEntry entry in sharedEntries)
+                {
+                    for (int j = 0; j < 3; j++)
+                    {
+                        try
+                        {
+                            store.TryTransition(entry.Source, entry.Preset, ProxyState.Stale);
+                        }
+                        catch (Exception ex)
+                        {
+                            exceptions.Enqueue(ex);
+                        }
+                    }
+                }
+            },
+            () =>
+            {
+                foreach (ProxyEntry entry in sharedEntries.Take(5))
+                {
+                    try
+                    {
+                        store.Delete(entry.Source, entry.Preset);
+                        // A concurrent flush may still be reclaiming the old file.
+                        // Publish a new generation, as the proxy generator does.
+                        string relative = Path.ChangeExtension(entry.ProxyFileRelative, $"{Guid.NewGuid():N}.mp4");
+                        File.WriteAllBytes(Path.Combine(root, relative), [5, 6, 7]);
+                        store.Register(entry with { ProxyFileRelative = relative });
+                    }
+                    catch (Exception ex)
+                    {
+                        exceptions.Enqueue(ex);
+                    }
+                }
+            },
+            () =>
+            {
+                for (int j = 0; j < 10; j++)
+                {
+                    try
+                    {
+                        store.FlushAsync(CancellationToken.None).GetAwaiter().GetResult();
+                    }
+                    catch (Exception ex)
+                    {
+                        exceptions.Enqueue(ex);
+                    }
+                }
+            });
+
+        store.FlushAsync(CancellationToken.None).GetAwaiter().GetResult();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(exceptions, Is.Empty, "no concurrent operation should throw");
+            foreach (ProxyEntry entry in distinctEntries)
+            {
+                Assert.That(
+                    store.TryGet(entry.Source, entry.Preset),
+                    Is.Not.Null,
+                    $"distinct entry for {entry.ProxyFileRelative} was lost");
+            }
+
+            Assert.That(
+                store.IsPersistenceDegraded,
+                Is.False,
+                "the final snapshot must be persisted");
+        });
+
+        var reloaded = new ProxyStore(root);
+        foreach (ProxyEntry entry in distinctEntries)
+        {
+            Assert.That(
+                reloaded.TryGet(entry.Source, entry.Preset),
+                Is.Not.Null,
+                $"distinct entry for {entry.ProxyFileRelative} was not persisted to disk");
+        }
+    }
+
+    [Test]
+    public async Task Register_NewGeneration_KeepsOldFileUntilReplacementPersists()
+    {
+        string root = ProxyTestScope.CreateRoot();
+        var store = new ProxyStore(root);
+        ProxyEntry old = CreateEntry(root, "hash/quarter.mp4");
+        store.Register(old);
+        string relative = $"hash/quarter.{Guid.NewGuid():N}.mp4";
+        string newPath = Path.Combine(root, relative);
+        File.WriteAllBytes(newPath, [9, 9, 9, 9, 9]);
+        ProxyEntry replacement = old with { ProxyFileRelative = relative, ProxyFileSizeBytes = 5 };
+
+        string indexPath = Path.Combine(root, "index.json");
+        string savedIndex = indexPath + ".saved";
+        File.Move(indexPath, savedIndex);
+        Directory.CreateDirectory(indexPath);
+        try
+        {
+            store.Register(replacement);
+            Assert.Multiple(() =>
+            {
+                Assert.That(store.IsPersistenceDegraded, Is.True);
+                Assert.That(File.Exists(Path.Combine(root, old.ProxyFileRelative)), Is.True,
+                    "index.json still references the old generation while persistence is degraded");
+                Assert.That(store.GetTotalBytes(), Is.EqualTo(8));
+                Assert.That(JsonSerializer.Deserialize<ProxyStoreIndex>(File.ReadAllText(savedIndex), s_jsonOptions)!.Entries, Has.Member(old));
+            });
+        }
+        finally
+        {
+            Directory.Delete(indexPath);
+            File.Move(savedIndex, indexPath);
+        }
+
+        await store.FlushAsync(CancellationToken.None);
+        Assert.Multiple(() =>
+        {
+            Assert.That(File.Exists(Path.Combine(root, old.ProxyFileRelative)), Is.False);
+            Assert.That(File.Exists(newPath), Is.True);
+            Assert.That(new ProxyStore(root).TryGet(old.Source, old.Preset), Is.EqualTo(replacement));
+            Assert.That(store.GetTotalBytes(), Is.EqualTo(5));
+        });
+    }
+
+    [Test]
+    public async Task ReconcileAsync_AfterRestart_ReclaimsOldUnindexedGenerations()
+    {
+        string root = ProxyTestScope.CreateRoot();
+        string hash = new('a', 64);
+        ProxyEntry current = CreateEntry(root, $"{hash}/quarter.{Guid.NewGuid():N}.mp4");
+        var store = new ProxyStore(root);
+        store.Register(current);
+        string orphan = Path.Combine(root, hash, $"quarter.{Guid.NewGuid():N}.mp4");
+        File.WriteAllBytes(orphan, [1, 2, 3]);
+        File.SetLastWriteTimeUtc(orphan, DateTime.UtcNow.AddDays(-3));
+        string recent = Path.Combine(root, hash, $"quarter.{Guid.NewGuid():N}.mp4");
+        File.WriteAllBytes(recent, [4, 5, 6]);
+        string interruptedTemp = Path.Combine(root, hash, $"quarter.{Guid.NewGuid():N}.{Guid.NewGuid():N}.tmp.mp4");
+        File.WriteAllBytes(interruptedTemp, [7, 8, 9]);
+        File.SetLastWriteTimeUtc(interruptedTemp, DateTime.UtcNow.AddDays(-3));
+
+        var restarted = new ProxyStore(root);
+        await restarted.ReconcileAsync(CancellationToken.None);
+        Assert.Multiple(() =>
+        {
+            Assert.That(File.Exists(orphan), Is.False);
+            Assert.That(File.Exists(interruptedTemp), Is.False);
+            Assert.That(File.Exists(recent), Is.True, "a fresh file may be waiting for registration");
+            Assert.That(File.Exists(Path.Combine(root, current.ProxyFileRelative)), Is.True);
+            Assert.That(restarted.TryGet(current.Source, current.Preset), Is.EqualTo(current));
+        });
+    }
+
+    [Test]
+    public async Task Register_NewGeneration_HonorsPinsFromEveryResolverUsingTheStore()
+    {
+        string root = ProxyTestScope.CreateRoot();
+        var store = new ProxyStore(root);
+        ProxyEntry old = CreateEntry(root, "hash/quarter.mp4");
+        store.Register(old);
+        var firstResolver = new ProxyResolver(store);
+        var secondResolver = new ProxyResolver(store);
+        ProxyResolution resolution = firstResolver.Resolve(new Uri(old.Source.SourcePath), old.Preset)!;
+        using IDisposable first = firstResolver.Pin(resolution);
+        using IDisposable second = secondResolver.Pin(resolution);
+        string relative = $"hash/quarter.{Guid.NewGuid():N}.mp4";
+        File.WriteAllBytes(Path.Combine(root, relative), [9, 9, 9]);
+        store.Register(old with { ProxyFileRelative = relative });
+        first.Dispose();
+        await store.FlushAsync(CancellationToken.None);
+        Assert.That(File.Exists(Path.Combine(root, old.ProxyFileRelative)), Is.True);
+        Assert.That(firstResolver.IsPinned(resolution.AbsoluteProxyFilePath), Is.True);
+        second.Dispose();
+        Assert.That(() => File.Exists(Path.Combine(root, old.ProxyFileRelative)), Is.False.After(2000, 10));
+    }
+
+    // Writes the sidecar beside its proxy file and returns its path.
+    private static string WriteSidecar(string root, ProxyEntry entry, int? version = null)
+    {
+        string metadataPath = Path.Combine(Path.GetDirectoryName(Path.Combine(root, entry.ProxyFileRelative))!, "meta.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(metadataPath)!);
+        var metadata = new ProxySourceMetadata
+        {
+            Version = version ?? ProxySourceMetadata.CurrentVersion,
+            Source = entry.Source,
+            Entries = [entry],
+        };
+        File.WriteAllText(metadataPath, JsonSerializer.Serialize(metadata, s_jsonOptions));
+        return metadataPath;
+    }
+
+    private static ProxyEntry CreateEntry(string root, string relative)
+    {
+        string sourcePath = Path.Combine(root, $"{Guid.NewGuid():N}.mov");
+        File.WriteAllBytes(sourcePath, [1, 2, 3, 4]);
+        string proxyPath = Path.Combine(root, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(proxyPath)!);
+        File.WriteAllBytes(proxyPath, [5, 6, 7]);
+
+        var now = DateTime.UtcNow;
+        return new ProxyEntry(
+            ProxyFingerprint.FromFile(sourcePath),
+            ProxyPreset.Quarter,
+            ProxyState.Ready,
+            relative.Replace(Path.DirectorySeparatorChar, '/'),
+            3,
+            new PixelSize(1920, 1080),
+            new PixelSize(480, 270),
+            now,
+            now,
+            null);
+    }
+}

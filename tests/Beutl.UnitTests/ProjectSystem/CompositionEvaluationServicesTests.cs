@@ -275,3 +275,280 @@ public class CompositionEvaluationServicesTests
     [TestCase(false)]
     [TestCase(true)]
     [NonParallelizable]
+    public void SampledAudioQueriesPreserveTheHostSourcePolicy(bool forceOriginalSource)
+    {
+        PreviewSourceMode previous = _testConfiguration.EditorConfig.PreviewSourceMode.Value;
+        try
+        {
+            _testConfiguration.EditorConfig.PreviewSourceMode.Value = PreviewSourceMode.PreferProxy;
+            (Scene scene, EvaluationCaptureDrawable capture) = CreateScene();
+            var sound = new EvaluationCaptureSound();
+            Add(scene, sound, 1);
+            capture.FilterEffect.Value = new SampleInputEffect { Offsets = [1] };
+            capture.OnEvaluate = context =>
+            {
+                if (context.Time <= MediaTime.Zero) return;
+                using var audio = context.EvaluationServices!.ReadAudio(MediaTime.Zero, MediaTime.FromSeconds(0.01));
+                Assert.That(audio, Is.Not.Null);
+            };
+            using var compositor = new SceneCompositor(scene, RenderServices) { ForceOriginalSource = forceOriginalSource };
+            compositor.EvaluateGraphics(MediaTime.Zero);
+            Assert.That(sound.PreferProxy, Is.EqualTo(!forceOriginalSource));
+            Assert.That(capture.PreferProxy, Is.EqualTo(!forceOriginalSource));
+        }
+        finally { _testConfiguration.EditorConfig.PreviewSourceMode.Value = previous; }
+    }
+
+    [Test]
+    public void ReusedLayerQueriesKeepOneSubscriptionAndReleaseItWithFailuresAndTheOwner()
+    {
+        (Scene scene, EvaluationCaptureDrawable capture) = CreateScene();
+        var field = typeof(Hierarchical).GetField("DetachedFromHierarchy",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        int Subscriptions() => ((Delegate?)field.GetValue(capture))?.GetInvocationList().Length ?? 0;
+        int initial = Subscriptions();
+        var compositor = new SceneCompositor(scene, RenderServices);
+        compositor.EvaluateGraphics(MediaTime.Zero);
+        var services = capture.Services!;
+        int before = Subscriptions();
+        for (int i = 0; i < 4; i++)
+        {
+            using (services.EvaluateLayer(0, MediaTime.FromSeconds(i))) { }
+            Assert.That(Subscriptions(), Is.EqualTo(before + 1), "the released query is reused, not recreated");
+        }
+        capture.OnEvaluate = _ => throw new InvalidOperationException("query failed");
+        Assert.That(() => services.EvaluateLayer(0, MediaTime.Zero), Throws.InvalidOperationException);
+        Assert.That(Subscriptions(), Is.EqualTo(before), "a failed query is discarded");
+        capture.OnEvaluate = null;
+        using (services.EvaluateLayer(0, MediaTime.Zero)) { }
+        Assert.That(Subscriptions(), Is.EqualTo(before + 1));
+        compositor.Dispose();
+        Assert.That(Subscriptions(), Is.EqualTo(initial));
+    }
+
+    [Test]
+    public void AudioQueriesFollowTheMasterVolume()
+    {
+        (Scene scene, EvaluationCaptureDrawable capture) = CreateScene();
+        Add(scene, new QuarterLevelSound(), 1);
+        scene.MasterVolume.Value = 50f;
+        using var compositor = new SceneCompositor(scene, RenderServices);
+        compositor.EvaluateGraphics(MediaTime.Zero);
+
+        using var audio = capture.Services!.ReadAudio(MediaTime.Zero, MediaTime.FromSeconds(0.01));
+
+        Assert.That(audio!.GetChannelData(0)[10], Is.EqualTo(0.125f).Within(0.0001f));
+    }
+
+    [Test]
+    public void AudioQueriesReevaluateTheirSoundsInPlace()
+    {
+        (Scene scene, EvaluationCaptureDrawable capture) = CreateScene();
+        var sound = new EvaluationCaptureSound();
+        Add(scene, sound, 1);
+        using var compositor = new SceneCompositor(scene, RenderServices);
+        compositor.EvaluateGraphics(MediaTime.Zero);
+        MediaTime duration = MediaTime.FromSeconds(0.01);
+        using (capture.Services!.ReadAudio(MediaTime.Zero, duration)) { }
+        Sound.Resource? first = sound.LastResource;
+        using (capture.Services.ReadAudio(duration, duration)) { }
+        Assert.That(first, Is.Not.Null);
+        Assert.That(sound.LastResource, Is.SameAs(first), "the next range continues on the same composer");
+    }
+
+    [Test]
+    public void AudioQueriesOwnTheirBuffersAndAreIndependentOfSeekOrder()
+    {
+        (Scene scene, EvaluationCaptureDrawable capture) = CreateScene();
+        Add(scene, new Beutl.UnitTests.Engine.Audio.LimiterTailSound { LimiterBeforeClip = false }, 1);
+        using var compositor = new SceneCompositor(scene, RenderServices) { ForceOriginalSource = true };
+        compositor.EvaluateGraphics(MediaTime.Zero);
+        var services = capture.Services!;
+        MediaTime duration = MediaTime.FromSeconds(0.01);
+        using var first = services.ReadAudio(MediaTime.FromSeconds(1), duration);
+        using var earlier = services.ReadAudio(MediaTime.Zero, duration);
+        using var repeated = services.ReadAudio(MediaTime.FromSeconds(1), duration);
+        Assert.That(first, Is.Not.Null);
+        Assert.That(earlier, Is.Not.Null);
+        Assert.That(repeated, Is.Not.Null);
+        Assert.That(first!.GetChannelData(0).ToArray(), Is.EqualTo(repeated!.GetChannelData(0).ToArray()));
+        Assert.That(first.GetChannelData(0).ToArray().Any(value => value != 0), Is.True);
+        first.GetChannelData(0).Clear();
+        Assert.That(repeated.GetChannelData(0).ToArray().Any(value => value != 0), Is.True);
+        Assert.That(services.ReadAudio(MediaTime.Zero, MediaTime.Zero), Is.Null);
+    }
+
+    [TestCase("reference")]
+    [TestCase("forwarded-context")]
+    [TestCase("sample")]
+    [TestCase("layer-query")]
+    [TestCase("audio-query")]
+    public void DerivedCompositorsKeepTheParentsLiveSourceSettings(string path)
+    {
+        var configuration = new GlobalConfiguration();
+        configuration.ProxyStoreConfig.DefaultPreset.Value = (int)ProxyPreset.Half;
+        (Scene scene, EvaluationCaptureDrawable capture) = CreateScene();
+        CompositionContext? graphicsContext = null;
+        CompositionContext? audioContext = null;
+        capture.OnEvaluate = context => graphicsContext = context;
+        var sound = new EvaluationCaptureSound { OnEvaluate = context => audioContext = context };
+        Add(scene, sound, 1);
+        using var parent = new SceneCompositor(scene, new SceneRenderServices(TestFonts.Manager, EditorConfig: configuration.EditorConfig, ProxyConfig: configuration.ProxyStoreConfig));
+        parent.EvaluateGraphics(MediaTime.Zero);
+        CompositionContext source = graphicsContext!;
+        SceneCompositor? reference = null;
+        CompositionEvaluationSession? sample = null;
+        try
+        {
+            SceneCompositor derived;
+            switch (path)
+            {
+                case "reference":
+                    SceneCompositor.Refresh(ref reference, scene, new SceneDrawable(), source);
+                    derived = reference!;
+                    break;
+                case "forwarded-context":
+                    var forwarded = new CompositionContext(source.Time)
+                    {
+                        Fonts = TestFonts.Manager,
+                        Conditions = source.Conditions,
+                        DisableResourceShare = source.DisableResourceShare,
+                    };
+                    SceneCompositor.Refresh(ref reference, scene, new SceneDrawable(), forwarded);
+                    derived = reference!;
+                    break;
+                case "sample":
+                    sample = source.CreateEvaluationSession();
+                    derived = (SceneCompositor)sample.Context.EvaluationServices!.SessionIdentity;
+                    break;
+                case "layer-query":
+                    using (source.EvaluationServices!.EvaluateLayer(0, MediaTime.Zero))
+                    {
+                        Assert.That(graphicsContext, Is.Not.SameAs(source));
+                        sample = graphicsContext!.CreateEvaluationSession();
+                        derived = (SceneCompositor)sample.Context.EvaluationServices!.SessionIdentity;
+                    }
+                    break;
+                default:
+                    using (source.EvaluationServices!.ReadAudio(MediaTime.Zero, MediaTime.FromSeconds(0.01)))
+                    {
+                        sample = audioContext!.CreateEvaluationSession();
+                        derived = (SceneCompositor)sample.Context.EvaluationServices!.SessionIdentity;
+                    }
+                    break;
+            }
+
+            Assert.That(derived, Is.Not.SameAs(parent));
+            Assert.That(derived.Fonts, Is.SameAs(parent.Fonts));
+            foreach (var (mode, preset) in new[]
+            {
+                (PreviewSourceMode.PreferProxy, ProxyPreset.Half),
+                (PreviewSourceMode.ForceOriginal, ProxyPreset.Eighth),
+                (PreviewSourceMode.PreferProxy, ProxyPreset.Eighth),
+            })
+            {
+                configuration.EditorConfig.PreviewSourceMode.Value = mode;
+                configuration.ProxyStoreConfig.DefaultPreset.Value = (int)preset;
+                derived.EvaluateGraphics(MediaTime.Zero);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(graphicsContext!.Fonts, Is.SameAs(parent.Fonts));
+                    Assert.That(graphicsContext.PreferProxy, Is.EqualTo(mode == PreviewSourceMode.PreferProxy));
+                    Assert.That(graphicsContext.PreferredProxyPreset, Is.EqualTo(preset));
+                });
+            }
+        }
+        finally
+        {
+            reference?.Dispose();
+            sample?.Dispose();
+        }
+    }
+
+    [Test]
+    public void RefreshingTheSameSceneFromAnotherHostReplacesItsConfigurationOwner()
+    {
+        var first = new GlobalConfiguration();
+        var second = new GlobalConfiguration();
+        first.ProxyStoreConfig.DefaultPreset.Value = (int)ProxyPreset.Half;
+        second.ProxyStoreConfig.DefaultPreset.Value = (int)ProxyPreset.Eighth;
+        (Scene scene, EvaluationCaptureDrawable capture) = CreateScene();
+        CompositionContext? current = null;
+        capture.OnEvaluate = context => current = context;
+        using var firstParent = new SceneCompositor(scene, new SceneRenderServices(TestFonts.Manager, EditorConfig: first.EditorConfig, ProxyConfig: first.ProxyStoreConfig));
+        using var secondParent = new SceneCompositor(scene, new SceneRenderServices(TestFonts.Manager, EditorConfig: second.EditorConfig, ProxyConfig: second.ProxyStoreConfig));
+        SceneCompositor? nested = null;
+        try
+        {
+            firstParent.EvaluateGraphics(MediaTime.Zero);
+            SceneCompositor.Refresh(ref nested, scene, new SceneDrawable(), current!);
+            SceneCompositor previous = nested!;
+            secondParent.EvaluateGraphics(MediaTime.Zero);
+            SceneCompositor.Refresh(ref nested, scene, new SceneDrawable(), current!);
+            Assert.That(nested, Is.Not.SameAs(previous));
+            first.EditorConfig.PreviewSourceMode.Value = PreviewSourceMode.ForceOriginal;
+            nested!.EvaluateGraphics(MediaTime.Zero);
+            Assert.That(current!.PreferProxy, Is.True);
+            Assert.That(current.PreferredProxyPreset, Is.EqualTo(ProxyPreset.Eighth));
+        }
+        finally { nested?.Dispose(); }
+    }
+
+    private static (Scene, EvaluationCaptureDrawable) CreateScene()
+    {
+        var scene = new Scene(320, 240, string.Empty);
+        var application = new BeutlApplication { Projects = { new Project() } };
+        application.Projects[0].Items.Add(scene);
+        var capture = new EvaluationCaptureDrawable();
+        Add(scene, capture, 0);
+        return (scene, capture);
+    }
+
+    private static Element Add(Scene scene, EngineObject obj, int layer)
+    {
+        var element = new Element { Length = { Value = MediaTime.FromSeconds(5) }, ZIndex = { Value = layer } };
+        element.AddObject(obj);
+        scene.Children.Add(element);
+        return element;
+    }
+}
+
+internal sealed partial class EvaluationCaptureDrawable : Drawable
+{
+    public ICompositionEvaluationServices? Services { get; private set; }
+    public bool PreferProxy { get; private set; }
+    public Action<CompositionContext>? OnEvaluate { get; set; }
+
+    public partial class Resource
+    {
+        protected override Size MeasureCore(Size availableSize) => Size.Empty;
+        protected override void OnDraw(GraphicsContext2D context) { }
+
+        partial void PostReconcile(EvaluationCaptureDrawable obj, CompositionContext context)
+        {
+            obj.Services = context.EvaluationServices;
+            obj.PreferProxy = context.PreferProxy;
+            obj.OnEvaluate?.Invoke(context);
+        }
+    }
+}
+
+internal sealed partial class EvaluationCaptureSound : Sound
+{
+    public EvaluationCaptureSound() => ScanProperties<EvaluationCaptureSound>();
+    public bool? PreferProxy { get; private set; }
+    public Sound.Resource? LastResource { get; private set; }
+    public Action<CompositionContext>? OnEvaluate { get; set; }
+    public override void Compose(AudioContext context, Sound.Resource resource) { }
+
+    public partial class Resource
+    {
+        public override SoundSource.Resource? GetSoundSource() => null;
+        partial void PostReconcile(EvaluationCaptureSound obj, CompositionContext context)
+        {
+            obj.LastResource = this;
+            obj.PreferProxy = context.PreferProxy;
+            obj.OnEvaluate?.Invoke(context);
+        }
+    }
+}

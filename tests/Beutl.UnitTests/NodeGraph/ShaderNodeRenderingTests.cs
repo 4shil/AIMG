@@ -531,3 +531,536 @@ public partial class ShaderNodeRenderingTests
     {
         VulkanTestEnvironment.EnsureAvailable();
         var graph = new GraphModel();
+        var repeat = graph.Add(new ShaderRepeatNode());
+        repeat.Count.Property!.SetValue(4);
+        var body = repeat.Group.Value;
+        var pass = body.Add(new ShaderFullscreenPassNode { Code = { Value = BlurCode } });
+        body.Connect(pass.In("previous"), (IOutputPort)body.Input.Value!.Items[0]);
+        body.Connect((IInputPort)body.Output.Value!.Items[0], pass.Out("color"));
+        var output = graph.Add(new OutputNode());
+        graph.Connect(output.InputPort, repeat.Items.OfType<IOutputPort>().First());
+
+        AssertMatches(graph, ShaderGraphBuilder.Build(0, static (builder, _) =>
+            builder.Output(builder.Repeat(4, builder.Source, static (b, previous, index) =>
+            {
+                ShaderImage next = b.Image2D($"step{index}", previous);
+                next.RasterSource = previous;
+                b.Fullscreen($"blur{index}", ShaderProgram.Fullscreen(new ShaderSource(BlurCode)), pass =>
+                {
+                    pass.SampledImage(0, previous);
+                    pass.ColorAttachment(0, next);
+                });
+                return next;
+            }))));
+    }
+
+    [TestCase(0)]
+    [TestCase(2)]
+    public async Task AReplayFollowsTheClipsOwnClockInPreviewAndExport(int start)
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        using var files = new SceneHistoryHarness("shader-replay-export", duration: MediaTime.FromSeconds(start + 1));
+        ((IModifiableHierarchical)new TestHierarchicalRoot()).AddChild(files.Scene);
+        GraphModel graph = CreateReplayGraph(out ShaderReplayNode replay);
+        replay.ResetTime.Property!.SetValue(0d);
+        var source = graph.Add(new FilterEffectInputNode());
+        graph.Connect(replay.Items.OfType<IInputPort>().First(), source.Output);
+        var effect = new NodeGraphFilterEffect();
+        effect.Model.Value = graph;
+        Populate(files, effect, MediaTime.FromSeconds(start));
+        CoreSerializer.StoreToUri(files.Scene, files.Scene.Uri!);
+        Scene restored = CoreSerializer.RestoreFromUri<Scene>(files.Scene.Uri!);
+        Scene normalized = CoreSerializer.RestoreFromUri<Scene>(files.Scene.Uri!);
+        ((IModifiableHierarchical)new TestHierarchicalRoot()).AddChild(restored);
+        ((IModifiableHierarchical)new TestHierarchicalRoot()).AddChild(normalized);
+        normalized.Children.Single().Start.Value = MediaTime.Zero;
+        using var preview = new SceneRenderer(restored, TestFonts.RenderServices, RenderIntent.Preview, 1);
+        using var reference = new SceneRenderer(normalized, TestFonts.RenderServices, RenderIntent.Preview, 1);
+        var frames = new Dictionary<int, ushort[]>();
+        foreach (int frame in new[] { 3, 0, 2, 1, 3 })
+        {
+            frames[frame] = RenderScene(preview, MediaTime.FromFrames(start * 4 + frame, new Rational(4)), 1);
+            Assert.That(frames[frame], Is.EqualTo(RenderScene(reference, MediaTime.FromFrames(frame, new Rational(4)), 1)));
+        }
+
+        Assert.That(frames[0], Is.Not.EqualTo(frames[3]));
+        using SceneRenderer exporter = ExportRendererFactory.Create(restored, TestFonts.Manager, new DecoderRegistry(new()), 1);
+        using var progress = new Subject<MediaTime>();
+        using var provider = new FrameProviderImpl(restored, new Rational(4), exporter, progress);
+        for (int frame = 0; frame < (start + 1) * 4; frame++)
+        {
+            using Bitmap? bitmap = await provider.ReadNextFrame().AsTask().WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.That(bitmap, Is.Not.Null);
+            if (frame >= start * 4)
+                Assert.That(bitmap!.GetPixelSpan<ushort>().ToArray(), Is.EqualTo(frames[frame - start * 4]));
+            else
+                Assert.That(bitmap!.GetPixelSpan<ushort>().ToArray(), Is.All.EqualTo((ushort)0));
+        }
+
+        Assert.That(await provider.ReadNextFrame(), Is.Null);
+    }
+
+    [TestCase(1f)]
+    [TestCase(2f)]
+    public async Task AnAnimatedPassMatchesTheScriptEffectAfterSaveSeekAndExport(float scale)
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        using var files = new SceneHistoryHarness("shader-nodes-export", duration: MediaTime.FromSeconds(1));
+        using var referenceFiles = new SceneHistoryHarness("shader-script-reference", duration: MediaTime.FromSeconds(1));
+        var effect = new NodeGraphFilterEffect();
+        GraphModel graph = effect.Model.Value!;
+        var input = graph.Add(new FilterEffectInputNode());
+        var pass = graph.Add(new ShaderFullscreenPassNode
+        {
+            Code =
+            {
+                Value = """
+                    #version 450
+                    layout(location=0) in vec2 uv;
+                    layout(location=0) out vec4 color;
+                    layout(set=0,binding=0) uniform sampler2D sourceImage;
+                    layout(set=0,binding=1) uniform Parameters { float amount; } parameters;
+                    void main() { color=texture(sourceImage,uv)*parameters.amount; }
+                    """
+            }
+        });
+        ((DefaultInputPort<float>)pass.In("parameters.amount")).GetProperty()!.Animation = new KeyFrameAnimation<float>
+        {
+            KeyFrames =
+            {
+                new KeyFrame<float> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = 0.25f } },
+                new KeyFrame<float> { KeyTime = { Value = MediaTime.FromSeconds(1) }, Value = { Value = 1f } }
+            }
+        };
+        graph.Connect(pass.In("sourceImage"), input.Output);
+        var output = graph.Add(new OutputNode());
+        graph.Connect(output.InputPort, pass.Out("color"));
+        Populate(files, effect);
+        Populate(referenceFiles, new GLSLScriptEffect
+        {
+            FragmentShader =
+            {
+                Value = """
+                    #version 450
+                    layout(location=0) in vec2 uv;
+                    layout(location=0) out vec4 color;
+                    layout(set=0,binding=0) uniform sampler2D sourceImage;
+                    layout(push_constant) uniform Timeline { float progress; float duration; float time;
+                        float width; float height; float scale; } pc;
+                    void main() { color=texture(sourceImage,uv)*(0.25+0.75*pc.time); }
+                    """
+            }
+        });
+        CoreSerializer.StoreToUri(files.Scene, files.Scene.Uri!);
+        Scene restored = CoreSerializer.RestoreFromUri<Scene>(files.Scene.Uri!);
+        using var originalRenderer = new SceneRenderer(files.Scene, TestFonts.RenderServices, RenderIntent.Preview, scale);
+        using var restoredRenderer = new SceneRenderer(restored, TestFonts.RenderServices, RenderIntent.Preview, scale);
+        using var referenceRenderer = new SceneRenderer(referenceFiles.Scene, TestFonts.RenderServices, RenderIntent.Preview, scale);
+        var frames = new Dictionary<int, ushort[]>();
+        foreach (int frame in new[] { 2, 0, 3, 1, 2 })
+        {
+            var time = MediaTime.FromFrames(frame, new Rational(4));
+            ushort[] expected = RenderScene(referenceRenderer, time, scale);
+            Assert.That(RenderScene(originalRenderer, time, scale), Is.EqualTo(expected), $"Original at {frame}");
+            Assert.That(RenderScene(restoredRenderer, time, scale), Is.EqualTo(expected), $"Restored at {frame}");
+            frames[frame] = expected;
+        }
+
+        Assert.That(frames[0], Has.Some.Not.EqualTo((ushort)0));
+        Assert.That(frames[0], Is.Not.EqualTo(frames[2]));
+        using SceneRenderer exporter = ExportRendererFactory.Create(restored, TestFonts.Manager, new DecoderRegistry(new()), scale);
+        using var progress = new Subject<MediaTime>();
+        using var provider = new FrameProviderImpl(restored, new Rational(4), exporter, progress);
+        for (int frame = 0; frame < 4; frame++)
+        {
+            using Bitmap? bitmap = await provider.ReadNextFrame().AsTask().WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.That(bitmap, Is.Not.Null);
+            ushort[] actualPixels = bitmap!.GetPixelSpan<ushort>().ToArray();
+            if (scale == 1f)
+            {
+                Assert.That(actualPixels, Is.EqualTo(frames[frame]), $"Export at {frame}");
+            }
+            else
+            {
+                // Supersampled export downscales on the GPU with the same Mitchell kernel as SupersampleDownscaler.
+                Assert.That(actualPixels.Length, Is.EqualTo(frames[frame].Length), $"Export at {frame} length");
+                float maxDiff = 0f;
+                int worstIndex = -1;
+                for (int i = 0; i < actualPixels.Length; i++)
+                {
+                    float a = (float)BitConverter.UInt16BitsToHalf(actualPixels[i]);
+                    float e = (float)BitConverter.UInt16BitsToHalf(frames[frame][i]);
+                    Assert.That(float.IsFinite(a) && float.IsFinite(e), Is.True,
+                        $"Export at {frame} had non-finite channel at index {i} (actual={a}, expected={e})");
+                    float diff = MathF.Abs(a - e);
+                    if (diff > maxDiff)
+                    {
+                        maxDiff = diff;
+                        worstIndex = i;
+                    }
+                }
+
+                Assert.That(maxDiff, Is.LessThanOrEqualTo(1e-3f),
+                    $"Export at {frame} differed at channel index {worstIndex}");
+            }
+        }
+
+        Assert.That(await provider.ReadNextFrame(), Is.Null);
+    }
+
+    [Test]
+    public void AChainWithAFailedPassDrawsNothingAndRecovers()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        using var files = new SceneHistoryHarness("shader-failed", duration: MediaTime.FromSeconds(1));
+        var effect = new NodeGraphFilterEffect();
+        GraphModel graph = effect.Model.Value!;
+        var input = graph.Add(new FilterEffectInputNode());
+        var pass = graph.Add(new ShaderFullscreenPassNode());
+        var middle = graph.Add(new ShaderFullscreenPassNode());
+        var last = graph.Add(new ShaderFullscreenPassNode());
+        graph.Connect(pass.In("source"), input.Output);
+        graph.Connect(middle.In("source"), pass.Out("color"));
+        graph.Connect(last.In("source"), middle.Out("color"));
+        var output = graph.Add(new OutputNode());
+        graph.Connect(output.InputPort, last.Out("color"));
+        Populate(files, effect);
+        using var renderer = new SceneRenderer(files.Scene, TestFonts.RenderServices, RenderIntent.Preview, 1);
+        ushort[] working = RenderScene(renderer, MediaTime.Zero, 1);
+        Assert.That(working, Has.Some.Not.EqualTo((ushort)0));
+
+        pass.Code.Value = "broken";
+        ushort[] failed = RenderScene(renderer, MediaTime.Zero, 1);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(pass.Error.Value, Is.Not.Null.And.Not.Empty);
+            Assert.That(middle.Error.Value, Is.Null);
+            Assert.That(last.Error.Value, Is.Null);
+            Assert.That(failed, Is.All.EqualTo((ushort)0));
+        }
+
+        pass.Code.Value = ShaderFullscreenPassNode.DefaultCode;
+        Assert.That(RenderScene(renderer, MediaTime.Zero, 1), Is.EqualTo(working));
+    }
+
+    [Test]
+    public void AGraphWithNoInputConnectedFillsTheFrame()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        using var files = new SceneHistoryHarness("shader-generator", duration: MediaTime.FromSeconds(1));
+        files.Scene.FrameSize.Value = new PixelSize(48, 40);
+        var drawable = new NodeGraphDrawable();
+        GraphModel graph = drawable.Model.Value!;
+        var pass = graph.Add(new ShaderFullscreenPassNode
+        {
+            Code =
+            {
+                Value = """
+                    #version 450
+                    layout(location=0) in vec2 uv;
+                    layout(location=0) out vec4 color;
+                    void main() { color=vec4(uv,0,1); }
+                    """
+            }
+        });
+        var output = graph.Add(new OutputNode());
+        graph.Connect(output.InputPort, pass.Out("color"));
+        files.AddElement(MediaTime.Zero, MediaTime.FromSeconds(1)).AddObject(drawable);
+        using var renderer = new SceneRenderer(files.Scene, TestFonts.RenderServices, RenderIntent.Preview, 1);
+
+        ushort[] pixels = RenderScene(renderer, MediaTime.Zero, 1);
+
+        Assert.That(pass.Error.Value, Is.Null);
+        Assert.That(pixels, Has.Length.EqualTo(48 * 40 * 4));
+        Assert.That(Enumerable.Range(0, 48 * 40).Select(i => (float)BitConverter.UInt16BitsToHalf(pixels[i * 4 + 3])), Is.All.EqualTo(1f));
+        Assert.That((float)BitConverter.UInt16BitsToHalf(pixels[47 * 4]), Is.GreaterThan((float)BitConverter.UInt16BitsToHalf(pixels[0])));
+    }
+
+    [Test]
+    public void APictureFromElsewhereIsReadAtTheSamePlaceAsTheSource()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        const string mask = """
+            #version 450
+            layout(location=0) in vec2 uv;
+            layout(location=0) out vec4 color;
+            layout(set=0,binding=0) uniform sampler2D source;
+            layout(set=0,binding=1) uniform sampler2D matte;
+            void main() { color=texture(source,uv)*texture(matte,uv).a; }
+            """;
+        using var files = new SceneHistoryHarness("shader-picture", duration: MediaTime.FromSeconds(1));
+        var effect = new NodeGraphFilterEffect();
+        GraphModel graph = effect.Model.Value!;
+        var input = graph.Add(new FilterEffectInputNode());
+        var geometry = graph.Add(new RectGeometryNode());
+        var width = (IInputPort)geometry.Items.Single(item => item.Name.Value == "Width");
+        var height = (IInputPort)geometry.Items.Single(item => item.Name.Value == "Height");
+        width.Property!.SetValue(1000f);
+        height.Property!.SetValue(1000f);
+        var shape = graph.Add(new GeometryShapeNode());
+        shape.Fill.Property!.SetValue(new SolidColorBrush(Colors.White));
+        graph.Connect(shape.Geometry, geometry.OutputPort);
+        var pass = graph.Add(new ShaderFullscreenPassNode { Code = { Value = mask } });
+        graph.Connect(pass.In("source"), input.Output);
+        var output = graph.Add(new OutputNode());
+        graph.Connect(output.InputPort, pass.Out("color"));
+        Populate(files, effect);
+        using var renderer = new SceneRenderer(files.Scene, TestFonts.RenderServices, RenderIntent.Preview, 1);
+        const int frameWidth = 48;
+        float Alpha(ushort[] pixels, int x, int y) => (float)BitConverter.UInt16BitsToHalf(pixels[(y * frameWidth + x) * 4 + 3]);
+
+        // With nothing connected the picture is the source itself, which shows where the source lies.
+        ushort[] whole = RenderScene(renderer, MediaTime.Zero, 1);
+        Assert.That(pass.Error.Value, Is.Null);
+        int[] columns = [.. Enumerable.Range(0, frameWidth).Where(x => Enumerable.Range(0, 40).Any(y => Alpha(whole, x, y) > 0.5f))];
+        int[] rows = [.. Enumerable.Range(0, 40).Where(y => Enumerable.Range(0, frameWidth).Any(x => Alpha(whole, x, y) > 0.5f))];
+        Assert.That(columns, Has.Length.EqualTo(24));
+        Assert.That(rows, Has.Length.EqualTo(16));
+
+        // A rectangle covering everything leaves it unchanged.
+        graph.Connect(pass.In("matte"), shape.Output);
+        Assert.That(RenderScene(renderer, MediaTime.Zero, 1), Is.EqualTo(whole));
+
+        // An effect works in its drawable's own coordinates, so a rectangle ending at 12 ends halfway across the source.
+        width.Property!.SetValue(12f);
+        ushort[] half = RenderScene(renderer, MediaTime.Zero, 1);
+        Assert.That(Alpha(half, columns[0] + 2, rows[8]), Is.EqualTo(1f).Within(1e-3f));
+        Assert.That(Alpha(half, columns[0] + 11, rows[8]), Is.EqualTo(1f).Within(1e-3f));
+        Assert.That(Alpha(half, columns[0] + 13, rows[8]), Is.EqualTo(0f).Within(1e-3f));
+        Assert.That(Alpha(half, columns[^1], rows[8]), Is.EqualTo(0f).Within(1e-3f));
+
+        // One that misses it entirely leaves nothing, though the output is still there to draw.
+        height.Property!.SetValue(1f);
+        width.Property!.SetValue(1f);
+        Assert.That(RenderScene(renderer, MediaTime.Zero, 1)[((rows[8] * frameWidth + columns[12]) * 4) + 3], Is.Zero);
+
+        // Saved and loaded, the same graph gives the same picture.
+        width.Property!.SetValue(12f);
+        height.Property!.SetValue(1000f);
+        CoreSerializer.StoreToUri(files.Scene, files.Scene.Uri!);
+        Scene restored = CoreSerializer.RestoreFromUri<Scene>(files.Scene.Uri!);
+        using var restoredRenderer = new SceneRenderer(restored, TestFonts.RenderServices, RenderIntent.Preview, 1);
+        Assert.That(RenderScene(restoredRenderer, MediaTime.Zero, 1), Is.EqualTo(half));
+    }
+
+    [Test]
+    public void AGraphCanMakeItsPictureFromAnotherPictureAlone()
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        using var files = new SceneHistoryHarness("shader-picture-generator", duration: MediaTime.FromSeconds(1));
+        files.Scene.FrameSize.Value = new PixelSize(48, 40);
+        var drawable = new NodeGraphDrawable();
+        GraphModel graph = drawable.Model.Value!;
+        var geometry = graph.Add(new RectGeometryNode());
+        ((IInputPort)geometry.Items.Single(item => item.Name.Value == "Width")).Property!.SetValue(24f);
+        ((IInputPort)geometry.Items.Single(item => item.Name.Value == "Height")).Property!.SetValue(40f);
+        var shape = graph.Add(new GeometryShapeNode());
+        shape.Fill.Property!.SetValue(new SolidColorBrush(Colors.White));
+        graph.Connect(shape.Geometry, geometry.OutputPort);
+        var pass = graph.Add(new ShaderFullscreenPassNode());
+        graph.Connect(pass.In("source"), shape.Output);
+        var output = graph.Add(new OutputNode());
+        graph.Connect(output.InputPort, pass.Out("color"));
+        files.AddElement(MediaTime.Zero, MediaTime.FromSeconds(1)).AddObject(drawable);
+        using var renderer = new SceneRenderer(files.Scene, TestFonts.RenderServices, RenderIntent.Preview, 1);
+
+        ushort[] pixels = RenderScene(renderer, MediaTime.Zero, 1);
+
+        Assert.That(pass.Error.Value, Is.Null);
+        Assert.That((float)BitConverter.UInt16BitsToHalf(pixels[(20 * 48 + 12) * 4 + 3]), Is.EqualTo(1f).Within(1e-3f));
+        Assert.That((float)BitConverter.UInt16BitsToHalf(pixels[(20 * 48 + 36) * 4 + 3]), Is.EqualTo(0f).Within(1e-3f));
+    }
+
+    // Each body takes the state in and gives the next one out; the reference runs the same body that many times in a row.
+    [TestCase("Blur")]
+    [TestCase("BlurThenPass")]
+    [TestCase("PassThenBlur")]
+    [TestCase("StateWithItsBlur")]
+    [TestCase("GroupedBlurThenPass")]
+    [TestCase("GroupedPassMergedWithItsBlur")]
+    [TestCase("Pass")]
+    public void ARepeatOfABodyWithFilterEffectNodesMatchesTheSameBodiesInARow(string body)
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        using var files = new SceneHistoryHarness("shader-repeat-pictures", duration: MediaTime.FromSeconds(1));
+        using var referenceFiles = new SceneHistoryHarness("shader-repeat-pictures-reference", duration: MediaTime.FromSeconds(1));
+        GraphModel graph = Rectangle(files, out IOutputPort shape);
+        var repeat = graph.Add(new ShaderRepeatNode());
+        graph.Connect(repeat.Items.OfType<IInputPort>().First(), shape);
+        GraphGroup group = repeat.Group.Value;
+        var loopState = (IOutputPort)group.Input.Value!.Items[0];
+        var loopNext = (IInputPort)group.Output.Value!.Items[0];
+        Connection written = group.Connect(loopNext, Body(group, loopState));
+        graph.Connect(graph.Add(new OutputNode()).InputPort, repeat.Items.OfType<IOutputPort>().First());
+
+        GraphModel reference = Rectangle(referenceFiles, out IOutputPort picture);
+        var referenceOutput = reference.Add(new OutputNode());
+        var chain = new List<IOutputPort> { picture };
+        Connection? shown = null;
+        using var renderer = new SceneRenderer(files.Scene, TestFonts.RenderServices, RenderIntent.Preview, 1);
+        using var referenceRenderer = new SceneRenderer(referenceFiles.Scene, TestFonts.RenderServices, RenderIntent.Preview, 1);
+
+        // Fewer iterations after more must not keep reading the pictures of those left out.
+        foreach (int count in new[] { 1, 2, 3, 1, 2 })
+        {
+            repeat.Count.Property!.SetValue(count);
+            while (chain.Count <= count)
+                chain.Add(Body(reference, chain[^1]));
+            if (shown != null) reference.Disconnect(shown);
+            shown = reference.Connect(referenceOutput.InputPort, chain[count]);
+            ushort[] expected = RenderScene(referenceRenderer, MediaTime.Zero, 1);
+            ushort[] actual = RenderScene(renderer, MediaTime.Zero, 1);
+
+            Assert.That(repeat.Error.Value, Is.Null, $"{count} iterations");
+            Assert.That(expected, Has.Some.Not.EqualTo((ushort)0));
+            for (int index = 0; index < expected.Length; index++)
+                Assert.That(Channel(actual, index), Is.EqualTo(Channel(expected, index)).Within(1f / 256), $"{count} iterations, at {index}");
+        }
+
+        // An edit inside reaches every iteration's own graph: passed straight through, the state stays the rectangle.
+        group.Disconnect(written);
+        group.Connect(loopNext, loopState);
+        reference.Disconnect(shown!);
+        reference.Connect(referenceOutput.InputPort, chain[0]);
+        Assert.That(RenderScene(renderer, MediaTime.Zero, 1), Is.EqualTo(RenderScene(referenceRenderer, MediaTime.Zero, 1)));
+
+        IOutputPort Body(GraphModel target, IOutputPort state)
+        {
+            return body switch
+            {
+                "Blur" => Blur(target, state),
+                "BlurThenPass" => Pass(target, Blur(target, state)),
+                "PassThenBlur" => Blur(target, Pass(target, state)),
+                // The state also goes on without a picture between, so each iteration records the one before it.
+                "StateWithItsBlur" => Merge(target, state, Blur(target, state)),
+                "GroupedBlurThenPass" => Grouped(target, state, static (inner, input) => Pass(inner, Blur(inner, input))),
+                // The way back to the state goes into a group and out through its own input.
+                "GroupedPassMergedWithItsBlur" => Merge(target, Grouped(target, state, Pass), Blur(target, state)),
+                _ => Pass(target, state)
+            };
+        }
+
+        static IOutputPort Blur(GraphModel target, IOutputPort input)
+        {
+            var blur = target.Add(new FilterEffectNode<Blur>());
+            blur.Object.Value.Sigma.Value = new Size(1.5f, 1.5f);
+            target.Connect((IInputPort)blur.Items[1], input);
+            return (IOutputPort)blur.Items[0];
+        }
+
+        static IOutputPort Pass(GraphModel target, IOutputPort input)
+        {
+            var pass = target.Add(new ShaderFullscreenPassNode { Code = { Value = BlurCode } });
+            target.Connect(pass.In("previous"), input);
+            return pass.Out("color");
+        }
+
+        static IOutputPort Merge(GraphModel target, IOutputPort a, IOutputPort b)
+        {
+            var merge = target.Add(new ShaderFullscreenPassNode { Code = { Value = MergeCode } });
+            target.Connect(merge.In("a"), a);
+            target.Connect(merge.In("b"), b);
+            return merge.Out("color");
+        }
+
+        static IOutputPort Grouped(GraphModel target, IOutputPort input, Func<GraphModel, IOutputPort, IOutputPort> content)
+        {
+            var group = target.Add(new GroupNode());
+            GraphGroup inner = group.Group.Value;
+            var boundaryIn = inner.Add(new GroupInput());
+            var boundaryOut = inner.Add(new GroupOutput());
+            var into = new GroupInput.GroupInputPort<ShaderGraphValue<ShaderImage>> { Name = { Value = "In" } };
+            var outOf = new GroupOutput.GroupOutputPort<ShaderGraphValue<ShaderImage>> { Name = { Value = "Out" } };
+            boundaryIn.Items.Add(into);
+            boundaryOut.Items.Add(outOf);
+            inner.Connect(outOf, content(inner, into));
+            Assert.That(group.Items, Has.Count.EqualTo(2), "The group mirrors its boundary.");
+            target.Connect((IInputPort)group.Items[1], input);
+            return (IOutputPort)group.Items[0];
+        }
+
+        static GraphModel Rectangle(SceneHistoryHarness files, out IOutputPort shape)
+        {
+            // A group mirrors its boundary ports once it is in a hierarchy.
+            ((IModifiableHierarchical)new TestHierarchicalRoot()).AddChild(files.Scene);
+            files.Scene.FrameSize.Value = new PixelSize(48, 40);
+            var drawable = new NodeGraphDrawable();
+            GraphModel graph = drawable.Model.Value!;
+            var geometry = graph.Add(new RectGeometryNode());
+            ((IInputPort)geometry.Items.Single(item => item.Name.Value == "Width")).Property!.SetValue(16f);
+            ((IInputPort)geometry.Items.Single(item => item.Name.Value == "Height")).Property!.SetValue(12f);
+            geometry.Object.Value.Transform.Value = new TranslateTransform(12, 12);
+            var node = graph.Add(new GeometryShapeNode());
+            node.Fill.Property!.SetValue(new SolidColorBrush(Colors.White));
+            graph.Connect(node.Geometry, geometry.OutputPort);
+            files.AddElement(MediaTime.Zero, MediaTime.FromSeconds(1)).AddObject(drawable);
+            shape = node.Output;
+            return graph;
+        }
+    }
+
+    private const string MergeCode = """
+        #version 450
+        layout(location=0) in vec2 uv;
+        layout(location=0) out vec4 color;
+        layout(set=0,binding=0) uniform sampler2D a;
+        layout(set=0,binding=1) uniform sampler2D b;
+        void main() { color=max(texture(a,uv),texture(b,uv)); }
+        """;
+
+    [TestCase(0f)]
+    [TestCase(1f)]
+    public void InputsAreReadAtTheSamePlaceWhateverTheyAndTheOutputCover(float resolutionOfTheSecondPass)
+    {
+        VulkanTestEnvironment.EnsureAvailable();
+        using var files = new SceneHistoryHarness("shader-aligned", duration: MediaTime.FromSeconds(1));
+        var effect = new NodeGraphFilterEffect();
+        GraphModel graph = effect.Model.Value!;
+        var input = graph.Add(new FilterEffectInputNode());
+        var padded = graph.Add(new ShaderFullscreenPassNode());
+        padded.Padding.Property!.SetValue(0f);
+        var merge = graph.Add(new ShaderFullscreenPassNode { Code = { Value = MergeCode } });
+        graph.Connect(padded.In("source"), input.Output);
+        graph.Connect(merge.In("b"), padded.Out("color"));
+        var output = graph.Add(new OutputNode());
+        graph.Connect(output.InputPort, merge.Out("color"));
+        Populate(files, effect);
+        using var renderer = new SceneRenderer(files.Scene, TestFonts.RenderServices, RenderIntent.Preview, 1);
+        ushort[] plain = RenderScene(renderer, MediaTime.Zero, 1);
+        Assert.That(plain, Has.Some.Not.EqualTo((ushort)0));
+
+        // The pass that reads the source covers more than it does, and the pass after reads both of them.
+        padded.Padding.Property!.SetValue(6f);
+        if (resolutionOfTheSecondPass > 0) merge.Padding.Property!.SetValue(10f);
+        ushort[] aligned = RenderScene(renderer, MediaTime.Zero, 1);
+
+        Assert.That(merge.Error.Value, Is.Null);
+        // Read at another size, the coordinates round differently on a software device, which leaves traces of about
+        // 1e-6 across the picture's edge. A move or a shrink shows at full strength.
+        for (int index = 0; index < plain.Length; index++)
+            Assert.That(Channel(aligned, index), Is.EqualTo(Channel(plain, index)).Within(1f / 65536),
+                $"Space around a picture must not move or shrink it, at {index}.");
+    }
+
+    private static void Populate(SceneHistoryHarness files, FilterEffect effect, MediaTime? start = null)
+    {
+        files.Scene.FrameSize.Value = new PixelSize(48, 40);
+        files.AddElement(start ?? MediaTime.Zero, files.Scene.Duration.Value - (start ?? MediaTime.Zero)).AddObject(new RectShape
+        {
+            Width = { Value = 24 },
+            Height = { Value = 16 },
+            Fill = { Value = new SolidColorBrush(Colors.White) },
+            FilterEffect = { Value = effect }
+        });
+    }
+
+    private static ushort[] RenderScene(SceneRenderer renderer, MediaTime time, float scale)
+        => VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            renderer.Render(renderer.Compositor.EvaluateGraphics(time));
+            using Bitmap original = renderer.Snapshot();
+            Bitmap delivered = SupersampleDownscaler.ToFrameSize(original, renderer.FrameSize, scale);
+            try { return delivered.GetPixelSpan<ushort>().ToArray(); }
+            finally { if (!ReferenceEquals(original, delivered)) delivered.Dispose(); }
+        });
+}

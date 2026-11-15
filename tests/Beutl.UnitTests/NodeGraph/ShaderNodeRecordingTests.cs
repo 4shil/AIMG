@@ -620,3 +620,625 @@ public class ShaderNodeRecordingTests
                     layout(set = 0, binding = 0, std430) readonly buffer Data { uint first; } data;
                     void main() { color = vec4(float(data.first)); }
                     """
+            }
+        });
+        graph.Connect(pass.In("data"), buffer.Output);
+        graph.Connect(output.InputPort, pass.Out("color"));
+
+        ShaderNodeTestHelpers.Record(graph);
+
+        Assert.That(pass.Error.Value, Is.Null);
+    }
+
+    [TestCase(100000001)]
+    [TestCase(100000002)]
+    public void ABufferTooLargeForAGraphIsRefusedWithoutBeingAllocated(int count)
+    {
+        var (graph, output) = NewGraph();
+        var buffer = graph.Add(new ShaderBufferNode());
+        buffer.Count.Property!.SetValue(count);
+        buffer.Stride.Property!.SetValue(6);
+        var pass = graph.Add(new ShaderFullscreenPassNode
+        {
+            Code =
+            {
+                Value = """
+                    #version 450
+                    layout(location = 0) out vec4 color;
+                    layout(set = 0, binding = 0, std430) readonly buffer Data { uint first; } data;
+                    void main() { color = vec4(float(data.first)); }
+                    """
+            }
+        });
+        graph.Connect(pass.In("data"), buffer.Output);
+        graph.Connect(output.InputPort, pass.Out("color"));
+        using var snapshot = new GraphSnapshot();
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        ShaderGraphRenderNode picture = Evaluate(graph, snapshot);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.That(allocated, Is.LessThan(64L * 1024 * 1024));
+        Assert.That(picture.Description, Is.Null);
+        Assert.That(pass.Error.Value, Does.Contain(((long)count * 6).ToString()));
+    }
+
+    [Test]
+    public void ImageParametersKeepTheirMeaningThroughALoop()
+    {
+        const string code = """
+            #version 450
+            layout(location = 0) out vec4 color;
+            layout(set = 0, binding = 0) uniform sampler2D source;
+            layout(set = 0, binding = 1) uniform Frame { vec4 logical; vec4 raster; vec4 size; } frame;
+            void main() { color = texture(source, frame.raster.xy); }
+            """;
+        var (graph, output) = NewGraph();
+        var repeat = graph.Add(new ShaderRepeatNode());
+        repeat.Count.Property!.SetValue(2);
+        GraphGroup body = repeat.Group.Value;
+        var parameters = body.Add(new ShaderImageParametersNode());
+        Assert.That(body.Output.Value!.AddNodePort(parameters.Output, out _), Is.True);
+        IOutputPort[] outputs = [.. repeat.Items.OfType<IOutputPort>()];
+        Assert.That(outputs, Has.Length.EqualTo(2));
+        var after = graph.Add(new ShaderFullscreenPassNode { Code = { Value = code } });
+        graph.Connect(after.In("source"), outputs[0]);
+        graph.Connect(after.In("frame"), outputs[1]);
+        graph.Connect(output.InputPort, after.Out("color"));
+
+        ShaderNodeTestHelpers.Record(graph);
+
+        Assert.That(after.Error.Value, Is.Null);
+        Assert.That(repeat.Error.Value, Is.Null);
+    }
+
+    [TestCase(1e-12d)]
+    [TestCase(double.Epsilon)]
+    public void AStepTooLongForTheClockReportsOnTheReplay(double stepsPerSecond)
+    {
+        var (graph, output) = NewGraph();
+        var replay = graph.Add(new ShaderReplayNode());
+        replay.StepsPerSecond.Property!.SetValue(stepsPerSecond);
+        graph.Connect(output.InputPort, replay.Items.OfType<IOutputPort>().First());
+        using var snapshot = new GraphSnapshot();
+
+        Evaluate(graph, snapshot);
+
+        Assert.That(replay.Error.Value, Is.Not.Null.And.Not.Empty);
+    }
+
+    [Test]
+    public void ATimeThatIsNotANumberReportsOnTheReplay()
+    {
+        var (graph, output) = NewGraph();
+        var replay = graph.Add(new ShaderReplayNode());
+        graph.Connect(replay.Time, NodeGraphTestHelpers.Source(graph, "soon"));
+        graph.Connect(output.InputPort, replay.Items.OfType<IOutputPort>().First());
+        using var snapshot = new GraphSnapshot();
+
+        Evaluate(graph, snapshot);
+
+        Assert.That(replay.Error.Value, Is.Not.Null.And.Not.Empty);
+    }
+
+    [Test]
+    public void StepsTooShortForTheClockToTellApartReportOnTheReplay()
+    {
+        var (graph, output) = NewGraph();
+        var replay = graph.Add(new ShaderReplayNode());
+        replay.StepsPerSecond.Property!.SetValue(1e9d);
+        graph.Connect(output.InputPort, replay.Items.OfType<IOutputPort>().First());
+        using var snapshot = new GraphSnapshot();
+
+        Evaluate(graph, snapshot);
+
+        Assert.That(replay.Error.Value, Is.Not.Null.And.Not.Empty);
+    }
+
+    [Test]
+    public void ARepeatTooLongToRunReportsOnItsNodeUntilItIsShorter()
+    {
+        var (graph, output) = NewGraph();
+        var repeat = graph.Add(new ShaderRepeatNode());
+        repeat.Count.Property!.SetValue(100_001);
+        graph.Connect(output.InputPort, repeat.Items.OfType<IOutputPort>().First());
+        using var snapshot = new GraphSnapshot();
+
+        Evaluate(graph, snapshot);
+        Assert.That(repeat.Error.Value, Is.Not.Null.And.Not.Empty);
+
+        repeat.Count.Property!.SetValue(1);
+        Evaluate(graph, snapshot);
+        Assert.That(repeat.Error.Value, Is.Null);
+    }
+
+    private static object? OutputOf(GraphModel graph, GraphNode node, IOutputPort port)
+    {
+        using var snapshot = new GraphSnapshot();
+        snapshot.Build(graph, CompositionContext.Default);
+        snapshot.Evaluate(CompositionContext.Default);
+        return snapshot.GetItemValue(snapshot.FindSlotIndex(node), node.Items.IndexOf(port))!.GetBoxed();
+    }
+
+    [TestCase(ShaderDataType.Int32, "-2", new byte[] { 0xFE, 0xFF, 0xFF, 0xFF })]
+    [TestCase(ShaderDataType.UInt32, "4294967295", new byte[] { 0xFF, 0xFF, 0xFF, 0xFF })]
+    [TestCase(ShaderDataType.Int64, "-2", new byte[] { 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF })]
+    [TestCase(ShaderDataType.UInt64, "18446744073709551615", new byte[] { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF })]
+    [TestCase(ShaderDataType.Float64, "0.5", new byte[] { 0, 0, 0, 0, 0, 0, 0xE0, 0x3F })]
+    public void DataIsWrittenAsItsTypeSays(ShaderDataType type, string text, byte[] expected)
+    {
+        var graph = new GraphModel();
+        var data = graph.Add(new ShaderDataNode());
+        data.DataType.Property!.SetValue(type);
+        data.Text.Property!.SetValue(text);
+
+        Assert.That(OutputOf(graph, data, data.Output), Is.EqualTo(expected));
+        Assert.That(data.Error.Value, Is.Null);
+    }
+
+    [Test]
+    public void DataThatDoesNotParseSaysSoOnItsNode()
+    {
+        var graph = new GraphModel();
+        var data = graph.Add(new ShaderDataNode());
+        data.Text.Property!.SetValue("one 2");
+
+        Assert.That(OutputOf(graph, data, data.Output), Is.Empty);
+        Assert.That(data.Error.Value, Is.Not.Null.And.Not.Empty);
+
+        data.Text.Property!.SetValue("1 2");
+        Assert.That(OutputOf(graph, data, data.Output), Has.Length.EqualTo(8));
+        Assert.That(data.Error.Value, Is.Null);
+    }
+
+    [Test]
+    public void PackWritesEachValueAtItsOwnSize()
+    {
+        var graph = new GraphModel();
+        var pack = graph.Add(new ShaderPackNode());
+        graph.Connect(pack.Values, NodeGraphTestHelpers.Source(graph, true));
+        graph.Connect(pack.Values, NodeGraphTestHelpers.Source(graph, -2));
+        graph.Connect(pack.Values, NodeGraphTestHelpers.Source(graph, 3u));
+        graph.Connect(pack.Values, NodeGraphTestHelpers.Source(graph, -4L));
+        graph.Connect(pack.Values, NodeGraphTestHelpers.Source(graph, 5UL));
+        graph.Connect(pack.Values, NodeGraphTestHelpers.Source(graph, 0.5d));
+        graph.Connect(pack.Values, NodeGraphTestHelpers.Source(graph, new Vector3(1, 2, 3)));
+        graph.Connect(pack.Values, NodeGraphTestHelpers.Source(graph, new Vector4(4, 5, 6, 7)));
+        using var expected = new MemoryStream();
+        using (var writer = new BinaryWriter(expected, System.Text.Encoding.UTF8, leaveOpen: true))
+        {
+            writer.Write(1);
+            writer.Write(-2);
+            writer.Write(3u);
+            writer.Write(-4L);
+            writer.Write(5UL);
+            writer.Write(0.5d);
+            foreach (float value in new float[] { 1, 2, 3, 4, 5, 6, 7 }) writer.Write(value);
+        }
+
+        Assert.That(OutputOf(graph, pack, pack.Output), Is.EqualTo(expected.ToArray()));
+    }
+
+    [Test]
+    public void AnUnsizedStorageBufferWithNothingConnectedSaysSo()
+    {
+        var (graph, output) = NewGraph();
+        var pass = graph.Add(new ShaderComputePassNode());
+        pass.Code.Value = """
+            #version 450
+            layout(local_size_x = 1) in;
+            layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D result;
+            layout(set = 0, binding = 1, std430) buffer Data { float values[]; } data;
+            void main() { }
+            """;
+        graph.Connect(output.InputPort, pass.Out("result"));
+        using var snapshot = new GraphSnapshot();
+
+        Evaluate(graph, snapshot);
+
+        Assert.That(pass.Error.Value, Does.Contain("data"));
+    }
+
+    [Test]
+    public void OnlyThePassesWithBrokenCodeReportItAndTheChainRecovers()
+    {
+        var (graph, output) = NewGraph();
+        var first = graph.Add(new ShaderFullscreenPassNode());
+        var middle = graph.Add(new ShaderFullscreenPassNode());
+        var last = graph.Add(new ShaderFullscreenPassNode());
+        graph.Connect(middle.In("source"), first.Out("color"));
+        graph.Connect(last.In("source"), middle.Out("color"));
+        Connection wire = graph.Connect(output.InputPort, last.Out("color"));
+        using var snapshot = new GraphSnapshot();
+
+        middle.Padding.Property!.SetValue(-1f);
+        Assert.That(Evaluate(graph, snapshot).Description, Is.Null);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(middle.Error.Value, Does.Contain("padding"));
+            Assert.That(last.Error.Value, Is.Null);
+        }
+
+        middle.Padding.Property.SetValue(0f);
+        first.Code.Value = ShaderFullscreenPassNode.DefaultCode.Replace("texture(source, uv)", "missingFirst", StringComparison.Ordinal);
+        Assert.That(Evaluate(graph, snapshot).Description, Is.Null);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(first.Error.Value, Does.Contain("missingFirst"));
+            Assert.That(middle.Error.Value, Is.Null);
+            Assert.That(last.Error.Value, Is.Null);
+            Assert.That(wire.Status.Value, Is.EqualTo(ConnectionStatus.Error));
+            Assert.That(wire.HasFailedPicture, Is.True);
+        }
+
+        middle.Code.Value = ShaderFullscreenPassNode.DefaultCode.Replace("texture(source, uv)", "missingMiddle", StringComparison.Ordinal);
+        Assert.That(Evaluate(graph, snapshot).Description, Is.Null);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(first.Error.Value, Does.Contain("missingFirst"));
+            Assert.That(middle.Error.Value, Does.Contain("missingMiddle"));
+            Assert.That(last.Error.Value, Is.Null);
+        }
+
+        middle.Code.Value = ShaderFullscreenPassNode.DefaultCode;
+        Assert.That(Evaluate(graph, snapshot).Description, Is.Null);
+        Assert.That(middle.Error.Value, Is.Null);
+
+        first.Code.Value = ShaderFullscreenPassNode.DefaultCode;
+        Assert.That(Evaluate(graph, snapshot).Description?.Passes, Has.Length.EqualTo(3));
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(new[] { first.Error.Value, middle.Error.Value, last.Error.Value }, Is.All.Null);
+            Assert.That(wire.Status.Value, Is.EqualTo(ConnectionStatus.Convert));
+            Assert.That(wire.HasFailedPicture, Is.False);
+        }
+    }
+
+    [Test]
+    public void APassReportsItsOwnPreflightErrorWheneverItsInputRecords()
+    {
+        var (graph, output) = NewGraph();
+        var first = graph.Add(new ShaderFullscreenPassNode());
+        var pass = graph.Add(new ShaderFullscreenPassNode());
+        pass.Code.Value = ShaderFullscreenPassNode.DefaultCode
+            .Replace("sampler2D", "sampler3D", StringComparison.Ordinal)
+            .Replace("texture(source, uv)", "texture(source, vec3(uv, 0.5))", StringComparison.Ordinal);
+        graph.Connect(pass.In("source"), first.Out("color"));
+        graph.Connect(output.InputPort, pass.Out("color"));
+        using var snapshot = new GraphSnapshot();
+
+        Evaluate(graph, snapshot);
+        Assert.That(pass.Error.Value, Does.Contain("binding 0"));
+
+        first.Code.Value = "broken";
+        Assert.That(Evaluate(graph, snapshot).Description, Is.Null);
+        Assert.That(first.Error.Value, Is.Not.Null.And.Not.Empty);
+        Assert.That(pass.Error.Value, Is.Null);
+
+        first.Code.Value = ShaderFullscreenPassNode.DefaultCode;
+        Evaluate(graph, snapshot);
+        Assert.That(pass.Error.Value, Does.Contain("binding 0"));
+    }
+
+    [TestCase(typeof(ShaderSamplerNode))]
+    [TestCase(typeof(ShaderInputRegionNode))]
+    [TestCase(typeof(ShaderRepeatNode))]
+    public void APictureOwnerReportsPreflightAndLeavesAReportedPassErrorOnItsSource(Type ownerType)
+    {
+        var (graph, output) = NewGraph();
+        var pass = graph.Add(new ShaderFullscreenPassNode());
+        var image = graph.Add(new ShaderFixedImageNode());
+        image.Kind.Property!.SetValue(ImageKind.Image3D);
+        graph.Connect(pass.In("source"), image.Output);
+        var owner = graph.Add((GraphNode)Activator.CreateInstance(ownerType)!);
+        graph.Connect(Port<IInputPort>(owner, "Image"), pass.Out("color"));
+        graph.Connect(output.InputPort, owner.Items.OfType<IOutputPort>().Single());
+        NodeMonitor<string?> error = Port<NodeMonitor<string?>>(owner, "Error");
+        using var snapshot = new GraphSnapshot();
+
+        Evaluate(graph, snapshot);
+        Assert.That(error.Value, Does.Contain("binding 0"));
+
+        pass.Code.Value = "broken";
+        Assert.That(Evaluate(graph, snapshot).Description, Is.Null);
+        Assert.That(pass.Error.Value, Is.Not.Null.And.Not.Empty);
+        Assert.That(error.Value, Is.Null);
+    }
+
+    // A plain group shows nothing of its own, so the node inside that made the picture says why it failed.
+    [Test]
+    public void AMistakeInAPictureFromAGroupIsShownOnTheNodeInsideThatMadeIt()
+    {
+        var (graph, output) = NewGraph();
+        ((IModifiableHierarchical)new TestHierarchicalRoot()).AddChild(graph);
+        var group = graph.Add(new GroupNode());
+        GraphGroup body = group.Group.Value;
+        GroupOutput boundary = body.Add(new GroupOutput());
+        var pass = body.Add(new ShaderFullscreenPassNode());
+        var image = body.Add(new ShaderFixedImageNode());
+        image.Kind.Property!.SetValue(ImageKind.Image3D);
+        body.Connect(pass.In("source"), image.Output);
+        Assert.That(boundary.AddNodePort(pass.Out("color"), out _), Is.True);
+        graph.Connect(output.InputPort, group.Items.OfType<IOutputPort>().Single());
+        using var snapshot = new GraphSnapshot();
+
+        Evaluate(graph, snapshot);
+
+        Assert.That(pass.Error.Value, Does.Contain("binding 0"));
+    }
+
+    // Nodes that only hand a picture on, such as a switch or a group's own boundary, are followed back to the pass that
+    // made it.
+    [TestCase("Switch")]
+    [TestCase("GroupPassThrough")]
+    [TestCase("SwitchInGroup")]
+    [TestCase("PictureInGroup")]
+    [TestCase("PictureInLoop")]
+    public void AMistakeInAPictureHandedOnIsShownOnThePassThatMadeIt(string route)
+    {
+        var (graph, output) = NewGraph();
+        ((IModifiableHierarchical)new TestHierarchicalRoot()).AddChild(graph);
+        GraphGroup? body = null;
+        GroupNode? group = null;
+        if (route != "Switch")
+        {
+            group = graph.Add(route == "PictureInLoop" ? new ShaderRepeatNode() : new GroupNode());
+            body = group.Group.Value;
+        }
+
+        GraphModel passGraph = route == "SwitchInGroup" ? body! : graph;
+        var pass = passGraph.Add(new ShaderFullscreenPassNode());
+        var image = passGraph.Add(new ShaderFixedImageNode());
+        image.Kind.Property!.SetValue(ImageKind.Image3D);
+        passGraph.Connect(pass.In("source"), image.Output);
+        IOutputPort made = pass.Out("color");
+
+        if (route != "GroupPassThrough")
+        {
+            var choose = passGraph.Add(new SwitchNode());
+            passGraph.Connect(choose.True, made);
+            choose.Switch.Property!.SetValue(true);
+            made = choose.Output;
+        }
+
+        if (route == "PictureInLoop")
+        {
+            // The picture is made inside, for the node that moves the image before the next pass reads it.
+            var moved = body!.Add(new TransformNode());
+            var reader = body.Add(new ShaderFullscreenPassNode());
+            body.Connect(moved.NamedInput("Input"), (IOutputPort)body.Input.Value!.Items.Single());
+            body.Connect(reader.In("source"), moved.Items.OfType<IOutputPort>().Single());
+            body.Connect((IInputPort)body.Output.Value!.Items.Single(), reader.Out("color"));
+            graph.Connect(group!.Items.OfType<IInputPort>().First(), made);
+            made = group.Items.OfType<IOutputPort>().Single();
+        }
+        else if (group != null)
+        {
+            GroupOutput boundary = body!.Add(new GroupOutput());
+            if (route is "GroupPassThrough" or "PictureInGroup")
+            {
+                // The group takes the image through its own input; the switch is there to give that port a type.
+                var inner = body.Add(new GroupInput());
+                var choose = body.Add(new SwitchNode());
+                Assert.That(inner.AddNodePort(choose.True, out _), Is.True);
+                IOutputPort handedOn = inner.Items.OfType<IOutputPort>().Single();
+                if (route == "PictureInGroup")
+                {
+                    choose.Switch.Property!.SetValue(true);
+                    var moved = body.Add(new TransformNode());
+                    body.Connect(moved.NamedInput("Input"), choose.Output);
+                    handedOn = moved.Items.OfType<IOutputPort>().Single();
+                }
+
+                Assert.That(boundary.AddNodePort(handedOn, out _), Is.True);
+                graph.Connect(group.Items.OfType<IInputPort>().Single(), made);
+            }
+            else
+            {
+                Assert.That(boundary.AddNodePort(made, out _), Is.True);
+            }
+
+            made = group.Items.OfType<IOutputPort>().Single();
+        }
+
+        graph.Connect(output.InputPort, made);
+        using var snapshot = new GraphSnapshot();
+
+        Evaluate(graph, snapshot);
+
+        Assert.That(pass.Error.Value, Does.Contain("binding 0"));
+    }
+
+    // A node that no longer makes a picture no longer shows why the picture failed (#4161), on a pass and on a node that
+    // shows nothing but what its pictures say, while one that still makes it says so again as it is recorded anew.
+    [TestCase(false)]
+    [TestCase(true)]
+    public void AMistakeInAPictureGoesWhenTheNodeNoLongerMakesIt(bool settings)
+    {
+        var (graph, output) = NewGraph();
+        var pass = graph.Add(new ShaderFullscreenPassNode());
+        var image = graph.Add(new ShaderFixedImageNode());
+        image.Kind.Property!.SetValue(ImageKind.Image3D);
+        graph.Connect(pass.In("source"), image.Output);
+        GraphNode shown = pass;
+        IOutputPort made = pass.Out("color");
+        if (settings)
+        {
+            shown = graph.Add(new ShaderSamplerNode());
+            graph.Connect(Port<IInputPort>(shown, "Image"), made);
+            made = Port<IOutputPort>(shown, "Output");
+        }
+
+        Connection wire = graph.Connect(output.InputPort, made);
+        NodeMonitor<string?> error = settings ? Port<NodeMonitor<string?>>(shown, "Error") : pass.Error;
+        using var snapshot = new GraphSnapshot();
+        Evaluate(graph, snapshot);
+        Assert.That(error.Value, Does.Contain("binding 0"));
+
+        graph.Add(new ShaderFullscreenPassNode());
+        Rebuild(graph, snapshot);
+        Assert.That(error.Value, Does.Contain("binding 0"), "The picture is still made, and fails the same way.");
+
+        graph.Disconnect(wire);
+        Rebuild(graph, snapshot);
+        Assert.That(error.Value, Is.Null);
+    }
+
+    // Two pictures can be made from one node, and the one that spoke last is shown. A picture that goes takes back only
+    // what it said itself, so an older picture that goes after a newer one has spoken leaves the newer one's mistake.
+    [Test]
+    public void APictureThatGoesTakesBackOnlyWhatItSaid()
+    {
+        var monitor = new NodeMonitor<string?>();
+        var reports = new ShaderErrorReports(monitor);
+        object older = new(), newer = new();
+
+        reports.ReportPicture(older, "The older picture failed.");
+        reports.ReportPicture(newer, "The newer picture failed.");
+        reports.WithdrawPicture(older);
+        Assert.That(monitor.Value, Is.EqualTo("The newer picture failed."));
+
+        reports.WithdrawPicture(newer);
+        Assert.That(monitor.Value, Is.Null);
+    }
+
+    // A node that forgets its error monitor fails only once a picture made from it does.
+    [Test]
+    public void EveryNodeThatMakesAPictureHasAnErrorMonitor()
+    {
+        Type[] types = [.. typeof(ShaderImageProducerNode).Assembly.GetTypes().Where(type => !type.IsAbstract
+            && (type.IsAssignableTo(typeof(ShaderImageProducerNode)) || type.IsAssignableTo(typeof(ShaderLoopNode))))];
+
+        Assert.That(types, Is.SupersetOf(new[] { typeof(ShaderImageNode), typeof(ShaderRepeatNode) }));
+        Assert.Multiple(() =>
+        {
+            foreach (Type type in types)
+            {
+                object node = Activator.CreateInstance(type)!;
+                object? error = node is ShaderImageProducerNode image ? image.Error : ((ShaderLoopNode)node).Error;
+                Assert.That(error, Is.Not.Null, type.Name);
+            }
+        });
+    }
+
+    private static void Rebuild(GraphModel graph, GraphSnapshot snapshot)
+    {
+        snapshot.MarkDirty();
+        snapshot.Build(graph, CompositionContext.Default);
+        snapshot.Evaluate(CompositionContext.Default);
+    }
+
+    private static T Port<T>(GraphNode node, string name) where T : INodeMember
+        => node.Items.OfType<T>().Single(item => item.Name.Value == name);
+
+    [Test]
+    public void TheSameGraphAgainKeepsTheRecordedDescription()
+    {
+        var (graph, output) = NewGraph();
+        var pass = graph.Add(new ShaderFullscreenPassNode());
+        pass.Code.Value = """
+            #version 450
+            layout(location = 0) in vec2 uv;
+            layout(location = 0) out vec4 color;
+            layout(set = 0, binding = 0) uniform sampler2D source;
+            layout(set = 0, binding = 1) uniform Parameters { float amount; } parameters;
+            void main() { color = texture(source, uv) * parameters.amount; }
+            """;
+        graph.Connect(output.InputPort, pass.Out("color"));
+        using var snapshot = new GraphSnapshot();
+
+        ShaderGraphRenderNode picture = Evaluate(graph, snapshot);
+        ShaderGraphDescription? first = picture.Description;
+        Assert.That(first, Is.Not.Null);
+        Assert.That(Evaluate(graph, snapshot), Is.SameAs(picture), "A picture stays the same render node.");
+        Assert.That(picture.Description, Is.SameAs(first), "Recording anew each frame must not look like a change.");
+
+        pass.Set("parameters.amount", 0.5f);
+        Evaluate(graph, snapshot);
+        Assert.That(picture.Description, Is.Not.SameAs(first));
+    }
+
+    [Test]
+    public void AnOutputReadByTwoPicturesIsOnePictureAndBothWiresShowTheConversion()
+    {
+        var (graph, output) = NewGraph();
+        var pass = graph.Add(new ShaderFullscreenPassNode());
+        var transform = graph.Add(new TransformNode());
+        Connection direct = graph.Connect(output.InputPort, pass.Out("color"));
+        Connection listed = graph.Connect((IInputPort)transform.NamedInput("Input"), pass.Out("color"));
+        using var snapshot = new GraphSnapshot();
+
+        ShaderGraphRenderNode picture = Evaluate(graph, snapshot);
+
+        Assert.That(direct.Status.Value, Is.EqualTo(ConnectionStatus.Convert));
+        Assert.That(listed.Status.Value, Is.EqualTo(ConnectionStatus.Convert));
+        var transformed = (ContainerRenderNode)snapshot.GetItemValue(snapshot.FindSlotIndex(transform),
+            transform.Items.IndexOf(transform.Items.OfType<IOutputPort>().Single()))!.GetBoxed()!;
+        Assert.That(((ReferencesChildRenderNode)transformed.Children.Single()).Child, Is.SameAs(picture));
+    }
+
+    [Test]
+    public void AFailureTurnsTheWireRedAndAFixTurnsItBack()
+    {
+        var (graph, output) = NewGraph();
+        var pass = graph.Add(new ShaderFullscreenPassNode());
+        Connection wire = graph.Connect(output.InputPort, pass.Out("color"));
+        using var snapshot = new GraphSnapshot();
+
+        pass.Code.Value = "broken";
+        Evaluate(graph, snapshot);
+        Assert.That(wire.Status.Value, Is.EqualTo(ConnectionStatus.Error));
+
+        pass.Code.Value = ShaderFullscreenPassNode.DefaultCode;
+        Evaluate(graph, snapshot);
+        Assert.That(wire.Status.Value, Is.EqualTo(ConnectionStatus.Convert));
+    }
+
+    [Test]
+    public void APictureOnAnImageInputIsRecordedAsWhatItsPassReads()
+    {
+        var (graph, output) = NewGraph();
+        var input = graph.Add(new FilterEffectInputNode());
+        var pass = graph.Add(new ShaderFullscreenPassNode());
+        Connection wire = graph.Connect(pass.In("source"), input.Output);
+        graph.Connect(output.InputPort, pass.Out("color"));
+        using var snapshot = new GraphSnapshot();
+
+        ShaderGraphRenderNode picture = Evaluate(graph, snapshot);
+
+        Assert.That(wire.Status.Value, Is.EqualTo(ConnectionStatus.Convert));
+        Assert.That(picture.Description!.ExternalImageCount, Is.Zero, "The only picture is the source.");
+        Assert.That(picture.Children, Has.Count.EqualTo(1));
+    }
+
+    [Test]
+    public void AnEffectsInputIsTheSourceWhicheverPictureItsCodeReadsFirst()
+    {
+        var (graph, output) = NewGraph();
+        var input = graph.Add(new FilterEffectInputNode());
+        var pass = graph.Add(new ShaderFullscreenPassNode
+        {
+            Code =
+            {
+                Value = """
+                    #version 450
+                    layout(location = 0) in vec2 uv;
+                    layout(location = 0) out vec4 color;
+                    layout(set = 0, binding = 0) uniform sampler2D first;
+                    layout(set = 0, binding = 1) uniform sampler2D second;
+                    void main() { color = texture(first, uv) + texture(second, uv); }
+                    """
+            }
+        });
+        graph.Connect(pass.In("first"), graph.Add(new TransformNode()).Items.OfType<IOutputPort>().Single());
+        graph.Connect(pass.In("second"), input.Output);
+        graph.Connect(output.InputPort, pass.Out("color"));
+        using var snapshot = new GraphSnapshot();
+
+        ShaderGraphRenderNode picture = Evaluate(graph, snapshot);
+
+        Assert.That(picture.Description!.ExternalImageCount, Is.EqualTo(1));
+        Assert.That(((ReferencesChildRenderNode)((ContainerRenderNode)picture.Children[0]).Children[0]).Child,
+            Is.TypeOf<FilterEffectInputRenderNode>());
+    }
+}
