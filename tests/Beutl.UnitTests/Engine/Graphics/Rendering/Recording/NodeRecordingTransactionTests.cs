@@ -484,3 +484,490 @@ public sealed class NodeRecordingTransactionTests
             direct.RemoveChild(direct);
             direct.Dispose();
         }
+
+        var first = new ContainerRenderNode();
+        var second = new ContainerRenderNode();
+        first.AddChild(second);
+        second.AddChild(first);
+        try
+        {
+            using var indirectOwner = new RenderRequestOwner();
+            using var indirectRequest = CreateRequest(indirectOwner);
+            var indirectRecorder = new RenderRequestRecorder(indirectRequest);
+
+            InvalidOperationException? indirectFailure = Assert.Throws<InvalidOperationException>(
+                () => indirectRecorder.Record(first));
+
+            Assert.That(indirectFailure!.Message, Does.Contain("->"));
+            Assert.That(indirectFailure.Message.Split(nameof(ContainerRenderNode)).Length - 1,
+                Is.GreaterThanOrEqualTo(3));
+        }
+        finally
+        {
+            second.RemoveChild(first);
+            first.RemoveChild(second);
+            first.Dispose();
+            second.Dispose();
+        }
+    }
+
+    [Test]
+    public void Recorder_RejectsDirectAndIndirectRecordNodeCyclesWithAPath()
+    {
+        using var directOwner = new RenderRequestOwner();
+        using var directRequest = CreateRequest(directOwner);
+        using var direct = new MemoryNode<int>(0);
+        var directRecorder = new RenderRequestRecorder(directRequest);
+        var directTransaction = new NodeRecordingTransaction(directRecorder, new object(), []);
+
+        InvalidOperationException? directFailure;
+        using (directOwner.RecordingFamily.Enter(direct))
+        {
+            directFailure = Assert.Throws<InvalidOperationException>(
+                () => directTransaction.RecordNode(direct, [], subtree: false));
+        }
+
+        using var indirectOwner = new RenderRequestOwner();
+        using var indirectRequest = CreateRequest(indirectOwner);
+        using var first = new MemoryNode<int>(1);
+        using var second = new MemoryNode<int>(2);
+        var indirectRecorder = new RenderRequestRecorder(indirectRequest);
+        var indirectTransaction = new NodeRecordingTransaction(indirectRecorder, new object(), []);
+
+        InvalidOperationException? indirectFailure;
+        using (indirectOwner.RecordingFamily.Enter(first))
+        using (indirectOwner.RecordingFamily.Enter(second))
+        {
+            indirectFailure = Assert.Throws<InvalidOperationException>(
+                () => indirectTransaction.RecordNode(first, [], subtree: false));
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(directFailure!.Message, Does.Contain(nameof(MemoryNode<int>)));
+            Assert.That(directFailure.Message, Does.Contain("->"));
+            Assert.That(indirectFailure!.Message, Does.Contain(nameof(MemoryNode<int>)));
+            Assert.That(indirectFailure.Message, Does.Contain("->"));
+        });
+    }
+
+    [Test]
+    public void Recorder_RejectsASeparateTargetCycleUsingTheRequestFamilyGuard()
+    {
+        using var owner = new RenderRequestOwner();
+        RenderRequestOptions options = CreateOptions(owner);
+        using var request = new RenderRequest(options);
+        using var node = new MemoryNode<int>(0);
+        using var binding = new NestedRenderTargetBinding();
+        var recorder = new RenderRequestRecorder(request);
+
+        InvalidOperationException? failure;
+        using (owner.RecordingFamily.Enter(node))
+        {
+            failure = Assert.Throws<InvalidOperationException>(
+                () => recorder.RecordNestedRequest(node, options.CreateNestedAtScale(binding, 1)));
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(failure!.Message, Does.Contain(nameof(MemoryNode<int>)));
+            Assert.That(failure.Message, Does.Contain("->"));
+        });
+    }
+
+    [Test]
+    public void ExplicitNodePrepareFailure_CanBeCaughtAndRetried()
+    {
+        using var child = new FailFirstPrepareNode();
+        using var parent = new RetryPreparedNode(child);
+        using var owner = new RenderRequestOwner();
+        using var request = CreateRequest(owner);
+
+        RecordedRenderGraph graph = new RenderRequestRecorder(request).Record(parent);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(parent.CaughtFailures, Is.EqualTo(1));
+            Assert.That(child.PrepareCalls, Is.EqualTo(2));
+            Assert.That(child.ProcessCalls, Is.EqualTo(1));
+            Assert.That(graph.Fragments, Has.Length.EqualTo(1));
+            Assert.That(graph.PublicationRoots, Has.Length.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public void Recorder_AllowsSequentialReuseAfterTheActiveScopeEnds()
+    {
+        var root = new ContainerRenderNode();
+        var repeated = new MemoryNode<int>(0);
+        root.AddChild(repeated);
+        root.AddChild(repeated);
+        using var owner = new RenderRequestOwner();
+        using var request = CreateRequest(owner);
+        var recorder = new RenderRequestRecorder(request);
+
+        Assert.That(() => recorder.Record(root), Throws.Nothing);
+
+        root.RemoveChild(repeated);
+        root.RemoveChild(repeated);
+        root.Dispose();
+        repeated.Dispose();
+    }
+
+    // The recording invariants are the diagnostic plugin authors get for a mistake that would otherwise
+    // render nothing, so they run in every configuration and are asserted here without a DEBUG guard.
+    [Test]
+    public void Commit_RejectsAFanOutRestrictedFragmentPublishedTwice()
+    {
+        using var owner = new RenderRequestOwner();
+        using var request = CreateRequest(owner);
+        var host = new RecordingHost(request);
+        var transaction = new NodeRecordingTransaction(host, new object(), []);
+        RenderFragmentHandle command = CreateTargetCommand(transaction, new Rect(0, 0, 10, 10), []);
+
+        transaction.Publish(command);
+        transaction.Publish(command);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                () => transaction.Commit(),
+                Throws.InvalidOperationException.With.Message.EqualTo(
+                    "A target-effect render fragment cannot be consumed or published more than once."));
+            Assert.That(host.Commits, Is.Empty);
+        });
+    }
+
+    [Test]
+    public void Commit_RejectsAFanOutRestrictedFragmentConsumedByTwoPublishedFragments()
+    {
+        using var owner = new RenderRequestOwner();
+        using var request = CreateRequest(owner);
+        var host = new RecordingHost(request);
+        var transaction = new NodeRecordingTransaction(host, new object(), []);
+        var bounds = new Rect(0, 0, 10, 10);
+        RenderFragmentHandle shared = CreateTargetCommand(transaction, bounds, []);
+        RenderFragmentReference sharedReference = transaction.GetReference(shared);
+
+        transaction.Publish(CreateLayer(transaction, bounds, [sharedReference]));
+        transaction.Publish(CreateLayer(transaction, bounds, [sharedReference]));
+
+        Assert.That(
+            () => transaction.Commit(),
+            Throws.InvalidOperationException.With.Message.EqualTo(
+                "A target-effect render fragment cannot be consumed or published more than once."));
+    }
+
+    // The orphan sweep is skipped when no entry shares this transaction's origin, so absorbing one has to
+    // arm it. A stuck-off flag would drop the diagnostic silently, which is the one outcome that must not
+    // happen.
+    [Test]
+    public void Commit_ReportsAnOrphanedTargetEffectAbsorbedFromAChildSharingItsOrigin()
+    {
+        using var owner = new RenderRequestOwner();
+        using var request = CreateRequest(owner);
+        var host = new RecordingHost(request);
+        var origin = new SharedRecordingOrigin();
+        var bounds = new Rect(0, 0, 10, 10);
+        var parent = new NodeRecordingTransaction(host, origin, []);
+        var child = new NodeRecordingTransaction(host, origin, [], parent);
+        RenderFragmentHandle orphan = CreateTargetCommand(child, bounds, []);
+
+        child.Publish(orphan);
+        child.Commit();
+        transactionPublishesSomethingElse(parent, bounds);
+
+        Assert.That(
+            () => parent.Commit(),
+            Throws.InvalidOperationException.With.Message
+                .StartsWith("A recorded target-effect fragment was neither published nor consumed.")
+                .And.Message.Contains($"Fragment kind: {RenderFragmentKind.TargetCommand}")
+                .And.Message.Contains($"recorded by: {typeof(SharedRecordingOrigin).FullName}"));
+
+        static void transactionPublishesSomethingElse(NodeRecordingTransaction transaction, Rect bounds)
+            => transaction.Publish(CreateSource(transaction, bounds));
+    }
+
+    // A sealed transaction hands its ownership set back for reuse. A set that came back still holding its
+    // last tenant's fragments would let the next transaction accept a foreign handle.
+    [Test]
+    public void Commit_ReleasesTheOwnershipSetWithoutLeakingItsFragmentsIntoTheNextTransaction()
+    {
+        using var owner = new RenderRequestOwner();
+        using var request = CreateRequest(owner);
+        var host = new RecordingHost(request);
+        var bounds = new Rect(0, 0, 10, 10);
+
+        var sealedTransaction = new NodeRecordingTransaction(host, new object(), []);
+        RenderFragmentHandle staleHandle = CreateSource(sealedTransaction, bounds);
+        RenderFragmentReference stale = sealedTransaction.GetReference(staleHandle);
+        sealedTransaction.Publish(staleHandle);
+        sealedTransaction.Commit();
+
+        var reusing = new NodeRecordingTransaction(host, new object(), []);
+        RenderFragmentReference own = reusing.GetReference(CreateSource(reusing, bounds));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                () => reusing.VerifyOwns(stale),
+                Throws.InvalidOperationException.With.Message.EqualTo(
+                    "The render fragment belongs to a different recording transaction."),
+                "A recycled ownership set must not vouch for its previous tenant's fragments.");
+            Assert.That(() => reusing.VerifyOwns(own), Throws.Nothing);
+            Assert.That(
+                () => sealedTransaction.VerifyOwns(stale),
+                Throws.InvalidOperationException.With.Message.EqualTo(
+                    "The render-node recording context and its fragment handles are no longer active."),
+                "A sealed transaction answers ownership questions with its seal, not with a released set.");
+        });
+    }
+
+    // The fragment and publication lists go back for reuse at the seal too. A list that came back still holding
+    // its last tenant's entries would put them into the next transaction's commit.
+    [Test]
+    public void Commit_ReturnsItsListsEmptySoTheNextCommitHoldsOnlyItsOwnFragments()
+    {
+        using var owner = new RenderRequestOwner();
+        using var request = CreateRequest(owner);
+        var host = new RecordingHost(request);
+        var bounds = new Rect(0, 0, 10, 10);
+
+        var first = new NodeRecordingTransaction(host, new object(), []);
+        first.Publish(CreateSource(first, bounds));
+        first.Publish(CreateSource(first, bounds));
+        first.Commit();
+
+        var next = new NodeRecordingTransaction(host, new object(), []);
+        RenderFragmentHandle own = CreateSource(next, bounds);
+        RenderFragmentReference ownReference = next.GetReference(own);
+        next.Publish(own);
+        next.Commit();
+
+        NodeRecordingCommit commit = host.Commits[^1];
+        Assert.Multiple(() =>
+        {
+            Assert.That(commit.Fragments.Select(entry => entry.Reference), Is.EqualTo(new[] { ownReference }));
+            Assert.That(commit.Publications, Is.EqualTo(new[] { ownReference }));
+        });
+    }
+
+    // A rollback hands the lists back as well, so a node that failed part-way leaves nothing for the next one.
+    [Test]
+    public void Rollback_ReturnsItsListsEmptySoTheNextCommitHoldsOnlyItsOwnFragments()
+    {
+        var bounds = new Rect(0, 0, 10, 10);
+        using (var failedOwner = new RenderRequestOwner())
+        using (var failedRequest = CreateRequest(failedOwner))
+        {
+            var failed = new NodeRecordingTransaction(new RecordingHost(failedRequest), new object(), []);
+            failed.Publish(CreateSource(failed, bounds));
+            _ = CreateSource(failed, bounds);
+            Assert.That(
+                () => failed.Rollback(new InvalidOperationException("The node failed.")),
+                Throws.InvalidOperationException);
+        }
+
+        using var owner = new RenderRequestOwner();
+        using var request = CreateRequest(owner);
+        var host = new RecordingHost(request);
+        var next = new NodeRecordingTransaction(host, new object(), []);
+        RenderFragmentHandle own = CreateSource(next, bounds);
+        RenderFragmentReference ownReference = next.GetReference(own);
+        next.Publish(own);
+        next.Commit();
+
+        NodeRecordingCommit commit = host.Commits.Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(commit.Fragments.Select(entry => entry.Reference), Is.EqualTo(new[] { ownReference }));
+            Assert.That(commit.Publications, Is.EqualTo(new[] { ownReference }));
+        });
+    }
+
+    private static RenderFragmentHandle CreateTargetCommand(
+        NodeRecordingTransaction transaction,
+        Rect bounds,
+        RenderFragmentReference[] inputs)
+    {
+        return transaction.CreateFragment(
+            RenderFragmentKind.TargetCommand,
+            bounds,
+            EffectiveScale.Unbounded,
+            RenderValueCardinality.None,
+            contributesValuesToTarget: false,
+            canBeUsedAsValueInput: false,
+            hasTargetEffects: true,
+            hasOpaqueExternalWork: false,
+            inputs: [.. inputs],
+            payload: null,
+            hitTest: RenderFragmentHitTest.Bounds);
+    }
+
+    private static RenderFragmentHandle CreateLayer(
+        NodeRecordingTransaction transaction,
+        Rect bounds,
+        RenderFragmentReference[] inputs)
+    {
+        return transaction.CreateFragment(
+            RenderFragmentKind.Layer,
+            bounds,
+            EffectiveScale.Unbounded,
+            RenderValueCardinality.Single,
+            contributesValuesToTarget: true,
+            canBeUsedAsValueInput: true,
+            hasTargetEffects: true,
+            hasOpaqueExternalWork: false,
+            inputs: [.. inputs],
+            payload: null,
+            hitTest: RenderFragmentHitTest.Bounds);
+    }
+
+    private sealed class SharedRecordingOrigin;
+
+    private static RenderRequest CreateRequest(RenderRequestOwner owner)
+    {
+        return new RenderRequest(CreateOptions(owner));
+    }
+
+    private static RenderRequestOptions CreateOptions(RenderRequestOwner owner)
+    {
+        return new RenderRequestOptions(
+            RenderIntent.Preview,
+            RenderRequestPurpose.Auxiliary,
+            owner: owner);
+    }
+
+    private static RenderFragmentHandle CreateSource(NodeRecordingTransaction transaction, Rect bounds)
+    {
+        return transaction.CreateFragment(
+            RenderFragmentKind.OpaqueSource,
+            bounds,
+            EffectiveScale.Unbounded,
+            RenderValueCardinality.Single,
+            contributesValuesToTarget: true,
+            canBeUsedAsValueInput: true,
+            hasTargetEffects: false,
+            hasOpaqueExternalWork: false,
+            inputs: [],
+            payload: null,
+            hitTest: RenderFragmentHitTest.Bounds);
+    }
+
+    private sealed class RecordingHost(RenderRequest request) : IRenderRequestRecordingHost
+    {
+        public RenderRequest Request { get; } = request;
+
+        public bool IsRenderCacheEnabled { get; init; } = true;
+
+        public Action<RenderNodeContext>? ChildAction { get; init; }
+
+        public IReadOnlyList<RenderFragmentHandle> LastChildInputs { get; private set; } = [];
+
+        public List<NodeRecordingCommit> Commits { get; } = [];
+
+        public IReadOnlyList<RenderFragmentReference> RecordNode(
+            NodeRecordingTransaction parent,
+            RenderNode node,
+            IReadOnlyList<RenderFragmentReference> inputs,
+            bool subtree)
+        {
+            var child = new NodeRecordingTransaction(this, node, inputs, parent);
+            LastChildInputs = child.InputHandles;
+            ChildAction?.Invoke(new RenderNodeContext(child));
+            return child.Commit();
+        }
+
+        public IReadOnlyList<RenderFragmentReference> RecordSharedSubtree(
+            NodeRecordingTransaction parent, object identity, RenderNode root)
+            => RecordNode(parent, root, [], subtree: true);
+
+        public RecordedNestedRenderRequest RecordNestedRequest(
+            RenderNode root,
+            RenderRequestOptions options)
+        {
+            var nestedRequest = new RenderRequest(options, Request);
+            RecordedRenderGraph graph = new RecordedRenderGraphBuilder(nestedRequest.Id).Build();
+            return new RecordedNestedRenderRequest(nestedRequest, graph);
+        }
+
+        public void Commit(in NodeRecordingCommit commit)
+        {
+            Commits.Add(commit);
+            foreach (RenderResource resource in commit.Resources)
+            {
+                Request.Options.Owner.ResourceRegistry.Commit(resource);
+            }
+
+        }
+    }
+
+    private sealed class FailFirstPrepareNode : RenderNode
+    {
+        public int PrepareCalls { get; private set; }
+
+        public int ProcessCalls { get; private set; }
+
+        public override void PrepareForRequest(RenderNodePreparation preparation)
+        {
+            PrepareCalls++;
+            if (PrepareCalls == 1)
+                throw new InvalidOperationException("prepare failed");
+        }
+
+        public override void Process(RenderNodeContext context)
+        {
+            ProcessCalls++;
+            context.Publish(context.OpaqueSource(OpaqueRenderDescription.CreateEngineSource(
+                state: new Rect(0, 0, 10, 10),
+                execute: static (session, state) =>
+                {
+                    using OpaqueRenderOutput output = session.CreateOutput(state);
+                    output.Canvas.Use(static canvas => canvas.Clear());
+                    session.Publish(output);
+                },
+                directReplay: static (session, _) => session.Canvas.Clear(),
+                bounds: OpaqueRenderBoundsContract.Source(new Rect(0, 0, 10, 10)),
+                hitTest: RenderHitTestContract.OutputBounds,
+                scale: RenderScaleContract.Vector,
+                deviceGridSensitivity: RenderDeviceGridSensitivity.Insensitive)));
+        }
+    }
+
+    private sealed class RetryPreparedNode(RenderNode child) : RenderNode
+    {
+        public int CaughtFailures { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            context.DisableRenderCache();
+            try
+            {
+                _ = context.RecordNode(child, []);
+            }
+            catch (InvalidOperationException ex) when (ex.Message == "prepare failed")
+            {
+                CaughtFailures++;
+            }
+
+            context.PublishRange(context.RecordNode(child, []));
+        }
+    }
+
+    private sealed class TrackedDisposable(
+        string name,
+        List<string>? disposalOrder = null,
+        Exception? disposeFailure = null) : IDisposable
+    {
+        public int DisposeCount { get; private set; }
+
+        public void Dispose()
+        {
+            DisposeCount++;
+            disposalOrder?.Add(name);
+            if (disposeFailure is not null)
+                throw disposeFailure;
+        }
+    }
+
+}

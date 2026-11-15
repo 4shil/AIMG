@@ -384,3 +384,389 @@ public sealed class TargetScopeLoweringTests
             Intent = RenderIntent.Preview,
             TargetDomain = s_rootDomain,
             CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, new CpuRenderTargetFactory());
+
+        using RenderNodeRasterization raster = renderer.Rasterize();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(raster.Bounds, Is.EqualTo(s_rootDomain));
+            Assert.That(AlphaAt(raster.Bitmap!, 0, 30), Is.GreaterThan(0.99f));
+            Assert.That(AlphaAt(raster.Bitmap!, 99, 30), Is.GreaterThan(0.99f));
+        });
+    }
+
+    [Test]
+    public void EmptyTargetLayer_RemainsOrderOnlyWithoutAChainOrPixelSteps()
+    {
+        using var root = new ContainerRenderNode();
+        var empty = new EmptyTargetLayerNode();
+        empty.AddChild(new SourceNode(new Rect(0, 0, 20, 20), "empty-source"));
+        empty.AddChild(new ClearRenderNode(Colors.Transparent));
+        root.AddChild(empty);
+        root.AddChild(new SourceNode(new Rect(30, 0, 10, 10), "after-empty"));
+
+        using CompiledRenderRequest compiled = Compile(root, s_rootDomain);
+        TargetScopePlan scope = FindOwnedScope(compiled, RenderFragmentKind.TargetLayerScope);
+        IReadOnlyDictionary<RenderFragmentId, RenderFragmentReference> references = References(compiled.Graph);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(scope.ResolvedDomain, Is.EqualTo(Rect.Empty));
+            Assert.That(compiled.TargetDependencies.Steps.Count(step => step.ScopeId == scope.Id), Is.Zero);
+            Assert.That(compiled.TargetDependencies.Steps.Length, Is.EqualTo(1));
+            Assert.That(
+                references[compiled.TargetDependencies.Steps.Single().FragmentId].Kind,
+                Is.EqualTo(RenderFragmentKind.OpaqueSource));
+            Assert.That(compiled.Measurement.OutputBounds, Is.EqualTo(new Rect(30, 0, 10, 10)));
+            Assert.That(compiled.Measurement.QueryBounds, Is.EqualTo(new Rect(30, 0, 10, 10)));
+        });
+    }
+
+    [Test]
+    public void EmptyTargetLayer_SuppressesChildExecutionAndCompletesTheIslandSchedule()
+    {
+        using var root = new ContainerRenderNode();
+        var empty = new EmptyTargetLayerNode();
+        var suppressed = new SourceNode(new Rect(0, 0, 20, 20), "suppressed");
+        var visible = new SourceNode(new Rect(30, 0, 10, 10), "visible", execute: true);
+        empty.AddChild(suppressed);
+        root.AddChild(empty);
+        root.AddChild(visible);
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = s_rootDomain,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, new CpuRenderTargetFactory());
+
+        using RenderNodeRasterization raster = renderer.Rasterize();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(suppressed.ExecuteCount, Is.Zero);
+            Assert.That(visible.ExecuteCount, Is.EqualTo(1));
+            Assert.That(raster.Bounds, Is.EqualTo(new Rect(30, 0, 10, 10)));
+            Assert.That(AlphaAt(raster.Bitmap!, 5, 5), Is.GreaterThan(0.99f));
+        });
+    }
+
+    [Test]
+    public void FullWithoutAnOwningDomain_FailsDuringLowering_NotDuringRecording()
+    {
+        using var fullCommand = new FullCommandNode();
+        using var owner = new RenderRequestOwner();
+        var request = new RenderRequest(Options(targetDomain: null, owner: owner));
+        RecordedRenderGraph graph = new RenderRequestRecorder(request).Record(fullCommand);
+
+        InvalidOperationException? error = Assert.Throws<RenderTargetDomainRequiredException>(
+            () => new RenderRequestCompiler().Compile(request, graph));
+
+        Assert.That(error!.Message, Does.Contain("finite").And.Contain("target domain").IgnoreCase);
+    }
+
+    [Test]
+    public void FullTargetCaptureBoundsOutsideFiniteLayer_LowerToTransparentInsteadOfFailing()
+    {
+        var layerDomain = new Rect(10, 20, 30, 20);
+        var captureBounds = new Rect(5, 20, 10, 10);
+        using var root = new OutOfDomainCaptureLayerNode(layerDomain, captureBounds);
+
+        Assert.That(
+            () =>
+            {
+                using CompiledRenderRequest _ = Compile(root, targetDomain: null);
+            },
+            Throws.Nothing);
+    }
+
+    [Test]
+    public void RequestedRegionDoesNotSupplyMissingTargetDomain_ButFiniteLayerDoes()
+    {
+        using var command = new FullCommandNode();
+        Assert.That(
+            () => Compile(command, targetDomain: null, requestedRegion: new Rect(2, 3, 4, 5)),
+            Throws.TypeOf<RenderTargetDomainRequiredException>());
+
+        using var root = new ContainerRenderNode();
+        var finite = new LayerRenderNode(new Rect(10, 20, 30, 40));
+        var nestedFull = new EmptyTargetLayerNode(TargetRegion.Full);
+        nestedFull.AddChild(new ClearRenderNode(Colors.Transparent));
+        finite.AddChild(nestedFull);
+        root.AddChild(finite);
+
+        using CompiledRenderRequest compiled = Compile(root, targetDomain: null);
+        TargetScopePlan isolated = FindOwnedScope(compiled, RenderFragmentKind.TargetLayerScope);
+        Assert.That(isolated.ResolvedDomain, Is.EqualTo(new Rect(10, 20, 30, 40)));
+    }
+
+    [Test]
+    public void FullClear_UsesOutputDomainButKeepsQueryAndHitTestingEmpty()
+    {
+        var domain = new Rect(10, 20, 40, 30);
+        using var root = new FullCommandNode(Colors.White);
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = domain,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, new CpuRenderTargetFactory());
+
+        RenderNodeMeasurement measurement = renderer.Measure();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(measurement.OutputBounds, Is.EqualTo(domain));
+            Assert.That(measurement.QueryBounds, Is.EqualTo(Rect.Empty));
+            Assert.That(renderer.HitTest(new Point(20, 25)), Is.False);
+        });
+
+        using RenderNodeRasterization raster = renderer.Rasterize();
+        Assert.That(AlphaAt(raster.Bitmap!, 20, 15), Is.GreaterThan(0.99f));
+    }
+
+    [Test]
+    public void ReadbackCommandWrites_AreIncludedInOutputPlanning()
+    {
+        using var root = new WritingReadbackCommandNode();
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = s_rootDomain,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, new CpuRenderTargetFactory());
+
+        using RenderNodeRasterization raster = renderer.Rasterize();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(root.ExecutionCount, Is.EqualTo(1));
+            Assert.That(raster.Bounds, Is.EqualTo(s_rootDomain));
+            Assert.That(raster.Bitmap, Is.Not.Null);
+            Assert.That(AlphaAt(raster.Bitmap!, 50, 30), Is.GreaterThan(0.99f));
+        });
+    }
+
+    [Test]
+    public void Rasterize_ReportsTheDeviceCoverOfAShiftedSelection_AndEmptySelectionDoesNotAllocate()
+    {
+        var factory = new CpuRenderTargetFactory();
+        var shifted = new Rect(10.25f, 20.25f, 3.5f, 2.5f);
+        using var root = new SourceNode(shifted, "shifted-raster", execute: true);
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            OutputScale = 2,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, factory);
+
+        using (RenderNodeRasterization raster = renderer.Rasterize())
+        {
+            Assert.Multiple(() =>
+            {
+                Assert.That(raster.Bounds, Is.EqualTo(PixelRect.FromRect(shifted, 2).ToRect(2)));
+                Assert.That(raster.Bounds.Contains(shifted), Is.True);
+                Assert.That(raster.Bitmap, Is.Not.Null);
+                Assert.That(raster.OutputScale, Is.EqualTo(2));
+            });
+        }
+
+        int allocationsAfterShifted = factory.AllocationCount;
+        var emptySelection = new Rect(70, 80, 0, 5);
+        using var emptyRenderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            RequestedRegion = emptySelection,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, factory);
+        using RenderNodeRasterization empty = emptyRenderer.Rasterize();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(empty.Bounds, Is.EqualTo(emptySelection));
+            Assert.That(empty.IsEmpty, Is.True);
+            Assert.That(empty.Bitmap, Is.Null);
+            Assert.That(factory.AllocationCount, Is.EqualTo(allocationsAfterShifted));
+        });
+    }
+
+    private static CompiledRenderRequest Compile(
+        RenderNode root,
+        Rect? targetDomain,
+        Rect? requestedRegion = null)
+    {
+        var request = new RenderRequest(Options(targetDomain, requestedRegion));
+        RecordedRenderGraph graph = new RenderRequestRecorder(request).Record(root);
+        return new RenderRequestCompiler().Compile(request, graph);
+    }
+
+    private static RenderRequestOptions Options(
+        Rect? targetDomain,
+        Rect? requestedRegion = null,
+        RenderRequestOwner? owner = null)
+        => new(
+            RenderIntent.Preview,
+            RenderRequestPurpose.Auxiliary,
+            targetDomain,
+            requestedRegion,
+            cachePolicy: RenderCacheOptions.Disabled,
+            owner: owner);
+
+    private static TargetScopePlan FindOwnedScope(
+        CompiledRenderRequest compiled,
+        RenderFragmentKind kind)
+    {
+        IReadOnlyDictionary<RenderFragmentId, RenderFragmentReference> references = References(compiled.Graph);
+        return compiled.TargetDependencies.Scopes.Single(scope =>
+            scope.OwnerFragmentId is { } owner && references[owner].Kind == kind);
+    }
+
+    private sealed class FullCommandNode(Color? color = null) : RenderNode
+    {
+        private readonly Color _color = color ?? Colors.Transparent;
+
+        public override void Process(RenderNodeContext context)
+        {
+            Color color = _color;
+            context.Publish(context.TargetCommand(
+                [],
+                TargetCommandDescription.CreateRequestLocal(
+                    session => session.Canvas.Use(canvas => canvas.Clear(color)),
+                    TargetRegion.Full,
+                    Rect.Empty,
+                    RenderHitTestContract.None)));
+        }
+    }
+
+    private sealed class ReadbackCommandNode(Rect region) : RenderNode
+    {
+        public override void Process(RenderNodeContext context)
+        {
+            context.Publish(context.TargetCommand(
+                [],
+                TargetCommandDescription.CreateRequestLocal(
+                    session => session.UseSnapshot(static _ => { }),
+                    TargetRegion.Region(region),
+                    Rect.Empty,
+                    RenderHitTestContract.None,
+                    TargetAccess.Readback)));
+        }
+    }
+
+    private sealed class WritingReadbackCommandNode : RenderNode
+    {
+        public int ExecutionCount { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            context.Publish(context.TargetCommand(
+                [],
+                TargetCommandDescription.CreateRequestLocal(
+                    session =>
+                    {
+                        ExecutionCount++;
+                        session.UseSnapshot(static _ => { });
+                        session.Canvas.Use(static canvas => canvas.Clear(Colors.White));
+                    },
+                    TargetRegion.Full,
+                    Rect.Empty,
+                    RenderHitTestContract.None,
+                    TargetAccess.Readback)));
+        }
+    }
+
+    private sealed class OrderOnlyCommandNode : RenderNode
+    {
+        public override void Process(RenderNodeContext context)
+        {
+            context.Publish(context.TargetCommand(
+                [],
+                TargetCommandDescription.CreateRequestLocal(
+                    static _ => { },
+                    TargetRegion.Empty,
+                    Rect.Empty,
+                    RenderHitTestContract.None)));
+        }
+    }
+
+    private sealed class EmptyTargetLayerNode(TargetRegion? region = null) : ContainerRenderNode
+    {
+        private readonly TargetRegion _region = region ?? TargetRegion.Empty;
+
+        public override void Process(RenderNodeContext context)
+            => context.Publish(context.TargetLayerScope(context.Inputs, _region));
+    }
+
+    private sealed class LayerFanOutNode : RenderNode
+    {
+        private readonly Rect _layerDomain;
+        private readonly Rect _secondTargetDomain;
+        private readonly SourceNode _source;
+
+        public LayerFanOutNode(Rect layerDomain, Rect secondTargetDomain)
+        {
+            _layerDomain = layerDomain;
+            _secondTargetDomain = secondTargetDomain;
+            _source = new SourceNode(layerDomain, "layer-fan-out", execute: true);
+        }
+
+        public int SourceExecutionCount => _source.ExecuteCount;
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle source = context.RecordNode(_source, []).Single();
+            RenderFragmentHandle layer = context.Layer([source], _layerDomain);
+            context.Publish(layer);
+            context.Publish(context.TargetLayerScope(
+                [layer],
+                TargetRegion.Region(_secondTargetDomain)));
+        }
+
+        protected override void OnDispose(bool disposing)
+        {
+            _source.Dispose();
+            base.OnDispose(disposing);
+        }
+    }
+
+    private sealed class OutOfDomainCaptureLayerNode(Rect layerDomain, Rect captureBounds) : RenderNode
+    {
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle capture = context.TargetCapture(TargetCaptureDescription.Create(
+                TargetRegion.Full,
+                captureBounds,
+                RenderHitTestContract.OutputBounds,
+                TargetCaptureScaleContract.MaterializeAtWorkingScale));
+            RenderFragmentHandle contributing = context.ContributeValues(capture);
+            context.Publish(context.Layer([contributing], layerDomain));
+        }
+    }
+
+    private sealed class SourceNode(Rect bounds, string key, bool execute = false) : RenderNode
+    {
+        public int ExecuteCount { get; private set; }
+
+        public override string ToString() => $"{nameof(SourceNode)}({key})";
+
+        public override void Process(RenderNodeContext context)
+        {
+            OpaqueRenderDescription description = OpaqueRenderDescription.CreateRequestLocal(
+                session =>
+                {
+                    ExecuteCount++;
+                    if (!execute)
+                        throw new AssertionException("Metadata and lowering must not execute source callbacks.");
+
+                    using OpaqueRenderOutput output = session.CreateOutput(session.OutputBounds);
+                    output.Canvas.Use(static canvas => canvas.Clear(Colors.White));
+                    session.Publish(output);
+                },
+                OpaqueRenderBoundsContract.Source(bounds),
+                RenderHitTestContract.OutputBounds,
+                RenderValueCardinality.Single,
+                RenderScaleContract.MaterializeAtWorkingScale);
+            context.Publish(context.OpaqueSource(description));
+        }
+    }
+}

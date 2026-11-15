@@ -335,3 +335,340 @@ public sealed class SymbolicOwningDomainTests
     public void BuiltInBackdrop_InsideFiniteLayer_ResolvesLayerDomainWithoutRootDomain()
     {
         var domain = new Rect(12, 8, 40, 30);
+        using var root = new LayerRenderNode(domain);
+        root.AddChild(new SnapshotBackdropRenderNode());
+
+        using CompiledRenderRequest compiled = Compile(root, targetDomain: null);
+        RenderFragmentReference capture = References(compiled.Graph).Values
+            .Single(static reference => reference.Kind == RenderFragmentKind.BuiltInBackdropCapture);
+        TargetDependencyStep captureStep = compiled.TargetDependencies.Steps
+            .Single(static step => step.Kind == TargetDependencyKind.Capture);
+        TargetScopePlan captureScope = compiled.TargetDependencies.Scopes
+            .Single(scope => scope.Id == captureStep.ScopeId);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(capture.BoundsRequirement, Is.EqualTo(RenderFragmentBoundsRequirement.OwningTargetDomain));
+            Assert.That(capture.Bounds, Is.EqualTo(domain));
+            Assert.That(capture.EffectiveScale, Is.EqualTo(EffectiveScale.Unbounded));
+            Assert.That(captureScope.ResolvedDomain, Is.EqualTo(domain));
+        });
+    }
+
+    [Test]
+    public void BuiltInBackdrop_UnderTranslation_UsesCaptureProducerLocalCoordinates()
+    {
+        using TransformRenderNode root = WrapInTranslation(new SnapshotBackdropRenderNode(), 10);
+
+        using CompiledRenderRequest compiled = Compile(root, s_rootDomain);
+        RenderFragmentReference capture = References(compiled.Graph).Values
+            .Single(static reference => reference.Kind == RenderFragmentKind.BuiltInBackdropCapture);
+        TargetDependencyStep captureStep = compiled.TargetDependencies.Steps
+            .Single(static step => step.Kind == TargetDependencyKind.Capture);
+        TargetScopePlan captureScope = compiled.TargetDependencies.Scopes
+            .Single(scope => scope.Id == captureStep.ScopeId);
+        var localDomain = new Rect(-10, 0, 100, 60);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(captureScope.ResolvedDomain, Is.EqualTo(localDomain));
+            Assert.That(capture.Bounds, Is.EqualTo(localDomain));
+            Assert.That(compiled.Regions.Metadata[capture.Id!.Value].Bounds, Is.EqualTo(localDomain));
+        });
+    }
+
+    [Test]
+    public void BuiltInBackdrop_UnderTranslation_CapturesResolvedExtentAtRuntime()
+    {
+        var probe = new BuiltInCaptureProbeNode();
+        using var root = new ContainerRenderNode();
+        root.AddChild(new RectangleRenderNode(s_rootDomain, Brushes.Resource.White, null));
+        root.AddChild(WrapInTranslation(probe, 10));
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = s_rootDomain,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, new CpuRenderTargetFactory());
+        using var target = new CpuRenderTarget(100, 60);
+        using var canvas = new ImmediateCanvas(target, RenderIntent.Preview);
+
+        renderer.Render(canvas);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(probe.CaptureCount, Is.EqualTo(1));
+            Assert.That(probe.CapturedDeviceSize, Is.EqualTo(new PixelSize(100, 60)));
+            Assert.That(probe.CapturedDensity, Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public void BuiltInBackdrop_InsideFiniteLayer_CapturesLayerExtentAtRuntime()
+    {
+        var domain = new Rect(12, 8, 40, 30);
+        var probe = new BuiltInCaptureProbeNode();
+        using var root = new LayerRenderNode(domain);
+        root.AddChild(new RectangleRenderNode(domain, Brushes.Resource.White, null));
+        root.AddChild(probe);
+        using var renderer = new RenderNodeRenderer(root, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = s_rootDomain,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, new CpuRenderTargetFactory());
+        using var target = new CpuRenderTarget(100, 60);
+        using var canvas = new ImmediateCanvas(target, RenderIntent.Preview);
+
+        renderer.Render(canvas);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(probe.CaptureCount, Is.EqualTo(1));
+            Assert.That(probe.CapturedDeviceSize, Is.EqualTo(new PixelSize(40, 30)));
+            Assert.That(probe.CapturedDensity, Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public void BuiltInBackdrop_ExternalTargetDensityMatchesPlannedDemandAndCapturedBitmap()
+    {
+        var domain = new Rect(0, 0, 8_192, 1);
+        const float density = 2;
+        var probe = new BuiltInCaptureProbeNode();
+        using (CompiledRenderRequest compiled = Compile(probe, domain, outputScale: density))
+        {
+            RenderFragmentReference capture = References(compiled.Graph).Values
+                .Single(static reference =>
+                    reference.Kind == RenderFragmentKind.BuiltInBackdropCapture);
+            Assert.That(
+                compiled.MaterializationDemands[capture],
+                Is.EqualTo(EffectiveScale.At(density)));
+        }
+
+        using var renderer = new RenderNodeRenderer(probe, new RenderNodeRenderRequest
+        {
+            Intent = RenderIntent.Preview,
+            TargetDomain = domain,
+            OutputScale = density,
+            MaxWorkingScale = 4,
+            CacheOptions = Beutl.Graphics.Rendering.Cache.RenderCacheOptions.Disabled,
+        }, new CpuRenderTargetFactory());
+        PixelSize deviceSize = PixelRect.FromRect(domain, density).Size;
+        using var target = new CpuRenderTarget(deviceSize.Width, deviceSize.Height);
+        using var canvas = new ImmediateCanvas(
+            target,
+            RenderIntent.Preview,
+            density,
+            maxWorkingScale: 4,
+            domain.Size);
+
+        renderer.Render(canvas);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(deviceSize.Width, Is.EqualTo(BufferDimensionBudget.EngineCeiling.MaxDimension));
+            Assert.That(probe.CaptureCount, Is.EqualTo(1));
+            Assert.That(probe.CapturedDeviceSize, Is.EqualTo(deviceSize));
+            Assert.That(probe.CapturedDensity, Is.EqualTo(density));
+        });
+    }
+
+    private static FilterEffectRenderNode CreateFilter(
+        SymbolicDomainFilterEffect effect,
+        Rect inputBounds)
+    {
+        var node = new FilterEffectRenderNode(effect.ToResource(CompositionContext.Default));
+        node.AddChild(new EllipseRenderNode(inputBounds, Brushes.Resource.White, null));
+        return node;
+    }
+
+    private static FilterEffectRenderNode CreateFilter(
+        FiniteEffectItemEffect outerEffect,
+        SymbolicDomainFilterEffect innerEffect,
+        Rect inputBounds)
+    {
+        var outer = new FilterEffectRenderNode(outerEffect.ToResource(CompositionContext.Default));
+        outer.AddChild(CreateFilter(innerEffect, inputBounds));
+        return outer;
+    }
+
+    private static TransformRenderNode WrapInTranslation(RenderNode child, float x)
+    {
+        var result = new TransformRenderNode(
+            Matrix.CreateTranslation(x, 0),
+            TransformOperator.Prepend);
+        result.AddChild(child);
+        return result;
+    }
+
+    private static CompiledRenderRequest Compile(
+        RenderNode root,
+        Rect? targetDomain,
+        float outputScale = 1)
+    {
+        var request = new RenderRequest(new RenderRequestOptions(
+            RenderIntent.Preview,
+            RenderRequestPurpose.Auxiliary,
+            targetDomain,
+            outputScale: outputScale,
+            cachePolicy: RenderCacheOptions.Disabled));
+        RecordedRenderGraph graph = new RenderRequestRecorder(request).Record(root);
+        return new RenderRequestCompiler().Compile(request, graph);
+    }
+
+    private sealed class BuiltInCaptureProbeNode : RenderNode, IBuiltInBackdropCaptureSink
+    {
+        public int CaptureCount { get; private set; }
+
+        public PixelSize CapturedDeviceSize { get; private set; }
+
+        public float CapturedDensity { get; private set; }
+
+        public override void Process(RenderNodeContext context)
+        {
+            context.DisableRenderCache();
+            context.Publish(context.BuiltInBackdropCapture(this));
+        }
+
+        bool IBuiltInBackdropCaptureSink.TryCommitBackdropCapture(Bitmap bitmap, float density)
+        {
+            CaptureCount++;
+            CapturedDeviceSize = new PixelSize(bitmap.Width, bitmap.Height);
+            CapturedDensity = density;
+            bitmap.Dispose();
+            return true;
+        }
+    }
+
+    private sealed class BuiltInDerivedFanOutNode(
+        Rect producerDomain,
+        Rect secondConsumerDomain)
+        : RenderNode, IBuiltInBackdropCaptureSink
+    {
+        private const string IdentityShader = "half4 apply(half4 color) { return color; }";
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle capture = context.BuiltInBackdropCapture(this);
+            RenderFragmentHandle shader = context.Shader(
+                capture,
+                ShaderDescription.CurrentPixel(IdentityShader));
+            RenderFragmentHandle geometry = context.Geometry(
+                shader,
+                GeometryDescription.CreateRequestLocal(
+                    static _ => { },
+                    RenderBoundsContract.Identity,
+                    RenderHitTestContract.AnyInput));
+            RenderFragmentHandle contributing = context.ContributeValues(geometry);
+            context.Publish(context.Layer([contributing], producerDomain));
+            context.Publish(context.Layer([contributing], secondConsumerDomain));
+        }
+
+        bool IBuiltInBackdropCaptureSink.TryCommitBackdropCapture(Bitmap bitmap, float density)
+        {
+            bitmap.Dispose();
+            return true;
+        }
+    }
+
+    private sealed class UnknownEffectItemDerivedFanOutNode : RenderNode
+    {
+        private const string IdentityShader = "half4 apply(half4 color) { return color; }";
+        private readonly FilterEffectRenderNode _filter;
+        private readonly Rect _firstDomain;
+        private readonly Rect _secondDomain;
+
+        public UnknownEffectItemDerivedFanOutNode(
+            SymbolicDomainFilterEffect effect,
+            Rect firstDomain,
+            Rect secondDomain)
+        {
+            _filter = CreateFilter(effect, new Rect(5, 6, 20, 12));
+            _firstDomain = firstDomain;
+            _secondDomain = secondDomain;
+        }
+
+        public override void Process(RenderNodeContext context)
+        {
+            RenderFragmentHandle effectItem = context.RecordSubtree(_filter).Single();
+            RenderFragmentHandle derived = context.Shader(
+                effectItem,
+                ShaderDescription.CurrentPixel(IdentityShader));
+            context.Publish(context.Layer([derived], _firstDomain));
+            context.Publish(context.Layer([derived], _secondDomain));
+        }
+
+        protected override void OnDispose(bool disposing)
+        {
+            _filter.Dispose();
+            base.OnDispose(disposing);
+        }
+    }
+}
+
+[SuppressResourceClassGeneration]
+internal sealed partial class SymbolicDomainFilterEffect : FilterEffect
+{
+    private const string IdentityShader = "half4 apply(half4 color) { return color; }";
+
+    public int CallbackCount { get; private set; }
+
+    public bool AppendTypedSuffix { get; init; }
+
+    private void ApplyEffect(FilterEffectContext context)
+    {
+        context.CustomEffect(Unit.Default, (_, _) => CallbackCount++);
+        if (!AppendTypedSuffix)
+            return;
+
+        context.Shader(ShaderDescription.CurrentPixel(IdentityShader));
+        context.Geometry(GeometryDescription.CreateRequestLocal(
+            static _ => { },
+            RenderBoundsContract.Identity,
+            RenderHitTestContract.AnyInput));
+    }
+
+    public override Resource ToResource(CompositionContext context)
+    {
+        var resource = new Resource();
+        bool versionBumped = true;
+        resource.Reconcile(this, context, ref versionBumped);
+        return resource;
+    }
+
+    public new sealed class Resource : FilterEffect.Resource
+    {
+        protected override void ApplyTo(FilterEffectContext context)
+            => ((SymbolicDomainFilterEffect)RequireOriginal()).ApplyEffect(context);
+    }
+}
+
+[SuppressResourceClassGeneration]
+internal sealed partial class FiniteEffectItemEffect : FilterEffect
+{
+    public Rect ObservedInputBounds { get; private set; }
+
+    private void ApplyEffect(FilterEffectContext context)
+    {
+        ObservedInputBounds = context.Bounds;
+        context.CustomEffect(
+            Unit.Default,
+            static (_, _) => { },
+            static (_, bounds) => bounds.Inflate(new Thickness(2)));
+    }
+
+    public override Resource ToResource(CompositionContext context)
+    {
+        var resource = new Resource();
+        bool versionBumped = true;
+        resource.Reconcile(this, context, ref versionBumped);
+        return resource;
+    }
+
+    public new sealed class Resource : FilterEffect.Resource
+    {
+        protected override void ApplyTo(FilterEffectContext context)
+            => ((FiniteEffectItemEffect)RequireOriginal()).ApplyEffect(context);
+    }
+}

@@ -453,3 +453,458 @@ public class ExtrusionBevelRoofTests
             AssertClosedWithEveryProfile(solid, everyEdgeTwice: true);
         }
     }
+
+    // Far from the origin, where a float holds fewer digits, the front of the offset of "む" turns over on itself just
+    // before the full size and leaves a ring that runs as a hole inside no outer ring. It encloses nothing: taken for
+    // a flat face it left a level triangle in the bevel, and the creases that lead to it sloped the band around it
+    // wrongly.
+    [TestCase(2.76f)]
+    [TestCase(2.88f)]
+    public void WhereTheFrontTurnsOverOnItself_ItMakesNoFlatFaceAndNoCreases(float size)
+    {
+        using SKPath path = ExtrusionMeshBuilderTests.TextPath("む", FontWeight.Regular);
+        // Where a text block puts the letter on a canvas of 1920 x 1080.
+        path.Transform(SKMatrix.CreateTranslation(924, 571.392f));
+        Solid solid = Build(path, size);
+        float[]? heights = solid.Bevel.BandHeights;
+        Assert.That(heights, Is.Not.Null, "The strokes are narrower than twice the size.");
+
+        ExtrusionOutline band = solid.Bevel.Band;
+        double level = band.Triangles.Chunk(3)
+            .Where(corners => corners.All(corner => heights![corner] == 0))
+            .Sum(corners => AreaOf(band.Points[corners[0]], band.Points[corners[1]], band.Points[corners[2]]));
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(level, Is.LessThan(1e-3), "The area of the level triangles");
+            Assert.That(ShareOffTheSlopeOfABevel(solid.Bevel), Is.LessThan(1e-3), "The share of the bevel off a bevel's slope");
+        }
+    }
+
+    // A triangle of the band along a crease of "む" has its third corner on the edge across and no area. Cut into steps
+    // for the rounded profile, it gave pieces with two corners at one point, whose edges belonged to more than two
+    // triangles. Every edge of the solid belongs to two with either profile.
+    [Test]
+    public void ATriangleWithoutArea_CutIntoSteps_LeavesEveryEdgeInTwoTriangles()
+    {
+        using SKPath path = ExtrusionMeshBuilderTests.TextPath("む", FontWeight.Regular);
+        Solid solid = Build(path, 2.88f);
+
+        using (Assert.EnterMultipleScope())
+        {
+            foreach (ExtrusionBevelProfile profile in Enum.GetValues<ExtrusionBevelProfile>())
+            {
+                ExtrusionMeshPart faces = ExtrusionMeshBuilder.BuildFaces(solid.Outline, solid.Bevel, Depth, profile: profile);
+                ExtrusionMeshBuilderTests.MeasureClosedSolid(faces, solid.Walls, everyEdgeTwice: true);
+            }
+        }
+    }
+
+    // Far from the origin, the front of the offset of "道" bold reaches the full size at a point on a level edge of
+    // the flat face, and the flat face's ring leaves out a point in line with its neighbours. The creases that end
+    // there found no point to end at, and the band beside them sloped wrongly.
+    [Test]
+    public void WhereCreasesEndOnALevelEdgeOfTheFlatFace_TheBandBesideThemSlopesAsABevelDoes()
+    {
+        using SKPath path = ExtrusionMeshBuilderTests.TextPath("道", FontWeight.Bold);
+        // Where a text block puts the letter on a canvas of 1920 x 1080.
+        path.Transform(SKMatrix.CreateTranslation(924, 571.392f));
+        Solid solid = Build(path, 2);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(ShareOffTheSlopeOfABevel(solid.Bevel), Is.LessThan(1e-4), "The share of the bevel off a bevel's slope");
+            AssertClosedWithEveryProfile(solid, everyEdgeTwice: true);
+        }
+    }
+
+    // A point of the flat face exactly in line with its neighbours moves off the line, so the outline keeps it: on a
+    // level edge far from the origin, on an upright one, and on a slanted one beside zero, where the least step of a
+    // float is lost against the neighbours.
+    [TestCase(948.53516f, 520.18304f, 959.96906f, 520.18304f, 973.9838f, 520.18304f)]
+    [TestCase(0f, -10f, 0f, 0f, 0f, 10f)]
+    [TestCase(-10f, -10f, 0f, 0f, 10f, 10f)]
+    public void APointOfTheFlatFaceInLineWithItsNeighbours_MovesOffTheLine(float ax, float ay, float bx, float by, float cx, float cy)
+    {
+        Vector2[] ring = [new(ax, ay), new(bx, by), new(cx, cy), new(cx + 5, cy + 20)];
+
+        ExtrusionBevel.KeepPointsInLine(ring);
+
+        double cross = ((double)(ring[1].Y - ring[0].Y) * (ring[2].X - ring[1].X)) - ((double)(ring[1].X - ring[0].X) * (ring[2].Y - ring[1].Y));
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(cross, Is.Not.Zero, "The point lies off the line");
+            Assert.That(Vector2.Distance(ring[1], new Vector2(bx, by)), Is.LessThan(1e-3f), "by little.");
+        }
+    }
+
+    private static IEnumerable<TestCaseData> TouchingCases()
+    {
+        foreach (string name in new[] { "HoleTouchingOuterAtVertex", "HoleTouchingEverySide", "HolesTouchingAtCorner" })
+            yield return new TestCaseData(Get(name)).SetArgDisplayNames(name);
+    }
+
+    // Where a hole touches the outline or another hole, the area comes to one point from two sides, and the ridges of
+    // both start there. Each side must get its own.
+    [TestCaseSource(nameof(TouchingCases))]
+    public void WhereRingsTouch_TheBevelsOnBothSidesOfThePointMeetInRidges(Shape shape)
+    {
+        // Beyond half the width of any part, so the bevels meet everywhere.
+        const float size = 20;
+        using SKPath path = shape.Create();
+        Solid solid = Build(path, size);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(ShareOffTheSlopeOfABevel(path, size), Is.LessThan(1e-6));
+            AssertClosedWithEveryProfile(solid, everyEdgeTwice: false);
+        }
+    }
+
+    // A triangle of the band is a plane, so a corner whose normal is off the triangle's own lights the triangle
+    // unevenly, as a dark or bright wedge under a light from the side. Where the outline bends, a corner may be off
+    // by less than the turn below which the walls' normals are smoothed, as on the bevel of a curve.
+    // The end of a crease lies a little to the other side of the line that halves a corner.
+    [TestCase("田", FontWeight.Bold, 10f)]
+    [TestCase("は", FontWeight.Bold, 3f)]
+    // The bevel of an edge further along reaches a corner, and slopes as neither of the corner's edges does.
+    [TestCase("掌", FontWeight.Regular, 2f)]
+    [TestCase("林", FontWeight.Regular, 3f)]
+    [TestCase("煮", FontWeight.Regular, 3f)]
+    public void OnALetter_EveryCornerOfABevelsTriangleIsLitAsTheTriangleSlopes(string letter, FontWeight weight, float size)
+    {
+        using SKPath path = ExtrusionMeshBuilderTests.TextPath(letter, weight);
+        ExtrusionBevel bevel = Build(path, size).Bevel;
+        ExtrusionBandCorners corners = bevel.BandCorners;
+        double limit = Math.Cos(31 * Math.PI / 180);
+
+        int sloped = 0;
+        var off = new List<string>();
+        foreach ((int triangle, double x, double y) in TrianglesThatSlopeAsABevel(bevel))
+        {
+            sloped++;
+            for (int k = triangle; k < triangle + 3; k++)
+            {
+                ExtrusionBandCorners.Vertex vertex = corners.Vertices[corners.Corners[k]];
+                double cosine = (vertex.NormalX * x) + (vertex.NormalY * y);
+                if (cosine < limit)
+                    off.Add($"{bevel.Band.Points[vertex.Point]}: {Math.Acos(Math.Clamp(cosine, -1, 1)) * 180 / Math.PI:F0} degrees");
+            }
+        }
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(sloped, Is.Positive, "Triangles that slope as a bevel does");
+            Assert.That(off, Is.Empty, "Corners more than 31 degrees off the slope of their triangle");
+        }
+    }
+
+    // At a sharp corner of a ring, a triangle that slopes as the bevel of one of the corner's two edges is a part of
+    // that bevel wherever it lies, and takes the edge's normal there as the rest of the bevel does. Where the ridges
+    // of several strokes meet, the end of a crease lies a little to the other side of the line that halves the
+    // corner, and a bevel can reach past the corner along another edge that runs as one of the two.
+    [TestCase("は", FontWeight.Bold, 3f)]
+    [TestCase("別", FontWeight.Bold, 5f)]
+    public void AtASharpCorner_ATriangleThatSlopesAsAnEdgesBevelTakesTheEdgesNormal(string letter, FontWeight weight, float size)
+    {
+        using SKPath path = ExtrusionMeshBuilderTests.TextPath(letter, weight);
+        ExtrusionBevel bevel = Build(path, size).Bevel;
+        ExtrusionOutline band = bevel.Band;
+        ExtrusionBandCorners corners = bevel.BandCorners;
+
+        // The normals of the edges that end and start at each point of the rings.
+        var edges = new ((double X, double Y) Incoming, (double X, double Y) Outgoing)[corners.RingPoints];
+        for (int r = 0; r < band.Rings.Length; r++)
+        {
+            ExtrusionRing ring = band.Rings[r];
+            bool inner = bevel.BandRingsAreInner[r];
+            for (int i = 0; i < ring.Count; i++)
+            {
+                Vector2 previous = band.Points[ring.Start + ((i + ring.Count - 1) % ring.Count)];
+                Vector2 point = band.Points[ring.Start + i];
+                Vector2 next = band.Points[ring.Start + ((i + 1) % ring.Count)];
+                edges[ring.Start + i] = (NormalOfEdge(previous, point, inner), NormalOfEdge(point, next, inner));
+            }
+        }
+
+        double sameSlope = Math.Cos(1 * Math.PI / 180);
+        int sloped = 0;
+        var wrong = new List<string>();
+        foreach ((int triangle, double x, double y) in TrianglesThatSlopeAsABevel(bevel))
+        {
+            for (int k = triangle; k < triangle + 3; k++)
+            {
+                int point = band.Triangles[k];
+                if (point >= corners.RingPoints)
+                    continue;
+
+                ((double X, double Y) incoming, (double X, double Y) outgoing) = edges[point];
+                if ((incoming.X * outgoing.X) + (incoming.Y * outgoing.Y) > ExtrusionVector.SmoothTurnCosine)
+                    continue;
+
+                (double X, double Y)? edge = (incoming.X * x) + (incoming.Y * y) > sameSlope ? incoming
+                    : (outgoing.X * x) + (outgoing.Y * y) > sameSlope ? outgoing
+                    : null;
+                if (edge is not { } expected)
+                    continue;
+
+                sloped++;
+                ExtrusionBandCorners.Vertex vertex = corners.Vertices[corners.Corners[k]];
+                if (Math.Abs(vertex.NormalX - expected.X) > 1e-9 || Math.Abs(vertex.NormalY - expected.Y) > 1e-9)
+                    wrong.Add($"{band.Points[point]}: ({vertex.NormalX:F4}, {vertex.NormalY:F4}) for ({expected.X:F4}, {expected.Y:F4})");
+            }
+        }
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(sloped, Is.Positive, "Corners of triangles that slope as an edge's bevel");
+            Assert.That(wrong, Is.Empty, "Corners that did not take the normal of the edge their triangle slopes as");
+        }
+    }
+
+    // The heights of the band's points. Without a roof, they lie on the outline at height 0 and on the inner outline
+    // at the size.
+    private static float[] HeightsOf(ExtrusionBevel bevel)
+    {
+        if (bevel.BandHeights is { } roof)
+            return roof;
+
+        ExtrusionOutline band = bevel.Band;
+        var heights = new float[band.Points.Length];
+        for (int r = 0; r < band.Rings.Length; r++)
+        {
+            if (bevel.BandRingsAreInner[r])
+                Array.Fill(heights, bevel.Size, band.Rings[r].Start, band.Rings[r].Count);
+        }
+
+        return heights;
+    }
+
+    // The band's triangles that slope as a bevel does, within a tenth, with the normal on the canvas they descend
+    // along.
+    private static IEnumerable<(int Triangle, double X, double Y)> TrianglesThatSlopeAsABevel(ExtrusionBevel bevel)
+    {
+        ExtrusionOutline band = bevel.Band;
+        float[] heights = HeightsOf(bevel);
+        for (int t = 0; t < band.Triangles.Length; t += 3)
+        {
+            int a = band.Triangles[t], b = band.Triangles[t + 1], c = band.Triangles[t + 2];
+            if (ExtrusionBandRoof.Rise(band.Points[a], band.Points[b], band.Points[c], heights[a], heights[b], heights[c]) is not { } rise)
+                continue;
+
+            double steepness = Math.Sqrt((rise.X * rise.X) + (rise.Y * rise.Y));
+            if (Math.Abs(steepness - 1) <= 0.1)
+                yield return (t, -rise.X / steepness, -rise.Y / steepness);
+        }
+    }
+
+    // The normal on the canvas of the bevel along an edge of a band's ring, away from the outline's area, which lies
+    // on the left of the outline's rings and on the right of the inner outline's.
+    private static (double X, double Y) NormalOfEdge(Vector2 from, Vector2 to, bool inner)
+    {
+        double dx = (double)to.X - from.X;
+        double dy = (double)to.Y - from.Y;
+        double length = Math.Sqrt((dx * dx) + (dy * dy));
+        return inner ? (dy / length, -dx / length) : (-dy / length, dx / length);
+    }
+
+    private static void AssertClosedWithEveryProfile(Solid solid, bool everyEdgeTwice)
+    {
+        foreach (ExtrusionBevelProfile profile in Enum.GetValues<ExtrusionBevelProfile>())
+        {
+            ExtrusionMeshPart faces = ExtrusionMeshBuilder.BuildFaces(solid.Outline, solid.Bevel, Depth, profile: profile);
+            ExtrusionMeshBuilderTests.MeasureClosedSolid(faces, solid.Walls, everyEdgeTwice);
+            ExtrusionMeshBuilderTests.AssertWindsInward(faces);
+        }
+    }
+
+    // The share of the band's area that does not rise by one for each unit of distance, within a twentieth.
+    private static double ShareOffTheSlopeOfABevel(SKPath path, float size)
+    {
+        ExtrusionOutline outline = ExtrusionOutline.Create(path)!;
+        ExtrusionBevel bevel = ExtrusionBevel.Create(outline, size)!;
+        Assert.That(bevel.BandHeights, Is.Not.Null, "The strokes are narrower than twice the size.");
+        return ShareOffTheSlopeOfABevel(bevel);
+    }
+
+    private static double ShareOffTheSlopeOfABevel(ExtrusionBevel bevel)
+    {
+        ExtrusionOutline band = bevel.Band;
+        float[] heights = HeightsOf(bevel);
+        float size = bevel.Size;
+        double area = 0, offSlope = 0;
+        for (int t = 0; t < band.Triangles.Length; t += 3)
+        {
+            int a = band.Triangles[t], b = band.Triangles[t + 1], c = band.Triangles[t + 2];
+            Vector2 pa = band.Points[a], pb = band.Points[b], pc = band.Points[c];
+            double triangle = AreaOf(pa, pb, pc);
+            (double X, double Y)? rise = ExtrusionBandRoof.Rise(pa, pb, pc, heights[a], heights[b], heights[c]);
+            double steepness = rise is { } r ? Math.Sqrt((r.X * r.X) + (r.Y * r.Y)) : 0;
+            area += triangle;
+            // A triangle level at the full size is a part of the flat face the band reaches into.
+            bool flat = Math.Min(heights[a], Math.Min(heights[b], heights[c])) >= size;
+            if (!flat && Math.Abs(steepness - 1) > 0.05)
+                offSlope += triangle;
+        }
+
+        return offSlope / area;
+    }
+
+    private static double AreaOf(Vector2 a, Vector2 b, Vector2 c)
+    {
+        return Math.Abs((((double)b.X - a.X) * ((double)c.Y - a.Y)) - (((double)b.Y - a.Y) * ((double)c.X - a.X))) / 2;
+    }
+
+    // A size beyond any number that matters still gives a solid: its bevels rise by nothing that shows, so the faces
+    // are level at the outline's depth, and every normal is a number.
+    [TestCase(1e30f)]
+    [TestCase(float.MaxValue)]
+    public void ASizeFarBeyondTheShape_LeavesTheFacesLevel_WithNormalsThatAreNumbers(float size)
+    {
+        using SKPath path = Get("SquareWithHole").Create();
+        Solid solid = Build(path, size);
+
+        using (Assert.EnterMultipleScope())
+        {
+            ExtrusionMeshBuilderTests.MeasureClosedSolid(solid.Faces, solid.Walls, everyEdgeTwice: true);
+            ExtrusionMeshBuilderTests.AssertWindsInward(solid.Faces);
+            foreach (Vertex3D vertex in solid.Faces.Vertices)
+            {
+                bool front = vertex.Normal.Z < 0;
+                Assert.That(vertex.Position.Z, Is.EqualTo(front ? ExtrusionMeshBuilder.FrontZ + Depth : ExtrusionMeshBuilder.BackZ - Depth).Within(1e-6f));
+                Assert.That(Vector3.Distance(vertex.Normal, new Vector3(0, 0, front ? -1 : 1)), Is.LessThan(1e-6f), $"The normal at {vertex.Position}");
+                Assert.That(float.IsFinite(vertex.Tangent.X) && float.IsFinite(vertex.Tangent.Y) && float.IsFinite(vertex.Tangent.Z), $"The tangent at {vertex.Position}");
+            }
+        }
+    }
+
+    // A ring 3 thick bevelled by 5: the ridge runs around its middle, half its thickness high. The circles are
+    // polygons within a tenth of a unit of them, so the heights are off by that much at most.
+    [Test]
+    public void ARingThinnerThanTwiceTheSize_HasARidgeAroundItsMiddle()
+    {
+        const float size = 5;
+        using SKPath path = Ring(50, 60, 10, 7);
+        Solid solid = Build(path, size);
+        using ModelMesh.Resource mesh = CreateMesh(solid.Faces);
+
+        using (Assert.EnterMultipleScope())
+        {
+            for (int i = 0; i < 90; i++)
+            {
+                (float sin, float cos) = MathF.SinCos((i + 0.37f) * MathF.PI / 45);
+                foreach ((float radius, double height) in new[] { (8.5f, 1.5), (7.6f, 0.6), (9.4f, 0.6) })
+                {
+                    float? z = FrontZAt(mesh, 50 + (cos * radius), 60 + (sin * radius));
+                    Assert.That(z, Is.Not.Null, $"A ray at radius {radius} must hit the front.");
+                    if (z is { } hit)
+                        Assert.That(HeightOf(hit, size), Is.EqualTo(height).Within(0.15), $"The height at radius {radius}, step {i}");
+                }
+            }
+        }
+    }
+
+    private static Solid Build(SKPath path, float size)
+    {
+        ExtrusionOutline outline = ExtrusionOutline.Create(path)!;
+        ExtrusionBevel? bevel = ExtrusionBevel.Create(outline, size);
+        Assert.That(bevel, Is.Not.Null, "The bevel's outlines must be built, or the solid has no bevel to test.");
+        return new Solid(
+            outline, bevel!, ExtrusionMeshBuilder.BuildFaces(outline, bevel, Depth), ExtrusionMeshBuilder.BuildWalls(outline, Depth));
+    }
+
+    private static ModelMesh.Resource CreateMesh(ExtrusionMeshPart part)
+    {
+        return new ModelMesh.Resource { Vertices = [.. part.Vertices], Indices = [.. part.Indices] };
+    }
+
+    // The Z of the front face at a point of the canvas, as a ray from before the solid finds it.
+    internal static float? FrontZAt(Mesh.Resource mesh, float x, float y)
+    {
+        return HitTester3D.RayIntersectsMesh(new Ray3D(new Vector3(x, y, -10), Vector3.UnitZ), mesh, cullBackFaces: true,
+            mirrored: false, cutout: null, out float distance) ? distance - 10 : null;
+    }
+
+    private static void AssertHeight(Mesh.Resource mesh, float x, float y, double height, float size, string what)
+    {
+        float? z = FrontZAt(mesh, x, y);
+        Assert.That(z, Is.Not.Null, $"A ray at ({x}, {y}) must hit the front: {what}.");
+        if (z is { } hit)
+            Assert.That(HeightOf(hit, size), Is.EqualTo(height).Within(HeightTolerance * size), $"The height at ({x}, {y}): {what}");
+    }
+
+    private static double HeightOf(float frontZ, float size)
+    {
+        return size * (1 - (((double)frontZ - ExtrusionMeshBuilder.FrontZ) / Depth));
+    }
+
+    private static float FrontZAtHeight(double height, float size)
+    {
+        return (float)(ExtrusionMeshBuilder.FrontZ + ((double)Depth * (1 - (height / size))));
+    }
+
+    // The walls' part is the area times what the bevels leave of the unit depth, and each bevel adds its depth
+    // times the mean of height / size over the area.
+    private static double ExpectedVolume(double area, double heights, float size)
+    {
+        return ((1 - (2.0 * Depth)) * area) + (2.0 * Depth / size * heights);
+    }
+
+    // How far inside an outline whose edges all run along X or Y its mitred offset reaches a point of its area,
+    // at most the size.
+    internal static double IdealHeight(ExtrusionOutline outline, double x, double y, float size)
+    {
+        double nearest = size;
+        foreach (ExtrusionRing ring in outline.Rings)
+        {
+            for (int i = 0; i < ring.Count; i++)
+            {
+                Vector2 a = outline.Points[ring.Start + i];
+                Vector2 b = outline.Points[ring.Start + ((i + 1) % ring.Count)];
+                double dx = Math.Max(Math.Max(Math.Min(a.X, b.X) - x, x - Math.Max(a.X, b.X)), 0);
+                double dy = Math.Max(Math.Max(Math.Min(a.Y, b.Y) - y, y - Math.Max(a.Y, b.Y)), 0);
+                nearest = Math.Min(nearest, Math.Max(dx, dy));
+            }
+        }
+
+        return nearest;
+    }
+
+    private static void AssertPositions(IEnumerable<Vector3> actual, Vector3[] expected)
+    {
+        Vector3[] distinct = [.. actual.Distinct()];
+        Assert.That(distinct, Has.Length.EqualTo(expected.Length), "The number of places the bevels' vertices lie at");
+        foreach (Vector3 position in expected)
+        {
+            Assert.That(distinct, Has.Some.Matches<Vector3>(p => Vector3.Distance(p, position) < 1e-5f),
+                $"A vertex of the bevels at {position}");
+        }
+    }
+
+    // Asserts that every triangle of the bevels of a rectangle from the origin has, at all its corners, the normal
+    // of the chamfer on the side nearest its middle, and returns the number of triangles.
+    private static int AssertTheNormalsOfTheNearestSide(ExtrusionMeshPart faces, float size, Vector2 extent)
+    {
+        int count = 0;
+        foreach ((Vertex3D a, Vertex3D b, Vertex3D c) in ExtrusionMeshBuilderTests.Triangles(faces))
+        {
+            Vector3 middle = (a.Position + b.Position + c.Position) / 3;
+            (float Distance, Vector2 Normal)[] sides =
+            [
+                (middle.X, new(-1, 0)), (extent.X - middle.X, new(1, 0)), (middle.Y, new(0, -1)), (extent.Y - middle.Y, new(0, 1)),
+            ];
+            Vector2 outward = sides.MinBy(side => side.Distance).Normal;
+            Vector3 expected = Vector3.Normalize(new Vector3(outward * Depth, middle.Z < 0 ? -size : size));
+            foreach (Vertex3D vertex in new[] { a, b, c })
+            {
+                Assert.That(Vector3.Distance(vertex.Normal, expected), Is.LessThan(1e-5f),
+                    $"The normal at {vertex.Position} of the slope around {middle}");
+            }
+
+            count++;
+        }
+
+        return count;
+    }
+
+    private sealed record Solid(ExtrusionOutline Outline, ExtrusionBevel Bevel, ExtrusionMeshPart Faces, ExtrusionMeshPart Walls);
+}

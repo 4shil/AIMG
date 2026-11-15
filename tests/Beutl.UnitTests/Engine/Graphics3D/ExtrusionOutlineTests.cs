@@ -361,3 +361,367 @@ public class ExtrusionOutlineTests
 
             Assert.That(RingEdges(band), Is.EquivalentTo(inner == null ? RingEdges(outline) : RingEdges(outline).Concat(RingEdges(inner))),
                 "The band's rings are the rings of the two outlines, edge for edge.");
+            Assert.That(bevel.BandRingsAreInner, Has.Length.EqualTo(band.Rings.Length));
+            var innerPoints = new HashSet<Vector2>(inner?.Points ?? []);
+            for (int r = 0; r < band.Rings.Length; r++)
+            {
+                Assert.That(RingPoints(band, r).Select(innerPoints.Contains), Has.All.EqualTo(bevel.BandRingsAreInner[r]),
+                    $"Ring {r} of the band belongs to one outline.");
+            }
+
+            Assert.That(band.Bounds, Is.EqualTo(outline.Bounds));
+            double area = TriangleArea(outline);
+            Assert.That(TriangleArea(band) + (inner == null ? 0 : TriangleArea(inner)), Is.EqualTo(area).Within(1e-6 * area),
+                "The band and the flat face cover the outline's area once.");
+            for (int i = 0; i < band.Triangles.Length; i += 3)
+                Assert.That(Cross(band, i), Is.Negative, $"Triangle {i / 3} of the band runs counter-clockwise and has an area.");
+        }
+    }
+
+    // Earcut alone clips ears off a curve's points until one would hold a point of the other outline, which leaves
+    // triangles on one outline reaching across the band: a ledge where the bevel should slope. Where a part of the
+    // band gets a roof, a point of the roof inside the band joins a triangle's corners on one outline as well, and a
+    // sliver too thin to show is no ledge.
+    [TestCase("Circle", 5f)]
+    [TestCase("CircleWithAHole", 5f)]
+    [TestCase("BoldText", 1.5f)]
+    [TestCase("BoldText", 3f)]
+    public void Bevel_OnCurves_JoinsTheTwoOutlinesInEveryTriangleOfTheBand(string name, float size)
+    {
+        using SKPath path = name switch
+        {
+            "Circle" => Circle(50, 60, 40),
+            "CircleWithAHole" => CircleWithAHole(),
+            _ => TextPath(FontWeight.Bold),
+        };
+        ExtrusionOutline outline = ExtrusionOutline.Create(path)!;
+
+        ExtrusionBevel bevel = ExtrusionBevel.Create(outline, size)!;
+
+        Assert.That(bevel.Inner, Is.Not.Null);
+        var innerPoints = new HashSet<Vector2>(bevel.Inner!.Points);
+        var outerPoints = new HashSet<Vector2>(outline.Points);
+        ExtrusionOutline band = bevel.Band;
+        int onOneOutline = 0;
+        for (int i = 0; i < band.Triangles.Length; i += 3)
+        {
+            int inner = Enumerable.Range(i, 3).Count(k => innerPoints.Contains(band.Points[band.Triangles[k]]));
+            int outer = Enumerable.Range(i, 3).Count(k => outerPoints.Contains(band.Points[band.Triangles[k]]));
+            if ((inner == 3 || outer == 3) && Math.Abs(Cross(band, i)) > 1e-3)
+                onOneOutline++;
+        }
+
+        Assert.That(onOneOutline, Is.Zero);
+    }
+
+    [Test]
+    public void Bevel_WhereTheOutlineIsNarrowerThanTwiceTheSize_HasNoFlatFaceThere()
+    {
+        using SKPath path = BlockWithThinArm();
+        ExtrusionOutline outline = ExtrusionOutline.Create(path)!;
+
+        ExtrusionBevel bevel = ExtrusionBevel.Create(outline, 5)!;
+
+        // The block covers (0, 0) to (40, 40), and the arm, 4 thick, x from 40 to 80.
+        using (Assert.EnterMultipleScope())
+        {
+            // The block's own flat face, with a point a float off its right side where the arm's crease ends.
+            Assert.That(bevel.Inner!.Points.Select(p => (p.X, p.Y)),
+                Is.SupersetOf(new[] { (5f, 5f), (35f, 5f), (35f, 35f), (5f, 35f) }));
+            Assert.That(bevel.Inner.Points.Where(p => !IsOnSquare(p, 5, 35)), Is.Empty, "No point of the flat face lies off the block's.");
+            Assert.That(bevel.Band.Points.Count(p => p.X == 80), Is.EqualTo(2), "The band reaches the arm's end.");
+        }
+    }
+
+    // Whether the point lies on the sides of the square from (low, low) to (high, high), within a few floats.
+    internal static bool IsOnSquare(Vector2 point, float low, float high)
+    {
+        const float Near = 1e-4f;
+        bool across = point.X > low - Near && point.X < high + Near, down = point.Y > low - Near && point.Y < high + Near;
+        return (across && (Math.Abs(point.Y - low) < Near || Math.Abs(point.Y - high) < Near))
+            || (down && (Math.Abs(point.X - low) < Near || Math.Abs(point.X - high) < Near));
+    }
+
+    // The hole lies 4 from the left side, so what the bevels of 5 leave is one ring around the hole's three other
+    // sides, without a hole of its own.
+    [Test]
+    public void Bevel_AroundAHoleNearAnEdge_LeavesAFlatFaceOpenTowardThatEdge()
+    {
+        using SKPath path = SquareWithHoleNearItsEdge();
+        ExtrusionOutline outline = ExtrusionOutline.Create(path)!;
+
+        ExtrusionBevel bevel = ExtrusionBevel.Create(outline, 5)!;
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(bevel.Inner!.Rings.Select(ring => ring.IsHole), Is.EqualTo(new[] { false }));
+            Assert.That(bevel.Inner.Points.Select(p => (p.X, p.Y)), Is.EquivalentTo(new[]
+            {
+                (5f, 5f), (55f, 5f), (55f, 55f), (5f, 55f), (5f, 45f), (29f, 45f), (29f, 15f), (5f, 15f),
+            }));
+            // The outline's two rings and the flat face's one all bound the same part of the band.
+            Assert.That(bevel.Band.Rings.Select(ring => ring.IsHole), Is.EqualTo(new[] { false, true, true }));
+            Assert.That(bevel.BandRingsAreInner.Count(isInner => isInner), Is.EqualTo(1));
+        }
+    }
+
+    [TestCase(0f)]
+    [TestCase(0.04f)]
+    [TestCase(-5f)]
+    [TestCase(float.NaN)]
+    public void Bevel_BelowTheSmallestSize_IsNotBuilt(float size)
+    {
+        ExtrusionOutline outline = CreateOutline(Get("Square"));
+
+        Assert.That(ExtrusionBevel.Create(outline, size), Is.Null);
+        Assert.That(ExtrusionBevel.Create(outline, ExtrusionBevel.MinSize), Is.Not.Null);
+    }
+
+    // No point lies farther inside a shape than half its extent, so such a size never reaches the stroker. The
+    // band's rings are the outline's, and the only points it has besides them are those where the bevels meet.
+    [TestCase(5f)]
+    [TestCase(1e30f)]
+    [TestCase(float.MaxValue)]
+    [TestCase(float.PositiveInfinity)]
+    public void Bevel_LargerThanTheShape_LeavesNoFlatFace_AndItsBandHasTheOutlinesRings(float size)
+    {
+        ExtrusionOutline outline = CreateOutline(Get("SquareWithHole"));
+
+        ExtrusionBevel? bevel = ExtrusionBevel.Create(outline, size);
+
+        Assert.That(bevel, Is.Not.Null);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(bevel!.Inner, Is.Null);
+            Assert.That(bevel.Band.Rings, Is.EqualTo(outline.Rings));
+            Assert.That(bevel.Band.Points.AsSpan(0, outline.Points.Length).ToArray(), Is.EqualTo(outline.Points));
+            Assert.That(bevel.BandRingsAreInner, Is.EqualTo(new[] { false, false }));
+            // A size that is no number leaves the faces level, so the band is the outline itself.
+            if (float.IsInfinity(size))
+                Assert.That(bevel.Band, Is.SameAs(outline));
+        }
+    }
+
+    [Test]
+    public void CreateBand_ReturnsNull_WhenTheInnerOutlineSharesAPointWithTheOuter_OrDoesNotLieInsideIt()
+    {
+        ExtrusionOutline square = CreateOutline(Get("Square"));
+        using SKPath insidePath = Polygon(SKPathFillType.Winding, Square(2, 2, 8, 8));
+        using SKPath touchingPath = Polygon(SKPathFillType.Winding, [(0, 0), (8, 2), (8, 8), (2, 8)]);
+        using SKPath aroundPath = Polygon(SKPathFillType.Winding, Square(-5, -5, 15, 15));
+        using SKPath besidePath = Polygon(SKPathFillType.Winding, Square(20, 2, 26, 8));
+        ExtrusionOutline inside = ExtrusionOutline.Create(insidePath)!;
+
+        ExtrusionOutline? band = ExtrusionOutline.CreateBand(square, inside, out bool[] innerRings);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(band, Is.Not.Null);
+            Assert.That(innerRings, Is.EqualTo(new[] { false, true }));
+            Assert.That(TriangleArea(band!), Is.EqualTo(100 - 36));
+            Assert.That(ExtrusionOutline.CreateBand(square, ExtrusionOutline.Create(touchingPath)!, out _), Is.Null, "A shared point");
+            Assert.That(ExtrusionOutline.CreateBand(square, ExtrusionOutline.Create(aroundPath)!, out _), Is.Null, "Around the outer outline");
+            Assert.That(ExtrusionOutline.CreateBand(square, ExtrusionOutline.Create(besidePath)!, out _), Is.Null, "Beside the outer outline");
+        }
+    }
+
+    private static double DistanceToRings(Vector2 point, ExtrusionOutline outline)
+    {
+        double distance = double.MaxValue;
+        foreach (ExtrusionRing ring in outline.Rings)
+        {
+            for (int i = 0; i < ring.Count; i++)
+            {
+                distance = Math.Min(distance, DistanceToSegment(
+                    point, outline.Points[ring.Start + i], outline.Points[ring.Start + ((i + 1) % ring.Count)]));
+            }
+        }
+
+        return distance;
+    }
+
+    // Every ring edge by the positions of its ends, the lesser first.
+    private static IEnumerable<(Vector2, Vector2)> RingEdges(ExtrusionOutline outline)
+    {
+        foreach (ExtrusionRing ring in outline.Rings)
+        {
+            for (int i = 0; i < ring.Count; i++)
+            {
+                Vector2 a = outline.Points[ring.Start + i];
+                Vector2 b = outline.Points[ring.Start + ((i + 1) % ring.Count)];
+                yield return (a.X, a.Y).CompareTo((b.X, b.Y)) <= 0 ? (a, b) : (b, a);
+            }
+        }
+    }
+
+    internal static double TriangleArea(ExtrusionOutline outline)
+    {
+        double area = 0;
+        for (int i = 0; i < outline.Triangles.Length; i += 3)
+            area += Math.Abs(Cross(outline, i)) / 2;
+        return area;
+    }
+
+    internal static SKPath FlattenedPath(SKPath path)
+    {
+        using var builder = new SKPathBuilder { FillType = path.FillType };
+        foreach (Vector2[] contour in ExtrusionOutline.Flatten(path, Tolerance))
+        {
+            builder.MoveTo(contour[0].X, contour[0].Y);
+            for (int i = 1; i < contour.Length; i++)
+                builder.LineTo(contour[i].X, contour[i].Y);
+            builder.Close();
+        }
+
+        return builder.Detach();
+    }
+
+    // The area the path covers when Skia rasterizes it at 4x with antialiasing.
+    internal static double RasterArea(SKPath path)
+    {
+        const int scale = 4;
+        SKRect bounds = path.TightBounds;
+        int width = (int)Math.Ceiling(bounds.Width * scale) + 4;
+        int height = (int)Math.Ceiling(bounds.Height * scale) + 4;
+        using var surface = SKSurface.Create(new SKImageInfo(width, height, SKColorType.Alpha8, SKAlphaType.Premul));
+        surface.Canvas.Clear(SKColors.Transparent);
+        surface.Canvas.Scale(scale);
+        surface.Canvas.Translate(-bounds.Left + 0.5f, -bounds.Top + 0.5f);
+        using var paint = new SKPaint { IsAntialias = true, Color = SKColors.Black };
+        surface.Canvas.DrawPath(path, paint);
+        using SKImage image = surface.Snapshot();
+        using SKPixmap pixmap = image.PeekPixels();
+        ReadOnlySpan<byte> pixels = pixmap.GetPixelSpan();
+        double sum = 0;
+        for (int y = 0; y < height; y++)
+        {
+            for (int x = 0; x < width; x++)
+                sum += pixels[y * pixmap.RowBytes + x];
+        }
+
+        return sum / 255 / (scale * scale);
+    }
+
+    // Twice the signed area of the triangle at index i: positive when it runs clockwise on the canvas.
+    private static double Cross(ExtrusionOutline outline, int i)
+    {
+        Vector2 a = outline.Points[outline.Triangles[i]];
+        Vector2 b = outline.Points[outline.Triangles[i + 1]];
+        Vector2 c = outline.Points[outline.Triangles[i + 2]];
+        return ((double)b.X - a.X) * ((double)c.Y - a.Y) - ((double)b.Y - a.Y) * ((double)c.X - a.X);
+    }
+
+    private static double Shoelace(IReadOnlyList<Vector2> points)
+    {
+        double sum = 0;
+        for (int i = 0; i < points.Count; i++)
+        {
+            Vector2 p = points[i];
+            Vector2 q = points[(i + 1) % points.Count];
+            sum += (double)p.X * q.Y - (double)q.X * p.Y;
+        }
+
+        return sum;
+    }
+
+    private static Vector2[] RingPoints(ExtrusionOutline outline, int ring)
+    {
+        return outline.Points.AsSpan(outline.Rings[ring].Start, outline.Rings[ring].Count).ToArray();
+    }
+
+    private static void AssertTriangles(ExtrusionOutline outline, SKPath path)
+    {
+        int[] triangles = outline.Triangles;
+        Assert.That(triangles, Is.Not.Empty);
+        Assert.That(triangles.Length % 3, Is.Zero);
+        Assert.That(triangles, Has.All.InRange(0, outline.Points.Length - 1));
+        for (int i = 0; i < triangles.Length; i += 3)
+        {
+            double cross = Cross(outline, i);
+            Vector2 centroid = (outline.Points[triangles[i]] + outline.Points[triangles[i + 1]] + outline.Points[triangles[i + 2]]) / 3;
+            Assert.That(cross, Is.Negative, $"Triangle {i / 3} runs counter-clockwise and has an area.");
+            Assert.That(path.Contains(centroid.X, centroid.Y), Is.True, $"The centroid of triangle {i / 3}, {centroid}, is filled.");
+        }
+    }
+
+    private static void AssertRings(ExtrusionOutline outline)
+    {
+        Assert.That(outline.Rings, Is.Not.Empty);
+        Assert.That(outline.Rings[0].IsHole, Is.False, "An outer ring comes first.");
+        Assert.That(outline.Rings.Sum(ring => ring.Count), Is.EqualTo(outline.Points.Length));
+        foreach (ExtrusionRing ring in outline.Rings)
+        {
+            Vector2[] points = outline.Points.AsSpan(ring.Start, ring.Count).ToArray();
+            Assert.That(points, Has.Length.GreaterThanOrEqualTo(3));
+            Assert.That(Math.Sign(Shoelace(points)), Is.EqualTo(ring.IsHole ? 1 : -1),
+                "Outer rings run counter-clockwise on the canvas and holes clockwise.");
+        }
+    }
+
+    // Checks the one contour of the path, a curve from t = 0 to 1 followed by the line that closes it: every
+    // point lies on the curve, no point of the curve is farther than the tolerance from the polyline, and no
+    // point of the polyline is farther than the tolerance from the curve.
+    private static void AssertFlattenedOnto(SKPath path, Func<float, Vector2> curve)
+    {
+        List<Vector2[]> contours = ExtrusionOutline.Flatten(path, Tolerance);
+        Assert.That(contours, Has.Count.EqualTo(1));
+        Vector2[] polyline = contours[0];
+        Assert.That(polyline[0], Is.EqualTo(curve(0)));
+        Assert.That(polyline[^1], Is.EqualTo(curve(1)));
+
+        const int samples = 4000;
+        var sampled = new Vector2[samples + 1];
+        for (int i = 0; i <= samples; i++)
+            sampled[i] = curve((float)i / samples);
+
+        using (Assert.EnterMultipleScope())
+        {
+            foreach (Vector2 point in polyline)
+                Assert.That(DistanceToCurve(point), Is.LessThan(1e-3), $"{point} lies on the curve.");
+
+            for (int i = 0; i + 1 < polyline.Length; i++)
+            {
+                Vector2 middle = (polyline[i] + polyline[i + 1]) / 2;
+                Assert.That(DistanceToCurve(middle), Is.LessThanOrEqualTo(Tolerance + 1e-4), $"The middle of segment {i}");
+            }
+
+            foreach (Vector2 point in sampled)
+            {
+                double distance = double.MaxValue;
+                for (int i = 0; i + 1 < polyline.Length; i++)
+                    distance = Math.Min(distance, DistanceToSegment(point, polyline[i], polyline[i + 1]));
+                Assert.That(distance, Is.LessThanOrEqualTo(Tolerance + 1e-4), $"{point} on the curve");
+            }
+        }
+
+        // The nearest sample, refined by a golden-section search around it.
+        double DistanceToCurve(Vector2 point)
+        {
+            int nearest = 0;
+            for (int i = 1; i <= samples; i++)
+            {
+                if (Vector2.DistanceSquared(sampled[i], point) < Vector2.DistanceSquared(sampled[nearest], point))
+                    nearest = i;
+            }
+
+            double lo = Math.Max(0, (nearest - 1.0) / samples), hi = Math.Min(1, (nearest + 1.0) / samples);
+            for (int i = 0; i < 60; i++)
+            {
+                double m1 = lo + (hi - lo) * 0.382, m2 = lo + (hi - lo) * 0.618;
+                if (Vector2.Distance(curve((float)m1), point) < Vector2.Distance(curve((float)m2), point))
+                    hi = m2;
+                else
+                    lo = m1;
+            }
+
+            return Vector2.Distance(curve((float)((lo + hi) / 2)), point);
+        }
+    }
+
+    private static double DistanceToSegment(Vector2 point, Vector2 a, Vector2 b)
+    {
+        Vector2 edge = b - a;
+        float t = Math.Clamp(Vector2.Dot(point - a, edge) / edge.LengthSquared(), 0, 1);
+        return Vector2.Distance(point, a + edge * t);
+    }
+}
