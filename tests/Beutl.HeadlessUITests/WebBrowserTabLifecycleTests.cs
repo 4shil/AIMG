@@ -493,3 +493,498 @@ public class WebBrowserTabLifecycleTests
         var uri = new Uri("https://example.com/page");
         using var vm = new WebBrowserTabViewModel(new BrowserEditorContext(), uri);
         using var view = new WebBrowserTabView(url => new NativeWebView { Source = url }, () => (true, null, false));
+        view.DataContext = vm;
+        vm.CompleteNavigation(uri, true, false, false);
+        var window = new Window
+        {
+            Content = view,
+            Width = width,
+            Height = 500,
+            RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Dark
+        };
+        try
+        {
+            window.Show();
+            var address = view.FindControl<WebBrowserAddressBox>("AddressTextBox")!;
+            address.SuggestionDelay = TimeSpan.Zero;
+            address.SuggestionProvider = (_, _) => Task.FromResult<IReadOnlyList<string>>(["avalonia", "avalonia tutorial", "avalonia examples"]);
+            address.Focus();
+            Dispatcher.UIThread.RunJobs();
+            Rect pageBounds = view.FindControl<ContentControl>("WebViewHost")!.Bounds;
+            Point? pagePosition = view.FindControl<ContentControl>("WebViewHost")!.TranslatePoint(default, view);
+            window.KeyTextInput("ava");
+            window.UpdateLayout();
+            var popup = view.FindControl<Popup>("SearchSuggestionsPopup")!;
+            Assert.That(popup.IsOpen, Is.True);
+            Assert.That(popup.ShouldUseOverlayLayer, Is.False);
+            Assert.That(popup.Child!.Bounds.Width, Is.EqualTo(address.Bounds.Width).Within(1));
+            Assert.That(address.IsFocused, Is.True);
+            Assert.That(view.FindControl<ContentControl>("WebViewHost")!.Bounds, Is.EqualTo(pageBounds));
+            Assert.That(view.FindControl<ContentControl>("WebViewHost")!.TranslatePoint(default, view), Is.EqualTo(pagePosition));
+            window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+            window.UpdateLayout();
+            Assert.That(popup.IsOpen, Is.False);
+            Assert.That(address.IsFocused, Is.True);
+            Assert.That(view.FindControl<ContentControl>("WebViewHost")!.Bounds, Is.EqualTo(pageBounds));
+        }
+        finally { window.Close(); }
+    }
+
+    [AvaloniaTest]
+    public void SearchSuggestions_AllowAddressClicksAndDismissWithoutConsumingOutsideClicks()
+    {
+        using var vm = new WebBrowserTabViewModel(new BrowserEditorContext());
+        using var view = new WebBrowserTabView(uri => new NativeWebView { Source = uri }, () => (true, null, false));
+        view.DataContext = vm;
+        int clicks = 0;
+        var other = new Button { Content = "Other", Height = 36 };
+        other.Click += (_, _) => clicks++;
+        Grid.SetRow(other, 1);
+        var window = new Window { Content = new Grid { RowDefinitions = new RowDefinitions("*,Auto"), Children = { view, other } }, Width = 360, Height = 500 };
+        try
+        {
+            window.Show();
+            var address = view.FindControl<WebBrowserAddressBox>("AddressTextBox")!;
+            var popup = view.FindControl<Popup>("SearchSuggestionsPopup")!;
+            address.SuggestionDelay = TimeSpan.Zero;
+            address.SuggestionProvider = (_, _) => Task.FromResult<IReadOnlyList<string>>(["suggestion"]);
+            address.Focus();
+            Dispatcher.UIThread.RunJobs();
+            window.KeyTextInput("query");
+            window.UpdateLayout();
+            Point addressPoint = address.TranslatePoint(new Point(8, 8), window)!.Value;
+            window.MouseDown(addressPoint, MouseButton.Left);
+            window.MouseUp(addressPoint, MouseButton.Left);
+            Assert.That(popup.IsOpen, Is.True);
+            Point otherPoint = other.TranslatePoint(new Point(8, 8), window)!.Value;
+            window.MouseDown(otherPoint, MouseButton.Left);
+            window.MouseUp(otherPoint, MouseButton.Left);
+            Assert.That(popup.IsOpen, Is.False);
+            Assert.That(clicks, Is.EqualTo(1));
+
+            address.Focus();
+            Dispatcher.UIThread.RunJobs();
+            window.KeyTextInput("another query");
+            Assert.That(popup.IsOpen, Is.True);
+            object? content = window.Content;
+            window.Content = null;
+            Assert.That(popup.IsOpen, Is.False);
+            window.Content = content;
+            Assert.That(popup.IsOpen, Is.False);
+            address.Focus();
+            Dispatcher.UIThread.RunJobs();
+            window.KeyTextInput("last query");
+            Assert.That(popup.IsOpen, Is.True);
+            view.Dispose();
+            Assert.That(popup.IsOpen, Is.False);
+            Assert.That(view.FindControl<ListBox>("SearchSuggestionsList")!.ItemCount, Is.Zero);
+        }
+        finally { window.Close(); }
+    }
+
+    [AvaloniaTest]
+    public void SearchSuggestions_KeyboardSelectionNavigatesToSearch()
+    {
+        using var view = new WebBrowserTabView(uri => new NativeWebView { Source = uri }, () => (true, null, false));
+        using var vm = new WebBrowserTabViewModel(new BrowserEditorContext());
+        view.DataContext = vm;
+        var address = view.FindControl<WebBrowserAddressBox>("AddressTextBox")!;
+        address.SuggestionDelay = TimeSpan.Zero;
+        address.SuggestionProvider = (_, _) => Task.FromResult<IReadOnlyList<string>>(["avalonia tutorial"]);
+        var window = new Window { Content = view };
+        try
+        {
+            window.Show();
+            address.Focus();
+            Dispatcher.UIThread.RunJobs();
+            window.KeyTextInput("ava");
+            Assert.That(view.FindControl<Popup>("SearchSuggestionsPopup")!.IsOpen, Is.True);
+            window.KeyPressQwerty(PhysicalKey.ArrowDown, RawInputModifiers.None);
+            window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+            Assert.That(vm.Address.Value, Is.EqualTo("https://www.google.com/search?q=avalonia%20tutorial"));
+            Assert.That(view.FindControl<Popup>("SearchSuggestionsPopup")!.IsOpen, Is.False);
+
+            address.SelectAll();
+            address.SuggestionProvider = (_, _) => Task.FromResult<IReadOnlyList<string>>(["mouse choice"]);
+            window.KeyTextInput("mouse");
+            window.UpdateLayout();
+            var list = view.FindControl<ListBox>("SearchSuggestionsList")!;
+            Control item = list.ContainerFromIndex(0)!;
+            var popupRoot = TopLevel.GetTopLevel(item)!;
+            Point point = item.TranslatePoint(new Point(8, 8), popupRoot)!.Value;
+            popupRoot.MouseDown(point, MouseButton.Left);
+            popupRoot.MouseUp(point, MouseButton.Left);
+            Assert.That(vm.Address.Value, Is.EqualTo("https://www.google.com/search?q=mouse%20choice"));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Dispose_RemovesTheHostedNativeWebView()
+    {
+        var nativeWebView = new NativeWebView();
+        var view = new WebBrowserTabView(
+            uri =>
+            {
+                nativeWebView.Source = uri;
+                return nativeWebView;
+            },
+            () => (true, null, false));
+        var context = new BrowserEditorContext();
+        using var viewModel = new WebBrowserTabViewModel(context);
+
+        view.DataContext = viewModel;
+        ContentControl host = view.FindControl<ContentControl>("WebViewHost")!;
+        TextBox addressTextBox = view.FindControl<TextBox>("AddressTextBox")!;
+        Button menuButton = view.FindControl<Button>("BrowserMenuButton")!;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(host.Content, Is.SameAs(nativeWebView));
+            Assert.That(host.HorizontalContentAlignment, Is.EqualTo(HorizontalAlignment.Stretch));
+            Assert.That(host.VerticalContentAlignment, Is.EqualTo(VerticalAlignment.Stretch));
+            Assert.That(TextBoxAttachment.GetEnterDownBehavior(addressTextBox),
+                Is.EqualTo(TextBoxAttachment.EnterBehaviorMode.None));
+            Assert.That(menuButton.Flyout, Is.TypeOf<FAMenuFlyout>());
+        });
+
+        view.Dispose();
+
+        Assert.That(host.Content, Is.Null);
+    }
+
+    [AvaloniaTest]
+    public void LinuxSizeRefresh_TogglesVisibilityAndRestoresItsValue()
+    {
+        var nativeWebView = new NativeWebView { IsVisible = true };
+        var visibilityChanges = new List<bool>();
+        using IDisposable subscription = nativeWebView
+            .GetObservable(Visual.IsVisibleProperty)
+            .Subscribe(visibilityChanges.Add);
+
+        WebBrowserTabView.RefreshWebViewBounds(nativeWebView);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(nativeWebView.IsVisible, Is.True);
+            Assert.That(visibilityChanges, Does.Contain(false));
+            Assert.That(visibilityChanges[^1], Is.True);
+        });
+    }
+
+    [AvaloniaTest]
+    public void Rebinding_ReusesTheNativeWebViewAndNavigatesToTheNewContext()
+    {
+        var nativeWebView = new NativeWebView();
+        var view = new WebBrowserTabView(
+            uri =>
+            {
+                nativeWebView.Source = uri;
+                return nativeWebView;
+            },
+            () => (true, null, false));
+        var context = new BrowserEditorContext();
+        using var first = new WebBrowserTabViewModel(context);
+        using var second = new WebBrowserTabViewModel(context);
+        var secondUri = new Uri("https://example.com/second");
+        second.BeginNavigation(secondUri);
+
+        view.DataContext = first;
+        view.DataContext = null;
+        view.DataContext = second;
+
+        ContentControl host = view.FindControl<ContentControl>("WebViewHost")!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(host.Content, Is.SameAs(nativeWebView));
+            Assert.That(nativeWebView.Source, Is.EqualTo(secondUri));
+        });
+
+        view.Dispose();
+    }
+
+    [AvaloniaTest]
+    public void ReparentingWithoutANativeAdapter_LeavesTheWebViewAttached()
+    {
+        var nativeWebView = new NativeWebView();
+        var view = new WebBrowserTabView(
+            uri =>
+            {
+                nativeWebView.Source = uri;
+                return nativeWebView;
+            },
+            () => (true, null, false));
+        var context = new BrowserEditorContext();
+        using var viewModel = new WebBrowserTabViewModel(context);
+        view.DataContext = viewModel;
+
+        IDisposable? reparentingScope = ((IWebViewReparentingContent)view).BeginReparenting();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(reparentingScope, Is.Null);
+            Assert.That(view.FindControl<ContentControl>("WebViewHost")!.Content, Is.SameAs(nativeWebView));
+        });
+        view.Dispose();
+    }
+
+    // A tool tab that is not shown is out of the visual tree, where NativeWebView would destroy its native web view
+    // and load the page again, without its state or referrer, once the tab is shown (#3741).
+    [AvaloniaTest]
+    public void HidingTheTab_KeepsTheNativeWebViewUntilTheTabIsShownOrClosed()
+    {
+        var nativeWebView = new NativeWebView();
+        var scopes = new List<HiddenScope>();
+        var view = new WebBrowserTabView(
+            uri =>
+            {
+                nativeWebView.Source = uri;
+                return nativeWebView;
+            },
+            () => (true, null, false),
+            canReparentWebView: _ => true,
+            beginReparenting: _ =>
+            {
+                var scope = new HiddenScope();
+                scopes.Add(scope);
+                return scope;
+            });
+        var context = new BrowserEditorContext();
+        using var viewModel = new WebBrowserTabViewModel(context);
+        view.DataContext = viewModel;
+        var window = new Window { Content = view };
+        try
+        {
+            window.Show();
+            Assert.That(scopes, Is.Empty);
+
+            // Another tab takes the pane.
+            window.Content = null;
+            Assert.That(scopes, Has.Count.EqualTo(1));
+            Assert.That(scopes[0].Ended, Is.False);
+            // The dock moving the hidden tab finds its web view kept already.
+            Assert.That(((IWebViewReparentingContent)view).BeginReparenting(), Is.Null);
+
+            // Hidden again before the scope could end, the tab keeps the same scope.
+            window.Content = view;
+            window.Content = null;
+            Dispatcher.UIThread.RunJobs();
+            Assert.That(scopes, Has.Count.EqualTo(1));
+            Assert.That(scopes[0].Ended, Is.False);
+
+            window.Content = view;
+            Dispatcher.UIThread.RunJobs();
+            Assert.That(scopes[0].Ended, Is.True);
+
+            // Closed while hidden, the tab lets its native web view go.
+            window.Content = null;
+            view.Dispose();
+            Assert.That(scopes, Has.Count.EqualTo(2));
+            Assert.That(scopes[1].Ended, Is.True);
+        }
+        finally { window.Close(); }
+    }
+
+    [AvaloniaTest]
+    public void FloatingBrowserDockable_DetachesNativeWebViewDuringDockMove()
+    {
+        var nativeWebView = new NativeWebView();
+        var view = new WebBrowserTabView(
+            uri =>
+            {
+                nativeWebView.Source = uri;
+                return nativeWebView;
+            },
+            () => (true, null, false),
+            canReparentWebView: _ => true);
+        var context = new BrowserEditorContext();
+        var viewModel = new WebBrowserTabViewModel(context);
+        using var dockable = new BeutlToolDockable(viewModel, null!)
+        {
+            ToolContent = view
+        };
+        view.DataContext = viewModel;
+
+        ContentControl webViewHost = view.FindControl<ContentControl>("WebViewHost")!;
+        bool nativeWebViewWasDetached = false;
+        using IDisposable subscription = webViewHost
+            .GetObservable(ContentControl.ContentProperty)
+            .Subscribe(content => nativeWebViewWasDetached |= content == null);
+
+        var factory = new BeutlDockFactory(null!);
+        IToolDock toolDock = factory.CreateToolDock();
+        toolDock.IsCollapsable = false;
+        toolDock.VisibleDockables = factory.CreateList<IDockable>(dockable);
+        toolDock.ActiveDockable = dockable;
+        IRootDock rootDock = factory.CreateRootDock();
+        rootDock.VisibleDockables = factory.CreateList<IDockable>(toolDock);
+        rootDock.ActiveDockable = toolDock;
+        factory.InitDockable(rootDock, null);
+
+        factory.FloatDockable(dockable);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(webViewHost.Content, Is.SameAs(nativeWebView));
+            Assert.That(nativeWebViewWasDetached, Is.True);
+            Assert.That(rootDock.Windows, Has.Count.EqualTo(1));
+        });
+
+        IDock floatingDock = (IDock)dockable.Owner!;
+        nativeWebViewWasDetached = false;
+
+        factory.MoveDockable(floatingDock, toolDock, dockable, null);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(webViewHost.Content, Is.SameAs(nativeWebView));
+            Assert.That(nativeWebViewWasDetached, Is.True);
+            Assert.That(dockable.Owner, Is.SameAs(toolDock));
+        });
+
+        nativeWebViewWasDetached = false;
+
+        factory.FloatAllDockables(dockable);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(webViewHost.Content, Is.SameAs(nativeWebView));
+            Assert.That(nativeWebViewWasDetached, Is.True);
+            Assert.That(dockable.Owner, Is.Not.SameAs(toolDock));
+        });
+
+        IDock secondFloatingDock = (IDock)dockable.Owner!;
+        ITool swapTarget = factory.CreateTool();
+        factory.AddDockable(toolDock, swapTarget);
+        nativeWebViewWasDetached = false;
+
+        factory.SwapDockable(secondFloatingDock, toolDock, dockable, swapTarget);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(webViewHost.Content, Is.SameAs(nativeWebView));
+            Assert.That(nativeWebViewWasDetached, Is.True);
+            Assert.That(dockable.Owner, Is.SameAs(toolDock));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task CompletedNavigation_UsesTheDocumentTitleForTheToolHeader()
+    {
+        var nativeWebView = new NativeWebView();
+        var view = new WebBrowserTabView(
+            uri =>
+            {
+                nativeWebView.Source = uri;
+                return nativeWebView;
+            },
+            () => (true, null, false),
+            getPageTitle: _ => Task.FromResult<string?>("\"Example page title\""));
+        var context = new BrowserEditorContext();
+        using var viewModel = new WebBrowserTabViewModel(context);
+        var uri = new Uri("https://example.com/page");
+        view.DataContext = viewModel;
+        viewModel.BeginNavigation(uri);
+        viewModel.CompleteNavigation(uri, isSuccess: true, canGoBack: false, canGoForward: false);
+
+        await view.UpdatePageTitleAsync(uri);
+
+        Assert.That(viewModel.Header.Value, Is.EqualTo("Example page title"));
+        view.Dispose();
+    }
+
+    [AvaloniaTest]
+    public async Task MacPageNavigationFallsBackToTheNewHostWhenTitleRetrievalFails()
+    {
+        var first = new Uri("https://first.example/page");
+        var next = new Uri("https://second.example/page");
+        using var vm = new WebBrowserTabViewModel(new BrowserEditorContext(), first);
+        using var view = new WebBrowserTabView(uri => new NativeWebView { Source = uri }, () => (true, null, false),
+            getPageTitle: _ => Task.FromException<string?>(new InvalidOperationException("Script unavailable")),
+            navigationStartedIncludesSubframes: true)
+        { DataContext = vm };
+        vm.CompleteNavigation(first, true, false, false);
+        vm.SetPageTitle(first, "Previous document");
+        view.OnNavigationStarted(null, new WebViewNavigationStartingEventArgs { Request = next });
+        view.OnNavigationCompleted(null, new WebViewNavigationCompletedEventArgs { Request = next, IsSuccess = true });
+        await view.UpdatePageTitleAsync(next);
+        Assert.That(vm.CurrentUri, Is.EqualTo(next));
+        Assert.That(vm.Header.Value, Does.EndWith(": second.example"));
+        Assert.That(vm.IsLoading.Value, Is.False);
+    }
+
+    [AvaloniaTest]
+    public async Task OldTitleResultCannotReplaceTheTitleAfterReloadingTheSameUri()
+    {
+        var uri = new Uri("https://example.com/page");
+        var oldTitle = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool reloaded = false;
+        using var vm = new WebBrowserTabViewModel(new BrowserEditorContext(), uri);
+        using var view = new WebBrowserTabView(source => new NativeWebView { Source = source }, () => (true, null, false),
+            getPageTitle: _ => reloaded ? Task.FromResult<string?>("New document") : oldTitle.Task,
+            navigationStartedIncludesSubframes: true)
+        { DataContext = vm };
+        Task previousRequest = view.UpdatePageTitleAsync(uri);
+        reloaded = true;
+        view.OnNavigationCompleted(null, new WebViewNavigationCompletedEventArgs { Request = uri, IsSuccess = true });
+        await view.UpdatePageTitleAsync(uri);
+        Assert.That(vm.Header.Value, Is.EqualTo("New document"));
+        oldTitle.SetResult("Previous document");
+        await previousRequest;
+        Assert.That(vm.Header.Value, Is.EqualTo("New document"));
+    }
+
+    [AvaloniaTest]
+    public void MissingLinuxRuntime_ShowsTheSetupGuideButtonWithoutCreatingAWebView()
+    {
+        Uri? launchedUri = null;
+        var view = new WebBrowserTabView(
+            _ => throw new AssertionException("A WebView must not be created when the runtime is unavailable."),
+            () => (false, "Missing WebKit runtime.", true),
+            uri =>
+            {
+                launchedUri = uri;
+                return Task.FromResult(true);
+            });
+        var context = new BrowserEditorContext();
+        using var viewModel = new WebBrowserTabViewModel(context);
+
+        view.DataContext = viewModel;
+
+        ContentControl host = view.FindControl<ContentControl>("WebViewHost")!;
+        Button helpButton = view.FindControl<Button>("LinuxRuntimeHelpButton")!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(host.Content, Is.Null);
+            Assert.That(helpButton.IsVisible, Is.True);
+            Assert.That(viewModel.IsLinuxRuntimeHelpVisible.Value, Is.True);
+            Assert.That(viewModel.ErrorMessage.Value, Does.Contain("Missing WebKit runtime."));
+        });
+
+        helpButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+        Assert.That(launchedUri, Is.EqualTo(WebBrowserTabView.LinuxWebViewSetupGuide));
+
+        view.Dispose();
+    }
+
+    private sealed class HiddenScope : IAsyncDisposable
+    {
+        internal bool Ended { get; private set; }
+
+        public ValueTask DisposeAsync()
+        {
+            Ended = true;
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class SettingsHostProbe : IBrowserSettingsHost
+    {
+        internal Window? Owner { get; private set; }
+        public Task OpenBrowserSettingsAsync(Window owner) { Owner = owner; return Task.CompletedTask; }
+    }
+}

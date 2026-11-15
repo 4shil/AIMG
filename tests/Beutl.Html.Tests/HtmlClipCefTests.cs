@@ -304,3 +304,310 @@ public sealed class HtmlClipCefTests
             {
                 await Task.Delay(1000);
                 using Process worker = Process.GetProcessById(pid);
+                worker.Kill(entireProcessTree: true);
+                await worker.WaitForExitAsync();
+            });
+
+            var watch = Stopwatch.StartNew();
+            using Bitmap hung = RenderFrame(renderer, 1);
+            watch.Stop();
+            string? error = clip.RenderError;
+            killer.Wait();
+            using Bitmap next = RenderFrame(renderer, 0.2);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(watch.Elapsed, Is.GreaterThan(TimeSpan.FromMilliseconds(800)).And.LessThan(TimeSpan.FromSeconds(20)),
+                    "The frame waited for the page until the worker was gone, and no longer.");
+                Assert.That(error, Is.Not.Null.And.Not.Empty);
+                Assert.That(Pixel(hung, 5, 5).A, Is.Zero);
+                Assert.That(clip.RenderError, Is.Null, "The frame after the kill was drawn by a worker that was started again.");
+            }
+        });
+    }
+
+    [Test]
+    public async Task A_one_second_export_holds_the_frames_of_the_page()
+    {
+        HtmlClip clip = CreateClip("seek-box");
+        var frames = new List<(int Edge, int Red, int Alpha)>();
+        var watch = new Stopwatch();
+
+        await RenderForExportAsync(clip, async scene =>
+        {
+            using ExportMediaProviders providers = ExportMediaProviders.Create(
+                scene,
+                FontManager(),
+                videoEnabled: true,
+                audioEnabled: false,
+                renderScale: 1f,
+                new Rational(30),
+                44100,
+                AudioChannelLayout.Stereo,
+                _decoders,
+                onFrameRendered: null,
+                sdrOutputColorSpace: null);
+            long count = providers.FrameProvider.FrameCount;
+            watch.Start();
+            for (long i = 0; i < count; i++)
+            {
+                using Bitmap? frame = await providers.FrameProvider.ReadNextFrame();
+                Assert.That(frame, Is.Not.Null);
+                using Bitmap unpremultiplied = frame!.Convert(BitmapColorType.Bgra8888, BitmapAlphaType.Unpremul, BitmapColorSpace.Srgb);
+                frames.Add((LeftEdge(unpremultiplied, 100), CountRed(unpremultiplied), Pixel(unpremultiplied, 390, 10).A));
+            }
+
+            watch.Stop();
+            TestContext.Progress.WriteLine($"Exported {count} frames of an HTML clip in {watch.Elapsed.TotalMilliseconds:0} ms ({watch.Elapsed.TotalMilliseconds / count:0.0} ms a frame)");
+        });
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(frames, Has.Count.EqualTo(30));
+            Assert.That(frames[0].Edge, Is.EqualTo(0).Within(2));
+            Assert.That(frames[15].Edge, Is.EqualTo(100).Within(2));
+            Assert.That(frames[29].Edge, Is.EqualTo(193).Within(2));
+            Assert.That(frames.Select(f => f.Edge), Is.Ordered, "The box moves on every frame.");
+            Assert.That(frames.Select(f => f.Edge).Distinct().Count(), Is.EqualTo(30));
+            Assert.That(frames.All(f => f.Red > 0 && f.Alpha == 0), Is.True, "Every frame has the box, and nothing else.");
+        }
+    }
+
+    // The page throws in its seek after half a second and writes an error to the console in every seek, and neither stops the clip.
+    [Test]
+    public void A_clip_says_what_the_page_reported_while_the_browser_drew_the_frame_it_shows()
+    {
+        HtmlClip clip = CreateClip("errors");
+
+        Render(clip, (renderer, _) =>
+        {
+            using Bitmap quiet = RenderFrame(renderer, 0.25);
+            IReadOnlyList<string> early = clip.RenderWarnings;
+            using Bitmap thrown = RenderFrame(renderer, 0.75);
+            IReadOnlyList<string> late = clip.RenderWarnings;
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(early, Has.Some.EqualTo("console: the page complains"));
+                Assert.That(early, Has.None.Contain("seek threw"), "the seek did not throw at 0.25");
+                Assert.That(late, Has.Some.EqualTo("console: the page complains"));
+                Assert.That(late, Has.Some.StartsWith("seek threw: Error: seek went wrong"));
+                Assert.That(clip.RenderError, Is.Null, "the page was drawn all the same");
+                Assert.That(IsRed(Pixel(quiet, 50, 50)), Is.True);
+                Assert.That(IsRed(Pixel(thrown, 50, 50)), Is.True);
+            }
+        });
+    }
+
+    // The page's script does not parse, so it never defines the contract. Both what it broke on and what it is missing are said by the
+    // clip that shows the frame of the page, and not by the frame at the next time.
+    [Test]
+    public void A_clip_says_what_the_page_reported_while_it_loaded_with_the_first_frame_and_not_the_next()
+    {
+        string folder = Path.Combine(_scratch, "load-syntax-error");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "index.html"), """
+            <!doctype html>
+            <html>
+            <head><meta charset="utf-8"><style>html, body { margin: 0; background: transparent; }</style></head>
+            <body>
+            <div id="box" style="position:absolute;left:0;top:0;width:100px;height:100px;background:#f00"></div>
+            <script>
+              function broken( {
+            </script>
+            </body>
+            </html>
+            """);
+        HtmlClip clip = new() { Source = { Value = HtmlSource.Open(folder) } };
+
+        Render(clip, (renderer, _) =>
+        {
+            using Bitmap first = RenderFrame(renderer, 0);
+            IReadOnlyList<string> drawn = clip.RenderWarnings;
+            using Bitmap second = RenderFrame(renderer, 0.5);
+            IReadOnlyList<string> later = clip.RenderWarnings;
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(drawn, Has.Some.StartsWith("console: Uncaught SyntaxError"));
+                Assert.That(drawn, Has.Some.Contain("(index.html:"));
+                Assert.That(drawn, Has.Some.Contain("window.__hf"));
+                Assert.That(drawn, Has.None.Contain("hc-"));
+                Assert.That(drawn, Has.None.Contain(".invalid"));
+                Assert.That(later, Is.Empty, "the load warnings are said with the first frame only");
+                Assert.That(clip.RenderError, Is.Null);
+                Assert.That(IsRed(Pixel(first, 50, 50)), Is.True);
+                Assert.That(IsRed(Pixel(second, 50, 50)), Is.True);
+            }
+        });
+    }
+
+    // The picture of the page is the same at every time, so the browser says that it is as it was: the frame before stands for the later
+    // times, except where the seek reported something, which only a frame of that time can say, and the frame after that must not say it
+    // again at a time when the seek did not throw.
+    [Test]
+    public void A_page_that_looks_the_same_says_what_it_reported_at_the_time_it_reported_it_and_not_at_the_others()
+    {
+        HtmlClip clip = CreateClip("throws-late");
+
+        Render(clip, (renderer, _) =>
+        {
+            RenderFrame(renderer, 0.2).Dispose();
+            IReadOnlyList<string> drawn = clip.RenderWarnings;
+            RenderFrame(renderer, 0.4).Dispose();
+            IReadOnlyList<string> asItWas = clip.RenderWarnings;
+            RenderFrame(renderer, 0.8).Dispose();
+            IReadOnlyList<string> thrown = clip.RenderWarnings;
+            RenderFrame(renderer, 0.3).Dispose();
+            IReadOnlyList<string> back = clip.RenderWarnings;
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(drawn, Is.Empty);
+                Assert.That(asItWas, Is.Empty, "the seek did not throw at 0.4");
+                Assert.That(thrown, Has.Some.StartsWith("seek threw: Error: seek went wrong"), "the seek threw at 0.8, and the page looks as it did");
+                Assert.That(back, Is.Empty, "the seek did not throw at 0.3, and the frame of 0.8 must not say that it did");
+                Assert.That(clip.RenderError, Is.Null);
+            }
+        });
+    }
+
+    // The first answer to the frame of 0.8 says that the page is as it was and has the report; the draw that follows it has none. The clip
+    // that shows the frame says what the page reported.
+    [Test]
+    public void A_page_that_reports_once_at_a_time_is_said_by_the_clip_that_shows_the_frame()
+    {
+        HtmlClip clip = CreateClip("throws-once");
+
+        Render(clip, (renderer, _) =>
+        {
+            RenderFrame(renderer, 0.2).Dispose();
+            IReadOnlyList<string> drawn = clip.RenderWarnings;
+            RenderFrame(renderer, 0.8).Dispose();
+            IReadOnlyList<string> thrown = clip.RenderWarnings;
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(drawn, Is.Empty);
+                Assert.That(thrown, Has.Some.StartsWith("seek threw: Error: seek went wrong"));
+                Assert.That(clip.RenderError, Is.Null);
+            }
+        });
+    }
+
+    private HtmlClip CreateClip(string page) => new() { Source = { Value = HtmlSource.Open(CefTestEnvironment.PageFolder(page)) } };
+
+    private static T Variable<T>(HtmlClip clip, string name) where T : HtmlVariable
+        => clip.Variables.OfType<T>().Single(v => v.Name.Value == name);
+
+    private static FontManager FontManager()
+    {
+        var configuration = new FontConfig();
+        configuration.FontDirectories.Clear();
+        return new FontManager(configuration);
+    }
+
+    private void Render(HtmlClip clip, Action<SceneRenderer, Scene> run, float renderScale = 1f)
+    {
+        RenderThread.Dispatcher.InvokeAsync(() =>
+        {
+            Scene scene = CreateScene(clip, ElementStart, 4);
+            using var renderer = new SceneRenderer(
+                scene, new SceneRenderServices(FontManager(), _decoders), RenderIntent.Preview, renderScale);
+            run(renderer, scene);
+        }).GetAwaiter().GetResult();
+    }
+
+    private async Task RenderForExportAsync(HtmlClip clip, Func<Scene, Task> run)
+    {
+        Scene scene = CreateScene(clip, 0, 1);
+        scene.Duration.Value = MediaTime.FromSeconds(1);
+        await run(scene);
+    }
+
+    private static Scene CreateScene(HtmlClip clip, double start, double length)
+    {
+        // Under an application, as in the editor: the clip takes the element's time range once the tree is attached.
+        var project = new Project();
+        _ = new BeutlApplication { Projects = { project } };
+        var scene = new Scene(SceneWidth, SceneHeight, "HTML");
+        project.Items.Add(scene);
+        var element = new Element
+        {
+            Start = { Value = MediaTime.FromSeconds(start) },
+            Length = { Value = MediaTime.FromSeconds(length) },
+        };
+        element.AddObject(clip);
+        scene.Children.Add(element);
+        return scene;
+    }
+
+    private static Bitmap RenderFrame(SceneRenderer renderer, double localTime)
+    {
+        renderer.Render(renderer.Compositor.EvaluateGraphics(MediaTime.FromSeconds(ElementStart + localTime)));
+        using Bitmap frame = renderer.Snapshot();
+        return frame.Convert(BitmapColorType.Bgra8888, BitmapAlphaType.Unpremul, BitmapColorSpace.Srgb);
+    }
+
+    private static Color Pixel(Bitmap bitmap, int x, int y)
+    {
+        var pixel = bitmap.GetRow<Bgra8888>(y)[x];
+        return Color.FromArgb(pixel.A, pixel.R, pixel.G, pixel.B);
+    }
+
+    private static bool IsRed(Color color) => color.A > 200 && color.R > 200 && color.G < 60 && color.B < 60;
+
+    /// <summary>The first pixel of a row that is red, or -1.</summary>
+    private static int LeftEdge(Bitmap bitmap, int y)
+    {
+        for (int x = 0; x < bitmap.Width; x++)
+        {
+            if (IsRed(Pixel(bitmap, x, y)))
+            {
+                return x;
+            }
+        }
+
+        return -1;
+    }
+
+    /// <summary>One past the last opaque pixel of a row, counted from the left, or -1.</summary>
+    private static int RightEdge(Bitmap bitmap, int y)
+    {
+        for (int x = bitmap.Width - 1; x >= 0; x--)
+        {
+            if (Pixel(bitmap, x, y).A > 128)
+            {
+                return x + 1;
+            }
+        }
+
+        return -1;
+    }
+
+    private static int CountRed(Bitmap bitmap)
+    {
+        int count = 0;
+        for (int y = 0; y < bitmap.Height; y += 4)
+        {
+            for (int x = 0; x < bitmap.Width; x += 4)
+            {
+                if (IsRed(Pixel(bitmap, x, y)))
+                {
+                    count++;
+                }
+            }
+        }
+
+        return count;
+    }
+
+    // The scene composes in linear light and converts back, which leaves the colors a step off.
+    private static void AssertNear(Color actual, Color expected, int tolerance = 3)
+    {
+        Assert.That(
+            Math.Abs(actual.A - expected.A) <= tolerance && Math.Abs(actual.R - expected.R) <= tolerance
+            && Math.Abs(actual.G - expected.G) <= tolerance && Math.Abs(actual.B - expected.B) <= tolerance,
+            $"Expected {expected} (within {tolerance}) but was {actual}");
+    }
+}

@@ -234,3 +234,239 @@ public sealed class HtmlEffectsAcrossSplitCefTests
                 AssertNear(Pixel(frame, 350, 110), Pixel(reference, 350, 110), "over the green stripe, under the rectangle's row", tolerance: 8);
             }
         });
+    }
+
+    [Test]
+    public void A_backdrop_filter_stays_inside_the_rounded_corners_of_the_box_it_is_given()
+    {
+        // The gray strip's right edge is x = 24, which is inside the glass (which starts at x = 20). At the glass's top left corner,
+        // whose radius is 16, the edge is outside the rounded shape at y = 41 and inside it at y = 56.
+        var area = new Rect(0, 0, 24, 200);
+        string whole = Reference("composition-split", area, s_gray, zIndex: 15);
+        string folder = Page("composition-split");
+        var counter = new CountingHtmlPageProvider(_provider);
+        WithScene(counter, folder, (scene, renderer) =>
+        {
+            AddRect(scene, "stripes", area, s_gray);
+            using IHtmlPage page = _provider.Open(new HtmlPageRequest(whole, "index.html", Width, Height), CancellationToken.None);
+            using Bitmap frame = RenderAt(renderer, 1);
+            using Bitmap reference = Whole(page, 1);
+            SaveIfRequested(frame, "backdrop-filter-rounded-corner-scene");
+            SaveIfRequested(reference, "backdrop-filter-rounded-corner-reference");
+
+            using (Assert.EnterMultipleScope())
+            {
+                // Outside the shape the page does not filter: the edge is sharp, and so it is in the scene.
+                Assert.That(Distance(Pixel(reference, 22, 41), Pixel(reference, 26, 41)), Is.GreaterThan(100), "sharp in the corner, in the page");
+                Assert.That(Distance(Pixel(frame, 22, 41), Pixel(frame, 26, 41)), Is.GreaterThan(100), "sharp in the corner, in the scene");
+                AssertNear(Pixel(frame, 22, 41), Pixel(reference, 22, 41), "the strip in the corner");
+                AssertNear(Pixel(frame, 26, 41), Pixel(reference, 26, 41), "the stripe in the corner");
+
+                // Inside it the edge is soft, in both: no two pixels next to each other across it, inside the glass, are as far apart as a hard edge's.
+                int hardestInPage = Enumerable.Range(21, 12).Max(x => Distance(Pixel(reference, x, 56), Pixel(reference, x + 1, 56)));
+                int hardestInScene = Enumerable.Range(21, 12).Max(x => Distance(Pixel(frame, x, 56), Pixel(frame, x + 1, 56)));
+                Assert.That(hardestInPage, Is.LessThan(20), "soft inside the shape, in the page");
+                Assert.That(hardestInScene, Is.LessThan(20), "soft inside the shape, in the scene");
+            }
+        });
+    }
+
+    [Test]
+    public void A_clip_that_maps_to_nothing_of_beutl_is_drawn_by_the_page_over_what_beutl_drew_under_it()
+    {
+        // The gray rectangle is between the stripes and the panel that turns what is behind it to sepia, and over part of the panel.
+        var area = new Rect(0, 0, 120, 100);
+        string whole = Reference("composition-lastresort", area, s_gray, zIndex: 15);
+        string folder = Page("composition-lastresort");
+        var counter = new CountingHtmlPageProvider(_provider);
+        WithScene(counter, folder, (scene, renderer) =>
+        {
+            AddRect(scene, "stripes", area, s_gray);
+            using IHtmlPage page = _provider.Open(new HtmlPageRequest(whole, "index.html", Width, Height), CancellationToken.None);
+            counter.Reset();
+            using Bitmap frame = RenderAt(renderer, 1);
+            using Bitmap reference = Whole(page, 1);
+            SaveIfRequested(frame, "last-resort-scene");
+            SaveIfRequested(reference, "last-resort-reference");
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(
+                    counter.Draws.Select(d => d.Parts?.ToString()),
+                    Is.EquivalentTo(new[] { "page+stripes", "label+sepia" }),
+                    "the clips below the rectangle are one render, and the panel with the label above it is another");
+                Assert.That(counter.DrawsOver.Select(d => d.Parts.ToString()), Is.EqualTo(new[] { "label+sepia" }), "which is drawn over a copy of what is behind it");
+
+                // The gray rectangle where the panel is over it is sepia, and so are the stripes where it is over them: the page did it
+                // to what Beutl drew, and the scene shows what the page drew.
+                Color sepiaGray = Pixel(reference, 80, 60);
+                Assert.That(sepiaGray.R > sepiaGray.G && sepiaGray.G > sepiaGray.B, Is.True, $"sepia is warm: {sepiaGray}");
+                AssertNear(Pixel(frame, 80, 60), sepiaGray, "the gray rectangle under the panel", tolerance: 6);
+                AssertNear(Pixel(frame, 200, 100), Pixel(reference, 200, 100), "the green stripe under the panel", tolerance: 6);
+                AssertNear(Pixel(frame, 100, 140), Pixel(reference, 100, 140), "the blue stripe under the panel", tolerance: 6);
+                AssertNear(Pixel(frame, 120, 165), Color.FromRgb(255, 255, 255), "the label is over the panel, and not filtered", tolerance: 6);
+                // And where the panel is not, nothing was done to what was there.
+                AssertNear(Pixel(frame, 10, 10), s_gray, "the rectangle outside the panel", tolerance: 6);
+                AssertNear(Pixel(frame, 300, 150), Pixel(reference, 300, 150), "the stripe outside the panel", tolerance: 6);
+                AssertNear(Pixel(frame, 300, 20), Pixel(reference, 300, 20), "the red stripe outside the panel", tolerance: 6);
+
+                // The page's frame goes back over the pixels the picture was read from, so what Beutl drew keeps its edges where the page
+                // does nothing to it: a row of the rectangle and the first row of the stripe under it, outside the panel, are what they were.
+                AssertNear(Pixel(frame, 20, 99), s_gray, "the last row of the rectangle, outside the panel", tolerance: 1);
+                AssertNear(Pixel(frame, 20, 100), Pixel(reference, 20, 100), "the stripe under it", tolerance: 1);
+            }
+        });
+    }
+
+    [Test]
+    public void A_browser_that_is_not_given_what_is_behind_a_clip_leaves_what_beutl_drew_there_as_it_was()
+    {
+        // The same scene with a provider that cannot take a backdrop: the part is drawn as the page draws it with nothing behind it,
+        // which is what a sepia filter of nothing is.
+        var area = new Rect(0, 0, 120, 100);
+        string folder = Page("composition-lastresort");
+        var counter = new CountingHtmlPageProvider(_provider, supportsBackdrop: false);
+        WithScene(counter, folder, (scene, renderer) =>
+        {
+            AddRect(scene, "stripes", area, s_gray);
+            using Bitmap frame = RenderAt(renderer, 1);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(counter.DrawsOver, Is.Empty);
+                Assert.That(
+                    counter.Draws.Select(d => d.Parts?.ToString()),
+                    Is.EquivalentTo(new[] { "page+stripes", "label+sepia" }),
+                    "the render is as it was before: the clips above the rectangle are drawn without anything behind them");
+                AssertNear(Pixel(frame, 80, 60), s_gray, "the rectangle is over the page's picture, as the timeline says, and unfiltered");
+            }
+        });
+    }
+
+    // The folder of a fixture page, as a copy of its own, with the text that the edits replace.
+    private string Page(string name, params (string Old, string New)[] edits)
+    {
+        string folder = CefTestEnvironment.CopyPage(name, Path.Combine(_scratch, name + "-" + _copies++));
+        if (edits.Length > 0)
+        {
+            string path = Path.Combine(folder, "index.html");
+            string html = File.ReadAllText(path);
+            foreach ((string old, string replacement) in edits)
+            {
+                Assert.That(html, Does.Contain(old));
+                html = html.Replace(old, replacement, StringComparison.Ordinal);
+            }
+
+            File.WriteAllText(path, html);
+        }
+
+        return folder;
+    }
+
+    // The page with a rectangle in it, between the clips as the timeline puts the element of Beutl's: what the scene should show of it.
+    private string Reference(string name, Rect area, Color color, int zIndex, params (string Old, string New)[] edits)
+    {
+        string folder = Page(name, edits);
+        string path = Path.Combine(folder, "index.html");
+        string html = File.ReadAllText(path);
+        string rectangle = string.Create(
+            CultureInfo.InvariantCulture,
+            $"<div style=\"position: absolute; left: {area.X}px; top: {area.Y}px; width: {area.Width}px; height: {area.Height}px; z-index: {zIndex}; background: rgb({color.R}, {color.G}, {color.B});\"></div>");
+        Assert.That(html, Does.Contain("<!--beutl-->"));
+        File.WriteAllText(path, html.Replace("<!--beutl-->", rectangle, StringComparison.Ordinal));
+        return folder;
+    }
+
+    // An element of Beutl's own right above the element named, with the elements above that one moved up a layer to make room.
+    private Element AddRect(Scene scene, string lowerName, Rect area, Color color)
+    {
+        Element lower = scene.Children.Single(e => e.Name.Value == lowerName);
+        int zIndex = lower.ZIndex.Value + 1;
+        foreach (Element element in scene.Children.Where(e => e.ZIndex.Value >= zIndex).ToArray())
+        {
+            element.ZIndex.Value++;
+        }
+
+        var rect = new Element
+        {
+            Name = { Value = "rect" },
+            Start = { Value = MediaTime.Zero },
+            Length = { Value = MediaTime.FromSeconds(4) },
+            ZIndex = { Value = zIndex },
+        };
+        var shape = new RectShape
+        {
+            Width = { Value = area.Width },
+            Height = { Value = area.Height },
+            AlignmentX = { Value = AlignmentX.Left },
+            AlignmentY = { Value = AlignmentY.Top },
+            Fill = { Value = new SolidColorBrush(color) },
+        };
+        ((TransformGroup)shape.Transform.Value!).Children.Add(new TranslateTransform { X = { Value = area.X }, Y = { Value = area.Y } });
+        rect.AddObject(shape);
+        rect.Uri = new Uri(Path.Combine(_scratch, "rect.belm"));
+        scene.AddChild(rect, ElementOverlapHandling.Allow, autoAdjustDuration: false);
+        return rect;
+    }
+
+    private void WithScene(CountingHtmlPageProvider provider, string folder, Action<Scene, SceneRenderer> run)
+    {
+        string file = Path.Combine(folder, "index.html");
+        RenderThread.Dispatcher.InvokeAsync(() =>
+        {
+            // Under an application, as in the editor: an object takes the element's time range once the tree is attached.
+            var project = new Project();
+            _ = new BeutlApplication { Projects = { project } };
+            var scene = new Scene(Width, Height, "Composition");
+            project.Items.Add(scene);
+            HtmlCompositionImporter.Add(
+                scene,
+                HtmlCompositionImporter.Prepare(file),
+                e => new Uri(Path.Combine(_scratch, e.Id.Value.ToString("N") + ".belm")),
+                autoAdjustDuration: true);
+            var configuration = new FontConfig();
+            configuration.FontDirectories.Clear();
+            var decoders = new DecoderRegistry(new ExtensionConfig()) { HtmlPages = provider };
+            using var renderer = new SceneRenderer(
+                scene, new SceneRenderServices(new FontManager(configuration), decoders), RenderIntent.Preview, 1f);
+            run(scene, renderer);
+        }).GetAwaiter().GetResult();
+    }
+
+    private static Bitmap RenderAt(SceneRenderer renderer, double seconds)
+    {
+        renderer.Render(renderer.Compositor.EvaluateGraphics(MediaTime.FromSeconds(seconds)));
+        using Bitmap frame = renderer.Snapshot();
+        return frame.Convert(BitmapColorType.Bgra8888, BitmapAlphaType.Unpremul, BitmapColorSpace.Srgb);
+    }
+
+    // The whole page drawn by the browser alone, as what the scene should show.
+    private static Bitmap Whole(IHtmlPage page, double seconds)
+    {
+        using Bitmap frame = page.Render(seconds, null, clipId: null, CancellationToken.None);
+        return frame.Convert(BitmapColorType.Bgra8888, BitmapAlphaType.Unpremul, BitmapColorSpace.Srgb);
+    }
+
+    // The frames, as pictures, when a folder is named for them.
+    private static void SaveIfRequested(Bitmap bitmap, string name)
+    {
+        if (Environment.GetEnvironmentVariable("BEUTL_CAPTURE_DIR") is { Length: > 0 } directory)
+        {
+            Directory.CreateDirectory(directory);
+            bitmap.Save(Path.Combine(directory, name + ".png"), EncodedImageFormat.Png);
+        }
+    }
+
+    private static Color Pixel(Bitmap bitmap, int x, int y)
+    {
+        var pixel = bitmap.GetRow<Bgra8888>(y)[x];
+        return Color.FromArgb(pixel.A, pixel.R, pixel.G, pixel.B);
+    }
+
+    private static int Distance(Color a, Color b)
+        => Math.Max(Math.Max(Math.Abs(a.R - b.R), Math.Abs(a.G - b.G)), Math.Max(Math.Abs(a.B - b.B), Math.Abs(a.A - b.A)));
+
+    // The scene composes in linear light and converts back, which leaves the colors a step off.
+    private static void AssertNear(Color actual, Color expected, string message, int tolerance = 5)
+        => Assert.That(Distance(actual, expected) <= tolerance, Is.True, $"{message}: expected {expected} (within {tolerance}) but was {actual}");
+}
