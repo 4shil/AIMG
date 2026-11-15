@@ -399,3 +399,404 @@ public class FormatFloorTests
                     CoreSerializer.StoreToUri(element, element.Uri!);
                     break;
                 case LoneSave.AutoSavedElement:
+                    using (var autoSave = new AutoSaveService())
+                    {
+                        autoSave.SaveObjects([element]);
+                    }
+
+                    break;
+                case LoneSave.PreparedElement:
+                    CoreSerializer.PrepareStoreToUri(element, new HashSet<string>())();
+                    break;
+            }
+        });
+
+        AssertProjectFileRaisedFirst(replaced, save == LoneSave.Scene ? _scenePath : _elementPath, before);
+    }
+
+    // The case #2500 describes: a file-backed object outside the hierarchy, saved on its own by an auto-save.
+    [Test]
+    public void A_referenced_file_outside_the_hierarchy_saved_on_its_own_first_raises_the_project_file()
+    {
+        string referencedPath = Path.Combine(_directory, "scene", "referenced.json");
+        SaveProject(new ReferencingElement
+        {
+            Reference = new ReferencedFile { Uri = new Uri(referencedPath), Text = "before" },
+        });
+        SetVersionFields(_projectPath, OlderAppVersion, OlderMinAppVersion);
+        Project project = LoadProject();
+        var element = (ReferencingElement)((Scene)project.Items.Single()).Children.Single();
+        ReferencedFile referenced = element.Reference!;
+        referenced.Text = "after";
+        JsonObject before = Read(_projectPath);
+
+        List<Replacement> replaced = RecordReplacements(() =>
+        {
+            using var autoSave = new AutoSaveService();
+            autoSave.SaveObjects([referenced]);
+        });
+
+        JsonObject saved = Read(referencedPath);
+        Assert.Multiple(() =>
+        {
+            Assert.That((string?)saved["Text"], Is.EqualTo("after"));
+            // Only the files of the project hierarchy carry the version fields.
+            Assert.That(saved.ContainsKey("appVersion"), Is.False);
+            Assert.That(saved.ContainsKey("minAppVersion"), Is.False);
+        });
+        AssertProjectFileRaisedFirst(replaced, referencedPath, before);
+    }
+
+    [Test]
+    public void A_project_file_that_records_the_floor_is_not_rewritten()
+    {
+        SaveProject();
+        Project project = LoadProject();
+        Scene scene = (Scene)project.Items.Single();
+        byte[] before = File.ReadAllBytes(_projectPath);
+        scene.Name.Value = "Edited scene";
+
+        List<Replacement> replaced = RecordReplacements(() =>
+            CoreSerializer.StoreToUri(scene, scene.Uri!, CoreSerializationMode.Write));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(replaced.Select(replacement => replacement.Path), Is.EqualTo(new[] { _scenePath }));
+            Assert.That(File.ReadAllBytes(_projectPath), Is.EqualTo(before));
+        });
+    }
+
+    [Test]
+    public void A_project_file_recording_more_than_the_floor_is_not_lowered()
+    {
+        SaveProject();
+        string recorded = AboveFloor;
+        SetVersionFields(_projectPath, recorded, recorded);
+        Project project = LoadProject();
+        Scene scene = (Scene)project.Items.Single();
+
+        scene.Name.Value = "Edited scene";
+        List<Replacement> replaced = RecordReplacements(() =>
+            CoreSerializer.StoreToUri(scene, scene.Uri!, CoreSerializationMode.Write));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(replaced.Select(replacement => replacement.Path), Is.EqualTo(new[] { _scenePath }));
+            Assert.That((string?)Read(_projectPath)["minAppVersion"], Is.EqualTo(recorded));
+        });
+    }
+
+    // A save writes many files. Once the project file is known to record enough, it is not read again while
+    // its timestamp and length stay the same: held open without sharing, it could not be read at all.
+    [Test]
+    public void A_save_that_needs_no_raise_does_not_read_the_project_file_again()
+    {
+        SaveProject();
+        Project project = LoadProject();
+        Scene scene = (Scene)project.Items.Single();
+        string sceneDirectory = Path.GetDirectoryName(_scenePath)!;
+        Element[] added =
+        [
+            new Element { ZIndex = { Value = 1 }, Uri = new Uri(Path.Combine(sceneDirectory, "second.belm")) },
+            new Element { ZIndex = { Value = 2 }, Uri = new Uri(Path.Combine(sceneDirectory, "third.belm")) },
+        ];
+        foreach (Element element in added)
+        {
+            scene.Children.Add(element);
+        }
+
+        using (new FileStream(_projectPath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            // Writes every element file of the scene, then the scene file.
+            Assert.DoesNotThrow(() => CoreSerializer.StoreToUri(scene, scene.Uri!));
+        }
+
+        Assert.That(added.Select(element => File.Exists(element.Uri!.LocalPath)), Is.All.True);
+    }
+
+    // A checkout, for example, can put an older project file in place while the project is open.
+    [Test]
+    public void A_project_file_changed_outside_Beutl_is_read_again()
+    {
+        SaveProject();
+        Project project = LoadProject();
+        Scene scene = (Scene)project.Items.Single();
+        long length = new FileInfo(_projectPath).Length;
+        DateTime timestamp = File.GetLastWriteTimeUtc(_projectPath);
+        // The same length, and a later timestamp whatever the resolution of the file system.
+        SetVersionFields(_projectPath, BeutlApplication.Version, OlderMinAppVersion);
+        File.SetLastWriteTimeUtc(_projectPath, timestamp.AddSeconds(2));
+        Assume.That(new FileInfo(_projectPath).Length, Is.EqualTo(length));
+
+        CoreSerializer.StoreToUri(scene, scene.Uri!, CoreSerializationMode.Write);
+
+        Assert.That((string?)Read(_projectPath)["minAppVersion"], Is.EqualTo(FileFormat.Floor));
+    }
+
+    // A save must not walk past a project file it could not raise.
+    [Test]
+    public void A_project_file_that_cannot_be_read_stops_the_write()
+    {
+        SaveProject();
+        SetVersionFields(_projectPath, OlderAppVersion, OlderMinAppVersion);
+        Project project = LoadProject();
+        Scene scene = (Scene)project.Items.Single();
+        scene.Name.Value = "renamed";
+        byte[] before = File.ReadAllBytes(_scenePath);
+
+        using (new FileStream(_projectPath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.Throws<IOException>(() =>
+                CoreSerializer.StoreToUri(scene, scene.Uri!, CoreSerializationMode.Write));
+        }
+
+        Assert.That(File.ReadAllBytes(_scenePath), Is.EqualTo(before));
+    }
+
+    // No build opens such a file, and the next save of the project replaces it.
+    [Test]
+    public void A_project_file_that_is_not_json_does_not_block_the_write()
+    {
+        SaveProject();
+        Project project = LoadProject();
+        Scene scene = (Scene)project.Items.Single();
+        scene.Name.Value = "renamed";
+        File.WriteAllText(_projectPath, "{ not json");
+
+        Assert.DoesNotThrow(() => CoreSerializer.StoreToUri(scene, scene.Uri!, CoreSerializationMode.Write));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(File.ReadAllText(_projectPath), Is.EqualTo("{ not json"));
+            Assert.That((string?)Read(_scenePath)["Name"], Is.EqualTo("renamed"));
+        });
+    }
+
+    [Test]
+    public void A_save_to_another_destination_does_not_raise_the_project_it_came_from()
+    {
+        SaveProject();
+        SetVersionFields(_projectPath, OlderAppVersion, OlderMinAppVersion);
+        byte[] source = File.ReadAllBytes(_projectPath);
+        Project project = LoadProject();
+        string destination = Path.Combine(_directory, "copy", "project.bep");
+        Scene scene = (Scene)project.Items.Single();
+        scene.Uri = new Uri(Path.Combine(_directory, "copy", "scene", "scene.scene"));
+        Element element = scene.Children.Single();
+        element.Uri = new Uri(Path.Combine(_directory, "copy", "scene", "element.belm"));
+
+        CoreSerializer.StoreToUri(project, new Uri(destination));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(File.ReadAllBytes(_projectPath), Is.EqualTo(source));
+            Assert.That((string?)Read(destination)["minAppVersion"], Is.EqualTo(FileFormat.Floor));
+        });
+    }
+
+    // An update that raised the floor would otherwise rewrite every scene and element file for one line.
+    [TestCase(LoneSave.Scene)]
+    [TestCase(LoneSave.Element)]
+    [TestCase(LoneSave.AutoSavedElement)]
+    [TestCase(LoneSave.PreparedElement)]
+    public void A_file_whose_content_did_not_change_keeps_its_bytes_after_the_floor_rose(LoneSave save)
+    {
+        SaveProject();
+        foreach (string path in RootFiles)
+        {
+            SetVersionFields(path, null, OlderMinAppVersion);
+        }
+
+        Project project = LoadProject();
+        Scene scene = (Scene)project.Items.Single();
+        Element element = scene.Children.Single();
+        byte[] sceneBefore = File.ReadAllBytes(_scenePath);
+        byte[] elementBefore = File.ReadAllBytes(_elementPath);
+
+        Save(save, scene, element);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(File.ReadAllBytes(_scenePath), Is.EqualTo(sceneBefore));
+            Assert.That(File.ReadAllBytes(_elementPath), Is.EqualTo(elementBefore));
+            Assert.That((string?)Read(_projectPath)["minAppVersion"], Is.EqualTo(FileFormat.Floor));
+        });
+
+        if (save == LoneSave.Scene) scene.Duration.Value += MediaTime.FromSeconds(1);
+        else element.Name.Value = "Edited element";
+        Save(save, scene, element);
+
+        string changed = save == LoneSave.Scene ? _scenePath : _elementPath;
+        Assert.That((string?)Read(changed)["minAppVersion"], Is.EqualTo(FileFormat.Floor));
+    }
+
+    // Only a lower minimum is left as it is: one that cannot be read would refuse the file the next time.
+    [Test]
+    public void A_file_given_a_minimum_that_cannot_be_read_is_written_again()
+    {
+        SaveProject();
+        Project project = LoadProject();
+        Element element = ((Scene)project.Items.Single()).Children.Single();
+        SetVersionFields(_elementPath, null, "unknown-version");
+
+        CoreSerializer.StoreToUri(element, element.Uri!);
+
+        Assert.That((string?)Read(_elementPath)["minAppVersion"], Is.EqualTo(FileFormat.Floor));
+    }
+
+    private static void Save(LoneSave save, Scene scene, Element element)
+    {
+        switch (save)
+        {
+            case LoneSave.Scene:
+                CoreSerializer.StoreToUri(scene, scene.Uri!);
+                break;
+            case LoneSave.Element:
+                CoreSerializer.StoreToUri(element, element.Uri!);
+                break;
+            case LoneSave.AutoSavedElement:
+                using (var autoSave = new AutoSaveService())
+                {
+                    autoSave.SaveObjects([element]);
+                }
+
+                break;
+            case LoneSave.PreparedElement:
+                CoreSerializer.PrepareStoreToUri(element, new HashSet<string>())();
+                break;
+        }
+    }
+
+    private void SaveProject(Element? element = null)
+    {
+        var project = new Project { Uri = new Uri(_projectPath) };
+        var scene = new Scene { Uri = new Uri(_scenePath) };
+        element ??= new Element();
+        element.Uri = new Uri(_elementPath);
+        scene.AddChild(element, ElementOverlapHandling.Auto, true);
+        project.Items.Add(scene);
+        CoreSerializer.StoreToUri(project, project.Uri);
+    }
+
+    private Project LoadProject() => CoreSerializer.RestoreFromUri<Project>(new Uri(_projectPath));
+
+    private string PathOf(RootFile file) => file switch
+    {
+        RootFile.Project => _projectPath,
+        RootFile.Scene => _scenePath,
+        _ => _elementPath,
+    };
+
+    // The project file is replaced first, with the floor and this build, and only that; the file saved on
+    // its own is replaced after it.
+    private void AssertProjectFileRaisedFirst(List<Replacement> replaced, string saved, JsonObject before)
+    {
+        JsonObject after = Read(_projectPath);
+        Assert.That(replaced.Select(replacement => replacement.Path), Is.EqualTo(new[] { _projectPath, saved }));
+        Assert.Multiple(() =>
+        {
+            Assert.That(replaced[1].ProjectMinAppVersion, Is.EqualTo(FileFormat.Floor));
+            Assert.That((string?)after["minAppVersion"], Is.EqualTo(FileFormat.Floor));
+            Assert.That((string?)after["appVersion"], Is.EqualTo(BeutlApplication.Version));
+            Assert.That(after.Select(pair => pair.Key), Is.EqualTo(before.Select(pair => pair.Key)));
+            Assert.That(JsonNode.DeepEquals(WithoutVersionFields(after), WithoutVersionFields(before)), Is.True);
+        });
+    }
+
+    // Runs action and returns the files it replaced, in order, each with the minAppVersion the project
+    // file recorded just before the replacement.
+    private List<Replacement> RecordReplacements(Action action)
+    {
+        var replaced = new List<Replacement>();
+        using (StorageWriteTransaction.InjectFaultsForTesting((step, path) =>
+               {
+                   if (step == StorageWriteStep.Replace)
+                   {
+                       lock (replaced)
+                       {
+                           replaced.Add(new Replacement(path, (string?)Read(_projectPath)["minAppVersion"]));
+                       }
+                   }
+               }))
+        {
+            action();
+        }
+
+        return replaced;
+    }
+
+    private static UnsupportedFileVersionException CatchRefusal(Action read)
+    {
+        Exception? thrown = Assert.Catch(() => read());
+        UnsupportedFileVersionException? refused = thrown is null
+            ? null
+            : ExceptionHelpers.Find<UnsupportedFileVersionException>(thrown);
+        Assert.That(refused, Is.Not.Null, thrown?.ToString());
+        return refused!;
+    }
+
+    private static JsonObject Read(string path) => JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+
+    private static void Edit(string path, Action<JsonObject> edit)
+    {
+        JsonObject json = Read(path);
+        edit(json);
+        json.JsonSave(path);
+    }
+
+    private static void SetVersionFields(string path, string? appVersion, string? minAppVersion)
+    {
+        Edit(path, json =>
+        {
+            if (appVersion is null) json.Remove("appVersion");
+            else json["appVersion"] = appVersion;
+            if (minAppVersion is null) json.Remove("minAppVersion");
+            else json["minAppVersion"] = minAppVersion;
+        });
+    }
+
+    private static JsonObject WithoutVersionFields(JsonObject json)
+    {
+        var copy = (JsonObject)json.DeepClone();
+        copy.Remove("appVersion");
+        copy.Remove("minAppVersion");
+        return copy;
+    }
+
+    private sealed record Replacement(string Path, string? ProjectMinAppVersion);
+
+    private sealed class ReferencingElement : Element
+    {
+        public ReferencedFile? Reference { get; set; }
+
+        public override void Serialize(ICoreSerializationContext context)
+        {
+            base.Serialize(context);
+            context.SetValue(nameof(Reference), Reference);
+        }
+
+        public override void Deserialize(ICoreSerializationContext context)
+        {
+            base.Deserialize(context);
+            Reference = context.GetValue<ReferencedFile>(nameof(Reference));
+        }
+    }
+
+    // A file-backed object reached through an ordinary property rather than the hierarchy.
+    private sealed class ReferencedFile : CoreObject
+    {
+        public string? Text { get; set; }
+
+        public override void Serialize(ICoreSerializationContext context)
+        {
+            base.Serialize(context);
+            context.SetValue(nameof(Text), Text);
+        }
+
+        public override void Deserialize(ICoreSerializationContext context)
+        {
+            base.Deserialize(context);
+            Text = context.GetValue<string>(nameof(Text));
+        }
+    }
+}

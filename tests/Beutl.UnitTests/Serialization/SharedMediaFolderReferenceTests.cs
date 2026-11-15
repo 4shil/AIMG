@@ -291,3 +291,296 @@ public class SharedMediaFolderReferenceTests
         Assert.That(ImageReferences(elementPath), Is.EqualTo(new[]
         {
             RelativeReference(elementPath, footage2Image),
+            RelativeReference(elementPath, defaultRootImage),
+            "beutl-media:footage/logo.png",
+        }));
+    }
+
+    [Test]
+    public void A_file_in_no_folder_saves_as_a_relative_path_as_before()
+    {
+        string defaultRoot = Path.Combine(_root, "default");
+        var folders = new SharedMediaFolders([], defaultRoot);
+        string projectFolder = Path.Combine(_root, "project");
+        string projectPath = Path.Combine(projectFolder, "project.bep");
+        string scenePath = Path.Combine(projectFolder, "scene.scene");
+        string elementPath = Path.Combine(projectFolder, "clip.belm");
+        string imagePath = Path.Combine(_root, "media", "logo.png");
+        (Project project, Scene scene) = CreateProject(projectPath, scenePath, folders);
+        Element element = CreateElement(elementPath, imagePath);
+        scene.Children.Add(element);
+
+        CoreSerializer.StoreToUri(project, project.Uri!);
+
+        Assert.That(ImageReferences(elementPath), Is.EqualTo(new[] { "../media/logo.png" }));
+    }
+
+    [TestCaseSource(nameof(SpecialNames))]
+    public void Special_folder_and_file_names_survive_a_save_and_a_read(string folderName, string fileName)
+    {
+        if (fileName.Contains('?') && OperatingSystem.IsWindows())
+            Assert.Ignore("A Windows file name cannot hold '?'.");
+
+        string defaultRoot = Path.Combine(_root, "default");
+        string location = Path.Combine(_root, "locations", folderName);
+        string imagePath = Path.Combine(location, "Shared", fileName);
+        var folders = new SharedMediaFolders([new(folderName, location)], defaultRoot);
+        string projectFolder = Path.Combine(_root, "project");
+        string projectPath = Path.Combine(projectFolder, "project.bep");
+        string scenePath = Path.Combine(projectFolder, "scene.scene");
+        string elementPath = Path.Combine(projectFolder, "clip.belm");
+        (Project project, Scene scene) = CreateProject(projectPath, scenePath, folders);
+        Element element = CreateElement(elementPath, imagePath);
+        scene.Children.Add(element);
+        CoreSerializer.StoreToUri(project, project.Uri!);
+        string savedReference = ImageReferences(elementPath).Single();
+
+        Project restored;
+        using (SharedMediaFolders.Use(folders))
+        {
+            restored = CoreSerializer.RestoreFromUri<Project>(FileUri(projectPath));
+        }
+        string readImage = ImagePath(((Scene)restored.Items.Single()).Children.Single());
+        CoreSerializer.StoreToUri(restored, restored.Uri!);
+        string savedAgain = ImageReferences(elementPath).Single();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(savedReference, Does.StartWith("beutl-media:"));
+            Assert.That(readImage, Is.EqualTo(imagePath));
+            Assert.That(savedAgain, Is.EqualTo(savedReference));
+        });
+    }
+
+    [Test]
+    public void A_name_without_a_location_resolves_under_the_default_root_and_saves_the_same_reference()
+    {
+        string footageA = Path.Combine(_root, "A", "footage");
+        var foldersA = new SharedMediaFolders([new("footage", footageA)], Path.Combine(_root, "A", "default"));
+        string projectPath = Path.Combine(_root, "A", "project", "project.bep");
+        string scenePath = Path.Combine(_root, "A", "project", "scene.scene");
+        string elementPath = Path.Combine(_root, "A", "project", "clip.belm");
+        string imagePathA = Path.Combine(footageA, "Shared", "logo.png");
+        (Project project, Scene scene) = CreateProject(projectPath, scenePath, foldersA);
+        Element element = CreateElement(elementPath, imagePathA);
+        scene.Children.Add(element);
+        CoreSerializer.StoreToUri(project, project.Uri!);
+        string savedReference = ImageReferences(elementPath).Single();
+
+        string defaultRootB = Path.Combine(_root, "B", "default");
+        string expectedImageB = Path.Combine(defaultRootB, "footage", "Shared", "logo.png");
+        Directory.CreateDirectory(Path.GetDirectoryName(expectedImageB)!);
+        File.Copy(imagePathA, expectedImageB);
+        var foldersB = new SharedMediaFolders([], defaultRootB);
+        Project restored;
+        string readImage;
+        using (SharedMediaFolders.Use(foldersB))
+        {
+            restored = CoreSerializer.RestoreFromUri<Project>(FileUri(projectPath));
+            readImage = ImagePath(((Scene)restored.Items.Single()).Children.Single());
+        }
+        CoreSerializer.StoreToUri(restored, restored.Uri!);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(readImage, Is.EqualTo(expectedImageB));
+            Assert.That(ImageReferences(elementPath).Single(), Is.EqualTo(savedReference));
+            Assert.That(savedReference, Is.EqualTo("beutl-media:footage/Shared/logo.png"));
+        });
+    }
+
+    [TestCase("beutl-media:")]
+    [TestCase("beutl-media:footage")]
+    [TestCase("beutl-media:footage/")]
+    [TestCase("beutl-media:footage/../x.png")]
+    [TestCase("beutl-media://footage/x.png")]
+    [TestCase("beutl-media:a*b/x.png")]
+    public void ResolvePersistedReference_rejects_an_invalid_shared_reference(string value)
+    {
+        Uri baseUri = FileUri(Path.Combine(_root, "scene.scene"));
+
+        Assert.Throws<JsonException>(() => UriHelper.ResolvePersistedReference(value, baseUri));
+    }
+
+    [Test]
+    public void A_scene_with_20_elements_reads_every_image_from_the_folder_in_parallel()
+    {
+        string footageA = Path.Combine(_root, "A", "footage");
+        string footageB = Path.Combine(_root, "B", "footage");
+        var foldersA = new SharedMediaFolders([new("footage", footageA)], Path.Combine(_root, "A", "default"));
+        var foldersB = new SharedMediaFolders([new("footage", footageB)], Path.Combine(_root, "B", "default"));
+        string projectPath = Path.Combine(_root, "project", "project.bep");
+        string scenePath = Path.Combine(_root, "project", "scene.scene");
+        (Project project, Scene scene) = CreateProject(projectPath, scenePath, foldersA);
+        string[] expected = new string[20];
+        for (int i = 0; i < expected.Length; i++)
+        {
+            string elementPath = Path.Combine(_root, "project", $"element{i}.belm");
+            string imageA = Path.Combine(footageA, $"image{i}.png");
+            string imageB = Path.Combine(footageB, $"image{i}.png");
+            scene.Children.Add(CreateElement(elementPath, imageA));
+            Directory.CreateDirectory(Path.GetDirectoryName(imageB)!);
+            File.Copy(imageA, imageB);
+            expected[i] = imageB;
+        }
+        CoreSerializer.StoreToUri(project, project.Uri!);
+
+        Project restored;
+        using (SharedMediaFolders.Use(foldersB))
+        {
+            restored = CoreSerializer.RestoreFromUri<Project>(FileUri(projectPath));
+        }
+        Scene restoredScene = (Scene)restored.Items.Single();
+        string[] images = [.. restoredScene.Children.Select(ImagePath)];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(restoredScene.Children, Has.Count.EqualTo(20));
+            Assert.That(images, Is.EquivalentTo(expected));
+        });
+    }
+
+    [Test]
+    public void An_in_memory_copy_of_an_element_keeps_its_media_path()
+    {
+        string footage = Path.Combine(_root, "footage");
+        var folders = new SharedMediaFolders([new("footage", footage)], Path.Combine(_root, "default"));
+        string imagePath = Path.Combine(footage, "Shared", "logo.png");
+        Element element = CreateElement(Path.Combine(_root, "clip.belm"), imagePath);
+
+        using (SharedMediaFolders.Use(folders))
+        {
+            ObjectRegenerator.Regenerate(element, out string json);
+            ObjectRegenerator.Regenerate(element, out Element copy);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(json, Does.Contain("beutl-media:footage/Shared/logo.png"));
+                Assert.That(ImagePath(copy), Is.EqualTo(imagePath));
+            });
+        }
+    }
+
+    [Test]
+    public void MediaFingerprintFile_Update_with_the_project_writes_the_scene_save_keys_and_skips_an_unchanged_file()
+    {
+        string footage = Path.Combine(_root, "footage");
+        var folders = new SharedMediaFolders([new("footage", footage)], Path.Combine(_root, "default"));
+        string projectFolder = Path.Combine(_root, "project");
+        string projectPath = Path.Combine(projectFolder, "project.bep");
+        string scenePath = Path.Combine(projectFolder, "scene.scene");
+        string elementPath = Path.Combine(projectFolder, "clip.belm");
+        string imagePath = Path.Combine(footage, "Shared", "logo.png");
+        (Project project, Scene scene) = CreateProject(projectPath, scenePath, folders);
+        Element element = CreateElement(elementPath, imagePath);
+        scene.Children.Add(element);
+        string mediaUri = FileUri(imagePath).AbsoluteUri;
+        var fingerprints = new Dictionary<string, MediaFileFingerprint>
+        {
+            [mediaUri] = new(4, "AA"),
+        };
+        scene.SetMediaFingerprints(fingerprints);
+        CoreSerializer.StoreToUri(project, project.Uri!);
+        string fingerprintPath = MediaFingerprintFile.GetPath(scenePath);
+        byte[] saved = File.ReadAllBytes(fingerprintPath);
+
+        bool unchanged = MediaFingerprintFile.Update(scene.Uri!, scene.Id.Value, scene.MediaFingerprints, project);
+        string savedKey = ReadJson(fingerprintPath)["Fingerprints"]!.AsObject().Single().Key;
+        byte[] stillSaved = File.ReadAllBytes(fingerprintPath);
+        var changedFingerprints = new Dictionary<string, MediaFileFingerprint>
+        {
+            [mediaUri] = new(5, "BB"),
+        };
+        bool changed = MediaFingerprintFile.Update(scene.Uri!, scene.Id.Value, changedFingerprints, project);
+        JsonObject afterUpdate = ReadJson(fingerprintPath);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(savedKey, Is.EqualTo("beutl-media:footage/Shared/logo.png"));
+            Assert.That(unchanged, Is.False);
+            Assert.That(stillSaved, Is.EqualTo(saved));
+            Assert.That(changed, Is.True);
+            Assert.That(afterUpdate["Fingerprints"]!.AsObject().Single().Key,
+                Is.EqualTo("beutl-media:footage/Shared/logo.png"));
+            Assert.That(afterUpdate["Fingerprints"]![savedKey]!["Sha256"]!.GetValue<string>(), Is.EqualTo("BB"));
+        });
+    }
+
+    private static readonly string[] s_folderNames =
+        ["a#b", "a%41", "50%20off", "two words", "シーン", "シーン #1"];
+
+    private static readonly string[] s_fileNames =
+        ["a#b.png", "a?b.png", "50%20off.png", "a%41.png", "two words.png", "シーン.png", "シーン #1.png"];
+
+    private static IEnumerable<TestCaseData> SpecialNames()
+    {
+        foreach (string folder in s_folderNames)
+        {
+            foreach (string file in s_fileNames)
+            {
+                yield return new TestCaseData(folder, file);
+            }
+        }
+    }
+
+    private static (Project Project, Scene Scene) CreateProject(
+        string projectPath,
+        string scenePath,
+        SharedMediaFolders folders)
+    {
+        var project = new Project { Uri = FileUri(projectPath), SharedMediaFolders = folders };
+        var scene = new Scene(64, 64, "Scene") { Uri = FileUri(scenePath) };
+        project.Items.Add(scene);
+        return (project, scene);
+    }
+
+    private static Element CreateElement(string elementPath, params string[] imagePaths)
+    {
+        var element = new Element
+        {
+            Length = { Value = MediaTime.FromSeconds(1) },
+            Uri = FileUri(elementPath),
+        };
+        foreach (string imagePath in imagePaths)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(imagePath)!);
+            File.WriteAllBytes(imagePath, [0x89, 0x50, 0x4E, 0x47]);
+            var source = new ImageSource();
+            source.ReadFrom(FileUri(imagePath));
+            element.Objects.Add(new SourceImage { Source = { Value = source } });
+        }
+
+        return element;
+    }
+
+    private static string ImagePath(Element element)
+        => element.Objects.OfType<SourceImage>().Single().Source.Value!.Uri.LocalPath;
+
+    private static string[] ImageReferences(string elementPath)
+    {
+        JsonObject json = JsonNode.Parse(File.ReadAllText(elementPath))!.AsObject();
+        return
+        [
+            .. json["Objects"]!.AsArray()
+                .OfType<JsonObject>()
+                .Select(item => item["Source"]!.GetValue<string>()),
+        ];
+    }
+
+    private static string RelativeReference(string elementPath, string imagePath)
+        => Path.GetRelativePath(Path.GetDirectoryName(elementPath)!, imagePath).Replace('\\', '/');
+
+    private static JsonObject ReadJson(string path)
+        => JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+
+    private static Uri FileUri(string path) => UriHelper.CreateFromPath(path);
+
+    private static void CopyDirectory(string source, string destination)
+    {
+        foreach (string directory in Directory.GetDirectories(source, "*", SearchOption.AllDirectories))
+            Directory.CreateDirectory(Path.Combine(destination, Path.GetRelativePath(source, directory)));
+        Directory.CreateDirectory(destination);
+        foreach (string file in Directory.GetFiles(source, "*", SearchOption.AllDirectories))
+            File.Copy(file, Path.Combine(destination, Path.GetRelativePath(source, file)));
+    }
+}

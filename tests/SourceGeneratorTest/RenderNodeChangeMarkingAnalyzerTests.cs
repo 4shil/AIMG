@@ -1295,3 +1295,1301 @@ public sealed class RenderNodeChangeMarkingAnalyzerTests
             internal sealed class SlotNode : RenderNode
             {
                 private readonly Rect[] _bounds = new Rect[1];
+
+                public Rect Peek()
+                {
+                    Rect bounds = _bounds[0];
+                    return bounds;
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds[0]);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "taking an element out leaves the node's recording as valid as it was");
+    }
+
+    [Test]
+    public void AMutatorWritingAnElementAndMarkingTheNode_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class SlotNode : RenderNode
+            {
+                private readonly Rect[] _bounds = new Rect[1];
+
+                public void Update(Rect bounds)
+                {
+                    _bounds[0] = bounds;
+                    MarkChanged();
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds[0]);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "the mark covers an element write as it covers a whole-field assignment");
+    }
+
+    [Test]
+    public void AMutatorDeconstructingIntoTrackedStateWithoutMarking_IsReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class DriftingNode : RenderNode
+            {
+                private Rect _bounds;
+                private float _opacity;
+
+                public void Update(Rect bounds, float opacity)
+                {
+                    (_bounds, _opacity) = (bounds, opacity);
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                    context.Publish(new Rect(_opacity, 0f, 0f, 0f));
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Does.Contain("BESG005"),
+            "a deconstruction changes what Process reads exactly as two assignments would");
+    }
+
+    [Test]
+    public void AMutatorDeconstructingIntoTrackedStateThroughNestedTuples_IsReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class DriftingNode : RenderNode
+            {
+                private Rect _bounds;
+                private float _opacity;
+
+                public void Update(Rect bounds, float opacity)
+                {
+                    (_bounds, (_opacity, _)) = (bounds, (opacity, 0f));
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                    context.Publish(new Rect(_opacity, 0f, 0f, 0f));
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Does.Contain("BESG005"),
+            "a nested tuple still names the node's own state on the left of an assignment");
+    }
+
+    [Test]
+    public void AMutatorDeconstructingIntoTrackedStateAndMarkingTheNode_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class WellBehavedNode : RenderNode
+            {
+                private Rect _bounds;
+                private float _opacity;
+
+                public void Update(Rect bounds, float opacity)
+                {
+                    (_bounds, _opacity) = (bounds, opacity);
+                    MarkChanged();
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                    context.Publish(new Rect(_opacity, 0f, 0f, 0f));
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "the mark covers a deconstruction as it covers a whole-field assignment");
+    }
+
+    [Test]
+    public void AMutatorDeconstructingIntoLocalsOnly_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class QuietNode : RenderNode
+            {
+                private Rect _bounds;
+
+                public void Inspect(Rect bounds, float opacity)
+                {
+                    (Rect candidate, float weight) = (bounds, opacity);
+                    Use(candidate, weight);
+                }
+
+                private static void Use(Rect bounds, float opacity) { }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "writing locals changes nothing the recording was made from");
+    }
+
+    [Test]
+    public void AMutatorReadingTrackedStateThroughATuple_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class QuietNode : RenderNode
+            {
+                private Rect _bounds;
+                private float _opacity;
+
+                public void Report()
+                {
+                    (Rect bounds, float opacity) = (_bounds, _opacity);
+                    Use(bounds, opacity);
+                }
+
+                private static void Use(Rect bounds, float opacity) { }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                    context.Publish(new Rect(_opacity, 0f, 0f, 0f));
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "taking the state out into a tuple leaves the node's recording as valid as it was");
+    }
+
+    [Test]
+    public void AMutatorDeconstructingIntoAnotherNodesState_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class QuietNode : RenderNode
+            {
+                private Rect _bounds;
+                private float _opacity;
+
+                public void UpdateOther(QuietNode other, Rect bounds, float opacity)
+                {
+                    (other._bounds, other._opacity) = (bounds, opacity);
+                    other.MarkChanged();
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                    context.Publish(new Rect(_opacity, 0f, 0f, 0f));
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "another instance's state is not what this node's mark decides");
+    }
+
+    [Test]
+    public void StateReadOnlyInsideAnExecutionCallback_IsStateProcessReads()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class DrawingNode : RenderNode
+            {
+                private float _offset;
+
+                public void SetOffset(float value) => _offset = value;
+
+                public override void Process(RenderNodeContext context)
+                    => context.PaintedSource(bounds => Consume(_offset));
+
+                private static void Consume(float value) { }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Does.Contain("BESG005"),
+            "a node that only the drawing reads is still read by Process, so forgetting the mark is "
+            + "reported rather than left to a stale cached output");
+    }
+
+    [Test]
+    public void AMutatorHandingTheMarkToAScheduler_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using System.Threading.Tasks;
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class ScheduledNode : RenderNode
+            {
+                private Rect _bounds;
+
+                public void Update(Rect bounds)
+                {
+                    _bounds = bounds;
+                    Task.Run(MarkChanged);
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "handing the mark to a scheduler is still marking, and a rule that demanded an invocation "
+            + "would reject it");
+    }
+
+    [Test]
+    public void AMutatorInvokingTheMarkThroughADelegate_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using System;
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class DeferredNode : RenderNode
+            {
+                private Rect _bounds;
+
+                public void Update(Rect bounds)
+                {
+                    _bounds = bounds;
+                    Action mark = MarkChanged;
+                    mark();
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "the mark runs, so the node is correct, however the invocation is spelled");
+    }
+
+    [Test]
+    public void APrivateHelperWhoseOnlyCallerMarks_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class DriftingNode : RenderNode
+            {
+                private Rect _bounds;
+
+                private bool SetBounds(Rect bounds)
+                {
+                    if (_bounds == bounds)
+                        return false;
+
+                    _bounds = bounds;
+                    return true;
+                }
+
+                public bool Update(Rect bounds)
+                {
+                    bool changed = SetBounds(bounds);
+                    if (changed)
+                        MarkChanged();
+
+                    return changed;
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "nothing outside the node can reach the write except through an update that marks, so there "
+            + "is no way to leave this node holding a recording of the old bounds");
+    }
+
+    [Test]
+    public void APublicMutatorAMarkingMemberAlsoCalls_IsReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class DriftingNode : RenderNode
+            {
+                private Rect _bounds;
+                private float _opacity;
+
+                public void UpdateBounds(Rect bounds)
+                {
+                    _bounds = bounds;
+                }
+
+                public void UpdateAll(Rect bounds, float opacity)
+                {
+                    UpdateBounds(bounds);
+                    _opacity = opacity;
+                    MarkChanged();
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                    context.Publish(new Rect(_opacity, 0, 0, 0));
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Does.Contain("BESG005"),
+            "a public mutator is its own way in, so a marking caller elsewhere says nothing about the "
+            + "holder that calls this one on its own");
+    }
+
+    [Test]
+    public void ABaseHelperWhoseDerivedCallerMarks_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal abstract class ShapeRenderNode : RenderNode
+            {
+                protected ShapeRenderNode(Rect bounds) => Bounds = bounds;
+
+                protected Rect Bounds { get; private set; }
+
+                protected bool Update(Rect bounds)
+                {
+                    if (Bounds == bounds)
+                        return false;
+
+                    Bounds = bounds;
+                    return true;
+                }
+            }
+
+            internal sealed class BoxRenderNode : ShapeRenderNode
+            {
+                private float _radius;
+
+                public BoxRenderNode(Rect bounds, float radius)
+                    : base(bounds)
+                {
+                    _radius = radius;
+                }
+
+                public bool Update(Rect bounds, float radius)
+                {
+                    bool changed = Update(bounds);
+                    if (_radius != radius)
+                    {
+                        _radius = radius;
+                        changed = true;
+                    }
+
+                    if (changed)
+                        MarkChanged();
+
+                    return changed;
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(Bounds);
+                    context.Publish(new Rect(_radius, 0, 0, 0));
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "the derived update marks for the whole change, so neither half of it is a node going stale");
+    }
+
+    [Test]
+    public void AnUnmarkedMutatorOnABaseType_IsReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal abstract class ShapeRenderNode : RenderNode
+            {
+                protected Rect Bounds { get; private set; }
+
+                protected void UpdateBounds(Rect bounds) => Bounds = bounds;
+            }
+
+            internal sealed class BoxRenderNode : ShapeRenderNode
+            {
+                public void Update(Rect bounds) => UpdateBounds(bounds);
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(Bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Does.Contain("BESG005"),
+            "the base declares the mutator and the derived node's Process reads what it writes, so this "
+            + "node goes stale for a write no member of its own type list carries");
+    }
+
+    [Test]
+    public void AMutatorOnABaseTypeThatMarksTheNode_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal abstract class ShapeRenderNode : RenderNode
+            {
+                protected Rect Bounds { get; private set; }
+
+                protected void UpdateBounds(Rect bounds)
+                {
+                    Bounds = bounds;
+                    MarkChanged();
+                }
+            }
+
+            internal sealed class BoxRenderNode : ShapeRenderNode
+            {
+                public void Update(Rect bounds) => UpdateBounds(bounds);
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(Bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "the mark is what the rule asks for, wherever in the chain the write is declared");
+    }
+
+    [Test]
+    public void AMutatorOnABaseTypeWritingStateProcessDoesNotRead_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal abstract class ShapeRenderNode : RenderNode
+            {
+                private Rect _measured;
+
+                protected Rect Bounds { get; private set; }
+
+                public Rect Measured => _measured;
+
+                protected void Measure(Rect bounds) => _measured = bounds;
+            }
+
+            internal sealed class BoxRenderNode : ShapeRenderNode
+            {
+                public void Update(Rect bounds) => Measure(bounds);
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(Bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "no recording was built from the field the base writes, so nothing about it can go stale");
+    }
+
+    [Test]
+    public void AnUnmarkedMutatorOnABaseTypeWithItsOwnProcess_IsReportedOnce()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal class ShapeRenderNode : RenderNode
+            {
+                protected Rect Bounds { get; private set; }
+
+                protected void UpdateBounds(Rect bounds) => Bounds = bounds;
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(Bounds);
+                }
+            }
+
+            internal sealed class BoxRenderNode : ShapeRenderNode
+            {
+                public void Update(Rect bounds) => UpdateBounds(bounds);
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(Bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Where(static d => d.Id == "BESG005"),
+            Has.Exactly(1).Items,
+            "the base reads the same state its own Process reads, so its analysis already reports the "
+            + "write; saying it again once per derived node would report one line as many times as the "
+            + "type is inherited");
+    }
+
+    private static ImmutableArray<Diagnostic> AnalyzeRefLocal(
+        string update,
+        string declarations = "",
+        CancellationToken cancellationToken = default)
+        => Analyze($$"""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class AliasingNode : RenderNode
+            {
+                private Rect _bounds;
+                private Rect _other;
+                private readonly Rect[] _slots = new Rect[1];
+                {{declarations}}
+
+                public void Update(Rect bounds, Rect scratch)
+                {
+                    {{update}}
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                    context.Publish(_slots[0]);
+                }
+            }
+            """, CSharpParseOptions.Default, cancellationToken);
+
+    [TestCase("ref Rect alias = ref _bounds; alias = bounds;")]
+    [TestCase("ref Rect alias = ref this._bounds; alias = bounds;")]
+    [TestCase("ref Rect alias = ref _slots[0]; alias = bounds;")]
+    [TestCase("ref Rect first = ref _bounds; ref Rect second = ref first; second = bounds;")]
+    [TestCase("ref Rect alias = ref _bounds; (alias, _) = (bounds, 0);")]
+    [TestCase("ref Rect first = ref _bounds; ref Rect second = ref first; second = ref first; second = bounds;")]
+    public void AWriteThroughARefLocalBoundToTrackedState_IsReported(string update)
+    {
+        ImmutableArray<Diagnostic> diagnostics = AnalyzeRefLocal(update);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Does.Contain("BESG005"),
+            "the local names the node's own storage, so writing through it changes what Process reads");
+    }
+
+    [Test]
+    public void ADeepChainOfRebindings_IsResolvedInLinearTime()
+    {
+        // Each local is bound twice to the one before it; without a cache that doubles the work per level.
+        var update = new System.Text.StringBuilder("ref Rect a0 = ref _bounds;");
+        for (int i = 1; i <= 40; i++)
+            update.Append($" ref Rect a{i} = ref a{i - 1}; a{i} = ref a{i - 1};");
+        update.Append(" a40 = bounds;");
+
+        // The analyzer observes the analysis token, so a resolution gone exponential is stopped here and fails
+        // the test rather than hanging the run or burning CPU after it.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        ImmutableArray<Diagnostic> diagnostics = default;
+
+        Assert.That(
+            () => diagnostics = AnalyzeRefLocal(update.ToString(), cancellationToken: timeout.Token),
+            Throws.Nothing,
+            "forty levels of double bindings take 2^40 resolutions without a cache");
+        Assert.That(diagnostics.Select(static d => d.Id), Does.Contain("BESG005"));
+    }
+
+    [TestCase("ref Rect alias = ref _bounds; alias = bounds; MarkChanged();", TestName = "marked")]
+    [TestCase("ref Rect alias = ref _other; alias = bounds;", TestName = "untracked state")]
+    [TestCase("ref Rect alias = ref scratch; alias = bounds;", TestName = "a parameter")]
+    [TestCase("ref Rect alias = ref _bounds; alias = ref _other; alias = bounds;", TestName = "rebound off the state")]
+    [TestCase("ref readonly Rect alias = ref _bounds; Rect copy = alias;", TestName = "read only")]
+    [TestCase("ref Rect alias = ref _bounds; Rect copy = alias;", TestName = "read through the alias")]
+    public void ARefLocalThatDoesNotProvablyWriteTrackedState_IsNotReported(string update)
+    {
+        ImmutableArray<Diagnostic> diagnostics = AnalyzeRefLocal(update);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "the write is marked, lands on storage Process does not read, or may land elsewhere; a "
+            + "flow-insensitive walk cannot tell a rebound local's target, and this rule does not guess");
+    }
+
+    [Test]
+    public void AMutatorAddingToACollectionProcessReads_IsReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using System.Collections.Generic;
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class DriftingNode : RenderNode
+            {
+                private readonly List<Rect> _items = new();
+
+                public void Update(Rect bounds)
+                {
+                    _items.Add(bounds);
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    foreach (Rect item in _items)
+                        context.Publish(item);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Does.Contain("BESG005"),
+            "the list Process reads holds something it did not before, so the recording built from the "
+            + "old contents is as stale as one built from an overwritten field");
+    }
+
+    [Test]
+    public void AMutatorAddingThroughAConditionalAccess_IsReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using System.Collections.Generic;
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class DriftingNode : RenderNode
+            {
+                private List<Rect>? _items;
+
+                public void Update(Rect bounds)
+                {
+                    _items?.Add(bounds);
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    if (_items is null)
+                        return;
+
+                    foreach (Rect item in _items)
+                        context.Publish(item);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Does.Contain("BESG005"),
+            "a conditional access spells the receiver once, in front of the chain, and the call it guards "
+            + "is the same call on the same state");
+    }
+
+    [Test]
+    public void AMutatorMarkingAfterAddingToACollection_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using System.Collections.Generic;
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class WellBehavedNode : RenderNode
+            {
+                private readonly List<Rect> _items = new();
+
+                public void Update(Rect bounds)
+                {
+                    _items.Add(bounds);
+                    MarkChanged();
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    foreach (Rect item in _items)
+                        context.Publish(item);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "the mark is what the rule asks for, however the contents changed");
+    }
+
+    [Test]
+    public void AMemberOnlyReadingACollection_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using System.Collections.Generic;
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class WellBehavedNode : RenderNode
+            {
+                private readonly List<Rect> _items = new();
+
+                public bool Holds(Rect bounds) => _items.Contains(bounds);
+
+                public int Find(Rect bounds) => _items.IndexOf(bounds);
+
+                public int Count => _items.Count;
+
+                public override void Process(RenderNodeContext context)
+                {
+                    foreach (Rect item in _items)
+                        context.Publish(item);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "Contains, IndexOf and Count answer a question about the list and leave it as it was, so a "
+            + "rule that asked for a mark here would ask it of every read");
+    }
+
+    [Test]
+    public void AMutatorAddingToACollectionProcessDoesNotRead_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using System.Collections.Generic;
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class WellBehavedNode : RenderNode
+            {
+                private readonly List<Rect> _measured = new();
+                private Rect _bounds;
+
+                public void Measure(Rect bounds) => _measured.Add(bounds);
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "no recording was built from that list, so nothing about it can go stale");
+    }
+
+    [Test]
+    public void AMemberCallingAMutatorNameOnAnImmutableValue_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using System;
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class WellBehavedNode : RenderNode
+            {
+                private string _label = string.Empty;
+                private TimeSpan _offset;
+
+                public string Sanitized() => _label.Replace(" ", string.Empty);
+
+                public TimeSpan Delayed(TimeSpan delay) => _offset.Add(delay);
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(new Rect(_label.Length, (float)_offset.TotalSeconds, 0, 0));
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "a string and a readonly struct answer with a new value and leave the state holding what it "
+            + "held, so the mutator name on one of them writes nothing");
+    }
+
+    [Test]
+    public void AMutatorMarkingOnlyInAnUninvokedLocalFunction_IsReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class DriftingNode : RenderNode
+            {
+                private Rect _bounds;
+
+                public void Update(Rect bounds)
+                {
+                    _bounds = bounds;
+
+                    void Invalidate() => MarkChanged();
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Does.Contain("BESG005"),
+            "nothing names the local function, so the mark inside it is not in the program the author "
+            + "ships and the node renders stale content");
+    }
+
+    [Test]
+    public void AMutatorMarkingOnlyInAnUninvokedLambda_IsReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using System;
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class DriftingNode : RenderNode
+            {
+                private Rect _bounds;
+
+                public void Update(Rect bounds)
+                {
+                    _bounds = bounds;
+                    Action invalidate = () => MarkChanged();
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Does.Contain("BESG005"),
+            "the delegate is made and never invoked, so the mark inside it never runs");
+    }
+
+    [Test]
+    public void AMutatorInvokingTheLocalFunctionThatMarks_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class WellBehavedNode : RenderNode
+            {
+                private Rect _bounds;
+
+                public void Update(Rect bounds)
+                {
+                    _bounds = bounds;
+                    Invalidate();
+
+                    void Invalidate() => MarkChanged();
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "the local function runs, so the mark runs with it");
+    }
+
+    [Test]
+    public void AMutatorHandingAMarkingLambdaToAScheduler_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using System.Threading.Tasks;
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class ScheduledNode : RenderNode
+            {
+                private Rect _bounds;
+
+                public void Update(Rect bounds)
+                {
+                    _bounds = bounds;
+                    Task.Run(() => MarkChanged());
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "the lambda is handed to a scheduler, which is still marking");
+    }
+
+    [Test]
+    public void AMutatorMarkingOnlyInAConditionalHelper_IsReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using System.Diagnostics;
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class DriftingNode : RenderNode
+            {
+                private Rect _bounds;
+
+                public void Update(Rect bounds)
+                {
+                    _bounds = bounds;
+                    Invalidate();
+                }
+
+                [Conditional("DEBUG")]
+                private void Invalidate() => MarkChanged();
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Does.Contain("BESG005"),
+            "without DEBUG the compiler removes the call, so the shipped mutator never marks");
+    }
+
+    [Test]
+    public void AMutatorMarkingInAConditionalHelper_IsNotReportedWhenTheSymbolIsDefined()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze(
+            """
+            using System.Diagnostics;
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class WellBehavedNode : RenderNode
+            {
+                private Rect _bounds;
+
+                public void Update(Rect bounds)
+                {
+                    _bounds = bounds;
+                    Invalidate();
+                }
+
+                [Conditional("DEBUG")]
+                private void Invalidate() => MarkChanged();
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                }
+            }
+            """,
+            CSharpParseOptions.Default.WithPreprocessorSymbols("DEBUG"));
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "DEBUG is defined, so the call to the helper is compiled and the mark runs");
+    }
+
+    [Test]
+    public void AMutatorMarkingInAMultiplyConditionalHelper_IsNotReportedWhenOneSymbolIsDefined()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze(
+            """
+            using System.Diagnostics;
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class WellBehavedNode : RenderNode
+            {
+                private Rect _bounds;
+
+                public void Update(Rect bounds)
+                {
+                    _bounds = bounds;
+                    Invalidate();
+                }
+
+                [Conditional("DEBUG")]
+                [Conditional("TRACE")]
+                private void Invalidate() => MarkChanged();
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                }
+            }
+            """,
+            CSharpParseOptions.Default.WithPreprocessorSymbols("TRACE"));
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "TRACE is defined, so the call is compiled however many other symbols are named");
+    }
+
+    [Test]
+    public void AMutatorWhoseMarkingLocalFunctionIsNamedOnlyFromAnUninvokedLambda_IsReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using System;
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class DriftingNode : RenderNode
+            {
+                private Rect _bounds;
+
+                public void Update(Rect bounds)
+                {
+                    _bounds = bounds;
+
+                    Action unused = () => Invalidate();
+
+                    void Invalidate() => MarkChanged();
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Does.Contain("BESG005"),
+            "nothing that runs names the local function, so the mark inside it is not in the shipped "
+            + "program however plainly the source spells it");
+    }
+
+    [Test]
+    public void AMutatorMarkingOnlyInADiscardedLambda_IsReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using System;
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class DriftingNode : RenderNode
+            {
+                private Rect _bounds;
+
+                public void Update(Rect bounds)
+                {
+                    _bounds = bounds;
+                    _ = (Action)(() => MarkChanged());
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Does.Contain("BESG005"),
+            "the delegate is discarded where it is made, so the mark inside it can never run");
+    }
+
+    [Test]
+    public void AMutatorWhoseAssignmentAndMarkBothSitInAnUninvokedLocalFunction_IsNotReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class QuietNode : RenderNode
+            {
+                private Rect _bounds;
+
+                public void Update(Rect bounds)
+                {
+                    void Apply()
+                    {
+                        _bounds = bounds;
+                        MarkChanged();
+                    }
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Is.Empty,
+            "nothing runs, so there is no recording for this member to leave stale");
+    }
+
+    [Test]
+    public void AMutatorAssigningFromAnInvokedLocalFunction_IsReported()
+    {
+        ImmutableArray<Diagnostic> diagnostics = Analyze("""
+            using Beutl.Graphics;
+            using Beutl.Graphics.Rendering;
+
+            internal sealed class DriftingNode : RenderNode
+            {
+                private Rect _bounds;
+
+                public void Update(Rect bounds)
+                {
+                    Apply();
+
+                    void Apply() => _bounds = bounds;
+                }
+
+                public override void Process(RenderNodeContext context)
+                {
+                    context.Publish(_bounds);
+                }
+            }
+            """);
+
+        Assert.That(
+            diagnostics.Select(static d => d.Id),
+            Does.Contain("BESG005"),
+            "the local function runs and nothing marks, so the node renders stale content");
+    }
+
+    private static ImmutableArray<Diagnostic> Analyze(string source)
+        => Analyze(source, CSharpParseOptions.Default);
+
+    /// <summary>Runs the analyzer over <paramref name="source"/> parsed with <paramref name="parseOptions"/>.</summary>
+    /// <remarks>
+    /// The parse options are a parameter for the sake of the preprocessor symbols: a <c>[Conditional]</c>
+    /// call is kept or dropped by the symbols defined where it is written, so a harness that could not vary
+    /// them could not tell a mark the build keeps from one it removes.
+    /// </remarks>
+    private static ImmutableArray<Diagnostic> Analyze(
+        string source,
+        CSharpParseOptions parseOptions,
+        CancellationToken cancellationToken = default)
+    {
+        CSharpCompilation compilation = CreateCompilation(source, parseOptions);
+
+        // A source that does not bind produces no analyzer diagnostics, which would let a "stays accepted"
+        // case pass without the analyzer ever having looked at it.
+        Assert.That(
+            compilation.GetDiagnostics().Where(static d => d.Severity == DiagnosticSeverity.Error),
+            Is.Empty,
+            "the test source must compile, or the assertions below prove nothing");
+
+        return compilation
+            .WithAnalyzers([new RenderNodeChangeMarkingAnalyzer()])
+            .GetAnalyzerDiagnosticsAsync(cancellationToken)
+            .GetAwaiter()
+            .GetResult();
+    }
+
+    private static readonly CSharpCompilation BaseCompilation = CSharpCompilation.Create(
+        "AnalyzerTest",
+        [CSharpSyntaxTree.ParseText(RenderNodeStubs)],
+        CompilationReferences.Framework,
+        new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+
+    private static CSharpCompilation CreateCompilation(string source, CSharpParseOptions parseOptions)
+    {
+        CSharpCompilation compilation = parseOptions.Equals(CSharpParseOptions.Default)
+            ? BaseCompilation
+            : BaseCompilation.RemoveAllSyntaxTrees()
+                .AddSyntaxTrees(CSharpSyntaxTree.ParseText(RenderNodeStubs, parseOptions));
+        return compilation.AddSyntaxTrees(CSharpSyntaxTree.ParseText(source, parseOptions));
+    }
+}

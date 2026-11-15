@@ -603,3 +603,608 @@ public class SceneCompositorTests
         Scene scene = CreateScene(_basePath);
         Element layer0 = CreateElement(_basePath, isEnabled: true, new TestGraphicsObject());
         layer0.ZIndex.Value = 0;
+        Element layer1 = CreateElement(_basePath, isEnabled: true, new TestGraphicsObject());
+        layer1.ZIndex.Value = 1;
+        scene.Children.Add(layer0);
+        scene.Children.Add(layer1);
+        scene.Layers.Add(CreateLayer(0));
+        scene.Layers.Add(CreateLayer(1, solo: true));
+        using var compositor = new SceneCompositor(scene, RenderServices);
+
+        CompositionFrame frame = compositor.EvaluateGraphics(MediaTime.FromSeconds(0.5));
+
+        Assert.That(frame.Objects.Length, Is.EqualTo(1));
+        Assert.That(frame.Objects[0].GetOriginal(), Is.SameAs(layer1.Objects[0]));
+    }
+
+    [Test]
+    public void EvaluateAudio_MultipleSolos_AreNonExclusive()
+    {
+        Scene scene = CreateScene(_basePath);
+        Element z0 = CreateElement(_basePath, isEnabled: true, new TestAudioObject());
+        z0.ZIndex.Value = 0;
+        Element z1 = CreateElement(_basePath, isEnabled: true, new TestAudioObject());
+        z1.ZIndex.Value = 1;
+        Element z2 = CreateElement(_basePath, isEnabled: true, new TestAudioObject());
+        z2.ZIndex.Value = 2;
+        scene.Children.Add(z0);
+        scene.Children.Add(z1);
+        scene.Children.Add(z2);
+        scene.Layers.Add(CreateLayer(0, solo: true));
+        scene.Layers.Add(CreateLayer(1));
+        scene.Layers.Add(CreateLayer(2, solo: true));
+        using var compositor = new SceneCompositor(scene, RenderServices);
+
+        CompositionFrame frame = compositor.EvaluateAudio(
+            new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(1)));
+
+        Assert.That(frame.Objects.Length, Is.EqualTo(2));
+        Assert.That(frame.Objects.Select(o => o.GetOriginal()),
+            Is.EquivalentTo(new[] { z0.Objects[0], z2.Objects[0] }));
+    }
+
+    [Test]
+    public void EvaluateGraphics_Solo_LayerWithoutModelIsExcluded()
+    {
+        Scene scene = CreateScene(_basePath);
+        Element soloed = CreateElement(_basePath, isEnabled: true, new TestGraphicsObject());
+        soloed.ZIndex.Value = 0;
+        Element modelless = CreateElement(_basePath, isEnabled: true, new TestGraphicsObject());
+        modelless.ZIndex.Value = 5;
+        scene.Children.Add(soloed);
+        scene.Children.Add(modelless);
+        scene.Layers.Add(CreateLayer(0, solo: true));
+        using var compositor = new SceneCompositor(scene, RenderServices);
+
+        CompositionFrame frame = compositor.EvaluateGraphics(MediaTime.FromSeconds(0.5));
+
+        Assert.That(frame.Objects.Length, Is.EqualTo(1));
+        Assert.That(frame.Objects[0].GetOriginal(), Is.SameAs(soloed.Objects[0]));
+    }
+
+    [Test]
+    public void EvaluateGraphics_VideoMutedLayer_ExcludedFromGraphics()
+    {
+        Scene scene = CreateScene(_basePath);
+        Element z0 = CreateElement(_basePath, isEnabled: true, new TestGraphicsObject());
+        z0.ZIndex.Value = 0;
+        Element z1 = CreateElement(_basePath, isEnabled: true, new TestGraphicsObject());
+        z1.ZIndex.Value = 1;
+        scene.Children.Add(z0);
+        scene.Children.Add(z1);
+        scene.Layers.Add(CreateLayer(0, videoMuted: true));
+        scene.Layers.Add(CreateLayer(1));
+        using var compositor = new SceneCompositor(scene, RenderServices);
+
+        CompositionFrame frame = compositor.EvaluateGraphics(MediaTime.FromSeconds(0.5));
+
+        Assert.That(frame.Objects.Length, Is.EqualTo(1));
+        Assert.That(frame.Objects[0].GetOriginal(), Is.SameAs(z1.Objects[0]));
+    }
+
+    [Test]
+    public void EvaluateAudio_VideoMutedLayer_StillComposesAudio()
+    {
+        Scene scene = CreateScene(_basePath);
+        Element z0 = CreateElement(_basePath, isEnabled: true, new TestAudioObject());
+        z0.ZIndex.Value = 0;
+        scene.Children.Add(z0);
+        scene.Layers.Add(CreateLayer(0, videoMuted: true));
+        using var compositor = new SceneCompositor(scene, RenderServices);
+
+        CompositionFrame frame = compositor.EvaluateAudio(
+            new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(1)));
+
+        Assert.That(frame.Objects.Length, Is.EqualTo(1));
+        Assert.That(frame.Objects[0].GetOriginal(), Is.SameAs(z0.Objects[0]));
+    }
+
+    [Test]
+    public void EvaluateAudio_AudioMutedLayer_ExcludedFromAudio()
+    {
+        Scene scene = CreateScene(_basePath);
+        Element z0 = CreateElement(_basePath, isEnabled: true, new TestAudioObject());
+        z0.ZIndex.Value = 0;
+        Element z1 = CreateElement(_basePath, isEnabled: true, new TestAudioObject());
+        z1.ZIndex.Value = 1;
+        scene.Children.Add(z0);
+        scene.Children.Add(z1);
+        scene.Layers.Add(CreateLayer(0, audioMuted: true));
+        scene.Layers.Add(CreateLayer(1));
+        using var compositor = new SceneCompositor(scene, RenderServices);
+
+        CompositionFrame frame = compositor.EvaluateAudio(
+            new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(1)));
+        CompositionEligibility eligibility = frame.Eligibility
+            ?? throw new AssertionException("Audio evaluation must capture eligibility.");
+
+        Assert.That(frame.Objects.Length, Is.EqualTo(1));
+        Assert.That(frame.Objects[0].GetOriginal(), Is.SameAs(z1.Objects[0]));
+        Assert.That(eligibility.Contains(z0.Objects[0]), Is.False);
+        Assert.That(eligibility.Contains(z1.Objects[0]), Is.True);
+    }
+
+    [Test]
+    public void CompositionEligibility_UsesReferenceIdentity()
+    {
+        var first = new ValueEqualEligibilityObject();
+        var second = new ValueEqualEligibilityObject();
+        var eligibility = new CompositionEligibility([first]);
+
+        Assert.That(eligibility.Contains(first), Is.True);
+        Assert.That(eligibility.Contains(second), Is.False);
+    }
+
+    [Test]
+    public void EvaluateGraphics_AudioMutedLayer_StillComposesGraphics()
+    {
+        Scene scene = CreateScene(_basePath);
+        Element z0 = CreateElement(_basePath, isEnabled: true, new TestGraphicsObject());
+        z0.ZIndex.Value = 0;
+        scene.Children.Add(z0);
+        scene.Layers.Add(CreateLayer(0, audioMuted: true));
+        using var compositor = new SceneCompositor(scene, RenderServices);
+
+        CompositionFrame frame = compositor.EvaluateGraphics(MediaTime.FromSeconds(0.5));
+
+        Assert.That(frame.Objects.Length, Is.EqualTo(1));
+        Assert.That(frame.Objects[0].GetOriginal(), Is.SameAs(z0.Objects[0]));
+        Assert.That(frame.Eligibility, Is.Null,
+            "Graphics frames do not consume eligibility and must not allocate a scene-wide snapshot.");
+    }
+
+    [Test]
+    public void EvaluateGraphics_LockedElement_StillEvaluated()
+    {
+        Scene scene = CreateScene(_basePath);
+        Element element = CreateElement(_basePath, isEnabled: true, new TestGraphicsObject());
+        element.IsLocked.Value = true;
+        scene.Children.Add(element);
+        using var compositor = new SceneCompositor(scene, RenderServices);
+
+        CompositionFrame frame = compositor.EvaluateGraphics(MediaTime.FromSeconds(0.5));
+
+        Assert.That(frame.Objects.Length, Is.EqualTo(1));
+        Assert.That(frame.Objects[0].GetOriginal(), Is.SameAs(element.Objects[0]));
+    }
+
+    [Test]
+    public void EvaluateGraphics_SoloToggledBetweenEvaluations_IsReflected()
+    {
+        Scene scene = CreateScene(_basePath);
+        Element z0 = CreateElement(_basePath, isEnabled: true, new TestGraphicsObject());
+        z0.ZIndex.Value = 0;
+        Element z1 = CreateElement(_basePath, isEnabled: true, new TestGraphicsObject());
+        z1.ZIndex.Value = 1;
+        scene.Children.Add(z0);
+        scene.Children.Add(z1);
+        TimelineLayer layer1 = CreateLayer(1);
+        scene.Layers.Add(CreateLayer(0));
+        scene.Layers.Add(layer1);
+        using var compositor = new SceneCompositor(scene, RenderServices);
+
+        Assert.That(compositor.EvaluateGraphics(MediaTime.FromSeconds(0.5)).Objects.Length, Is.EqualTo(2));
+
+        layer1.IsSolo.Value = true;
+        CompositionFrame frame = compositor.EvaluateGraphics(MediaTime.FromSeconds(0.5));
+
+        Assert.That(frame.Objects.Length, Is.EqualTo(1));
+        Assert.That(frame.Objects[0].GetOriginal(), Is.SameAs(z1.Objects[0]));
+    }
+
+    [Test]
+    public void EvaluateGraphics_MuteToggledBetweenEvaluations_IsReflected()
+    {
+        Scene scene = CreateScene(_basePath);
+        Element element = CreateElement(_basePath, isEnabled: true, new TestGraphicsObject());
+        scene.Children.Add(element);
+        TimelineLayer layer = CreateLayer(0);
+        scene.Layers.Add(layer);
+        using var compositor = new SceneCompositor(scene, RenderServices);
+
+        Assert.That(compositor.EvaluateGraphics(MediaTime.FromSeconds(0.5)).Objects.Length, Is.EqualTo(1));
+
+        layer.IsVideoMuted.Value = true;
+
+        Assert.That(compositor.EvaluateGraphics(MediaTime.FromSeconds(0.5)).Objects, Is.Empty);
+    }
+
+    [Test]
+    public void EvaluateGraphics_LayerAddedBetweenEvaluations_IsReflected()
+    {
+        Scene scene = CreateScene(_basePath);
+        Element element = CreateElement(_basePath, isEnabled: true, new TestGraphicsObject());
+        scene.Children.Add(element);
+        using var compositor = new SceneCompositor(scene, RenderServices);
+
+        Assert.That(compositor.EvaluateGraphics(MediaTime.FromSeconds(0.5)).Objects.Length, Is.EqualTo(1));
+
+        scene.Layers.Add(CreateLayer(0, videoMuted: true));
+
+        Assert.That(compositor.EvaluateGraphics(MediaTime.FromSeconds(0.5)).Objects, Is.Empty);
+    }
+
+    [Test]
+    public void EvaluateGraphics_LayerZIndexChangedBetweenEvaluations_IsReflected()
+    {
+        Scene scene = CreateScene(_basePath);
+        Element element = CreateElement(_basePath, isEnabled: true, new TestGraphicsObject());
+        element.ZIndex.Value = 1;
+        scene.Children.Add(element);
+        TimelineLayer layer = CreateLayer(0, videoMuted: true);
+        scene.Layers.Add(layer);
+        using var compositor = new SceneCompositor(scene, RenderServices);
+
+        Assert.That(compositor.EvaluateGraphics(MediaTime.FromSeconds(0.5)).Objects.Length, Is.EqualTo(1));
+
+        layer.ZIndex.Value = 1;
+
+        Assert.That(compositor.EvaluateGraphics(MediaTime.FromSeconds(0.5)).Objects, Is.Empty);
+    }
+
+    [Test]
+    public void EvaluateGraphics_CompositorForceOriginalTrue_SeedsPreferProxyFalse()
+    {
+        Scene scene = CreateScene(_basePath);
+        var capture = new SceneCompositorContextCaptureDrawable();
+        scene.Children.Add(CreateElement(_basePath, isEnabled: true, capture));
+        using var compositor = new SceneCompositor(scene, RenderServices) { ForceOriginalSource = true };
+
+        compositor.EvaluateGraphics(MediaTime.FromSeconds(0.5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(capture.CapturedPreferProxy, Has.Count.EqualTo(1));
+            Assert.That(capture.CapturedPreferProxy[0], Is.False);
+        });
+    }
+
+    [TestCase(PreviewSourceMode.PreferProxy, true)]
+    [TestCase(PreviewSourceMode.ForceOriginal, false)]
+    public void EvaluateGraphics_CompositorForceOriginalFalse_SeedsPreferProxyFromGlobalConfig(
+        PreviewSourceMode mode, bool expectedPreferProxy)
+    {
+        PreviewSourceMode original = _testConfiguration.EditorConfig.PreviewSourceMode.Value;
+        try
+        {
+            _testConfiguration.EditorConfig.PreviewSourceMode.Value = mode;
+            Scene scene = CreateScene(_basePath);
+            var capture = new SceneCompositorContextCaptureDrawable();
+            scene.Children.Add(CreateElement(_basePath, isEnabled: true, capture));
+            using var compositor = new SceneCompositor(scene, RenderServices);
+
+            compositor.EvaluateGraphics(MediaTime.FromSeconds(0.5));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(capture.CapturedPreferProxy, Has.Count.EqualTo(1));
+                Assert.That(capture.CapturedPreferProxy[0], Is.EqualTo(expectedPreferProxy));
+            });
+        }
+        finally
+        {
+            _testConfiguration.EditorConfig.PreviewSourceMode.Value = original;
+        }
+    }
+
+
+    // The dangerous export configuration: the compositor forces original decode while the global
+    // preview mode prefers proxies. Without SceneDrawable's propagation the nested compositor
+    // would seed PreferProxy from the global config and export a referenced scene from proxies.
+    [Test]
+    public void EvaluateGraphics_ExportForceOriginal_OverridesPreferProxyConfigInReferencedScene()
+    {
+        PreviewSourceMode original = _testConfiguration.EditorConfig.PreviewSourceMode.Value;
+        try
+        {
+            _testConfiguration.EditorConfig.PreviewSourceMode.Value = PreviewSourceMode.PreferProxy;
+            Scene childScene = CreateScene(_basePath);
+            var capture = new SceneCompositorContextCaptureDrawable();
+            childScene.Children.Add(CreateElement(_basePath, isEnabled: true, capture));
+            Scene parentScene = CreateScene(_basePath);
+            var sceneDrawable = new SceneDrawable();
+            sceneDrawable.ReferencedScene.Expression = SceneReferenceTestHelper.Create(parentScene, childScene);
+            parentScene.Children.Add(CreateElement(_basePath, isEnabled: true, sceneDrawable));
+            using var compositor = new SceneCompositor(parentScene, RenderServices) { ForceOriginalSource = true };
+
+            compositor.EvaluateGraphics(MediaTime.FromSeconds(0.5));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(capture.CapturedPreferProxy, Has.Count.EqualTo(1));
+                Assert.That(capture.CapturedPreferProxy[0], Is.False);
+            });
+        }
+        finally
+        {
+            _testConfiguration.EditorConfig.PreviewSourceMode.Value = original;
+        }
+    }
+
+    [Test]
+    public void EvaluateAudio_ExportForceOriginal_PropagatesIntoReferencedSceneSound()
+    {
+        PreviewSourceMode original = _testConfiguration.EditorConfig.PreviewSourceMode.Value;
+        try
+        {
+            _testConfiguration.EditorConfig.PreviewSourceMode.Value = PreviewSourceMode.PreferProxy;
+            Scene childScene = CreateScene(_basePath);
+            Scene parentScene = CreateScene(_basePath);
+            var sceneSound = new SceneSound();
+            sceneSound.ReferencedScene.Expression = SceneReferenceTestHelper.Create(parentScene, childScene);
+            parentScene.Children.Add(CreateElement(_basePath, isEnabled: true, sceneSound));
+            using var compositor = new SceneCompositor(parentScene, RenderServices) { ForceOriginalSource = true };
+
+            CompositionFrame frame = compositor.EvaluateAudio(
+                new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(1)));
+
+            var resource = (SceneSound.Resource)frame.Objects[0];
+            Assert.Multiple(() =>
+            {
+                Assert.That(resource._compositor, Is.Not.Null);
+                Assert.That(resource._compositor!.ForceOriginalSource, Is.True);
+            });
+        }
+        finally
+        {
+            _testConfiguration.EditorConfig.PreviewSourceMode.Value = original;
+        }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ReferencedSceneSoundKeepsTheHostPresetAndLiveSourceMode(bool forceOriginal)
+    {
+        _testConfiguration.ProxyStoreConfig.DefaultPreset.Value = (int)ProxyPreset.Half;
+        Scene child = CreateScene(_basePath);
+        Scene parent = CreateScene(_basePath);
+        CompositionContext? captured = null;
+        var capture = new EvaluationCaptureSound { OnEvaluate = context => captured = context };
+        child.Children.Add(CreateElement(_basePath, isEnabled: true, capture));
+        var sound = new SceneSound();
+        sound.ReferencedScene.Expression = SceneReferenceTestHelper.Create(parent, child);
+        parent.Children.Add(CreateElement(_basePath, isEnabled: true, sound));
+        using var compositor = new SceneCompositor(parent, RenderServices)
+        {
+            ForceOriginalSource = forceOriginal
+        };
+        var range = new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(1));
+        var resource = (SceneSound.Resource)compositor.EvaluateAudio(range).Objects.Single();
+        resource._compositor!.EvaluateAudio(range);
+        Assert.That(captured!.PreferredProxyPreset, Is.EqualTo(ProxyPreset.Half));
+        Assert.That(captured.PreferProxy, Is.EqualTo(!forceOriginal));
+
+        _testConfiguration.ProxyStoreConfig.DefaultPreset.Value = (int)ProxyPreset.Eighth;
+        _testConfiguration.EditorConfig.PreviewSourceMode.Value = PreviewSourceMode.ForceOriginal;
+        resource._compositor.EvaluateAudio(range);
+        Assert.That(captured.PreferredProxyPreset, Is.EqualTo(ProxyPreset.Eighth));
+        Assert.That(captured.PreferProxy, Is.False);
+    }
+
+    [Test]
+    public void SceneSound_LatencyQueriesValidateSampleRateBeforeNestedComposerExists()
+    {
+        Scene childScene = CreateScene(_basePath);
+        Scene parentScene = CreateScene(_basePath);
+        var sceneSound = new SceneSound();
+        parentScene.Children.Add(CreateElement(_basePath, isEnabled: true, sceneSound));
+        sceneSound.ReferencedScene.Expression = SceneReferenceTestHelper.Create(parentScene, childScene);
+        sceneSound.TimeRange.Value = new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(1));
+        using var resource = (SceneSound.Resource)sceneSound.ToResource(new CompositionContext(MediaTime.Zero) { Fonts = TestFonts.Manager });
+        using var context = new AudioContext(48000, 2);
+
+        sceneSound.Compose(context, resource);
+        AudioNode nestedNode = context.GetOutputNodes().Single();
+        while (nestedNode.Inputs.Count == 1)
+            nestedNode = nestedNode.Inputs[0];
+
+        Assert.Multiple(() =>
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => nestedNode.GetTotalLatencySamples(0));
+            Assert.Throws<ArgumentOutOfRangeException>(() => nestedNode.GetDrainLatencySamples(-1));
+        });
+    }
+
+    [Test]
+    public void EvaluateAudio_ReferencedSceneFlushesNestedLimiterTail()
+    {
+        const int sampleRate = 48000;
+        const int clipSamples = 4096;
+        const int lookaheadSamples = 240;
+        var duration = MediaTime.FromSeconds((double)clipSamples / sampleRate);
+        Scene childScene = CreateScene(_basePath);
+        var childSound = new LimiterTailSound { LookaheadMs = 5f };
+        Element childElement = CreateElement(_basePath, isEnabled: true, childSound);
+        childElement.Length.Value = duration;
+        childScene.Children.Add(childElement);
+
+        Scene parentScene = CreateScene(_basePath);
+        var sceneSound = new SceneSound();
+        sceneSound.ReferencedScene.Expression = SceneReferenceTestHelper.Create(parentScene, childScene);
+        Element parentElement = CreateElement(_basePath, isEnabled: true, sceneSound);
+        parentElement.Length.Value = duration;
+        parentScene.Children.Add(parentElement);
+
+        using var compositor = new SceneCompositor(parentScene, RenderServices);
+        using var composer = new Composer { SampleRate = sampleRate };
+
+        var firstRange = new TimeRange(MediaTime.Zero, duration);
+        using AudioBuffer? first = composer.Compose(firstRange, compositor.EvaluateAudio(firstRange));
+
+        var tailRange = new TimeRange(
+            duration,
+            MediaTime.FromSeconds((double)lookaheadSamples / sampleRate));
+        using AudioBuffer? tail = composer.Compose(tailRange, compositor.EvaluateAudio(tailRange));
+
+        Assert.That(first, Is.Not.Null);
+        Assert.That(tail, Is.Not.Null);
+        Assert.That(
+            tail!.GetChannelData(0)[..lookaheadSamples].ToArray(),
+            Has.Some.Not.EqualTo(0f),
+            "A referenced scene must propagate its nested limiter tail through SceneNode.Flush.");
+    }
+
+    [Test]
+    public void EvaluateAudio_ReferencedSceneMuteSuppressesNestedLimiterTail()
+    {
+        const int sampleRate = 48000;
+        const int clipSamples = 4096;
+        const int lookaheadSamples = 240;
+        var duration = MediaTime.FromSeconds((double)clipSamples / sampleRate);
+        Scene childScene = CreateScene(_basePath);
+        var childSound = new LimiterTailSound { LookaheadMs = 5f };
+        Element childElement = CreateElement(_basePath, isEnabled: true, childSound);
+        childElement.Length.Value = duration;
+        childScene.Children.Add(childElement);
+        TimelineLayer childLayer = CreateLayer(0);
+        childScene.Layers.Add(childLayer);
+
+        Scene parentScene = CreateScene(_basePath);
+        var sceneSound = new SceneSound();
+        sceneSound.ReferencedScene.Expression = SceneReferenceTestHelper.Create(parentScene, childScene);
+        Element parentElement = CreateElement(_basePath, isEnabled: true, sceneSound);
+        parentElement.Length.Value = duration;
+        parentScene.Children.Add(parentElement);
+
+        using var compositor = new SceneCompositor(parentScene, RenderServices);
+        using var composer = new Composer { SampleRate = sampleRate };
+
+        var firstRange = new TimeRange(MediaTime.Zero, duration);
+        using AudioBuffer? first = composer.Compose(firstRange, compositor.EvaluateAudio(firstRange));
+
+        childLayer.IsAudioMuted.Value = true;
+        var tailRange = new TimeRange(
+            duration,
+            MediaTime.FromSeconds((double)lookaheadSamples / sampleRate));
+        using AudioBuffer? tail = composer.Compose(tailRange, compositor.EvaluateAudio(tailRange));
+
+        Assert.That(first, Is.Not.Null);
+        Assert.That(tail, Is.Not.Null);
+        Assert.That(
+            tail!.GetChannelData(0)[..lookaheadSamples].ToArray(),
+            Has.All.EqualTo(0f),
+            "A referenced scene muted before the terminal drain must not emit its retained limiter tail.");
+    }
+
+    [Test]
+    public void EvaluateAudio_TrimmedReferencedSceneUsesTerminalNestedDrainLatency()
+    {
+        const int sampleRate = 48000;
+        const int childSamples = sampleRate;
+        const int parentSamples = sampleRate / 2;
+        var childDuration = AudioProcessContext.GetDurationForSampleCount(childSamples, sampleRate);
+        var parentDuration = AudioProcessContext.GetDurationForSampleCount(parentSamples, sampleRate);
+        Scene childScene = CreateScene(_basePath);
+        var childSound = new LimiterDelayTailSound
+        {
+            LookaheadMs = 20f,
+            LookaheadRampEnd = MediaTime.FromSeconds(0.5),
+        };
+        Element childElement = CreateElement(_basePath, isEnabled: true, childSound);
+        childElement.Length.Value = childDuration;
+        childScene.Children.Add(childElement);
+
+        Scene parentScene = CreateScene(_basePath);
+        var sceneSound = new SceneSound();
+        sceneSound.ReferencedScene.Expression = SceneReferenceTestHelper.Create(parentScene, childScene);
+        Element parentElement = CreateElement(_basePath, isEnabled: true, sceneSound);
+        parentElement.Length.Value = parentDuration;
+        parentScene.Children.Add(parentElement);
+
+        using var compositor = new SceneCompositor(parentScene, RenderServices);
+        using var composer = new Composer { SampleRate = sampleRate };
+
+        var firstRange = new TimeRange(MediaTime.Zero, parentDuration);
+        using AudioBuffer? first = composer.Compose(firstRange, compositor.EvaluateAudio(firstRange));
+
+        var tailRange = new TimeRange(parentDuration, AudioProcessContext.GetDurationForSampleCount(960, sampleRate));
+        using AudioBuffer? tail = composer.Compose(tailRange, compositor.EvaluateAudio(tailRange));
+
+        Assert.That(first, Is.Not.Null);
+        Assert.That(tail, Is.Not.Null);
+        Assert.That(tail!.GetChannelData(0).ToArray(), Has.All.EqualTo(0f),
+            "A trimmed referenced scene whose limiter is at terminal zero latency must not flush excess zero-fed stateful delay blocks.");
+    }
+
+    [Beutl.Engine.SuppressResourceClassGeneration]
+    private class TestGraphicsObject : EngineObject
+    {
+        public override CompositionTarget GetCompositionTarget() => CompositionTarget.Graphics;
+    }
+
+    [Beutl.Engine.SuppressResourceClassGeneration]
+    private sealed class DisposalCallbackObject(Action onDispose) : TestGraphicsObject
+    {
+        public override Resource ToResource(CompositionContext context)
+        {
+            var resource = new CallbackResource(onDispose);
+            bool versionBumped = true;
+            resource.Reconcile(this, context, ref versionBumped);
+            return resource;
+        }
+
+        private sealed class CallbackResource(Action callback) : Resource
+        {
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) callback();
+                base.Dispose(disposing);
+            }
+        }
+    }
+
+    [Beutl.Engine.SuppressResourceClassGeneration]
+    private class TestAudioObject : EngineObject
+    {
+        public override CompositionTarget GetCompositionTarget() => CompositionTarget.Audio;
+    }
+
+    [Beutl.Engine.SuppressResourceClassGeneration]
+    private sealed class ValueEqualEligibilityObject : EngineObject
+    {
+        public override bool Equals(object? obj) => obj is ValueEqualEligibilityObject;
+
+        public override int GetHashCode() => 0;
+    }
+
+    private sealed class ValueEqualElement : Element
+    {
+        public override bool Equals(object? obj) => obj is ValueEqualElement;
+
+        public override int GetHashCode() => 0;
+    }
+}
+
+internal sealed partial class CountingAudioObject : EngineObject, IFlowOperator
+{
+    public int UpdateCount { get; private set; }
+
+    public override CompositionTarget GetCompositionTarget() => CompositionTarget.Audio;
+
+    public partial class Resource
+    {
+        partial void PostReconcile(CountingAudioObject obj, CompositionContext context)
+        {
+            obj.UpdateCount++;
+        }
+    }
+}
+
+internal sealed partial class SceneCompositorContextCaptureDrawable : Drawable
+{
+    public List<bool> CapturedPreferProxy { get; } = [];
+
+    public partial class Resource
+    {
+        protected override Size MeasureCore(Size availableSize) => Size.Empty;
+
+        protected override void OnDraw(GraphicsContext2D context)
+        {
+        }
+
+        partial void PostReconcile(SceneCompositorContextCaptureDrawable obj, CompositionContext context)
+        {
+            obj.CapturedPreferProxy.Add(context.PreferProxy);
+        }
+    }
+}

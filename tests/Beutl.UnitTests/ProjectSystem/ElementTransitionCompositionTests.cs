@@ -707,3 +707,712 @@ public class ElementTransitionCompositionTests
 
         ClipTransitionPresenter.Resource presenter = SinglePresenter(compositor.EvaluateGraphics(Seconds(1.75)));
 
+        Assert.Multiple(() =>
+        {
+            Assert.That(Originals(presenter.From), Is.EqualTo(new object[] { group, outgoingBackdrop }));
+            Assert.That(Originals(presenter.To), Is.EqualTo(new object[] { group, incomingBackdrop }));
+        });
+    }
+
+    // A group spanning the cut takes another spanning group, which takes the shots. The held side leaves the next
+    // shot inside the inner group as well, so both sides share the outer group as the frame draws it.
+    [Test]
+    public void ANestedGroupSpanningTheCutBeneathABackdropPair_KeepsItsShotsInside()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_backdrop_nested_group", duration: Seconds(10));
+        var outer = new DrawableGroup();
+        Element outerElement = harness.AddElement(MediaTime.Zero, Seconds(4), 0);
+        outerElement.AddObject(outer);
+        ((PortalObject)outerElement.Objects[0]).Count.Value = 1;
+        var inner = new DrawableGroup();
+        Element innerElement = harness.AddElement(MediaTime.Zero, Seconds(4), 1);
+        innerElement.AddObject(inner);
+        ((PortalObject)innerElement.Objects[0]).Count.Value = 1;
+        var previous = new RectShape();
+        harness.AddElement(MediaTime.Zero, Seconds(2), 2).Objects.Add(previous);
+        harness.AddElement(Seconds(2), Seconds(2), 2).Objects.Add(new EllipseShape());
+        (SourceBackdrop outgoingBackdrop, SourceBackdrop incomingBackdrop) = AddBackdropPair(harness, 3);
+        using var compositor = new SceneCompositor(harness.Scene, RenderServices);
+
+        ClipTransitionPresenter.Resource presenter = SinglePresenter(compositor.EvaluateGraphics(Seconds(1.75)));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(Originals(presenter.From), Is.EqualTo(new object[] { outer, outgoingBackdrop }));
+            Assert.That(Originals(presenter.To), Is.EqualTo(new object[] { outer, incomingBackdrop }));
+            Assert.That(Originals(GroupChildren(presenter.To)), Is.EqualTo(new object[] { inner }));
+            Assert.That(Originals(GroupChildren(GroupChildren(presenter.To))), Is.EqualTo(new object[] { previous }),
+                "the frame's shot stays inside the inner group");
+        });
+    }
+
+    // The same group hidden from the output draws nothing and takes nothing, so each side takes the shot its
+    // own time covers, as it does without the group.
+    [Test]
+    public void AHiddenGroupSpanningTheCutBeneathABackdropPair_LeavesEachSideItsShot()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_backdrop_hidden_group", duration: Seconds(10));
+        Element groupElement = harness.AddElement(MediaTime.Zero, Seconds(4), 0);
+        groupElement.AddObject(new DrawableGroup());
+        ((PortalObject)groupElement.Objects[0]).Count.Value = 1;
+        groupElement.IsVisibleInOutput.Value = false;
+        var previous = new RectShape();
+        harness.AddElement(MediaTime.Zero, Seconds(2), 1).Objects.Add(previous);
+        var next = new EllipseShape();
+        harness.AddElement(Seconds(2), Seconds(2), 1).Objects.Add(next);
+        (SourceBackdrop outgoingBackdrop, SourceBackdrop incomingBackdrop) = AddBackdropPair(harness, 2);
+        using var compositor = new SceneCompositor(harness.Scene, RenderServices);
+
+        ClipTransitionPresenter.Resource presenter = SinglePresenter(compositor.EvaluateGraphics(Seconds(1.75)));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(Originals(presenter.From), Is.EqualTo(new object[] { previous, outgoingBackdrop }));
+            Assert.That(Originals(presenter.To), Is.EqualTo(new object[] { next, incomingBackdrop }));
+        });
+    }
+
+    // Only a clip that ends where a backdrop begins: the boundary is no scene change, so the layer beneath
+    // stays in the frame under the transition, as before.
+    [Test]
+    public void ABackdropAfterAClip_LeavesTheLayersBeneathInTheFrame()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_backdrop_after_clip", duration: Seconds(10));
+        var beneath = new RectShape();
+        harness.AddElement(MediaTime.Zero, Seconds(4), 0).Objects.Add(beneath);
+        var clip = new EllipseShape();
+        Element outgoing = harness.AddElement(MediaTime.Zero, Seconds(2), 1);
+        outgoing.Objects.Add(clip);
+        var backdrop = new SourceBackdrop();
+        Element incoming = harness.AddElement(Seconds(2), Seconds(2), 1);
+        incoming.Objects.Add(backdrop);
+        outgoing.ExitTransition.Value = Transition(0.5);
+        incoming.EnterTransition.Value = Transition(0.5);
+        using var compositor = new SceneCompositor(harness.Scene, RenderServices);
+
+        CompositionFrame frame = compositor.EvaluateGraphics(Seconds(1.75));
+        var presenter = frame.Objects.OfType<ClipTransitionPresenter.Resource>().Single();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(frame.Objects[0].GetOriginal(), Is.SameAs(beneath));
+            Assert.That(Originals(presenter.From), Is.EqualTo(new object[] { clip }));
+            Assert.That(Originals(presenter.To), Is.EqualTo(new object[] { backdrop }));
+        });
+    }
+
+    // A backdrop hidden from the output draws nothing, so its boundary with another backdrop is no scene change:
+    // the layer beneath stays in the frame under the transition, as it does after a clip.
+    [Test]
+    public void AHiddenBackdrop_LeavesTheLayersBeneathInTheFrame()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_hidden_backdrop", duration: Seconds(10));
+        var previous = new RectShape { Name = { Value = "A" } };
+        harness.AddElement(MediaTime.Zero, Seconds(2), 0).Objects.Add(previous);
+        harness.AddElement(Seconds(2), Seconds(2), 0).Objects.Add(new EllipseShape { Name = { Value = "B" } });
+        (SourceBackdrop outgoingBackdrop, SourceBackdrop incomingBackdrop) = AddBackdropPair(harness, 1);
+        harness.Scene.Children.Single(e => e.Objects.Contains(incomingBackdrop)).IsVisibleInOutput.Value = false;
+        using var compositor = new SceneCompositor(harness.Scene, RenderServices);
+
+        CompositionFrame frame = compositor.EvaluateGraphics(Seconds(1.75));
+        var presenter = frame.Objects.OfType<ClipTransitionPresenter.Resource>().Single();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(frame.Objects[0].GetOriginal(), Is.SameAs(previous));
+            Assert.That(Originals(presenter.From), Is.EqualTo(new object[] { outgoingBackdrop }));
+            Assert.That(presenter.To, Is.Empty);
+        });
+    }
+
+    [Test]
+    public void EachSide_HoldsItsEdgeFrameOutsideItsOwnRange()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_hold", duration: Seconds(10));
+        Element outgoing = harness.AddElement(MediaTime.Zero, Seconds(2));
+        outgoing.Objects.Add(CreateVideo());
+        Element incoming = harness.AddElement(Seconds(2), Seconds(2));
+        incoming.Objects.Add(CreateVideo());
+        outgoing.ExitTransition.Value = Transition(0.5);
+        incoming.EnterTransition.Value = Transition(0.5);
+        using var compositor = new SceneCompositor(harness.Scene, RenderServices) { ForceOriginalSource = true };
+
+        ClipTransitionPresenter.Resource early = SinglePresenter(compositor.EvaluateGraphics(Seconds(1.75)));
+        double outgoingEarly = ((SourceVideo.Resource)early.From.Single()).RequestedPosition.ToSeconds();
+        double incomingEarly = ((SourceVideo.Resource)early.To.Single()).RequestedPosition.ToSeconds();
+        ClipTransitionPresenter.Resource late = SinglePresenter(compositor.EvaluateGraphics(Seconds(2.25)));
+        double outgoingLate = ((SourceVideo.Resource)late.From.Single()).RequestedPosition.ToSeconds();
+        double incomingLate = ((SourceVideo.Resource)late.To.Single()).RequestedPosition.ToSeconds();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(outgoingEarly, Is.EqualTo(1.75).Within(1e-6));
+            Assert.That(incomingEarly, Is.Zero, "the incoming clip holds its first frame before its start");
+            Assert.That(outgoingLate, Is.EqualTo(2 - 1.0 / 30).Within(1e-6), "the outgoing clip holds its last frame");
+            Assert.That(incomingLate, Is.EqualTo(0.25).Within(1e-6));
+        });
+    }
+
+    [Test]
+    public void AnElementWithTransitionsAtBothEnds_SplitsItsLengthBetweenThem()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_both_ends", duration: Seconds(10));
+        Cut cut = AddCut(harness);
+        cut.Incoming.Length.Value = Seconds(1);
+        var third = new RectShape();
+        Element next = harness.AddElement(Seconds(3), Seconds(2));
+        next.Objects.Add(third);
+        cut.Incoming.EnterTransition.Value = Transition(5);
+        cut.Incoming.ExitTransition.Value = Transition(5);
+        using var compositor = new SceneCompositor(harness.Scene, RenderServices);
+
+        TimeRange start = ElementTransitions.GetBoundaryAtStart(cut.Incoming)!.Value.Region;
+        TimeRange end = ElementTransitions.GetBoundaryAtEnd(cut.Incoming)!.Value.Region;
+        ClipTransitionPresenter.Resource first = SinglePresenter(compositor.EvaluateGraphics(Seconds(2.25)));
+        ClipTransitionPresenter.Resource second = SinglePresenter(compositor.EvaluateGraphics(Seconds(2.75)));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(start, Is.EqualTo(TimeRange.FromRange(Seconds(2), Seconds(2.5))));
+            Assert.That(end, Is.EqualTo(TimeRange.FromRange(Seconds(2.5), Seconds(3))));
+            Assert.That(first.To.Select(r => r.GetOriginal()), Is.EqualTo(new Drawable[] { cut.IncomingShape }));
+            Assert.That(second.From.Select(r => r.GetOriginal()), Is.EqualTo(new Drawable[] { cut.IncomingShape }));
+            Assert.That(second.To.Select(r => r.GetOriginal()), Is.EqualTo(new Drawable[] { third }));
+        });
+    }
+
+    [Test]
+    public void TheEasing_ShapesTheProgress()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_easing", duration: Seconds(10));
+        Cut cut = AddCut(harness);
+        ClipTransition transition = Transition(1);
+        transition.Easing.Value = new CubicEaseIn();
+        cut.Incoming.EnterTransition.Value = transition;
+        using var compositor = new SceneCompositor(harness.Scene, RenderServices);
+
+        ClipTransitionPresenter.Resource presenter = SinglePresenter(compositor.EvaluateGraphics(Seconds(2.5)));
+
+        Assert.That(presenter.Progress, Is.EqualTo(0.125f).Within(1e-6));
+    }
+
+    // An expression on the easing is evaluated for the frame, so the curve it gives is the one drawn.
+    [Test]
+    public void AnEasingExpression_ShapesTheProgress()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_easing_expression", duration: Seconds(10));
+        Cut cut = AddCut(harness);
+        ClipTransition transition = Transition(1);
+        transition.Easing.Expression = new ConstantExpression<Easing>(new CubicEaseIn());
+        cut.Incoming.EnterTransition.Value = transition;
+        using var compositor = new SceneCompositor(harness.Scene, RenderServices);
+
+        ClipTransitionPresenter.Resource presenter = SinglePresenter(compositor.EvaluateGraphics(Seconds(2.5)));
+
+        Assert.That(presenter.Progress, Is.EqualTo(0.125f).Within(1e-6));
+    }
+
+    // The compositor keeps the elements that can take part in a transition between frames; adding one
+    // must still reach the next frame.
+    [Test]
+    public void ATransitionAddedBetweenFrames_ReachesTheNextFrame()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_added_later", duration: Seconds(10));
+        Cut cut = AddCut(harness);
+        cut.Outgoing.Length.Value = Seconds(2) + MediaTime.FromTimeSpan(TimeSpan.FromTicks(1));
+        using var compositor = new SceneCompositor(harness.Scene, RenderServices);
+        int before = compositor.EvaluateGraphics(Seconds(2)).Objects.Length;
+
+        cut.Incoming.EnterTransition.Value = Transition(1);
+        CompositionFrame after = compositor.EvaluateGraphics(Seconds(2));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(before, Is.EqualTo(2), "without a transition both touching elements draw");
+            Assert.That(SinglePresenter(after).From.Select(r => r.GetOriginal()), Is.EqualTo(new Drawable[] { cut.OutgoingShape }));
+        });
+    }
+
+    [Test]
+    public void ADisabledTransition_IsACut()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_disabled", duration: Seconds(10));
+        Cut cut = AddCut(harness);
+        cut.Incoming.EnterTransition.Value = new CrossDissolveTransition { IsEnabled = { Value = false } };
+        using var compositor = new SceneCompositor(harness.Scene, RenderServices);
+
+        Assert.That(Originals(compositor.EvaluateGraphics(Seconds(2.25))), Is.EqualTo(new Drawable[] { cut.IncomingShape }));
+    }
+
+    [Test]
+    public void ThePresenterVersion_MovesWithProgressAndContent()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_version", duration: Seconds(10));
+        Cut cut = AddCut(harness);
+        cut.Incoming.EnterTransition.Value = Transition(1);
+        using var compositor = new SceneCompositor(harness.Scene, RenderServices);
+
+        ClipTransitionPresenter.Resource presenter = SinglePresenter(compositor.EvaluateGraphics(Seconds(2.25)));
+        int first = presenter.Version;
+        SinglePresenter(compositor.EvaluateGraphics(Seconds(2.25)));
+        int unchanged = presenter.Version;
+        SinglePresenter(compositor.EvaluateGraphics(Seconds(2.5)));
+        int progressed = presenter.Version;
+        cut.IncomingShape.Width.Value = 42;
+        SinglePresenter(compositor.EvaluateGraphics(Seconds(2.5)));
+        int edited = presenter.Version;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(unchanged, Is.EqualTo(first));
+            Assert.That(progressed, Is.Not.EqualTo(unchanged));
+            Assert.That(edited, Is.Not.EqualTo(progressed));
+        });
+    }
+
+    [Test]
+    public void RollingTheCut_CarriesTheTransitionWithIt()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_roll", duration: Seconds(10));
+        Cut cut = AddCut(harness);
+        cut.Outgoing.ExitTransition.Value = Transition(0.25);
+        cut.Incoming.EnterTransition.Value = Transition(0.25);
+        harness.History.Commit("transition");
+        var service = new ElementResizeService(harness.History, new Beutl.Configuration.EditorConfig(), decoders: _decoders);
+
+        bool rolled = service.Roll(harness.Scene, [new ElementTrimPair(cut.Outgoing, cut.Incoming)], Seconds(0.5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rolled, Is.True);
+            Assert.That(
+                ElementTransitions.GetBoundaryAtStart(cut.Incoming)?.Region,
+                Is.EqualTo(TimeRange.FromRange(Seconds(2.25), Seconds(2.75))));
+        });
+    }
+
+    [Test]
+    public void TheTransitions_AreHierarchicalChildrenOfTheirElement()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_children", duration: Seconds(10));
+        Cut cut = AddCut(harness);
+        ClipTransition enter = Transition(1);
+        ClipTransition exit = Transition(1);
+
+        cut.Incoming.EnterTransition.Value = enter;
+        cut.Incoming.ExitTransition.Value = exit;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(enter.HierarchicalParent, Is.SameAs(cut.Incoming));
+            Assert.That(exit.HierarchicalParent, Is.SameAs(cut.Incoming));
+            Assert.That(enter.IsTimeAnchor.Value, Is.False, "a transition must not persist a time range under its Duration key");
+        });
+    }
+
+    [Test]
+    public void EditingATransition_RaisesTheElementsEditedEvent()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_edited", duration: Seconds(10));
+        Cut cut = AddCut(harness);
+        ClipTransition transition = Transition(1);
+        int edits = 0;
+        cut.Incoming.Edited += (_, _) => edits++;
+
+        cut.Incoming.ExitTransition.Value = transition;
+        int afterAssign = edits;
+        transition.Duration.Value = Seconds(0.5);
+        int afterEdit = edits;
+        cut.Incoming.ExitTransition.Value = null;
+        transition.Duration.Value = Seconds(0.25);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(afterAssign, Is.GreaterThan(0));
+            Assert.That(afterEdit, Is.GreaterThan(afterAssign));
+            Assert.That(edits, Is.EqualTo(afterEdit + 1), "a removed transition must stop reporting edits");
+        });
+    }
+
+    [Test]
+    public void MovingAnElement_ReportsTheTransitionsItTookPartInAsAffected()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_affected", duration: Seconds(10));
+        Cut cut = AddCut(harness);
+        cut.Incoming.EnterTransition.Value = Transition(1);
+        ElementEditedEventArgs? args = null;
+        cut.Outgoing.Edited += (_, e) => args = e as ElementEditedEventArgs;
+
+        cut.Outgoing.Length.Value = Seconds(1);
+
+        Assert.That(args?.AffectedRange, Does.Contain(TimeRange.FromRange(Seconds(2), Seconds(3))));
+    }
+
+    // An element that arrives at an exit transition turns its fade into a blend with the element, before the element's
+    // start, so a paused preview there has to render again (#5322).
+    [Test]
+    public void AddingAnElementAtATransition_ReportsTheTransitionAsAffected()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_added", duration: Seconds(10));
+        Element outgoing = harness.AddElement(MediaTime.Zero, Seconds(2));
+        outgoing.ExitTransition.Value = Transition(1);
+        var ranges = new List<TimeRange>();
+        harness.Scene.Edited += (_, e) => ranges.AddRange((e as ElementEditedEventArgs)?.AffectedRange ?? []);
+
+        harness.AddElement(Seconds(2), Seconds(2));
+
+        Assert.That(ranges, Does.Contain(TimeRange.FromRange(Seconds(1), Seconds(2))));
+    }
+
+    [Test]
+    public void RemovingAnElementAtATransition_ReportsTheTransitionAsAffected()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_removed", duration: Seconds(10));
+        Cut cut = AddCut(harness);
+        cut.Outgoing.ExitTransition.Value = Transition(1);
+        var ranges = new List<TimeRange>();
+        harness.Scene.Edited += (_, e) => ranges.AddRange((e as ElementEditedEventArgs)?.AffectedRange ?? []);
+
+        harness.Scene.Children.Remove(cut.Incoming);
+
+        Assert.That(ranges, Does.Contain(TimeRange.FromRange(Seconds(1), Seconds(2))));
+    }
+
+    // The outgoing element's long enter transition stops at its middle while the incoming element's enter
+    // transition runs at its end. Moving the incoming element away lets that span grow past the middle, so
+    // the frames it now covers must be redrawn even though the scene no longer shows why.
+    [Test]
+    public void MovingANeighbourAway_ReachesTheFramesOfASpanItHeldToTheMiddle()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_released", duration: Seconds(10));
+        Cut cut = AddCut(harness);
+        cut.Outgoing.EnterTransition.Value = Transition(1.5);
+        cut.Incoming.EnterTransition.Value = Transition(0.25);
+        TimeRange? held = ElementTransitions.GetBoundaryAtStart(cut.Outgoing)?.Region;
+        ElementEditedEventArgs? args = null;
+        cut.Incoming.Edited += (_, e) => args = e as ElementEditedEventArgs;
+
+        cut.Incoming.Start.Value = Seconds(6);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(held, Is.EqualTo(TimeRange.FromRange(MediaTime.Zero, Seconds(1))));
+            Assert.That(ElementTransitions.GetBoundaryAtStart(cut.Outgoing)?.Region, Is.EqualTo(TimeRange.FromRange(MediaTime.Zero, Seconds(1.5))));
+            Assert.That(args?.AffectedRange, Has.Some.Matches<TimeRange>(r => r.Start <= Seconds(1) && r.End >= Seconds(1.5)));
+        });
+    }
+
+    // A transition of no length at one end leaves the span at the other end whole.
+    [Test]
+    public void ATransitionOfNoLength_DoesNotHoldTheOtherEndToTheMiddle()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_zero_length", duration: Seconds(20));
+        Element element = harness.AddElement(MediaTime.Zero, Seconds(10));
+        element.Objects.Add(new RectShape());
+        element.EnterTransition.Value = Transition(0);
+        element.ExitTransition.Value = Transition(8);
+
+        Assert.That(ElementTransitions.GetBoundaryAtEnd(element)?.Region, Is.EqualTo(TimeRange.FromRange(Seconds(2), Seconds(10))));
+    }
+
+    [Test]
+    public void TheDuration_TakesNoExpression()
+    {
+        ClipTransition transition = Transition(1);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(transition.Duration, Is.Not.InstanceOf<IExpressionProperty>());
+            Assert.That(transition.Easing, Is.InstanceOf<IExpressionProperty>());
+        });
+    }
+
+    [Test]
+    public void ChangesToEitherElement_ReachTheFramesOfTheirTransition()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_near", duration: Seconds(10));
+        Cut cut = AddCut(harness);
+        cut.Outgoing.ExitTransition.Value = Transition(0.5);
+        cut.Incoming.EnterTransition.Value = Transition(0.5);
+        var region = TimeRange.FromRange(Seconds(1.5), Seconds(2.5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ElementTransitions.GetRegionsNear(harness.Scene, cut.Outgoing.Range), Does.Contain(region));
+            Assert.That(ElementTransitions.GetRegionsNear(harness.Scene, cut.Incoming.Range), Does.Contain(region));
+            Assert.That(ElementTransitions.GetRegionsNear(harness.Scene, TimeRange.FromRange(Seconds(5), Seconds(6))), Is.Empty);
+        });
+    }
+
+    [Test]
+    public void BulkChanges_ReachTheSameTransitionFramesAsIndividualChanges()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_bulk", duration: Seconds(10));
+        Cut cut = AddCut(harness);
+        cut.Outgoing.EnterTransition.Value = Transition(1.5);
+        cut.Outgoing.ExitTransition.Value = Transition(0.5);
+        cut.Incoming.EnterTransition.Value = Transition(0.5);
+        cut.Incoming.ExitTransition.Value = Transition(0.75);
+        TimeRange[] ranges = [cut.Outgoing.Range, cut.Incoming.Range, TimeRange.FromRange(Seconds(5), Seconds(6))];
+
+        foreach (bool movedAway in new[] { false, true })
+        {
+            if (movedAway) cut.Incoming.Start.Value = Seconds(6);
+            Assert.That(ElementTransitions.GetRegionsNear(harness.Scene, ranges).Distinct(),
+                Is.EquivalentTo(ranges.SelectMany(range => ElementTransitions.GetRegionsNear(harness.Scene, range)).Distinct()));
+        }
+        Assert.That(ElementTransitions.GetRegionsNear(harness.Scene, Array.Empty<TimeRange>()), Is.Empty);
+    }
+
+    [Test]
+    public void BothSides_RoundTripThroughTheElementFile()
+    {
+        var element = new Element { Start = { Value = Seconds(1) }, Length = { Value = Seconds(3) } };
+        element.EnterTransition.Value = new WipeTransition
+        {
+            Duration = { Value = Seconds(0.75) },
+            Direction = { Value = ClipTransitionDirection.BottomToTop },
+            Easing = { Value = new SplineEasing(0.25f, 0.1f, 0.4f, 1f) },
+        };
+        element.ExitTransition.Value = new DipToColorTransition
+        {
+            Duration = { Value = Seconds(0.3) },
+            Color = { Value = Colors.Red },
+        };
+
+        JsonObject json = CoreSerializer.SerializeToJsonObject(element);
+        var restored = (Element)CoreSerializer.DeserializeFromJsonObject(json, typeof(Element));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(restored.EnterTransition.Value, Is.TypeOf<WipeTransition>());
+            Assert.That(restored.EnterTransition.Value?.Duration.Value, Is.EqualTo(Seconds(0.75)));
+            Assert.That((restored.EnterTransition.Value as WipeTransition)?.Direction.Value, Is.EqualTo(ClipTransitionDirection.BottomToTop));
+            Assert.That(restored.EnterTransition.Value?.Easing.Value, Is.TypeOf<SplineEasing>());
+            Assert.That(
+                restored.EnterTransition.Value?.Easing.Value is SplineEasing { X1: 0.25f, Y1: 0.1f, X2: 0.4f, Y2: 1f },
+                Is.True,
+                "the spline's control points survive the round trip");
+            Assert.That(restored.ExitTransition.Value, Is.TypeOf<DipToColorTransition>());
+            Assert.That(restored.ExitTransition.Value?.Duration.Value, Is.EqualTo(Seconds(0.3)));
+            Assert.That((restored.ExitTransition.Value as DipToColorTransition)?.Color.Value, Is.EqualTo(Colors.Red));
+            Assert.That(restored.EnterTransition.Value?.HierarchicalParent, Is.SameAs(restored));
+        });
+    }
+
+    [Test]
+    public void AddedTransitions_RoundTripWithTheirSettings()
+    {
+        ClipTransition[] transitions =
+        [
+            new BlindsTransition { Count = { Value = 12 }, Angle = { Value = -37.5f } },
+            new CheckerboardTransition { Columns = { Value = 5 }, Rows = { Value = 3 } },
+            new WipeTransition { Shape = { Value = WipeTransitionShape.Clock }, Clockwise = { Value = false } },
+            new WipeTransition { Shape = { Value = WipeTransitionShape.Box } },
+            new WipeTransition { Shape = { Value = WipeTransitionShape.Diamond } },
+            new IrisTransition { Direction = { Value = IrisTransitionDirection.Out } },
+            new ZoomTransition { Direction = { Value = ZoomTransitionDirection.Out }, TileMode = { Value = GradientSpreadMethod.Reflect } },
+            new ZoomBlurTransition { Strength = { Value = 40 }, Direction = { Value = ZoomTransitionDirection.Out }, TileMode = { Value = GradientSpreadMethod.Repeat } },
+            new WhipPanTransition { Strength = { Value = 80 }, Direction = { Value = ClipTransitionDirection.BottomToTop } },
+            new GlitchTransition { Strength = { Value = 35 } },
+            new LightLeakTransition { Strength = { Value = 90 } },
+        ];
+        foreach (ClipTransition transition in transitions)
+        {
+            transition.Duration.Value = Seconds(0.8);
+            transition.Easing.Value = new SplineEasing(0.25f, 0.1f, 0.4f, 1f);
+            var element = new Element { Length = { Value = Seconds(3) }, EnterTransition = { Value = transition } };
+            JsonObject json = CoreSerializer.SerializeToJsonObject(element);
+            var restored = (Element)CoreSerializer.DeserializeFromJsonObject(json, typeof(Element));
+            Assert.Multiple(() =>
+            {
+                Assert.That(restored.EnterTransition.Value, Is.TypeOf(transition.GetType()));
+                Assert.That(restored.EnterTransition.Value?.HierarchicalParent, Is.SameAs(restored));
+                Assert.That(CoreSerializer.SerializeToJsonObject(restored).ToJsonString(), Is.EqualTo(json.ToJsonString()),
+                    "the type, settings, duration and easing survive saving the element");
+            });
+        }
+    }
+
+    [Test]
+    public void ExistingTransitions_KeepTheirDefaultsWhenTheNewOptionsAreAbsent()
+    {
+        foreach (ClipTransition transition in new ClipTransition[] { new WipeTransition(), new IrisTransition(), new ZoomTransition(), new ZoomBlurTransition() })
+        {
+            JsonObject json = CoreSerializer.SerializeToJsonObject(transition);
+            if (transition is WipeTransition)
+            {
+                json.Remove(nameof(WipeTransition.Shape));
+                json.Remove(nameof(WipeTransition.Clockwise));
+            }
+            else
+            {
+                json.Remove(nameof(IrisTransition.Direction));
+                json.Remove(nameof(ZoomTransition.TileMode));
+            }
+
+            var restored = (ClipTransition)CoreSerializer.DeserializeFromJsonObject(json, transition.GetType());
+            Assert.That(CoreSerializer.SerializeToJsonObject(restored).ToJsonString(),
+                Is.EqualTo(CoreSerializer.SerializeToJsonObject(transition).ToJsonString()), "omitted options keep the original effect");
+        }
+    }
+
+    // A transition whose type is not available, such as one from an extension that is not installed, still
+    // loads, blends its boundary, and is saved back as what it was.
+    [Test]
+    public void ATransitionOfAnUnknownType_LoadsAsAFallbackAndSavesBackAsItWas()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_fallback", duration: Seconds(10));
+        Cut cut = AddCut(harness);
+        cut.Incoming.EnterTransition.Value = new WipeTransition { Duration = { Value = Seconds(0.75) } };
+        string saved = CoreSerializer.SerializeToJsonObject(cut.Incoming).ToJsonString();
+        var json = (JsonObject)JsonNode.Parse(saved.Replace(nameof(WipeTransition), "VanishedTransition"))!;
+
+        var restored = (Element)CoreSerializer.DeserializeFromJsonObject(json, typeof(Element));
+        harness.Scene.Children.Remove(cut.Incoming);
+        harness.Scene.Children.Add(restored);
+        using var compositor = new SceneCompositor(harness.Scene, RenderServices);
+        ClipTransitionPresenter.Resource presenter = SinglePresenter(compositor.EvaluateGraphics(Seconds(2.25)));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(restored.EnterTransition.Value, Is.TypeOf<FallbackClipTransition>());
+            Assert.That(restored.EnterTransition.Value?.Duration.Value, Is.EqualTo(Seconds(0.75)));
+            Assert.That(presenter.TransitionResource?.GetOriginal(), Is.SameAs(restored.EnterTransition.Value));
+            Assert.That(CoreSerializer.SerializeToJsonObject(restored).ToJsonString(), Does.Contain("VanishedTransition"));
+        });
+    }
+
+    [Test]
+    public void AnElementWithoutTransitions_WritesNoTransitionKeys()
+    {
+        JsonObject json = CoreSerializer.SerializeToJsonObject(new Element { Length = { Value = Seconds(1) } });
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(json.ContainsKey(nameof(Element.EnterTransition)), Is.False);
+            Assert.That(json.ContainsKey(nameof(Element.ExitTransition)), Is.False);
+        });
+    }
+
+    [Test]
+    public void SettingATransition_IsUndoable()
+    {
+        using var harness = new SceneHistoryHarness("beutl_transition_undo", duration: Seconds(10));
+        Cut cut = AddCut(harness);
+        ClipTransition transition = Transition(0.5);
+
+        cut.Incoming.EnterTransition.Value = transition;
+        harness.History.Commit("add");
+        transition.Duration.Value = Seconds(2);
+        harness.History.Commit("edit");
+
+        harness.History.Undo();
+        MediaTime durationAfterFirstUndo = transition.Duration.Value;
+        harness.History.Undo();
+        ClipTransition? afterSecondUndo = cut.Incoming.EnterTransition.Value;
+        harness.History.Redo();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(durationAfterFirstUndo, Is.EqualTo(Seconds(0.5)));
+            Assert.That(afterSecondUndo, Is.Null);
+            Assert.That(cut.Incoming.EnterTransition.Value, Is.SameAs(transition));
+        });
+    }
+
+    private sealed record Cut(Element Outgoing, RectShape OutgoingShape, Element Incoming, EllipseShape IncomingShape);
+
+    // Two elements on layer 0 meeting at two seconds.
+    private static Cut AddCut(SceneHistoryHarness harness)
+    {
+        var outgoingShape = new RectShape();
+        Element outgoing = harness.AddElement(MediaTime.Zero, Seconds(2));
+        outgoing.Objects.Add(outgoingShape);
+
+        var incomingShape = new EllipseShape();
+        Element incoming = harness.AddElement(Seconds(2), Seconds(2));
+        incoming.Objects.Add(incomingShape);
+        return new Cut(outgoing, outgoingShape, incoming, incomingShape);
+    }
+
+    private static ClipTransition Transition(double seconds)
+        => new CrossDissolveTransition { Duration = { Value = Seconds(seconds) } };
+
+    // Two backdrops on zIndex that meet at two seconds, each adding half a second to the transition.
+    private static (SourceBackdrop Outgoing, SourceBackdrop Incoming) AddBackdropPair(SceneHistoryHarness harness, int zIndex)
+    {
+        var outgoingBackdrop = new SourceBackdrop();
+        Element outgoing = harness.AddElement(MediaTime.Zero, Seconds(2), zIndex);
+        outgoing.Objects.Add(outgoingBackdrop);
+        var incomingBackdrop = new SourceBackdrop();
+        Element incoming = harness.AddElement(Seconds(2), Seconds(2), zIndex);
+        incoming.Objects.Add(incomingBackdrop);
+        outgoing.ExitTransition.Value = Transition(0.5);
+        incoming.EnterTransition.Value = Transition(0.5);
+        return (outgoingBackdrop, incomingBackdrop);
+    }
+
+    private static object?[] Originals(IReadOnlyList<Drawable.Resource> side) => [.. side.Select(r => r.GetOriginal())];
+
+    // A two-second group on layer 0 that takes layers 1 and 2, as a group added on the timeline does.
+    private static Element AddGroup(SceneHistoryHarness harness, MediaTime start)
+    {
+        Element element = harness.AddElement(start, Seconds(2));
+        element.AddObject(new DrawableGroup());
+        ((PortalObject)element.Objects[0]).Count.Value = 2;
+        return element;
+    }
+
+    // A two-second shot on the layers such a group takes: a rectangle on layer 1 and an ellipse on layer 2,
+    // named after the shot.
+    private static string[] AddShot(SceneHistoryHarness harness, string shot, MediaTime start)
+    {
+        harness.AddElement(start, Seconds(2), 1).Objects.Add(new RectShape { Name = { Value = $"{shot} rect" } });
+        harness.AddElement(start, Seconds(2), 2).Objects.Add(new EllipseShape { Name = { Value = $"{shot} ellipse" } });
+        return [$"{shot} rect", $"{shot} ellipse"];
+    }
+
+    // The drawables a side's group took from its portal, bottom first.
+    private static IReadOnlyList<Drawable.Resource> GroupChildren(IReadOnlyList<Drawable.Resource> side)
+        => side.OfType<DrawableGroup.Resource>().Single().Children;
+
+    // The names of the drawables a side's group took from its portal, bottom first.
+    private static string?[] Grouped(IReadOnlyList<Drawable.Resource> side)
+        => [.. GroupChildren(side).Select(r => r.GetOriginal()?.Name.Value)];
+
+    // Where the side plays video, in the video's own time, or null when the side does not draw it.
+    private static double? Position(IReadOnlyList<Drawable.Resource> side, SourceVideo video)
+        => side.OfType<SourceVideo.Resource>().SingleOrDefault(r => ReferenceEquals(r.GetOriginal(), video))
+            ?.RequestedPosition.ToSeconds();
+
+    private static SourceVideo CreateVideo()
+    {
+        var source = new VideoSource();
+        source.ReadFrom(new Uri(TestMediaHelper.CreateTestVideoFile(100, 100, new Rational(30, 1), 300)));
+        return new SourceVideo { Source = { Value = source } };
+    }
+
+    private static ClipTransitionPresenter.Resource SinglePresenter(CompositionFrame frame)
+    {
+        Assert.That(frame.Objects, Has.Length.EqualTo(1));
+        return (ClipTransitionPresenter.Resource)frame.Objects[0];
+    }
+
+    private static object?[] Originals(CompositionFrame frame) => [.. frame.Objects.Select(r => r.GetOriginal())];
+
+    private static MediaTime Seconds(double seconds) => MediaTime.FromSeconds(seconds);
+
+    private sealed class ConstantExpression<T>(T value) : IExpression<T>
+    {
+        public string ExpressionString => "test constant";
+
+        public bool Validate(out string? error)
+        {
+            error = null;
+            return true;
+        }
+
+        public T Evaluate(ExpressionContext context) => value;
+    }
+}
