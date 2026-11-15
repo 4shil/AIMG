@@ -1044,3 +1044,1050 @@ public class GitCliRunnerTests : RealGitTestRepository
 
     [Test]
     public async Task Caller_cancellation_bounds_the_drain_of_pipes_held_by_an_orphan_the_kill_misses()
+    {
+        RequireUnixShell();
+
+        string pidPath = Path.Combine(CreateTemporaryDirectory(), "orphan.pid");
+        var runner = new GitCliRunner("/bin/sh", TimeSpan.FromSeconds(10), IsolatedGitEnvironment);
+        using var cancellation = new CancellationTokenSource();
+        Task<GitCommandResult> runTask = runner.RunAsync(
+            Repository,
+            ["-c", StartPipeHoldingOrphan + "exec sleep 30"],
+            WithRecordedProcessPath(pidPath),
+            cancellation.Token);
+        RecordedProcess? orphan = null;
+
+        try
+        {
+            orphan = await WaitForRecordedProcessAsync(pidPath);
+            Assert.That(orphan, Is.Not.Null);
+            await Task.Delay(200);
+            var stopwatch = Stopwatch.StartNew();
+            cancellation.Cancel();
+
+            OperationCanceledException? exception = await Assert.ThrowsAsync<OperationCanceledException>(
+                async () => await runTask.WaitAsync(TimeSpan.FromSeconds(8)));
+            stopwatch.Stop();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(exception!.CancellationToken, Is.EqualTo(cancellation.Token));
+                Assert.That(
+                    runTask.IsCompleted,
+                    Is.True,
+                    "The runner must bound the drain instead of relying on the test safety timeout.");
+                Assert.That(stopwatch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(4)));
+                Assert.That(runner.HasActiveProcess, Is.False);
+            });
+            await AssertFollowUpCommandRunsAsync(runner);
+        }
+        finally
+        {
+            await KillRecordedProcessAsync(orphan);
+            await ObserveAsync(runTask);
+        }
+    }
+
+    // While the command still runs, its whole process tree is killed, including a descendant that
+    // holds none of its pipes.
+    [Test]
+    public async Task Local_timeout_kills_the_process_tree_of_a_running_command()
+    {
+        RequireUnixShell();
+
+        string pidPath = Path.Combine(CreateTemporaryDirectory(), "descendant.pid");
+        var runner = new GitCliRunner("/bin/sh", TimeSpan.FromSeconds(1), IsolatedGitEnvironment);
+        Task<GitCommandResult> runTask = runner.RunAsync(
+            Repository,
+            ["-c", RecordAndSleepWithoutPipes + " & wait"],
+            WithRecordedProcessPath(pidPath),
+            CancellationToken.None);
+        RecordedProcess? descendant = null;
+
+        try
+        {
+            descendant = await WaitForRecordedProcessAsync(pidPath);
+            Assert.That(descendant, Is.Not.Null);
+            await Assert.ThrowsAsync<TimeoutException>(
+                async () => await runTask.WaitAsync(TimeSpan.FromSeconds(4)));
+
+            Assert.That(runner.HasActiveProcess, Is.False);
+            Assert.That(
+                await descendant!.WaitForEndAsync(TimeSpan.FromSeconds(2)),
+                Is.True,
+                "The runner must kill the descendants of a command that is still running.");
+        }
+        finally
+        {
+            await KillRecordedProcessAsync(descendant);
+            await ObserveAsync(runTask);
+        }
+    }
+
+    // A kill leaves .git/index.lock behind, and every later command that writes the index then fails.
+    // A canceled git add is sent SIGTERM instead, on which Git stops its filter and removes the lock.
+    // The filter process that never answers stands in for a large file passing through Git LFS.
+    [Test]
+    public async Task Canceled_git_add_leaves_no_index_lock_behind()
+    {
+        RequireUnixShell();
+
+        string pidPath = Path.Combine(CreateTemporaryDirectory(), "filter.pid");
+        string lockPath = Path.Combine(Root, ".git", "index.lock");
+        await File.WriteAllTextAsync(Path.Combine(Root, ".gitattributes"), "media.bin filter=stall\n");
+        await File.WriteAllBytesAsync(Path.Combine(Root, "media.bin"), [0, 1, 2, 3]);
+        using var cancellation = new CancellationTokenSource();
+        Task<GitCommandResult> add = CreateRunner().RunAsync(
+            Repository,
+            [
+                "-c",
+                "filter.stall.process=printf '%s' \"$$\" > \"$BEUTL_TEST_PROCESS_PID\"; exec sleep 30",
+                "add",
+                "--",
+                "media.bin",
+            ],
+            WithRecordedProcessPath(pidPath) with { ExecutionKind = GitCommandExecutionKind.LocalWithLfs },
+            cancellation.Token);
+        RecordedProcess? filter = null;
+
+        try
+        {
+            filter = await WaitForRecordedProcessAsync(pidPath, attempts: 3000);
+            Assert.That(filter, Is.Not.Null);
+            Assert.That(File.Exists(lockPath), Is.True, "Git holds the index lock while the filter runs.");
+
+            cancellation.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(
+                async () => await add.WaitAsync(TimeSpan.FromSeconds(30)));
+
+            Assert.That(File.Exists(lockPath), Is.False);
+            await RunGitAsync("add", "--", "media.bin");
+        }
+        finally
+        {
+            await KillRecordedProcessAsync(filter);
+            await ObserveAsync(add);
+        }
+    }
+
+    // The request to stop is bounded: a command that ignores SIGTERM, such as a hook that traps it,
+    // is killed with its whole process tree once the grace period ends.
+    [Test]
+    public async Task Canceled_command_that_ignores_SIGTERM_is_killed_after_the_grace_period()
+    {
+        RequireUnixShell();
+
+        string pidPath = Path.Combine(CreateTemporaryDirectory(), "descendant.pid");
+        var runner = new GitCliRunner(
+            "/bin/sh",
+            TimeSpan.FromSeconds(10),
+            IsolatedGitEnvironment,
+            stopGracePeriod: TimeSpan.FromSeconds(1));
+        using var cancellation = new CancellationTokenSource();
+        Task<GitCommandResult> runTask = runner.RunAsync(
+            Repository,
+            ["-c", "trap '' TERM; " + RecordAndSleepWithoutPipes + " & wait"],
+            WithRecordedProcessPath(pidPath) with { ExecutionKind = GitCommandExecutionKind.LocalUnbounded },
+            cancellation.Token);
+        RecordedProcess? descendant = null;
+
+        try
+        {
+            descendant = await WaitForRecordedProcessAsync(pidPath);
+            Assert.That(descendant, Is.Not.Null);
+            var stopwatch = Stopwatch.StartNew();
+            cancellation.Cancel();
+
+            await Assert.ThrowsAsync<OperationCanceledException>(
+                async () => await runTask.WaitAsync(TimeSpan.FromSeconds(30)));
+            stopwatch.Stop();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(stopwatch.Elapsed, Is.GreaterThanOrEqualTo(TimeSpan.FromSeconds(1)));
+                Assert.That(runner.HasActiveProcess, Is.False);
+            });
+            Assert.That(
+                await descendant!.WaitForEndAsync(TimeSpan.FromSeconds(10)),
+                Is.True,
+                "The runner must kill the process tree of a command that did not stop.");
+        }
+        finally
+        {
+            await KillRecordedProcessAsync(descendant);
+            await ObserveAsync(runTask);
+        }
+    }
+
+    // A command that finishes on its own is not killed. Background work that closed the command's
+    // pipes, such as a hook starting a detached job, is neither waited for nor killed.
+    [Test]
+    public async Task Completed_command_leaves_background_work_that_released_its_pipes()
+    {
+        RequireUnixShell();
+
+        string pidPath = Path.Combine(CreateTemporaryDirectory(), "background.pid");
+        var runner = new GitCliRunner("/bin/sh", TimeSpan.FromSeconds(10), IsolatedGitEnvironment);
+        RecordedProcess? background = null;
+
+        try
+        {
+            GitCommandResult result = await runner.RunAsync(
+                    Repository,
+                    ["-c", RecordAndSleepWithoutPipes + " & printf done; exit 0"],
+                    WithRecordedProcessPath(pidPath),
+                    CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            background = await WaitForRecordedProcessAsync(pidPath);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(result.ExitCode, Is.Zero);
+                Assert.That(result.Stdout, Is.EqualTo("done"));
+                Assert.That(runner.HasActiveProcess, Is.False);
+                Assert.That(background, Is.Not.Null);
+            });
+            await Task.Delay(200);
+            Assert.That(background!.IsRunning(), Is.True);
+        }
+        finally
+        {
+            await KillRecordedProcessAsync(background);
+        }
+    }
+
+    [Test]
+    public async Task Command_receives_its_arguments_environment_utf8_input_and_working_directory()
+    {
+        RequireUnixShell();
+
+        await File.WriteAllTextAsync(Path.Combine(Root, "marker"), "in the working directory");
+        var runner = new GitCliRunner("/bin/sh", TimeSpan.FromSeconds(10), IsolatedGitEnvironment);
+
+        GitCommandResult result = await runner.RunAsync(
+            Repository,
+            [
+                "-c",
+                "printf '%s|%s|' \"$1\" \"$BEUTL_TEST_VALUE\"; cat marker; printf '|'; cat; printf 'diagnostic' >&2",
+                "sh",
+                "first argument",
+            ],
+            GitCommandOptions.Local with
+            {
+                EnvironmentOverrides = new Dictionary<string, string?>
+                {
+                    ["BEUTL_TEST_VALUE"] = "héllo wörld",
+                },
+                StandardInput = "入力",
+            },
+            CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ExitCode, Is.Zero);
+            Assert.That(
+                result.Stdout,
+                Is.EqualTo("first argument|héllo wörld|in the working directory|入力"));
+            Assert.That(result.Stderr, Is.EqualTo("diagnostic"));
+        });
+    }
+
+    // Input the command never reads breaks the pipe once it has exited. The command's own exit code
+    // and diagnostic are what the caller needs.
+    [Test]
+    public async Task Command_that_exits_without_reading_its_input_reports_its_own_failure()
+    {
+        RequireUnixShell();
+
+        var runner = new GitCliRunner("/bin/sh", TimeSpan.FromSeconds(10), IsolatedGitEnvironment);
+        // Larger than a pipe buffer, so the write cannot finish before the command exits.
+        var options = GitCommandOptions.Local with { StandardInput = new string('x', 1024 * 1024) };
+
+        GitOperationException? exception = await Assert.ThrowsAsync<GitOperationException>(
+            async () => await runner.RunAsync(
+                Repository,
+                ["-c", "printf 'not reading' >&2; exit 3"],
+                options,
+                CancellationToken.None));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(exception!.ExitCode, Is.EqualTo(3));
+            Assert.That(exception.Stderr, Is.EqualTo("not reading"));
+            Assert.That(runner.HasActiveProcess, Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Standard_input_is_closed_after_process_start()
+    {
+        var runner = CreateRunner(TimeSpan.FromSeconds(1));
+
+        GitCommandResult result = await runner.RunAsync(
+            Repository,
+            ["cat-file", "--batch"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+
+        Assert.That(result.ExitCode, Is.Zero);
+    }
+
+    [TestCase(false, 0, false)]
+    [TestCase(true, 0, false)]
+    [TestCase(false, 5, false)]
+    [TestCase(true, 5, false)]
+    [TestCase(false, 8192, false)]
+    [TestCase(true, 8192, false)]
+    [TestCase(false, 0, true)]
+    [TestCase(true, 0, true)]
+    [TestCase(false, 5, true)]
+    [TestCase(true, 5, true)]
+    [TestCase(false, 8192, true)]
+    [TestCase(true, 8192, true)]
+    public async Task Stdout_limit_marks_truncation_only_when_output_is_omitted(bool bytes, int limit, bool overflow)
+    {
+        using var stream = new MemoryStream(Enumerable.Repeat((byte)'a', limit + (overflow ? 1 : 0)).ToArray());
+        bool truncated;
+        int length;
+        if (bytes)
+        {
+            var output = await GitCliRunner.ReadStandardOutputBytesAsync(stream, limit);
+            truncated = output.Truncated;
+            length = output.Output.Length;
+        }
+        else
+        {
+            var output = await GitCliRunner.ReadStandardOutputAsync(stream, limit);
+            truncated = output.Truncated;
+            length = output.Output.Length;
+        }
+        Assert.Multiple(() =>
+        {
+            Assert.That(truncated, Is.EqualTo(overflow));
+            Assert.That(length, Is.EqualTo(limit));
+            Assert.That(stream.Position, Is.EqualTo(stream.Length), "Capped output must still drain to EOF.");
+        });
+    }
+
+    [Test]
+    public void Stdout_limit_does_not_allocate_the_whole_limit_for_a_small_output()
+    {
+        const int limit = 64 * 1024 * 1024;
+        byte[] content = Enumerable.Range(0, 200_000).Select(static index => (byte)index).ToArray();
+        using var stream = new MemoryStream(content);
+
+        // A memory stream completes every read synchronously, so the whole read runs on this thread.
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        (byte[] output, bool truncated) = GitCliRunner.ReadStandardOutputBytesAsync(stream, limit)
+            .GetAwaiter().GetResult();
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(output, Is.EqualTo(content));
+            Assert.That(truncated, Is.False);
+            Assert.That(allocated, Is.LessThan(4 * 1024 * 1024));
+        });
+    }
+
+    [TestCase(false, null)]
+    [TestCase(true, null)]
+    [TestCase(false, 1024)]
+    [TestCase(true, 1024)]
+    public async Task Stopped_stdout_reader_returns_what_it_read_as_truncated(bool bytes, int? limit)
+    {
+        using var stream = new StallingStream("partial"u8.ToArray());
+        using var stop = new CancellationTokenSource();
+        Task<(string Output, bool Truncated)> read = bytes
+            ? ReadStandardOutputBytesAsTextAsync(stream, limit, stop.Token)
+            : GitCliRunner.ReadStandardOutputAsync(stream, limit, stop.Token);
+        await stream.Stalled.WaitAsync(TimeSpan.FromSeconds(5));
+
+        stop.Cancel();
+        (string output, bool truncated) = await read.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(output, Is.EqualTo("partial"));
+            Assert.That(truncated, Is.True);
+        });
+
+        static async Task<(string Output, bool Truncated)> ReadStandardOutputBytesAsTextAsync(
+            Stream stream,
+            int? limit,
+            CancellationToken stopReading)
+        {
+            (byte[] output, bool truncated) = await GitCliRunner.ReadStandardOutputBytesAsync(
+                stream,
+                limit,
+                stopReading);
+            return (Encoding.UTF8.GetString(output), truncated);
+        }
+    }
+
+    [Test]
+    public async Task Stopped_stderr_reader_returns_and_reports_what_it_read()
+    {
+        using var stream = new StallingStream("fatal: first\npartial"u8.ToArray());
+        using var reader = new StreamReader(stream);
+        using var stop = new CancellationTokenSource();
+        var progress = new RecordingProgress();
+        Task<string> read = GitCliRunner.ReadStandardErrorAsync(reader, progress, stop.Token);
+        await stream.Stalled.WaitAsync(TimeSpan.FromSeconds(5));
+
+        stop.Cancel();
+        string stderr = await read.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(stderr, Is.EqualTo("fatal: first\npartial"));
+            Assert.That(progress.Messages, Is.EqualTo(new[] { "fatal: first", "partial" }));
+        });
+    }
+
+    [TestCase(false, 0)]
+    [TestCase(true, 0)]
+    [TestCase(false, 3)]
+    [TestCase(true, 3)]
+    [TestCase(false, 5)]
+    [TestCase(true, 5)]
+    public async Task Stdout_limit_waits_for_command_completion(bool bytes, int limit)
+    {
+        if (OperatingSystem.IsWindows()) Assert.Ignore("This process regression uses a Unix shell.");
+        string directory = CreateTemporaryDirectory();
+        string pidPath = Path.Combine(directory, "after-output.pid");
+        string releasePath = Path.Combine(directory, "release");
+        var runner = new GitCliRunner("/bin/sh", TimeSpan.FromSeconds(10), IsolatedGitEnvironment);
+        var options = GitCommandOptions.Local with
+        {
+            MaxStdoutBytes = limit,
+            CaptureStdoutBytes = bytes,
+            EnvironmentOverrides = new Dictionary<string, string?>
+            {
+                ["BEUTL_TEST_AFTER_OUTPUT_PID"] = pidPath,
+                ["BEUTL_TEST_RELEASE"] = releasePath,
+            },
+        };
+        const string command = "printf abcde; printf '%s' \"$$\" > \"$BEUTL_TEST_AFTER_OUTPUT_PID\"; "
+            + "while [ ! -f \"$BEUTL_TEST_RELEASE\" ]; do sleep 0.01; done; printf 'completed\\n' >&2";
+        Task<GitCommandResult> run = runner.RunAsync(Repository, ["-c", command], options, CancellationToken.None);
+        try
+        {
+            Assert.That(await WaitForRecordedProcessIdAsync(pidPath), Is.Not.Null);
+            Assert.That(run.IsCompleted, Is.False, "The retention limit must not complete the command early.");
+            await File.WriteAllTextAsync(releasePath, "release");
+            GitCommandResult result = await run.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Multiple(() =>
+            {
+                Assert.That(result.Stdout, Is.EqualTo("abcde"[..limit]));
+                Assert.That(result.StdoutTruncated, Is.EqualTo(limit < 5));
+                Assert.That(result.Stderr, Does.Contain("completed"));
+                if (bytes) Assert.That(result.StdoutBytes, Has.Length.EqualTo(limit));
+                Assert.That(runner.HasActiveProcess, Is.False);
+            });
+        }
+        finally
+        {
+            await File.WriteAllTextAsync(releasePath, "release");
+            await ObserveAsync(run);
+        }
+    }
+
+    [TestCase(0, 3)]
+    [TestCase(7, 3)]
+    [TestCase(0, 5)]
+    [TestCase(7, 5)]
+    public async Task Stdout_limit_preserves_the_final_exit_code_and_diagnostic(int exitCode, int limit)
+    {
+        if (OperatingSystem.IsWindows()) Assert.Ignore("This process regression uses a Unix shell.");
+        var runner = new GitCliRunner("/bin/sh", TimeSpan.FromSeconds(10), IsolatedGitEnvironment);
+        Task<GitCommandResult> run = runner.RunAsync(Repository,
+            ["-c", $"printf abcde; printf 'final diagnostic' >&2; exit {exitCode}"],
+            GitCommandOptions.Local with { MaxStdoutBytes = limit }, CancellationToken.None);
+        if (exitCode == 0)
+        {
+            GitCommandResult result = await run;
+            Assert.Multiple(() =>
+            {
+                Assert.That(result.Stdout, Is.EqualTo("abcde"[..limit]));
+                Assert.That(result.StdoutTruncated, Is.EqualTo(limit < 5));
+                Assert.That(result.Stderr, Is.EqualTo("final diagnostic"));
+            });
+        }
+        else
+        {
+            var error = await Assert.ThrowsAsync<GitOperationException>(async () => await run);
+            Assert.Multiple(() =>
+            {
+                Assert.That(error!.ExitCode, Is.EqualTo(exitCode));
+                Assert.That(error.Stderr, Is.EqualTo("final diagnostic"));
+            });
+        }
+    }
+
+    [Test]
+    public async Task Stdout_byte_limit_drains_the_process_and_omits_partial_utf8_sequence()
+    {
+        string contents = string.Concat(Enumerable.Repeat("あ", 100_000));
+        await CommitFileAsync("large.txt", contents, "large output");
+        var runner = CreateRunner(TimeSpan.FromSeconds(10));
+        var options = GitCommandOptions.Local with { MaxStdoutBytes = 5 };
+
+        GitCommandResult result = await runner.RunAsync(
+            Repository,
+            ["show", "HEAD:large.txt"],
+            options,
+            CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Stdout, Is.EqualTo("あ"));
+            Assert.That(result.Stdout, Does.Not.Contain('\uFFFD'));
+            Assert.That(result.StdoutTruncated, Is.True);
+            Assert.That(runner.HasActiveProcess, Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Raw_standard_output_round_trips_non_utf8_and_null_bytes()
+    {
+        byte[] contents = [0x00, 0xe9, 0xff, (byte)'\n'];
+        await File.WriteAllBytesAsync(Path.Combine(Root, "binary.dat"), contents);
+        GitCommandResult hash = await Runner.RunAsync(
+            Repository,
+            ["hash-object", "-w", "--no-filters", "--stdin-paths"],
+            GitCommandOptions.Local with { StandardInput = "binary.dat\n" },
+            CancellationToken.None);
+        GitCommandResult blob = await Runner.RunAsync(
+            Repository,
+            ["cat-file", "blob", hash.Stdout.Trim()],
+            GitCommandOptions.Local with
+            {
+                MaxStdoutBytes = contents.Length,
+                CaptureStdoutBytes = true,
+            },
+            CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(blob.StdoutBytes, Is.EqualTo(contents));
+            Assert.That(blob.StdoutTruncated, Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Stale_repository_lock_is_reported_and_left_in_place()
+    {
+        var now = new DateTimeOffset(2026, 1, 2, 12, 0, 0, TimeSpan.Zero);
+        var timeProvider = new FakeTimeProvider(now);
+        await File.WriteAllTextAsync(Path.Combine(Root, "locked.txt"), "locked");
+        string lockPath = Path.Combine(Root, ".git", "index.lock");
+        await File.WriteAllTextAsync(lockPath, "");
+        File.SetLastWriteTimeUtc(
+            lockPath,
+            (now - GitCliRunner.StaleLockAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        GitCliRunner runner = CreateLockRecoveryRunner(timeProvider);
+
+        GitOperationException? exception = await Assert.ThrowsAsync<GitOperationException>(
+            async () => await runner.RunAsync(
+                Repository,
+                ["add", "--", "locked.txt"],
+                GitCommandOptions.Local,
+                CancellationToken.None));
+        RepositoryLockInfo? recoverable = runner.GetRecoverableRepositoryLock(Repository);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(exception!.IsRepositoryLockFailure, Is.True);
+            Assert.That(recoverable, Is.Not.Null);
+            Assert.That(File.Exists(lockPath), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Stale_configuration_lock_is_reported_and_left_in_place()
+    {
+        var now = new DateTimeOffset(2026, 1, 2, 12, 0, 0, TimeSpan.Zero);
+        var timeProvider = new FakeTimeProvider(now);
+        string lockPath = Path.Combine(Root, ".git", "config.lock");
+        await File.WriteAllTextAsync(lockPath, "stale");
+        File.SetLastWriteTimeUtc(
+            lockPath,
+            (now - GitCliRunner.StaleLockAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        GitCliRunner runner = CreateLockRecoveryRunner(timeProvider);
+
+        GitOperationException? exception = await Assert.ThrowsAsync<GitOperationException>(
+            async () => await runner.RunAsync(
+                Repository,
+                ["config", "--local", "test.lock", "blocked"],
+                GitCommandOptions.Local,
+                CancellationToken.None));
+        RepositoryLockInfo? recoverable = runner.GetRecoverableRepositoryLock(Repository);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(exception!.IsRepositoryLockFailure, Is.True);
+            Assert.That(recoverable, Is.Not.Null);
+            Assert.That(
+                FilePathComparison.AreSameCanonicalPath(recoverable!.LockPath, lockPath),
+                Is.True);
+            Assert.That(File.Exists(lockPath), Is.True);
+        });
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Stale_current_branch_ref_lock_is_reported(bool useLinkedWorktree)
+    {
+        await CommitFileAsync("project.beutl", "base", "initial");
+        RepositoryInfo repository = Repository;
+        string branchName = "main";
+        if (useLinkedWorktree)
+        {
+            string worktreeRoot = CreateTemporaryDirectory();
+            await RunGitAsync("worktree", "add", "-b", "linked", worktreeRoot);
+            repository = new RepositoryInfo(worktreeRoot, worktreeRoot);
+            branchName = "linked";
+        }
+
+        string lockPath = Path.Combine(
+            Root,
+            ".git",
+            "refs",
+            "heads",
+            $"{branchName}.lock");
+        var now = new DateTimeOffset(2026, 1, 2, 12, 0, 0, TimeSpan.Zero);
+        await File.WriteAllTextAsync(lockPath, "stale");
+        File.SetLastWriteTimeUtc(
+            lockPath,
+            (now - GitCliRunner.StaleLockAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        GitCliRunner runner = CreateLockRecoveryRunner(new FakeTimeProvider(now));
+
+        RepositoryLockInfo? recoverable = runner.GetRecoverableRepositoryLock(repository);
+
+        Assert.That(recoverable, Is.Not.Null);
+        Assert.That(
+            FilePathComparison.AreSameCanonicalPath(recoverable!.LockPath, lockPath),
+            Is.True);
+    }
+
+    [Test]
+    public async Task Stale_remote_tracking_ref_lock_is_left_to_Git()
+    {
+        // Only the index, HEAD, config and current branch locks are looked for; a command that needs
+        // another ref fails with Git's own message naming the lock.
+        string lockPath = Path.Combine(
+            Root,
+            ".git",
+            "refs",
+            "remotes",
+            "origin",
+            "main.lock");
+        Directory.CreateDirectory(Path.GetDirectoryName(lockPath)!);
+        var now = new DateTimeOffset(2026, 1, 2, 12, 0, 0, TimeSpan.Zero);
+        await File.WriteAllTextAsync(lockPath, "stale");
+        File.SetLastWriteTimeUtc(
+            lockPath,
+            (now - GitCliRunner.StaleLockAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        GitCliRunner runner = CreateLockRecoveryRunner(new FakeTimeProvider(now));
+
+        RepositoryLockInfo? recoverable = runner.GetRecoverableRepositoryLock(Repository);
+
+        Assert.That(recoverable, Is.Null);
+    }
+
+    [Test]
+    public async Task Current_branch_ref_lock_does_not_follow_a_directory_link_outside_git_data()
+    {
+        string externalDirectory = CreateTemporaryDirectory();
+        string linkedDirectory = Path.Combine(Root, ".git", "refs", "heads", "external");
+        SymbolicLinks.CreateOrIgnore(linkedDirectory, externalDirectory, directory: true);
+        await File.WriteAllTextAsync(
+            Path.Combine(Root, ".git", "HEAD"),
+            "ref: refs/heads/external/main\n");
+        string externalLockPath = Path.Combine(externalDirectory, "main.lock");
+        var now = new DateTimeOffset(2026, 1, 2, 12, 0, 0, TimeSpan.Zero);
+        await File.WriteAllTextAsync(externalLockPath, "outside");
+        File.SetLastWriteTimeUtc(
+            externalLockPath,
+            (now - GitCliRunner.StaleLockAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        var runner = new GitCliRunner(
+            GitPath,
+            TimeSpan.FromSeconds(10),
+            IsolatedGitEnvironment,
+            new FakeTimeProvider(now));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(runner.GetRecoverableRepositoryLock(Repository), Is.Null);
+            Assert.That(File.Exists(externalLockPath), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Current_branch_ref_lock_rejects_a_traversing_HEAD_ref()
+    {
+        await File.WriteAllTextAsync(
+            Path.Combine(Root, ".git", "HEAD"),
+            "ref: refs/heads/../../outside\n");
+        string outsideLockPath = Path.Combine(Root, ".git", "outside.lock");
+        var now = new DateTimeOffset(2026, 1, 2, 12, 0, 0, TimeSpan.Zero);
+        await File.WriteAllTextAsync(outsideLockPath, "outside");
+        File.SetLastWriteTimeUtc(
+            outsideLockPath,
+            (now - GitCliRunner.StaleLockAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        var runner = new GitCliRunner(
+            GitPath,
+            TimeSpan.FromSeconds(10),
+            IsolatedGitEnvironment,
+            new FakeTimeProvider(now));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(runner.GetRecoverableRepositoryLock(Repository), Is.Null);
+            Assert.That(File.Exists(outsideLockPath), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Recent_or_active_repository_lock_is_not_recoverable()
+    {
+        var now = new DateTimeOffset(2026, 1, 2, 12, 0, 0, TimeSpan.Zero);
+        var timeProvider = new FakeTimeProvider(now);
+        string lockPath = Path.Combine(Root, ".git", "index.lock");
+        await File.WriteAllTextAsync(lockPath, "");
+        GitCliRunner runner = CreateLockRecoveryRunner(timeProvider);
+
+        Assert.That(runner.GetRecoverableRepositoryLock(Repository), Is.Null);
+
+        File.SetLastWriteTimeUtc(
+            lockPath,
+            (now - GitCliRunner.StaleLockAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        using var cancellation = new CancellationTokenSource();
+        Task<GitCommandResult> activeCommand = runner.RunAsync(
+            Repository,
+            ["-c", "alias.wait=!sleep 30", "wait"],
+            GitCommandOptions.Local,
+            cancellation.Token);
+        for (int attempt = 0; attempt < 100 && !runner.HasActiveProcess; attempt++)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.That(runner.HasActiveProcess, Is.True);
+        Assert.That(runner.GetRecoverableRepositoryLock(Repository), Is.Null);
+
+        cancellation.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(async () => await activeCommand);
+        Assert.That(runner.GetRecoverableRepositoryLock(Repository), Is.Not.Null);
+    }
+
+    [Test]
+    public async Task Stale_linked_worktree_HEAD_lock_is_reported()
+    {
+        await CommitFileAsync("project.beutl", "base", "initial");
+        string worktreeRoot = CreateTemporaryDirectory();
+        await RunGitAsync("worktree", "add", "-b", "linked", worktreeRoot);
+        var worktree = new RepositoryInfo(worktreeRoot, worktreeRoot);
+        string gitFile = await File.ReadAllTextAsync(Path.Combine(worktreeRoot, ".git"));
+        string gitDirectory = gitFile["gitdir:".Length..].Trim();
+        if (!Path.IsPathFullyQualified(gitDirectory))
+        {
+            gitDirectory = Path.Combine(worktreeRoot, gitDirectory);
+        }
+
+        string lockPath = Path.Combine(Path.GetFullPath(gitDirectory), "HEAD.lock");
+        var now = new DateTimeOffset(2026, 1, 2, 12, 0, 0, TimeSpan.Zero);
+        var timeProvider = new FakeTimeProvider(now);
+        await File.WriteAllTextAsync(lockPath, "stale");
+        File.SetLastWriteTimeUtc(
+            lockPath,
+            (now - GitCliRunner.StaleLockAge - TimeSpan.FromMinutes(2)).UtcDateTime);
+        GitCliRunner runner = CreateLockRecoveryRunner(timeProvider);
+
+        RepositoryLockInfo? lockInfo = runner.GetRecoverableRepositoryLock(worktree);
+
+        Assert.That(lockInfo?.LockPath, Is.EqualTo(Path.GetFullPath(lockPath)));
+    }
+
+    [Test]
+    public void Unreadable_git_file_does_not_hide_the_original_git_failure()
+    {
+        string worktreeRoot = CreateTemporaryDirectory();
+        File.WriteAllText(
+            Path.Combine(worktreeRoot, ".git"),
+            $"gitdir: {Path.Combine(Root, ".git")}");
+        var worktree = new RepositoryInfo(worktreeRoot, worktreeRoot);
+        var runner = new GitCliRunner(
+            GitPath,
+            TimeSpan.FromSeconds(10),
+            IsolatedGitEnvironment,
+            readAllText: _ => throw new IOException("simulated read failure"));
+
+        Assert.That(runner.GetRecoverableRepositoryLock(worktree), Is.Null);
+    }
+
+    [Test]
+    public async Task Unreadable_HEAD_does_not_hide_a_stale_index_lock()
+    {
+        var now = new DateTimeOffset(2026, 1, 2, 12, 0, 0, TimeSpan.Zero);
+        string lockPath = Path.Combine(Root, ".git", "index.lock");
+        await File.WriteAllTextAsync(lockPath, "stale");
+        File.SetLastWriteTimeUtc(
+            lockPath,
+            (now - GitCliRunner.StaleLockAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        var runner = new GitCliRunner(
+            GitPath,
+            TimeSpan.FromSeconds(10),
+            IsolatedGitEnvironment,
+            new FakeTimeProvider(now),
+            readAllText: _ => throw new IOException("simulated HEAD read failure"));
+
+        RepositoryLockInfo? lockInfo = runner.GetRecoverableRepositoryLock(Repository);
+
+        Assert.That(lockInfo, Is.Not.Null);
+        Assert.That(
+            FilePathComparison.AreSameCanonicalPath(lockInfo!.LockPath, lockPath),
+            Is.True);
+    }
+
+    private GitCliRunner CreateLockRecoveryRunner(TimeProvider timeProvider)
+        => new(GitPath, TimeSpan.FromSeconds(10), IsolatedGitEnvironment, timeProvider);
+
+    private static async Task<int?> WaitForRecordedProcessIdAsync(string pidPath, int attempts = 100)
+    {
+        for (int attempt = 0; attempt < attempts; attempt++)
+        {
+            if (File.Exists(pidPath)
+                && int.TryParse(await File.ReadAllTextAsync(pidPath), out int processId))
+            {
+                return processId;
+            }
+
+            await Task.Delay(10);
+        }
+
+        return null;
+    }
+
+    private static void RequireUnixShell()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("This process regression uses a Unix shell.");
+        }
+    }
+
+    // Records the process's start time, so a later check cannot mistake a process that reused the
+    // id for the recorded one.
+    private static async Task<RecordedProcess?> WaitForRecordedProcessAsync(
+        string pidPath,
+        int attempts = 100)
+    {
+        int? processId = await WaitForRecordedProcessIdAsync(pidPath, attempts);
+        if (processId is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            using Process process = Process.GetProcessById(processId.Value);
+            return new RecordedProcess(processId.Value, process.StartTime);
+        }
+        catch (Exception ex) when (ex is ArgumentException
+                                   or InvalidOperationException
+                                   or System.ComponentModel.Win32Exception)
+        {
+            return null;
+        }
+    }
+
+    private static async Task KillRecordedProcessAsync(RecordedProcess? recorded)
+    {
+        if (recorded is null || !recorded.IsRunning())
+        {
+            return;
+        }
+
+        KillOnly(recorded.Id);
+        await recorded.WaitForEndAsync(TimeSpan.FromSeconds(2));
+    }
+
+    private static void KillOnly(int processId)
+    {
+        try
+        {
+            using Process process = Process.GetProcessById(processId);
+            process.Kill();
+        }
+        catch (Exception ex) when (ex is ArgumentException
+                                   or InvalidOperationException
+                                   or System.ComponentModel.Win32Exception
+                                   or NotSupportedException)
+        {
+        }
+    }
+
+    private async Task<string> CreateStaleIndexLockAsync()
+    {
+        string lockPath = Path.Combine(Root, ".git", "index.lock");
+        await File.WriteAllTextAsync(lockPath, "lock left by an earlier process");
+        File.SetLastWriteTimeUtc(
+            lockPath,
+            DateTime.UtcNow - GitCliRunner.StaleLockAge - TimeSpan.FromMinutes(1));
+        return Path.GetFullPath(lockPath);
+    }
+
+    private async Task AssertFollowUpCommandRunsAsync(GitCliRunner runner)
+    {
+        GitCommandResult followUp = await runner.RunAsync(
+                Repository,
+                ["-c", "printf ready"],
+                GitCommandOptions.Local,
+                CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.That(followUp.Stdout, Is.EqualTo("ready"));
+    }
+
+    private static GitCommandOptions WithRecordedProcessPath(string pidPath)
+        => GitCommandOptions.Local with
+        {
+            EnvironmentOverrides = new Dictionary<string, string?>
+            {
+                ["BEUTL_TEST_PROCESS_PID"] = pidPath,
+            },
+        };
+
+    private static GitCommandExecutionKind LocalKind(bool unbounded)
+        => unbounded ? GitCommandExecutionKind.LocalUnbounded : GitCommandExecutionKind.Local;
+
+    // Records the id of the job the command last started in the background.
+    private const string RecordBackgroundProcess = "printf '%s' \"$!\" > \"$BEUTL_TEST_PROCESS_PID\"; ";
+
+    // Starts a job that holds the command's pipes from a subshell that exits at once, so the job is
+    // no longer a descendant of the command by the time anything kills it.
+    private const string StartPipeHoldingOrphan = "(sleep 30 & " + RecordBackgroundProcess + "); ";
+
+    // A descendant that records its id and keeps running without the command's pipes.
+    private const string RecordAndSleepWithoutPipes =
+        "sh -c 'printf \"%s\" \"$$\" > \"$BEUTL_TEST_PROCESS_PID\"; exec sleep 30' "
+        + "< /dev/null > /dev/null 2>&1";
+
+    // Returns its data from the first read, then blocks until the read is canceled.
+    private sealed class StallingStream(byte[] data) : Stream
+    {
+        private readonly TaskCompletionSource _stalled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private bool _served;
+
+        public Task Stalled => _stalled.Task;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override async ValueTask<int> ReadAsync(
+            Memory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            if (!_served)
+            {
+                _served = true;
+                data.CopyTo(buffer);
+                return data.Length;
+            }
+
+            _stalled.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed record RecordedProcess(int Id, DateTime StartTime)
+    {
+        // A killed process whose new parent has not reaped it yet still reports as running.
+        public bool IsRunning()
+        {
+            try
+            {
+                using Process process = Process.GetProcessById(Id);
+                return !process.HasExited && process.StartTime == StartTime;
+            }
+            catch (Exception ex) when (ex is ArgumentException
+                                       or InvalidOperationException
+                                       or System.ComponentModel.Win32Exception)
+            {
+                return false;
+            }
+        }
+
+        public async Task<bool> WaitForEndAsync(TimeSpan timeout)
+        {
+            var stopwatch = Stopwatch.StartNew();
+            while (IsRunning())
+            {
+                if (stopwatch.Elapsed > timeout)
+                {
+                    return false;
+                }
+
+                await Task.Delay(20);
+            }
+
+            return true;
+        }
+    }
+
+    private static async Task ObserveAsync(Task task)
+    {
+        try
+        {
+            await task.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        catch
+        {
+        }
+    }
+
+    private GitCliRunner CreateSshIsolatedRunner()
+        => new(
+            GitPath,
+            TimeSpan.FromSeconds(10),
+            CreateSshIsolatedEnvironment());
+
+    private static Dictionary<string, string?> CreateSshIsolatedEnvironment()
+    {
+        var environment = IsolatedGitEnvironment.ToDictionary(
+            static pair => pair.Key,
+            static pair => (string?)pair.Value);
+        environment["GIT_SSH_COMMAND"] = null;
+        environment["GIT_SSH"] = null;
+        environment["GIT_SSH_VARIANT"] = null;
+        return environment;
+    }
+}

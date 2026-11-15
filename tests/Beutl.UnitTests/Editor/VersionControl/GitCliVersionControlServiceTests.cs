@@ -3513,3 +3513,3518 @@ public class GitCliVersionControlServiceTests : RealGitTestRepository
         {
             Assert.That(runner.InterceptionCount, Is.EqualTo(1));
             Assert.That(exception.Guidance, Is.EqualTo(Strings.VersionControl_ConflictGuidance));
+        });
+    }
+
+    [Test]
+    public async Task Conflicted_repository_blocks_worktree_mutations_but_not_reads_or_remote_updates()
+    {
+        await CommitFileAsync("project.bep", "base\n", "base");
+        await RunGitAsync("switch", "-c", "alternate");
+        await CommitFileAsync("project.bep", "alternate\n", "alternate");
+        await RunGitAsync("switch", "main");
+        await CommitFileAsync("project.bep", "main\n", "main");
+        await Assert.ThrowsAsync<GitOperationException>(
+            async () => await RunGitAsync("merge", "alternate"));
+        string ignorePath = Path.Combine(Root, ".gitignore");
+        await File.WriteAllTextAsync(ignorePath, "conflicted custom ignore\n");
+        using var service = CreateService();
+
+        GitAvailability availability = await service.GetAvailabilityAsync(CancellationToken.None);
+        RepositoryInfo? discovered = await service.DiscoverRepositoryAsync(
+            Root,
+            CancellationToken.None);
+        GitCommandResult topLevel = await RunGitAsync("rev-parse", "--show-toplevel");
+        string expectedRepoRoot = Path.TrimEndingDirectorySeparator(
+            Path.GetFullPath(topLevel.Stdout.Trim()));
+        WorkspaceStatus status = await service.GetStatusAsync(CancellationToken.None);
+        IReadOnlyList<CommitInfo> history = await service.GetHistoryAsync(
+            0,
+            10,
+            CancellationToken.None);
+        await service.GetCommitFilesAsync(
+            history[0].Sha,
+            CancellationToken.None);
+        await service.GetDiffAsync(
+            history[0].Sha,
+            path: null,
+            CancellationToken.None);
+        IReadOnlyList<BranchInfo> branches = await service.GetBranchesAsync(
+            CancellationToken.None);
+        IReadOnlyList<RemoteInfo> remotes = await service.GetRemotesAsync(
+            CancellationToken.None);
+
+        VersionControlConflictedException[] exceptions =
+        [
+            (await Assert.ThrowsAsync<VersionControlConflictedException>(
+                async () => await service.CommitAllAsync(
+                    "blocked",
+                    SnapshotKind.Manual,
+                    CancellationToken.None)))!,
+            (await Assert.ThrowsAsync<VersionControlConflictedException>(
+                async () => await service.ExecuteExclusiveAsync(
+                    transaction => transaction.RestoreProjectTreeAsync(
+                        history[0].Sha,
+                        "blocked restore",
+                        SnapshotKind.Restore,
+                        CancellationToken.None),
+                    CancellationToken.None)))!,
+            (await Assert.ThrowsAsync<VersionControlConflictedException>(
+                async () => await service.ExecuteExclusiveAsync(
+                    transaction => transaction.CreateBranchAsync(
+                        "blocked-branch",
+                        history[0].Sha,
+                        CancellationToken.None),
+                    CancellationToken.None)))!,
+            (await Assert.ThrowsAsync<VersionControlConflictedException>(
+                async () => await service.ExecuteExclusiveAsync(
+                    transaction => transaction.SwitchBranchAsync("alternate", CancellationToken.None),
+                    CancellationToken.None)))!,
+            (await Assert.ThrowsAsync<VersionControlConflictedException>(
+                async () => await service.InitializeAsync(
+                    new InitOptions(Repository, UseLfsWhenAvailable: false),
+                    CancellationToken.None)))!,
+            (await Assert.ThrowsAsync<VersionControlConflictedException>(
+                async () => await service.EnsureRepositoryHygieneAsync(
+                    CancellationToken.None)))!,
+            (await Assert.ThrowsAsync<VersionControlConflictedException>(
+                async () => await service.SetLocalIdentityAsync(
+                    new GitIdentity("Blocked", "blocked@example.invalid"),
+                    CancellationToken.None)))!,
+            (await Assert.ThrowsAsync<VersionControlConflictedException>(
+                async () => await service.ExecuteExclusiveAsync(
+                    transaction => transaction.PullFastForwardAsync(
+                        history[0].Sha,
+                        CancellationToken.None),
+                    CancellationToken.None)))!,
+        ];
+        // Configuring the remote and pushing touch neither the worktree nor the index, so like plain Git
+        // they keep working while the conflict waits for an external merge tool.
+        string remoteRoot = CreateTemporaryDirectory();
+        await RunGitAsync("init", "--bare", "-b", "main", remoteRoot);
+        await service.SetRemoteAsync(remoteRoot, CancellationToken.None);
+        RemoteOpResult pushed = await service.PushAsync(progress: null, CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(availability.State, Is.EqualTo(GitAvailabilityState.Installed));
+            Assert.That(pushed, Is.TypeOf<RemoteOpResult.Success>());
+            Assert.That(discovered, Is.Not.Null);
+            Assert.That(discovered!.RepoRoot, Is.EqualTo(expectedRepoRoot));
+            Assert.That(discovered.ProjectRoot, Is.EqualTo(expectedRepoRoot));
+            Assert.That(discovered.Pathspec, Is.EqualTo("."));
+            Assert.That(status.HasConflicts, Is.True);
+            Assert.That(history, Is.Not.Empty);
+            Assert.That(branches, Is.Not.Empty);
+            Assert.That(remotes, Is.Empty);
+            Assert.That(
+                exceptions.Select(exception => exception.Guidance),
+                Is.All.EqualTo(Strings.VersionControl_ConflictGuidance));
+        });
+
+        GitCommandResult unmerged = await RunGitAsync("ls-files", "-u");
+        Assert.Multiple(() =>
+        {
+            Assert.That(unmerged.Stdout, Does.Contain("project.bep"));
+            Assert.That(
+                File.ReadAllText(ignorePath),
+                Is.EqualTo("conflicted custom ignore\n"));
+            Assert.That(File.Exists(Path.Combine(Root, ".gitattributes")), Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Conflict_free_external_merge_blocks_snapshot_and_restore()
+    {
+        await CommitFileAsync("project.bep", "base project\n", "base project");
+        await CommitFileAsync("other.belm", "base other\n", "base other");
+        await RunGitAsync("switch", "-c", "alternate");
+        await CommitFileAsync("other.belm", "alternate other\n", "alternate update");
+        await RunGitAsync("switch", "main");
+        await CommitFileAsync("project.bep", "main project\n", "main update");
+        await RunGitAsync("merge", "--no-commit", "--no-ff", "alternate");
+        using var service = CreateService();
+        WorkspaceStatus status = await service.GetStatusAsync(CancellationToken.None);
+        CheckedOutBranchTip expectedTip = await service.ExecuteExclusiveAsync(
+            transaction => transaction.GetCheckedOutBranchTipAsync(CancellationToken.None),
+            CancellationToken.None);
+        string indexBefore = (await RunGitAsync("write-tree")).Stdout.Trim();
+        string headBefore = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+
+        VersionControlConflictedException snapshotException =
+            (await Assert.ThrowsAsync<VersionControlConflictedException>(
+                async () => await service.CommitAllAsync(
+                    "blocked snapshot",
+                    SnapshotKind.Save,
+                    CancellationToken.None)))!;
+        VersionControlConflictedException treeCommitException =
+            (await Assert.ThrowsAsync<VersionControlConflictedException>(
+                async () => await service.ExecuteExclusiveAsync(
+                    transaction => transaction.RestoreProjectTreeAsync(
+                        expectedTip.Commit,
+                        "blocked restore",
+                        SnapshotKind.Restore,
+                        CancellationToken.None),
+                    CancellationToken.None)))!;
+
+        string mergeHeadPath = (await RunGitAsync("rev-parse", "--git-path", "MERGE_HEAD"))
+            .Stdout.TrimEnd('\r', '\n');
+        string indexAfter = (await RunGitAsync("write-tree")).Stdout.Trim();
+        string headAfter = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        Assert.Multiple(() =>
+        {
+            Assert.That(status.HasConflicts, Is.False);
+            Assert.That(snapshotException.Guidance, Is.EqualTo(Strings.VersionControl_ConflictGuidance));
+            Assert.That(treeCommitException.Guidance, Is.EqualTo(Strings.VersionControl_ConflictGuidance));
+            Assert.That(File.Exists(Path.GetFullPath(Path.Combine(Root, mergeHeadPath))), Is.True);
+            Assert.That(indexAfter, Is.EqualTo(indexBefore));
+            Assert.That(headAfter, Is.EqualTo(headBefore));
+        });
+    }
+
+    [Test]
+    public async Task Pull_rejects_a_clean_external_operation_before_close_and_transition()
+    {
+        await CommitFileAsync("project.bep", "current\n", "current");
+        CheckedOutBranchTip expectedTip;
+        bool closeGateChecked = false;
+        using (var readService = CreateService())
+        {
+            expectedTip = await readService.ExecuteExclusiveAsync(
+                transaction => transaction.GetCheckedOutBranchTipAsync(CancellationToken.None),
+                CancellationToken.None);
+        }
+
+        string mergeHeadRecord = (await RunGitAsync("rev-parse", "--git-path", "MERGE_HEAD"))
+            .Stdout.TrimEnd('\r', '\n');
+        string mergeHeadPath = Path.GetFullPath(
+            Path.IsPathFullyQualified(mergeHeadRecord)
+                ? mergeHeadRecord
+                : Path.Combine(Root, mergeHeadRecord));
+        await File.WriteAllTextAsync(mergeHeadPath, $"{expectedTip.Commit}\n");
+        using var service = CreateService(isWorktreeMutationAllowed: () =>
+        {
+            closeGateChecked = true;
+            return false;
+        });
+
+        WorkspaceStatus status = await service.GetStatusAsync(CancellationToken.None);
+        VersionControlConflictedException preflightException =
+            (await Assert.ThrowsAsync<VersionControlConflictedException>(
+                async () => await service.ExecuteExclusiveAsync(
+                    transaction => transaction.PreflightPullAsync(expectedTip, CancellationToken.None),
+                    CancellationToken.None)))!;
+        VersionControlConflictedException transitionException =
+            (await Assert.ThrowsAsync<VersionControlConflictedException>(
+                async () => await service.ExecuteExclusiveAsync(
+                    transaction => transaction.PullFastForwardAsync(
+                        expectedTip.Commit,
+                        CancellationToken.None),
+                    CancellationToken.None)))!;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(status.IsClean, Is.True);
+            Assert.That(
+                preflightException.Guidance,
+                Is.EqualTo(Strings.VersionControl_ConflictGuidance));
+            Assert.That(
+                transitionException.Guidance,
+                Is.EqualTo(Strings.VersionControl_ConflictGuidance));
+            Assert.That(closeGateChecked, Is.False);
+            Assert.That(File.Exists(mergeHeadPath), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Snapshot_stages_with_the_lfs_aware_execution_kind()
+    {
+        await CommitFileAsync("project.bep", "baseline\n", "baseline");
+        await File.WriteAllTextAsync(Path.Combine(Root, "project.bep"), "snapshot\n");
+        var runner = new RecordingGitCliRunner(CreateRunner());
+        using var service = CreateService(runner: runner);
+
+        await service.CommitAllAsync(
+            "beutl: snapshot on save",
+            SnapshotKind.Save,
+            CancellationToken.None);
+
+        // Located anywhere in the argument list: the snapshot path prefixes its staging command
+        // with -c advice.addIgnoredFile=false, so "add" is not always the first argument.
+        static bool StagesEverything(IReadOnlyList<string> arguments)
+        {
+            for (int i = 0; i + 1 < arguments.Count; i++)
+            {
+                if (arguments[i] == "add" && arguments[i + 1] == "-A")
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        GitCommandExecutionKind[] executionKinds = runner.Commands
+            .Where(invocation => StagesEverything(invocation.Arguments))
+            .Select(static invocation => invocation.Options.ExecutionKind)
+            .ToArray();
+        Assert.That(
+            executionKinds,
+            Is.EqualTo(new[] { GitCommandExecutionKind.LocalWithLfs }));
+    }
+
+    [Test]
+    public async Task CommitAllAsync_rechecks_an_external_merge_after_the_policy_notice()
+    {
+        await CommitFileAsync("project.bep", "base project\n", "base project");
+        await CommitFileAsync("other.belm", "base other\n", "base other");
+        await RunGitAsync("switch", "-c", "alternate");
+        await CommitFileAsync("other.belm", "alternate other\n", "alternate update");
+        await RunGitAsync("switch", "main");
+        await CommitFileAsync("project.bep", "main project\n", "main update");
+        string mediaPath = Path.Combine(Root, "resources", "clip.mp4");
+        Directory.CreateDirectory(Path.GetDirectoryName(mediaPath)!);
+        await File.WriteAllTextAsync(mediaPath, "media\n");
+        string? mergeIndex = null;
+        int notices = 0;
+        var config = new VersionControlConfig { LargeMediaWarningThresholdMb = { Value = 0 } };
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(config: config),
+            Repository,
+            watcher: null,
+            _ => CreateRunner(),
+            policyNoticeSink: async (_, _) =>
+            {
+                Interlocked.Increment(ref notices);
+                await RunGitAsync("merge", "--no-commit", "--no-ff", "alternate");
+                mergeIndex = (await RunGitAsync("write-tree")).Stdout.Trim();
+            });
+        string headBefore = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+
+        VersionControlConflictedException exception =
+            (await Assert.ThrowsAsync<VersionControlConflictedException>(
+                async () => await service.CommitAllAsync(
+                    "blocked snapshot",
+                    SnapshotKind.Save,
+                    CancellationToken.None)))!;
+
+        string headAfter = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        string indexAfter = (await RunGitAsync("write-tree")).Stdout.Trim();
+        string mergeHeadPath = (await RunGitAsync("rev-parse", "--git-path", "MERGE_HEAD"))
+            .Stdout.TrimEnd('\r', '\n');
+        Assert.Multiple(() =>
+        {
+            Assert.That(notices, Is.EqualTo(1));
+            Assert.That(exception.Guidance, Is.EqualTo(Strings.VersionControl_ConflictGuidance));
+            Assert.That(indexAfter, Is.EqualTo(mergeIndex));
+            Assert.That(headAfter, Is.EqualTo(headBefore));
+            Assert.That(File.Exists(Path.GetFullPath(Path.Combine(Root, mergeHeadPath))), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Concurrent_status_calls_are_serialized()
+    {
+        var runner = new ConcurrencyTrackingRunner();
+        using var service = CreateService(runner: runner);
+
+        Task<WorkspaceStatus> first = service.GetStatusAsync(CancellationToken.None);
+        Task<WorkspaceStatus> second = service.GetStatusAsync(CancellationToken.None);
+        await Task.WhenAll(first, second);
+
+        Assert.That(runner.MaxConcurrency, Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task Dispose_allows_an_in_flight_operation_to_release_the_gate()
+    {
+        var runner = new BlockingStatusRunner();
+        var service = CreateService(runner: runner);
+
+        Task<WorkspaceStatus> operation = service.GetStatusAsync(CancellationToken.None);
+        await runner.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        service.Dispose();
+        runner.Complete();
+
+        await Assert.DoesNotThrowAsync(async () => await operation);
+        await Assert.ThrowsAsync<ObjectDisposedException>(
+            async () => await service.GetStatusAsync(CancellationToken.None));
+    }
+
+    [Test]
+    public async Task Retirement_waits_for_started_operation_and_rejects_queued_and_new_calls()
+    {
+        var runner = new BlockingStatusRunner();
+        var service = CreateService(runner: runner);
+
+        Task<WorkspaceStatus> started = service.GetStatusAsync(CancellationToken.None);
+        await runner.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        Task<WorkspaceStatus> queued = service.GetStatusAsync(CancellationToken.None);
+        Task retirement = ((IProjectVersionControlBackend)service).RetireAsync(
+            finalSnapshot: null);
+
+        await Assert.MultipleAsync(async () =>
+        {
+            Assert.That(started.IsCompleted, Is.False);
+            Assert.That(retirement.IsCompleted, Is.False);
+            await Assert.ThrowsAsync<ObjectDisposedException>(
+                async () => await service.GetStatusAsync(CancellationToken.None));
+        });
+
+        runner.Complete();
+        await Assert.DoesNotThrowAsync(async () => await started);
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await queued);
+        await retirement.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Test]
+    public async Task Retirement_creates_final_snapshot_after_started_raw_operation()
+    {
+        var runner = new BlockingFirstStatusRunner(CreateRunner());
+        var service = CreateService(runner: runner);
+
+        Task<WorkspaceStatus> operation = service.GetStatusAsync(CancellationToken.None);
+        await runner.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        await File.WriteAllTextAsync(Path.Combine(Root, "project.bep"), "final state\n");
+        Task retirement = ((IProjectVersionControlBackend)service).RetireAsync(
+            new ProjectVersionControlFinalSnapshot(
+                "beutl: snapshot on close",
+                SnapshotKind.Close));
+
+        runner.Complete();
+        await operation;
+        await retirement.WaitAsync(TimeSpan.FromSeconds(5));
+        GitCommandResult log = await RunGitAsync(
+            "log",
+            "-1",
+            "--pretty=%s%n%(trailers:key=Beutl-Snapshot,valueonly)");
+
+        await Assert.MultipleAsync(async () =>
+        {
+            Assert.That(log.Stdout, Does.Contain("beutl: snapshot on close"));
+            Assert.That(log.Stdout, Does.Contain("close"));
+            await Assert.ThrowsAsync<ObjectDisposedException>(
+                async () => await service.GetStatusAsync(CancellationToken.None));
+        });
+    }
+
+    // Status time grows with the media, so the local time limit must not stop it.
+    [Test]
+    public async Task GetStatusAsync_runs_past_the_local_time_limit()
+    {
+        if (OperatingSystem.IsWindows()) Assert.Ignore("The late-starting Git is a shell script.");
+        await CommitFileAsync("project.bep", "baseline\n", "baseline");
+        await File.WriteAllTextAsync(Path.Combine(Root, "project.bep"), "changed\n");
+        var runner = new SubcommandRoutingRunner(CreateRunner(), "status", CreateLateStartingRunner());
+        using var service = CreateService(runner: runner);
+
+        WorkspaceStatus status = await service.GetStatusAsync(CancellationToken.None);
+
+        Assert.That(
+            status.Changes.Select(static change => change.Path),
+            Is.EqualTo(new[] { "project.bep" }));
+    }
+
+    // Without Git LFS, a switch or a restore first greps every blob of its target for a pointer.
+    [Test]
+    public async Task Lfs_prefetch_without_an_installed_filter_searches_past_the_local_time_limit()
+    {
+        if (OperatingSystem.IsWindows()) Assert.Ignore("The late-starting Git is a shell script.");
+        await CommitFileAsync(
+            "media/clip.mp4",
+            CreateLfsPointer(Encoding.UTF8.GetBytes("target media\n")),
+            "lfs pointer");
+        string commit = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        var runner = new SubcommandRoutingRunner(CreateRunner(), "grep", CreateLateStartingRunner());
+        using var service = CreateService(runner: runner, locator: CreateInstalledLocator(lfsInstalled: false));
+
+        InvalidOperationException? exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.ExecuteExclusiveAsync(
+                transaction => transaction.PrefetchCommitLfsObjectsAsync(
+                    commit,
+                    LfsPrefetchScope.RepositoryWide,
+                    CancellationToken.None),
+                CancellationToken.None));
+        Assert.That(exception!.Message, Does.Contain("Git LFS is not installed"));
+    }
+
+    // Nothing else stops the watcher's status read, which has no time limit, so retiring must.
+    [Test]
+    public async Task Retirement_stops_a_status_read_the_watcher_started()
+    {
+        var time = new FakeTimeProvider();
+        var watcher = new RepositoryWatcher(Repository, time, startWatching: false);
+        var runner = new HeldStatusRunner(CreateRunner());
+        var service = CreateService(watcher: watcher, runner: runner);
+
+        watcher.NotifyPathChanged(Path.Combine(Root, "project.bep"));
+        time.Advance(RepositoryWatcher.DebounceInterval);
+        await runner.Held.WaitAsync(TimeSpan.FromMinutes(1));
+        await ((IProjectVersionControlBackend)service).RetireAsync(finalSnapshot: null)
+            .WaitAsync(TimeSpan.FromMinutes(1));
+
+        Assert.That(runner.Canceled.IsCompleted, Is.True);
+    }
+
+    // The snapshot's token stops its post-commit status read, and the commit stands.
+    [Test]
+    public async Task Canceling_a_snapshot_after_its_commit_stops_the_status_read_and_keeps_the_commit()
+    {
+        await CommitFileAsync("project.bep", "baseline\n", "baseline");
+        await File.WriteAllTextAsync(Path.Combine(Root, "project.bep"), "snapshot\n");
+        var runner = new HeldStatusRunner(CreateRunner(), afterCommit: true);
+        using var service = CreateService(runner: runner);
+        using var cancellation = new CancellationTokenSource();
+
+        Task<CommitResult> snapshot = service.CommitAllAsync(
+            "beutl: snapshot on save",
+            SnapshotKind.Save,
+            cancellation.Token);
+        await runner.Held.WaitAsync(TimeSpan.FromMinutes(1));
+        cancellation.Cancel();
+        CommitResult result = await snapshot.WaitAsync(TimeSpan.FromMinutes(1));
+
+        GitCommandResult subject = await RunGitAsync("log", "-1", "--format=%s");
+        Assert.Multiple(() =>
+        {
+            Assert.That(result, Is.TypeOf<CommitResult.Committed>());
+            Assert.That(runner.Canceled.IsCompleted, Is.True);
+            Assert.That(subject.Stdout.Trim(), Is.EqualTo("beutl: snapshot on save"));
+        });
+    }
+
+    [Test]
+    public void A_watcher_that_cannot_start_leaves_the_repository_tracked()
+    {
+        string missingRoot = Path.Combine(CreateTemporaryDirectory(), "missing");
+        var repository = new RepositoryInfo(missingRoot, missingRoot);
+
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(),
+            repository,
+            static () => true);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(service.Repository, Is.SameAs(repository));
+            Assert.That(service.RepositoryWatcherFailure, Is.TypeOf<DirectoryNotFoundException>());
+        });
+    }
+
+    [Test]
+    public async Task Retirement_requested_during_initialization_commits_the_final_close_state()
+    {
+        string projectRoot = CreateTemporaryDirectory();
+        await File.WriteAllTextAsync(Path.Combine(projectRoot, "project.bep"), "initial state\n");
+        var repository = new RepositoryInfo(projectRoot, projectRoot);
+        GitCliRunner commandRunner = CreateRunner();
+        var runner = new BlockingInitializationRunner(commandRunner);
+        var service = new GitCliVersionControlService(
+            CreateInstalledLocator(),
+            repository: null,
+            watcher: null,
+            _ => runner);
+
+        try
+        {
+            Task initialization = service.InitializeAsync(
+                new InitOptions(
+                    repository,
+                    UseLfsWhenAvailable: false)
+                {
+                    Identity = new GitIdentity(
+                        "Initialization Test",
+                        "initialization@example.invalid"),
+                },
+                CancellationToken.None);
+            await runner.RepositoryInitialized.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Task retirement = ((IProjectVersionControlBackend)service).RetireAsync(
+                new ProjectVersionControlFinalSnapshot(
+                    "beutl: snapshot on close",
+                    SnapshotKind.Close));
+            Assert.Multiple(() =>
+            {
+                Assert.That(service.Repository, Is.EqualTo(repository));
+                Assert.That(retirement.IsCompleted, Is.False);
+            });
+
+            runner.ContinueAfterRepositoryInitialization();
+            await runner.InitialCommitCompleted.WaitAsync(TimeSpan.FromSeconds(5));
+            await File.WriteAllTextAsync(
+                Path.Combine(projectRoot, "project.bep"),
+                "final close state\n");
+            runner.ContinueAfterInitialCommit();
+            await initialization.WaitAsync(TimeSpan.FromSeconds(5));
+            await retirement.WaitAsync(TimeSpan.FromSeconds(5));
+
+            GitCommandResult log = await commandRunner.RunAsync(
+                repository,
+                ["log", "-2", "--pretty=%s%n%(trailers:key=Beutl-Snapshot,valueonly)"],
+                GitCommandOptions.Local,
+                CancellationToken.None);
+            GitCommandResult contents = await commandRunner.RunAsync(
+                repository,
+                ["show", "HEAD:project.bep"],
+                GitCommandOptions.Local,
+                CancellationToken.None);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(log.Stdout, Does.Contain("beutl: snapshot on close"));
+                Assert.That(log.Stdout, Does.Contain("beutl: initialize version control"));
+                Assert.That(log.Stdout, Does.Contain("close"));
+                Assert.That(log.Stdout, Does.Contain("init"));
+                Assert.That(contents.Stdout, Is.EqualTo("final close state\n"));
+            });
+        }
+        finally
+        {
+            runner.ContinueAfterRepositoryInitialization();
+            runner.ContinueAfterInitialCommit();
+            service.Dispose();
+        }
+    }
+
+    [Test]
+    public async Task Dispose_is_safe_when_called_concurrently()
+    {
+        GitCliVersionControlService service = CreateService();
+
+        Assert.DoesNotThrow(() => Parallel.For(0, 64, _ => service.Dispose()));
+        await Assert.ThrowsAsync<ObjectDisposedException>(
+            async () => await service.GetStatusAsync(CancellationToken.None));
+    }
+
+    [Test]
+    public async Task Git_runtime_is_reused_until_the_executable_config_changes()
+    {
+        string firstPath = Path.GetFullPath(Path.Combine(Root, "git-one"));
+        string secondPath = Path.GetFullPath(Path.Combine(Root, "git-two"));
+        var config = new VersionControlConfig { GitExecutablePath = { Value = firstPath } };
+        var probe = new RuntimeProbe();
+        var locator = new GitInstallationLocator(config, probe, GitHostPlatform.Linux);
+        int runnerCreations = 0;
+        using var service = new GitCliVersionControlService(
+            locator,
+            Repository,
+            watcher: null,
+            _ =>
+            {
+                runnerCreations++;
+                return new StaticStatusRunner();
+            });
+
+        await service.GetStatusAsync(CancellationToken.None);
+        await service.GetStatusAsync(CancellationToken.None);
+        config.GitExecutablePath.Value = secondPath;
+        await service.GetStatusAsync(CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(runnerCreations, Is.EqualTo(2));
+            Assert.That(probe.VersionProbeCount, Is.EqualTo(2));
+        });
+    }
+
+    [Test]
+    public async Task Watcher_refresh_raises_StatusChanged_on_background_thread()
+    {
+        var timeProvider = new FakeTimeProvider();
+        var watcher = new RepositoryWatcher(Repository, timeProvider, startWatching: false);
+        using var service = CreateService(watcher);
+        int callerThread = Environment.CurrentManagedThreadId;
+        var completion = new TaskCompletionSource<(WorkspaceStatus Status, int ThreadId)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        service.StatusChanged += (_, status) =>
+            completion.TrySetResult((status, Environment.CurrentManagedThreadId));
+        await File.WriteAllTextAsync(Path.Combine(Root, "changed.bep"), "{}");
+
+        watcher.NotifyPathChanged(Path.Combine(Root, "changed.bep"));
+        timeProvider.Advance(RepositoryWatcher.DebounceInterval);
+        (WorkspaceStatus status, int eventThread) = await completion.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(eventThread, Is.Not.EqualTo(callerThread));
+            Assert.That(status.Changes,
+                Does.Contain(new FileChange("changed.bep", FileChangeStatus.Added)));
+        });
+    }
+
+    [Test]
+    public async Task StatusChanged_notifications_are_published_in_capture_order()
+    {
+        var timeProvider = new FakeTimeProvider();
+        var watcher = new RepositoryWatcher(Repository, timeProvider, startWatching: false);
+        Action? drain = null;
+        int scheduleCount = 0;
+        var drainScheduled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(),
+            Repository,
+            watcher,
+            _ => CreateRunner(),
+            statusNotificationScheduler: action =>
+            {
+                scheduleCount++;
+                drain = action;
+                drainScheduled.TrySetResult();
+            });
+        var statuses = new List<WorkspaceStatus>();
+        service.StatusChanged += (_, status) => statuses.Add(status);
+        await File.WriteAllTextAsync(Path.Combine(Root, "changed.bep"), "{}\n");
+
+        watcher.NotifyPathChanged(Path.Combine(Root, "changed.bep"));
+        timeProvider.Advance(RepositoryWatcher.DebounceInterval);
+        await drainScheduled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        CommitResult result = await service.CommitAllAsync(
+            "beutl: ordered status notifications",
+            SnapshotKind.Save,
+            CancellationToken.None);
+
+        Assert.That(statuses, Is.Empty);
+        drain!();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result, Is.TypeOf<CommitResult.Committed>());
+            Assert.That(scheduleCount, Is.EqualTo(1));
+            Assert.That(statuses, Has.Count.EqualTo(2));
+            Assert.That(
+                statuses[0].Changes,
+                Does.Contain(new FileChange("changed.bep", FileChangeStatus.Added)));
+            Assert.That(statuses[1].IsClean, Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Watcher_snapshot_is_enqueued_before_the_operation_gate_is_released()
+    {
+        var timeProvider = new FakeTimeProvider();
+        var watcher = new RepositoryWatcher(Repository, timeProvider, startWatching: false);
+        var schedulerEntered = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseScheduler = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        Action? drain = null;
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(),
+            Repository,
+            watcher,
+            _ => CreateRunner(),
+            statusNotificationScheduler: action =>
+            {
+                drain = action;
+                schedulerEntered.TrySetResult();
+                releaseScheduler.Task.GetAwaiter().GetResult();
+            });
+        await File.WriteAllTextAsync(Path.Combine(Root, "changed.bep"), "{}\n");
+
+        watcher.NotifyPathChanged(Path.Combine(Root, "changed.bep"));
+        timeProvider.Advance(RepositoryWatcher.DebounceInterval);
+        await schedulerEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Task<CommitResult> commit = service.CommitAllAsync(
+            "beutl: preserve watcher snapshot order",
+            SnapshotKind.Save,
+            CancellationToken.None);
+        await Task.Delay(100);
+
+        Assert.That(commit.IsCompleted, Is.False);
+        releaseScheduler.TrySetResult();
+        Assert.That(
+            await commit.WaitAsync(TimeSpan.FromSeconds(5)),
+            Is.TypeOf<CommitResult.Committed>());
+        Action drainNotifications = drain
+                                    ?? throw new InvalidOperationException(
+                                        "The status drain was not scheduled.");
+        drainNotifications();
+    }
+
+    [Test]
+    public async Task Watcher_retries_metadata_after_a_failed_refresh_even_if_only_worktree_changes_next()
+    {
+        var time = new FakeTimeProvider();
+        var watcher = new RepositoryWatcher(Repository, time, startWatching: false);
+        var logger = new RecordingLogger();
+        var runner = new Mock<IGitCliRunner>();
+        var actual = CreateRunner();
+        int calls = 0;
+        runner.Setup(x => x.RunAsync(It.IsAny<RepositoryInfo>(), It.IsAny<IReadOnlyList<string>>(),
+                It.IsAny<GitCommandOptions>(), It.IsAny<CancellationToken>(), It.IsAny<IProgress<string>?>()))
+            .Returns<RepositoryInfo, IReadOnlyList<string>, GitCommandOptions, CancellationToken, IProgress<string>?>(
+                (repo, args, options, token, progress) => Interlocked.Increment(ref calls) == 1
+                    ? Task.FromException<GitCommandResult>(new IOException("temporary failure"))
+                    : actual.RunAsync(repo, args, options, token, progress));
+        using var service = new GitCliVersionControlService(CreateInstalledLocator(), Repository, watcher, _ => runner.Object, logger);
+        watcher.NotifyPathChanged(Path.Combine(Root, ".gitattributes"));
+        time.Advance(RepositoryWatcher.DebounceInterval);
+        await logger.Entry.WaitAsync(TimeSpan.FromSeconds(5));
+        var captured = new TaskCompletionSource<WorkspaceStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.StatusChanged += (_, status) => captured.TrySetResult(status);
+        watcher.NotifyPathChanged(Path.Combine(Root, "project.bep"));
+        time.Advance(RepositoryWatcher.DebounceInterval);
+        Assert.That((await captured.Task.WaitAsync(TimeSpan.FromSeconds(5))).ChangeKind, Is.EqualTo(RepositoryChangeKind.All));
+    }
+
+    [Test]
+    public async Task Watcher_refresh_logs_unexpected_failures()
+    {
+        var timeProvider = new FakeTimeProvider();
+        var watcher = new RepositoryWatcher(Repository, timeProvider, startWatching: false);
+        var logger = new RecordingLogger();
+        var expected = new IOException("status failed");
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(),
+            Repository,
+            watcher,
+            _ => new ThrowingStatusRunner(expected),
+            logger);
+
+        watcher.NotifyPathChanged(Path.Combine(Root, "changed.bep"));
+        timeProvider.Advance(RepositoryWatcher.DebounceInterval);
+        LogEntry entry = await logger.Entry.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(entry.Level, Is.EqualTo(LogLevel.Warning));
+            Assert.That(entry.Exception, Is.SameAs(expected));
+            Assert.That(
+                entry.Message,
+                Is.EqualTo("Failed to refresh version-control status after a repository change."));
+        });
+    }
+
+    [Test]
+    public async Task Durable_mutations_succeed_when_status_refresh_fails()
+    {
+        string remoteRoot = CreateTemporaryDirectory();
+        var remoteRepository = new RepositoryInfo(remoteRoot, remoteRoot);
+        await CreateRunner().RunAsync(
+            remoteRepository,
+            ["init", "--bare", "-b", "main"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await File.WriteAllTextAsync(Path.Combine(Root, "project.bep"), "initial\n");
+        var runner = new FailingPostMutationStatusRunner(CreateRunner());
+        var logger = new RecordingLogger();
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(),
+            Repository,
+            watcher: null,
+            _ => runner,
+            logger);
+
+        CommitResult commit = await service.CommitAllAsync(
+            "beutl: snapshot on save",
+            SnapshotKind.Save,
+            CancellationToken.None);
+        string committedSha = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        await service.ExecuteExclusiveAsync(
+            transaction => transaction.CreateBranchAsync("alternate", committedSha, CancellationToken.None),
+            CancellationToken.None);
+        await service.ExecuteExclusiveAsync(
+            transaction => transaction.SwitchBranchAsync("main", CancellationToken.None),
+            CancellationToken.None);
+        await service.SetRemoteAsync(remoteRoot, CancellationToken.None);
+        RemoteOpResult push = await service.PushAsync(progress: null, CancellationToken.None);
+
+        string localHead = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        string remoteHead = (await CreateRunner().RunAsync(
+            remoteRepository,
+            ["rev-parse", "refs/heads/main"],
+            GitCommandOptions.Local,
+            CancellationToken.None)).Stdout.Trim();
+        LogEntry entry = await logger.Entry.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Multiple(() =>
+        {
+            Assert.That(commit, Is.TypeOf<CommitResult.Committed>());
+            Assert.That(push, Is.TypeOf<RemoteOpResult.Success>());
+            Assert.That(remoteHead, Is.EqualTo(localHead));
+            Assert.That(runner.StatusFailureCount, Is.EqualTo(5));
+            Assert.That(entry.Level, Is.EqualTo(LogLevel.Warning));
+            Assert.That(entry.Exception, Is.SameAs(runner.StatusFailure));
+            Assert.That(
+                entry.Message,
+                Is.EqualTo("Failed to publish version-control status after a durable Git operation."));
+        });
+    }
+
+    [Test]
+    public async Task Pull_preflight_treats_a_local_ahead_branch_as_success_without_a_transition()
+    {
+        await CommitFileAsync("project.bep", "initial\n", "initial");
+        string remoteRoot = CreateTemporaryDirectory();
+        var remoteRepository = new RepositoryInfo(remoteRoot, remoteRoot);
+        await CreateRunner().RunAsync(
+            remoteRepository,
+            ["init", "--bare", "-b", "main"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        using var service = CreateService();
+        await service.SetRemoteAsync(remoteRoot, CancellationToken.None);
+        Assert.That(
+            await service.PushAsync(progress: null, CancellationToken.None),
+            Is.TypeOf<RemoteOpResult.Success>());
+        await CommitFileAsync("local.belm", "local only\n", "local update");
+        CheckedOutBranchTip expectedTip = await service.ExecuteExclusiveAsync(
+            transaction => transaction.GetCheckedOutBranchTipAsync(CancellationToken.None),
+            CancellationToken.None);
+
+        PullPreflightResult preflight = await service.ExecuteExclusiveAsync(
+            transaction => transaction.PreflightPullAsync(expectedTip, CancellationToken.None),
+            CancellationToken.None);
+        CheckedOutBranchTip actualTip = await service.ExecuteExclusiveAsync(
+            transaction => transaction.GetCheckedOutBranchTipAsync(CancellationToken.None),
+            CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(preflight.Result, Is.TypeOf<RemoteOpResult.Success>());
+            Assert.That(preflight.RequiresTransition, Is.False);
+            Assert.That(preflight.UpstreamCommit, Is.Null);
+            Assert.That(actualTip, Is.EqualTo(expectedTip));
+        });
+    }
+
+    [Test]
+    public async Task CommitAllAsync_returns_the_created_commit_without_a_post_publish_HEAD_lookup()
+    {
+        await File.WriteAllTextAsync(Path.Combine(Root, "project.bep"), "initial\n");
+        var runner = new FailingPostCommitRevisionRunner(CreateRunner());
+        using var service = CreateService(runner: runner);
+
+        CommitResult result = await service.CommitAllAsync(
+            "beutl: snapshot on save",
+            SnapshotKind.Save,
+            CancellationToken.None);
+
+        GitCommandResult commitCount = await RunGitAsync("rev-list", "--count", "HEAD");
+        string head = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        Assert.Multiple(() =>
+        {
+            Assert.That(result, Is.TypeOf<CommitResult.Committed>());
+            Assert.That(
+                ((CommitResult.Committed)result).Sha,
+                Is.EqualTo(head));
+            Assert.That(commitCount.Stdout.Trim(), Is.EqualTo("1"));
+            Assert.That(runner.RevisionFailureCount, Is.Zero);
+        });
+    }
+
+    // Nothing outside the project is staged, so the snapshot commits the index as staged instead of
+    // reading the changed files through their clean filters again, as git commit --only would.
+    [Test]
+    public async Task CommitAllAsync_runs_the_clean_filter_once_for_a_changed_file()
+    {
+        string filterLog = Path.Combine(CreateTemporaryDirectory(), "clean.log");
+        string logPath = filterLog.Replace('\\', '/');
+        await RunGitAsync("config", "filter.count.clean", $"sh -c 'echo clean >> \"{logPath}\"; cat'");
+        await RunGitAsync("config", "filter.count.smudge", "cat");
+        await CommitFileAsync(".gitattributes", "*.mp4 filter=count\n", "attributes");
+        string media = Path.Combine(Root, "clip.mp4");
+        await File.WriteAllTextAsync(media, "media\n");
+        // Old enough that Git does not treat the staged entry as racily clean and read it again.
+        File.SetLastWriteTimeUtc(media, DateTime.UtcNow.AddMinutes(-1));
+        using var service = CreateService();
+
+        CommitResult result = await service.CommitAllAsync(
+            "beutl: snapshot on save",
+            SnapshotKind.Save,
+            CancellationToken.None);
+
+        GitCommandResult recorded = await RunGitAsync("show", "HEAD:clip.mp4");
+        Assert.Multiple(() =>
+        {
+            Assert.That(result, Is.TypeOf<CommitResult.Committed>());
+            Assert.That(recorded.Stdout, Is.EqualTo("media\n"));
+            Assert.That(File.ReadAllLines(filterLog), Has.Length.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public async Task InitializeAsync_succeeds_when_status_refresh_fails_after_initial_commit()
+    {
+        string projectRoot = CreateTemporaryDirectory();
+        var projectRepository = new RepositoryInfo(projectRoot, projectRoot);
+        GitCliRunner setupRunner = CreateRunner();
+        await setupRunner.RunAsync(
+            projectRepository,
+            ["init", "-b", "main"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await setupRunner.RunAsync(
+            projectRepository,
+            ["config", "user.name", "Beutl Test"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await setupRunner.RunAsync(
+            projectRepository,
+            ["config", "user.email", "beutl-test@example.invalid"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await File.WriteAllTextAsync(Path.Combine(projectRoot, "project.bep"), "initial\n");
+        var runner = new FailingPostMutationStatusRunner(CreateRunner());
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(),
+            repository: null,
+            watcher: null,
+            _ => runner);
+
+        await service.InitializeAsync(
+            new InitOptions(projectRepository, UseLfsWhenAvailable: false),
+            CancellationToken.None);
+
+        GitCommandResult commitCount = await setupRunner.RunAsync(
+            projectRepository,
+            ["rev-list", "--count", "HEAD"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        Assert.Multiple(() =>
+        {
+            Assert.That(service.Repository, Is.Not.Null);
+            Assert.That(
+                FilePathComparison.AreSameCanonicalPath(
+                    service.Repository!.ProjectRoot,
+                    projectRepository.ProjectRoot),
+                Is.True);
+            Assert.That(service.Repository.Pathspec, Is.EqualTo(projectRepository.Pathspec));
+            Assert.That(commitCount.Stdout.Trim(), Is.EqualTo("1"));
+            Assert.That(runner.StatusFailureCount, Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public async Task StatusChanged_subscriber_failure_is_isolated_and_logged()
+    {
+        await File.WriteAllTextAsync(Path.Combine(Root, "project.bep"), "initial\n");
+        var logger = new RecordingLogger();
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(),
+            Repository,
+            watcher: null,
+            _ => CreateRunner(),
+            logger);
+        var expected = new InvalidOperationException("subscriber failed");
+        var notified = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.StatusChanged += (_, _) => throw expected;
+        service.StatusChanged += (_, _) => notified.TrySetResult();
+
+        CommitResult result = await service.CommitAllAsync(
+            "beutl: snapshot on save",
+            SnapshotKind.Save,
+            CancellationToken.None);
+
+        await notified.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        LogEntry entry = await logger.Entry.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Multiple(() =>
+        {
+            Assert.That(result, Is.TypeOf<CommitResult.Committed>());
+            Assert.That(entry.Level, Is.EqualTo(LogLevel.Warning));
+            Assert.That(entry.Exception, Is.SameAs(expected));
+            Assert.That(
+                entry.Message,
+                Is.EqualTo("Failed to notify a version-control status subscriber."));
+        });
+    }
+
+    [Test]
+    public async Task SetRemoteAsync_succeeds_when_post_mutation_policy_check_fails()
+    {
+        const string remoteUrl = "https://example.invalid/repository.git";
+        var runner = new FailingPostRemoteAuxiliaryRunner(CreateRunner());
+        var logger = new RecordingLogger();
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(),
+            Repository,
+            watcher: null,
+            _ => runner,
+            logger);
+
+        await service.SetRemoteAsync(remoteUrl, CancellationToken.None);
+
+        string configuredRemote = (await RunGitAsync("remote", "get-url", "origin")).Stdout.Trim();
+        LogEntry entry = await logger.Entry.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Multiple(() =>
+        {
+            Assert.That(configuredRemote, Is.EqualTo(remoteUrl));
+            // Only that the probe actually failed: setting a remote refreshes the LFS quota notice
+            // and the status independently, and how many of those read the remote is not this
+            // test's subject.
+            Assert.That(runner.AuxiliaryFailureCount, Is.GreaterThanOrEqualTo(1));
+            Assert.That(entry.Level, Is.EqualTo(LogLevel.Warning));
+            Assert.That(entry.Exception, Is.SameAs(runner.AuxiliaryFailure));
+            Assert.That(
+                entry.Message,
+                Is.EqualTo("Failed to publish the Git LFS quota notice after configuring the remote."));
+        });
+    }
+
+    [Test]
+    public async Task SetRemoteAsync_keeps_a_push_url_even_when_it_repeats_the_previous_fetch_url()
+    {
+        // No release wrote the fetch URL as the push URL, so a push URL is always the user's own.
+        const string oldUrl = "https://example.invalid/old.git";
+        const string newUrl = "https://example.invalid/new.git";
+        await RunGitAsync("remote", "add", "origin", oldUrl);
+        await RunGitAsync("config", "--local", "--replace-all", "remote.origin.pushurl", oldUrl);
+        using var service = CreateService();
+
+        await service.SetRemoteAsync(newUrl, CancellationToken.None);
+
+        string fetchUrl = (await RunGitAsync("remote", "get-url", "origin")).Stdout.Trim();
+        string pushUrl = (await RunGitAsync("remote", "get-url", "--push", "origin")).Stdout.Trim();
+        Assert.Multiple(() =>
+        {
+            Assert.That(fetchUrl, Is.EqualTo(newUrl));
+            Assert.That(pushUrl, Is.EqualTo(oldUrl));
+        });
+    }
+
+    [Test]
+    public async Task SetRemoteAsync_keeps_the_previous_urls_when_a_credential_write_fails()
+    {
+        // The URL is written last, so a failure before it leaves the remote as it was.
+        const string oldFetchUrl = "https://example.invalid/old-fetch.git";
+        const string oldPushUrl = "https://example.invalid/old-push.git";
+        const string newUrl = "https://example.invalid/new.git";
+        await RunGitAsync("remote", "add", "origin", oldFetchUrl);
+        await RunGitAsync("config", "--local", "--replace-all", "remote.origin.pushurl", oldPushUrl);
+        var runner = new FailingLocalConfigWriteRunner(
+            new CredentialHelperRunner(CreateRunner())
+            {
+                AvailableHelpers = "credential-manager\n",
+                SimulateStorage = true,
+            },
+            $"credential.{newUrl}.useHttpPath",
+            new GitOperationException(4, "simulated config write failure"));
+        using var service = CreateService(runner: runner);
+
+        await Assert.ThrowsAsync<GitOperationException>(async () =>
+            await service.SetRemoteAsync("https://user:secret@example.invalid/new.git", CancellationToken.None));
+
+        string fetchUrl = (await RunGitAsync("remote", "get-url", "origin")).Stdout.Trim();
+        string pushUrl = (await RunGitAsync("remote", "get-url", "--push", "origin")).Stdout.Trim();
+        IReadOnlyList<string> usernames = await GetLocalConfigValuesAsync($"credential.{newUrl}.username");
+        Assert.Multiple(() =>
+        {
+            Assert.That(fetchUrl, Is.EqualTo(oldFetchUrl));
+            Assert.That(pushUrl, Is.EqualTo(oldPushUrl));
+            Assert.That(usernames, Is.EqualTo(new[] { "user" }));
+        });
+    }
+
+    [TestCase("https://user:secret@example.invalid/repository.git", "https://example.invalid/repository.git", "user", "secret")]
+    [TestCase("http://user:secret@example.invalid/repository.git", "http://example.invalid/repository.git", "user", "secret")]
+    [TestCase("https://user:%20secret%20@example.invalid/repository.git", "https://example.invalid/repository.git", "user", " secret ")]
+    [TestCase("https://us%40er:tok%3Aen%25%3D@example.invalid:8443/group/repo%20name.git", "https://example.invalid:8443/group/repo%20name.git", "us@er", "tok:en%=")]
+    public async Task SetRemoteAsync_stores_http_credentials_in_the_configured_helper(
+        string inputUrl, string remoteUrl, string username, string password)
+    {
+        await RunGitAsync("config", "credential.helper", "store --file .git/test-credentials");
+        var runner = new CredentialHelperRunner(CreateRunner());
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(), Repository, watcher: null, _ => runner);
+
+        await service.SetRemoteAsync(inputUrl, CancellationToken.None);
+
+        GitCommandResult credentials = await runner.RunAsync(
+            Repository,
+            ["credential", "fill"],
+            GitCommandOptions.Local with { StandardInput = $"url={remoteUrl}\n\n" },
+            CancellationToken.None);
+        string config = await File.ReadAllTextAsync(Path.Combine(Root, ".git", "config"));
+        IReadOnlyList<RemoteInfo> remotes = await service.GetRemotesAsync(CancellationToken.None);
+        Assert.Multiple(() =>
+        {
+            Assert.That(remotes, Is.EqualTo(new[] { new RemoteInfo("origin", remoteUrl) }));
+            Assert.That(credentials.Stdout.Split('\n'), Does.Contain($"username={username}"));
+            Assert.That(credentials.Stdout.Split('\n'), Does.Contain($"password={password}"));
+            Assert.That(config, Does.Not.Contain(password));
+            Assert.That(config, Does.Not.Contain(inputUrl));
+            Assert.That(runner.Arguments.SelectMany(static arguments => arguments),
+                Does.Not.Contain(inputUrl));
+            Assert.That(runner.Arguments.SelectMany(static arguments => arguments)
+                .Any(argument => argument.Contains(password, StringComparison.Ordinal)), Is.False);
+            Assert.That(runner.Arguments.Any(static arguments => arguments.SequenceEqual(new[] { "help", "-a" })), Is.False);
+        });
+        Assert.That((await RunGitAsync("config", "--get", "remote.origin.fetch")).Stdout.Trim(),
+            Is.EqualTo("+refs/heads/*:refs/remotes/origin/*"));
+    }
+
+    [Test]
+    public async Task SetRemoteAsync_keeps_supplied_accounts_scoped_to_the_repository_path()
+    {
+        await RunGitAsync("config", "credential.helper", "store --file .git/test-credentials");
+        using var service = CreateService();
+
+        await service.SetRemoteAsync("https://first:first-token@example.invalid/first.git", CancellationToken.None);
+        await service.SetRemoteAsync("https://second:second-token@example.invalid/second.git", CancellationToken.None);
+
+        foreach (string account in new[] { "first", "second" })
+        {
+            GitCommandResult credentials = await Runner.RunAsync(
+                Repository,
+                ["credential", "fill"],
+                GitCommandOptions.Local with { StandardInput = $"url=https://example.invalid/{account}.git\n\n" },
+                CancellationToken.None);
+            Assert.That(credentials.Stdout.Split('\n'), Does.Contain($"password={account}-token"));
+        }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task SetRemoteAsync_uses_supplied_account_instead_of_existing_default(bool urlSpecific)
+    {
+        const string remoteUrl = "https://example.invalid/repository.git";
+        string defaultKey = urlSpecific ? $"credential.{remoteUrl}.username" : "credential.username";
+        await RunGitAsync("config", "credential.helper", "store --file .git/test-credentials");
+        await RunGitAsync("config", defaultKey, "previous-user");
+        using var service = CreateService();
+
+        await service.SetRemoteAsync("https://supplied-user:secret@example.invalid/repository.git", CancellationToken.None);
+
+        GitCommandResult credentials = await Runner.RunAsync(
+            Repository,
+            ["credential", "fill"],
+            GitCommandOptions.Local with { StandardInput = $"url={remoteUrl}\n\n" },
+            CancellationToken.None);
+        Assert.Multiple(() =>
+        {
+            Assert.That(credentials.Stdout.Split('\n'), Does.Contain("username=supplied-user"));
+            Assert.That(credentials.Stdout.Split('\n'), Does.Contain("password=secret"));
+        });
+        Assert.That((await RunGitAsync("config", "--local", "--get", $"credential.{remoteUrl}.username")).Stdout.Trim(),
+            Is.EqualTo("supplied-user"));
+        Assert.That((await RunGitAsync("remote", "get-url", "origin")).Stdout.Trim(), Is.EqualTo(remoteUrl));
+        if (!urlSpecific)
+        {
+            Assert.That((await RunGitAsync("config", "--get", defaultKey)).Stdout.Trim(), Is.EqualTo("previous-user"));
+        }
+    }
+
+    [TestCase("example.invalid", "x-oauth-basic")]
+    [TestCase("example.invalid", "")]
+    [TestCase("github.com", "x-oauth-basic")]
+    [TestCase("github.com", "")]
+    public async Task SetRemoteAsync_keeps_oauth_user_tokens_out_of_configuration_and_arguments(string host, string password)
+    {
+        const string token = "synthetic-oauth-token";
+        string remoteUrl = $"https://{host}/repository.git";
+        await RunGitAsync("config", "credential.helper", "store --file .git/test-credentials");
+        var runner = new CredentialHelperRunner(CreateRunner());
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(), Repository, watcher: null, _ => runner);
+
+        await service.SetRemoteAsync($"https://{token}:{password}@{host}/repository.git", CancellationToken.None);
+
+        GitCommandResult credentials = await runner.RunAsync(
+            Repository,
+            ["credential", "fill"],
+            GitCommandOptions.Local with { StandardInput = $"url={remoteUrl}\n\n" },
+            CancellationToken.None);
+        Assert.That(credentials.Stdout, Does.Contain(token));
+        Assert.That(await File.ReadAllTextAsync(Path.Combine(Root, ".git", "config")), Does.Not.Contain(token));
+        Assert.That(runner.Arguments.SelectMany(static arguments => arguments)
+            .Any(argument => argument.Contains(token, StringComparison.Ordinal)), Is.False);
+        Assert.That((await RunGitAsync("remote", "get-url", "origin")).Stdout.Trim(), Is.EqualTo(remoteUrl));
+    }
+
+    [Test]
+    public async Task SetRemoteAsync_selects_github_oauth_credentials_despite_a_default_account()
+    {
+        await RunGitAsync("config", "credential.helper", "store --file .git/test-credentials");
+        await RunGitAsync("config", "credential.username", "previous-user");
+        using var service = CreateService();
+
+        await service.SetRemoteAsync("https://synthetic-oauth-token:x-oauth-basic@github.com/owner/repository.git", CancellationToken.None);
+
+        GitCommandResult credentials = await Runner.RunAsync(
+            Repository,
+            ["credential", "fill"],
+            GitCommandOptions.Local with { StandardInput = "url=https://github.com/owner/repository.git\n\n" },
+            CancellationToken.None);
+        Assert.That(credentials.Stdout.Split('\n'), Does.Contain("password=synthetic-oauth-token"));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task SetRemoteAsync_tries_next_discovered_helper_on_storage_failure(bool failLookup)
+    {
+        const string remoteUrl = "https://example.invalid/repository.git";
+        var runner = new CredentialHelperRunner(CreateRunner())
+        {
+            AvailableHelpers = "credential-manager\ncredential-manager-core\n",
+            SimulateStorage = true,
+            FailingHelper = "manager",
+            FailLookupForFailingHelper = failLookup,
+        };
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(), Repository, watcher: null, _ => runner);
+
+        await service.SetRemoteAsync("https://user:secret@example.invalid/repository.git", CancellationToken.None);
+
+        Assert.That(runner.ApprovedHelpers, Is.EqualTo(new[] { "manager", "manager-core" }));
+        Assert.That((await RunGitAsync("config", "--get-urlmatch", "credential.helper", remoteUrl)).Stdout.Trim(),
+            Is.EqualTo("manager-core"));
+        Assert.That((await RunGitAsync("remote", "get-url", "origin")).Stdout.Trim(), Is.EqualTo(remoteUrl));
+    }
+
+    [Test]
+    public async Task SetRemoteAsync_keeps_remote_when_all_discovered_helpers_fail()
+    {
+        await RunGitAsync("remote", "add", "origin", "https://example.invalid/old.git");
+        string configPath = Path.Combine(Root, ".git", "config");
+        string originalConfig = await File.ReadAllTextAsync(configPath);
+        var runner = new CredentialHelperRunner(CreateRunner())
+        {
+            AvailableHelpers = "credential-manager\ncredential-manager-core\n",
+            SimulateStorage = true,
+            FailStorage = true,
+        };
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(), Repository, watcher: null, _ => runner);
+
+        GitCredentialStorageException? exception = await Assert.ThrowsAsync<GitCredentialStorageException>(async () =>
+            await service.SetRemoteAsync("https://user:secret@example.invalid/new.git", CancellationToken.None));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(runner.ApprovedHelpers, Is.EqualTo(new[] { "manager", "manager-core" }));
+            Assert.That(exception!.ToString(), Does.Not.Contain("secret"));
+        });
+        Assert.That(await File.ReadAllTextAsync(configPath), Is.EqualTo(originalConfig));
+    }
+
+    [Test]
+    public async Task SetRemoteAsync_configures_an_available_helper_only_for_the_supplied_url()
+    {
+        const string remoteUrl = "https://example.invalid/repository.git";
+        string globalConfigPath = Path.Combine(CreateTemporaryDirectory(), "global-config");
+        const string globalConfig = "[credential]\n\thelper =\n";
+        await File.WriteAllTextAsync(globalConfigPath, globalConfig);
+        await RunGitAsync("config", "credential.helper", "");
+        var runner = new CredentialHelperRunner(CreateRunnerWithGlobalConfig(globalConfigPath))
+        {
+            AvailableHelpers = "credential-manager\n",
+            SimulateStorage = true,
+        };
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(), Repository, watcher: null, _ => runner);
+
+        await service.SetRemoteAsync("https://user:secret@example.invalid/repository.git", CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(runner.Arguments.SelectMany(static arguments => arguments)
+                .Any(static argument => argument.Contains("secret", StringComparison.Ordinal)), Is.False);
+            Assert.That(runner.ApprovedCredentials, Does.Contain("username=user\npassword=secret\n"));
+        });
+        Assert.That((await RunGitAsync("config", "--get-all", $"credential.{remoteUrl}.helper")).Stdout,
+            Is.EqualTo("\nmanager\n"));
+        Assert.That((await RunGitAsync("config", "--get-all", "credential.helper")).Stdout, Is.EqualTo("\n"));
+        Assert.That((await RunGitAsync("remote", "get-url", "origin")).Stdout.Trim(), Is.EqualTo(remoteUrl));
+        Assert.That(await File.ReadAllTextAsync(globalConfigPath), Is.EqualTo(globalConfig));
+    }
+
+    [Test]
+    public async Task SetRemoteAsync_finds_a_secure_helper_that_is_not_listed_by_git_help()
+    {
+        string helperDirectory = CreateTemporaryDirectory();
+        string executable = OperatingSystem.IsWindows() ? "git-credential-manager.exe" : "git-credential-manager";
+        await File.WriteAllTextAsync(Path.Combine(helperDirectory, executable), "fixture helper");
+        var runner = new CredentialHelperRunner(CreateRunner())
+        {
+            AvailableHelpers = "",
+            HelperDirectory = helperDirectory,
+            SimulateStorage = true,
+        };
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(), Repository, watcher: null, _ => runner);
+
+        await service.SetRemoteAsync("https://user:secret@example.invalid/repository.git", CancellationToken.None);
+
+        Assert.That((await RunGitAsync("config", "--get-urlmatch", "credential.helper", "https://example.invalid/repository.git")).Stdout.Trim(),
+            Is.EqualTo("manager"));
+    }
+
+    [Test]
+    public async Task SetRemoteAsync_does_not_configure_a_remote_if_no_helper_is_available()
+    {
+        var runner = new CredentialHelperRunner(CreateRunner()) { AvailableHelpers = "" };
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(), Repository, watcher: null, _ => runner);
+
+        await Assert.ThrowsAsync<GitCredentialStorageException>(async () =>
+            await service.SetRemoteAsync("https://user:secret@example.invalid/repository.git", CancellationToken.None));
+
+        Assert.That(await service.GetRemotesAsync(CancellationToken.None), Is.Empty);
+        Assert.That(runner.ApprovedCredentials, Is.Null);
+    }
+
+    [TestCase(null, null, "plaintext", "libsecret")]
+    [TestCase(null, "example.invalid", "plaintext", "libsecret")]
+    [TestCase("plaintext", null, "keychain", "libsecret")]
+    [TestCase("keychain", null, "plaintext", "manager")]
+    public async Task Hosted_credentials_use_a_protected_helper(
+        string? environmentStore, string? configScope, string configuredStore, string helper)
+    {
+        const string url = "https://git.example.invalid/api/v3/git/a3a8927c-bcf4-4f6e-91f4-64897320378e.git";
+        await RunGitAsync("config", $"credential.{url}.helper", "manager");
+        await RunGitAsync("config", $"credential.{configScope ?? url}.credentialStore", configuredStore);
+        var runner = new CredentialHelperRunner(CreateRunner())
+        {
+            AvailableHelpers = "credential-manager credential-libsecret",
+            SimulateStorage = true,
+        };
+        var options = GitCommandOptions.Local with
+        {
+            EnvironmentOverrides = new Dictionary<string, string?> { ["GCM_CREDENTIAL_STORE"] = environmentStore },
+        };
+
+        GitRemoteUrl remote = GitRemoteUrl.WithHostedCredentials(new Uri(url), "example-token");
+        await remote.StoreCredentialsAsync(Repository, runner, CancellationToken.None, options);
+
+        Assert.That(runner.ApprovedHelpers, Is.EqualTo(new[] { helper }));
+    }
+
+    [Test]
+    public async Task SetRemoteAsync_preserves_configuration_when_a_helper_silently_fails_to_store_credentials()
+    {
+        await RunGitAsync("remote", "add", "origin", "https://example.invalid/old.git");
+        await RunGitAsync("config", "credential.helper", "!exit 1");
+        string configPath = Path.Combine(Root, ".git", "config");
+        string originalConfig = await File.ReadAllTextAsync(configPath);
+        using var service = CreateService();
+
+        GitCredentialStorageException? exception = await Assert.ThrowsAsync<GitCredentialStorageException>(async () =>
+            await service.SetRemoteAsync("https://user:secret@example.invalid/new.git", CancellationToken.None));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(exception!.Message, Does.Not.Contain("secret"));
+            Assert.That(exception.InnerException, Is.Null);
+        });
+        Assert.That(await File.ReadAllTextAsync(configPath), Is.EqualTo(originalConfig));
+    }
+
+    [Test]
+    public async Task SetRemoteAsync_does_not_expose_a_helpers_credential_diagnostics()
+    {
+        await RunGitAsync("config", "credential.helper", "configured-helper");
+        var runner = new CredentialHelperRunner(CreateRunner())
+        {
+            SimulateStorage = true,
+            FailStorage = true,
+        };
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(), Repository, watcher: null, _ => runner);
+
+        GitCredentialStorageException? exception = await Assert.ThrowsAsync<GitCredentialStorageException>(async () =>
+            await service.SetRemoteAsync("https://user:secret@example.invalid/repository.git", CancellationToken.None));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(exception!.ToString(), Does.Not.Contain("secret"));
+            Assert.That(exception.InnerException, Is.Null);
+        });
+        Assert.That(await service.GetRemotesAsync(CancellationToken.None), Is.Empty);
+        Assert.That(runner.Arguments.Any(static arguments => arguments.SequenceEqual(new[] { "help", "-a" })), Is.False);
+    }
+
+    [TestCase("https://user:secret%0Ausername=other@example.invalid/repository.git")]
+    [TestCase("https://user%0Dname:secret@example.invalid/repository.git")]
+    [TestCase("https://user:secret%00@example.invalid/repository.git")]
+    [TestCase("https://user:secret@example.invalid:invalid/repository.git")]
+    public async Task SetRemoteAsync_rejects_credential_protocol_control_characters(string remoteUrl)
+    {
+        using var service = CreateService();
+
+        ArgumentException? exception = await Assert.ThrowsAsync<ArgumentException>(async () =>
+            await service.SetRemoteAsync(remoteUrl, CancellationToken.None));
+
+        Assert.That(exception!.Message, Does.Not.Contain("secret"));
+        Assert.That(await service.GetRemotesAsync(CancellationToken.None), Is.Empty);
+    }
+
+    // An SSH user name only selects the account, so it is no credential.
+    [TestCase("git+ssh://git@example.invalid/repository.git")]
+    public async Task SetRemoteAsync_accepts_a_user_name_without_a_password(string remoteUrl)
+    {
+        using var service = CreateService();
+
+        await service.SetRemoteAsync(remoteUrl, CancellationToken.None);
+        IReadOnlyList<RemoteInfo> remotes = await service.GetRemotesAsync(CancellationToken.None);
+
+        Assert.That(remotes.Select(static remote => remote.Url), Is.EqualTo(new[] { remoteUrl }));
+    }
+
+    // Over HTTP the user name can itself be an access token, as GitHub accepts, and the repository
+    // configuration would keep it in plain text, so even a hosting service's clone URL needs it removed.
+    [TestCase("https://org@dev.azure.com/org/project/_git/repository")]
+    [TestCase("http://user@example.invalid/repository.git")]
+    [TestCase("https://ghp_exampletoken@github.com/owner/repository.git")]
+    [TestCase("ftp://user:secret@example.invalid/repository.git")]
+    [TestCase("ftp://user@example.invalid/repository.git")]
+    [TestCase("ssh://git:secret@example.invalid/repository.git")]
+    [TestCase("git+ssh://git:secret@example.invalid/repository.git")]
+    public async Task SetRemoteAsync_rejects_disallowed_remote_userinfo(string remoteUrl)
+    {
+        using var service = CreateService();
+
+        ArgumentException? exception = await Assert.ThrowsAsync<ArgumentException>(
+            async () => await service.SetRemoteAsync(remoteUrl, CancellationToken.None));
+        IReadOnlyList<RemoteInfo> remotes = await service.GetRemotesAsync(CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(exception!.Message, Does.Contain("credential helper"));
+            Assert.That(exception.Message, Does.Not.Contain("secret"));
+            Assert.That(remotes, Is.Empty);
+        });
+    }
+
+    [TestCase("https://example.invalid/repository.git?access_token=secret")]
+    [TestCase("https://example.invalid/repository.git#access_token=secret")]
+    [TestCase("ssh://git@example.invalid/repository.git?access_token=secret")]
+    public async Task SetRemoteAsync_rejects_remote_query_or_fragment(string remoteUrl)
+    {
+        using var service = CreateService();
+
+        ArgumentException? exception = await Assert.ThrowsAsync<ArgumentException>(
+            async () => await service.SetRemoteAsync(remoteUrl, CancellationToken.None));
+        IReadOnlyList<RemoteInfo> remotes = await service.GetRemotesAsync(CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(exception!.Message, Does.Contain("credential helper"));
+            Assert.That(exception.Message, Does.Not.Contain("secret"));
+            Assert.That(remotes, Is.Empty);
+        });
+    }
+
+    [Test]
+    public async Task SetRemoteAsync_allows_ssh_usernames()
+    {
+        const string remoteUrl = "ssh://git@example.invalid/repository.git";
+        using var service = CreateService();
+
+        await service.SetRemoteAsync(remoteUrl, CancellationToken.None);
+
+        Assert.That(
+            await service.GetRemotesAsync(CancellationToken.None),
+            Is.EqualTo(new[] { new RemoteInfo("origin", remoteUrl) }));
+    }
+
+    [Test]
+    public async Task RecoverableLockAvailable_subscriber_failure_is_isolated_and_logged()
+    {
+        await CommitFileAsync("project.bep", "baseline\n", "baseline");
+        var expectedLock = new RepositoryLockInfo(
+            Path.Combine(Root, ".git", "index.lock"),
+            DateTimeOffset.UtcNow - GitCliRunner.StaleLockAge - TimeSpan.FromMinutes(1));
+        var runner = new RemoteLockFailureRunner(CreateRunner(), expectedLock);
+        var logger = new RecordingLogger();
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(),
+            Repository,
+            watcher: null,
+            _ => runner,
+            logger);
+        var expected = new InvalidOperationException("subscriber failed");
+        var notified = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.RecoverableLockAvailable += (_, _) => throw expected;
+        service.RecoverableLockAvailable += (_, _) => notified.TrySetResult();
+
+        RemoteOpResult result = await service.PushAsync(
+            progress: null,
+            CancellationToken.None);
+
+        await notified.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        LogEntry entry = await logger.Entry.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Multiple(() =>
+        {
+            Assert.That(result, Is.TypeOf<RemoteOpResult.Failed>());
+            Assert.That(service.RecoverableLock, Is.EqualTo(expectedLock));
+            Assert.That(entry.Level, Is.EqualTo(LogLevel.Warning));
+            Assert.That(entry.Exception, Is.SameAs(expected));
+            Assert.That(
+                entry.Message,
+                Is.EqualTo("Failed to notify a recoverable repository-lock subscriber."));
+        });
+    }
+
+    [Test]
+    public async Task Superseded_equal_recoverable_lock_notification_is_not_published()
+    {
+        await CommitFileAsync("project.bep", "baseline\n", "baseline");
+        string lockPath = Path.Combine(Root, ".git", "index.lock");
+        DateTimeOffset timestamp =
+            DateTimeOffset.UtcNow - GitCliRunner.StaleLockAge - TimeSpan.FromMinutes(1);
+        var firstOffer = new RepositoryLockInfo(lockPath, timestamp);
+        var replacementOffer = new RepositoryLockInfo(lockPath, timestamp);
+        var runner = new RemoteLockFailureRunner(CreateRunner(), firstOffer);
+        var scheduled = new Queue<Action>();
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(),
+            Repository,
+            watcher: null,
+            _ => runner,
+            lockNotificationScheduler: scheduled.Enqueue);
+        var notified = new List<RepositoryLockInfo>();
+        service.RecoverableLockAvailable += (_, lockInfo) => notified.Add(lockInfo);
+
+        await service.PushAsync(progress: null, CancellationToken.None);
+        runner.LockInfo = replacementOffer;
+        await service.PushAsync(progress: null, CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(scheduled, Has.Count.EqualTo(2));
+            Assert.That(service.RecoverableLock, Is.SameAs(replacementOffer));
+        });
+
+        scheduled.Dequeue()();
+        Assert.That(notified, Is.Empty);
+
+        scheduled.Dequeue()();
+        Assert.That(notified, Is.EqualTo(new[] { replacementOffer }));
+    }
+
+    [Test]
+    public async Task Worktree_changes_clear_the_repository_lfs_path_filters()
+    {
+        await CommitFileAsync("project.bep", "base\n", "base");
+        string baseSha = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        await CommitFileAsync("project.bep", "later\n", "later");
+        var recording = new RecordingGitCliRunner(CreateRunner());
+        using var service = CreateService(runner: recording);
+
+        await service.ExecuteExclusiveAsync(
+            transaction => transaction.RestoreProjectTreeAsync(
+                baseSha,
+                "beutl: restore base",
+                SnapshotKind.Restore,
+                CancellationToken.None),
+            CancellationToken.None);
+        await service.ExecuteExclusiveAsync(
+            transaction => transaction.CreateBranchAsync("alternate", baseSha, CancellationToken.None),
+            CancellationToken.None);
+        await service.ExecuteExclusiveAsync(
+            transaction => transaction.SwitchBranchAsync("alternate", CancellationToken.None),
+            CancellationToken.None);
+
+        IReadOnlyList<string>[] restoreCommands = recording.Commands
+            .Select(static command => command.Arguments)
+            .Where(static arguments => arguments.Contains("restore"))
+            .ToArray();
+        IReadOnlyList<string>[] switchCommands = recording.Commands
+            .Select(static command => command.Arguments)
+            .Where(static arguments => arguments.Contains("switch"))
+            .ToArray();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(restoreCommands, Is.Not.Empty);
+            Assert.That(switchCommands, Is.Not.Empty);
+            foreach (IReadOnlyList<string> arguments in restoreCommands.Concat(switchCommands))
+            {
+                // git-lfs copies a pointer excluded by these filters through unchanged, so a
+                // command that inherited them would leave pointer text where the media belongs.
+                Assert.That(arguments, Does.Contain("lfs.fetchinclude="), string.Join(' ', arguments));
+                Assert.That(arguments, Does.Contain("lfs.fetchexclude="), string.Join(' ', arguments));
+            }
+
+            foreach (IReadOnlyList<string> arguments in switchCommands)
+            {
+                // Overwriting ignored files is Git's default; in an enclosing repository that would
+                // silently destroy files the project never tracked.
+                Assert.That(
+                    arguments,
+                    Does.Contain("--no-overwrite-ignore"),
+                    string.Join(' ', arguments));
+            }
+        });
+    }
+
+    [Test]
+    public async Task Branch_switches_refuse_to_overwrite_an_ignored_file()
+    {
+        await CommitFileAsync("project.bep", "base\n", "base");
+        string baseSha = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        await CommitFileAsync("tracked-later.txt", "tracked\n", "add a file the other branch lacks");
+        using var service = CreateService();
+        await service.ExecuteExclusiveAsync(
+            transaction => transaction.CreateBranchAsync("alternate", baseSha, CancellationToken.None),
+            CancellationToken.None);
+        await service.ExecuteExclusiveAsync(
+            transaction => transaction.SwitchBranchAsync("main", CancellationToken.None),
+            CancellationToken.None);
+        await File.WriteAllTextAsync(Path.Combine(Root, ".gitignore"), "collides.txt\n");
+        await RunGitAsync("add", "--", ".gitignore");
+        await RunGitAsync("commit", "-m", "ignore the collision path");
+        await RunGitAsync("switch", "alternate");
+        await File.WriteAllTextAsync(Path.Combine(Root, "collides.txt"), "tracked on main\n");
+        await RunGitAsync("add", "--", "collides.txt");
+        await RunGitAsync("commit", "-m", "track the collision path on the other branch");
+        await RunGitAsync("switch", "main");
+        await File.WriteAllTextAsync(Path.Combine(Root, "collides.txt"), "local ignored content\n");
+
+        await Assert.ThrowsAsync<GitOperationException>(
+            async () => await service.ExecuteExclusiveAsync(
+                transaction => transaction.SwitchBranchAsync("alternate", CancellationToken.None),
+                CancellationToken.None));
+
+        Assert.That(
+            await File.ReadAllTextAsync(Path.Combine(Root, "collides.txt")),
+            Is.EqualTo("local ignored content\n"));
+    }
+
+    [Test]
+    public async Task Lfs_prefetch_without_an_installed_filter_rejects_a_target_branch_pointer()
+    {
+        await CommitFileAsync("project.bep", "base\n", "base");
+        await File.WriteAllTextAsync(
+            Path.Combine(Root, ".gitattributes"),
+            "*.mp4 filter=lfs diff=lfs merge=lfs -text\n");
+        await RunGitAsync("add", ".gitattributes");
+        await RunGitAsync("commit", "-m", "lfs attributes");
+        await RunGitAsync("switch", "-c", "target-lfs");
+        Directory.CreateDirectory(Path.Combine(Root, "media"));
+        byte[] media = Encoding.UTF8.GetBytes("target media\n");
+        await File.WriteAllTextAsync(
+            Path.Combine(Root, "media", "clip.mp4"),
+            CreateNoncanonicalLfsPointer(media).PadRight(2048));
+        await RunGitAsync("add", "-A");
+        await RunGitAsync("commit", "-m", "target lfs pointer");
+        await RunGitAsync("switch", "main");
+        await RunGitAsync("config", "diff.lfs.binary", "true");
+        var recording = new RecordingGitCliRunner(CreateRunner());
+        using var service = CreateService(runner: recording, locator: CreateInstalledLocator(lfsInstalled: false));
+
+        InvalidOperationException? exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.ExecuteExclusiveAsync(
+                transaction => transaction.PrefetchBranchLfsObjectsAsync(
+                    "target-lfs",
+                    CancellationToken.None),
+                CancellationToken.None));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(exception!.Message, Does.Contain("Git LFS is not installed"));
+            Assert.That((RunGitAsync("branch", "--show-current").GetAwaiter().GetResult())
+                .Stdout.Trim(), Is.EqualTo("main"));
+            Assert.That(recording.Commands.Any(static command => command.Arguments.Contains("lfs")),
+                Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Lfs_prefetch_without_an_installed_filter_honors_the_project_scope()
+    {
+        const string ProjectPathspec = "projects/edit";
+        string projectRoot = Path.Combine(
+            Root,
+            ProjectPathspec.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(projectRoot);
+        await File.WriteAllTextAsync(Path.Combine(projectRoot, "project.bep"), "{}\n");
+        await File.WriteAllTextAsync(
+            Path.Combine(Root, ".gitattributes"),
+            "*.mp4 filter=lfs diff=lfs merge=lfs -text\n");
+        byte[] media = Encoding.UTF8.GetBytes("scoped media\n");
+        await File.WriteAllTextAsync(
+            Path.Combine(Root, "outside.mp4"),
+            CreateLfsPointer(media));
+        await RunGitAsync("add", "-A");
+        await RunGitAsync("commit", "-m", "outside lfs pointer");
+        string outsideOnly = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(lfsInstalled: false),
+            new RepositoryInfo(Root, projectRoot),
+            watcher: null,
+            _ => CreateRunner());
+
+        await Assert.DoesNotThrowAsync(() =>
+            service.ExecuteExclusiveAsync(
+                transaction => transaction.PrefetchCommitLfsObjectsAsync(
+                    outsideOnly,
+                    LfsPrefetchScope.ProjectPathspec,
+                    CancellationToken.None),
+                CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.ExecuteExclusiveAsync(
+                transaction => transaction.PrefetchCommitLfsObjectsAsync(
+                    outsideOnly,
+                    LfsPrefetchScope.RepositoryWide,
+                    CancellationToken.None),
+                CancellationToken.None));
+
+        Directory.CreateDirectory(Path.Combine(projectRoot, "media"));
+        await File.WriteAllTextAsync(
+            Path.Combine(projectRoot, "media", "clip.mp4"),
+            CreateLfsPointer(media));
+        await RunGitAsync("add", "-A");
+        await RunGitAsync("commit", "-m", "project lfs pointer");
+        string projectPointer = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.ExecuteExclusiveAsync(
+                transaction => transaction.PrefetchCommitLfsObjectsAsync(
+                    projectPointer,
+                    LfsPrefetchScope.ProjectPathspec,
+                    CancellationToken.None),
+                CancellationToken.None));
+    }
+
+    [Test]
+    public async Task Lfs_prefetch_without_an_installed_filter_refuses_text_that_looks_like_a_pointer()
+    {
+        // Pointer detection is looser than Git LFS, so documentation shaped like a pointer also asks
+        // for Git LFS; it can never miss a real pointer.
+        byte[] contents = Encoding.UTF8.GetBytes("not pointer data\n");
+        string malformed = $"version https://git-lfs.github.com/spec/v1\n"
+                           + $"oid sha256:{ComputeLfsOid(contents)}\n"
+                           + "ext-note documentation\n"
+                           + $"size {contents.Length}\n";
+        await CommitFileAsync(
+            "notes.txt",
+            malformed.PadRight(2048),
+            "pointer documentation");
+        string commit = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(lfsInstalled: false),
+            Repository,
+            watcher: null,
+            _ => CreateRunner());
+
+        InvalidOperationException? exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.ExecuteExclusiveAsync(
+                transaction => transaction.PrefetchCommitLfsObjectsAsync(
+                    commit,
+                    LfsPrefetchScope.RepositoryWide,
+                    CancellationToken.None),
+                CancellationToken.None));
+        Assert.That(exception!.Message, Does.Contain("Git LFS is not installed"));
+    }
+
+    [Test]
+    public async Task Repository_wide_lfs_prefetch_clears_the_repository_lfs_path_filters()
+    {
+        // A local path remote keeps the prefetch off the network; whether git-lfs is installed only
+        // decides if the command fails, and the prefetch swallows that by design.
+        string commit = await CommitLfsPrefetchFixtureAsync(addRemote: true);
+        var recording = new RecordingGitCliRunner(CreateRunner());
+        using var service = CreateService(runner: recording, locator: CreateInstalledLocator(lfsInstalled: true));
+
+        await service.ExecuteExclusiveAsync(
+            async transaction =>
+            {
+                await transaction.PrefetchBranchLfsObjectsAsync("main", CancellationToken.None);
+                await transaction.PrefetchCommitLfsObjectsAsync(
+                    commit,
+                    LfsPrefetchScope.RepositoryWide,
+                    CancellationToken.None);
+            },
+            CancellationToken.None);
+
+        IReadOnlyList<string>[] prefetches = recording.Commands
+            .Select(static command => command.Arguments)
+            .Where(static arguments =>
+                arguments.Contains("lfs") && arguments.Contains("fetch"))
+            .ToArray();
+        Assert.That(prefetches, Has.Length.EqualTo(2), "The prefetch did not reach git-lfs.");
+        Assert.Multiple(() =>
+        {
+            foreach (IReadOnlyList<string> prefetch in prefetches)
+            {
+                Assert.That(prefetch, Does.Contain("lfs.fetchinclude="));
+                Assert.That(prefetch, Does.Contain("lfs.fetchexclude="));
+                Assert.That(prefetch, Does.Contain("lfs.fetchrecentalways=false"));
+                Assert.That(
+                    prefetch.Any(static argument => argument.StartsWith("--include=", StringComparison.Ordinal)),
+                    Is.False,
+                    string.Join(' ', prefetch));
+            }
+        });
+    }
+
+    [Test]
+    public async Task Project_scoped_lfs_prefetch_includes_only_the_repository_pathspec()
+    {
+        const string ProjectPathspec = "projects/edit";
+        string projectRoot = Path.Combine(Root, "projects", "edit");
+        string commit = await CommitLfsPrefetchFixtureAsync(addRemote: true, ProjectPathspec);
+        var recording = new RecordingGitCliRunner(
+            new UnreachableLfsEndpointRunner(CreateRunner(), LfsObjectListJson()));
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(lfsInstalled: true),
+            new RepositoryInfo(Root, projectRoot),
+            watcher: null,
+            _ => recording);
+
+        await service.ExecuteExclusiveAsync(
+            transaction => transaction.PrefetchCommitLfsObjectsAsync(
+                commit,
+                LfsPrefetchScope.ProjectPathspec,
+                CancellationToken.None),
+            CancellationToken.None);
+
+        IReadOnlyList<string>[] scopedCommands = recording.Commands
+            .Select(static command => command.Arguments)
+            .Where(static arguments =>
+                arguments.Contains("lfs")
+                && (arguments.Contains("fetch") || arguments.Contains("ls-files")))
+            .ToArray();
+        Assert.That(
+            scopedCommands,
+            Has.Length.EqualTo(2),
+            "The fetch and its cache fallback must use the same project scope.");
+        Assert.Multiple(() =>
+        {
+            foreach (IReadOnlyList<string> command in scopedCommands)
+            {
+                Assert.That(command, Does.Contain("lfs.fetchinclude="));
+                Assert.That(command, Does.Contain("lfs.fetchexclude="));
+                if (command.Contains("fetch"))
+                {
+                    Assert.That(command, Does.Contain("lfs.fetchrecentalways=false"));
+                }
+                Assert.That(command, Does.Contain($"--include={ProjectPathspec}/**"));
+                Assert.That(command, Does.Contain("--exclude="));
+            }
+        });
+    }
+
+    [TestCase("projects/a,b")]
+    [TestCase("nested/project[1]")]
+    [TestCase("projects/with space")]
+    [TestCase("projects/日本語")]
+    public async Task Project_scoped_lfs_prefetch_uses_the_exact_subtree_for_nonliteral_filters(
+        string projectPathspec)
+    {
+        string projectRoot = Path.Combine(
+            Root,
+            projectPathspec.Replace('/', Path.DirectorySeparatorChar));
+        string commit = await CommitLfsPrefetchFixtureAsync(addRemote: true, projectPathspec);
+        string projectTree = (await RunGitAsync("rev-parse", $"{commit}:{projectPathspec}"))
+            .Stdout.Trim();
+        var recording = new RecordingGitCliRunner(
+            new UnreachableLfsEndpointRunner(CreateRunner(), LfsObjectListJson()));
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(lfsInstalled: true),
+            new RepositoryInfo(Root, projectRoot),
+            watcher: null,
+            _ => recording);
+
+        await service.ExecuteExclusiveAsync(
+            transaction => transaction.PrefetchCommitLfsObjectsAsync(
+                commit,
+                LfsPrefetchScope.ProjectPathspec,
+                CancellationToken.None),
+            CancellationToken.None);
+
+        IReadOnlyList<string> treeLookup = recording.Commands
+            .Select(static command => command.Arguments)
+            .Single(static arguments =>
+                arguments.Contains("ls-tree") && arguments.Contains("--format=%(objectname)"));
+        IReadOnlyList<string>[] scopedCommands = recording.Commands
+            .Select(static command => command.Arguments)
+            .Where(static arguments =>
+                arguments.Contains("lfs")
+                && (arguments.Contains("fetch") || arguments.Contains("ls-files")))
+            .ToArray();
+        Assert.That(scopedCommands, Has.Length.EqualTo(2));
+        Assert.Multiple(() =>
+        {
+            Assert.That(treeLookup, Does.Contain(projectPathspec));
+            foreach (IReadOnlyList<string> command in scopedCommands)
+            {
+                Assert.That(command, Does.Contain(projectTree));
+                Assert.That(command, Does.Not.Contain(commit));
+                if (command.Contains("fetch"))
+                {
+                    Assert.That(command, Does.Contain("lfs.fetchrecentalways=false"));
+                }
+                Assert.That(
+                    command.Any(static argument =>
+                        argument.StartsWith("--include=", StringComparison.Ordinal)),
+                    Is.False,
+                    string.Join(' ', command));
+            }
+        });
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task Failed_lfs_prefetch_only_continues_when_the_target_objects_are_cached(
+        bool cacheTheObject)
+    {
+        byte[] cachedContents = Encoding.UTF8.GetBytes("cached\n");
+        string oid = ComputeLfsOid(cachedContents);
+        await CommitLfsPrefetchFixtureAsync(addRemote: true);
+        if (cacheTheObject)
+        {
+            await WriteCachedLfsObjectAsync(
+                Path.Combine(
+                Root,
+                ".git",
+                "lfs",
+                    "objects"),
+                oid,
+                cachedContents);
+        }
+
+        var runner = new UnreachableLfsEndpointRunner(
+            CreateRunner(),
+            LfsObjectListJson((oid, "media/clip.mp4")));
+        using var service = CreateService(runner: runner, locator: CreateInstalledLocator(lfsInstalled: true));
+
+        Task prefetch = service.ExecuteExclusiveAsync(
+            transaction => transaction.PrefetchBranchLfsObjectsAsync("main", CancellationToken.None),
+            CancellationToken.None);
+
+        if (cacheTheObject)
+        {
+            // Everything the target needs is already local, so an unreachable endpoint must not
+            // block the transition.
+            await Assert.DoesNotThrowAsync(() => prefetch);
+        }
+        else
+        {
+            // The checkout would otherwise download it after the project has closed, on a path that
+            // cannot be cancelled.
+            await Assert.ThrowsAsync<GitOperationException>(() => prefetch);
+        }
+    }
+
+    [Test]
+    public async Task Failed_lfs_prefetch_rejects_a_corrupt_cached_object()
+    {
+        string commit = await CommitLfsPrefetchFixtureAsync(addRemote: true);
+        byte[] expectedContents = Encoding.UTF8.GetBytes("expected object\n");
+        string oid = ComputeLfsOid(expectedContents);
+        await WriteCachedLfsObjectAsync(
+            Path.Combine(Root, ".git", "lfs", "objects"),
+            oid,
+            Encoding.UTF8.GetBytes("corrupt object!\n"));
+        var runner = new UnreachableLfsEndpointRunner(
+            CreateRunner(),
+            LfsObjectListJson((oid, "media/clip.mp4")));
+        using var service = CreateService(runner: runner, locator: CreateInstalledLocator(lfsInstalled: true));
+
+        await Assert.ThrowsAsync<GitOperationException>(() =>
+            service.ExecuteExclusiveAsync(
+                transaction => transaction.PrefetchCommitLfsObjectsAsync(
+                    commit,
+                    LfsPrefetchScope.RepositoryWide,
+                    CancellationToken.None),
+                CancellationToken.None));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task Lfs_prefetch_without_a_remote_requires_valid_cached_objects(
+        bool cacheTheObject)
+    {
+        const string ProjectPathspec = "projects/edit";
+        string projectRoot = Path.Combine(Root, "projects", "edit");
+        string commit = await CommitLfsPrefetchFixtureAsync(
+            addRemote: false,
+            projectPathspec: ProjectPathspec);
+        byte[] cachedContents = Encoding.UTF8.GetBytes("offline cached object\n");
+        string oid = ComputeLfsOid(cachedContents);
+        if (cacheTheObject)
+        {
+            await WriteCachedLfsObjectAsync(
+                Path.Combine(Root, ".git", "lfs", "objects"),
+                oid,
+                cachedContents);
+        }
+
+        var recording = new RecordingGitCliRunner(
+            new UnreachableLfsEndpointRunner(
+                CreateRunner(),
+                LfsObjectListJson((oid, $"{ProjectPathspec}/media/clip.mp4"))));
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(lfsInstalled: true),
+            new RepositoryInfo(Root, projectRoot),
+            watcher: null,
+            _ => recording);
+
+        Task prefetch = service.ExecuteExclusiveAsync(
+            transaction => transaction.PrefetchCommitLfsObjectsAsync(
+                commit,
+                LfsPrefetchScope.ProjectPathspec,
+                CancellationToken.None),
+            CancellationToken.None);
+
+        if (cacheTheObject)
+        {
+            await Assert.DoesNotThrowAsync(() => prefetch);
+        }
+        else
+        {
+            InvalidOperationException? exception = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => prefetch);
+            Assert.That(exception!.Message, Does.Contain("no remote is configured"));
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                recording.Commands.Any(static command => command.Arguments.Contains("fetch")),
+                Is.False);
+            Assert.That(
+                recording.Commands.Any(static command => command.Arguments.Contains("ls-files")),
+                Is.True);
+            Assert.That(
+                recording.Commands.Single(static command => command.Arguments.Contains("ls-files")).Arguments,
+                Does.Contain($"--include={ProjectPathspec}/**"));
+        });
+    }
+
+    [Test]
+    public async Task Lfs_prefetch_inspects_a_target_that_introduces_the_first_lfs_paths()
+    {
+        await CommitFileAsync("project.bep", "base\n", "base");
+        await RunGitAsync("switch", "-c", "target-lfs");
+        await File.WriteAllTextAsync(
+            Path.Combine(Root, ".gitattributes"),
+            "*.mp4 filter=lfs diff=lfs merge=lfs -text\n");
+        Directory.CreateDirectory(Path.Combine(Root, "media"));
+        await File.WriteAllTextAsync(Path.Combine(Root, "media", "clip.mp4"), "target media\n");
+        await RunGitAsync("add", "-A");
+        await RunGitAsync("commit", "-m", "introduce lfs media");
+        string target = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        await RunGitAsync("switch", "main");
+        await RunGitAsync("remote", "add", "origin", CreateTemporaryDirectory());
+
+        byte[] missingContents = Encoding.UTF8.GetBytes("missing target object\n");
+        string oid = ComputeLfsOid(missingContents);
+        var recording = new RecordingGitCliRunner(
+            new UnreachableLfsEndpointRunner(
+                CreateRunner(),
+                LfsObjectListJson((oid, "media/clip.mp4"))));
+        using var service = CreateService(runner: recording, locator: CreateInstalledLocator(lfsInstalled: true));
+
+        await Assert.ThrowsAsync<GitOperationException>(() =>
+            service.ExecuteExclusiveAsync(
+                transaction => transaction.PrefetchCommitLfsObjectsAsync(
+                    target,
+                    LfsPrefetchScope.ProjectPathspec,
+                    CancellationToken.None),
+                CancellationToken.None));
+
+        IReadOnlyList<string> fetch = recording.Commands
+            .Select(static command => command.Arguments)
+            .Single(static arguments =>
+                arguments.Contains("lfs") && arguments.Contains("fetch"));
+        Assert.That(fetch, Does.Contain(target));
+    }
+
+    [TestCase("")]
+    [TestCase("{}")]
+    [TestCase("{\"files\":{}}")]
+    [TestCase("{\"files\":[{}]}")]
+    [TestCase("{\"files\":[{\"oid\":\"abcd\"}]}")]
+    [TestCase("{\"files\":[{\"oid\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}]}")]
+    public async Task Failed_lfs_prefetch_rejects_noncanonical_object_listings(string listing)
+    {
+        string commit = await CommitLfsPrefetchFixtureAsync(addRemote: true);
+        var runner = new UnreachableLfsEndpointRunner(CreateRunner(), listing);
+        using var service = CreateService(runner: runner, locator: CreateInstalledLocator(lfsInstalled: true));
+
+        await Assert.ThrowsAsync<GitOperationException>(() =>
+            service.ExecuteExclusiveAsync(
+                transaction => transaction.PrefetchCommitLfsObjectsAsync(
+                    commit,
+                    LfsPrefetchScope.RepositoryWide,
+                    CancellationToken.None),
+                CancellationToken.None));
+    }
+
+    [Test]
+    public async Task Failed_lfs_prefetch_rejects_a_truncated_bounded_object_listing()
+    {
+        string commit = await CommitLfsPrefetchFixtureAsync(addRemote: true);
+        byte[] cachedContents = Encoding.UTF8.GetBytes("bounded cached object\n");
+        string oid = ComputeLfsOid(cachedContents);
+        await WriteCachedLfsObjectAsync(
+            Path.Combine(Root, ".git", "lfs", "objects"),
+            oid,
+            cachedContents);
+        var recording = new RecordingGitCliRunner(
+            new UnreachableLfsEndpointRunner(
+                CreateRunner(),
+                LfsObjectListJson((oid, "media/clip.mp4")),
+                lsFilesOutputTruncated: true));
+        using var service = CreateService(runner: recording, locator: CreateInstalledLocator(lfsInstalled: true));
+
+        await Assert.ThrowsAsync<GitOperationException>(() =>
+            service.ExecuteExclusiveAsync(
+                transaction => transaction.PrefetchCommitLfsObjectsAsync(
+                    commit,
+                    LfsPrefetchScope.RepositoryWide,
+                    CancellationToken.None),
+                CancellationToken.None));
+
+        int fetchIndex = recording.Commands.FindIndex(static command =>
+            command.Arguments.Contains("lfs") && command.Arguments.Contains("fetch"));
+        int listIndex = recording.Commands.FindIndex(static command =>
+            command.Arguments.Contains("lfs") && command.Arguments.Contains("ls-files"));
+        Assert.Multiple(() =>
+        {
+            Assert.That(fetchIndex, Is.GreaterThanOrEqualTo(0));
+            Assert.That(listIndex, Is.GreaterThanOrEqualTo(0));
+            Assert.That(recording.Commands[fetchIndex].Options.MaxStdoutBytes, Is.GreaterThan(0));
+            Assert.That(recording.Commands[listIndex].Options.MaxStdoutBytes, Is.GreaterThan(0));
+        });
+    }
+
+    [Test]
+    public async Task Failed_lfs_prefetch_uses_shared_cache_from_a_linked_worktree()
+    {
+        byte[] cachedContents = Encoding.UTF8.GetBytes("shared cached object\n");
+        string oid = ComputeLfsOid(cachedContents);
+        await File.WriteAllTextAsync(Path.Combine(Root, ".gitattributes"), "*.mp4 filter=lfs\n");
+        await RunGitAsync("add", ".gitattributes");
+        await RunGitAsync("commit", "-m", "attributes");
+        string linkedRoot = CreateTemporaryDirectory();
+        Directory.Delete(linkedRoot);
+        await RunGitAsync("worktree", "add", "--detach", linkedRoot, "HEAD");
+        string commonDir = (await RunGitAsync("rev-parse", "--git-common-dir")).Stdout.Trim();
+        string commonRoot = Path.GetFullPath(Path.Combine(Root, commonDir));
+        await WriteCachedLfsObjectAsync(
+            Path.Combine(commonRoot, "lfs", "objects"),
+            oid,
+            cachedContents);
+        await RunGitAsync("-C", linkedRoot, "remote", "add", "origin", CreateTemporaryDirectory());
+        var runner = new UnreachableLfsEndpointRunner(
+            CreateRunner(),
+            LfsObjectListJson((oid, "clip.mp4")));
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(lfsInstalled: true),
+            new RepositoryInfo(linkedRoot, linkedRoot),
+            watcher: null,
+            _ => runner);
+
+        await Assert.DoesNotThrowAsync(() => service.ExecuteExclusiveAsync(
+            transaction => transaction.PrefetchBranchLfsObjectsAsync("HEAD", CancellationToken.None),
+            CancellationToken.None));
+    }
+
+    [Test]
+    public async Task Failed_lfs_prefetch_accepts_a_cached_object_with_a_newline_in_its_filename()
+    {
+        string commit = await CommitLfsPrefetchFixtureAsync(addRemote: true);
+        byte[] cachedContents = Encoding.UTF8.GetBytes("cached newline object\n");
+        string oid = ComputeLfsOid(cachedContents);
+        await WriteCachedLfsObjectAsync(
+            Path.Combine(Root, ".git", "lfs", "objects"),
+            oid,
+            cachedContents);
+        var recording = new RecordingGitCliRunner(
+            new UnreachableLfsEndpointRunner(
+                CreateRunner(),
+                LfsObjectListJson((oid, "media/line\nbreak.mp4"))));
+        using var service = CreateService(runner: recording, locator: CreateInstalledLocator(lfsInstalled: true));
+
+        await Assert.DoesNotThrowAsync(() => service.ExecuteExclusiveAsync(
+            transaction => transaction.PrefetchCommitLfsObjectsAsync(
+                commit,
+                LfsPrefetchScope.RepositoryWide,
+                CancellationToken.None),
+            CancellationToken.None));
+
+        Assert.That(
+            recording.Commands.Single(static command => command.Arguments.Contains("ls-files")).Arguments,
+            Does.Contain("--json"));
+    }
+
+    [Test]
+    public async Task Lfs_prefetch_reads_a_real_json_listing_for_a_newline_filename()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("Windows file names cannot contain line-feed characters.");
+        }
+
+        await File.WriteAllTextAsync(
+            Path.Combine(Root, ".gitattributes"),
+            "*.mp4 filter=lfs diff=lfs merge=lfs -text\n");
+        string mediaDirectory = Path.Combine(Root, "media");
+        Directory.CreateDirectory(mediaDirectory);
+        string mediaPath = Path.Combine(mediaDirectory, "line\nbreak.mp4");
+        await File.WriteAllTextAsync(mediaPath, "real cached newline object\n");
+        await RunGitAsync("add", "-A");
+        await RunGitAsync("commit", "-m", "add newline lfs path");
+        string commit = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(lfsInstalled: true),
+            Repository,
+            watcher: null,
+            _ => CreateRunner());
+
+        await Assert.DoesNotThrowAsync(() => service.ExecuteExclusiveAsync(
+            transaction => transaction.PrefetchCommitLfsObjectsAsync(
+                commit,
+                LfsPrefetchScope.RepositoryWide,
+                CancellationToken.None),
+            CancellationToken.None));
+    }
+
+    [Test]
+    public async Task Lfs_prefetch_falls_back_for_a_pre_json_client_with_a_newline_filename()
+    {
+        string commit = await CommitLfsPrefetchFixtureAsync(addRemote: true);
+        byte[] cachedContents = Encoding.UTF8.GetBytes("legacy cached newline object\n");
+        string oid = ComputeLfsOid(cachedContents);
+        await WriteCachedLfsObjectAsync(
+            Path.Combine(Root, ".git", "lfs", "objects"),
+            oid,
+            cachedContents);
+        var recording = new RecordingGitCliRunner(
+            new UnreachableLfsEndpointRunner(
+                CreateRunner(),
+                $"{oid} * media/line\nbreak.mp4\n",
+                jsonUnsupported: true));
+        using var service = CreateService(runner: recording, locator: CreateInstalledLocator(lfsInstalled: true));
+
+        await Assert.DoesNotThrowAsync(() => service.ExecuteExclusiveAsync(
+            transaction => transaction.PrefetchCommitLfsObjectsAsync(
+                commit,
+                LfsPrefetchScope.RepositoryWide,
+                CancellationToken.None),
+            CancellationToken.None));
+
+        IReadOnlyList<string>[] listings = recording.Commands
+            .Select(static command => command.Arguments)
+            .Where(static arguments => arguments.Contains("ls-files"))
+            .ToArray();
+        Assert.Multiple(() =>
+        {
+            Assert.That(listings, Has.Length.EqualTo(2));
+            Assert.That(listings[0], Does.Contain("--json"));
+            Assert.That(listings[1], Does.Not.Contain("--json"));
+        });
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Failed_lfs_prefetch_uses_configured_cache_from_a_linked_worktree(
+        bool absoluteStorage)
+    {
+        byte[] cachedContents = Encoding.UTF8.GetBytes("configured cached object\n");
+        string oid = ComputeLfsOid(cachedContents);
+        await File.WriteAllTextAsync(Path.Combine(Root, ".gitattributes"), "*.mp4 filter=lfs\n");
+        await RunGitAsync("add", ".gitattributes");
+        await RunGitAsync("commit", "-m", "attributes");
+        string linkedRoot = CreateTemporaryDirectory();
+        Directory.Delete(linkedRoot);
+        await RunGitAsync("worktree", "add", "--detach", linkedRoot, "HEAD");
+
+        string configuredStorage = absoluteStorage
+            ? Path.Combine(CreateTemporaryDirectory(), "lfs-cache")
+            : Path.Combine("custom-lfs", "nested");
+        string commonRoot = Path.GetFullPath(
+            Path.Combine(Root, (await RunGitAsync("rev-parse", "--git-common-dir")).Stdout.Trim()));
+        string storageRoot = absoluteStorage
+            ? configuredStorage
+            : Path.Combine(commonRoot, configuredStorage);
+        await WriteCachedLfsObjectAsync(
+            Path.Combine(storageRoot, "objects"),
+            oid,
+            cachedContents);
+        await RunGitAsync("-C", linkedRoot, "config", "lfs.storage", configuredStorage);
+        await RunGitAsync("-C", linkedRoot, "remote", "add", "origin", CreateTemporaryDirectory());
+
+        var runner = new UnreachableLfsEndpointRunner(
+            CreateRunner(),
+            LfsObjectListJson((oid, "clip.mp4")));
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(lfsInstalled: true),
+            new RepositoryInfo(linkedRoot, linkedRoot),
+            watcher: null,
+            _ => runner);
+
+        await Assert.DoesNotThrowAsync(() => service.ExecuteExclusiveAsync(
+            transaction => transaction.PrefetchBranchLfsObjectsAsync("HEAD", CancellationToken.None),
+            CancellationToken.None));
+    }
+
+    private async Task<string> CommitLfsPrefetchFixtureAsync(
+        bool addRemote,
+        string projectPathspec = ".")
+    {
+        await File.WriteAllTextAsync(
+            Path.Combine(Root, ".gitattributes"),
+            "**/*.[mM][pP]4 filter=lfs diff=lfs merge=lfs -text\n");
+        string projectRoot = projectPathspec == "."
+            ? Root
+            : Path.Combine(Root, projectPathspec.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.Combine(projectRoot, "media"));
+        await File.WriteAllTextAsync(Path.Combine(projectRoot, "media", "clip.mp4"), "media\n");
+        await RunGitAsync("add", "-A");
+        await RunGitAsync("commit", "-m", "media");
+        if (addRemote)
+        {
+            await RunGitAsync("remote", "add", "origin", CreateTemporaryDirectory());
+        }
+
+        return (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+    }
+
+    private static string ComputeLfsOid(byte[] contents)
+    {
+        return Convert.ToHexString(SHA256.HashData(contents)).ToLowerInvariant();
+    }
+
+    private static string CreateLfsPointer(byte[] contents)
+    {
+        return $"version https://git-lfs.github.com/spec/v1\n"
+               + $"oid sha256:{ComputeLfsOid(contents)}\n"
+               + $"size {contents.Length}\n";
+    }
+
+    private static string CreateNoncanonicalLfsPointer(byte[] contents)
+    {
+        string oid = ComputeLfsOid(contents);
+        return $"  ext-1-before sha256:{oid}\n\n"
+               + "version http://git-media.io/v/2\n\n"
+               + $"oid sha256:{oid}\n"
+               + $"ext-0-test sha256:{oid}\n\n"
+               + $"size +{contents.Length}  \n\n";
+    }
+
+    private static string LfsObjectListJson(params (string Oid, string Name)[] files)
+    {
+        return JsonSerializer.Serialize(new
+        {
+            files = files.Select(static file => new
+            {
+                oid = file.Oid,
+                name = file.Name,
+            }),
+        });
+    }
+
+    private static async Task WriteCachedLfsObjectAsync(
+        string objectRoot,
+        string oid,
+        byte[] contents)
+    {
+        string directory = Path.Combine(objectRoot, oid[..2], oid[2..4]);
+        Directory.CreateDirectory(directory);
+        await File.WriteAllBytesAsync(Path.Combine(directory, oid), contents);
+    }
+
+    [Test]
+    public async Task CommitAllAsync_allows_a_repository_cloned_into_an_ignored_folder()
+    {
+        await CommitFileAsync("project.bep", "{}\n", "baseline");
+        await File.WriteAllTextAsync(Path.Combine(Root, ".gitignore"), "/tools/\n");
+        await RunGitAsync("add", "--", ".gitignore");
+        await RunGitAsync("commit", "-m", "ignore tools");
+        string toolRepository = Path.Combine(Root, "tools", "lut-library");
+        Directory.CreateDirectory(toolRepository);
+        await CreateRunner().RunAsync(
+            new RepositoryInfo(toolRepository, toolRepository),
+            ["init"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await File.WriteAllTextAsync(Path.Combine(toolRepository, "grade.cube"), "LUT\n");
+        await File.WriteAllTextAsync(Path.Combine(Root, "project.bep"), "{\"edited\":true}\n");
+        using var service = CreateService();
+
+        CommitResult result = await service.CommitAllAsync(
+            "beutl: snapshot on save",
+            SnapshotKind.Save,
+            CancellationToken.None);
+
+        Assert.That(result, Is.TypeOf<CommitResult.Committed>());
+    }
+
+    [Test]
+    public async Task CommitAllAsync_allows_an_unreadable_folder_without_project_content()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("This regression requires Unix directory permissions.");
+            return;
+        }
+
+        await CommitFileAsync("project.bep", "{}\n", "baseline");
+        string cache = Path.Combine(Root, "render-cache");
+        Directory.CreateDirectory(cache);
+        await File.WriteAllTextAsync(Path.Combine(cache, "frame.bin"), "cache\n");
+        await File.WriteAllTextAsync(Path.Combine(Root, "project.bep"), "{\"edited\":true}\n");
+        using var service = CreateService();
+        File.SetUnixFileMode(cache, UnixFileMode.None);
+        try
+        {
+            try
+            {
+                _ = Directory.GetFiles(cache);
+                Assert.Ignore("This account reads directories regardless of their permissions.");
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+
+            // Like a render cache another account left behind, the folder holds nothing the project
+            // references, so Git only warns about it and snapshots everything else.
+            CommitResult result = await service.CommitAllAsync(
+                "beutl: snapshot on save",
+                SnapshotKind.Save,
+                CancellationToken.None);
+
+            Assert.That(result, Is.TypeOf<CommitResult.Committed>());
+        }
+        finally
+        {
+            File.SetUnixFileMode(
+                cache,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [Test]
+    public async Task CommitAllAsync_snapshots_a_reftable_repository()
+    {
+        GitCliRunner runner = CreateRunner();
+        (string repositoryRoot, RepositoryInfo reftableRepository)
+            = await CreateReftableRepositoryAsync(runner);
+        string projectFile = Path.Combine(repositoryRoot, "project.bep");
+        await File.WriteAllTextAsync(projectFile, "{\"edited\":true}\n");
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(),
+            reftableRepository,
+            watcher: null,
+            _ => CreateRunner());
+
+        CommitResult result = await service.CommitAllAsync(
+            "beutl: snapshot on save",
+            SnapshotKind.Save,
+            CancellationToken.None);
+
+        GitCommandResult committed = await runner.RunAsync(
+            reftableRepository,
+            ["show", "HEAD:project.bep"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        Assert.Multiple(() =>
+        {
+            Assert.That(result, Is.TypeOf<CommitResult.Committed>());
+            Assert.That(committed.Stdout, Is.EqualTo("{\"edited\":true}\n"));
+        });
+    }
+
+    private async Task<(string Root, RepositoryInfo Repository)> CreateReftableRepositoryAsync(
+        GitCliRunner runner)
+    {
+        string repositoryRoot = CreateTemporaryDirectory();
+        var reftableRepository = new RepositoryInfo(repositoryRoot, repositoryRoot);
+        try
+        {
+            await runner.RunAsync(
+                reftableRepository,
+                ["init", "-b", "main", "--ref-format=reftable"],
+                GitCommandOptions.Local,
+                CancellationToken.None);
+        }
+        catch (GitOperationException ex) when (
+            ex.Stderr.Contains("ref-format", StringComparison.Ordinal)
+            || ex.Stderr.Contains("ref storage format", StringComparison.Ordinal))
+        {
+            // Git before 2.45 rejects the option; a build without reftable rejects the format name.
+            Assert.Ignore("This Git does not support the reftable ref format.");
+        }
+
+        await runner.RunAsync(reftableRepository, ["config", "user.name", "Beutl Test"], GitCommandOptions.Local, CancellationToken.None);
+        await runner.RunAsync(reftableRepository, ["config", "user.email", "beutl-test@example.invalid"], GitCommandOptions.Local, CancellationToken.None);
+        await runner.RunAsync(reftableRepository, ["config", "commit.gpgsign", "false"], GitCommandOptions.Local, CancellationToken.None);
+        await File.WriteAllTextAsync(Path.Combine(repositoryRoot, "project.bep"), "{}\n");
+        await runner.RunAsync(reftableRepository, ["add", "--", "project.bep"], GitCommandOptions.Local, CancellationToken.None);
+        await runner.RunAsync(reftableRepository, ["commit", "-m", "baseline"], GitCommandOptions.Local, CancellationToken.None);
+        return (repositoryRoot, reftableRepository);
+    }
+
+    private GitCliVersionControlService CreateService(
+        RepositoryWatcher? watcher = null,
+        IGitCliRunner? runner = null,
+        GitInstallationLocator? locator = null,
+        Func<bool>? isWorktreeMutationAllowed = null)
+    {
+        return new GitCliVersionControlService(
+            locator ?? CreateInstalledLocator(),
+            Repository,
+            watcher,
+            _ => runner ?? CreateRunner(),
+            isWorktreeMutationAllowed: isWorktreeMutationAllowed);
+    }
+
+    private sealed class CredentialHelperRunner(IGitCliRunner inner) : DelegatingGitCliRunner(inner)
+    {
+        public List<string[]> Arguments { get; } = [];
+
+        public string? AvailableHelpers { get; init; }
+
+        public string? HelperDirectory { get; init; }
+
+        public bool SimulateStorage { get; init; }
+
+        public bool FailStorage { get; init; }
+
+        public string? FailingHelper { get; init; }
+
+        public bool FailLookupForFailingHelper { get; init; }
+
+        public List<string?> ApprovedHelpers { get; } = [];
+
+        public string? ApprovedCredentials { get; private set; }
+
+        public override Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            Arguments.Add(arguments.ToArray());
+            if (AvailableHelpers is not null && arguments.SequenceEqual(new[] { "help", "-a" }))
+            {
+                return Task.FromResult(new GitCommandResult(0, AvailableHelpers, ""));
+            }
+
+            if (AvailableHelpers is not null && arguments.SequenceEqual(new[] { "--exec-path" }))
+            {
+                return Task.FromResult(new GitCommandResult(0, HelperDirectory ?? Path.Combine(repository.RepoRoot, "no-helpers"), ""));
+            }
+
+            if (SimulateStorage && arguments.TakeLast(2).SequenceEqual(new[] { "credential", "approve" }))
+            {
+                ApprovedCredentials = options.StandardInput;
+                string? helper = GetSelectedHelper(arguments);
+                ApprovedHelpers.Add(helper);
+                if (FailStorage || (helper == FailingHelper && FailingHelper is not null && !FailLookupForFailingHelper))
+                {
+                    throw new GitOperationException(1, ApprovedCredentials!);
+                }
+
+                return Task.FromResult(new GitCommandResult(0, "", ""));
+            }
+
+            if (SimulateStorage && arguments.TakeLast(2).SequenceEqual(new[] { "credential", "fill" }))
+            {
+                if (FailLookupForFailingHelper && GetSelectedHelper(arguments) == FailingHelper)
+                {
+                    return Task.FromResult(new GitCommandResult(0, "", ""));
+                }
+
+                return Task.FromResult(new GitCommandResult(0, ApprovedCredentials ?? "", ""));
+            }
+
+            return base.RunAsync(repository, arguments, options, cancellationToken, stderrProgress);
+        }
+
+        private static string? GetSelectedHelper(IReadOnlyList<string> arguments)
+        {
+            const string prefix = "credential.helper=";
+            return arguments.LastOrDefault(argument => argument.StartsWith(prefix, StringComparison.Ordinal))?[prefix.Length..];
+        }
+    }
+
+    private GitCliRunner CreateRunnerWithGlobalConfig(string globalConfigPath)
+    {
+        return new GitCliRunner(
+            GitPath,
+            TimeSpan.FromSeconds(10),
+            new Dictionary<string, string?>(IsolatedGitEnvironment)
+            {
+                ["GIT_CONFIG_GLOBAL"] = globalConfigPath,
+            });
+    }
+
+    private async Task WriteHookAsync(string name, string body)
+    {
+        string hookRecord = (await RunGitAsync(
+                "rev-parse",
+                "--git-path",
+                $"hooks/{name}"))
+            .Stdout.TrimEnd('\r', '\n');
+        string hookPath = Path.GetFullPath(
+            Path.IsPathFullyQualified(hookRecord)
+                ? hookRecord
+                : Path.Combine(Root, hookRecord));
+        Directory.CreateDirectory(Path.GetDirectoryName(hookPath)!);
+        await File.WriteAllTextAsync(
+            hookPath,
+            "#!/bin/sh\n" + body,
+            new UTF8Encoding(false));
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(
+                hookPath,
+                UnixFileMode.UserRead
+                | UnixFileMode.UserWrite
+                | UnixFileMode.UserExecute
+                | UnixFileMode.GroupRead
+                | UnixFileMode.GroupExecute
+                | UnixFileMode.OtherRead
+                | UnixFileMode.OtherExecute);
+        }
+    }
+
+    private async Task<IReadOnlyList<string>> GetLocalConfigValuesAsync(string key)
+    {
+        try
+        {
+            GitCommandResult result = await RunGitAsync(
+                "config",
+                "--local",
+                "--null",
+                "--get-all",
+                key);
+            Assert.That(result.Stdout, Does.EndWith("\0"));
+            return result.Stdout[..^1].Split('\0');
+        }
+        catch (GitOperationException ex) when (ex.ExitCode == 1)
+        {
+            return [];
+        }
+    }
+
+    // Reading status resolves the branch's upstream and then verifies the origin ref before
+    // counting. Reporting no upstream and a missing ref is what a repository without one looks
+    // like, and it stops the walk before rev-list, which these stub runners would also have to
+    // answer.
+    private static GitCommandResult StubStatusResult(IReadOnlyList<string> arguments)
+    {
+        return arguments.FirstOrDefault() is "rev-parse" or "show-ref"
+            ? throw new GitOperationException(1, string.Empty)
+            : new GitCommandResult(0, "# branch.head main\0", string.Empty);
+    }
+
+    private sealed class UnreachableLfsEndpointRunner(
+        IGitCliRunner inner,
+        string lsFilesOutput,
+        bool lsFilesOutputTruncated = false,
+        bool jsonUnsupported = false) : DelegatingGitCliRunner(inner)
+    {
+        public override Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            string? subcommand = GetGitSubcommand(arguments);
+            if (subcommand == "lfs" && arguments.Contains("fetch"))
+            {
+                throw new GitOperationException(2, "Fatal error: Server error: endpoint unreachable");
+            }
+
+            if (subcommand == "lfs" && arguments.Contains("ls-files"))
+            {
+                if (jsonUnsupported && arguments.Contains("--json"))
+                {
+                    throw new GitOperationException(2, "Error: unknown flag: --json");
+                }
+
+                return Task.FromResult(new GitCommandResult(
+                    0,
+                    lsFilesOutput,
+                    "",
+                    StdoutTruncated: lsFilesOutputTruncated));
+            }
+
+            return base.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+        }
+    }
+
+    private sealed class ConcurrencyTrackingRunner : IGitCliRunner
+    {
+        private int _concurrency;
+
+        public int MaxConcurrency { get; private set; }
+
+        public async Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            int concurrency = Interlocked.Increment(ref _concurrency);
+            MaxConcurrency = Math.Max(MaxConcurrency, concurrency);
+            try
+            {
+                await Task.Delay(100, cancellationToken);
+                return StubStatusResult(arguments);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _concurrency);
+            }
+        }
+
+        public RepositoryLockInfo? GetRecoverableRepositoryLock(RepositoryInfo repository)
+            => null;
+    }
+
+    private sealed class BlockingStatusRunner : IGitCliRunner
+    {
+        private readonly TaskCompletionSource<bool> _started =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _completion =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task Started => _started.Task;
+
+        public void Complete()
+        {
+            _completion.TrySetResult(true);
+        }
+
+        public async Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            _started.TrySetResult(true);
+            await _completion.Task.WaitAsync(cancellationToken);
+            return StubStatusResult(arguments);
+        }
+
+        public RepositoryLockInfo? GetRecoverableRepositoryLock(RepositoryInfo repository)
+            => null;
+    }
+
+    private sealed class BlockingInitializationRunner(IGitCliRunner inner) : DelegatingGitCliRunner(inner)
+    {
+        private readonly TaskCompletionSource _initialCommitCompleted = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _repositoryInitialized = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _releaseInitialCommit = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _releaseRepositoryInitialization = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task InitialCommitCompleted => _initialCommitCompleted.Task;
+
+        public Task RepositoryInitialized => _repositoryInitialized.Task;
+
+        public void ContinueAfterInitialCommit()
+        {
+            _releaseInitialCommit.TrySetResult();
+        }
+
+        public void ContinueAfterRepositoryInitialization()
+        {
+            _releaseRepositoryInitialization.TrySetResult();
+        }
+
+        public override async Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            GitCommandResult result = await base.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+            if (arguments.SequenceEqual(["symbolic-ref", "HEAD", "refs/heads/main"]))
+            {
+                _repositoryInitialized.TrySetResult();
+                await _releaseRepositoryInitialization.Task.WaitAsync(cancellationToken);
+            }
+            else if (IsSnapshotCommit(arguments, SnapshotKind.Init))
+            {
+                _initialCommitCompleted.TrySetResult();
+                await _releaseInitialCommit.Task.WaitAsync(cancellationToken);
+            }
+
+            return result;
+        }
+    }
+
+    private sealed class BlockingFirstStatusRunner(IGitCliRunner inner) : DelegatingGitCliRunner(inner)
+    {
+        private readonly TaskCompletionSource _started = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _completion = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _blocked;
+
+        public Task Started => _started.Task;
+
+        public void Complete()
+        {
+            _completion.TrySetResult();
+        }
+
+        public override async Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            if (arguments.Count > 0
+                && arguments[0] == "status"
+                && Interlocked.Exchange(ref _blocked, 1) == 0)
+            {
+                _started.TrySetResult();
+                await _completion.Task.WaitAsync(cancellationToken);
+            }
+
+            return await base.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+        }
+    }
+
+    // Holds status reads, or with afterCommit only those after a commit, until they are canceled.
+    private sealed class HeldStatusRunner(IGitCliRunner inner, bool afterCommit = false) : DelegatingGitCliRunner(inner)
+    {
+        private readonly TaskCompletionSource _held = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _canceled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private volatile bool _committed;
+
+        public Task Held => _held.Task;
+
+        public Task Canceled => _canceled.Task;
+
+        public override async Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            string? subcommand = GetGitSubcommand(arguments);
+            if (subcommand == "status" && (!afterCommit || _committed))
+            {
+                _held.TrySetResult();
+                try
+                {
+                    await Task.Delay(Timeout.Infinite, cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    _canceled.TrySetResult();
+                    throw;
+                }
+            }
+
+            GitCommandResult result = await base.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+            if (subcommand == "commit")
+            {
+                _committed = true;
+            }
+
+            return result;
+        }
+    }
+
+    // Runs one subcommand through another runner and every other command through the inner one.
+    private sealed class SubcommandRoutingRunner(
+        IGitCliRunner inner,
+        string subcommand,
+        IGitCliRunner target) : DelegatingGitCliRunner(inner)
+    {
+        public override Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+            => GetGitSubcommand(arguments) == subcommand
+                ? target.RunAsync(repository, arguments, options, cancellationToken, stderrProgress)
+                : base.RunAsync(repository, arguments, options, cancellationToken, stderrProgress);
+    }
+
+    // A Git that starts each command a second late, under a local time limit far shorter than that.
+    private GitCliRunner CreateLateStartingRunner()
+    {
+        string script = Path.Combine(CreateTemporaryDirectory(), "late-git");
+        File.WriteAllText(script, "#!/bin/sh\nsleep 1\nexec git \"$@\"\n");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(
+                script,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        return new GitCliRunner(script, TimeSpan.FromMilliseconds(100), IsolatedGitEnvironment);
+    }
+
+    private sealed class ThrowingStatusRunner(Exception exception) : IGitCliRunner
+    {
+        public Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            return Task.FromException<GitCommandResult>(exception);
+        }
+
+        public RepositoryLockInfo? GetRecoverableRepositoryLock(RepositoryInfo repository)
+            => null;
+    }
+
+    private sealed class FailingPostMutationStatusRunner(IGitCliRunner inner) : DelegatingGitCliRunner(inner)
+    {
+        private int _failNextStatus;
+        private int _statusFailureCount;
+
+        public IOException StatusFailure { get; } = new("post-mutation status failed");
+
+        public int StatusFailureCount => Volatile.Read(ref _statusFailureCount);
+
+        public override async Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            if (arguments.FirstOrDefault() == "status"
+                && Interlocked.Exchange(ref _failNextStatus, 0) != 0)
+            {
+                Interlocked.Increment(ref _statusFailureCount);
+                throw StatusFailure;
+            }
+
+            GitCommandResult result = await base.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+            if (IsDurableMutation(arguments))
+            {
+                Volatile.Write(ref _failNextStatus, 1);
+            }
+
+            return result;
+        }
+
+        private static bool IsDurableMutation(IReadOnlyList<string> arguments)
+        {
+            string? command = GetGitSubcommand(arguments);
+            return IsCommitCommand(arguments)
+                   || command is "push" or "switch"
+                   || (command == "remote"
+                       && arguments.Count > 1
+                       && arguments[1] is "add" or "set-url");
+        }
+    }
+
+    private sealed class FailingPostCommitRevisionRunner(IGitCliRunner inner) : DelegatingGitCliRunner(inner)
+    {
+        private int _commitCompleted;
+        private int _revisionFailureCount;
+
+        public IOException RevisionFailure { get; } = new("post-commit revision lookup failed");
+
+        public int RevisionFailureCount => Volatile.Read(ref _revisionFailureCount);
+
+        public override async Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            if (Volatile.Read(ref _commitCompleted) != 0
+                && arguments.SequenceEqual(["rev-parse", "HEAD"]))
+            {
+                Interlocked.Increment(ref _revisionFailureCount);
+                Volatile.Write(ref _commitCompleted, 0);
+                throw RevisionFailure;
+            }
+
+            GitCommandResult result = await base.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+            if (IsCommitCommand(arguments))
+            {
+                Volatile.Write(ref _commitCompleted, 1);
+            }
+
+            return result;
+        }
+    }
+
+    private sealed class FailingPostRemoteAuxiliaryRunner(IGitCliRunner inner) : DelegatingGitCliRunner(inner)
+    {
+        private int _remoteMutated;
+        private int _auxiliaryFailureCount;
+
+        public IOException AuxiliaryFailure { get; } = new("post-remote auxiliary check failed");
+
+        public int AuxiliaryFailureCount => Volatile.Read(ref _auxiliaryFailureCount);
+
+        public override async Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            if (Volatile.Read(ref _remoteMutated) != 0
+                && arguments.SequenceEqual(["remote", "get-url", "origin"]))
+            {
+                Interlocked.Increment(ref _auxiliaryFailureCount);
+                throw AuxiliaryFailure;
+            }
+
+            GitCommandResult result = await base.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+            if ((arguments.Count > 1
+                 && arguments[0] == "remote"
+                 && arguments[1] is "add" or "set-url")
+                || (arguments.Count > 5
+                    && arguments[0] == "config"
+                    && arguments[1] == "--file"
+                    && arguments[4] == "remote.origin.url"))
+            {
+                Volatile.Write(ref _remoteMutated, 1);
+            }
+
+            return result;
+        }
+    }
+
+    private sealed class StaticStatusRunner : IGitCliRunner
+    {
+        public Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            return Task.FromResult(StubStatusResult(arguments));
+        }
+
+        public RepositoryLockInfo? GetRecoverableRepositoryLock(RepositoryInfo repository)
+            => null;
+    }
+
+    private sealed class RemoteLockFailureRunner(
+        IGitCliRunner inner,
+        RepositoryLockInfo lockInfo) : IGitCliRunner
+    {
+        public RepositoryLockInfo LockInfo { get; set; } = lockInfo;
+
+        public int PushCalls { get; private set; }
+
+        public int LockProbeCalls { get; private set; }
+
+        public Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            if (GetGitSubcommand(arguments) == "push")
+            {
+                PushCalls++;
+                return Task.FromException<GitCommandResult>(new GitOperationException(
+                    128,
+                    $"fatal: Unable to create '{LockInfo.LockPath}': File exists.\n"));
+            }
+
+            return inner.RunAsync(
+                    repository,
+                    arguments,
+                    options,
+                    cancellationToken,
+                    stderrProgress);
+        }
+
+        public RepositoryLockInfo? GetRecoverableRepositoryLock(RepositoryInfo repository)
+        {
+            LockProbeCalls++;
+            return LockInfo;
+        }
+    }
+
+    private sealed class FailingInitialCommitRunner(
+        IGitCliRunner inner,
+        RepositoryLockInfo? recoverableLock = null) : IGitCliRunner
+    {
+        private int _initialCommitAttempts;
+
+        public int InitialCommitAttempts => Volatile.Read(ref _initialCommitAttempts);
+
+        public Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            if (IsSnapshotCommit(arguments, SnapshotKind.Init))
+            {
+                Interlocked.Increment(ref _initialCommitAttempts);
+                return Task.FromException<GitCommandResult>(new GitOperationException(
+                    1,
+                    recoverableLock is null
+                        ? "initial commit failed"
+                        : $"fatal: Unable to create '{recoverableLock.LockPath}': index.lock exists."));
+            }
+
+            return inner.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+        }
+
+        public RepositoryLockInfo? GetRecoverableRepositoryLock(RepositoryInfo repository)
+            => recoverableLock ?? inner.GetRecoverableRepositoryLock(repository);
+    }
+
+    private static bool IsCommitCommand(IReadOnlyList<string> arguments)
+    {
+        return arguments.FirstOrDefault() == "commit"
+               || arguments.FirstOrDefault() == "commit-tree"
+               || arguments.Count >= 3
+               && arguments[0] == "-c"
+               && arguments[2] == "commit";
+    }
+
+    private static bool IsSnapshotCommit(
+        IReadOnlyList<string> arguments,
+        SnapshotKind kind)
+    {
+        return arguments.FirstOrDefault() == "commit"
+               && arguments.Contains($"Beutl-Snapshot: {kind.ToString().ToLowerInvariant()}");
+    }
+
+    private sealed class FailingLocalConfigWriteRunner(
+        IGitCliRunner inner,
+        string key,
+        Exception failure) : DelegatingGitCliRunner(inner)
+    {
+        private int _failurePending = 1;
+
+        public override Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            if (arguments.Count >= 4
+                && arguments[0] == "config"
+                && arguments.Contains("--local")
+                && arguments[^2] == key
+                && Interlocked.Exchange(ref _failurePending, 0) == 1)
+            {
+                return Task.FromException<GitCommandResult>(failure);
+            }
+
+            return base.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+        }
+    }
+
+    // Runs an action, standing in for another Git process, just before the first command that moves HEAD.
+    private sealed class BeforeHeadMoveRunner(IGitCliRunner inner, Func<Task> beforeHeadMove) : DelegatingGitCliRunner(inner)
+    {
+        private int _headMoves;
+
+        public int HeadMoves => Volatile.Read(ref _headMoves);
+
+        public override async Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            bool movesHead = arguments.Contains("switch")
+                             || (arguments.Count > 1
+                                 && arguments[0] == "symbolic-ref"
+                                 && arguments[1] == "-m");
+            if (movesHead && Interlocked.Increment(ref _headMoves) == 1)
+            {
+                await beforeHeadMove();
+            }
+
+            return await base.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+        }
+    }
+
+    private sealed class RecordingLfsRunner(IGitCliRunner inner) : DelegatingGitCliRunner(inner)
+    {
+        private int _lfsInstallCalls;
+
+        public int LfsInstallCalls => Volatile.Read(ref _lfsInstallCalls);
+
+        public override Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            if (arguments.SequenceEqual(["lfs", "install", "--local"]))
+            {
+                Interlocked.Increment(ref _lfsInstallCalls);
+                return Task.FromResult(new GitCommandResult(0, "", ""));
+            }
+
+            return base.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+        }
+    }
+
+    private sealed class CustomHookRejectingLfsInstallRunner(
+        IGitCliRunner inner,
+        string hookPath,
+        string expectedHookContents) : DelegatingGitCliRunner(inner)
+    {
+        private int _lfsInstallCalls;
+
+        public int LfsInstallCalls => Volatile.Read(ref _lfsInstallCalls);
+
+        public override Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            if (arguments.SequenceEqual(["lfs", "install", "--local"]))
+            {
+                Interlocked.Increment(ref _lfsInstallCalls);
+                string observedHook = File.Exists(hookPath)
+                    ? File.ReadAllText(hookPath)
+                    : "<missing>";
+                if (!string.Equals(observedHook, expectedHookContents, StringComparison.Ordinal))
+                {
+                    return Task.FromException<GitCommandResult>(
+                        new InvalidOperationException(
+                            "The custom pre-push hook changed before Git LFS installation."));
+                }
+
+                return Task.FromException<GitCommandResult>(
+                    new GitOperationException(
+                        2,
+                        $"Hook already exists: pre-push\n\n{observedHook}"));
+            }
+
+            return base.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+        }
+    }
+
+    private sealed class RecordingInitializationRunner(IGitCliRunner inner) : DelegatingGitCliRunner(inner)
+    {
+        public List<string> Commands { get; } = [];
+
+        public override Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            Commands.Add(string.Join(' ', arguments));
+            if (arguments.SequenceEqual(["lfs", "install", "--local"]))
+            {
+                return Task.FromResult(new GitCommandResult(0, "", ""));
+            }
+
+            return base.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+        }
+    }
+
+    private sealed class MismatchedDiscoveryRunner(
+        string discoveredRoot,
+        string discoveredPrefix = "") : IGitCliRunner
+    {
+        public List<string> Commands { get; } = [];
+
+        public Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            Commands.Add(string.Join(' ', arguments));
+            if (arguments.SequenceEqual(["rev-parse", "--show-toplevel"]))
+            {
+                return Task.FromResult(new GitCommandResult(0, $"{discoveredRoot}\n", ""));
+            }
+
+            if (arguments.SequenceEqual(["rev-parse", "--show-prefix"]))
+            {
+                return Task.FromResult(new GitCommandResult(0, $"{discoveredPrefix}\n", ""));
+            }
+
+            return Task.FromResult(new GitCommandResult(0, "", ""));
+        }
+
+        public RepositoryLockInfo? GetRecoverableRepositoryLock(RepositoryInfo repository)
+            => null;
+    }
+
+    private sealed class MergeAfterFirstStatusRunner(
+        IGitCliRunner inner,
+        Func<Task> merge) : DelegatingGitCliRunner(inner)
+    {
+        private int _interceptionCount;
+
+        public int InterceptionCount => Volatile.Read(ref _interceptionCount);
+
+        public override async Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            GitCommandResult result = await base.RunAsync(
+                    repository,
+                    arguments,
+                    options,
+                    cancellationToken,
+                    stderrProgress)
+                .ConfigureAwait(false);
+            if (GetGitSubcommand(arguments) == "status"
+                && Interlocked.CompareExchange(ref _interceptionCount, 1, 0) == 0)
+            {
+                await merge().ConfigureAwait(false);
+            }
+
+            return result;
+        }
+    }
+
+    private sealed record LogEntry(LogLevel Level, Exception? Exception, string Message);
+
+    private sealed class RecordingLogger : ILogger
+    {
+        private readonly TaskCompletionSource<LogEntry> _entry =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<LogEntry> Entry => _entry.Task;
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull
+        {
+            return null;
+        }
+
+        public bool IsEnabled(LogLevel logLevel)
+        {
+            return true;
+        }
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            _entry.TrySetResult(
+                new LogEntry(logLevel, exception, formatter(state, exception)));
+        }
+    }
+
+    private sealed class RuntimeProbe : IGitInstallationProbe
+    {
+        public int VersionProbeCount { get; private set; }
+
+        public Task<IReadOnlyList<string>> FindOnPathAsync(
+            string executableName,
+            CancellationToken cancellationToken)
+        {
+            return Task.FromResult<IReadOnlyList<string>>([]);
+        }
+
+        public Task<bool> HasMacCommandLineToolsAsync(CancellationToken cancellationToken)
+        {
+            return Task.FromResult(false);
+        }
+
+        public Task<GitProbeResult> RunAsync(
+            string executablePath,
+            IReadOnlyList<string> arguments,
+            CancellationToken cancellationToken)
+        {
+            if (arguments.SequenceEqual(["--version"]))
+            {
+                VersionProbeCount++;
+                return Task.FromResult(new GitProbeResult(0, "git version 2.50.0", ""));
+            }
+
+            return Task.FromResult(new GitProbeResult(1, "", ""));
+        }
+
+        public bool FileExists(string path) => false;
+
+        public string? GetEnvironmentVariable(string name) => null;
+    }
+}

@@ -644,3 +644,649 @@ public sealed class NestedRepositoryTests : RealGitTestRepository
             transaction => transaction.CreateBranchAsync("whole-repository", branchStart, CancellationToken.None),
             CancellationToken.None);
         GitCommandResult branchFiles = await RunGitAsync(
+            "ls-tree",
+            "-r",
+            "--name-only",
+            "whole-repository");
+
+        string remoteRoot = CreateTemporaryDirectory();
+        var remoteRepository = new RepositoryInfo(remoteRoot, remoteRoot);
+        GitCliRunner runner = CreateRunner();
+        await runner.RunAsync(
+            remoteRepository,
+            ["init", "--bare"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await service.SetRemoteAsync(remoteRoot, CancellationToken.None);
+        RemoteOpResult push = await service.PushAsync(
+            progress: null,
+            CancellationToken.None);
+        GitCommandResult remoteFiles = await runner.RunAsync(
+            remoteRepository,
+            ["ls-tree", "-r", "--name-only", "whole-repository"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+
+        string peerRoot = CreateTemporaryDirectory();
+        await RunGitAsync(
+            "clone",
+            "--branch",
+            "whole-repository",
+            remoteRoot,
+            peerRoot);
+        var peerRepository = new RepositoryInfo(peerRoot, peerRoot);
+        await runner.RunAsync(
+            peerRepository,
+            ["config", "user.name", "Beutl Test Peer"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await runner.RunAsync(
+            peerRepository,
+            ["config", "user.email", "peer@example.invalid"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await File.WriteAllTextAsync(
+            Path.Combine(peerRoot, "foreign-from-peer.txt"),
+            "whole repository pull\n");
+        await runner.RunAsync(
+            peerRepository,
+            ["add", "--", "foreign-from-peer.txt"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await runner.RunAsync(
+            peerRepository,
+            ["commit", "-m", "foreign peer update"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await runner.RunAsync(
+            peerRepository,
+            ["push"],
+            GitCommandOptions.Network,
+            CancellationToken.None);
+
+        RemoteOpResult pull = await service.ExecuteExclusiveAsync(
+            async transaction =>
+            {
+                CheckedOutBranchTip tip = await transaction.GetCheckedOutBranchTipAsync(
+                    CancellationToken.None);
+                PullPreflightResult preflight = await transaction.PreflightPullAsync(
+                    tip,
+                    CancellationToken.None);
+                return await transaction.PullFastForwardAsync(
+                    preflight.UpstreamCommit!,
+                    CancellationToken.None);
+            },
+            CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(branchFiles.Stdout, Does.Contain("foreign.txt"));
+            Assert.That(push, Is.TypeOf<RemoteOpResult.Success>());
+            Assert.That(remoteFiles.Stdout, Does.Contain("foreign.txt"));
+            Assert.That(pull, Is.TypeOf<RemoteOpResult.Success>());
+            Assert.That(
+                File.ReadAllText(Path.Combine(Root, "foreign-from-peer.txt")),
+                Is.EqualTo("whole repository pull\n"));
+        });
+    }
+
+    [Test]
+    public async Task Initialize_leaves_tracked_reserved_project_state_alone_without_consent()
+    {
+        string projectRoot = CreateProjectDirectory();
+        await File.WriteAllTextAsync(Path.Combine(projectRoot, "project.bep"), "{}\n");
+        await CommitFileAsync(
+            Path.Combine("nested", "project", ".beutl", "view-state.json"),
+            "{}\n",
+            "track reserved project state");
+        using GitCliVersionControlService service = CreateUnassociatedService();
+
+        await service.InitializeAsync(
+            new InitOptions(new RepositoryInfo(Root, projectRoot), UseLfsWhenAvailable: false),
+            CancellationToken.None);
+
+        GitCommandResult tracked = await RunGitAsync("ls-files", "--", "nested/project");
+
+        Assert.That(tracked.Stdout, Does.Contain(".beutl/view-state.json"));
+    }
+
+    [Test]
+    public async Task Initialize_reports_the_reserved_project_state_the_repository_already_tracks()
+    {
+        string projectRoot = CreateProjectDirectory();
+        await CommitFileAsync(
+            Path.Combine("nested", "project", ".beutl", "view-state.json"),
+            "{}\n",
+            "track reserved project state");
+        await CommitFileAsync(
+            Path.Combine("nested", "project", "keep.bep"),
+            "{}\n",
+            "track a project file");
+        using GitCliVersionControlService service = CreateUnassociatedService();
+
+        await service.InitializeAsync(
+            new InitOptions(new RepositoryInfo(Root, projectRoot), UseLfsWhenAvailable: false),
+            CancellationToken.None);
+
+        IReadOnlyList<string> reserved = await service.GetTrackedReservedPathsAsync(
+            CancellationToken.None);
+
+        Assert.That(reserved, Is.EqualTo(new[] { "nested/project/.beutl/view-state.json" }));
+    }
+
+    [Test]
+    public async Task Initialize_stops_tracking_reserved_project_state_the_repository_already_tracked()
+    {
+        string projectRoot = CreateProjectDirectory();
+        await File.WriteAllTextAsync(Path.Combine(projectRoot, "project.bep"), "{}\n");
+        await CommitFileAsync(
+            Path.Combine("nested", "project", ".beutl", "view-state.json"),
+            "{}\n",
+            "track reserved project state");
+        await CommitFileAsync(
+            Path.Combine("nested", "project", "leftover.tmp"),
+            "leftover\n",
+            "track a temporary file");
+        using GitCliVersionControlService service = CreateUnassociatedService();
+
+        await service.InitializeAsync(
+            new InitOptions(new RepositoryInfo(Root, projectRoot), UseLfsWhenAvailable: false),
+            CancellationToken.None);
+        await service.UntrackReservedPathsAsync(
+            await service.GetTrackedReservedPathsAsync(CancellationToken.None),
+            CancellationToken.None);
+
+        GitCommandResult tracked = await RunGitAsync("ls-files", "--", "nested/project");
+        GitCommandResult status = await RunGitAsync("status", "--porcelain");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(tracked.Stdout, Does.Not.Contain(".beutl/"));
+            Assert.That(tracked.Stdout, Does.Not.Contain("leftover.tmp"));
+            // The pull precondition inspects the whole repository, so the untracking has to be
+            // committed rather than left staged - otherwise every pull reports RepositoryDirty.
+            Assert.That(status.Stdout.Trim(), Is.Empty);
+        });
+    }
+
+    [Test]
+    public async Task Untracking_reserved_project_state_commits_the_removal_and_keeps_edited_files_on_disk()
+    {
+        string projectRoot = CreateProjectDirectory();
+        var repository = new RepositoryInfo(Root, projectRoot);
+        await File.WriteAllTextAsync(Path.Combine(projectRoot, "project.bep"), "{}\n");
+        string statePath = Path.Combine("nested", "project", ".beutl", "view-state.json");
+        await CommitFileAsync(statePath, "{}\n", "track reserved project state");
+        IReadOnlyList<string> reserved;
+        using (GitCliVersionControlService setupService = CreateUnassociatedService())
+        {
+            await setupService.InitializeAsync(
+                new InitOptions(repository, UseLfsWhenAvailable: false),
+                CancellationToken.None);
+            reserved = await setupService.GetTrackedReservedPathsAsync(CancellationToken.None);
+        }
+
+        string parent = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        // Beutl keeps writing its state, so the tracked copy is normally out of date on disk.
+        await File.WriteAllTextAsync(Path.Combine(Root, statePath), "{\"zoom\":2}\n");
+        var runner = new RecordingGitCliRunner(CreateRunner());
+        using (var service = new GitCliVersionControlService(
+                   CreateInstalledLocator(),
+                   repository,
+                   watcher: null,
+                   _ => runner))
+        {
+            await service.UntrackReservedPathsAsync(reserved, CancellationToken.None);
+        }
+
+        GitCommandResult tracked = await RunGitAsync("ls-files", "--", "nested/project");
+        GitCommandResult status = await RunGitAsync("status", "--porcelain");
+        GitCommandResult message = await RunGitAsync("show", "-s", "--format=%s%n%b", "HEAD");
+        GitCommandResult removed = await RunGitAsync("diff", "--name-status", parent, "HEAD");
+        Assert.Multiple(() =>
+        {
+            Assert.That(tracked.Stdout, Does.Not.Contain(".beutl/"));
+            Assert.That(status.Stdout.Trim(), Is.Empty);
+            Assert.That(
+                removed.Stdout.Trim(),
+                Is.EqualTo("D\tnested/project/.beutl/view-state.json"));
+            Assert.That(
+                message.Stdout,
+                Does.StartWith("beutl: stop tracking reserved project state\n"));
+            Assert.That(message.Stdout, Does.Contain("Beutl-Snapshot: init"));
+            Assert.That(
+                File.ReadAllText(Path.Combine(Root, statePath)),
+                Is.EqualTo("{\"zoom\":2}\n"));
+            Assert.That(
+                runner.Commands.Select(static command => command.Arguments.FirstOrDefault()),
+                Does.Not.Contain("worktree"));
+        });
+    }
+
+    [Test]
+    public async Task Untracking_reserved_project_state_leaves_the_index_alone_when_it_is_cancelled()
+    {
+        string projectRoot = CreateProjectDirectory();
+        var repository = new RepositoryInfo(Root, projectRoot);
+        await File.WriteAllTextAsync(Path.Combine(projectRoot, "project.bep"), "{}\n");
+        await CommitFileAsync(
+            Path.Combine("nested", "project", ".beutl", "view-state.json"),
+            "{}\n",
+            "track reserved project state");
+
+        IReadOnlyList<string> reserved;
+        using (GitCliVersionControlService setupService = CreateUnassociatedService())
+        {
+            await setupService.InitializeAsync(
+                new InitOptions(repository, UseLfsWhenAvailable: false),
+                CancellationToken.None);
+            reserved = await setupService.GetTrackedReservedPathsAsync(
+                CancellationToken.None);
+        }
+
+        using var cancellation = new CancellationTokenSource();
+        // Cancel exactly between the index change and the commit that would make it durable.
+        var runner = new CancelAfterCommandRunner(
+            CreateRunner(),
+            arguments => arguments.Count > 1
+                         && arguments[0] == "update-index"
+                         && arguments[1] == "--force-remove",
+            cancellation);
+        using GitCliVersionControlService service = new(
+            CreateInstalledLocator(),
+            repository,
+            watcher: null,
+            _ => runner);
+
+        await Assert.CatchAsync<OperationCanceledException>(
+            () => service.UntrackReservedPathsAsync(reserved, cancellation.Token));
+
+        GitCommandResult staged = await RunGitAsync("diff", "--cached", "--name-only");
+        GitCommandResult tracked = await RunGitAsync("ls-files", "--", "nested/project");
+        GitCommandResult head = await RunGitAsync("symbolic-ref", "--quiet", "HEAD");
+
+        Assert.Multiple(() =>
+        {
+            // A cancelled untrack must not leave the removal staged: the next user commit would
+            // otherwise stop tracking the reserved state without anyone asking for it.
+            Assert.That(staged.Stdout.Trim(), Is.Empty);
+            Assert.That(tracked.Stdout, Does.Contain(".beutl/view-state.json"));
+            Assert.That(head.Stdout.Trim(), Is.EqualTo("refs/heads/main"));
+            Assert.That(runner.TemporaryIndexPath, Is.Not.Null);
+            Assert.That(File.Exists(runner.TemporaryIndexPath!), Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Untracking_reserved_project_state_does_not_capture_an_unrelated_root_stage()
+    {
+        string projectRoot = CreateProjectDirectory();
+        await File.WriteAllTextAsync(Path.Combine(projectRoot, "project.bep"), "{}\n");
+        await CommitFileAsync(
+            Path.Combine("nested", "project", ".beutl", "view-state.json"),
+            "{}\n",
+            "track reserved project state");
+        using GitCliVersionControlService service = CreateUnassociatedService();
+        await service.InitializeAsync(
+            new InitOptions(new RepositoryInfo(Root, projectRoot), UseLfsWhenAvailable: false),
+            CancellationToken.None);
+        IReadOnlyList<string> reserved = await service.GetTrackedReservedPathsAsync(
+            CancellationToken.None);
+
+        string unrelatedPath = Path.Combine(Root, "root-unrelated.txt");
+        await File.WriteAllTextAsync(unrelatedPath, "keep staged\n");
+        var runner = new StageBeforeCleanupPublicationRunner(
+            CreateRunner(),
+            Repository,
+            unrelatedPath);
+        using GitCliVersionControlService interleavedService = new(
+            CreateInstalledLocator(),
+            Repository,
+            watcher: null,
+            _ => runner);
+
+        await interleavedService.UntrackReservedPathsAsync(reserved, CancellationToken.None);
+
+        GitCommandResult commitFiles = await RunGitAsync(
+            "show",
+            "--format=",
+            "--name-only",
+            "HEAD");
+        GitCommandResult staged = await RunGitAsync("diff", "--cached", "--name-only");
+        GitCommandResult tracked = await RunGitAsync("ls-files", "--", "nested/project");
+        GitCommandResult status = await RunGitAsync("status", "--porcelain");
+        GitCommandResult metadata = await RunGitAsync(
+            "show",
+            "-s",
+            "--format=%an%n%ae%n%s%n%b",
+            "HEAD");
+        GitCommandResult head = await RunGitAsync("symbolic-ref", "--quiet", "HEAD");
+        Assert.Multiple(() =>
+        {
+            Assert.That(runner.InterceptionCount, Is.EqualTo(1));
+            Assert.That(commitFiles.Stdout, Does.Not.Contain("root-unrelated.txt"));
+            Assert.That(staged.Stdout.Trim(), Is.EqualTo("root-unrelated.txt"));
+            Assert.That(tracked.Stdout, Does.Not.Contain(".beutl/"));
+            Assert.That(status.Stdout, Does.Contain("A  root-unrelated.txt"));
+            Assert.That(metadata.Stdout, Does.Contain("Beutl Test\nbeutl-test@example.invalid\n"));
+            Assert.That(metadata.Stdout, Does.Contain("beutl: stop tracking reserved project state\n"));
+            Assert.That(metadata.Stdout, Does.Contain("Beutl-Snapshot: init\n"));
+            Assert.That(head.Stdout.Trim(), Is.EqualTo("refs/heads/main"));
+            Assert.That(runner.TemporaryIndexPath, Is.Not.Null);
+            Assert.That(File.Exists(runner.TemporaryIndexPath!), Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Untracking_reserved_project_state_rethrows_a_stale_head_lock()
+    {
+        string projectRoot = CreateProjectDirectory();
+        await File.WriteAllTextAsync(Path.Combine(projectRoot, "project.bep"), "{}\n");
+        await CommitFileAsync(
+            Path.Combine("nested", "project", ".beutl", "view-state.json"),
+            "{}\n",
+            "track reserved project state");
+        string headRecord = (await RunGitAsync("rev-parse", "--git-path", "HEAD"))
+            .Stdout.TrimEnd('\r', '\n');
+        string headPath = Path.GetFullPath(
+            Path.IsPathFullyQualified(headRecord)
+                ? headRecord
+                : Path.Combine(Root, headRecord));
+        string lockPath = headPath + ".lock";
+        await File.WriteAllTextAsync(lockPath, "stale");
+        File.SetLastWriteTimeUtc(
+            lockPath,
+            DateTime.UtcNow - GitCliRunner.StaleLockAge - TimeSpan.FromMinutes(1));
+        using GitCliVersionControlService service = new(
+            CreateInstalledLocator(),
+            Repository,
+            watcher: null,
+            _ => CreateRunner());
+        IReadOnlyList<string> reserved = await service.GetTrackedReservedPathsAsync(
+            CancellationToken.None);
+        var notification = new TaskCompletionSource<RepositoryLockInfo>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        service.RecoverableLockAvailable += (_, info) => notification.TrySetResult(info);
+
+        GitOperationException? exception = await Assert.ThrowsAsync<GitOperationException>(
+            () => service.UntrackReservedPathsAsync(reserved, CancellationToken.None));
+        RepositoryLockInfo lockInfo = await notification.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Multiple(() =>
+        {
+            Assert.That(exception!.IsRepositoryLockFailure, Is.True);
+            Assert.That(
+                FilePathComparison.AreSameCanonicalPath(lockInfo.LockPath, lockPath),
+                Is.True);
+            Assert.That(service.RecoverableLock, Is.EqualTo(lockInfo));
+            Assert.That(File.Exists(lockPath), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Untracking_reserved_project_state_refuses_a_moved_branch_without_losing_staged_state()
+    {
+        string projectRoot = CreateProjectDirectory();
+        await File.WriteAllTextAsync(Path.Combine(projectRoot, "project.bep"), "{}\n");
+        await CommitFileAsync(
+            Path.Combine("nested", "project", ".beutl", "view-state.json"),
+            "{}\n",
+            "track reserved project state");
+        string unrelatedPath = Path.Combine(Root, "root-unrelated.txt");
+        await File.WriteAllTextAsync(unrelatedPath, "keep staged\n");
+        await RunGitAsync("add", "--", "root-unrelated.txt");
+        IReadOnlyList<string> reserved;
+        using (GitCliVersionControlService service = CreateUnassociatedService())
+        {
+            await service.InitializeAsync(
+                new InitOptions(new RepositoryInfo(Root, projectRoot), UseLfsWhenAvailable: false),
+                CancellationToken.None);
+            reserved = await service.GetTrackedReservedPathsAsync(CancellationToken.None);
+        }
+        string indexBefore = (await RunGitAsync("write-tree")).Stdout.Trim();
+
+        var runner = new MoveBranchBeforePublicationRunner(CreateRunner());
+        using GitCliVersionControlService interleavedService = new(
+            CreateInstalledLocator(),
+            Repository,
+            watcher: null,
+            _ => runner);
+        await interleavedService.UntrackReservedPathsAsync(reserved, CancellationToken.None);
+
+        string indexAfter = (await RunGitAsync("write-tree")).Stdout.Trim();
+        GitCommandResult tracked = await RunGitAsync("ls-files", "--", "nested/project");
+        string branchAfter = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        GitCommandResult head = await RunGitAsync("symbolic-ref", "--quiet", "HEAD");
+        Assert.Multiple(() =>
+        {
+            Assert.That(runner.InterceptionCount, Is.EqualTo(1));
+            Assert.That(indexAfter, Is.EqualTo(indexBefore));
+            Assert.That(tracked.Stdout, Does.Contain(".beutl/"));
+            Assert.That(branchAfter, Is.EqualTo(runner.ExternalTip));
+            Assert.That(head.Stdout.Trim(), Is.EqualTo("refs/heads/main"));
+            Assert.That(runner.TemporaryIndexPath, Is.Not.Null);
+            Assert.That(File.Exists(runner.TemporaryIndexPath!), Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Untracking_staged_only_reserved_project_state_leaves_branch_and_index_untouched()
+    {
+        await CommitFileAsync("baseline.txt", "baseline\n", "baseline");
+        string projectRoot = CreateProjectDirectory();
+        string reservedPath = Path.Combine(projectRoot, ".beutl", "view-state.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(reservedPath)!);
+        await File.WriteAllTextAsync(reservedPath, "{}\n");
+        string repositoryRelativeReservedPath = Path.GetRelativePath(Root, reservedPath)
+            .Replace(Path.DirectorySeparatorChar, '/');
+        await RunGitAsync("add", "-f", "--", repositoryRelativeReservedPath);
+        string branchBefore = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        string indexRecord = (await RunGitAsync("rev-parse", "--git-path", "index"))
+            .Stdout.TrimEnd('\r', '\n');
+        string indexPath = Path.GetFullPath(
+            Path.IsPathFullyQualified(indexRecord)
+                ? indexRecord
+                : Path.Combine(Root, indexRecord));
+        byte[] indexBefore = await File.ReadAllBytesAsync(indexPath);
+        IReadOnlyList<string> reserved;
+        using (var service = new GitCliVersionControlService(
+                   CreateInstalledLocator(),
+                   Repository,
+                   watcher: null,
+                   _ => CreateRunner()))
+        {
+            reserved = await service.GetTrackedReservedPathsAsync(CancellationToken.None);
+            await service.UntrackReservedPathsAsync(reserved, CancellationToken.None);
+        }
+
+        string branchAfter = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        byte[] indexAfter = await File.ReadAllBytesAsync(indexPath);
+        GitCommandResult staged = await RunGitAsync("diff", "--cached", "--name-only");
+        Assert.Multiple(() =>
+        {
+            Assert.That(reserved, Is.EqualTo(new[] { repositoryRelativeReservedPath }));
+            Assert.That(branchAfter, Is.EqualTo(branchBefore));
+            Assert.That(indexAfter, Is.EqualTo(indexBefore));
+            Assert.That(staged.Stdout, Does.Contain(repositoryRelativeReservedPath));
+        });
+    }
+
+    [Test]
+    public async Task Reserved_paths_ignore_a_Beutl_state_folder_above_the_project()
+    {
+        string projectRoot = Path.Combine(Root, "home", ".beutl", "projects", "trailer");
+        Directory.CreateDirectory(projectRoot);
+        await File.WriteAllTextAsync(Path.Combine(projectRoot, "project.bep"), "{}\n");
+        await RunGitAsync("add", "-A");
+        await RunGitAsync("commit", "-m", "project kept beneath a .beutl folder");
+        using var service = new GitCliVersionControlService(
+            CreateInstalledLocator(),
+            new RepositoryInfo(Root, projectRoot),
+            watcher: null,
+            _ => CreateRunner());
+
+        IReadOnlyList<string> reserved = await service.GetTrackedReservedPathsAsync(
+            CancellationToken.None);
+
+        // Only Beutl's own state inside the project is reserved. Counting the folder above it would
+        // offer to stop tracking the whole project.
+        Assert.That(reserved, Is.Empty);
+    }
+
+    private string CreateProjectDirectory()
+    {
+        string projectRoot = Path.Combine(Root, "nested", "project");
+        Directory.CreateDirectory(projectRoot);
+        return projectRoot;
+    }
+
+    private GitCliVersionControlService CreateUnassociatedService()
+    {
+        return new GitCliVersionControlService(
+            CreateInstalledLocator(),
+            repository: null,
+            watcher: null,
+            _ => CreateRunner());
+    }
+
+    private async Task<string> GetRepositoryTopLevelAsync()
+    {
+        GitCommandResult topLevel = await RunGitAsync("rev-parse", "--show-toplevel");
+        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(topLevel.Stdout.Trim()));
+    }
+
+    // Cancels the shared token once a matching command has run, so a cancellation can be placed
+    // between two git invocations of the same operation.
+    private sealed class CancelAfterCommandRunner(
+        IGitCliRunner inner,
+        Func<IReadOnlyList<string>, bool> match,
+        CancellationTokenSource cancellation) : DelegatingGitCliRunner(inner)
+    {
+        public override async Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            RecordTemporaryPaths(arguments, options);
+            GitCommandResult result = await base.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+            if (match(arguments))
+            {
+                await cancellation.CancelAsync();
+            }
+
+            return result;
+        }
+    }
+
+    private sealed class StageBeforeCleanupPublicationRunner(
+        IGitCliRunner inner,
+        RepositoryInfo originalRepository,
+        string unrelatedPath) : DelegatingGitCliRunner(inner)
+    {
+        private int _interceptionPending = 1;
+
+        public int InterceptionCount { get; private set; }
+
+        public override async Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            RecordTemporaryPaths(arguments, options);
+            if (arguments.FirstOrDefault() == "update-ref"
+                && arguments.Contains("beutl: stop tracking reserved project state")
+                && Interlocked.Exchange(ref _interceptionPending, 0) == 1)
+            {
+                await base.RunAsync(
+                        originalRepository,
+                        ["add", "--", Path.GetRelativePath(originalRepository.RepoRoot, unrelatedPath)],
+                        GitCommandOptions.Local,
+                        CancellationToken.None)
+                    .ConfigureAwait(false);
+                InterceptionCount++;
+            }
+
+            return await base.RunAsync(
+                    repository,
+                    arguments,
+                    options,
+                    cancellationToken,
+                    stderrProgress)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private sealed class MoveBranchBeforePublicationRunner(IGitCliRunner inner) : DelegatingGitCliRunner(inner)
+    {
+        private int _interceptionPending = 1;
+
+        public int InterceptionCount { get; private set; }
+
+        public string? ExternalTip { get; private set; }
+
+        public override async Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            RecordTemporaryPaths(arguments, options);
+            if (arguments.FirstOrDefault() == "update-ref"
+                && arguments.Contains("beutl: stop tracking reserved project state")
+                && Interlocked.Exchange(ref _interceptionPending, 0) == 1)
+            {
+                string branchRef = arguments[3];
+                string currentCommit = arguments[^1];
+                GitCommandResult tree = await base.RunAsync(
+                        repository,
+                        ["rev-parse", currentCommit + "^{tree}"],
+                        GitCommandOptions.Local,
+                        CancellationToken.None)
+                    .ConfigureAwait(false);
+                GitCommandResult externalCommit = await base.RunAsync(
+                        repository,
+                        [
+                            "commit-tree",
+                            tree.Stdout.Trim(),
+                            "-p",
+                            currentCommit,
+                            "-m",
+                            "external branch movement",
+                        ],
+                        GitCommandOptions.Local,
+                        CancellationToken.None)
+                    .ConfigureAwait(false);
+                await base.RunAsync(
+                        repository,
+                        [
+                            "update-ref",
+                            branchRef,
+                            externalCommit.Stdout.Trim(),
+                            currentCommit,
+                        ],
+                        GitCommandOptions.Local,
+                        CancellationToken.None)
+                    .ConfigureAwait(false);
+                ExternalTip = externalCommit.Stdout.Trim();
+                InterceptionCount++;
+            }
+
+            return await base.RunAsync(
+                    repository,
+                    arguments,
+                    options,
+                    cancellationToken,
+                    stderrProgress)
+                .ConfigureAwait(false);
+        }
+    }
+}

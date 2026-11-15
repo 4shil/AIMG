@@ -365,3 +365,371 @@ public sealed class CombineHistoryTests : RealGitTestRepository
     public async Task A_branch_inside_the_combined_range_keeps_its_own_files()
     {
         string[] commits = await CommitSeriesAsync(4);
+        await GitAsync("branch", "old", commits[1]);
+        using GitCliVersionControlService service = CreateService();
+
+        Assert.That(await CombineAndPublishAsync(service, commits[2]), Is.TypeOf<RemoteOpResult.Success>());
+
+        string trailer = $"--format=%(trailers:key={GitCliVersionControlService.CombinedHistoryTrailerKey},valueonly)";
+        await Assert.MultipleAsync(async () =>
+        {
+            Assert.That(await GitAsync("rev-list", "--count", "old"), Is.EqualTo("1"));
+            Assert.That(await RevParseAsync("old^{tree}"), Is.EqualTo(await RevParseAsync(commits[1] + "^{tree}")));
+            Assert.That(await GitAsync("log", "-1", trailer, "old"), Is.EqualTo(commits[1]));
+            Assert.That(await GitAsync("log", "-1", trailer, "main~1"), Is.EqualTo(commits[2]));
+            Assert.That(await RevParseAsync("main^{tree}"), Is.EqualTo(await RevParseAsync(commits[3] + "^{tree}")));
+            Assert.That(await GitAsync("rev-list", "--all"), Does.Not.Contain(commits[0]));
+        });
+    }
+
+    [Test]
+    public async Task A_rewrite_whose_refs_moved_before_the_failure_stays_pending()
+    {
+        string[] commits = await CommitSeriesAsync(3);
+        using GitCliVersionControlService service = CreateService(new FailingAfterUpdateRefRunner(Runner));
+
+        await Assert.ThrowsAsync<GitOperationException>(() => CombineAsync(service, commits[1]));
+        CombineHistoryPreview next = await PreviewAsync(service, commits[1]);
+
+        await Assert.MultipleAsync(async () =>
+        {
+            Assert.That(await GitAsync("rev-list", "--count", "main"), Is.EqualTo("2"));
+            Assert.That(File.Exists(Path.Combine(Root, ".git", "beutl", "combine-history.json")), Is.True);
+            Assert.That(next.ResumesPendingPush, Is.True);
+        });
+    }
+
+    [Test]
+    public async Task A_remote_branch_reset_behind_the_recorded_tip_is_reported_not_overwritten()
+    {
+        string[] commits = await CommitSeriesAsync(4);
+        string remote = await CreateBareRemoteAsync();
+        await GitAsync("remote", "add", "origin", remote);
+        await GitAsync("push", "-u", "origin", "main");
+        using GitCliVersionControlService service = CreateService();
+        await PreviewAsync(service, commits[2]);
+        await CombineAsync(service, commits[2]);
+        // Someone rewinds origin's main to an older snapshot.
+        await GitAsync("push", "--force", "origin", $"{commits[0]}:refs/heads/main");
+
+        RemoteOpResult result = await PublishAsync(service);
+
+        var bare = new RepositoryInfo(remote, remote);
+        string remoteMain = (await Runner.RunAsync(bare, ["rev-parse", "main"], GitCommandOptions.Local, CancellationToken.None)).Stdout.Trim();
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                result,
+                Is.EqualTo(new RemoteOpResult.Failed(string.Format(Strings.VersionControl_CombineHistoryRemoteChangedFormat, "refs/heads/main"))));
+            Assert.That(remoteMain, Is.EqualTo(commits[0]));
+            Assert.That(File.Exists(Path.Combine(Root, ".git", "beutl", "combine-history.json")), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task A_tag_of_a_tag_is_left_alone()
+    {
+        string[] commits = await CommitSeriesAsync(4);
+        await GitAsync("tag", "-a", "inner", "-m", "Inner", commits[3]);
+        await GitAsync("tag", "-a", "outer", "-m", "Outer", "inner");
+        await GitAsync("tag", "-d", "inner");
+        string outer = await RevParseAsync("refs/tags/outer");
+        using GitCliVersionControlService service = CreateService();
+
+        Assert.That(await CombineAndPublishAsync(service, commits[1]), Is.TypeOf<RemoteOpResult.Success>());
+
+        Assert.That(await RevParseAsync("refs/tags/outer"), Is.EqualTo(outer));
+    }
+
+    [Test]
+    public async Task A_shared_LFS_store_is_not_pruned()
+    {
+        string[] commits = await CommitSeriesAsync(3);
+        await MarkLfsInstalledAsync();
+        await GitAsync("config", "lfs.storage", CreateTemporaryDirectory());
+        var runner = new CommandRecordingRunner(Runner);
+        using GitCliVersionControlService service = CreateService(runner);
+
+        Assert.That(await CombineAndPublishAsync(service, commits[1]), Is.TypeOf<RemoteOpResult.Success>());
+        Assert.That(runner.Commands, Does.Not.Contain("lfs prune"));
+
+        // The repository's own store is pruned as before.
+        await GitAsync("config", "--unset", "lfs.storage");
+        string[] more = await CommitSeriesAsync(2);
+        Assert.That(await CombineAndPublishAsync(service, more[0]), Is.TypeOf<RemoteOpResult.Success>());
+        Assert.That(runner.Commands, Does.Contain("lfs prune"));
+    }
+
+    [Test]
+    public async Task A_branch_another_worktree_has_checked_out_is_not_moved()
+    {
+        string[] commits = await CommitSeriesAsync(3);
+        string worktree = Path.Combine(CreateTemporaryDirectory(), "side");
+        await GitAsync("worktree", "add", "-b", "side", worktree, commits[0]);
+        using GitCliVersionControlService service = CreateService();
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => PreviewAsync(service, commits[1]));
+
+        await Assert.MultipleAsync(async () =>
+        {
+            Assert.That(failure!.Message, Is.EqualTo(string.Format(Strings.VersionControl_CombineHistoryOtherWorktreeFormat, "side")));
+            Assert.That(await RevParseAsync("side"), Is.EqualTo(commits[0]));
+        });
+    }
+
+    [Test]
+    public void A_tag_signature_is_dropped_and_its_message_kept()
+    {
+        byte[] tag = System.Text.Encoding.UTF8.GetBytes(
+            "object 1111111111111111111111111111111111111111\ntype commit\ntag v1\ntagger A <a@b> 1 +0000\n\nRelease\n-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n");
+
+        byte[] rewritten = GitCliVersionControlService.RewriteTagObject(tag, "2222222222222222222222222222222222222222");
+
+        Assert.That(
+            System.Text.Encoding.UTF8.GetString(rewritten),
+            Is.EqualTo("object 2222222222222222222222222222222222222222\ntype commit\ntag v1\ntagger A <a@b> 1 +0000\n\nRelease\n"));
+    }
+
+    [Test]
+    public void A_commit_signature_is_dropped_and_the_rest_kept_byte_for_byte()
+    {
+        byte[] commit = System.Text.Encoding.Latin1.GetBytes(
+            "tree 3333333333333333333333333333333333333333\nparent 1111111111111111111111111111111111111111\nauthor Jö <a@b> 1 +0000\ncommitter Jö <a@b> 1 +0000\nencoding ISO-8859-1\ngpgsig -----BEGIN PGP SIGNATURE-----\n abc\n -----END PGP SIGNATURE-----\n\nMéssage\n");
+
+        byte[] rewritten = GitCliVersionControlService.RewriteCommitObject(commit, ["2222222222222222222222222222222222222222"]);
+
+        Assert.That(
+            rewritten,
+            Is.EqualTo(System.Text.Encoding.Latin1.GetBytes(
+                "tree 3333333333333333333333333333333333333333\nparent 2222222222222222222222222222222222222222\nauthor Jö <a@b> 1 +0000\ncommitter Jö <a@b> 1 +0000\nencoding ISO-8859-1\n\nMéssage\n")));
+    }
+
+    // What makes Git LFS count as installed for the repository: its three filters and its four hooks.
+    // No path is tracked with LFS and the hooks only name the commands, so nothing runs Git LFS.
+    private async Task MarkLfsInstalledAsync()
+    {
+        await GitAsync("config", "filter.lfs.clean", "git-lfs clean -- %f");
+        await GitAsync("config", "filter.lfs.smudge", "git-lfs smudge -- %f");
+        await GitAsync("config", "filter.lfs.process", "git-lfs filter-process");
+        string hooks = Path.Combine(Root, ".git", "hooks");
+        Directory.CreateDirectory(hooks);
+        foreach (string hook in new[] { "pre-push", "post-checkout", "post-commit", "post-merge" })
+        {
+            string path = Path.Combine(hooks, hook);
+            await File.WriteAllTextAsync(path, $"#!/bin/sh\ntrue || git lfs {hook}\n");
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+        }
+    }
+
+    private GitCliVersionControlService CreateService(IGitCliRunner? runner = null)
+        => new(CreateInstalledLocator(), Repository, watcher: null, _ => runner ?? Runner);
+
+    private static Task<CombineHistoryPreview> PreviewAsync(GitCliVersionControlService service, string sha)
+        => service.ExecuteExclusiveAsync(
+            transaction => transaction.PreviewCombineHistoryAsync(sha, true, null, CancellationToken.None),
+            CancellationToken.None);
+
+    private static Task CombineAsync(GitCliVersionControlService service, string sha)
+        => service.ExecuteExclusiveAsync(
+            async transaction =>
+            {
+                await transaction.CombineHistoryAsync(sha, CancellationToken.None);
+                return true;
+            },
+            CancellationToken.None);
+
+    private static Task<RemoteOpResult> PublishAsync(GitCliVersionControlService service)
+        => service.ExecuteExclusiveAsync(
+            transaction => transaction.PublishCombinedHistoryAsync(null, CancellationToken.None),
+            CancellationToken.None);
+
+    private static async Task<RemoteOpResult> CombineAndPublishAsync(GitCliVersionControlService service, string sha)
+    {
+        await CombineAsync(service, sha);
+        return await PublishAsync(service);
+    }
+
+    private async Task<string> GitAsync(params string[] arguments)
+        => (await RunGitAsync(arguments)).Stdout.Trim();
+
+    private Task<string> RevParseAsync(string revision)
+        => GitAsync("rev-parse", revision);
+
+    private Task<string> IdentityAsync(string commit)
+        => GitAsync("log", "-1", "--format=%an|%ae|%ad|%cn|%ce|%cd", "--date=raw", commit);
+
+    // Commits file.txt count times, one day apart, and returns the commits oldest first.
+    private async Task<string[]> CommitSeriesAsync(int count)
+    {
+        var commits = new string[count];
+        for (int index = 0; index < count; index++)
+        {
+            commits[index] = await CommitAtAsync("file.txt", $"version {index}", $"snapshot {index}", s_start.AddDays(index));
+        }
+
+        return commits;
+    }
+
+    private async Task<string> CommitAtAsync(string relativePath, string contents, string message, DateTimeOffset date)
+    {
+        await File.WriteAllTextAsync(Path.Combine(Root, relativePath), contents);
+        await RunGitAsync("add", "--", relativePath);
+        await CommitWithDateAsync(message, date);
+        return await RevParseAsync("HEAD");
+    }
+
+    // Writes the LFS pointer files directly, so no Git LFS is needed, as the only files of a commit.
+    private async Task<string> CommitPointersAsync(DateTimeOffset date, params (string Path, char Oid, long Size)[] pointers)
+    {
+        await RunGitAsync("rm", "-r", "-q", "--cached", "--ignore-unmatch", ".");
+        foreach (string file in Directory.EnumerateFiles(Root, "*.bin"))
+        {
+            File.Delete(file);
+        }
+
+        foreach ((string path, char oid, long size) in pointers)
+        {
+            await File.WriteAllTextAsync(
+                Path.Combine(Root, path),
+                $"version https://git-lfs.github.com/spec/v1\noid sha256:{new string(oid, 64)}\nsize {size}\n");
+            await RunGitAsync("add", "--", path);
+        }
+
+        await CommitWithDateAsync($"pointers {date:yyyy-MM-dd}", date);
+        return await RevParseAsync("HEAD");
+    }
+
+    private Task CommitWithDateAsync(string message, DateTimeOffset date)
+    {
+        string stamp = date.ToString("yyyy-MM-ddTHH:mm:sszzz", System.Globalization.CultureInfo.InvariantCulture);
+        return Runner.RunAsync(
+            Repository,
+            ["commit", "-m", message],
+            GitCommandOptions.Local with
+            {
+                EnvironmentOverrides = new Dictionary<string, string?>
+                {
+                    ["GIT_AUTHOR_DATE"] = stamp,
+                    ["GIT_COMMITTER_DATE"] = stamp,
+                },
+            },
+            CancellationToken.None);
+    }
+
+    private async Task<string> CreateBareRemoteAsync()
+    {
+        string remoteRoot = CreateTemporaryDirectory();
+        await Runner.RunAsync(
+            new RepositoryInfo(remoteRoot, remoteRoot),
+            ["init", "--bare", "-b", "main"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        return remoteRoot;
+    }
+
+    private async Task<RepositoryInfo> CloneRemoteAsync(string remoteRoot)
+    {
+        string peerRoot = CreateTemporaryDirectory();
+        await Runner.RunAsync(
+            Repository,
+            ["clone", "--branch", "main", remoteRoot, peerRoot],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        var peer = new RepositoryInfo(peerRoot, peerRoot);
+        await Runner.RunAsync(peer, ["config", "user.name", "Peer Test"], GitCommandOptions.Local, CancellationToken.None);
+        await Runner.RunAsync(peer, ["config", "user.email", "peer@example.invalid"], GitCommandOptions.Local, CancellationToken.None);
+        await Runner.RunAsync(peer, ["config", "commit.gpgsign", "false"], GitCommandOptions.Local, CancellationToken.None);
+        return peer;
+    }
+
+    private async Task CommitInRepositoryAsync(RepositoryInfo repository, string relativePath, string contents, string message)
+    {
+        await File.WriteAllTextAsync(Path.Combine(repository.RepoRoot, relativePath), contents);
+        await Runner.RunAsync(repository, ["add", "--", relativePath], GitCommandOptions.Local, CancellationToken.None);
+        await Runner.RunAsync(repository, ["commit", "-m", message], GitCommandOptions.Local, CancellationToken.None);
+        await Runner.RunAsync(repository, ["push"], GitCommandOptions.Local, CancellationToken.None);
+    }
+
+    // Fails the transaction that moves the refs, as a ref lock held by another process would.
+    private sealed class FailingUpdateRefRunner(IGitCliRunner inner) : DelegatingGitCliRunner(inner)
+    {
+        public override Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            return arguments is ["update-ref", "--stdin"]
+                ? throw new GitOperationException(128, "fatal: cannot lock ref 'refs/heads/main'")
+                : base.RunAsync(repository, arguments, options, cancellationToken, stderrProgress);
+        }
+    }
+
+    // Moves the refs and then fails the first ref transaction, as a deadline that runs out while a
+    // reference-transaction hook runs would.
+    private sealed class FailingAfterUpdateRefRunner(IGitCliRunner inner) : DelegatingGitCliRunner(inner)
+    {
+        private bool _failed;
+
+        public override async Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            GitCommandResult result = await base.RunAsync(repository, arguments, options, cancellationToken, stderrProgress);
+            if (!_failed && arguments is ["update-ref", "--stdin"])
+            {
+                _failed = true;
+                throw new GitOperationException(-1, "The Git command timed out.");
+            }
+
+            return result;
+        }
+    }
+
+    // Records the commands, so a test can tell whether one ran.
+    private sealed class CommandRecordingRunner(IGitCliRunner inner) : DelegatingGitCliRunner(inner)
+    {
+        public List<string> Commands { get; } = [];
+
+        public override Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            Commands.Add(string.Join(' ', arguments));
+            return base.RunAsync(repository, arguments, options, cancellationToken, stderrProgress);
+        }
+    }
+
+    // Lets another clone push just before the first push of the combine, as a teammate could.
+    private sealed class PushInterceptingRunner(IGitCliRunner inner, Func<Task> beforeFirstPush)
+        : DelegatingGitCliRunner(inner)
+    {
+        private bool _intercepted;
+
+        public override async Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            if (!_intercepted && GetGitSubcommand(arguments) == "push")
+            {
+                _intercepted = true;
+                await beforeFirstPush();
+            }
+
+            return await base.RunAsync(repository, arguments, options, cancellationToken, stderrProgress);
+        }
+    }
+}

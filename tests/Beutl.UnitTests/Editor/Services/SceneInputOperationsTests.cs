@@ -412,3 +412,417 @@ public sealed class SceneInputOperationsTests
             Assert.That(SceneInputOperations.CanLink(scene, [input.GetValueProperties().Single()]), Is.False,
                 "an input's own value");
             Assert.That(SceneInputOperations.CanLink(scene, [new RectShape().Opacity]), Is.False,
+                "an object outside the scene");
+            Assert.That(drawable.ReferencedScene.IsReference, Is.True);
+            Assert.That(SceneInputOperations.CanLink(scene, [drawable.ReferencedScene]), Is.False,
+                "a reference property");
+            Assert.That(SceneInputOperations.CanCreate([shape.Opacity, other.Opacity]), Is.False,
+                "two owners");
+            Assert.That(SceneInputOperations.CanCreate([shape.Opacity]), Is.True);
+            Assert.That(SceneInputOperations.CanLink(scene, [shape.Opacity]), Is.True);
+        });
+    }
+
+    [Test]
+    public void Undo_and_redo_of_create_and_link_are_one_step_and_restore_the_whole_scene()
+    {
+        using var harness = new SceneHistoryHarness("scene-input-operations-undo-create");
+        Scene scene = SceneOf(harness);
+        var shape = new RectShape { Opacity = { Value = 50 } };
+        Element element = harness.AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(4));
+        element.AddObject(shape);
+        shape.Opacity.SetKeyFrameAnimation(Animation(0, 20, 1, 80));
+        harness.History.Commit("setup");
+        JsonObject before = Serialize(scene);
+        int count = harness.History.UndoCount;
+        IProperty[] properties = [shape.Opacity];
+
+        SceneInput input = SceneInputOperations.Create(scene, properties, MediaTime.FromSeconds(1));
+        SceneInputOperations.Link(input, properties);
+        harness.History.Commit(CommandNames.CreateSceneInput);
+        JsonObject after = Serialize(scene);
+
+        Assert.That(JsonNode.DeepEquals(before, after), Is.False);
+        Assert.That(harness.History.UndoCount, Is.EqualTo(count + 1));
+        Assert.That(harness.History.Undo(), Is.True);
+        Assert.Multiple(() =>
+        {
+            Assert.That(JsonNode.DeepEquals(before, Serialize(scene)), Is.True);
+            Assert.That(scene.Inputs, Is.Empty);
+            Assert.That(shape.Opacity.HasExpression, Is.False);
+            Assert.That(shape.Opacity.GetKeyFrameAnimation(), Is.Not.Null);
+        });
+        Assert.That(harness.History.Redo(), Is.True);
+        Assert.Multiple(() =>
+        {
+            Assert.That(JsonNode.DeepEquals(after, Serialize(scene)), Is.True);
+            Assert.That(scene.Inputs, Has.Count.EqualTo(1));
+            Assert.That(shape.Opacity.HasExpression, Is.True);
+            Assert.That(shape.Opacity.Expression, Is.TypeOf<ReferenceExpression<float>>());
+        });
+    }
+
+    [Test]
+    public void Undo_and_redo_of_link_are_one_step_and_restore_the_whole_scene()
+    {
+        using var harness = new SceneHistoryHarness("scene-input-operations-undo-link");
+        Scene scene = SceneOf(harness);
+        var shape = new RectShape();
+        Element element = harness.AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(4));
+        element.AddObject(shape);
+        shape.Opacity.SetKeyFrameAnimation(Animation(0, 20, 1, 80));
+        IProperty[] properties = [shape.Opacity];
+        SceneInput input = SceneInputOperations.Create(scene, properties, MediaTime.FromSeconds(1));
+        harness.History.Commit("setup");
+        JsonObject before = Serialize(scene);
+        int count = harness.History.UndoCount;
+
+        SceneInputOperations.Link(input, properties);
+        harness.History.Commit(CommandNames.LinkToSceneInput);
+        JsonObject after = Serialize(scene);
+
+        Assert.That(JsonNode.DeepEquals(before, after), Is.False);
+        Assert.That(harness.History.UndoCount, Is.EqualTo(count + 1));
+        Assert.That(harness.History.Undo(), Is.True);
+        Assert.Multiple(() =>
+        {
+            Assert.That(JsonNode.DeepEquals(before, Serialize(scene)), Is.True);
+            Assert.That(shape.Opacity.HasExpression, Is.False);
+            Assert.That(shape.Opacity.GetKeyFrameAnimation(), Is.Not.Null);
+        });
+        Assert.That(harness.History.Redo(), Is.True);
+        Assert.Multiple(() =>
+        {
+            Assert.That(JsonNode.DeepEquals(after, Serialize(scene)), Is.True);
+            Assert.That(shape.Opacity.HasExpression, Is.True);
+            Assert.That(shape.Opacity.Expression, Is.TypeOf<ReferenceExpression<float>>());
+            Assert.That(shape.Opacity.GetPropertyAnimation(), Is.Null);
+        });
+    }
+
+    [Test]
+    public void Undo_and_redo_of_unlink_are_one_step_and_restore_the_whole_scene()
+    {
+        using var harness = new SceneHistoryHarness("scene-input-operations-undo-unlink");
+        Scene scene = SceneOf(harness);
+        var shape = new RectShape();
+        Element element = harness.AddElement(MediaTime.FromSeconds(1), MediaTime.FromSeconds(4));
+        element.AddObject(shape);
+        shape.Opacity.SetKeyFrameAnimation(Animation(0, 20, 1, 80));
+        IProperty[] properties = [shape.Opacity];
+        SceneInput input = SceneInputOperations.Create(scene, properties, MediaTime.FromSeconds(1));
+        SceneInputOperations.Link(input, properties);
+        harness.History.Commit("setup");
+        JsonObject before = Serialize(scene);
+        int count = harness.History.UndoCount;
+
+        SceneInputOperations.Unlink(properties, MediaTime.FromSeconds(1));
+        harness.History.Commit(CommandNames.UnlinkSceneInput);
+        JsonObject after = Serialize(scene);
+
+        Assert.That(JsonNode.DeepEquals(before, after), Is.False);
+        Assert.That(harness.History.UndoCount, Is.EqualTo(count + 1));
+        Assert.That(harness.History.Undo(), Is.True);
+        Assert.Multiple(() =>
+        {
+            Assert.That(JsonNode.DeepEquals(before, Serialize(scene)), Is.True);
+            Assert.That(shape.Opacity.HasExpression, Is.True);
+            Assert.That(shape.Opacity.Expression, Is.TypeOf<ReferenceExpression<float>>());
+            Assert.That(shape.Opacity.GetPropertyAnimation(), Is.Null);
+        });
+        Assert.That(harness.History.Redo(), Is.True);
+        Assert.Multiple(() =>
+        {
+            Assert.That(JsonNode.DeepEquals(after, Serialize(scene)), Is.True);
+            Assert.That(shape.Opacity.HasExpression, Is.False);
+            Assert.That(shape.Opacity.GetKeyFrameAnimation(), Is.Not.Null);
+        });
+    }
+
+    [Test]
+    public void FindFollowers_groups_joined_rows_and_lists_each_element_and_nested_object_in_order()
+    {
+        using var harness = new SceneHistoryHarness("scene-input-operations-followers");
+        Scene scene = SceneOf(harness);
+        var sourceShape = new RectShape { Fill = { Value = new SolidColorBrush(Colors.White) } };
+        var sourceBrush = (SolidColorBrush)sourceShape.Fill.Value!;
+        SceneInput colorInput = SceneInputOperations.Create(scene, [sourceBrush.Color], MediaTime.Zero);
+        SceneInput sizeInput = SceneInputOperations.Create(scene, [sourceShape.Width, sourceShape.Height], MediaTime.Zero);
+        SceneInput unusedInput = SceneInputOperations.Create(scene, [sourceShape.Opacity], MediaTime.Zero);
+
+        var firstShape = new RectShape { Fill = { Value = new SolidColorBrush(Colors.White) } };
+        var firstBrush = (SolidColorBrush)firstShape.Fill.Value!;
+        Element firstElement = harness.AddElement(MediaTime.Zero, MediaTime.FromSeconds(4));
+        firstElement.AddObject(firstShape);
+        SceneInputOperations.Link(colorInput, [firstBrush.Color]);
+        SceneInputOperations.Link(unusedInput, [firstShape.Opacity]);
+
+        var joinedShape = new RectShape();
+        var reversedShape = new RectShape();
+        var partlyShape = new RectShape();
+        Element secondElement = harness.AddElement(MediaTime.Zero, MediaTime.FromSeconds(4));
+        secondElement.AddObject(joinedShape);
+        secondElement.AddObject(reversedShape);
+        secondElement.AddObject(partlyShape);
+        SceneInputOperations.Link(sizeInput, [joinedShape.Width, joinedShape.Height]);
+        SceneInputOperations.Link(sizeInput, [reversedShape.Height, reversedShape.Width]);
+        SceneInputOperations.Link(sizeInput, [partlyShape.Width, partlyShape.Height]);
+        partlyShape.Height.Expression = null;
+
+        IReadOnlyList<IReadOnlyList<IProperty>> colorRows = SceneInputOperations.FindFollowers(scene, colorInput);
+        IReadOnlyList<IReadOnlyList<IProperty>> sizeRows = SceneInputOperations.FindFollowers(scene, sizeInput);
+        IReadOnlyList<IReadOnlyList<IProperty>> unusedRows = SceneInputOperations.FindFollowers(scene, unusedInput);
+        Assert.Multiple(() =>
+        {
+            Assert.That(colorRows, Has.Count.EqualTo(1));
+            Assert.That(colorRows[0], Is.EqualTo(new IProperty[] { firstBrush.Color }));
+            Assert.That(unusedRows, Has.Count.EqualTo(1));
+            Assert.That(unusedRows[0], Is.EqualTo(new IProperty[] { firstShape.Opacity }));
+            Assert.That(SceneInputOperations.FindFollowers(scene, SceneInputOperations.Create(
+                scene, [new RectShape().Opacity], MediaTime.Zero)), Is.Empty);
+            Assert.That(sizeRows, Has.Count.EqualTo(4));
+            Assert.That(sizeRows[0], Is.EqualTo(new IProperty[] { joinedShape.Width, joinedShape.Height }));
+            Assert.That(sizeRows[1], Is.EqualTo(new IProperty[] { reversedShape.Width }));
+            Assert.That(sizeRows[2], Is.EqualTo(new IProperty[] { reversedShape.Height }));
+            Assert.That(sizeRows[3], Is.EqualTo(new IProperty[] { partlyShape.Width }));
+        });
+    }
+
+    [Test]
+    public void Values_of_other_inputs_are_followers_too_and_take_what_they_show_on_delete()
+    {
+        using var harness = new SceneHistoryHarness("scene-input-operations-input-followers");
+        Scene scene = SceneOf(harness);
+        var shape = new RectShape { Opacity = { Value = 40 }, Fill = { Value = new SolidColorBrush(Colors.Red) } };
+        harness.AddElement(MediaTime.Zero, MediaTime.FromSeconds(4)).AddObject(shape);
+        SceneInput first = SceneInputOperations.Create(scene, [shape.Opacity], MediaTime.Zero);
+        SceneInput second = SceneInputOperations.Create(scene, [shape.Opacity], MediaTime.Zero);
+        SceneInput color = SceneInputOperations.Create(scene, [((SolidColorBrush)shape.Fill.Value!).Color], MediaTime.Zero);
+        var secondValue = (RectShape)second.Holder.Value!;
+        secondValue.Opacity.Expression = new ReferenceExpression<float>(first.Holder.Value!.Id.Value, nameof(RectShape.Opacity));
+        // An input of a whole brush, as a document can have.
+        var brush = new SolidColorBrush(Colors.Blue);
+        scene.Inputs.Add(new SceneInput
+        {
+            PropertyNames = { nameof(RectShape.Fill) },
+            Holder = { Value = new RectShape { Fill = { Value = brush } } },
+        });
+        SceneInputOperations.Link(color, [brush.Color]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(SceneInputOperations.FindFollowers(scene, first), Is.EqualTo(new[] { new IProperty[] { secondValue.Opacity } }));
+            Assert.That(SceneInputOperations.FindFollowers(scene, color), Is.EqualTo(new[] { new IProperty[] { brush.Color } }));
+        });
+
+        SceneInputOperations.Delete(scene, first, MediaTime.Zero);
+        SceneInputOperations.Delete(scene, color, MediaTime.Zero);
+        Assert.Multiple(() =>
+        {
+            Assert.That(secondValue.Opacity.HasExpression, Is.False);
+            Assert.That(secondValue.Opacity.Value, Is.EqualTo(40f));
+            Assert.That(brush.Color.HasExpression, Is.False);
+            Assert.That(brush.Color.Value, Is.EqualTo(Colors.Red));
+        });
+    }
+
+    [Test]
+    public void An_object_with_properties_of_its_own_cannot_link_but_a_file_can()
+    {
+        using var harness = new SceneHistoryHarness("scene-input-operations-objects");
+        Scene scene = SceneOf(harness);
+        var shape = new RectShape();
+        var image = new SourceImage();
+        Element element = harness.AddElement(MediaTime.Zero, MediaTime.FromSeconds(4));
+        element.AddObject(shape);
+        element.AddObject(image);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(SceneInputOperations.CanLink(scene, [shape.Fill]), Is.False);
+            Assert.That(SceneInputOperations.CanLink(scene, [shape.Transform]), Is.False);
+            Assert.That(SceneInputOperations.CanLink(scene, [image.Source]), Is.True);
+        });
+    }
+
+    [Test]
+    public void Delete_gives_followers_what_they_show_and_undo_restores_the_scene_in_one_step()
+    {
+        using var harness = new SceneHistoryHarness("scene-input-operations-delete");
+        Scene scene = SceneOf(harness);
+        var shape = new RectShape();
+        Element element = harness.AddElement(MediaTime.FromSeconds(2), MediaTime.FromSeconds(4));
+        element.AddObject(shape);
+        shape.Width.SetKeyFrameAnimation(Animation(0, 10, 1, 30));
+        shape.Height.SetKeyFrameAnimation(Animation(0, 20, 1, 40));
+        IProperty[] properties = [shape.Width, shape.Height];
+        float[] widthBefore = EvaluateAt(shape.Width, 2, 2.5, 3);
+        float[] heightBefore = EvaluateAt(shape.Height, 2, 2.5, 3);
+        SceneInput input = SceneInputOperations.Create(scene, properties, MediaTime.FromSeconds(2));
+        SceneInputOperations.Link(input, properties);
+        harness.History.Commit("setup");
+        JsonObject before = Serialize(scene);
+        int count = harness.History.UndoCount;
+
+        IReadOnlyList<Element> locked = SceneInputOperations.Delete(scene, input, MediaTime.FromSeconds(2));
+        harness.History.Commit(CommandNames.DeleteSceneInput);
+        JsonObject after = Serialize(scene);
+        Assert.Multiple(() =>
+        {
+            Assert.That(locked, Is.Empty);
+            Assert.That(scene.Inputs, Is.Empty);
+            Assert.That(shape.Width.HasExpression, Is.False);
+            Assert.That(shape.Height.HasExpression, Is.False);
+            Assert.That(EvaluateAt(shape.Width, 2, 2.5, 3), Is.EqualTo(widthBefore));
+            Assert.That(EvaluateAt(shape.Height, 2, 2.5, 3), Is.EqualTo(heightBefore));
+            Assert.That(harness.History.UndoCount, Is.EqualTo(count + 1));
+        });
+
+        Assert.That(harness.History.Undo(), Is.True);
+        Assert.Multiple(() =>
+        {
+            Assert.That(JsonNode.DeepEquals(before, Serialize(scene)), Is.True);
+            Assert.That(scene.Inputs, Has.Count.EqualTo(1));
+            Assert.That(shape.Width.HasExpression, Is.True);
+            Assert.That(shape.Height.HasExpression, Is.True);
+            Assert.That(EvaluateAt(shape.Width, 2, 2.5, 3), Is.EqualTo(widthBefore));
+            Assert.That(EvaluateAt(shape.Height, 2, 2.5, 3), Is.EqualTo(heightBefore));
+        });
+        Assert.That(harness.History.Redo(), Is.True);
+        Assert.That(JsonNode.DeepEquals(after, Serialize(scene)), Is.True);
+    }
+
+    [Test]
+    public void Delete_with_a_locked_element_or_locked_layer_changes_nothing_and_gives_the_element()
+    {
+        using var harness = new SceneHistoryHarness("scene-input-operations-delete-locked");
+        Scene scene = SceneOf(harness);
+        var shape = new RectShape();
+        Element element = harness.AddElement(MediaTime.Zero, MediaTime.FromSeconds(4));
+        element.Name.Value = "Locked";
+        element.AddObject(shape);
+        shape.Opacity.SetKeyFrameAnimation(Animation(0, 10, 1, 30));
+        IProperty[] properties = [shape.Opacity];
+        SceneInput input = SceneInputOperations.Create(scene, properties, MediaTime.Zero);
+        SceneInputOperations.Link(input, properties);
+        element.IsLocked.Value = true;
+        harness.History.Commit("element lock");
+        JsonObject elementLocked = Serialize(scene);
+        int count = harness.History.UndoCount;
+
+        IReadOnlyList<Element> refused = SceneInputOperations.Delete(scene, input, MediaTime.Zero);
+        Assert.Multiple(() =>
+        {
+            Assert.That(refused, Is.EqualTo(new[] { element }));
+            Assert.That(JsonNode.DeepEquals(elementLocked, Serialize(scene)), Is.True);
+            Assert.That(scene.Inputs, Does.Contain(input));
+            Assert.That(shape.Opacity.HasExpression, Is.True);
+            Assert.That(harness.History.UndoCount, Is.EqualTo(count));
+        });
+
+        element.IsLocked.Value = false;
+        TimelineLayer layer = harness.AddLayer(0);
+        layer.IsLocked.Value = true;
+        harness.History.Commit("layer lock");
+        JsonObject layerLocked = Serialize(scene);
+        count = harness.History.UndoCount;
+
+        refused = SceneInputOperations.Delete(scene, input, MediaTime.Zero);
+        Assert.Multiple(() =>
+        {
+            Assert.That(refused, Is.EqualTo(new[] { element }));
+            Assert.That(JsonNode.DeepEquals(layerLocked, Serialize(scene)), Is.True);
+            Assert.That(scene.Inputs, Does.Contain(input));
+            Assert.That(shape.Opacity.HasExpression, Is.True);
+            Assert.That(harness.History.UndoCount, Is.EqualTo(count));
+        });
+    }
+
+    [Test]
+    public void Delete_takes_the_links_to_an_input_of_a_missing_type_away()
+    {
+        using var harness = new SceneHistoryHarness("scene-input-operations-delete-missing");
+        Scene scene = SceneOf(harness);
+        var shape = new RectShape { Opacity = { Value = 30 } };
+        Element element = harness.AddElement(MediaTime.Zero, MediaTime.FromSeconds(4));
+        element.AddObject(shape);
+        SceneInput input = SceneInputOperations.Create(scene, [shape.Opacity], MediaTime.Zero);
+        SceneInputOperations.Link(input, [shape.Opacity]);
+        input.Holder.Value = new FallbackEngineObject { Id = { Value = input.Holder.Value!.Id.Value } };
+        element.IsLocked.Value = true;
+
+        IReadOnlyList<Element> refused = SceneInputOperations.Delete(scene, input, MediaTime.Zero);
+        Assert.Multiple(() =>
+        {
+            Assert.That(refused, Is.EqualTo(new[] { element }));
+            Assert.That(scene.Inputs, Does.Contain(input));
+            Assert.That(shape.Opacity.HasExpression, Is.True);
+        });
+
+        element.IsLocked.Value = false;
+        IReadOnlyList<Element> locked = SceneInputOperations.Delete(scene, input, MediaTime.Zero);
+        Assert.Multiple(() =>
+        {
+            Assert.That(locked, Is.Empty);
+            Assert.That(scene.Inputs, Is.Empty);
+            Assert.That(shape.Opacity.HasExpression, Is.False);
+            Assert.That(shape.Opacity.Value, Is.EqualTo(30f));
+        });
+    }
+
+    private static KeyFrameAnimation<float> Animation(
+        double firstSeconds, float first, double secondSeconds, float second, bool useGlobalClock = false)
+    {
+        var animation = new KeyFrameAnimation<float> { UseGlobalClock = { Value = useGlobalClock } };
+        animation.KeyFrames.Add(new KeyFrame<float>
+        {
+            KeyTime = { Value = MediaTime.FromSeconds(firstSeconds) },
+            Value = { Value = first },
+            Easing = { Value = new LinearEasing() },
+        });
+        animation.KeyFrames.Add(new KeyFrame<float>
+        {
+            KeyTime = { Value = MediaTime.FromSeconds(secondSeconds) },
+            Value = { Value = second },
+            Easing = { Value = new LinearEasing() },
+        });
+        return animation;
+    }
+
+    private static KeyFrameAnimation<Point> PointAnimation(
+        double firstSeconds, Point first, double secondSeconds, Point second)
+    {
+        var animation = new KeyFrameAnimation<Point>();
+        animation.KeyFrames.Add(new KeyFrame<Point>
+        {
+            KeyTime = { Value = MediaTime.FromSeconds(firstSeconds) },
+            Value = { Value = first },
+            Easing = { Value = new LinearEasing() },
+        });
+        animation.KeyFrames.Add(new KeyFrame<Point>
+        {
+            KeyTime = { Value = MediaTime.FromSeconds(secondSeconds) },
+            Value = { Value = second },
+            Easing = { Value = new LinearEasing() },
+        });
+        return animation;
+    }
+
+    private static float[] EvaluateAt(IProperty property, params double[] seconds)
+        => [.. seconds.Select(second => Evaluate(property, second))];
+
+    private static float Evaluate(IProperty property, double seconds)
+        => property is IExpressionProperty<float> typed
+            ? typed.Evaluate(new EvaluationContext(MediaTime.FromSeconds(seconds)))
+            : (float)property.Value!;
+
+    private static Point[] EvaluatePoints(IProperty property, params double[] seconds)
+        => [.. seconds.Select(second => ((IExpressionProperty<Point>)property)
+            .Evaluate(new EvaluationContext(MediaTime.FromSeconds(second))))];
+
+    private static JsonObject Serialize(Scene scene)
+        => CoreSerializer.SerializeToJsonObject(scene, new CoreSerializerOptions
+        {
+            Mode = CoreSerializationMode.EmbedReferencedObjects,
+        });
+}

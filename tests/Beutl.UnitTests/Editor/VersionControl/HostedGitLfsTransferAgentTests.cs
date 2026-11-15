@@ -444,3 +444,449 @@ public sealed class HostedGitLfsTransferAgentTests
     private static async Task<(int ExitCode, List<JsonElement> Messages)> RunAsync(
         TusServer server, VirtualFile file, string href = Creation, long? size = null, TimeProvider? time = null, string? oid = null)
     {
+        using var http = new HttpClient(server);
+        using var output = new StringWriter();
+        string input = string.Join('\n',
+            JsonSerializer.Serialize(new { @event = "init", operation = "upload", remote = "origin", concurrent = true, concurrenttransfers = 8 }),
+            JsonSerializer.Serialize(new
+            {
+                @event = "upload",
+                oid = oid ?? file.Oid,
+                size = size ?? file.Length,
+                path = "media.bin",
+                action = new { href, header = new Dictionary<string, string> { ["Authorization"] = Credential } },
+            }),
+            JsonSerializer.Serialize(new { @event = "terminate" }));
+        int exitCode = await HostedGitLfsTransferAgent.RunAsync(
+            new StringReader(input), output, http, _ => file.Open(), time ?? new InstantDelays(), CancellationToken.None);
+        List<JsonElement> messages = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => JsonDocument.Parse(line).RootElement).ToList();
+        Assert.That(messages[0].EnumerateObject(), Is.Empty, "the agent confirms initiation with an empty object");
+        return (exitCode, messages);
+    }
+
+    private static long[] Progress(List<JsonElement> messages) => messages
+        .Where(message => message.TryGetProperty("event", out JsonElement e) && e.GetString() == "progress")
+        .Select(message => message.GetProperty("bytesSoFar").GetInt64()).ToArray();
+
+    private static JsonElement Completion(List<JsonElement> messages) => messages
+        .Single(message => message.TryGetProperty("event", out JsonElement e) && e.GetString() == "complete");
+
+    private static string ErrorMessage(List<JsonElement> messages)
+        => Completion(messages).GetProperty("error").GetProperty("message").GetString()!;
+
+    /// <summary>Hosted Git's tus endpoint: one upload per object, published by the part that ends it.</summary>
+    private sealed class TusServer(VirtualFile expected) : HttpMessageHandler
+    {
+        private readonly IncrementalHash _hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        // Parallel parts: the chaining state of the accepted bytes, and parts that arrived early.
+        private readonly Sha256ChainingState _chain = new();
+        private readonly Dictionary<long, (string Start, byte[] Bytes)> _waiting = [];
+        private readonly SemaphoreSlim _lock = new(1, 1);
+        private int _requests;
+        private int _inFlight;
+        private long _offset;
+        private long? _length;
+
+        /// <summary>Takes parts out of order, like hosted Git, when they name their SHA-256 state.</summary>
+        public bool Parallel { get; init; }
+        /// <summary>
+        /// Holds parallel parts until this many are in flight. In memory a part arrives faster than
+        /// the agent hashes the next one, which a real connection never does.
+        /// </summary>
+        public int HoldUntilConcurrent { get; init; } = 1;
+        private readonly TaskCompletionSource _concurrent = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Only bounds a broken agent: unoptimized test runs hash slowly on a busy machine.
+        private static readonly TimeSpan HoldTimeout = TimeSpan.FromMinutes(2);
+        /// <summary>Holds the first part until this holds, checked after each parallel PATCH arrives and each HEAD answers.</summary>
+        public Func<TusServer, bool>? HoldFirstUntil { get; init; }
+        private readonly TaskCompletionSource _firstReleased = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        /// <summary>The offset of every parallel PATCH, in order of arrival.</summary>
+        public List<long> Attempts { get; } = [];
+        public int HeadsSinceLastPatch { get; private set; }
+        /// <summary>How many responses to the part at <see cref="LoseResponseAt"/> are lost after it is stored.</summary>
+        public int LostResponses { get; set; } = 1;
+
+        private void ReleaseFirstIfDue()
+        {
+            if (HoldFirstUntil?.Invoke(this) == true) _firstReleased.TrySetResult();
+        }
+        public int MaxConcurrentPatches { get; private set; }
+        public int NamedStates { get; private set; }
+
+        public string Location { get; init; } = Creation + "/1b4a4c4e-7d6b-4f1e-9f43-0a1b2c3d4e5f";
+        public long? LoseResponseAt { get; set; }
+        public int LockedResponses { get; set; }
+        public int UnavailablePatches { get; set; }
+        public int TransportFailures { get; set; }
+        public int QuotaResponses { get; set; }
+        public int RateLimitedResponses { get; set; }
+        public int ProxyErrors { get; set; }
+        public bool RedirectCreation { get; init; }
+        public Func<Stream> MismatchBody { get; init; } = () => new MemoryStream("LFS SHA-256 mismatch"u8.ToArray());
+        public int Requests => _requests;
+        public bool Published { get; private set; }
+        public List<(long Offset, long Length)> Patches { get; } = [];
+        public List<string> Authorizations { get; } = [];
+
+        public void Accept(VirtualFile file, long length)
+        {
+            _length = file.Length;
+            using Stream stream = file.Open();
+            Append(stream, length);
+            if (!Parallel) return;
+            using Stream again = file.Open();
+            byte[] bytes = new byte[length];
+            again.ReadExactly(bytes);
+            _chain.Append(bytes);
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _requests);
+            lock (Authorizations) Authorizations.Add(request.Headers.Authorization?.ToString() ?? "");
+            Assert.That(request.Headers.GetValues("Tus-Resumable").Single(), Is.EqualTo("1.0.0"));
+            if (ProxyErrors > 0)
+            {
+                // A proxy in front of hosted Git answers without tus headers.
+                ProxyErrors--;
+                return new HttpResponseMessage(HttpStatusCode.BadGateway) { Content = new StringContent("<html>bad gateway</html>") };
+            }
+
+            if (request.Method == HttpMethod.Post && RedirectCreation)
+            {
+                var redirect = new HttpResponseMessage(HttpStatusCode.TemporaryRedirect);
+                redirect.Headers.Location = new Uri("https://elsewhere.example/tus");
+                return redirect;
+            }
+
+            if (request.Method == HttpMethod.Post)
+            {
+                _length ??= long.Parse(request.Headers.GetValues("Upload-Length").Single());
+                if (_length == 0) Publish();
+                HttpResponseMessage created = Tus(HttpStatusCode.Created);
+                created.Headers.Location = new Uri(Location);
+                if (Parallel) created.Headers.Add("Beutl-Part-Size", Part.ToString());
+                return created;
+            }
+
+            Assert.That(request.RequestUri!.ToString(), Is.EqualTo(Location));
+            if (request.Method == HttpMethod.Head)
+            {
+                await _lock.WaitAsync(cancellationToken);
+                try
+                {
+                    // HEAD finishes a publication whose response was lost.
+                    if (_offset == _length && !Published) Publish();
+                    HttpResponseMessage state = State(HttpStatusCode.OK);
+                    lock (_waiting)
+                    {
+                        HeadsSinceLastPatch++;
+                        ReleaseFirstIfDue();
+                    }
+
+                    return state;
+                }
+                finally
+                {
+                    _lock.Release();
+                }
+            }
+
+            Assert.That(request.Method, Is.EqualTo(HttpMethod.Patch));
+            if (QuotaResponses > 0)
+            {
+                QuotaResponses--;
+                HttpResponseMessage quota = Tus(HttpStatusCode.TooManyRequests);
+                quota.Content = new StringContent("Account storage quota exceeded");
+                return quota;
+            }
+
+            if (RateLimitedResponses > 0)
+            {
+                RateLimitedResponses--;
+                HttpResponseMessage limited = Tus(HttpStatusCode.TooManyRequests);
+                limited.Content = new StringContent("slow down");
+                return limited;
+            }
+
+            if (TransportFailures > 0)
+            {
+                TransportFailures--;
+                throw new HttpRequestException("connection reset");
+            }
+
+            if (LockedResponses > 0)
+            {
+                LockedResponses--;
+                HttpResponseMessage locked = Tus(HttpStatusCode.Locked);
+                locked.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(1));
+                return locked;
+            }
+
+            if (UnavailablePatches > 0)
+            {
+                UnavailablePatches--;
+                return Tus(HttpStatusCode.ServiceUnavailable);
+            }
+
+            long offset = long.Parse(request.Headers.GetValues("Upload-Offset").Single());
+            long length = request.Content!.Headers.ContentLength!.Value;
+            Assert.That(request.Content.Headers.ContentType!.MediaType, Is.EqualTo("application/offset+octet-stream"));
+            if (request.Headers.TryGetValues("Beutl-Sha256-State", out IEnumerable<string>? starts))
+                return await PatchPartAsync(request, offset, length, starts.Single(), cancellationToken);
+            if (offset != _offset) return State(HttpStatusCode.Conflict);
+            Patches.Add((offset, length));
+            Append(await request.Content.ReadAsStreamAsync(cancellationToken), length);
+            if (_offset == _length)
+            {
+                if (!Convert.ToHexStringLower(_hash.GetCurrentHash()).Equals(expected.Oid, StringComparison.Ordinal))
+                {
+                    HttpResponseMessage mismatch = Tus(HttpStatusCode.UnprocessableEntity);
+                    mismatch.Content = new StreamContent(MismatchBody());
+                    return mismatch;
+                }
+                if (LoseResponseAt == offset) throw new HttpRequestException("connection reset");
+                Publish();
+            }
+
+            return State(HttpStatusCode.NoContent);
+        }
+
+        /// <summary>Stores a part that names its starting state; the accepted offset passes it once the state matches.</summary>
+        private async Task<HttpResponseMessage> PatchPartAsync(
+            HttpRequestMessage request, long offset, long length, string start, CancellationToken cancellationToken)
+        {
+            Assert.That(Parallel, "the agent names states only to a server that takes parts out of order");
+            int inFlight = Interlocked.Increment(ref _inFlight);
+            try
+            {
+                lock (_waiting)
+                {
+                    MaxConcurrentPatches = Math.Max(MaxConcurrentPatches, inFlight);
+                    Attempts.Add(offset);
+                    HeadsSinceLastPatch = 0;
+                    ReleaseFirstIfDue();
+                }
+                if (inFlight >= HoldUntilConcurrent) _concurrent.TrySetResult();
+                await _concurrent.Task.WaitAsync(HoldTimeout, cancellationToken);
+                byte[] bytes = await request.Content!.ReadAsByteArrayAsync(cancellationToken);
+                if (offset == 0 && HoldFirstUntil is not null)
+                    await _firstReleased.Task.WaitAsync(HoldTimeout, cancellationToken);
+                // Real transfers take a while, so the other parts' requests overlap this one.
+                await Task.Delay(20, cancellationToken);
+                await _lock.WaitAsync(cancellationToken);
+                try
+                {
+                    NamedStates++;
+                    Assert.That(offset % Part, Is.Zero);
+                    Assert.That(bytes.LongLength, Is.EqualTo(Math.Min(Part, _length!.Value - offset)).And.EqualTo(length));
+                    if (offset < _offset) return State(HttpStatusCode.Conflict);
+                    Patches.Add((offset, length));
+                    _waiting[offset] = (start, bytes);
+                    while (_waiting.Remove(_offset, out (string Start, byte[] Bytes) next))
+                    {
+                        if (next.Start != _chain.ToString()) return Mismatch();
+                        if (_offset + next.Bytes.Length < _length)
+                        {
+                            _chain.Append(next.Bytes);
+                            _offset += next.Bytes.Length;
+                            continue;
+                        }
+
+                        if (_chain.Finish(next.Bytes) != expected.Oid) return Mismatch();
+                        _offset += next.Bytes.Length;
+                        Publish();
+                    }
+
+                    if (LoseResponseAt == offset && LostResponses > 0)
+                    {
+                        LostResponses--;
+                        throw new HttpRequestException("connection reset");
+                    }
+
+                    return State(HttpStatusCode.NoContent);
+                }
+                finally
+                {
+                    _lock.Release();
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _inFlight);
+            }
+        }
+
+        private HttpResponseMessage Mismatch()
+        {
+            HttpResponseMessage mismatch = Tus(HttpStatusCode.UnprocessableEntity);
+            mismatch.Content = new StreamContent(MismatchBody());
+            return mismatch;
+        }
+
+        private void Append(Stream stream, long length)
+        {
+            byte[] buffer = new byte[1 << 20];
+            for (long remaining = length; remaining > 0;)
+            {
+                int read = stream.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
+                Assert.That(read, Is.Positive);
+                _hash.AppendData(buffer, 0, read);
+                remaining -= read;
+            }
+
+            _offset += length;
+        }
+
+        private void Publish() => Published = true;
+
+        private HttpResponseMessage State(HttpStatusCode status)
+        {
+            HttpResponseMessage response = Tus(status);
+            response.Headers.Add("Upload-Offset", _offset.ToString());
+            response.Headers.Add("Upload-Length", _length.ToString());
+            response.Headers.Add("Upload-Verified", Published ? "true" : "false");
+            if (Parallel && _offset > 0 && !Published) response.Headers.Add("Beutl-Sha256-State", _chain.ToString());
+            return response;
+        }
+
+        private static HttpResponseMessage Tus(HttpStatusCode status)
+        {
+            var response = new HttpResponseMessage(status);
+            response.Headers.Add("Tus-Resumable", "1.0.0");
+            return response;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _hash.Dispose();
+                _lock.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>A response body whose sender stopped: reads wait until they are cancelled.</summary>
+    private sealed class StalledStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class EndlessStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            buffer.AsSpan(offset, count).Fill((byte)'x');
+            return count;
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    /// <summary>Deterministic file content of any length, generated rather than stored.</summary>
+    private sealed class VirtualFile(long length, int seed = 0)
+    {
+        private int _opened;
+        private long _bytesRead;
+
+        public long Length => length;
+
+        public string Oid { get; } = Hash(length, seed);
+
+        public int Opened => _opened;
+
+        public long BytesRead => Interlocked.Read(ref _bytesRead);
+
+        public Stream Open()
+        {
+            Interlocked.Increment(ref _opened);
+            return new Content(length, seed, read => Interlocked.Add(ref _bytesRead, read));
+        }
+
+        private static string Hash(long length, int seed)
+        {
+            using var stream = new Content(length, seed, _ => { });
+            return Convert.ToHexStringLower(SHA256.HashData(stream));
+        }
+
+        private sealed class Content(long length, int seed, Action<int> counted) : Stream
+        {
+            public override bool CanRead => true;
+            public override bool CanSeek => true;
+            public override bool CanWrite => false;
+            public override long Length => length;
+            public override long Position { get; set; }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                int read = (int)Math.Max(0, Math.Min(count, length - Position));
+                for (int i = 0; i < read; i++) buffer[offset + i] = (byte)((Position + i) * 31 + seed);
+                Position += read;
+                counted(read);
+                return read;
+            }
+
+            public override long Seek(long offset, SeekOrigin origin) => Position = origin switch
+            {
+                SeekOrigin.Begin => offset,
+                SeekOrigin.Current => Position + offset,
+                _ => length + offset,
+            };
+
+            public override void Flush() { }
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        }
+    }
+
+    /// <summary>
+    /// Runs retry delays at once. The two-minute idle timeout never elapses, and the time allowed
+    /// for an error body elapses only when a test asks for it.
+    /// </summary>
+    private sealed class InstantDelays(bool expireFailureDetails = false) : TimeProvider
+    {
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            bool expires = dueTime == HostedGitLfsTransferAgent.FailureDetailTimeout
+                ? expireFailureDetails
+                : dueTime < HostedGitLfsTransferAgent.IdleTimeout;
+            if (expires) ThreadPool.QueueUserWorkItem(_ => callback(state));
+            return new Timer();
+        }
+
+        private sealed class Timer : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+            public void Dispose() { }
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+}
