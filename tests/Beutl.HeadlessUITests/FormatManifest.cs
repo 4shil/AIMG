@@ -328,3 +328,334 @@ internal static partial class FormatManifest
 
         text.Section(
             "Enums",
+            "Every enum that the types above write values of, with what each member is written as: the enums among the",
+            "types of the values a default instance writes, the type arguments of the closed types above (the T of",
+            "KeyFrame<T> and of a node's port) and the keys of the value types below.",
+            "  numbers  A member is written as its number. Inserting or reordering members changes what files mean.",
+            "  names    A member is written as its name. Renaming a member stops saved files from loading it.",
+            "A pull request that changes this section says whether it needs a migration or a raised format floor.");
+        foreach ((string name, Type type) in enums)
+        {
+            string[] members = Enum.GetNames(type);
+            string[] written = members
+                .Select(member => JsonSerializer
+                    .SerializeToNode(Enum.Parse(type, member), type, JsonHelper.SerializerOptions)!
+                    .ToJsonString())
+                .ToArray();
+            text.Line(name);
+            text.Line(written.Any(value => value.StartsWith('"')) ? "  names" : "  numbers");
+            for (int i = 0; i < members.Length; i++)
+            {
+                text.Line($"  {members[i]} = {written[i]}");
+            }
+        }
+
+        text.Section(
+            "Value types",
+            "Every struct among those values that System.Text.Json writes as an object rather than with a converter of",
+            "its own, with the keys it writes: the names of its public properties. Renaming one renames its key.");
+        foreach ((string name, JsonTypeInfo info) in objects)
+        {
+            string[] keys = info.Properties.Select(property => property.Name).Order(StringComparer.Ordinal).ToArray();
+            text.Line(name);
+            text.Line($"  keys: {string.Join(", ", keys)}");
+        }
+    }
+
+    // Follows JsonSerializationContext.Serialize: only what it leaves to System.Text.Json is an enum or a struct here.
+    private static void AddValueType(
+        Type type,
+        SortedDictionary<string, Type> enums,
+        SortedDictionary<string, JsonTypeInfo> objects,
+        HashSet<Type> visited)
+    {
+        if (type.ContainsGenericParameters || !visited.Add(type))
+            return;
+
+        if (Nullable.GetUnderlyingType(type) is { } underlying)
+        {
+            AddValueType(underlying, enums, objects, visited);
+        }
+        else if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Optional<>))
+        {
+            AddValueType(type.GenericTypeArguments[0], enums, objects, visited);
+        }
+        else if (type.IsEnum)
+        {
+            enums.Add(Discriminator(type), type);
+        }
+        else if (type == typeof(string)
+                 || type == typeof(Unit)
+                 || typeof(ICoreSerializable).IsAssignableFrom(type)
+                 || typeof(IReference).IsAssignableFrom(type)
+                 || typeof(JsonNode).IsAssignableFrom(type)
+                 || JsonSerializationContext.HasOwnJsonConverter(type))
+        {
+        }
+        else if (ItemType(type) is { } itemType)
+        {
+            AddValueType(itemType, enums, objects, visited);
+        }
+        else if (type.IsValueType
+                 && JsonHelper.SerializerOptions.GetTypeInfo(type) is { Kind: JsonTypeInfoKind.Object } info)
+        {
+            objects.Add(Discriminator(type), info);
+            foreach (JsonPropertyInfo property in info.Properties)
+            {
+                AddValueType(property.PropertyType, enums, objects, visited);
+            }
+        }
+    }
+
+    // A dictionary keyed by strings is written as an object of its values, and other collections item by item.
+    private static Type? ItemType(Type type)
+    {
+        if (type.IsArray)
+            return type.GetElementType();
+
+        Type[] interfaces = type.IsInterface ? [type, .. type.GetInterfaces()] : type.GetInterfaces();
+        Type? dictionary = interfaces.FirstOrDefault(face =>
+            face.IsGenericType
+            && face.GetGenericTypeDefinition() is var definition
+            && (definition == typeof(IDictionary<,>) || definition == typeof(IReadOnlyDictionary<,>))
+            && face.GenericTypeArguments[0] == typeof(string));
+        if (dictionary is not null)
+            return dictionary.GenericTypeArguments[1];
+
+        return interfaces
+            .FirstOrDefault(face => face.IsGenericType && face.GetGenericTypeDefinition() == typeof(IEnumerable<>))
+            ?.GenericTypeArguments[0];
+    }
+
+    private static void WriteExtensionNames(ManifestText text, Type[] types)
+    {
+        Type[] classes = types
+            .Where(type => type is { IsClass: true, IsAbstract: false, ContainsGenericParameters: false })
+            .ToArray();
+        Dictionary<Type, Extension?> extensions = classes
+            .Where(typeof(Extension).IsAssignableFrom)
+            .ToDictionary(type => type, CreateExtension);
+
+        text.Section(
+            "Tool tabs",
+            "Every ToolTabExtension, by the $type a dock layout writes for it (tools[].extension in the view state of",
+            "a scene and in dock-layout-presets.json), which is also the key that pins it (View.PinnedToolTabs in",
+            "settings.json). The id is the tools[].id that BeutlToolDockable.CreateId gives it, with <guid> in place",
+            "of a GUID it generates.");
+        var toolTabs = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach ((Type type, Extension? extension) in extensions)
+        {
+            if (!typeof(ToolTabExtension).IsAssignableFrom(type))
+                continue;
+
+            string discriminator = Discriminator(type);
+            if (extension is not ToolTabExtension toolTab)
+            {
+                toolTabs.Add(discriminator, "(no instance)");
+                continue;
+            }
+
+            if (NewToolTabDockable.GetPinKey(toolTab) != discriminator)
+                throw new InvalidOperationException($"The pin key of {type} is no longer its $type.");
+
+            toolTabs.Add(discriminator, DockId(toolTab));
+        }
+
+        foreach ((string discriminator, string id) in toolTabs)
+        {
+            text.Line(discriminator);
+            text.Line($"  id: {id}");
+        }
+
+        text.Section(
+            "Keymap",
+            "keymap.json: the id of every context command of every ViewExtension.");
+        var keymap = extensions.Values.SelectMany(extension => extension switch
+        {
+            ViewExtension view => view.ContextCommands,
+            ToolWindowExtension toolWindow => toolWindow.ContextCommands,
+            _ => [],
+        }).Select(definition => definition.Id);
+
+        WriteLines(text, keymap);
+
+        text.Section(
+            "Decoders",
+            "Extension.DecoderPriority in settings.json: the $type of every IDecoderInfo.");
+        WriteLines(text, classes.Where(typeof(IDecoderInfo).IsAssignableFrom).Select(Discriminator));
+
+        text.Section(
+            "Editors",
+            "Extension.EditorExtensions in settings.json: the $type of every EditorExtension.");
+        WriteLines(text, classes.Where(typeof(EditorExtension).IsAssignableFrom).Select(Discriminator));
+
+        text.Section(
+            "Outputs",
+            "Extension in output-profile.json and output-presets.json: the $type of every OutputExtension.");
+        WriteLines(text, classes.Where(typeof(OutputExtension).IsAssignableFrom).Select(Discriminator));
+
+        text.Section(
+            "Encoders",
+            "SelectedEncoder in output-profile.json and output-presets.json: the $type of every",
+            "ControllableEncodingExtension.");
+        WriteLines(text, classes.Where(typeof(ControllableEncodingExtension).IsAssignableFrom).Select(Discriminator));
+
+        text.Section(
+            "Extension settings",
+            "extensionsSettings.json: the full name of every extension that has settings, which keys them, and the",
+            "$type of the settings.");
+        var settings = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach ((Type type, Extension? extension) in extensions)
+        {
+            if (extension?.Settings is { } extensionSettings)
+            {
+                settings.Add(type.FullName!, Discriminator(extensionSettings.GetType()));
+            }
+        }
+
+        foreach ((string name, string settingsType) in settings)
+        {
+            text.Line(name);
+            text.Line($"  settings: {settingsType}");
+        }
+
+        text.Section(
+            "Extensions without an instance",
+            "Extensions with neither a static Instance nor a public parameterless constructor. Their context commands",
+            "and settings are not listed above.");
+        WriteLines(text, extensions.Where(pair => pair.Value is null).Select(pair => pair.Key.FullName!));
+    }
+
+    // The id BeutlToolDockable gives a new tool, which a dock layout saves as tools[].id. A tool that can be open more
+    // than once gets a new GUID each time, so the GUID is replaced, and nothing else.
+    private static string DockId(ToolTabExtension extension)
+        => GeneratedGuid().Replace(BeutlToolDockable.CreateId(extension), "<guid>");
+
+    [GeneratedRegex("[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}")]
+    private static partial Regex GeneratedGuid();
+
+    // The instance the app registers: the extension's static Instance, or one made with its public parameterless
+    // constructor, as the media backends built into the app are.
+    private static Extension? CreateExtension(Type type)
+    {
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly;
+        object? instance = type.GetField("Instance", flags)?.GetValue(null)
+                           ?? type.GetProperty("Instance", flags)?.GetValue(null);
+        if (instance is Extension extension && extension.GetType() == type)
+            return extension;
+
+        return type.GetConstructor(Type.EmptyTypes) is null ? null : (Extension)Activator.CreateInstance(type)!;
+    }
+
+    private static void WriteLines(ManifestText text, IEnumerable<string> lines)
+    {
+        foreach (string line in lines.Distinct().Order(StringComparer.Ordinal))
+        {
+            text.Line(line);
+        }
+    }
+
+    // The $type JsonHelper.WriteDiscriminator writes. TypeNameFormatter cannot format an open generic type (it
+    // recurses into the declaring type of each generic parameter), so a generic definition is written by the same
+    // rules with its parameter names. Those rules are checked against TypeNameFormatter for every other type here.
+    private static string Discriminator(Type type)
+    {
+        if (type.ContainsGenericParameters)
+            return FormatName(type);
+
+        var node = new JsonObject();
+        node.WriteDiscriminator(type);
+        string discriminator = node["$type"]!.GetValue<string>();
+        if (FormatName(type) != discriminator)
+        {
+            throw new InvalidOperationException(
+                $"FormatManifest.FormatName no longer follows TypeNameFormatter for {type}: "
+                + $"'{FormatName(type)}' instead of '{discriminator}'.");
+        }
+
+        return discriminator;
+    }
+
+    // TypeNameFormatter's rules: the assembly in [], the namespace without the assembly name it starts with
+    // ("global:" when there is none), then ':' and the name of each declaring type and of the type itself, with the
+    // generic arguments in <>.
+    private static string FormatName(Type type)
+    {
+        if (type.IsGenericParameter)
+            return type.Name;
+
+        string assembly = type.Assembly.GetName().Name!;
+        string? ns = type.Namespace;
+        var builder = new StringBuilder();
+        builder.Append('[').Append(assembly).Append(']');
+        builder.Append(ns is null
+            ? "global:"
+            : ns.StartsWith(assembly, StringComparison.Ordinal) ? ns[assembly.Length..] : ns);
+        AppendTypeName(builder, type);
+        return builder.ToString();
+    }
+
+    private static void AppendTypeName(StringBuilder builder, Type type)
+    {
+        if (type.IsNested && type.DeclaringType is { } declaringType)
+        {
+            AppendTypeName(builder, declaringType);
+        }
+
+        int arity = type.Name.IndexOf('`');
+        builder.Append(':').Append(arity < 0 ? type.Name : type.Name[..arity]);
+        if (type.IsGenericType)
+        {
+            builder.Append('<').AppendJoin(", ", type.GetGenericArguments().Select(FormatName)).Append('>');
+        }
+    }
+
+    // Re-implements the interface that types write through, so that code checking for a JsonSerializationContext still
+    // finds one. The runtime type is recorded too, since a value declared as object is written as its runtime type.
+    private sealed class ValueRecorder(Type ownerType) : JsonSerializationContext(ownerType), ICoreSerializationContext
+    {
+        public HashSet<Type> Types { get; } = [];
+
+        void ICoreSerializationContext.SetValue<T>(string name, T? value) where T : default
+        {
+            Types.Add(typeof(T));
+            if (value is not null)
+                Types.Add(value.GetType());
+
+            SetValue(name, value);
+        }
+    }
+
+    // Writes "\n" line endings and no trailing whitespace on every OS.
+    private sealed class ManifestText
+    {
+        private readonly StringBuilder _builder = new();
+
+        public void Raw(string text)
+        {
+            foreach (string line in text.ReplaceLineEndings("\n").Split('\n'))
+            {
+                Line(line);
+            }
+        }
+
+        public void Section(string title, params string[] description)
+        {
+            Line("");
+            Line($"## {title}");
+            foreach (string line in description)
+            {
+                Line($"# {line}");
+            }
+
+            Line("");
+        }
+
+        public void Line(string line)
+        {
+            _builder.Append(line.TrimEnd()).Append('\n');
+        }
+
+        public override string ToString() => _builder.ToString();
+    }
+}

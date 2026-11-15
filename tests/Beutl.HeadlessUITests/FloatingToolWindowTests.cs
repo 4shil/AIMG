@@ -319,3 +319,325 @@ public sealed class FloatingToolWindowTests
         scene.Main.MouseUp(over, MouseButton.Left);
         HeadlessTestHelpers.Render(2);
 
+        Assert.That(BeutlDockFactory.TabsOf(window.Window!), Is.EquivalentTo(new IDockable[] { scene.Library, scene.Timeline }));
+    }
+
+    // Nothing else shows the preview, and it cannot be opened again.
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task The_preview_goes_back_into_the_dock_as_its_window_closes(bool withButton)
+    {
+        await using Scene scene = await Scene.CreateAsync($"floating-preview-{withButton}");
+        IDockable? home = scene.Preview.Owner;
+        FloatingToolWindow window = scene.Float(scene.Preview);
+
+        if (withButton)
+            HeadlessTestHelpers.Click(window.GetVisualDescendants().OfType<Button>().Single(button => button.Name == "CloseButton"));
+        else
+            window.Close();
+
+        HeadlessTestHelpers.Render(2);
+        Assert.Multiple(() =>
+        {
+            Assert.That(scene.Preview.Owner, Is.SameAs(home));
+            Assert.That(((IDock)home!).VisibleDockables, Does.Contain(scene.Preview));
+            Assert.That(window.IsVisible, Is.False);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task The_close_button_closes_all_tabs_of_the_window()
+    {
+        await using Scene scene = await Scene.CreateAsync("floating-close");
+        FloatingToolWindow window = scene.Float(scene.Library);
+        scene.Factory.MoveDockable((IDock)scene.Timeline.Owner!, (IDock)scene.Library.Owner!, scene.Timeline, null);
+        HeadlessTestHelpers.Render(2);
+
+        HeadlessTestHelpers.Click(window.GetVisualDescendants().OfType<Button>().Single(button => button.Name == "CloseButton"));
+        HeadlessTestHelpers.Render(2);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(scene.Factory.EnumerateTools(), Does.Not.Contain(scene.Library).And.Not.Contain(scene.Timeline));
+            Assert.That(window.IsVisible, Is.False);
+        });
+    }
+
+    // Its buttons would be out of reach.
+    [AvaloniaTest]
+    public async Task A_window_opens_inside_the_screen()
+    {
+        await using Scene scene = await Scene.CreateAsync("floating-screen");
+        PixelRect area = scene.Main.Screens.ScreenFromWindow(scene.Main)!.WorkingArea;
+
+        scene.Factory.SplitToWindow(
+            (IDock)scene.Library.Owner!, scene.Library, area.Right - 200, area.Bottom - 150, 500, 400, null);
+        HeadlessTestHelpers.Render(2);
+        FloatingToolWindow window = scene.WindowOf(scene.Library)!;
+        Assert.That(
+            new PixelRect(window.Position, PixelSize.FromSize(window.ClientSize, 1)),
+            Is.EqualTo(new PixelRect(area.Right - 500, area.Bottom - 400, 500, 400)));
+    }
+
+    // Over the main window, which owns it, but not over dialogs and other applications.
+    [AvaloniaTest]
+    public async Task A_window_belongs_to_the_main_window_and_is_not_above_everything()
+    {
+        await using Scene scene = await Scene.CreateAsync("floating-owner");
+        FloatingToolWindow window = scene.Float(scene.Library);
+
+        Assert.That((window.Topmost, window.Owner), Is.EqualTo((false, (WindowBase)scene.Main)));
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task The_windows_of_a_layout_go_as_another_one_takes_its_place(bool resets)
+    {
+        await using Scene scene = await Scene.CreateAsync($"floating-layout-{resets}");
+        FloatingToolWindow library = scene.Float(scene.Library);
+        FloatingToolWindow preview = scene.Float(scene.Preview);
+
+        if (resets)
+            scene.Editor.DockHost.ResetLayout();
+        else
+            scene.Editor.DockHost.ApplyBuiltInLayout(BuiltInDockLayout.Portrait);
+        HeadlessTestHelpers.Render(2);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That((library.IsVisible, preview.IsVisible), Is.EqualTo((false, false)));
+            Assert.That(scene.Factory.HostWindows, Is.Empty);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task The_window_of_the_preview_goes_with_its_scene()
+    {
+        await using Scene scene = await Scene.CreateAsync("floating-preview-scene");
+        FloatingToolWindow window = scene.Float(scene.Preview);
+        int closed = 0;
+        window.Closed += (_, _) => closed++;
+
+        await TestShell.Editor.CloseTabItem(scene.Editor.Scene);
+        HeadlessTestHelpers.Settle();
+
+        Assert.That((window.IsVisible, closed), Is.EqualTo((false, 1)));
+    }
+
+    // With its owner a window closes, and its tools with it. The editor is shown again as the user comes back to its scene.
+    [AvaloniaTest]
+    public async Task A_window_does_not_go_with_another_one_that_was_floated_before_it()
+    {
+        await using Scene scene = await Scene.CreateAsync("floating-two-windows");
+        FloatingToolWindow first = scene.Float(scene.Library);
+        object? editor = scene.Main.Content;
+        scene.Main.Content = null;
+        HeadlessTestHelpers.Render();
+        scene.Main.Content = editor;
+        HeadlessTestHelpers.Render(2);
+        FloatingToolWindow second = scene.Float(scene.Timeline);
+
+        first.DockBack();
+        HeadlessTestHelpers.Render(2);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(second.Owner, Is.SameAs(scene.Main));
+            Assert.That((first.IsVisible, second.IsVisible), Is.EqualTo((false, true)));
+            Assert.That(scene.WindowOf(scene.Timeline), Is.SameAs(second));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Only_the_pane_at_the_top_right_keeps_clear_of_the_buttons_and_every_pane_leaves_room_to_move_the_window()
+    {
+        await using Scene scene = await Scene.CreateAsync("floating-split");
+        FloatingToolWindow window = scene.Float(scene.Library);
+        window.Width = 640;
+        IDockable timeline = scene.Timeline;
+        IToolDock right = AddPane(DockOperation.Right);
+        scene.Factory.MoveDockable((IDock)timeline.Owner!, right, timeline, null);
+        for (int i = 0; i < 8; i++)
+            scene.Factory.OpenNewToolTab((IToolDock)scene.Library.Owner!);
+        for (int i = 0; i < 8; i++)
+            scene.Factory.OpenNewToolTab(right);
+        HeadlessTestHelpers.Render(4);
+        FrameClock.SkipMotion(window);
+
+        Rect buttons = PlaceOf(window.GetVisualDescendants().OfType<FloatingWindowButtons>().Single());
+        Assert.Multiple(() =>
+        {
+            Assert.That((buttons.Right, buttons.Top), Is.EqualTo((window.ClientSize.Width, 0d)));
+            Assert.That(FreeRoom(scene.Library), Is.InRange(32, 60));
+            Assert.That(FreeRoom(timeline), Is.InRange(32 + buttons.Width, 60 + buttons.Width));
+        });
+
+        IToolDock AddPane(DockOperation side)
+        {
+            IToolDock pane = scene.Factory.CreateToolDock();
+            pane.VisibleDockables = scene.Factory.CreateList<IDockable>();
+            scene.Factory.SplitToDock((IDock)scene.Library.Owner!, pane, side);
+            return pane;
+        }
+
+        // Beside the tabs and the add button.
+        double FreeRoom(IDockable tab)
+        {
+            ToolTabHeaderPanel header = window.GetVisualDescendants().OfType<ToolTabHeaderPanel>()
+                .Single(header => ReferenceEquals(header.DataContext, tab.Owner));
+            Rect add = PlaceOf(header.GetVisualDescendants().OfType<ToolTabAddButton>().Single());
+            return PlaceOf(header).Right - add.Right;
+        }
+
+        Rect PlaceOf(Visual visual) => new(visual.TranslatePoint(default, window)!.Value, visual.Bounds.Size);
+    }
+
+    [AvaloniaTest]
+    public async Task The_menu_of_a_tab_offers_what_can_be_done_where_the_tab_is()
+    {
+        await using Scene scene = await Scene.CreateAsync("floating-menu");
+        string[] docked = [.. OpenMenu(scene.Main, scene.Library).Select(item => $"{item.Header}".Replace("_", ""))];
+        FloatingToolWindow window = scene.Float(scene.Library);
+        string[] alone = [.. OpenMenu(window, scene.Library).Select(item => $"{item.Header}".Replace("_", ""))];
+        scene.Factory.OpenNewToolTab((IToolDock)scene.Library.Owner!);
+        HeadlessTestHelpers.Render(2);
+        string[] besideAnother = [.. OpenMenu(window, scene.Library).Select(item => $"{item.Header}".Replace("_", ""))];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(docked, Is.EqualTo(new[] { "Float", "Float all", "Auto Hide", "Close" }));
+            Assert.That(alone, Is.EqualTo(new[] { "Dock", "Close" }));
+            Assert.That(besideAnother, Is.EqualTo(new[] { "Float", "Dock", "Close" }));
+        });
+    }
+
+    // The pointer rests over a pane that would take the tab.
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Ctrl_floats_a_dragged_tab_where_it_would_dock(bool letsGo)
+    {
+        using var scene = new DockMotionScene();
+        List<DragPreviewWindow> opened = [];
+        using IDisposable watch = Window.WindowOpenedEvent.AddClassHandler<DragPreviewWindow>((window, _) => opened.Add(window));
+        IDockable tool = scene.Left.VisibleDockables![1];
+        Point from = HeadlessTestHelpers.Center(scene.TabOf(tool), scene.Window);
+        Point over = HeadlessTestHelpers.Center(scene.PaneOf(scene.Center), scene.Window);
+        scene.Window.MouseMove(from);
+        scene.Window.MouseDown(from, MouseButton.Left);
+        scene.Window.MouseMove(from + new Vector(12, 12), RawInputModifiers.LeftMouseButton);
+        scene.Window.MouseMove(from + new Vector(20, 80), RawInputModifiers.LeftMouseButton);
+        scene.Window.MouseMove(over, RawInputModifiers.LeftMouseButton);
+        var carried = (DragPreviewControl)opened.Single().Content!;
+        List<string> says = [carried.Status];
+
+        scene.Window.KeyPress(Key.LeftCtrl, RawInputModifiers.Control, PhysicalKey.ControlLeft, null);
+        says.Add(carried.Status);
+        if (letsGo)
+        {
+            scene.Window.KeyRelease(Key.LeftCtrl, RawInputModifiers.None, PhysicalKey.ControlLeft, null);
+            says.Add(carried.Status);
+        }
+
+        scene.Window.MouseUp(over, MouseButton.Left, letsGo ? RawInputModifiers.None : RawInputModifiers.Control);
+        HeadlessTestHelpers.Settle();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(says, Is.EqualTo(letsGo ? new[] { "Dock", "Float", "Dock" } : ["Dock", "Float"]));
+            Assert.That(ReferenceEquals(tool.Owner, scene.Center), Is.EqualTo(letsGo));
+            Assert.That(tool.Owner, Is.Not.SameAs(scene.Left));
+        });
+    }
+
+    public enum Way
+    {
+        Button,
+        DoubleClick,
+        Menu,
+    }
+
+    private static ToolTabStripItem TabOf(Visual root, IDockable tool)
+        => root.GetVisualDescendants().OfType<ToolTabStripItem>().Single(tab => ReferenceEquals(tab.DataContext, tool));
+
+    // The second press can close the window.
+    private static void DoubleClick(Window window, Point at)
+    {
+        window.MouseMove(at);
+        window.MouseDown(at, MouseButton.Left);
+        window.MouseUp(at, MouseButton.Left);
+        window.MouseDown(at, MouseButton.Left);
+        if (window.IsVisible) window.MouseUp(at, MouseButton.Left);
+        HeadlessTestHelpers.Render();
+    }
+
+    // The entries that the menu of the tab shows.
+    private static MenuItem[] OpenMenu(TopLevel topLevel, IDockable tool)
+    {
+        ToolTabStripItem tab = TabOf(topLevel, tool);
+        HeadlessTestHelpers.Click(tab, button: MouseButton.Right, ticks: 2);
+        ContextMenu menu = tab.GetVisualDescendants().OfType<Control>().Prepend(tab)
+            .Select(control => control.ContextMenu).First(menu => menu is not null)!;
+        Assert.That(menu.IsOpen, Is.True);
+        MenuItem[] shown = [.. menu.Items.OfType<MenuItem>().Where(item => item is { IsVisible: true, IsEffectivelyEnabled: true })];
+        menu.Close();
+        HeadlessTestHelpers.Render();
+        return shown;
+    }
+
+    // An editor in a window of its own.
+    private sealed class Scene : IAsyncDisposable
+    {
+        private Scene(Window main, EditViewModel editor)
+        {
+            Main = main;
+            Editor = editor;
+            Library = Factory.EnumerateTools().First(tool => tool.ToolContext is LibraryTabViewModel);
+            Timeline = Factory.EnumerateTools().First(tool => tool.ToolContext is TimelineTabViewModel);
+            Preview = BeutlDockFactory.Traverse(editor.DockHost.Layout.Value).OfType<PlayerToolDockable>().Single();
+        }
+
+        public Window Main { get; }
+
+        public EditViewModel Editor { get; }
+
+        public BeutlDockFactory Factory => Editor.DockHost.Factory;
+
+        public BeutlToolDockable Library { get; }
+
+        public BeutlToolDockable Timeline { get; }
+
+        public PlayerToolDockable Preview { get; }
+
+        public static async Task<Scene> CreateAsync(string name)
+        {
+            await TestReset.ResetShellAsync();
+            EditViewModel editor = await TestShell.OpenNewSceneEditorAsync(name);
+            var main = new Window { Content = new EditView { DataContext = editor }, Width = 1200, Height = 760 };
+            main.Show();
+            HeadlessTestHelpers.Render(3);
+            return new Scene(main, editor);
+        }
+
+        public FloatingToolWindow? WindowOf(IDockable tool)
+            => Factory.FindRoot(tool, _ => true)?.Window?.Host as FloatingToolWindow;
+
+        public FloatingToolWindow Float(IDockable tool)
+        {
+            Factory.FloatDockable(tool);
+            HeadlessTestHelpers.Render(2);
+            return WindowOf(tool)!;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            foreach (IHostWindow window in Factory.HostWindows.ToArray())
+                window.Exit();
+            Main.Close();
+            HeadlessTestHelpers.Settle();
+            await TestReset.ResetShellAsync();
+        }
+    }
+}

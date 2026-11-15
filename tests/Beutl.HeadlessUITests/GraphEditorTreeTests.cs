@@ -431,3 +431,436 @@ public class GraphEditorTreeTests
         }
         finally { copied?.Dispose(); view.DataContext = null; }
 
+        void Switch()
+        {
+            if (switched) return;
+            switched = true;
+            scope.Model.SelectedTreeItem.Value = height;
+            Assert.That(scope.Model.SelectedAnimation.Value, Is.Not.SameAs(old));
+            Assert.That(old.IsDisposed, Is.False);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Animation_button_preserves_the_value_and_undo_keeps_the_property_visible()
+    {
+        using var scope = await TreeScope.CreateAsync();
+        var item = scope.Find(scope.Shape.Width);
+        int undo = scope.Base.Model.HistoryManager.UndoCount;
+        scope.AnimationButton(item).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        HeadlessTestHelpers.Render(3);
+        var animation = (KeyFrameAnimation<float>)scope.Shape.Width.GetKeyFrameAnimation()!;
+        Assert.That(animation.KeyFrames, Has.Count.EqualTo(1));
+        Assert.That(animation.KeyFrames[0].Value, Is.EqualTo(240));
+        Assert.That(animation.KeyFrames[0].KeyTime.Value, Is.EqualTo(MediaTime.Zero));
+        Assert.That(scope.Model.SelectedAnimation.Value!.Animation, Is.SameAs(animation));
+        Assert.That(scope.Model.SelectedTreeItem.Value, Is.SameAs(item));
+        Assert.That(scope.Base.Model.HistoryManager.UndoCount, Is.EqualTo(undo + 1));
+        scope.Model.EnableAnimation(item);
+        Assert.That(scope.Shape.Width.GetKeyFrameAnimation(), Is.SameAs(animation));
+        Assert.That(scope.Base.Model.HistoryManager.UndoCount, Is.EqualTo(undo + 1));
+        scope.Base.Model.HistoryManager.Undo();
+        HeadlessTestHelpers.Render(3);
+        Assert.That(scope.Shape.Width.GetKeyFrameAnimation(), Is.Null);
+        Assert.That(scope.Find(scope.Shape.Width), Is.SameAs(item));
+        Assert.That(item.HasAnimation.Value, Is.False);
+        Assert.That(scope.Model.SelectedAnimation.Value, Is.Null);
+        Assert.That(scope.Model.TreeItems, Is.Not.Empty);
+        scope.Base.Model.HistoryManager.Redo();
+        HeadlessTestHelpers.Render(3);
+        Assert.That(scope.Model.SelectedAnimation.Value!.Animation, Is.SameAs(animation));
+        Assert.That(item.HasAnimation.Value, Is.True);
+        scope.Model.EnableAnimation(scope.Find(scope.Shape.Fill));
+        Assert.That(scope.Shape.Fill.GetKeyFrameAnimation(), Is.Null, "An object-valued non-animatable property must remain unchanged.");
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public async Task Animation_button_toggles_keys_at_the_playhead_and_tracks_its_icon(bool globalClock, bool light)
+    {
+        using var scope = await TreeScope.CreateAsync(light: light);
+        var item = scope.Find(scope.Shape.Width);
+        var button = scope.AnimationButton(item);
+        var icon = button.GetVisualDescendants().OfType<FluentIcon>().Single(x => x.Name == "symbolIcon");
+        Assert.That(ToolTip.GetTip(button), Is.EqualTo(Strings.EnableAnimation));
+        Assert.That(icon.Icon, Is.EqualTo(Icon.Timer));
+        scope.Base.Model.Element!.Start.Value = MediaTime.FromSeconds(2);
+        double origin = globalClock ? 2 : 0;
+        var animation = new KeyFrameAnimation<float> { UseGlobalClock = { Value = globalClock } };
+        animation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.FromSeconds(origin) }, Value = { Value = 100 } });
+        animation.KeyFrames.Add(new KeyFrame<float>
+        {
+            KeyTime = { Value = MediaTime.FromSeconds(origin + 2) },
+            Value = { Value = 500 },
+            Easing = { Value = new SplineEasing(1f / 3, 0, 2f / 3, 1) }
+        });
+        scope.Shape.Width.SetKeyFrameAnimation(animation);
+        scope.Base.Model.Seek(MediaTime.FromSeconds(3.007));
+        scope.Base.Model.HistoryManager.Commit();
+        HeadlessTestHelpers.Render(3);
+        Assert.That(icon.Icon, Is.EqualTo(Icon.Diamond));
+        Assert.That(icon.IconVariant, Is.EqualTo(IconVariant.Regular));
+        Assert.That((string)ToolTip.GetTip(button)!, Does.StartWith(CommandNames.InsertKeyFrame));
+        MediaTime keyTime = MediaTime.FromSeconds(origin + 1);
+        float[] samples = [animation.Interpolate(MediaTime.FromSeconds(origin + 0.5)), animation.Interpolate(keyTime),
+            animation.Interpolate(MediaTime.FromSeconds(origin + 1.5))];
+        int undo = scope.Base.Model.HistoryManager.UndoCount;
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        HeadlessTestHelpers.Render(3);
+        Assert.That(animation.KeyFrames, Has.Count.EqualTo(3));
+        Assert.That(animation.KeyFrames[1].KeyTime.Value, Is.EqualTo(keyTime));
+        Assert.That(animation.KeyFrames[1].Value, Is.EqualTo(samples[1]).Within(0.001));
+        Assert.That(animation.Interpolate(MediaTime.FromSeconds(origin + 0.5)), Is.EqualTo(samples[0]).Within(0.001));
+        Assert.That(animation.Interpolate(MediaTime.FromSeconds(origin + 1.5)), Is.EqualTo(samples[2]).Within(0.001));
+        Assert.That(icon.IconVariant, Is.EqualTo(IconVariant.Filled));
+        Assert.That((string)ToolTip.GetTip(button)!, Does.StartWith(CommandNames.RemoveKeyFrame));
+        Assert.That(scope.Base.Model.HistoryManager.UndoCount, Is.EqualTo(undo + 1));
+
+        scope.Base.Model.Seek(MediaTime.FromSeconds(3.08));
+        HeadlessTestHelpers.Render();
+        Assert.That(icon.IconVariant, Is.EqualTo(IconVariant.Regular));
+        scope.Base.Model.Seek(MediaTime.FromSeconds(3.015));
+        HeadlessTestHelpers.Render();
+        Assert.That(icon.IconVariant, Is.EqualTo(IconVariant.Filled), "The indicator must use the same frame rounding as key insertion.");
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        HeadlessTestHelpers.Render(3);
+        Assert.That(animation.KeyFrames, Has.Count.EqualTo(2));
+        Assert.That(item.HasAnimation.Value, Is.True);
+        Assert.That(icon.IconVariant, Is.EqualTo(IconVariant.Regular));
+        Assert.That(scope.Base.Model.HistoryManager.UndoCount, Is.EqualTo(undo + 2));
+        scope.Base.Model.HistoryManager.Undo();
+        HeadlessTestHelpers.Render(3);
+        Assert.That(animation.KeyFrames, Has.Count.EqualTo(3));
+        Assert.That(icon.IconVariant, Is.EqualTo(IconVariant.Filled));
+        scope.Base.Model.HistoryManager.Undo();
+        HeadlessTestHelpers.Render(3);
+        Assert.That(animation.KeyFrames, Has.Count.EqualTo(2));
+        Assert.That(icon.IconVariant, Is.EqualTo(IconVariant.Regular));
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Animation_button_context_menu_removes_the_animation_and_undo_restores_it(bool light)
+    {
+        using var scope = await TreeScope.CreateAsync(light: light);
+        var item = scope.Find(scope.Shape.Width);
+        var button = scope.AnimationButton(item);
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        HeadlessTestHelpers.Render(3);
+        var animation = scope.Shape.Width.GetKeyFrameAnimation();
+        int undo = scope.Base.Model.HistoryManager.UndoCount;
+        Point point = button.TranslatePoint(new Point(button.Bounds.Width / 2, button.Bounds.Height / 2), scope.Base.Window)!.Value;
+        scope.Base.RightClick(point);
+        var menu = (FAMenuFlyout)button.ContextFlyout!;
+        Assert.That(menu.IsOpen, Is.True);
+        var remove = menu.Items.OfType<FAMenuFlyoutItem>().Single();
+        Assert.That(remove.Text, Is.EqualTo(CommandNames.DeleteAnimation));
+        Assert.That(remove.IsEnabled, Is.True);
+        Assert.That(scope.Shape.Width.GetKeyFrameAnimation(), Is.SameAs(animation));
+        remove.Focus();
+        scope.Base.Window.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.None, null);
+        scope.Base.Window.KeyRelease(Key.Enter, RawInputModifiers.None, PhysicalKey.None, null);
+        HeadlessTestHelpers.Render(3);
+        Assert.That(menu.IsOpen, Is.False);
+        Assert.That(scope.Shape.Width.GetKeyFrameAnimation(), Is.Null);
+        Assert.That(scope.Shape.Width.Value, Is.EqualTo(240));
+        Assert.That(item.HasAnimation.Value, Is.False);
+        Assert.That(ToolTip.GetTip(button), Is.EqualTo(Strings.EnableAnimation));
+        Assert.That(button.GetVisualDescendants().OfType<FluentIcon>().Single(x => x.Name == "symbolIcon").Icon, Is.EqualTo(Icon.Timer));
+        Assert.That(scope.Model.SelectedAnimation.Value, Is.Null);
+        Assert.That(scope.Model.SelectedTreeItem.Value, Is.SameAs(item));
+        Assert.That(scope.Base.Model.HistoryManager.UndoCount, Is.EqualTo(undo + 1));
+        scope.Base.Model.HistoryManager.Undo();
+        HeadlessTestHelpers.Render(3);
+        Assert.That(scope.Shape.Width.GetKeyFrameAnimation(), Is.SameAs(animation));
+        Assert.That(item.HasAnimation.Value, Is.True);
+        Assert.That(item.HasKeyFrame.Value, Is.True);
+        Assert.That(scope.Model.SelectedAnimation.Value!.Animation, Is.SameAs(animation));
+    }
+
+    [AvaloniaTest]
+    public async Task Removing_the_last_key_keeps_animation_enabled_and_clock_mode_changes_update_the_indicator()
+    {
+        using var scope = await TreeScope.CreateAsync();
+        var item = scope.Find(scope.Shape.Width);
+        scope.Model.EnableAnimation(item);
+        var animation = (KeyFrameAnimation<float>)scope.Shape.Width.GetKeyFrameAnimation()!;
+        scope.Base.Model.Element!.Start.Value = MediaTime.FromSeconds(1);
+        scope.Base.Model.Seek(MediaTime.FromSeconds(1));
+        HeadlessTestHelpers.Render(3);
+        Assert.That(item.HasKeyFrame.Value, Is.True);
+        animation.UseGlobalClock.Value = true;
+        Assert.That(item.HasKeyFrame.Value, Is.False);
+        animation.UseGlobalClock.Value = false;
+        Assert.That(item.HasKeyFrame.Value, Is.True);
+        scope.Base.Model.HistoryManager.Commit();
+        scope.AnimationButton(item).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        HeadlessTestHelpers.Render(3);
+        Assert.That(animation.KeyFrames, Is.Empty);
+        Assert.That(scope.Shape.Width.GetKeyFrameAnimation(), Is.SameAs(animation));
+        Assert.That(item.HasAnimation.Value, Is.True);
+        Assert.That(item.HasKeyFrame.Value, Is.False);
+    }
+
+    [AvaloniaTest]
+    public async Task Color_channels_share_an_animation_and_preserve_the_active_graph_when_switching()
+    {
+        using var scope = await TreeScope.CreateAsync();
+        var fill = scope.Find(scope.Shape.Fill);
+        var color = scope.Find(scope.Brush.Color);
+        fill.IsExpanded.Value = color.IsExpanded.Value = true;
+        HeadlessTestHelpers.Render(3);
+        scope.AnimationButton(color).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        HeadlessTestHelpers.Render(3);
+        var animation = (KeyFrameAnimation<Color>)scope.Brush.Color.GetKeyFrameAnimation()!;
+        Assert.That(animation.KeyFrames.Single().Value, Is.EqualTo(scope.Brush.Color.Value));
+        var graph = scope.Model.SelectedAnimation.Value!;
+        var tree = scope.View.FindControl<TreeView>("PropertiesTree")!;
+        foreach (var channel in color.Children)
+        {
+            tree.SelectedItem = channel;
+            HeadlessTestHelpers.Render();
+            Assert.That(scope.Model.SelectedTreeItem.Value, Is.SameAs(channel));
+            Assert.That(scope.Model.SelectedAnimation.Value, Is.SameAs(graph));
+            Assert.That(graph.SelectedView.Value!.Name, Is.EqualTo(channel.ChannelName));
+        }
+        scope.Model.Refresh();
+        Assert.That(scope.Model.SelectedAnimation.Value, Is.SameAs(graph));
+        Assert.That(graph.SelectedView.Value!.Name, Is.EqualTo("Alpha"));
+    }
+
+    [AvaloniaTest]
+    public async Task Replacing_a_nested_object_refreshes_its_properties_without_stale_animations()
+    {
+        using var scope = await TreeScope.CreateAsync();
+        var color = scope.Find(scope.Brush.Color);
+        scope.Model.EnableAnimation(color);
+        scope.Model.SelectedTreeItem.Value = color.Children[0];
+        var replacement = new SolidColorBrush(Colors.Blue);
+        scope.Base.Model.HistoryManager.ExecuteInTransaction(() => scope.Shape.Fill.Value = replacement, "Replace fill");
+        HeadlessTestHelpers.Render(3);
+        Assert.That(scope.Find(replacement.Color), Is.SameAs(color));
+        Assert.That(color.HasAnimation.Value, Is.False);
+        Assert.That(scope.Model.Items, Is.Empty);
+        Assert.That(scope.Model.SelectedAnimation.Value, Is.Null);
+        scope.Base.Model.HistoryManager.Undo();
+        HeadlessTestHelpers.Render(3);
+        Assert.That(scope.Find(scope.Brush.Color), Is.SameAs(color));
+        Assert.That(scope.Model.SelectedAnimation.Value!.Animation, Is.SameAs(scope.Brush.Color.GetKeyFrameAnimation()));
+        Assert.That(scope.Model.SelectedAnimation.Value.SelectedView.Value!.Name, Is.EqualTo("Red"));
+    }
+
+    [AvaloniaTest]
+    public async Task Dynamic_node_properties_remain_available_and_can_enable_animation()
+    {
+        using var scope = await TreeScope.CreateAsync();
+        var drawable = new NodeGraphDrawable();
+        var source = new LayerInputNode();
+        var port = new LayerInputNode.LayerInputPort<float>();
+        port.SetupProperty("Amount");
+        port.Property!.SetValue(42f);
+        source.Items.Add(port);
+        drawable.Model.Value!.Nodes.Add(source);
+        scope.Base.Model.Element!.Objects.Add(drawable);
+        HeadlessTestHelpers.Render(3);
+        var item = Flatten(scope.Model.TreeItems).Single(x => ReferenceEquals(x.Adapter, port.Property));
+        Assert.That(item.Name.Value, Is.EqualTo(port.Property.DisplayName));
+        Assert.That(item.CanAnimate.Value, Is.True);
+        scope.Model.EnableAnimation(item);
+        var animation = ((IAnimatablePropertyAdapter)port.Property).Animation as KeyFrameAnimation<float>;
+        Assert.That(animation, Is.Not.Null);
+        Assert.That(animation!.KeyFrames.Single().Value, Is.EqualTo(42));
+        Assert.That(scope.Model.SelectedAnimation.Value!.Animation, Is.SameAs(animation));
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Effect_and_transform_groups_show_children_directly_including_nested_groups(bool light)
+    {
+        using var scope = await TreeScope.CreateAsync(light: light);
+        var transforms = new TransformGroup();
+        var move = new TranslateTransform();
+        var nestedTransform = new TransformGroup();
+        var scale = new ScaleTransform();
+        nestedTransform.Children.Add(scale);
+        transforms.Children.Add(move);
+        transforms.Children.Add(nestedTransform);
+        var effects = new FilterEffectGroup();
+        var blur = new Blur();
+        var nestedEffect = new FilterEffectGroup();
+        var nestedBlur = new Blur();
+        nestedEffect.Children.Add(nestedBlur);
+        effects.Children.Add(blur);
+        effects.Children.Add(nestedEffect);
+        scope.Shape.Transform.Value = transforms;
+        scope.Shape.FilterEffect.Value = effects;
+        HeadlessTestHelpers.Render(3);
+        var transformRow = scope.Find(scope.Shape.Transform);
+        var effectRow = scope.Find(scope.Shape.FilterEffect);
+        var moveRow = scope.FindPair(move.X).Parent!;
+        var scaleRow = scope.Find(scale.Scale).Parent!;
+        var blurRow = scope.Find(blur.Sigma).Parent!;
+        var nestedBlurRow = scope.Find(nestedBlur.Sigma).Parent!;
+        Assert.That(transformRow.Children, Is.EqualTo(new[] { moveRow, scaleRow.Parent }));
+        Assert.That(effectRow.Children, Is.EqualTo(new[] { blurRow, nestedBlurRow.Parent }));
+        Assert.That(moveRow.Parent, Is.SameAs(transformRow));
+        Assert.That(scaleRow.Parent!.Parent, Is.SameAs(transformRow));
+        Assert.That(blurRow.Parent, Is.SameAs(effectRow));
+        Assert.That(nestedBlurRow.Parent!.Parent, Is.SameAs(effectRow));
+        Assert.That(Flatten(scope.Model.TreeItems).Any(x => ReferenceEquals(x.Property, transforms.Children)
+            || ReferenceEquals(x.Property, nestedTransform.Children) || ReferenceEquals(x.Property, effects.Children) || ReferenceEquals(x.Property, nestedEffect.Children)), Is.False);
+        transformRow.IsExpanded.Value = true;
+        effectRow.IsExpanded.Value = true;
+        scaleRow.Parent.IsExpanded.Value = true;
+        nestedBlurRow.Parent.IsExpanded.Value = true;
+        HeadlessTestHelpers.Render(3);
+    }
+
+    [AvaloniaTest]
+    public async Task Group_children_update_in_place_and_keep_the_selected_animation_when_reordered()
+    {
+        using var scope = await TreeScope.CreateAsync();
+        var transforms = new TransformGroup();
+        scope.Shape.Transform.Value = transforms;
+        HeadlessTestHelpers.Render(3);
+        var group = scope.Find(scope.Shape.Transform);
+        Assert.That(group.Children, Is.Empty, "An empty group must not show an empty Children row.");
+        var move = new TranslateTransform();
+        var scale = new ScaleTransform();
+        transforms.Children.Add(move);
+        transforms.Children.Add(scale);
+        HeadlessTestHelpers.Render(3);
+        var property = scope.Find(scale.Scale);
+        var moveRow = scope.FindPair(move.X).Parent!;
+        var scaleRow = property.Parent!;
+        Assert.That(group.Children, Is.EqualTo(new[] { moveRow, scaleRow }));
+        scope.Model.EnableAnimation(property);
+        var graph = scope.Model.SelectedAnimation.Value;
+        var saved = new JsonObject();
+        scope.Model.WriteToJson(saved);
+        transforms.Children.Move(0, 1);
+        HeadlessTestHelpers.Render(3);
+        Assert.That(group.Children, Is.EqualTo(new[] { scaleRow, moveRow }));
+        Assert.That(scope.Model.SelectedTreeItem.Value, Is.SameAs(property));
+        Assert.That(scope.Model.SelectedAnimation.Value, Is.SameAs(graph));
+        using var restored = new GraphEditorTabViewModel(scope.Base.Model.EditorContext);
+        restored.ReadFromJson(saved);
+        Assert.That(restored.SelectedAnimation.Value!.Animation, Is.SameAs(scale.Scale.GetKeyFrameAnimation()));
+        Assert.That(restored.SelectedTreeItem.Value!.Parent!.Parent!.Property, Is.SameAs(scope.Shape.Transform));
+        transforms.Children.Remove(move);
+        HeadlessTestHelpers.Render(3);
+        Assert.That(group.Children, Is.EqualTo(new[] { scaleRow }));
+        Assert.That(scope.Model.SelectedTreeItem.Value, Is.SameAs(property));
+    }
+
+    [AvaloniaTest]
+    public async Task Drawable_groups_keep_their_properties_and_show_child_objects_directly()
+    {
+        using var scope = await TreeScope.CreateAsync();
+        var group = new DrawableGroup();
+        var child = new EllipseShape();
+        group.Children.Add(child);
+        scope.Base.Model.Element!.Objects.Add(group);
+        HeadlessTestHelpers.Render(3);
+        var groupRow = scope.Model.TreeItems.Last();
+        Assert.That(scope.FindPair(child.Width).Parent!.Parent, Is.SameAs(groupRow));
+        Assert.That(scope.Find(group.Opacity).Parent, Is.SameAs(groupRow));
+        Assert.That(Flatten(scope.Model.TreeItems).Any(x => ReferenceEquals(x.Property, group.Children)), Is.False);
+    }
+
+    private static IEnumerable<GraphEditorTreeItemViewModel> Flatten(IEnumerable<GraphEditorTreeItemViewModel> items)
+    {
+        foreach (var item in items)
+        {
+            yield return item;
+            foreach (var child in Flatten(item.Children)) yield return child;
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Tree_selection_restores_with_or_without_an_animation(bool animated)
+    {
+        using var scope = await TreeScope.CreateAsync();
+        var color = scope.Find(scope.Brush.Color);
+        if (animated) scope.Model.EnableAnimation(color);
+        scope.Model.SelectedTreeItem.Value = color.Children[2];
+        var json = new JsonObject();
+        scope.Model.WriteToJson(json);
+        using var restored = new GraphEditorTabViewModel(scope.Base.Model.EditorContext);
+        restored.ReadFromJson(json);
+        Assert.That(restored.Element.Value, Is.SameAs(scope.Base.Model.Element));
+        Assert.That(restored.SelectedTreeItem.Value!.ChannelName, Is.EqualTo("Blue"));
+        Assert.That(restored.SelectedTreeItem.Value.Parent!.IsExpanded.Value, Is.True);
+        Assert.That(restored.SelectedAnimation.Value != null, Is.EqualTo(animated));
+        if (animated)
+        {
+            Assert.That(restored.SelectedAnimation.Value!.SelectedView.Value!.Name, Is.EqualTo("Blue"));
+            json.Remove("propertyPath");
+            using var legacy = new GraphEditorTabViewModel(scope.Base.Model.EditorContext);
+            legacy.ReadFromJson(json);
+            Assert.That(legacy.SelectedAnimation.Value!.Animation, Is.SameAs(scope.Brush.Color.GetKeyFrameAnimation()));
+        }
+    }
+
+    private sealed class TreeScope : IDisposable
+    {
+        public required GraphScope Base { get; init; }
+        public required GraphEditorTabViewModel Model { get; init; }
+        public required GraphEditorTabView View { get; init; }
+        public required EllipseShape Shape { get; init; }
+        public required SolidColorBrush Brush { get; init; }
+
+        public static async Task<TreeScope> CreateAsync(int width = 960, bool light = false)
+        {
+            var graph = await GraphScope.CreateAsync(light);
+            graph.View.DataContext = null;
+            var brush = new SolidColorBrush(Color.FromArgb(220, 240, 120, 60));
+            var shape = new EllipseShape();
+            shape.Width.Value = 240;
+            shape.Height.Value = 160;
+            shape.Fill.Value = brush;
+            graph.Model.Element!.Objects.Clear();
+            graph.Model.Element.Objects.Add(shape);
+            graph.Model.HistoryManager.Commit();
+            var model = new GraphEditorTabViewModel(graph.Model.EditorContext);
+            model.Element.Value = graph.Model.Element;
+            var view = new GraphEditorTabView { DataContext = model };
+            graph.Window.Content = view;
+            graph.Window.Width = width;
+            graph.Window.Height = 680;
+            HeadlessTestHelpers.Render(3);
+            var scope = new TreeScope { Base = graph, Model = model, View = view, Shape = shape, Brush = brush };
+            // These tests are about a row of one property; PropertyPairAnimationTests has the row of the two as one.
+            PropertyPair.Find(shape.Width)!.SetKeepsSeparated(true);
+            model.Refresh();
+            scope.FindPair(shape.Width).IsExpanded.Value = true;
+            HeadlessTestHelpers.Render(3);
+            return scope;
+        }
+
+        public GraphEditorTreeItemViewModel Find(IProperty property) => Flatten(Model.TreeItems).Single(x => ReferenceEquals(x.Property, property));
+
+        public GraphEditorTreeItemViewModel FindPair(IProperty property)
+            => Flatten(Model.TreeItems).Single(x => ReferenceEquals(x.Adapter, PropertyPair.Find(property)));
+
+        public Button AnimationButton(GraphEditorTreeItemViewModel item) => View.GetVisualDescendants().OfType<Button>()
+            .Single(x => ReferenceEquals(x.DataContext, item) && x.Classes.Contains("graph-animation"));
+
+        public Button SeparationButton(GraphEditorTreeItemViewModel item) => View.GetVisualDescendants().OfType<Button>()
+            .Single(x => ReferenceEquals(x.DataContext, item) && x.Classes.Contains("graph-separation"));
+
+        public void Dispose()
+        {
+            View.DataContext = null;
+            Model.Dispose();
+            Base.Dispose();
+        }
+    }
+}
