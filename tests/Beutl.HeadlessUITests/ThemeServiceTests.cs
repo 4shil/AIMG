@@ -324,3 +324,330 @@ public class ThemeServiceTests
     // would paint a fill that lets the near-black surface through, under a foreground picked from the
     // RGB channels alone — black on black. The applied accent is opaque, so the two agree again.
     [AvaloniaTest]
+    public void CustomAccent_IsAppliedOpaque_SoTheForegroundMatchesWhatIsPainted()
+    {
+        using var scope = new ThemeScope();
+        scope.Service.Start();
+        Dispatcher.UIThread.RunJobs();
+
+        scope.Config.UseCustomAccentColor.Value = true;
+        scope.Config.CustomAccentColor.Value = Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF).ToString();
+        Dispatcher.UIThread.RunJobs();
+
+        bool found = Application.Current!.TryGetResource(
+            "AccentButtonForeground", ThemeVariant.Dark, out object? foreground);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(scope.Theme.CustomAccentColor, Is.EqualTo(Colors.White),
+                "the accent Beutl applies must be opaque");
+            Assert.That(found, Is.True);
+            Assert.That(((ISolidColorBrush)foreground!).Color, Is.EqualTo(Colors.Black),
+                "black is right against the opaque white that is actually painted");
+        });
+    }
+
+    private static void AssertAccentForeground(
+        Color accent, Color expected, string? theme = null, ThemeVariant? variant = null)
+    {
+        using var scope = new ThemeScope();
+        if (theme is not null)
+        {
+            scope.Config.Theme.Value = theme;
+        }
+
+        scope.Service.Start();
+        Dispatcher.UIThread.RunJobs();
+
+        scope.Config.UseCustomAccentColor.Value = true;
+        scope.Config.CustomAccentColor.Value = accent.ToString();
+        Dispatcher.UIThread.RunJobs();
+
+        // AccentButtonForeground rather than the color token: that alias is what a control actually
+        // reads, and it only follows the token if the theme's brush takes its color dynamically.
+        bool found = Application.Current!.TryGetResource(
+            "AccentButtonForeground", variant ?? ThemeVariant.Dark, out object? foreground);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(found, Is.True);
+            Assert.That(foreground, Is.InstanceOf<ISolidColorBrush>());
+            Assert.That(((ISolidColorBrush)foreground!).Color, Is.EqualTo(expected));
+        });
+    }
+
+    // Once Beutl stops resolving the accent, the theme's own tokens are the only defined answer again.
+    [AvaloniaTest]
+    public void TextOnAccent_ReturnsToTheThemesValue_WhenTheCustomAccentIsDisabled()
+    {
+        using var scope = new ThemeScope();
+        scope.Config.Theme.Value = BuiltinThemeIds.Light;
+        scope.Service.Start();
+        scope.Config.UseCustomAccentColor.Value = true;
+        scope.Config.CustomAccentColor.Value = Color.FromRgb(0xFF, 0xB9, 0x00).ToString();
+        Dispatcher.UIThread.RunJobs();
+        Assert.That(Application.Current!.Resources.ContainsKey("TextOnAccentFillColorPrimary"), Is.True,
+            "precondition: the derived override is in place");
+
+        scope.Config.UseCustomAccentColor.Value = false;
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.That(Application.Current.Resources.ContainsKey("TextOnAccentFillColorPrimary"), Is.False);
+    }
+
+    [AvaloniaTest]
+    public void ThemeAccentColor_SeedsTheAccent_AndLeavesWithTheTheme()
+    {
+        using var scope = new ThemeScope();
+        scope.Service.Start();
+        Dispatcher.UIThread.RunJobs();
+
+        var accent = Color.FromRgb(0x25, 0x63, 0xEB);
+        var ext = new RecordingThemeExtension("test.accent", "Accent", accent);
+        ext.Load(TestShell.ExtensionContext);
+        scope.Config.Theme.Value = "test.accent";
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.That(scope.Theme.CustomAccentColor, Is.EqualTo(accent),
+            "the applied theme's design accent should seed FluentAvalonia's accent");
+
+        scope.Config.Theme.Value = BuiltinThemeIds.Dark;
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.That(scope.Theme.CustomAccentColor, Is.Null,
+            "built-ins carry no design accent, so the OS accent must come back");
+    }
+
+    [AvaloniaTest]
+    public void UserCustomAccent_WinsOverThemeAccent_AndYieldsBackWhenDisabled()
+    {
+        using var scope = new ThemeScope();
+        scope.Service.Start();
+        Dispatcher.UIThread.RunJobs();
+
+        var themeAccent = Color.FromRgb(0x25, 0x63, 0xEB);
+        var custom = Color.FromRgb(0x10, 0x89, 0x3E);
+        var ext = new RecordingThemeExtension("test.accent.custom", "Accent", themeAccent);
+        ext.Load(TestShell.ExtensionContext);
+        scope.Config.Theme.Value = "test.accent.custom";
+        scope.Config.UseCustomAccentColor.Value = true;
+        scope.Config.CustomAccentColor.Value = custom.ToString();
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.That(scope.Theme.CustomAccentColor, Is.EqualTo(custom),
+            "the user's custom accent must win over the theme's design accent");
+
+        scope.Config.UseCustomAccentColor.Value = false;
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.That(scope.Theme.CustomAccentColor, Is.EqualTo(themeAccent),
+            "disabling the custom accent must fall back to the theme's design accent");
+    }
+
+    // An accent-only config change never re-enters ApplyCore, so without a dedicated hook the active
+    // owner would keep recomputing nothing and its accent-derived resources would go stale.
+    [AvaloniaTest]
+    public void CustomAccent_NotifiesTheActiveOwner_WithTheNewAccent()
+    {
+        using var scope = new ThemeScope();
+        scope.Service.Start();
+        Dispatcher.UIThread.RunJobs();
+
+        var themeAccent = Color.FromRgb(0x25, 0x63, 0xEB);
+        var custom = Color.FromRgb(0x10, 0x89, 0x3E);
+        var ext = new RecordingThemeExtension("test.accent.notify", "Notify", themeAccent);
+        ext.Load(TestShell.ExtensionContext);
+        scope.Config.Theme.Value = "test.accent.notify";
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ext.AppliedCount, Is.EqualTo(1), "precondition: the extension's theme was applied");
+            Assert.That(ext.ContextAccentAtApplied, Is.EqualTo(themeAccent),
+                "OnApplied must already carry the accent, so applying is not an accent change");
+            Assert.That(ext.AccentChangedCount, Is.Zero, "applying must not also report an accent change");
+        });
+
+        scope.Config.UseCustomAccentColor.Value = true;
+        scope.Config.CustomAccentColor.Value = custom.ToString();
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ext.AccentChangedCount, Is.EqualTo(1));
+            Assert.That(ext.AccentAtChanged, Is.EqualTo(custom));
+            Assert.That(ext.AppliedCount, Is.EqualTo(1), "an accent change must not re-apply the theme");
+        });
+
+        scope.Config.UseCustomAccentColor.Value = false;
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ext.AccentChangedCount, Is.EqualTo(2), "yielding the custom accent back is a change too");
+            Assert.That(ext.AccentAtChanged, Is.EqualTo(themeAccent));
+        });
+    }
+
+    // Beutl resolves no accent here, so the owner must still hear about OS accent changes. Driven
+    // through the seam because the headless platform cannot raise the event.
+    [AvaloniaTest]
+    public void OsAccentChange_NotifiesTheActiveOwner_WhileBeutlResolvesNoAccentOfItsOwn()
+    {
+        using var scope = new ThemeScope();
+        scope.Service.Start();
+        Dispatcher.UIThread.RunJobs();
+
+        var ext = new RecordingThemeExtension("test.osaccent", "OsAccent");
+        ext.Load(TestShell.ExtensionContext);
+        scope.Config.Theme.Value = "test.osaccent";
+        Dispatcher.UIThread.RunJobs();
+        Assert.That(ext.AccentChangedCount, Is.Zero, "precondition: applying is not an accent change");
+
+        scope.Service.NotifyOsAccentChanged();
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ext.AccentChangedCount, Is.EqualTo(1));
+            Assert.That(ext.AccentAtChanged, Is.Null,
+                "Beutl resolved no accent, so the value stays in SystemAccentColor for the owner to read");
+        });
+    }
+
+    // A custom accent overrides the OS one, so its movement changes nothing the owner can see.
+    [AvaloniaTest]
+    public void OsAccentChange_IsSilent_WhenBeutlResolvesAnAccent()
+    {
+        using var scope = new ThemeScope();
+        scope.Service.Start();
+        Dispatcher.UIThread.RunJobs();
+
+        var ext = new RecordingThemeExtension("test.osaccent.custom", "OsAccent", Color.FromRgb(0x25, 0x63, 0xEB));
+        ext.Load(TestShell.ExtensionContext);
+        scope.Config.Theme.Value = "test.osaccent.custom";
+        Dispatcher.UIThread.RunJobs();
+        int changesBefore = ext.AccentChangedCount;
+
+        scope.Service.NotifyOsAccentChanged();
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.That(ext.AccentChangedCount, Is.EqualTo(changesBefore));
+    }
+
+    // The hook follows the applied theme, not the extension: an owner that has been reverted must not
+    // keep recomputing resources for a theme the app no longer shows.
+    [AvaloniaTest]
+    public void CustomAccent_DoesNotNotifyARevertedOwner()
+    {
+        using var scope = new ThemeScope();
+        scope.Service.Start();
+        Dispatcher.UIThread.RunJobs();
+
+        var ext = new RecordingThemeExtension("test.accent.reverted", "Reverted", Color.FromRgb(0x25, 0x63, 0xEB));
+        ext.Load(TestShell.ExtensionContext);
+        scope.Config.Theme.Value = "test.accent.reverted";
+        Dispatcher.UIThread.RunJobs();
+        scope.Config.Theme.Value = BuiltinThemeIds.Dark;
+        Dispatcher.UIThread.RunJobs();
+        Assert.That(ext.RevertedCount, Is.EqualTo(1), "precondition: the extension's theme was reverted");
+        int changesBefore = ext.AccentChangedCount;
+
+        scope.Config.UseCustomAccentColor.Value = true;
+        scope.Config.CustomAccentColor.Value = Color.FromRgb(0xFF, 0xB9, 0x00).ToString();
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.That(ext.AccentChangedCount, Is.EqualTo(changesBefore));
+    }
+
+    private sealed class RecordingThemeExtension(string id, string name, Color? accentColor = null) : ThemeExtension
+    {
+        private readonly ThemeDescriptor _descriptor = new(id, name, ThemeVariant.Dark, AccentColor: accentColor);
+        public int AppliedCount;
+        public int RevertedCount;
+        public int AccentChangedCount;
+
+        public Color? AccentAtApplied;
+        public Color? AccentAtChanged;
+        public Color? ContextAccentAtApplied;
+
+        public override ThemeDescriptor GetThemeDescriptor() => _descriptor;
+
+        public override void OnApplied(ThemeApplyContext context)
+        {
+            AppliedCount++;
+            ContextAccentAtApplied = context.Accent;
+            AccentAtApplied = Application.Current!.Styles.OfType<FluentAvaloniaTheme>().Single().CustomAccentColor;
+        }
+
+        public override void OnAccentChanged(ThemeApplyContext context)
+        {
+            AccentChangedCount++;
+            AccentAtChanged = context.Accent;
+        }
+
+        public override void OnReverted() => RevertedCount++;
+    }
+
+    // ThemeRegistry is a static global that ThemeService.Start seeds with the built-ins, so each
+    // test both starts from and hands back an empty registry.
+    private sealed class ThemeScope : IDisposable
+    {
+        private readonly IResourceProvider[] _mergedOnEntry;
+        private readonly ThemeVariant? _variantOnEntry;
+
+        public ThemeScope()
+        {
+            ClearRegistry();
+            Theme = Application.Current!.Styles.OfType<FluentAvaloniaTheme>().Single();
+            // Reset before the snapshot rather than trusting the previous scope's Dispose — a test
+            // that fails mid-body never reaches it, and the snapshot would then adopt the leak as
+            // this scope's baseline. Only the accent and its derived tokens need it: the merged
+            // dictionaries and the theme variant are restored from the snapshots below.
+            ResetAccentState(Theme);
+            _mergedOnEntry = [.. Application.Current.Resources.MergedDictionaries];
+            _variantOnEntry = Application.Current.RequestedThemeVariant;
+            Config = new ViewConfig();
+            Service = new ThemeService(Theme, Config, TestShell.ExtensionContext);
+        }
+
+        public FluentAvaloniaTheme Theme { get; }
+
+        public ViewConfig Config { get; }
+
+        public ThemeService Service { get; }
+
+        public void Dispose()
+        {
+            Service.Dispose();
+            ResetAccentState(Theme);
+            // The applied theme's overrides outlive the service too: ThemeService drops them only on
+            // its next apply, and Dispose is not one.
+            IList<IResourceProvider> merged = Application.Current!.Resources.MergedDictionaries;
+            foreach (IResourceProvider applied in merged.Except(_mergedOnEntry).ToArray())
+            {
+                merged.Remove(applied);
+            }
+
+            Application.Current.RequestedThemeVariant = _variantOnEntry;
+            ClearRegistry();
+        }
+
+        // Both the accent and the tokens derived from it are process-global — the accent on the one
+        // FluentAvaloniaTheme, the tokens in the Application's own resources — so either would bleed
+        // into every later [AvaloniaTest] in the assembly.
+        private static void ResetAccentState(FluentAvaloniaTheme theme)
+        {
+            theme.CustomAccentColor = null;
+            AccentResolution.ApplyTextOnAccent(Application.Current!.Resources, null);
+        }
+
+        private static void ClearRegistry()
+        {
+            foreach (ThemeDescriptor descriptor in ThemeRegistry.Enumerate())
+            {
+                ThemeRegistry.Unregister(descriptor);
+            }
+        }
+    }
+}

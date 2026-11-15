@@ -369,3 +369,374 @@ public sealed class TabSwitcherTests
     [AvaloniaTest]
     [TestCase(false)]
     [TestCase(true)]
+    public async Task Remapped_tab_gestures_keep_the_command_direction_on_repeated_presses(bool reverse)
+    {
+        await using var session = await Session.CreateAsync("mapped-direction-" + reverse);
+        using var gestures = new NavigationGestures();
+        gestures.Set(MainViewExtension.NextTabCommandId, reverse
+            ? new(Key.J, KeyModifiers.Control)
+            : new(Key.Tab, KeyModifiers.Control | KeyModifiers.Shift));
+        gestures.Set(MainViewExtension.PreviousTabCommandId, reverse
+            ? new(Key.Tab, KeyModifiers.Control)
+            : new(Key.J, KeyModifiers.Control));
+        RawInputModifiers modifiers = RawInputModifiers.Control | (reverse ? RawInputModifiers.None : RawInputModifiers.Shift);
+
+        session.Press(Key.Tab, modifiers);
+        int first = reverse ? session.Switcher.Tools.Count - 1 : 1;
+        Assert.That(session.Switcher.SelectedItem, Is.SameAs(session.Switcher.Tools[first]));
+        session.Press(Key.Tab, modifiers);
+        int next = first + (reverse ? -1 : 1);
+        Assert.That(session.Switcher.SelectedItem, Is.SameAs(session.Switcher.Tools[next]));
+        IDockable selected = session.Switcher.SelectedItem!.Tool!;
+        session.Release(Key.LeftCtrl, reverse ? RawInputModifiers.None : RawInputModifiers.Shift);
+        Assert.Multiple(() =>
+        {
+            Assert.That(session.Switcher.IsOpen.Value, Is.False);
+            Assert.That(((IDock)selected.Owner!).ActiveDockable, Is.SameAs(selected));
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task Bare_tab_and_shift_tab_move_a_persistent_picker_after_navigation_is_remapped()
+    {
+        await using var session = await Session.CreateAsync("bare-picker-tab");
+        using var gestures = new NavigationGestures();
+        gestures.Set(MainViewExtension.NextTabCommandId, new(Key.J, KeyModifiers.Control));
+        await MainViewExtension.Instance.RunAsync(TestShell.MainViewModel, new(MainViewExtension.NextTabCommandId));
+        HeadlessTestHelpers.Settle();
+        TabSwitcherItem selected = session.Switcher.SelectedItem!;
+
+        session.Press(Key.Tab);
+        Assert.That(session.Switcher.SelectedItem, Is.SameAs(session.Switcher.Tools[2]));
+        session.Press(Key.Tab, RawInputModifiers.Shift);
+        Assert.That(session.Switcher.SelectedItem, Is.SameAs(selected));
+    }
+
+    [AvaloniaTest]
+    public async Task Back_button_has_a_localized_accessible_name_and_tooltip()
+    {
+        await using var session = await Session.CreateAsync("accessible-back");
+        session.Press(Key.T, OperatingSystem.IsMacOS() ? RawInputModifiers.Meta : RawInputModifiers.Control);
+        HeadlessTestHelpers.Render(2);
+        Button back = session.Overlay.FindControl<Button>("BackButton")!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(AutomationProperties.GetName(back), Is.EqualTo(Beutl.Language.Strings.Back));
+            Assert.That(ToolTip.GetTip(back), Is.EqualTo(Beutl.Language.Strings.Back));
+        });
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Plain_and_shift_only_mappings_do_not_consume_text_box_input(bool shift)
+    {
+        await using var session = await Session.CreateAsync("typing-" + shift);
+        using var gestures = new NavigationGestures();
+        gestures.Set(MainViewExtension.NextTabCommandId, new(Key.J, shift ? KeyModifiers.Shift : KeyModifiers.None));
+        session.Input.Focus();
+
+        session.Press(Key.J, shift ? RawInputModifiers.Shift : RawInputModifiers.None);
+        session.Window.KeyTextInput(shift ? "J" : "j");
+        Assert.Multiple(() =>
+        {
+            Assert.That(session.Switcher.IsOpen.Value, Is.False);
+            Assert.That(session.Input.Text, Is.EqualTo(shift ? "J" : "j"));
+        });
+
+        session.View.Focus();
+        session.Press(Key.J, shift ? RawInputModifiers.Shift : RawInputModifiers.None);
+        Assert.That(session.Switcher.IsOpen.Value, Is.True, "The mapping should remain available outside text entry.");
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Plain_and_shift_only_mappings_leave_marked_text_entry_keys_unhandled(bool shift)
+    {
+        await using var session = await Session.CreateAsync("marked-typing-" + shift);
+        using var gestures = new NavigationGestures();
+        gestures.Set(MainViewExtension.NextTabCommandId, new(Key.J, shift ? KeyModifiers.Shift : KeyModifiers.None));
+        var leaf = new Border { Focusable = true };
+        var textSurface = new Border { Child = leaf, Width = 80, Height = 24 };
+        ContextCommandInput.SetIsTextInput(textSurface, true);
+        ((Grid)session.View.Content!).Children.Add(textSurface);
+        HeadlessTestHelpers.Render(2);
+        Assert.That(leaf.Focus(), Is.True);
+        bool? handled = null;
+        session.Window.AddHandler(InputElement.KeyDownEvent, (_, e) =>
+        {
+            if (e.Key == Key.J) handled = e.Handled;
+        }, RoutingStrategies.Bubble, handledEventsToo: true);
+
+        session.Press(Key.J, shift ? RawInputModifiers.Shift : RawInputModifiers.None);
+        Assert.Multiple(() =>
+        {
+            Assert.That(session.Switcher.IsOpen.Value, Is.False);
+            Assert.That(handled, Is.False);
+        });
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Main_command_handler_defers_unmodified_text_input_but_accepts_control_shortcuts(bool shift)
+    {
+        await using var session = await Session.CreateAsync("dispatch-typing-" + shift);
+        var key = new KeyEventArgs
+        {
+            RoutedEvent = InputElement.KeyDownEvent,
+            Source = session.Input,
+            Key = Key.J,
+            KeyModifiers = shift ? KeyModifiers.Shift : KeyModifiers.None,
+        };
+        var execution = new ContextCommandExecution(MainViewExtension.NextTabCommandId) { KeyEventArgs = key };
+        Assert.That(MainViewExtension.Instance.CanRun(TestShell.MainViewModel, execution), Is.False);
+        Assert.Multiple(() =>
+        {
+            Assert.That(session.Switcher.IsOpen.Value, Is.False);
+            Assert.That(key.Handled, Is.False);
+        });
+
+        var modifiedKey = new KeyEventArgs
+        {
+            RoutedEvent = InputElement.KeyDownEvent,
+            Source = session.Input,
+            Key = Key.J,
+            KeyModifiers = key.KeyModifiers | KeyModifiers.Control,
+        };
+        var modifiedExecution = new ContextCommandExecution(MainViewExtension.NextTabCommandId)
+        {
+            KeyEventArgs = modifiedKey,
+        };
+        Assert.That(MainViewExtension.Instance.CanRun(TestShell.MainViewModel, modifiedExecution), Is.True);
+        await MainViewExtension.Instance.RunAsync(TestShell.MainViewModel, modifiedExecution);
+        Assert.Multiple(() =>
+        {
+            Assert.That(session.Switcher.IsOpen.Value, Is.True);
+            Assert.That(modifiedKey.Handled, Is.True);
+        });
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Selecting_preview_focuses_its_frame_in_docked_and_floating_windows(bool floating)
+    {
+        await using var session = await Session.CreateAsync("preview-focus-" + floating);
+        var factory = session.Editor.DockHost.Factory;
+        PlayerToolDockable preview = BeutlDockFactory.Traverse(session.Editor.DockHost.Layout.Value)
+            .OfType<PlayerToolDockable>().Single();
+        IHostWindow? floatingHost = null;
+        try
+        {
+            if (floating)
+            {
+                factory.SplitToWindow((IDock)preview.Owner!, preview, 20, 20, 500, 400, null);
+                HeadlessTestHelpers.Render(2);
+                floatingHost = factory.FindRoot(preview, _ => true)!.Window!.Host;
+                Assert.That(floatingHost, Is.InstanceOf<Window>());
+            }
+            var owner = floatingHost as Window ?? session.Window;
+            PlayerView player = owner.GetVisualDescendants().OfType<PlayerView>()
+                .Single(view => ReferenceEquals(view.DataContext, preview.Player));
+            session.Window.Activate();
+            session.Input.Focus();
+            session.Press(Key.Tab, RawInputModifiers.Control);
+            int index = session.Switcher.Tools.ToList().FindIndex(item => ReferenceEquals(item.Tool, preview));
+            Assert.That(index, Is.GreaterThanOrEqualTo(0));
+            session.Switcher.Select(TabSwitcherGroup.Tools, index);
+            session.Release(Key.LeftCtrl);
+            HeadlessTestHelpers.Render(2);
+            Assert.That(owner.FocusManager!.GetFocusedElement(), Is.SameAs(player.FindControl<Control>("framePanel")));
+        }
+        finally
+        {
+            if (floatingHost is not null)
+            {
+                preview.CanClose = true;
+                floatingHost.Exit();
+                HeadlessTestHelpers.Settle();
+            }
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Empty_tab_is_listed_and_selecting_it_focuses_its_search_box()
+    {
+        await using var session = await Session.CreateAsync("new-tab-focus");
+        BeutlDockFactory factory = session.Editor.DockHost.Factory;
+        NewToolTabDockable newTab = factory.OpenNewToolTab(factory.GetAnchoredDock(DockAnchor.Left)!);
+        HeadlessTestHelpers.Render(2);
+        Views.Dock.NewToolTabView page = session.Window.GetVisualDescendants()
+            .OfType<Views.Dock.NewToolTabView>()
+            .Single(view => ReferenceEquals(view.DataContext, newTab));
+
+        session.Window.Activate();
+        session.Input.Focus();
+        session.Press(Key.Tab, RawInputModifiers.Control);
+        int index = session.Switcher.Tools.ToList().FindIndex(item => ReferenceEquals(item.Tool, newTab));
+        Assert.That(index, Is.GreaterThanOrEqualTo(0));
+        TabSwitcherItem listed = session.Switcher.Tools[index];
+        Assert.Multiple(() =>
+        {
+            Assert.That(listed.Title, Is.EqualTo(Beutl.Language.Strings.NewTab));
+            Assert.That(listed.Icon, Is.SameAs(newTab.Icon));
+        });
+
+        session.Switcher.Select(TabSwitcherGroup.Tools, index);
+        session.Release(Key.LeftCtrl);
+        HeadlessTestHelpers.Render(2);
+
+        Assert.That(session.Window.FocusManager!.GetFocusedElement(), Is.SameAs(page.SearchBox));
+    }
+
+    [AvaloniaTest]
+    [TestCase(1000, false)]
+    [TestCase(1000, true)]
+    [TestCase(420, false)]
+    [TestCase(420, true)]
+    public async Task Switcher_renders_in_both_themes_and_narrow_windows(int width, bool light)
+    {
+        CultureInfo previous = CultureInfo.CurrentUICulture;
+        CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo("ja-JP");
+        try
+        {
+            await using var session = await Session.CreateAsync($"render-{width}-{light}", width: width, light: light);
+            session.Press(Key.Tab, RawInputModifiers.Control);
+            HeadlessTestHelpers.Render(2);
+            Border container = session.Overlay.FindControl<Border>("SwitcherContainer")!;
+            Assert.That(container.Bounds.Width, Is.LessThanOrEqualTo(width - 32));
+            Assert.That(container.Bounds.Height, Is.LessThanOrEqualTo(340));
+            ListBox documents = session.Overlay.FindControl<ListBox>("DocumentsList")!;
+            ListBox tools = session.Overlay.FindControl<ListBox>("ToolsList")!;
+            Assert.Multiple(() =>
+            {
+                Assert.That(documents.IsEffectivelyVisible, Is.True);
+                Assert.That(tools.IsEffectivelyVisible, Is.True);
+                Assert.That(documents.Bounds.Width, Is.GreaterThan(150));
+                Assert.That(tools.TranslatePoint(default, session.Overlay)!.Value.X,
+                    Is.LessThan(documents.TranslatePoint(default, session.Overlay)!.Value.X));
+            });
+            session.Overlay.FindControl<Button>("NewTabButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            HeadlessTestHelpers.Render(2);
+            Assert.That(session.Overlay.FindControl<ListBox>("NewToolsList")!.IsEffectivelyVisible, Is.True);
+            Assert.That(documents.IsEffectivelyVisible, Is.False);
+            Assert.That(tools.IsEffectivelyVisible, Is.False);
+            Assert.That(container.Bounds.Height, Is.LessThanOrEqualTo(390));
+        }
+        finally
+        {
+            CultureInfo.CurrentUICulture = previous;
+        }
+    }
+
+    private sealed class NavigationGestures : IDisposable
+    {
+        private readonly ContextCommandManager _manager = TestShell.MainViewModel.ContextCommandManager!;
+        private readonly OSPlatform _platform = OperatingSystem.IsMacOS() ? OSPlatform.OSX
+            : OperatingSystem.IsWindows() ? OSPlatform.Windows : OSPlatform.Linux;
+        private readonly List<(ContextCommandEntry Entry, KeyGesture? Gesture)> _originals = [];
+
+        public void Set(string id, KeyGesture gesture)
+        {
+            ContextCommandEntry entry = _manager.GetDefinitions<MainViewExtension>()
+                .Single(command => command.Definition.Id == id);
+            _originals.Add((entry, entry.KeyGestures.First(item => item.Platform == _platform).KeyGesture));
+            _manager.ChangeKeyGesture(entry, gesture, _platform);
+        }
+
+        public void Dispose()
+        {
+            foreach (var original in _originals)
+                _manager.ChangeKeyGesture(original.Entry, original.Gesture, _platform);
+        }
+    }
+
+    private sealed class Session : IAsyncDisposable
+    {
+        private Session(Window window, MainView view, TextBox input, EditorTabItem[] documents)
+        {
+            Window = window;
+            View = view;
+            Input = input;
+            Documents = documents;
+        }
+
+        public Window Window { get; }
+        public MainView View { get; }
+        public TextBox Input { get; }
+        public EditorTabItem[] Documents { get; }
+        public TabSwitcherViewModel Switcher => TestShell.MainViewModel.TabSwitcher;
+        public TabSwitcherView Overlay => View.FindControl<TabSwitcherView>("TabSwitcherOverlay")!;
+        public EditViewModel Editor => (EditViewModel)Documents[^1].Context.Value;
+
+        public static async Task<Session> CreateAsync(string name, int documentCount = 3, int width = 1000, bool light = false)
+        {
+            await TestReset.ResetShellAsync();
+            string directory = Path.Combine(BeutlHomeIsolation.CurrentHome!, "tab-switcher-" + name);
+            Directory.CreateDirectory(directory);
+            for (int index = 0; index < documentCount; index++)
+            {
+                var scene = new Scene(640, 480, "Scene " + index)
+                {
+                    Uri = new Uri(Path.Combine(directory, $"Scene {index}.scene")),
+                };
+                CoreSerializer.StoreToUri(scene, scene.Uri);
+                TestShell.Editor.ActivateTabItem(scene);
+            }
+            HeadlessTestHelpers.Settle();
+            var view = new MainView { DataContext = TestShell.MainViewModel };
+            var input = new TextBox
+            {
+                Width = 140,
+                HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Left,
+                VerticalAlignment = Avalonia.Layout.VerticalAlignment.Bottom
+            };
+            ((Grid)view.Content!).Children.Add(input);
+            var window = new Window
+            {
+                Content = view,
+                Width = width,
+                Height = 720,
+                RequestedThemeVariant = light ? ThemeVariant.Light : ThemeVariant.Dark
+            };
+            try
+            {
+                window.Show();
+                HeadlessTestHelpers.Render(2);
+                input.Focus();
+                return new(window, view, input, TestShell.Editor.TabItems.ToArray());
+            }
+            catch
+            {
+                view.DataContext = null;
+                window.Close();
+                await TestReset.ResetShellAsync();
+                throw;
+            }
+        }
+
+        public void Press(Key key, RawInputModifiers modifiers = RawInputModifiers.None)
+        {
+            Window.KeyPress(key, modifiers, PhysicalKey.None, null);
+            HeadlessTestHelpers.Settle();
+        }
+
+        public void Release(Key key, RawInputModifiers modifiers = RawInputModifiers.None)
+        {
+            Window.KeyRelease(key, modifiers, PhysicalKey.None, null);
+            HeadlessTestHelpers.Settle();
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            Switcher.Close();
+            TestShell.MainViewModel.CommandPalette.Close();
+            View.DataContext = null;
+            Window.Close();
+            HeadlessTestHelpers.Settle();
+            await TestReset.ResetShellAsync();
+        }
+    }
+}

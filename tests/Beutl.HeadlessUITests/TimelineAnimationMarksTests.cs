@@ -354,3 +354,360 @@ public class TimelineAnimationMarksTests
         HeadlessTestHelpers.Render(5);
         ElementView view = ViewOf(host, host.Scene.Children.Single());
         var flyout = (FAMenuFlyout)view.FindControl<Border>("border")!.ContextFlyout!;
+        flyout.ShowAt(view);
+        HeadlessTestHelpers.Render(3);
+        try
+        {
+            var menu = view.FindControl<FAMenuFlyoutSubItem>("animationMenu")!;
+            FAMenuFlyoutItem first = menu.Items.OfType<FAMenuFlyoutItem>().First();
+            Assert.Multiple(() =>
+            {
+                Assert.That(first.Text, Is.EqualTo(Strings.NoAnimations));
+                Assert.That(first.IsEnabled, Is.False);
+                Assert.That(menu.Items.OfType<FAToggleMenuFlyoutItem>(), Is.Empty);
+                // The two items the menu had before stay, once each, however often it opens.
+                Assert.That(menu.Items.OfType<FAMenuFlyoutItem>().Select(item => item.Text),
+                    Is.EqualTo(new[] { Strings.NoAnimations, Strings.FinishEditing, Strings.BringToTop }));
+            });
+            flyout.Hide();
+            flyout.ShowAt(view);
+            HeadlessTestHelpers.Render(3);
+            Assert.That(menu.Items.OfType<FAMenuFlyoutItem>().Select(item => item.Text),
+                Is.EqualTo(new[] { Strings.NoAnimations, Strings.FinishEditing, Strings.BringToTop }));
+        }
+        finally
+        {
+            flyout.Hide();
+        }
+    }
+
+    [Test]
+    public void Marks_closer_than_a_diamond_merge_and_keys_on_the_edges_are_drawn_whole()
+    {
+        float scale = 1;
+        double width = MediaTime.FromSeconds(4).TimeToPixel(scale);
+        double half = ElementKeyFrameMarks.MarkSize / 2;
+        List<double> centers = ElementKeyFrameMarks.Layout(
+            Seconds(-1, 0, 0.01, 1, 1.02, 4, 5), scale, width);
+
+        Assert.That(centers, Is.EqualTo(new[] { half, MediaTime.FromSeconds(1).TimeToPixel(scale), width - half }));
+    }
+
+    [AvaloniaTest]
+    public async Task Inline_curve_reuses_samples_until_the_keys_or_easing_change()
+    {
+        await TestReset.ResetShellAsync();
+        (_, Scene scene, ViewModels.EditViewModel editor) = await TestShell.OpenNewSceneAsync("inline-samples");
+        var shape = new RectShape();
+        KeyFrameAnimation<float> animation = Animation((1d, 10f), (2d, 100f));
+        var easing = new CountingSpline();
+        animation.KeyFrames[1].Easing.Value = easing;
+        shape.Width.SetKeyFrameAnimation(animation);
+        await TestShell.AddElementAsync(editor, () => shape, MediaTime.Zero, MediaTime.FromSeconds(5));
+        var timeline = editor.FindToolTab<TimelineTabViewModel>()!;
+        timeline.Options.Value = timeline.Options.Value with { Scale = 1 };
+        var adapter = new AnimatablePropertyAdapter<float>((AnimatableProperty<float>)shape.Width, shape);
+        timeline.AttachInline(adapter, scene.Children.Single());
+        InlineAnimationLayerViewModel inline = timeline.Inlines.Single(x => ReferenceEquals(x.Property, adapter));
+
+        var graph = new InlineEasingGraphControl { DataContext = inline };
+        var window = new Window { Content = graph, Width = 800, Height = 60 };
+        try
+        {
+            window.Show();
+            HeadlessTestHelpers.Render(2);
+            inline.Element.Width.Value = 600;
+            Rect first = Draw();
+            Assert.That(easing.Calls, Is.GreaterThan(0));
+            int calls = easing.Calls;
+            inline.Element.Width.Value = 700;
+            inline.Element.BorderMargin.Value = new Thickness(20, 0, 0, 0);
+            Rect moved = Draw();
+            Assert.Multiple(() =>
+            {
+                Assert.That(easing.Calls, Is.EqualTo(calls), "clip bounds must not resample the curve");
+                Assert.That(moved.Right, Is.GreaterThan(first.Right), "the held end follows the clip bounds");
+            });
+
+            inline.Items[1].Left.Value += 30;
+            _ = Draw();
+            Assert.That(easing.Calls, Is.GreaterThan(calls), "a live key drag must resample");
+            calls = easing.Calls;
+            ((KeyFrame<float>)animation.KeyFrames[1]).Value.Value = 80;
+            _ = Draw();
+            Assert.That(easing.Calls, Is.GreaterThan(calls), "a key value edit must resample");
+            calls = easing.Calls;
+            easing.Y1 = 0.75f;
+            _ = Draw();
+            Assert.That(easing.Calls, Is.GreaterThan(calls), "an in-place spline edit must resample");
+
+            var replacement = new CountingSpline();
+            animation.KeyFrames[1].Easing.Value = replacement;
+            _ = Draw();
+            Assert.That(replacement.Calls, Is.GreaterThan(0), "replacing the easing must resample");
+
+            calls = replacement.Calls;
+            animation.UseGlobalClock.Value = !animation.UseGlobalClock.Value;
+            _ = Draw();
+            Assert.That(replacement.Calls, Is.GreaterThan(calls), "clock changes can change sampled values");
+
+            window.Content = null;
+            window.Content = graph;
+            HeadlessTestHelpers.Render(2);
+            _ = Draw();
+            calls = replacement.Calls;
+            replacement.Y2 = 0.25f;
+            _ = Draw();
+            Assert.That(replacement.Calls, Is.GreaterThan(calls), "a reattached graph must observe the easing again");
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        Rect Draw()
+        {
+            var drawing = new Avalonia.Media.DrawingGroup();
+            using (Avalonia.Media.DrawingContext context = drawing.Open())
+                graph.Render(context);
+            return drawing.GetBounds();
+        }
+    }
+
+    private sealed class CountingSpline : SplineEasing
+    {
+        public int Calls { get; private set; }
+
+        public override float Ease(float progress)
+        {
+            Calls++;
+            return base.Ease(progress);
+        }
+    }
+
+    [Test]
+    public void A_value_line_holds_before_the_first_key_and_after_the_last_and_follows_the_easing_between()
+    {
+        KeyFrameAnimation<float> animation = Animation((0.0, 0f), (1.0, 100f));
+        var factory = GraphEditorViewViewModelFactory.GetFactory(animation)!;
+        InlineEasingGraphControl.ValueLine[] lines = InlineEasingGraphControl.ValueLine.Sample(
+            animation, [(0d, animation.KeyFrames[0]), (100d, animation.KeyFrames[1])], -20, 200, factory.ChannelReaders!);
+
+        InlineEasingGraphControl.ValueLine line = lines.Single();
+        int middle = Array.IndexOf(line.X, 50d);
+        bool hasRange = InlineEasingGraphControl.ValueLine.TryGetRange(lines, out double min, out double max);
+        Assert.Multiple(() =>
+        {
+            Assert.That(line.X[0], Is.EqualTo(-20));
+            Assert.That(line.Values[0], Is.Zero);
+            Assert.That(middle, Is.GreaterThan(0));
+            Assert.That(line.Values[middle], Is.EqualTo(50).Within(0.001));
+            Assert.That(line.X[^1], Is.EqualTo(200));
+            Assert.That(line.Values[^1], Is.EqualTo(100));
+            Assert.That(hasRange, Is.True);
+            Assert.That((min, max), Is.EqualTo((0d, 100d)));
+            Assert.That(InlineEasingGraphControl.ValueLine.ToHeight(100, min, max), Is.Zero);
+            Assert.That(InlineEasingGraphControl.ValueLine.ToHeight(0, min, max), Is.EqualTo(1));
+            Assert.That(InlineEasingGraphControl.ValueLine.ToHeight(7, 7, 7), Is.EqualTo(0.5));
+        });
+
+        // An easing that overshoots reaches past the keys, and the range takes it in.
+        animation.KeyFrames[1].Easing.Value = new BackEaseOut();
+        lines = InlineEasingGraphControl.ValueLine.Sample(
+            animation, [(0d, animation.KeyFrames[0]), (100d, animation.KeyFrames[1])], 0, 100, factory.ChannelReaders!);
+        InlineEasingGraphControl.ValueLine.TryGetRange(lines, out _, out double overshoot);
+        Assert.That(overshoot, Is.GreaterThan(100));
+    }
+
+    [Test]
+    public void A_value_line_normalizes_large_finite_values()
+    {
+        var line = new InlineEasingGraphControl.ValueLine([0, 1, 2], [-1e308, 0, 1e308]);
+        Assert.That(InlineEasingGraphControl.ValueLine.TryGetRange([line], out double min, out double max), Is.True);
+        Assert.That(line.Values.Select(value => InlineEasingGraphControl.ValueLine.ToHeight(value, min, max)),
+            Is.EqualTo(new[] { 1.0, 0.5, 0.0 }));
+    }
+
+    [Test]
+    public void A_held_value_jumps_at_the_next_key_rather_than_ramping_to_it()
+    {
+        KeyFrameAnimation<float> animation = Animation((0.0, 0f), (1.0, 100f));
+        animation.KeyFrames[1].Easing.Value = new HoldEasing();
+        var factory = GraphEditorViewViewModelFactory.GetFactory(animation)!;
+        InlineEasingGraphControl.ValueLine line = InlineEasingGraphControl.ValueLine.Sample(
+            animation, [(0d, animation.KeyFrames[0]), (1000d, animation.KeyFrames[1])], 0, 1000,
+            factory.ChannelReaders!).Single();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(line.Values.Where((_, i) => line.X[i] < 1000), Is.All.Zero, "the value holds up to the key");
+            Assert.That(line.X[^2..], Is.EqualTo(new[] { 1000d, 1000d }));
+            Assert.That(line.Values[^2..], Is.EqualTo(new[] { 0d, 100d }), "and goes straight up at it");
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task The_animation_menu_lists_the_separated_channels_of_a_brush_that_a_node_port_holds()
+    {
+        SolidColorBrush? brush = null;
+        using TimelineTestHost host = await TimelineTestHost.CreateAsync(
+            "animation-marks-node-port", MediaTime.FromSeconds(10),
+            [
+                Clip(() =>
+                {
+                    brush = new SolidColorBrush(Colors.Orange);
+                    brush.Color.SetKeyFrameAnimation(Animation((0.0, Colors.Orange), (1.0, Colors.DeepSkyBlue)));
+                    ComponentAnimations.Separate(brush.Color);
+                    var node = new GeometryShapeNode();
+                    node.Fill.Property!.SetValue(brush);
+                    var graph = new GraphModel();
+                    graph.Nodes.Add(node);
+                    var drawable = new NodeGraphDrawable();
+                    drawable.Model.Value = graph;
+                    return drawable;
+                })
+            ]);
+        HeadlessTestHelpers.Render(5);
+        ElementViewModel model = host.Model.FindViewModelFor(host.Scene.Children.Single())!;
+        var channels = (IComponentAnimation)brush!.Color.GetPropertyAnimation()!;
+        IAnimatablePropertyAdapter[] toggles = [.. model.GetAnimationMenu().Select(row => row.Adapter)];
+        try
+        {
+            Assert.Multiple(() =>
+            {
+                Assert.That(model.KeyFrameMarkTimes.Value, Is.EqualTo(Seconds(0, 1)));
+                Assert.That(toggles.Select(adapter => adapter.GetEngineProperty()), Is.EquivalentTo(channels.Components),
+                    "a toggle for each channel of the color held by the node's fill port");
+            });
+            model.ShowAllInlines(toggles);
+            Assert.That(host.Model.Inlines, Has.Count.EqualTo(channels.Components.Count));
+        }
+        finally
+        {
+            foreach (InlineAnimationLayerViewModel layer in host.Model.Inlines.ToArray())
+                host.Model.DetachInline(layer);
+        }
+    }
+
+    [Test]
+    public void A_value_with_channels_has_a_line_for_each_and_a_value_without_any_has_none()
+    {
+        var points = new KeyFrameAnimation<GraphicsPoint>();
+        points.KeyFrames.Add(new KeyFrame<GraphicsPoint> { Value = { Value = new GraphicsPoint(0, 10) } });
+        points.KeyFrames.Add(new KeyFrame<GraphicsPoint>
+        {
+            KeyTime = { Value = MediaTime.FromSeconds(1) },
+            Value = { Value = new GraphicsPoint(100, 10) }
+        });
+        var factory = GraphEditorViewViewModelFactory.GetFactory(points)!;
+        InlineEasingGraphControl.ValueLine[] lines = InlineEasingGraphControl.ValueLine.Sample(
+            points, [(0d, points.KeyFrames[0]), (100d, points.KeyFrames[1])], 0, 100, factory.ChannelReaders!);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(factory.ChannelNames, Is.EqualTo(new[] { "X", "Y" }));
+            Assert.That(lines, Has.Length.EqualTo(2));
+            Assert.That(lines[0].Values[^1], Is.EqualTo(100));
+            Assert.That(lines[1].Values, Is.All.EqualTo(10));
+            Assert.That(GraphEditorViewViewModelFactory.GetFactory(new KeyFrameAnimation<bool>()), Is.Null);
+            Assert.That(GraphEditorViewViewModelFactory.GetFactory(new KeyFrameAnimation<Color>())!.ChannelReaders,
+                Has.Count.EqualTo(4));
+        });
+    }
+
+    // Draws clips with marks, a clip too narrow for them, and inline layers of a number, a color and a pair, zoomed in
+    // and out, with the Animation menu open. Under BEUTL_HEADLESS_CAPTURE_DIR each step is saved as a PNG for review.
+    [AvaloniaTest]
+    [TestCase("dark")]
+    [TestCase("light")]
+    public async Task Clips_and_inline_layers_draw_marks_and_value_lines(string theme)
+    {
+        RectShape? shape = null;
+        RectShape? narrow = null;
+        using TimelineTestHost host = await TimelineTestHost.CreateAsync(
+            $"animation-marks-capture-{theme}", MediaTime.FromSeconds(10),
+            [
+                Clip(() =>
+                {
+                    shape = CreateAnimatedShape();
+                    shape.Opacity.Expression = Expression.Create<float>("Sin(Time) * 50 + 50");
+                    var color = new KeyFrameAnimation<Color>();
+                    color.KeyFrames.Add(new KeyFrame<Color> { Value = { Value = Colors.Orange } });
+                    color.KeyFrames.Add(new KeyFrame<Color>
+                    {
+                        KeyTime = { Value = MediaTime.FromSeconds(2) },
+                        Value = { Value = Colors.DeepSkyBlue },
+                        Easing = { Value = new BackEaseOut() }
+                    });
+                    ((SolidColorBrush)shape.Fill.Value!).Color.SetKeyFrameAnimation(color);
+                    return shape;
+                }),
+                Clip(() =>
+                {
+                    var keys = new RectShape();
+                    keys.Height.SetKeyFrameAnimation(Animation((0.0, 0f), (0.02, 1f), (0.04, 2f), (2.0, 3f), (3.9, 4f)));
+                    return keys;
+                }, startSeconds: 0.5, lengthSeconds: 4, layer: 4),
+                // Too narrow for any details, keys included.
+                Clip(() =>
+                {
+                    narrow = new RectShape();
+                    narrow.Width.SetKeyFrameAnimation(Animation((0.0, 0f), (0.1, 1f)));
+                    return narrow;
+                }, startSeconds: 4.2, lengthSeconds: 0.1, layer: 6),
+            ],
+            width: 1000,
+            theme: theme == "light" ? ThemeVariant.Light : ThemeVariant.Dark);
+        Element element = (Element)shape!.HierarchicalParent!;
+        ElementViewModel model = host.Model.FindViewModelFor(element)!;
+        model.ShowAllInlines(model.GetAnimationMenu().Select(row => row.Adapter));
+        HeadlessTestHelpers.Render(8);
+        await Task.Delay(500);
+        HeadlessTestHelpers.Render(3);
+        try
+        {
+            Assert.Multiple(() =>
+            {
+                Assert.That(host.View.GetVisualDescendants().OfType<InlineEasingGraphControl>().Count(), Is.EqualTo(4),
+                    "the width, the fill's color and opacity, and the position each have a layer");
+                Assert.That(host.View.GetVisualDescendants().OfType<ElementView>()
+                        .Where(view => view.DataContext is ElementViewModel { Model: var clip }
+                                       && clip == narrow!.HierarchicalParent),
+                    Is.Empty, "a clip under 25 px is drawn without its details");
+            });
+            HeadlessCapture.SaveIfRequested(host.Window, nameof(TimelineAnimationMarksTests), $"marks-{theme}");
+
+            host.Window.Height = 760;
+            HeadlessTestHelpers.Render(3);
+            ElementView view = ViewOf(host, element);
+            var flyout = (FAMenuFlyout)view.FindControl<Border>("border")!.ContextFlyout!;
+            flyout.ShowAt(view);
+            HeadlessTestHelpers.Render(3);
+            Assert.That(flyout.IsOpen, Is.True);
+            var menu = view.FindControl<FAMenuFlyoutSubItem>("animationMenu")!;
+            Assert.That(menu.Focus(), Is.True);
+            TopLevel popup = TopLevel.GetTopLevel(menu)!;
+            popup.KeyPress(Key.Right, RawInputModifiers.None, PhysicalKey.None, null);
+            popup.KeyRelease(Key.Right, RawInputModifiers.None, PhysicalKey.None, null);
+            HeadlessTestHelpers.Render(3);
+            Control firstItem = menu.Items.OfType<Control>().First();
+            Assert.That(firstItem.Bounds.Height, Is.GreaterThan(0));
+            HeadlessCapture.SaveIfRequested(firstItem, nameof(TimelineAnimationMarksTests),
+                $"menu-{theme}");
+            flyout.Hide();
+            host.Window.Height = 420;
+
+            // Zoomed out, keys a few pixels apart show as one diamond.
+            host.Model.Options.Value = host.Model.Options.Value with { Scale = 0.25f };
+            HeadlessTestHelpers.Render(8);
+            await Task.Delay(500);
+            HeadlessTestHelpers.Render(3);
+            HeadlessCapture.SaveIfRequested(host.Window, nameof(TimelineAnimationMarksTests), $"marks-zoomed-out-{theme}");
+        }
+        finally
+        {
+            foreach (InlineAnimationLayerViewModel layer in host.Model.Inlines.ToArray())
+                host.Model.DetachInline(layer);
+        }
+    }
+}

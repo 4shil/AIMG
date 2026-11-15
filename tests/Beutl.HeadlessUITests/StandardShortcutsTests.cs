@@ -577,3 +577,583 @@ public sealed class StandardShortcutsTests
     {
         (Window window, MainView view, EditViewModel editor) = await ShowEditorAsync("shortcuts-floating");
         BeutlDockFactory factory = editor.DockHost.Factory;
+        BeutlToolDockable[] tools = [.. factory.EnumerateTools().Take(2)];
+        KeyGesture gesture = GetGesture(MainViewExtension.CloseTabCommandId);
+        factory.SplitToWindow((IDock)tools[0].Owner!, tools[0], 20, 20, 500, 400, null);
+        HeadlessTestHelpers.Render(2);
+        var floating = (Window)factory.FindRoot(tools[0], _ => true)!.Window!.Host!;
+        try
+        {
+            factory.MoveDockable((IDock)tools[1].Owner!, (IDock)tools[0].Owner!, tools[1], null);
+            factory.SetFocusedDockable((IDock)tools[1].Owner!, tools[1]);
+            HeadlessTestHelpers.Render(2);
+
+            KeyEventArgs first = KeyDown(floating, gesture.Key, gesture.KeyModifiers);
+            MacOSKeyBindings.CloseSecondaryWindow(floating, first);
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(first.Handled, Is.True);
+                Assert.That(factory.EnumerateTools(), Does.Not.Contain(tools[1]));
+                Assert.That(factory.EnumerateTools(), Does.Contain(tools[0]));
+                Assert.That(floating.IsVisible, Is.True);
+            });
+
+            MacOSKeyBindings.CloseSecondaryWindow(floating, KeyDown(floating, gesture.Key, gesture.KeyModifiers));
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(factory.EnumerateTools(), Does.Not.Contain(tools[0]));
+                Assert.That(floating.IsVisible, Is.False);
+            });
+        }
+        finally
+        {
+            floating.Close();
+            await CloseAsync(window, view);
+        }
+    }
+
+    // Closing the window would take the preview, which no Close Tab may close, with it.
+    [AvaloniaTest]
+    public async Task The_close_tab_key_leaves_a_floating_window_whose_focused_tab_cannot_close()
+    {
+        (Window window, MainView view, EditViewModel editor) = await ShowEditorAsync("shortcuts-floating-preview");
+        BeutlDockFactory factory = editor.DockHost.Factory;
+        PlayerToolDockable preview = BeutlDockFactory.Traverse(editor.DockHost.Layout.Value).OfType<PlayerToolDockable>().Single();
+        KeyGesture gesture = GetGesture(MainViewExtension.CloseTabCommandId);
+        factory.SplitToWindow((IDock)preview.Owner!, preview, 20, 20, 500, 400, null);
+        HeadlessTestHelpers.Render(2);
+        IHostWindow host = factory.FindRoot(preview, _ => true)!.Window!.Host!;
+        var floating = (Window)host;
+        try
+        {
+            factory.SetFocusedDockable((IDock)preview.Owner!, preview);
+
+            KeyEventArgs args = KeyDown(floating, gesture.Key, gesture.KeyModifiers);
+            MacOSKeyBindings.CloseSecondaryWindow(floating, args);
+            HeadlessTestHelpers.Settle();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(args.Handled, Is.True);
+                Assert.That(floating.IsVisible, Is.True);
+                Assert.That(BeutlDockFactory.Traverse(editor.DockHost.Layout.Value), Does.Contain(preview));
+            });
+        }
+        finally
+        {
+            preview.CanClose = true;
+            host.Exit();
+            HeadlessTestHelpers.Settle();
+            await CloseAsync(window, view);
+        }
+    }
+
+    [AvaloniaTest]
+    public void Hide_others_moves_to_its_standard_key_and_the_rest_of_the_menu_stays()
+    {
+        var hideOthers = new NativeMenuItem("Hide Others") { Gesture = new KeyGesture(Key.Q, KeyModifiers.Meta | KeyModifiers.Alt) };
+        var quit = new NativeMenuItem("Quit") { Gesture = new KeyGesture(Key.Q, KeyModifiers.Meta) };
+        var settings = new NativeMenuItem("Settings");
+        var menu = new NativeMenu { settings, new NativeMenuItemSeparator(), hideOthers, quit };
+
+        MacOSKeyBindings.FixHideOthersGesture(menu);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(hideOthers.Gesture, Is.EqualTo(new KeyGesture(Key.H, KeyModifiers.Meta | KeyModifiers.Alt)));
+            Assert.That(quit.Gesture, Is.EqualTo(new KeyGesture(Key.Q, KeyModifiers.Meta)));
+            Assert.That(settings.Gesture, Is.Null);
+        });
+    }
+
+    [AvaloniaTest]
+    public void Text_navigation_gains_the_keys_of_macOS_text_fields()
+    {
+        PlatformHotkeyConfiguration hotkeys = Application.Current!.PlatformSettings!.HotkeyConfiguration;
+        List<KeyGesture>[] lists =
+        [
+            hotkeys.MoveCursorToTheStartOfDocument, hotkeys.MoveCursorToTheEndOfDocument,
+            hotkeys.MoveCursorToTheStartOfDocumentWithSelection, hotkeys.MoveCursorToTheEndOfDocumentWithSelection,
+            hotkeys.MoveCursorToTheStartOfLine, hotkeys.MoveCursorToTheEndOfLine
+        ];
+        int[] counts = [.. lists.Select(list => list.Count)];
+        using var fixture = new TextBoxFixture("line one\nline two", caret: 12);
+        int Caret(Key key, KeyModifiers modifiers)
+        {
+            fixture.Box.RaiseEvent(KeyDown(fixture.Box, key, modifiers));
+            return fixture.Box.CaretIndex;
+        }
+
+        try
+        {
+            MacOSKeyBindings.AddTextNavigation(hotkeys);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(Caret(Key.Up, KeyModifiers.Meta), Is.Zero);
+                Assert.That(Caret(Key.Down, KeyModifiers.Meta), Is.EqualTo(17));
+                Caret(Key.Up, KeyModifiers.Meta | KeyModifiers.Shift);
+                Assert.That(fixture.Box.SelectedText, Is.EqualTo("line one\nline two"));
+                fixture.Box.ClearSelection();
+                fixture.Box.CaretIndex = 12;
+                Caret(Key.Down, KeyModifiers.Meta | KeyModifiers.Shift);
+                Assert.That(fixture.Box.SelectedText, Is.EqualTo("e two"));
+                fixture.Box.ClearSelection();
+                fixture.Box.CaretIndex = 12;
+                Assert.That(Caret(Key.E, KeyModifiers.Control), Is.EqualTo(17));
+                // Ctrl+A only moves on macOS, whose select-all is on Cmd. Elsewhere SelectAll comes first.
+                Assert.That(hotkeys.MoveCursorToTheStartOfLine, Does.Contain(new KeyGesture(Key.A, KeyModifiers.Control)));
+            });
+        }
+        finally
+        {
+            for (int i = 0; i < lists.Length; i++)
+                lists[i].RemoveRange(counts[i], lists[i].Count - counts[i]);
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(Key.Back, KeyModifiers.Meta, "line one\ne two", 9)]
+    [TestCase(Key.K, KeyModifiers.Control, "line one\nlin", 12)]
+    [TestCase(Key.D, KeyModifiers.Control, "line one\nlin two", 12)]
+    [TestCase(Key.H, KeyModifiers.Control, "line one\nlie two", 11)]
+    [TestCase(Key.F, KeyModifiers.Control, "line one\nline two", 13)]
+    [TestCase(Key.B, KeyModifiers.Control, "line one\nline two", 11)]
+    public void A_macOS_text_command_edits_the_box_and_takes_the_key(Key key, KeyModifiers modifiers, string text, int caret)
+    {
+        using var fixture = new TextBoxFixture("line one\nline two", caret: 12);
+
+        KeyEventArgs args = KeyDown(fixture.Box, key, modifiers);
+        MacOSKeyBindings.OnTextBoxKeyDown(fixture.Box, args);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(fixture.Box.Text, Is.EqualTo(text));
+            Assert.That(fixture.Box.CaretIndex, Is.EqualTo(caret));
+            Assert.That(args.Handled, Is.True);
+        });
+    }
+
+    // The results of AppKit's own NSTextView: deleteToBeginningOfLine: stops, and deleteToEndOfParagraph: does not.
+    [AvaloniaTest]
+    [TestCase(Key.Back, KeyModifiers.Meta, 9, "line one\nline two", 9)]
+    [TestCase(Key.K, KeyModifiers.Control, 8, "line oneline two", 8)]
+    public void A_macOS_delete_command_at_the_edge_of_a_line_does_what_AppKit_does(Key key, KeyModifiers modifiers, int from, string text, int caret)
+    {
+        using var fixture = new TextBoxFixture("line one\nline two", caret: from);
+
+        KeyEventArgs args = KeyDown(fixture.Box, key, modifiers);
+        MacOSKeyBindings.OnTextBoxKeyDown(fixture.Box, args);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(fixture.Box.Text, Is.EqualTo(text));
+            Assert.That(fixture.Box.CaretIndex, Is.EqualTo(caret));
+            Assert.That(args.Handled, Is.True);
+        });
+    }
+
+    [AvaloniaTest]
+    [TestCase(Key.N, 3, 12)]
+    [TestCase(Key.P, 12, 3)]
+    public void A_macOS_text_command_moves_the_caret_between_lines(Key key, int from, int to)
+    {
+        using var fixture = new TextBoxFixture("line one\nline two", caret: from);
+
+        KeyEventArgs args = KeyDown(fixture.Box, key, KeyModifiers.Control);
+        MacOSKeyBindings.OnTextBoxKeyDown(fixture.Box, args);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(fixture.Box.CaretIndex, Is.EqualTo(to));
+            Assert.That(args.Handled, Is.True);
+        });
+    }
+
+    [AvaloniaTest]
+    public void Deleting_to_the_line_start_deletes_only_a_selection_when_there_is_one()
+    {
+        using var fixture = new TextBoxFixture("line one", caret: 5);
+        fixture.Box.SelectionStart = 5;
+        fixture.Box.SelectionEnd = 8;
+
+        MacOSKeyBindings.OnTextBoxKeyDown(fixture.Box, KeyDown(fixture.Box, Key.Back, KeyModifiers.Meta));
+
+        Assert.That(fixture.Box.Text, Is.EqualTo("line "));
+    }
+
+    [AvaloniaTest]
+    [TestCase(Key.A, KeyModifiers.Control)]
+    [TestCase(Key.K, KeyModifiers.Meta)]
+    [TestCase(Key.Back, KeyModifiers.None)]
+    public void A_key_that_is_no_text_command_stays_with_the_box(Key key, KeyModifiers modifiers)
+    {
+        using var fixture = new TextBoxFixture("line one", caret: 5);
+
+        KeyEventArgs args = KeyDown(fixture.Box, key, modifiers);
+        MacOSKeyBindings.OnTextBoxKeyDown(fixture.Box, args);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(fixture.Box.Text, Is.EqualTo("line one"));
+            Assert.That(args.Handled, Is.False);
+        });
+    }
+
+    [AvaloniaTest]
+    public async Task The_timeline_selects_all_and_keeps_what_was_selected()
+    {
+        (_, Scene scene, EditViewModel editor) = await TestShell.OpenNewSceneAsync("shortcuts-select-all", duration: MediaTime.FromSeconds(30));
+        try
+        {
+            await TestShell.AddElementAsync(editor, () => new RectShape(), MediaTime.Zero, MediaTime.FromSeconds(1));
+            await TestShell.AddElementAsync(editor, () => new RectShape(), MediaTime.FromSeconds(2), MediaTime.FromSeconds(1), layer: 1);
+            TimelineTabViewModel timeline = editor.FindToolTab<TimelineTabViewModel>()!;
+            var selection = (IEditorSelection)editor.GetService(typeof(IEditorSelection))!;
+            selection.SelectedElements.Clear();
+            selection.SelectedElements.Add(scene.Children[1]);
+
+            await TimelineTabExtension.Instance.RunAsync(timeline, new ContextCommandExecution("timeline.selectAll"));
+            HeadlessTestHelpers.Settle();
+            Assert.That(selection.SelectedElements, Is.EquivalentTo(scene.Children));
+
+            await TimelineTabExtension.Instance.RunAsync(timeline, new ContextCommandExecution("timeline.deselectAll"));
+            HeadlessTestHelpers.Settle();
+            Assert.That(selection.SelectedElements, Is.Empty);
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Zooming_the_timeline_with_the_keys_keeps_the_playhead_in_place_within_the_limits()
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("shortcuts-zoom", duration: MediaTime.FromSeconds(30));
+        try
+        {
+            TimelineTabViewModel timeline = editor.FindToolTab<TimelineTabViewModel>()!;
+            MediaTime playhead = MediaTime.FromSeconds(2);
+            ((IEditorClock)editor.GetService(typeof(IEditorClock))!).Seek(playhead);
+            HeadlessTestHelpers.Settle();
+            timeline.Options.Value = timeline.Options.Value with { Scale = 1, Offset = new System.Numerics.Vector2(100, 0) };
+            double PlayheadInView() => playhead.TimeToPixel(timeline.Options.Value.Scale) - timeline.Options.Value.Offset.X;
+            double before = PlayheadInView();
+
+            await TimelineTabExtension.Instance.RunAsync(timeline, new ContextCommandExecution("timeline.zoomIn"));
+            Assert.Multiple(() =>
+            {
+                Assert.That(timeline.Options.Value.Scale, Is.EqualTo(TimelineTabViewModel.ZoomStep).Within(1e-4));
+                Assert.That(PlayheadInView(), Is.EqualTo(before).Within(1e-2));
+            });
+
+            await TimelineTabExtension.Instance.RunAsync(timeline, new ContextCommandExecution("timeline.zoomOut"));
+            await TimelineTabExtension.Instance.RunAsync(timeline, new ContextCommandExecution("timeline.zoomOut"));
+            Assert.Multiple(() =>
+            {
+                Assert.That(timeline.Options.Value.Scale, Is.EqualTo(1 / TimelineTabViewModel.ZoomStep).Within(1e-4));
+                Assert.That(PlayheadInView(), Is.EqualTo(before).Within(1e-2));
+            });
+
+            await TimelineTabExtension.Instance.RunAsync(timeline, new ContextCommandExecution("timeline.resetZoom"));
+            Assert.That(timeline.Options.Value.Scale, Is.EqualTo(1));
+
+            for (int i = 0; i < 20; i++)
+                await TimelineTabExtension.Instance.RunAsync(timeline, new ContextCommandExecution("timeline.zoomIn"));
+            Assert.That(timeline.Options.Value.Scale, Is.EqualTo(TimelineOptions.MaxScale));
+        }
+        finally
+        {
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(KeyModifiers.Control)]
+    [TestCase(KeyModifiers.Meta)]
+    public void The_command_key_moves_on_from_a_multiline_box_as_ctrl_does(KeyModifiers modifiers)
+    {
+        var box = new TextBox { AcceptsReturn = true };
+        var next = new Button();
+        TextBoxAttachment.SetEnterDownBehavior(box, TextBoxAttachment.EnterBehaviorMode.Auto);
+        var panel = new StackPanel { Children = { box, next } };
+        var window = new Window { Content = panel };
+        window.Show();
+        try
+        {
+            box.Focus();
+            box.RaiseEvent(KeyDown(box, Key.Enter, modifiers));
+            Assert.That(next.IsFocused, Is.True);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(KeyModifiers.Control)]
+    [TestCase(KeyModifiers.Meta)]
+    public void The_command_key_confirms_an_expression_as_ctrl_does(KeyModifiers modifiers)
+    {
+        var anchor = new Button();
+        var window = new Window { Content = anchor };
+        window.Show();
+        var flyout = new ExpressionEditorFlyout { ExpressionText = "1" };
+        string? confirmed = null;
+        flyout.Confirmed += (_, e) => confirmed = e.ExpressionText;
+        try
+        {
+            flyout.ShowAt(anchor);
+            HeadlessTestHelpers.Settle();
+            var presenter = (ExpressionEditorFlyoutPresenter)window.OpenedPopups.Single(popup => popup.Child is ExpressionEditorFlyoutPresenter).Child!;
+
+            presenter.RaiseEvent(KeyDown(presenter, Key.Enter, modifiers));
+
+            Assert.That(confirmed, Is.EqualTo("1"));
+        }
+        finally
+        {
+            flyout.Hide();
+            window.Close();
+        }
+    }
+
+    // The flyout's popup routes its keys through the window, where Cmd+W would close the window it is assigned in.
+    [AvaloniaTest]
+    public async Task A_chord_being_assigned_stops_at_the_flyout_and_the_row_gets_keys_again_after_it()
+    {
+        await TestReset.ResetShellAsync();
+        using var model = TestShell.MainViewModel.CreateSettingsDialog();
+        var page = new KeyMapSettingsPage { DataContext = model.KeyMap };
+        var window = new Window { Content = page, Width = 1000, Height = 900 };
+        window.Show();
+        try
+        {
+            (Button button, ContentControl presenter) = OpenKeyMapFlyout(page, window);
+
+            // A key the box inside would use for itself.
+            TextBox gestureBox = ((Grid)presenter.Content!).Children.OfType<TextBox>().Single();
+            KeyEventArgs inBox = KeyDown(gestureBox, Key.A, KeyModifiers.Control);
+            gestureBox.RaiseEvent(inBox);
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(inBox.Handled, Is.True);
+                Assert.That(gestureBox.Text, Is.EqualTo(new KeyGesture(Key.A, KeyModifiers.Control).ToString()));
+            });
+
+            // And one that it would take without a modifier.
+            gestureBox.RaiseEvent(KeyDown(gestureBox, Key.Home, KeyModifiers.None));
+            HeadlessTestHelpers.Settle();
+            Assert.That(gestureBox.Text, Is.EqualTo(new KeyGesture(Key.Home).ToString()));
+
+            KeyEventArgs chord = KeyDown(presenter, Key.W, KeyModifiers.Meta);
+            presenter.RaiseEvent(chord);
+            KeyEventArgs plain = KeyDown(presenter, Key.F5, KeyModifiers.None);
+            presenter.RaiseEvent(plain);
+            KeyEventArgs onRow = KeyDown(button, Key.W, KeyModifiers.Meta);
+            button.RaiseEvent(onRow);
+            Assert.Multiple(() =>
+            {
+                Assert.That(chord.Handled, Is.True);
+                Assert.That(plain.Handled, Is.False);
+                Assert.That(onRow.Handled, Is.True);
+            });
+
+            presenter.RaiseEvent(KeyDown(presenter, Key.Escape, KeyModifiers.None));
+            HeadlessTestHelpers.Render(3);
+
+            KeyEventArgs afterwards = KeyDown(button, Key.W, KeyModifiers.Meta);
+            button.RaiseEvent(afterwards);
+            Assert.That(afterwards.Handled, Is.False, "With the flyout closed, the key is the window's again.");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    // Enter acts on the button with the focus, and is not what is being assigned.
+    [AvaloniaTest]
+    public async Task Enter_on_the_checkmark_saves_the_chord_pressed_before_it()
+    {
+        await TestReset.ResetShellAsync();
+        using var model = TestShell.MainViewModel.CreateSettingsDialog();
+        var page = new KeyMapSettingsPage { DataContext = model.KeyMap };
+        var window = new Window { Content = page, Width = 1000, Height = 900 };
+        window.Show();
+        (Button row, ContentControl presenter) = OpenKeyMapFlyout(page, window);
+        var item = (KeyMapSettingsItem)row.DataContext!;
+        KeyGesture? original = item.KeyGesture.Value;
+        try
+        {
+            presenter.RaiseEvent(KeyDown(presenter, Key.K, KeyModifiers.Meta | KeyModifiers.Alt));
+            Button accept = presenter.GetVisualDescendants().OfType<Button>().Single(button => button.Name == "AcceptButton");
+            accept.RaiseEvent(KeyDown(accept, Key.Enter, KeyModifiers.None));
+            HeadlessTestHelpers.Render(3);
+
+            Assert.That(item.KeyGesture.Value, Is.EqualTo(new KeyGesture(Key.K, KeyModifiers.Meta | KeyModifiers.Alt)));
+        }
+        finally
+        {
+            item.SetKeyGesture(original);
+            window.Close();
+        }
+    }
+
+    // AppKit gives the application menu's Settings entry Cmd+, before the flyout sees it, so while a key is being assigned
+    // the entry hands its key to the flyout (#4053).
+    [AvaloniaTest]
+    public async Task The_key_of_a_menu_entry_goes_to_the_flyout_taking_a_key()
+    {
+        await TestReset.ResetShellAsync();
+        using var model = TestShell.MainViewModel.CreateSettingsDialog();
+        var page = new KeyMapSettingsPage { DataContext = model.KeyMap };
+        var window = new Window { Content = page, Width = 1000, Height = 900 };
+        window.Show();
+        var settingsKey = new KeyGesture(Key.OemComma, KeyModifiers.Meta);
+        try
+        {
+            Assert.That(KeyMapFlyout.TakeMenuKey(settingsKey), Is.False, "No key is being assigned.");
+            (_, ContentControl presenter) = OpenKeyMapFlyout(page, window);
+            TextBox gestureBox = ((Grid)presenter.Content!).Children.OfType<TextBox>().Single();
+
+            Assert.That(KeyMapFlyout.TakeMenuKey(settingsKey), Is.True);
+            HeadlessTestHelpers.Settle();
+            Assert.That(gestureBox.Text, Is.EqualTo(settingsKey.ToString()));
+
+            presenter.RaiseEvent(KeyDown(presenter, Key.Escape, KeyModifiers.None));
+            HeadlessTestHelpers.Render(3);
+            Assert.That(KeyMapFlyout.TakeMenuKey(settingsKey), Is.False, "The flyout has closed.");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    private static (Button Row, ContentControl Presenter) OpenKeyMapFlyout(KeyMapSettingsPage page, Window window)
+    {
+        HeadlessTestHelpers.Render();
+        OptionsDisplayItem group = page.GetVisualDescendants().OfType<OptionsDisplayItem>().First(row => row.Expands);
+        group.ContentTransition = null;
+        group.IsExpanded = true;
+        HeadlessTestHelpers.Render();
+        Button button = page.GetVisualDescendants().OfType<Button>()
+            .First(button => button.Name == "AssignShortcutButton" && button.IsEffectivelyVisible);
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        HeadlessTestHelpers.Render(3);
+        return (button, (ContentControl)window.OpenedPopups.Single(popup => popup.Child is ContentControl).Child!);
+    }
+
+    [AvaloniaTest]
+    [TestCase(Key.C)]
+    [TestCase(Key.V)]
+    public async Task The_terminal_takes_the_command_keys_that_copy_and_paste(Key key)
+    {
+        (_, _, EditViewModel editor) = await TestShell.OpenNewSceneAsync("shortcuts-terminal");
+        using var terminalViewModel = new TerminalTabViewModel(editor);
+        using var terminalTab = new TerminalTabView { DataContext = terminalViewModel };
+        var window = new Window { Content = terminalTab };
+        window.Show();
+        try
+        {
+            HeadlessTestHelpers.Render();
+            TerminalControl terminal = terminalTab.FindControl<TerminalControl>("Terminal")!;
+
+            KeyEventArgs args = KeyDown(terminal, key, KeyModifiers.Meta);
+            terminal.RaiseEvent(args);
+            HeadlessTestHelpers.Settle();
+
+            Assert.That(args.Handled, Is.True);
+        }
+        finally
+        {
+            window.Close();
+            await TestReset.ResetShellAsync();
+        }
+    }
+
+    private static KeyGesture GetGesture(string id)
+        => GetCommandGestureExtension.GetKeyGesture(typeof(MainViewExtension), id)!;
+
+    private static KeyEventArgs KeyDown(Interactive source, Key key, KeyModifiers modifiers) => new()
+    {
+        RoutedEvent = InputElement.KeyDownEvent,
+        Source = source,
+        Key = key,
+        KeyModifiers = modifiers
+    };
+
+    private static void Press(Window window, KeyGesture gesture)
+    {
+        window.KeyPress(gesture.Key, (RawInputModifiers)gesture.KeyModifiers, PhysicalKey.None, null);
+        HeadlessTestHelpers.Settle();
+    }
+
+    private static BeutlToolDockable FocusFirstTool(BeutlDockFactory factory)
+    {
+        BeutlToolDockable tool = factory.EnumerateTools().First();
+        factory.SetActiveDockable(tool);
+        factory.SetFocusedDockable((IDock)tool.Owner!, tool);
+        HeadlessTestHelpers.Settle();
+        return tool;
+    }
+
+    private static async Task<(Window Window, MainView View, EditViewModel Editor)> ShowEditorAsync(string name)
+    {
+        await TestReset.ResetShellAsync();
+        EditViewModel editor = await TestShell.OpenNewSceneEditorAsync(name);
+        var view = new MainView { DataContext = TestShell.MainViewModel };
+        var window = new Window { Content = view, Width = 1000, Height = 720 };
+        window.Show();
+        HeadlessTestHelpers.Render(2);
+        return (window, view, editor);
+    }
+
+    private static async Task CloseAsync(Window window, MainView view)
+    {
+        view.DataContext = null;
+        window.Close();
+        HeadlessTestHelpers.Settle();
+        await TestReset.ResetShellAsync();
+    }
+
+    private sealed class TextBoxFixture : IDisposable
+    {
+        public TextBoxFixture(string? text = null, int caret = 0)
+        {
+            Box = new TextBox { AcceptsReturn = true, Text = text };
+            Window = new Window { Content = Box };
+            Window.Show();
+            HeadlessTestHelpers.Render();
+            Box.Focus();
+            Box.CaretIndex = caret;
+        }
+
+        public Window Window { get; }
+
+        public TextBox Box { get; }
+
+        public void Dispose() => Window.Close();
+    }
+
+    private sealed class RecordingCommand : ICommand
+    {
+        public int Runs { get; private set; }
+
+        public bool CanRun { get; set; } = true;
+
+        public event EventHandler? CanExecuteChanged;
+
+        public void RaiseCanExecuteChanged() => CanExecuteChanged?.Invoke(this, EventArgs.Empty);
+
+        public bool CanExecute(object? parameter) => CanRun;
+
+        public void Execute(object? parameter) => Runs++;
+    }
+}

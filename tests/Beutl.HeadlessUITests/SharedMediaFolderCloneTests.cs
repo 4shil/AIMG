@@ -284,3 +284,290 @@ public sealed class SharedMediaFolderCloneTests
             {
                 Service.FolderArrived -= OnArrived;
             }
+        }
+        finally
+        {
+            await CleanupAsync(work);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Clone_reloads_a_loaded_model_from_the_cloned_folder()
+    {
+        await using RealGitScope git = await RealGitScope.StartAsync(
+            autoCommitOnSave: false,
+            autoCommitOnClose: false,
+            useLfsWhenAvailable: false);
+        string work = Directory.CreateTempSubdirectory("beutl-shared-clone-reload-").FullName;
+        try
+        {
+            string origin = await CreateBareRepositoryAsync(git.GitPath, Path.Combine(work, "origin.git"));
+            SharedMediaFolderCloneFixture fixture = await PrepareAsync(
+                git.GitPath,
+                work,
+                "SharedCloneReload",
+                [("model.obj", Encoding.UTF8.GetBytes(Obj))],
+                (scene, editor, footage) =>
+                {
+                    using (editor.HistoryManager.SuppressRecording())
+                        AddModelElement(scene, Path.Combine(footage, "model.obj"));
+                },
+                gitOrigin: origin,
+                listedRemote: origin);
+            using var notifications = new NotificationCapture(TestShell.Notifications);
+            Element element = fixture.Scene.Children.Single();
+            var model = (Model3D)element.Objects.Single();
+            ModelSource source = model.Source.Value!;
+            Assert.Multiple(() =>
+            {
+                Assert.That(source.MeshCount, Is.Zero);
+                Assert.That(File.ReadAllText(element.Uri!.LocalPath), Does.Contain("beutl-media:footage/model.obj"));
+            });
+
+            Notification folderNotice = await ShowFolderNoticeAsync(fixture, notifications);
+            Assert.That(folderNotice.Actions![0].Text, Is.EqualTo(MissingMediaStrings.CloneFolder));
+            StartNoticeDownload(folderNotice, Path.TrimEndingDirectorySeparator(fixture.Footage));
+
+            await HeadlessTestHelpers.WaitUntilAsync(
+                () => source.MeshCount == 1 && folderNotice.CancellationToken.IsCancellationRequested,
+                TimeSpan.FromSeconds(30),
+                "The loaded model was not reloaded from the cloned folder.");
+            fixture.Editor.NotifyMissingMedia();
+            await fixture.Editor.WaitForMissingMediaAsync();
+            HeadlessTestHelpers.Settle();
+            IReadOnlyList<MissingMedia> missing = await ((IMediaRepairHost)fixture.Editor)
+                .FindMissingMediaAsync(CancellationToken.None);
+            Assert.Multiple(() =>
+            {
+                Assert.That(source.MeshCount, Is.EqualTo(1));
+                Assert.That(source.Uri.LocalPath, Is.EqualTo(Path.Combine(fixture.Footage, "model.obj")));
+                Assert.That(File.Exists(source.Uri.LocalPath), Is.True);
+                Assert.That(missing, Is.Empty);
+            });
+        }
+        finally
+        {
+            await CleanupAsync(work);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Cloning_a_hosted_folder_while_signed_out_asks_to_sign_in_without_creating_the_folder()
+    {
+        await using RealGitScope git = await RealGitScope.StartAsync(
+            autoCommitOnSave: false,
+            autoCommitOnClose: false,
+            useLfsWhenAvailable: false);
+        string work = Directory.CreateTempSubdirectory("beutl-shared-clone-signin-").FullName;
+        try
+        {
+            string hosted = $"https://beutl.example/api/v3/git/{Guid.NewGuid():D}.git";
+            SharedMediaFolderCloneFixture fixture = await PrepareAsync(
+                git.GitPath,
+                work,
+                "SharedCloneSignIn",
+                [("logo.png", Png)],
+                (scene, editor, footage) =>
+                {
+                    using (editor.HistoryManager.SuppressRecording())
+                        AddImageElement(scene, Path.Combine(footage, "logo.png"));
+                },
+                gitOrigin: null,
+                listedRemote: hosted);
+            using var notifications = new NotificationCapture(TestShell.Notifications);
+            Assert.That(TestShell.Editor.ApiApplication?.AuthenticatedUser.Value, Is.Null);
+
+            Notification folderNotice = await ShowFolderNoticeAsync(fixture, notifications);
+            StartNoticeDownload(folderNotice, Path.TrimEndingDirectorySeparator(fixture.Footage));
+            string expected = string.Format(MissingMediaStrings.CloneSignInRequired, "footage");
+            Notification error = await WaitForAsync(
+                () => notifications.All.FirstOrDefault(notification => notification.Message == expected),
+                "The sign-in error was not shown.");
+            Assert.Multiple(() =>
+            {
+                Assert.That(error.Title, Is.EqualTo(Strings.SharedMediaFolder));
+                Assert.That(error.Type, Is.EqualTo(NotificationType.Error));
+                Assert.That(Directory.Exists(fixture.Footage), Is.False);
+                Assert.That(folderNotice.CancellationToken.IsCancellationRequested, Is.False);
+            });
+        }
+        finally
+        {
+            await CleanupAsync(work);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Cloning_an_unreachable_remote_reports_the_failure_and_leaves_no_folder()
+    {
+        await using RealGitScope git = await RealGitScope.StartAsync(
+            autoCommitOnSave: false,
+            autoCommitOnClose: false,
+            useLfsWhenAvailable: false);
+        string work = Directory.CreateTempSubdirectory("beutl-shared-clone-failure-").FullName;
+        try
+        {
+            string unreachable = Path.Combine(work, "missing.git");
+            SharedMediaFolderCloneFixture fixture = await PrepareAsync(
+                git.GitPath,
+                work,
+                "SharedCloneFailure",
+                [("logo.png", Png)],
+                (scene, editor, footage) =>
+                {
+                    using (editor.HistoryManager.SuppressRecording())
+                        AddImageElement(scene, Path.Combine(footage, "logo.png"));
+                },
+                gitOrigin: null,
+                listedRemote: unreachable);
+            using var notifications = new NotificationCapture(TestShell.Notifications);
+
+            Notification folderNotice = await ShowFolderNoticeAsync(fixture, notifications);
+            StartNoticeDownload(folderNotice, Path.TrimEndingDirectorySeparator(fixture.Footage));
+            string prefix = string.Format(MissingMediaStrings.CloneFailed, "footage", string.Empty);
+            Notification error = await WaitForAsync(
+                () => notifications.All.FirstOrDefault(notification =>
+                    notification.Type == NotificationType.Error
+                    && notification.Message.StartsWith(prefix, StringComparison.Ordinal)
+                    && notification.Message.Length > prefix.Length),
+                "The clone failure was not shown.");
+            Assert.Multiple(() =>
+            {
+                Assert.That(error.Title, Is.EqualTo(Strings.SharedMediaFolder));
+                Assert.That(Directory.Exists(fixture.Footage), Is.False);
+                Assert.That(Directory.EnumerateDirectories(work, ".beutl-clone-*").Any(), Is.False);
+                Assert.That(folderNotice.CancellationToken.IsCancellationRequested, Is.False);
+            });
+        }
+        finally
+        {
+            await CleanupAsync(work);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task A_remote_mismatch_warns_once_names_both_remotes_and_is_not_repeated()
+    {
+        await using RealGitScope git = await RealGitScope.StartAsync(
+            autoCommitOnSave: false,
+            autoCommitOnClose: false,
+            useLfsWhenAvailable: false);
+        string work = Directory.CreateTempSubdirectory("beutl-shared-remote-mismatch-").FullName;
+        try
+        {
+            const string listed = "https://a.example/media.git";
+            const string remote = "https://b.example/media.git";
+            using var notifications = new NotificationCapture(TestShell.Notifications);
+            SharedMediaFolderCloneFixture fixture = await PrepareAsync(
+                git.GitPath,
+                work,
+                "SharedRemoteMismatch",
+                [("logo.png", Png)],
+                (scene, editor, footage) =>
+                {
+                    using (editor.HistoryManager.SuppressRecording())
+                        AddImageElement(scene, Path.Combine(footage, "logo.png"));
+                },
+                gitOrigin: null,
+                listedRemote: listed,
+                keepFolder: true);
+            await RunGitAsync(git.GitPath, fixture.Footage, "init", "-b", "main");
+            await RunGitAsync(git.GitPath, fixture.Footage, "remote", "add", "origin", remote);
+            await Service.RefreshRemotesAsync(CancellationToken.None);
+            string expected = string.Format(MissingMediaStrings.RemoteMismatch, "footage", remote, listed);
+            Notification warning = await WaitForAsync(
+                () => notifications.All.FirstOrDefault(notification => notification.Message == expected),
+                "The remote mismatch warning was not shown.");
+            Assert.Multiple(() =>
+            {
+                Assert.That(warning.Title, Is.EqualTo(Strings.SharedMediaFolder));
+                Assert.That(warning.Type, Is.EqualTo(NotificationType.Warning));
+                Assert.That(warning.Actions is null || warning.Actions.Count == 0, Is.True);
+                Assert.That(notifications.All.Count(notification => notification.Message == expected), Is.EqualTo(1));
+            });
+
+            await Service.RefreshRemotesAsync(CancellationToken.None);
+            HeadlessTestHelpers.Settle();
+            fixture.Editor.NotifyMissingMedia();
+            await fixture.Editor.WaitForMissingMediaAsync();
+            HeadlessTestHelpers.Settle();
+            Assert.Multiple(() =>
+            {
+                Assert.That(notifications.All.Count(notification => notification.Message == expected), Is.EqualTo(1));
+                Assert.That(notifications.All.Count(notification => notification.Title == Strings.SharedMediaFolder),
+                    Is.EqualTo(1));
+            });
+
+            const string otherRemote = "https://c.example/media.git";
+            await RunGitAsync(git.GitPath, fixture.Footage, "remote", "set-url", "origin", otherRemote);
+            await Service.RefreshRemotesAsync(CancellationToken.None);
+            HeadlessTestHelpers.Settle();
+            Assert.That(notifications.All.Count(notification => notification.Title == Strings.SharedMediaFolder),
+                Is.EqualTo(1));
+
+            await TestShell.Project.CloseProjectAsync();
+            HeadlessTestHelpers.Settle();
+            await TestShell.Project.OpenProject(fixture.ProjectPath);
+            HeadlessTestHelpers.Settle();
+            string expectedAgain = string.Format(MissingMediaStrings.RemoteMismatch, "footage", otherRemote, listed);
+            await HeadlessTestHelpers.WaitUntilAsync(
+                () => notifications.All.Count(notification => notification.Message == expectedAgain) == 1,
+                TimeSpan.FromSeconds(10),
+                "The warning did not appear again when the project opened again.");
+            Assert.That(notifications.All.Count(notification => notification.Title == Strings.SharedMediaFolder),
+                Is.EqualTo(2));
+        }
+        finally
+        {
+            await CleanupAsync(work);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Equal_remotes_do_not_warn()
+    {
+        await using RealGitScope git = await RealGitScope.StartAsync(
+            autoCommitOnSave: false,
+            autoCommitOnClose: false,
+            useLfsWhenAvailable: false);
+        string work = Directory.CreateTempSubdirectory("beutl-shared-remote-equal-").FullName;
+        try
+        {
+            const string url = "https://a.example/media.git";
+            using var notifications = new NotificationCapture(TestShell.Notifications);
+            SharedMediaFolderCloneFixture fixture = await PrepareAsync(
+                git.GitPath,
+                work,
+                "SharedRemoteEqual",
+                [("logo.png", Png)],
+                (scene, editor, footage) =>
+                {
+                    using (editor.HistoryManager.SuppressRecording())
+                        AddImageElement(scene, Path.Combine(footage, "logo.png"));
+                },
+                gitOrigin: null,
+                listedRemote: url,
+                keepFolder: true);
+            await RunGitAsync(git.GitPath, fixture.Footage, "init", "-b", "main");
+            await RunGitAsync(git.GitPath, fixture.Footage, "remote", "add", "origin", url);
+            await Service.RefreshRemotesAsync(CancellationToken.None);
+            HeadlessTestHelpers.Settle();
+            Assert.That(Service.Current.GetRemote("footage"), Is.EqualTo(url));
+
+            fixture.Editor.NotifyMissingMedia();
+            await fixture.Editor.WaitForMissingMediaAsync();
+            HeadlessTestHelpers.Settle();
+            Assert.That(notifications.All.Any(notification => notification.Title == Strings.SharedMediaFolder), Is.False);
+
+            await TestShell.Project.CloseProjectAsync();
+            HeadlessTestHelpers.Settle();
+            await TestShell.Project.OpenProject(fixture.ProjectPath);
+            HeadlessTestHelpers.Settle();
+            Assert.That(notifications.All.Any(notification => notification.Title == Strings.SharedMediaFolder), Is.False);
+        }
+        finally
+        {
+            await CleanupAsync(work);
+        }
+    }
+}
