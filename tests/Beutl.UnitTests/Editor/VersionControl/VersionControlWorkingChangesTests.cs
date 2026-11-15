@@ -354,3 +354,360 @@ public class VersionControlWorkingChangesTests
             Assert.That(location.LayerNumber, Is.EqualTo(2));
             Assert.That(location.Time, Is.EqualTo(MediaTime.FromSeconds(6)));
         });
+    }
+
+    [Test]
+    public async Task A_trimmed_end_seeks_to_the_last_frame_of_the_element()
+    {
+        using Fixture fixture = await CreateFixtureAsync(change: (element, _) =>
+            element.Length.Value = MediaTime.FromSeconds(3));
+        fixture.ViewModel.OpenWorkingChangesDetail();
+        await fixture.ViewModel.WorkingChangesComputation;
+
+        fixture.ViewModel.WorkingChanges.Locate(FindItem(fixture.ViewModel, ProjectChangeKind.Trimmed));
+
+        Assert.That(fixture.Locator.Calls.Single().Location.Time, Is.EqualTo(MediaTime.FromFrames(149, s_frameRate)));
+    }
+
+    [Test]
+    public async Task The_row_buttons_reveal_properties_or_open_the_graph_editor()
+    {
+        using Fixture fixture = await CreateListedFixtureAsync();
+        VersionChangeItemRowViewModel color = FindItem(fixture.ViewModel, ProjectChangeKind.PropertyChanged);
+        VersionChangeItemRowViewModel keyFrame = FindItem(fixture.ViewModel, ProjectChangeKind.KeyFrameAdded);
+
+        fixture.ViewModel.WorkingChanges.RevealProperties(color);
+        fixture.ViewModel.WorkingChanges.OpenGraphEditor(keyFrame);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(color.CanRevealProperties, Is.True);
+            Assert.That(color.CanOpenGraphEditor, Is.False);
+            Assert.That(keyFrame.CanRevealProperties && keyFrame.CanOpenGraphEditor, Is.True);
+            Assert.That(fixture.Locator.Calls.Select(call => call.Options), Is.EqualTo(new[]
+            {
+                SceneLocateOptions.RevealProperties,
+                SceneLocateOptions.OpenGraphEditor,
+            }));
+            Assert.That(fixture.Locator.Calls[1].Location.KeyFrame, Is.SameAs(fixture.AddedKeyFrame));
+        });
+    }
+
+    [Test]
+    public async Task An_unreadable_new_file_keeps_its_previous_result_until_the_next_notification()
+    {
+        using Fixture fixture = await CreateFixtureAsync();
+        VersionControlTabViewModel viewModel = fixture.ViewModel;
+        viewModel.IsSelected.Value = true;
+        viewModel.OpenWorkingChangesDetail();
+        await viewModel.WorkingChangesComputation;
+        Assert.That(FindItem(viewModel, ProjectChangeKind.PropertyChanged).NewText, Is.EqualTo("#FF0000"));
+
+        fixture.Brush.Color.Value = Colors.Blue;
+        fixture.WriteClip(DateTime.UtcNow.AddMinutes(1));
+        Func<string, byte[]> read = viewModel.WorkingTreeSource.ReadFile;
+        viewModel.WorkingTreeSource.ReadFile = _ => throw new IOException("The file is in use.");
+        fixture.RaiseStatus(dirty: true);
+        await viewModel.WorkingChangesComputation;
+        Assert.That(FindItem(viewModel, ProjectChangeKind.PropertyChanged).NewText, Is.EqualTo("#FF0000"));
+
+        viewModel.WorkingTreeSource.ReadFile = read;
+        fixture.RaiseStatus(dirty: true);
+        await viewModel.WorkingChangesComputation;
+        Assert.That(FindItem(viewModel, ProjectChangeKind.PropertyChanged).NewText, Is.EqualTo("#0000FF"));
+    }
+
+    [Test]
+    public async Task Both_reads_use_the_HEAD_commit_the_status_named()
+    {
+        using Fixture fixture = await CreateListedFixtureAsync();
+        var head = new ProjectRevision.Commit(HeadSha);
+
+        fixture.Reader.Verify(x => x.GetChangesAgainstWorkingTreeAsync(head, It.IsAny<CancellationToken>()), Times.Once);
+        fixture.Reader.Verify(x => x.ReadFilesAsync(
+            head, It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<CancellationToken>()), Times.Once);
+        fixture.Reader.Verify(x => x.GetChangesAgainstWorkingTreeAsync(
+            It.Is<ProjectRevision>(revision => revision != head), It.IsAny<CancellationToken>()), Times.Never);
+        fixture.Reader.Verify(x => x.ReadFilesAsync(
+            It.Is<ProjectRevision>(revision => revision != head),
+            It.IsAny<IReadOnlyCollection<string>>(),
+            It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Test]
+    public async Task The_diff_toggle_reads_the_line_diff_of_a_text_file_at_the_same_commit()
+    {
+        using Fixture fixture = await CreateListedFixtureAsync();
+        fixture.Reader.Setup(x => x.GetDiffAgainstWorkingTreeAsync(
+                It.IsAny<ProjectRevision>(), ProjectPath, It.IsAny<CancellationToken>()))
+            .ReturnsAsync("@@ -1 +1 @@\n-old\n+new");
+        VersionChangeFileRowViewModel file = fixture.ViewModel.WorkingChanges.Rows
+            .OfType<VersionChangeFileRowViewModel>().Single();
+
+        file.IsDiffExpanded.Value = true;
+        await file.DiffLoad;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(file.DiffToggleText.Value, Is.EqualTo(Strings.VersionChange_HideDiff));
+            Assert.That(file.DiffLines.Select(line => line.Kind), Is.EqualTo(new[]
+            {
+                VersionControlDiffLineKind.Header, VersionControlDiffLineKind.Removed, VersionControlDiffLineKind.Added,
+            }));
+        });
+        fixture.Reader.Verify(x => x.GetDiffAgainstWorkingTreeAsync(
+            new ProjectRevision.Commit(HeadSha), ProjectPath, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    // Scene items are what the second part of the detector reports; the list and the locator handle them already.
+    [Test]
+    public void Scene_items_take_the_editor_to_live_markers_and_layers_and_to_a_removed_marker_time()
+    {
+        var scene = new Scene(1920, 1080, "Main") { FrameRate = { Value = s_frameRate } };
+        var marker = new SceneMarker(MediaTime.FromSeconds(1));
+        var layer = new TimelineLayer { ZIndex = { Value = 3 } };
+        scene.Markers.Add(marker);
+        scene.Layers.Add(layer);
+        (Scene, string)[] scenes = [(scene, ScenePath)];
+
+        SceneLocation? Resolve(ProjectChange change)
+            => VersionChangeLocationResolver.Resolve(new VersionChangeTarget(ScenePath, null, change), scenes, StringComparison.Ordinal);
+
+        SceneLocation? liveMarker = Resolve(SceneItem(ProjectChangeKind.MarkerChanged, markerId: marker.Id.Value));
+        SceneLocation? removedMarker = Resolve(SceneItem(
+            ProjectChangeKind.MarkerRemoved, time: MediaTime.FromSeconds(4), markerId: Guid.NewGuid()));
+        SceneLocation? liveLayer = Resolve(SceneItem(ProjectChangeKind.LayerSettingChanged, objectPath: [layer.Id.Value]));
+        SceneLocation? setting = Resolve(SceneItem(ProjectChangeKind.SceneSettingChanged));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(liveMarker?.Marker, Is.SameAs(marker));
+            Assert.That(removedMarker?.Range, Is.EqualTo(new TimeRange(MediaTime.FromSeconds(4), MediaTime.FromFrames(1, s_frameRate))));
+            Assert.That(removedMarker?.LayerNumber, Is.Null);
+            Assert.That(liveLayer?.Layer, Is.SameAs(layer));
+            Assert.That(setting, Is.Null);
+        });
+    }
+
+    [Test]
+    public void Several_scenes_get_a_header_each_and_folded_changes_show_their_count()
+    {
+        var element = new ElementChanges(
+            Guid.NewGuid(), ElementChangeStatus.Modified, "Title", "a/title.belm", 0, MediaTime.Zero,
+            MediaTime.FromSeconds(1), Colors.Red,
+            [new ProjectChange(ProjectChangeKind.KeyFrameValueChanged, "Changed a keyframe value", "Text › Size",
+                null, null, null, [Guid.NewGuid()], "Size", KeyFrameId: Guid.NewGuid(), Count: 5)]);
+        var changes = new ProjectChangeSet(
+            [
+                new SceneChanges("a/a.scene", "A", [SceneItem(ProjectChangeKind.MarkerAdded, markerId: Guid.NewGuid(), count: 2)], []),
+                new SceneChanges("b/b.scene", "B", [], [element]),
+            ],
+            []);
+        var content = new VersionChangeListContent(changes, new ProjectRevision.Commit(HeadSha), OmittedFileCount: 3);
+        var formatter = new VersionChangeRowFormatter(TimeDisplayFormat.Timecode, _ => s_frameRate);
+
+        List<VersionChangeRowViewModel> rows = VersionChangeRowBuilder.Build(content, formatter, _ => true, _ => false, _ => { }, _ => { });
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rows.OfType<VersionChangeSceneRowViewModel>().Select(row => row.Name), Is.EqualTo(new[] { "A", "B" }));
+            Assert.That(rows.OfType<VersionChangeSectionRowViewModel>().Select(row => row.Text), Is.EqualTo(new[]
+            {
+                Strings.VersionChange_SceneSection, Format(Strings.VersionChange_ElementsFormat, 1),
+            }));
+            Assert.That(rows.OfType<VersionChangeElementRowViewModel>().Single().Children.Single().Title,
+                Is.EqualTo("Changed a keyframe value ×5"));
+            Assert.That(rows[^1], Is.TypeOf<VersionChangeNoteRowViewModel>());
+            Assert.That(((VersionChangeNoteRowViewModel)rows[^1]).Text, Is.EqualTo(Format(Strings.VersionChange_MoreFilesFormat, 3)));
+            Assert.That(VersionChangeRowBuilder.Summarize(content), Is.EqualTo(
+                $"{Format(Strings.VersionChange_ElementsFormat, 1)} · {Format(Strings.VersionChange_MarkersFormat, 2)}"));
+        });
+    }
+
+    private static ProjectChange SceneItem(
+        ProjectChangeKind kind,
+        MediaTime? time = null,
+        Guid? markerId = null,
+        IReadOnlyList<Guid>? objectPath = null,
+        int count = 1)
+        => new(kind, kind.ToString(), null, null, null, time, objectPath ?? [], null, MarkerId: markerId, Count: count);
+
+    private static VersionChangeItemRowViewModel FindItem(VersionControlTabViewModel viewModel, ProjectChangeKind kind)
+        => viewModel.WorkingChanges.Rows.OfType<VersionChangeItemRowViewModel>().Single(row => row.Change.Kind == kind);
+
+    private static string Format(string format, int count)
+        => string.Format(System.Globalization.CultureInfo.CurrentCulture, format, count);
+
+    private static string FormatTime(double seconds)
+        => TimeDisplayFormatter.Format(MediaTime.FromSeconds(seconds), s_frameRate, TimeDisplayFormat.Timecode);
+
+    private async Task<Fixture> CreateListedFixtureAsync()
+    {
+        Fixture fixture = await CreateFixtureAsync();
+        fixture.ViewModel.OpenWorkingChangesDetail();
+        await fixture.ViewModel.WorkingChangesComputation;
+        return fixture;
+    }
+
+    // HEAD has "Clip" at 2 s for 4 s on layer 1, a white rectangle whose Width has a key frame at 0 s, and "Gone" at
+    // 6 s for 2 s on layer 2. On disk the rectangle is red and has a second key frame at 1 s, "Gone" is deleted and the
+    // project file changed.
+    private async Task<Fixture> CreateFixtureAsync(
+        bool dirty = true,
+        IReadOnlyList<CommitInfo>? history = null,
+        Action<Element, RectShape>? change = null)
+    {
+        var scene = new Scene(1920, 1080, "Main")
+        {
+            Uri = new Uri(Path.Combine(_root, "scene", "main.scene")),
+            FrameRate = { Value = s_frameRate },
+        };
+        (Element clip, RectShape shape) = CreateElement();
+        var animation = new KeyFrameAnimation<float>();
+        animation.KeyFrames.Add(new KeyFrame<float> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = 10 } });
+        shape.Width.SetKeyFrameAnimation(animation);
+        scene.Children.Add(clip);
+        var gone = new Element
+        {
+            Name = { Value = "Gone" },
+            Start = { Value = MediaTime.FromSeconds(6) },
+            Length = { Value = MediaTime.FromSeconds(2) },
+            ZIndex = { Value = 2 },
+        };
+        gone.AddObject(new EllipseShape());
+        var oldFiles = new Dictionary<string, byte[]?>(StringComparer.Ordinal)
+        {
+            [ClipPath] = ToBytes(clip),
+            [GonePath] = ToBytes(gone),
+            [ProjectPath] = [1, 2, 3],
+        };
+        var brush = (SolidColorBrush)shape.Fill.Value!;
+        KeyFrame<float>? added = null;
+        if (change is null)
+        {
+            brush.Color.Value = Colors.Red;
+            added = new KeyFrame<float> { KeyTime = { Value = MediaTime.FromSeconds(1) }, Value = { Value = 20 } };
+            animation.KeyFrames.Add(added);
+        }
+        else
+        {
+            change(clip, shape);
+        }
+
+        FileChange[] changes =
+        [
+            new(ProjectPath, FileChangeStatus.Modified),
+            new(ClipPath, FileChangeStatus.Modified),
+            new(GonePath, FileChangeStatus.Deleted),
+        ];
+        var service = new Mock<IProjectVersionControlService>();
+        Mock<IProjectRevisionReader> reader = service.As<IProjectRevisionReader>();
+        service.SetupGet(x => x.Repository).Returns(new RepositoryInfo(_root, _root));
+        service.Setup(x => x.GetAvailabilityAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new GitAvailability(GitAvailabilityState.Installed, "git", new Version(2, 50, 0), LfsInstalled: false));
+        service.Setup(x => x.GetStatusAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new WorkspaceStatus("main", 0, 0, dirty ? changes : [], false) { HeadCommit = HeadSha });
+        service.Setup(x => x.GetHistoryAsync(It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(history ?? []);
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        reader.Setup(x => x.GetChangesAgainstWorkingTreeAsync(It.IsAny<ProjectRevision>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(changes);
+        reader.Setup(x => x.ReadFilesAsync(
+                It.IsAny<ProjectRevision>(), It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((ProjectRevision _, IReadOnlyCollection<string> paths, CancellationToken _) =>
+                (IReadOnlyDictionary<string, byte[]?>)paths.ToDictionary(
+                    path => path, path => oldFiles.GetValueOrDefault(path), StringComparer.Ordinal));
+        var locator = new RecordingSceneLocator();
+        var context = new Mock<IEditorContext>();
+        context.Setup(x => x.GetService(typeof(Beutl.Services.INotificationService)))
+            .Returns(new Beutl.Services.NotificationService());
+        context.Setup(x => x.GetService(typeof(ISceneLocator))).Returns(locator);
+        context.Setup(x => x.GetService(typeof(Scene))).Returns(scene);
+        var source = new ReactivePropertySlim<IProjectVersionControlService?>(service.Object);
+        var viewModel = new VersionControlTabViewModel(
+            Mock.Of<ToolTabExtension>(), context.Object, source, versionControlCoordinator: null, action => action());
+        var fixture = new Fixture(this, service, reader, locator, scene, clip, shape, brush, animation, added, viewModel, source);
+        fixture.WriteClip(null);
+        await File.WriteAllBytesAsync(Path.Combine(_root, ProjectPath), [4, 5, 6]);
+        await viewModel.Initialization;
+        return fixture;
+    }
+
+    private sealed class Fixture(
+        VersionControlWorkingChangesTests owner,
+        Mock<IProjectVersionControlService> service,
+        Mock<IProjectRevisionReader> reader,
+        RecordingSceneLocator locator,
+        Scene scene,
+        Element clip,
+        RectShape shape,
+        SolidColorBrush brush,
+        KeyFrameAnimation<float> animation,
+        KeyFrame<float>? addedKeyFrame,
+        VersionControlTabViewModel viewModel,
+        ReactivePropertySlim<IProjectVersionControlService?> source) : IDisposable
+    {
+        private long _sequence;
+
+        public Mock<IProjectVersionControlService> Service { get; } = service;
+
+        public Mock<IProjectRevisionReader> Reader { get; } = reader;
+
+        public RecordingSceneLocator Locator { get; } = locator;
+
+        public Scene Scene { get; } = scene;
+
+        public Element Clip { get; } = clip;
+
+        public RectShape Shape { get; } = shape;
+
+        public SolidColorBrush Brush { get; } = brush;
+
+        public KeyFrameAnimation<float> Animation { get; } = animation;
+
+        public KeyFrame<float>? AddedKeyFrame { get; } = addedKeyFrame;
+
+        public VersionControlTabViewModel ViewModel { get; } = viewModel;
+
+        public void WriteClip(DateTime? lastWriteTimeUtc)
+        {
+            string path = Path.Combine(owner._root, ClipPath);
+            File.WriteAllBytes(path, ToBytes(Clip));
+            if (lastWriteTimeUtc is { } time)
+            {
+                File.SetLastWriteTimeUtc(path, time);
+            }
+        }
+
+        // A worktree notification, as the watcher raises after a save.
+        public void RaiseStatus(bool dirty)
+        {
+            FileChange[] changes = dirty ? [new FileChange(ClipPath, FileChangeStatus.Modified)] : [];
+            Service.Raise(x => x.StatusChanged += null, Service.Object,
+                new WorkspaceStatus("main", 0, 0, changes, false)
+                {
+                    HeadCommit = HeadSha,
+                    NotificationSequence = ++_sequence,
+                    ChangeKind = RepositoryChangeKind.Worktree,
+                });
+        }
+
+        public void VerifyListed(Times times)
+            => Reader.Verify(
+                x => x.GetChangesAgainstWorkingTreeAsync(It.IsAny<ProjectRevision>(), It.IsAny<CancellationToken>()),
+                times);
+
+        public void Dispose()
+        {
+            ViewModel.Dispose();
+            source.Dispose();
+        }
+    }
+
+    private sealed class RecordingSceneLocator : ISceneLocator
+    {
+        public List<(SceneLocation Location, SceneLocateOptions Options)> Calls { get; } = [];
+
+        public void Locate(SceneLocation location, SceneLocateOptions options) => Calls.Add((location, options));
+    }
+}

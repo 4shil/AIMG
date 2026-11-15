@@ -1264,3 +1264,1270 @@ public class AudioLatencyCompensationTests
 
         Assert.That(node.GetLatencySamples(SampleRate),
             Is.EqualTo(LookaheadSamples(LimiterParameters.MaxLookaheadMs)),
+            "Animated lookahead must report the worst case so the drain reserves enough room.");
+
+        var effect = new LimiterEffect();
+        effect.Lookahead.SetKeyFrameAnimation(animation);
+        Assert.That(effect.GetLatencySamples(SampleRate),
+            Is.EqualTo(LookaheadSamples(LimiterParameters.MaxLookaheadMs)));
+        Assert.That(effect.GetLatencySamples(SampleRate, 200),
+            Is.EqualTo(200 + LookaheadSamples(LimiterParameters.MaxLookaheadMs)));
+    }
+
+    [Test]
+    public void Flush_AnimatedLookaheadDroppingToZero_StillRecoversHeldTail()
+    {
+        const float lookaheadMs = 5f;
+        const int sampleCount = 4096;
+        int L = LookaheadSamples(lookaheadMs);
+        var clipDuration = MediaTime.FromSeconds((double)sampleCount / SampleRate);
+        var oneSample = MediaTime.FromSeconds(1.0 / SampleRate);
+
+        using var input = CreateBuffer(2, sampleCount, (_, i) => 0.25f * MathF.Sin(2f * MathF.PI * 220f * i / SampleRate));
+
+        var animation = new KeyFrameAnimation<float>
+        {
+            KeyFrames =
+            {
+                new KeyFrame<float> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = lookaheadMs }, Easing = { Value = new LinearEasing() } },
+                new KeyFrame<float> { KeyTime = { Value = clipDuration }, Value = { Value = lookaheadMs }, Easing = { Value = new LinearEasing() } },
+                new KeyFrame<float> { KeyTime = { Value = clipDuration + oneSample }, Value = { Value = 0f }, Easing = { Value = new LinearEasing() } },
+            },
+        };
+        var lookahead = Property.CreateAnimatable(lookaheadMs);
+        lookahead.SetKeyFrameAnimation(animation);
+
+        using var node = new LimiterNode
+        {
+            Threshold = Property.CreateAnimatable(LimiterParameters.MaxThresholdDb),
+            Release = Property.CreateAnimatable(LimiterParameters.DefaultReleaseMs),
+            Lookahead = lookahead,
+            MakeupGain = Property.CreateAnimatable(0f),
+        };
+        node.AddInput(new BufferReplayNode(input));
+
+        using var processed = node.Process(Context(MediaTime.Zero, sampleCount));
+        using var tail = node.Flush(Context(clipDuration, sampleCount));
+
+        var inData = input.GetChannelData(0);
+        var tailData = tail.GetChannelData(0);
+        for (int k = 0; k < L; k++)
+        {
+            Assert.That(tailData[k], Is.EqualTo(inData[sampleCount - L + k]).Within(1e-5f),
+                $"Animated-lookahead drain must recover held tail sample {k} at the retained lookahead, not the decayed value.");
+        }
+    }
+
+    [Test]
+    public void Flush_AnimatedMakeupGain_StaysLiveWithStaticLookahead()
+    {
+        const float lookaheadMs = 5f;
+        const float makeupDb = 6f;
+        const int sampleCount = 4096;
+        int L = LookaheadSamples(lookaheadMs);
+        var clipDuration = MediaTime.FromSeconds((double)sampleCount / SampleRate);
+        var oneSample = MediaTime.FromSeconds(1.0 / SampleRate);
+
+        using var input = CreateConstantBuffer(0.1f, sampleCount);
+
+        var animation = new KeyFrameAnimation<float>
+        {
+            KeyFrames =
+            {
+                new KeyFrame<float> { KeyTime = { Value = MediaTime.Zero }, Value = { Value = 0f }, Easing = { Value = new LinearEasing() } },
+                new KeyFrame<float> { KeyTime = { Value = clipDuration - oneSample }, Value = { Value = 0f }, Easing = { Value = new LinearEasing() } },
+                new KeyFrame<float> { KeyTime = { Value = clipDuration }, Value = { Value = makeupDb }, Easing = { Value = new LinearEasing() } },
+            },
+        };
+        var makeup = Property.CreateAnimatable(0f);
+        makeup.SetKeyFrameAnimation(animation);
+
+        using var node = new LimiterNode
+        {
+            Threshold = Property.CreateAnimatable(LimiterParameters.MaxThresholdDb),
+            Release = Property.CreateAnimatable(LimiterParameters.DefaultReleaseMs),
+            Lookahead = Property.CreateAnimatable(lookaheadMs),
+            MakeupGain = makeup,
+        };
+        node.AddInput(new BufferReplayNode(input));
+
+        using var processed = node.Process(Context(MediaTime.Zero, sampleCount));
+        using var tail = node.Flush(Context(clipDuration, sampleCount));
+
+        float expected = 0.1f * AudioMath.ConvertDbToLinear(makeupDb);
+        var tailData = tail.GetChannelData(0);
+        for (int k = 0; k < L; k++)
+        {
+            Assert.That(tailData[k], Is.EqualTo(expected).Within(1e-5f),
+                $"Flush sample {k} must use the drain-range makeup automation while retaining the terminal lookahead.");
+        }
+    }
+
+    [Test]
+    public void Composer_FlushesSoundEndingExactlyAtTheWindowBoundary()
+    {
+        const float lookaheadMs = 5f;
+        int L = LookaheadSamples(lookaheadMs);
+        var oneSecond = MediaTime.FromSeconds(1);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, oneSecond) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+
+        var window1 = new TimeRange(MediaTime.Zero, oneSecond);
+        using var buffer1 = ComposeWindow(composer, window1, eligibility, resource);
+
+        var window2 = new TimeRange(oneSecond, oneSecond);
+        using var buffer2 = ComposeWindow(composer, window2, eligibility);
+
+        Assert.That(buffer2, Is.Not.Null);
+        Assert.That(HasNonZero(buffer2!.GetChannelData(0)[..L], 1e-5f), Is.True,
+            "A sound ending exactly at the window boundary must have its limiter tail flushed into the next window's start.");
+    }
+
+    [Test]
+    public void Composer_ContinuesPartiallyDrainedTail_WhenSoundEndsInsideThePreviousWindow()
+    {
+        const float lookaheadMs = 5f;
+        int L = LookaheadSamples(lookaheadMs);
+        const int clipSamples = 48000;
+        int padSamples = L / 2;
+        var clipDuration = ExactDuration(clipSamples, SampleRate);
+        var window1Duration = ExactDuration(clipSamples + padSamples, SampleRate);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+
+        var window1 = new TimeRange(MediaTime.Zero, window1Duration);
+        using var buffer1 = ComposeWindow(composer, window1, eligibility, resource);
+
+        var window2 = new TimeRange(window1Duration, window1Duration);
+        using var buffer2 = ComposeWindow(composer, window2, eligibility);
+
+        Assert.That(buffer2, Is.Not.Null);
+        var tail = buffer2!.GetChannelData(0);
+        for (int k = 0; k < L - padSamples; k++)
+        {
+            float expected = 0.25f * MathF.Sin(2f * MathF.PI * 200f * (clipSamples - L + padSamples + k) / SampleRate);
+            Assert.That(tail[k], Is.EqualTo(expected).Within(1e-5f),
+                $"The remaining {L - padSamples} held samples must be flushed into the next window (sample {k}).");
+        }
+    }
+
+    [Test]
+    public void Composer_DoesNotReflushTailAfterClipInlineDrain()
+    {
+        const float lookaheadMs = 5f;
+        const int clipSamples = SampleRate;
+        int inlineDrainSamples = LookaheadSamples(lookaheadMs);
+        int windowSamples = clipSamples + inlineDrainSamples;
+        var clipDuration = ExactDuration(clipSamples, SampleRate);
+        var windowDuration = ExactDuration(windowSamples, SampleRate);
+
+        var sound = new LimiterDelayTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, windowDuration);
+        using var first = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        Assert.That(composer.GetTotalLatencySamples(SampleRate), Is.EqualTo(0),
+            "The terminal ClipNode already drained the limiter's full reported latency into the first window.");
+
+        var secondRange = new TimeRange(windowDuration, windowDuration);
+        using var second = ComposeWindow(composer, secondRange, eligibility);
+
+        Assert.That(second, Is.Not.Null);
+        Assert.That(HasNonZero(second!.GetChannelData(0)), Is.False,
+            "A zero-latency stateful effect after the limiter must not be flushed again after the inline tail is exhausted.");
+    }
+
+    [Test]
+    public void Composer_OnlyFlushesTheRemainingTailIntoALongerWindow()
+    {
+        const int clipSamples = SampleRate;
+        const int tailSamples = 240;
+        const int windowSamples = 960;
+        var clipDuration = ExactDuration(clipSamples, SampleRate);
+        var windowDuration = ExactDuration(windowSamples, SampleRate);
+
+        var sound = new LimiterDelayTailSound
+        {
+            LookaheadMs = 5f,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, clipDuration);
+        using var first = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        Assert.That(composer.GetTotalLatencySamples(SampleRate), Is.EqualTo(tailSamples));
+
+        var secondRange = new TimeRange(clipDuration, windowDuration);
+        using var second = ComposeWindow(composer, secondRange, eligibility);
+
+        Assert.That(second, Is.Not.Null);
+        Assert.That(second!.GetChannelData(0)[tailSamples..].ToArray(), Has.All.EqualTo(0f),
+            "A zero-reported stateful effect must not receive zero-fed samples beyond the remaining limiter tail.");
+    }
+
+    [Test]
+    public void Composer_PreservesLatencyAddedAfterClipInlineDrain()
+    {
+        const int clipSamples = SampleRate;
+        const int tailSamples = 240;
+        var clipDuration = ExactDuration(clipSamples, SampleRate);
+        var drainDuration = ExactDuration(tailSamples, SampleRate);
+
+        var sound = new LimiterTailSound
+        {
+            LimiterBeforeClip = false,
+            LimiterAfterClip = true,
+            LookaheadMs = 5f,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+        using var first = ComposeWindow(composer, new TimeRange(MediaTime.Zero, clipDuration), eligibility, resource);
+
+        Assert.That(composer.GetTotalLatencySamples(SampleRate), Is.EqualTo(tailSamples),
+            "Inline drain accounting must retain latency introduced after the descendant clip.");
+
+        var secondRange = new TimeRange(clipDuration, drainDuration);
+        using var second = ComposeWindow(composer, secondRange, eligibility);
+
+        Assert.That(HasNonZero(second!.GetChannelData(0)), Is.True,
+            "The downstream limiter tail must remain eligible for the following window.");
+    }
+
+    [Test]
+    public void Composer_SubtractsTerminalPaddingFromDownstreamLatency()
+    {
+        const int clipSamples = SampleRate;
+        const int tailSamples = 240;
+        const int paddingSamples = 120;
+        var clipDuration = ExactDuration(clipSamples, SampleRate);
+        var firstDuration = ExactDuration(clipSamples + paddingSamples, SampleRate);
+        var drainDuration = ExactDuration(tailSamples, SampleRate);
+
+        var sound = new LimiterTailSound
+        {
+            LimiterBeforeClip = false,
+            LimiterAfterClip = true,
+            LookaheadMs = 5f,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, firstDuration);
+        using var first = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        Assert.That(composer.GetTotalLatencySamples(SampleRate), Is.EqualTo(tailSamples - paddingSamples),
+            "Trailing clip padding already consumed part of the downstream limiter latency.");
+
+        var secondRange = new TimeRange(firstRange.End, drainDuration);
+        using var second = ComposeWindow(composer, secondRange, eligibility);
+
+        Assert.That(HasNonZero(second!.GetChannelData(0)[..(tailSamples - paddingSamples)]), Is.True,
+            "Only the downstream limiter tail that remains after terminal padding should be flushed.");
+    }
+
+    [Test]
+    public void Composer_PreservesUnknownOutputWithoutInlineDrain()
+    {
+        const int clipSamples = SampleRate;
+        const int drainSamples = 240;
+        var clipDuration = ExactDuration(clipSamples, SampleRate);
+        var drainDuration = ExactDuration(drainSamples, SampleRate);
+
+        var sound = new MixedInlineUnknownTailSound
+        {
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+        MixedInlineUnknownTailSound.ResetFlushCount();
+
+        using var composer = new Composer { SampleRate = SampleRate };
+        using var first = ComposeWindow(composer, new TimeRange(MediaTime.Zero, clipDuration), eligibility, resource);
+
+        var secondRange = new TimeRange(clipDuration, drainDuration);
+        using var second = ComposeWindow(composer, secondRange, eligibility);
+
+        Assert.That(MixedInlineUnknownTailSound.UnknownFlushCount, Is.EqualTo(1),
+            "An unknown output without an inline drain must retain its independent follow-up drain.");
+    }
+
+    [Test]
+    public void Composer_DrainsEachOutputOnlyWhileItsOwnTailRemains()
+    {
+        const int shortLatency = 240;
+        const int longLatency = 960;
+        var clipDuration = ExactDuration(SampleRate, SampleRate);
+        var drainDuration = ExactDuration(shortLatency, SampleRate);
+
+        var sound = new HeterogeneousOutputTailSound
+        {
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+        HeterogeneousOutputTailSound.ResetFlushCounts();
+
+        using var composer = new Composer { SampleRate = SampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, clipDuration);
+        using var first = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        var secondRange = new TimeRange(clipDuration, drainDuration);
+        using var second = ComposeWindow(composer, secondRange, eligibility);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(HeterogeneousOutputTailSound.ShortFlushCount, Is.EqualTo(1));
+            Assert.That(HeterogeneousOutputTailSound.LongFlushCount, Is.EqualTo(1));
+            Assert.That(composer.GetTotalLatencySamples(SampleRate), Is.EqualTo(longLatency - shortLatency));
+        });
+
+        var thirdRange = new TimeRange(clipDuration + drainDuration, drainDuration);
+        using var third = ComposeWindow(composer, thirdRange, eligibility);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(HeterogeneousOutputTailSound.ShortFlushCount, Is.EqualTo(1),
+                "An exhausted short output branch must not be flushed for a longer sibling branch.");
+            Assert.That(HeterogeneousOutputTailSound.LongFlushCount, Is.EqualTo(2));
+        });
+    }
+
+    [Test]
+    public void Composer_DoesNotRetainUnboundedLatencyAfterOneDrainAttempt()
+    {
+        const int sampleRate = SampleRate;
+        var clipDuration = ExactDuration(sampleRate, sampleRate);
+        var drainDuration = ExactDuration(240, sampleRate);
+
+        var sound = new UnboundedSpeedTailSound
+        {
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+        UnboundedSpeedTailSound.ResetFlushCount();
+
+        using var composer = new Composer { SampleRate = sampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, clipDuration);
+        using var first = ComposeWindow(composer, firstRange, eligibility, resource);
+        Assert.That(composer.GetTotalLatencySamples(sampleRate), Is.EqualTo(int.MaxValue),
+            "An unknown speed-animation range must report an unbounded drain budget before a drain attempt.");
+
+        var secondRange = new TimeRange(clipDuration, drainDuration);
+        using var second = ComposeWindow(composer, secondRange, eligibility);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(UnboundedSpeedTailSound.FlushCount, Is.EqualTo(1));
+            Assert.That(composer.GetTotalLatencySamples(sampleRate), Is.EqualTo(0),
+                "The unbounded sentinel must not retain an entry for unbounded repeated flushing.");
+        });
+
+        var thirdRange = new TimeRange(clipDuration + drainDuration, drainDuration);
+        using var third = ComposeWindow(composer, thirdRange, eligibility);
+
+        Assert.That(UnboundedSpeedTailSound.FlushCount, Is.EqualTo(1),
+            "An unknown latency budget must be bounded to one drain attempt.");
+    }
+
+    // With one trailing sample the terminal window drains inline; without it there is no inline capacity.
+    [TestCase(1, TestName = "Composer_UsesTerminalAnimatedLimiterLatencyForInlineDrain")]
+    [TestCase(0, TestName = "Composer_UsesTerminalAnimatedLimiterLatency_WhenTerminalWindowHasNoInlineCapacity")]
+    public void Composer_UsesTerminalAnimatedLimiterLatency(int trailingSamples)
+    {
+        const int sampleRate = SampleRate;
+        var clipDuration = ExactDuration(sampleRate, sampleRate);
+        var drainDuration = ExactDuration(240, sampleRate);
+
+        var sound = new LimiterDelayTailSound
+        {
+            LookaheadMs = 20f,
+            LookaheadRampEnd = clipDuration,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = sampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, clipDuration + ExactDuration(trailingSamples, sampleRate));
+        using var first = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        Assert.That(composer.GetTotalLatencySamples(sampleRate), Is.EqualTo(0),
+            "Composer must use the limiter's terminal animated lookahead, not its worst-case reservation.");
+
+        var secondRange = new TimeRange(firstRange.End, drainDuration);
+        using var second = ComposeWindow(composer, secondRange, eligibility);
+
+        Assert.That(HasNonZero(second!.GetChannelData(0)), Is.False,
+            "A zero terminal lookahead must not feed unnecessary zero blocks into a stateful delay effect.");
+    }
+
+    [Test]
+    public void Composer_RetainsUnknownTailAfterPartialInlineDrain()
+    {
+        const int sampleRate = SampleRate;
+        var clipDuration = ExactDuration(sampleRate, sampleRate);
+        var oneSample = ExactDuration(1, sampleRate);
+        var drainDuration = ExactDuration(240, sampleRate);
+
+        var sound = new UnboundedSpeedTailSound
+        {
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+        UnboundedSpeedTailSound.ResetFlushCount();
+
+        using var composer = new Composer { SampleRate = sampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, clipDuration + oneSample);
+        using var first = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        Assert.That(composer.GetTotalLatencySamples(sampleRate), Is.EqualTo(int.MaxValue),
+            "A partial inline drain of an unknown budget must retain one bounded follow-up attempt.");
+        Assert.That(UnboundedSpeedTailSound.FlushCount, Is.EqualTo(1),
+            "The terminal block must account for its one inline drain sample.");
+
+        var secondRange = new TimeRange(firstRange.End, drainDuration);
+        using var second = ComposeWindow(composer, secondRange, eligibility);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(UnboundedSpeedTailSound.FlushCount, Is.EqualTo(2));
+            Assert.That(composer.GetTotalLatencySamples(sampleRate), Is.EqualTo(0));
+        });
+    }
+
+    [Test]
+    public void Composer_PreservesUnknownTailAcrossZeroSampleFlush()
+    {
+        const int sampleRate = SampleRate;
+        var clipDuration = ExactDuration(sampleRate, sampleRate);
+        var drainDuration = ExactDuration(240, sampleRate);
+
+        var sound = new UnboundedSpeedTailSound
+        {
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+        UnboundedSpeedTailSound.ResetFlushCount();
+
+        using var composer = new Composer { SampleRate = sampleRate };
+        using var first = ComposeWindow(composer, new TimeRange(MediaTime.Zero, clipDuration), eligibility, resource);
+
+        using var emptyFlush = composer.Flush(new TimeRange(clipDuration, MediaTime.Zero), eligibility);
+        Assert.That(composer.GetTotalLatencySamples(sampleRate), Is.EqualTo(int.MaxValue),
+            "A zero-sample flush must not consume the pending unknown follow-up attempt.");
+
+        using var nextFlush = composer.Flush(new TimeRange(clipDuration, drainDuration), eligibility);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(UnboundedSpeedTailSound.FlushCount, Is.EqualTo(2),
+                "The positive flush after a zero-duration call must still receive the bounded follow-up drain.");
+            Assert.That(composer.GetTotalLatencySamples(sampleRate), Is.EqualTo(0));
+        });
+    }
+
+    [Test]
+    public void Composer_RecordsInlineDrainThroughWrappedOutput()
+    {
+        const int sampleRate = SampleRate;
+        const float lookaheadMs = 5f;
+        int latencySamples = LookaheadSamples(lookaheadMs);
+        var clipDuration = ExactDuration(sampleRate, sampleRate);
+        var oneSample = ExactDuration(1, sampleRate);
+        var drainDuration = ExactDuration(latencySamples, sampleRate);
+
+        var sound = new LimiterTailSound
+        {
+            WrapOutput = true,
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+        LimiterTailSound.ResetFlushState();
+
+        using var composer = new Composer { SampleRate = sampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, clipDuration + oneSample);
+        using var first = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        Assert.That(composer.GetTotalLatencySamples(sampleRate), Is.EqualTo(latencySamples - 1),
+            "Inline drain accounting must find the ClipNode beneath a wrapper output.");
+
+        var secondRange = new TimeRange(firstRange.End, drainDuration);
+        using var second = ComposeWindow(composer, secondRange, eligibility);
+
+        Assert.That(LimiterTailSound.LastFlushSampleCount, Is.EqualTo(latencySamples - 1),
+            "The wrapped output must be flushed only for the tail not already recovered inline.");
+    }
+
+    [Test]
+    public void Composer_GetDrainLatencySamples_UsesRemainingInlineBudgetThroughIComposer()
+    {
+        const float lookaheadMs = 5f;
+        int latencySamples = LookaheadSamples(lookaheadMs);
+        var clipDuration = ExactDuration(SampleRate, SampleRate);
+        var oneSample = ExactDuration(1, SampleRate);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+        IComposer composerContract = composer;
+        var firstRange = new TimeRange(MediaTime.Zero, clipDuration + oneSample);
+        using var first = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        Assert.That(composerContract.GetDrainLatencySamples(SampleRate), Is.EqualTo(latencySamples - 1),
+            "The interface contract must expose the nested composer's remaining, not full, drain budget.");
+    }
+
+    [Test]
+    public void Composer_TracksInlineDrainPerWrappedFanInBranch()
+    {
+        const int sampleRate = SampleRate;
+        const int longLatency = 960;
+        var clipDuration = ExactDuration(sampleRate, sampleRate);
+        var oneSample = ExactDuration(1, sampleRate);
+
+        var sound = new HeterogeneousWrappedOutputTailSound
+        {
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+        HeterogeneousWrappedOutputTailSound.ResetFlushState();
+
+        using var composer = new Composer { SampleRate = sampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, clipDuration + oneSample);
+        using var first = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        Assert.That(composer.GetTotalLatencySamples(sampleRate), Is.EqualTo(longLatency - 1),
+            "A wrapped fan-in output must retain the dominant branch's remaining tail after inline recovery.");
+
+        var secondRange = new TimeRange(firstRange.End, ExactDuration(longLatency, sampleRate));
+        using var second = ComposeWindow(composer, secondRange, eligibility);
+
+        Assert.That(HeterogeneousWrappedOutputTailSound.LastFlushSampleCount, Is.EqualTo(longLatency - 1),
+            "The wrapped fan-in must not reflush the sample already recovered by each descendant ClipNode.");
+    }
+
+    [Test]
+    public void Composer_TracksInlineDrainPerFanInPathDownstreamLatency()
+    {
+        const int sampleRate = SampleRate;
+        const int downstreamLatency = 30;
+        var clipDuration = ExactDuration(sampleRate, sampleRate);
+        var oneSample = ExactDuration(1, sampleRate);
+
+        var sound = new HeterogeneousDownstreamTailSound
+        {
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = sampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, clipDuration + oneSample);
+        using var first = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        Assert.That(composer.GetTotalLatencySamples(sampleRate), Is.EqualTo(downstreamLatency - 1),
+            "Inline drain accounting must retain the downstream latency of each fan-in path independently.");
+    }
+
+    [Test]
+    public void Composer_TracksInlineDrainForSharedClipFanOutPaths()
+    {
+        const int sampleRate = SampleRate;
+        const int downstreamLatency = 30;
+        var clipDuration = ExactDuration(sampleRate, sampleRate);
+        var oneSample = ExactDuration(1, sampleRate);
+
+        var sound = new SharedClipFanOutTailSound
+        {
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = sampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, clipDuration + oneSample);
+        using var first = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        Assert.That(composer.GetTotalLatencySamples(sampleRate), Is.EqualTo(downstreamLatency - 1),
+            "A shared ClipNode must contribute its downstream latency on every fan-out path.");
+    }
+
+    [Test]
+    public void Composer_ConvertsInlineDrainBudgetAcrossResampleInputRate()
+    {
+        const int outputSampleRate = 24000;
+        const int clipSamples = ResampledInlineTailSound.SourceSampleRate;
+        var clipDuration = ExactDuration(clipSamples, ResampledInlineTailSound.SourceSampleRate);
+        var firstRange = new TimeRange(
+            MediaTime.Zero,
+            clipDuration + ExactDuration(1, outputSampleRate));
+
+        var sound = new ResampledInlineTailSound
+        {
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = outputSampleRate };
+        using var first = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        Assert.That(composer.GetTotalLatencySamples(outputSampleRate), Is.EqualTo(49),
+            "Inline drain samples recorded before a resampler must be converted from the source domain.");
+    }
+
+    [Test]
+    public void Composer_ConvertsInlineDrainBudgetThroughSpeedNode()
+    {
+        const int sampleRate = SampleRate;
+        int clipSamples = sampleRate;
+        var clipDuration = ExactDuration(clipSamples, sampleRate);
+        int outputSamples = clipSamples * 2 + 1;
+        var firstRange = new TimeRange(MediaTime.Zero, ExactDuration(outputSamples, sampleRate));
+
+        var sound = new SpeedInlineTailSound
+        {
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = sampleRate };
+        using var first = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        Assert.That(composer.GetTotalLatencySamples(sampleRate), Is.EqualTo(62),
+            "The source-domain tail remaining after the SpeedNode's inline drain must be scaled to output samples.");
+    }
+
+    [Test]
+    public void Composer_ContinuesPartiallyDrainedTailAcrossMultipleWindows()
+    {
+        const float lookaheadMs = 20f;
+        const int clipSamples = 48000;
+        int chunkSamples = LookaheadSamples(lookaheadMs) / 4;
+        var clipDuration = ExactDuration(clipSamples, SampleRate);
+        var chunkDuration = ExactDuration(chunkSamples, SampleRate);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, clipDuration);
+        using var first = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        for (int i = 0; i < 2; i++)
+        {
+            var range = new TimeRange(clipDuration + new MediaTime(chunkDuration.Flicks * i), chunkDuration);
+            using var tail = ComposeWindow(composer, range, eligibility);
+
+            Assert.That(tail, Is.Not.Null);
+            Assert.That(HasNonZero(tail!.GetChannelData(0)), Is.True,
+                $"The retained limiter tail must remain available in partial window {i + 1}.");
+        }
+    }
+
+    [Test]
+    public void Composer_GetTotalLatencySamples_ScalesRetainedTailToRequestedRate()
+    {
+        const float lookaheadMs = 20f;
+        const int clipSamples = 48000;
+        int retainedSamples = LookaheadSamples(lookaheadMs) * 3 / 4;
+        int chunkSamples = LookaheadSamples(lookaheadMs) / 4;
+        var clipDuration = ExactDuration(clipSamples, SampleRate);
+        var chunkDuration = ExactDuration(chunkSamples, SampleRate);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+        using var first = ComposeWindow(composer, new TimeRange(MediaTime.Zero, clipDuration), eligibility, resource);
+
+        var partialRange = new TimeRange(clipDuration, chunkDuration);
+        using var partial = ComposeWindow(composer, partialRange, eligibility);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(composer.GetTotalLatencySamples(SampleRate), Is.EqualTo(retainedSamples));
+            Assert.That(
+                composer.GetTotalLatencySamples(44100),
+                Is.EqualTo((int)Math.Ceiling(retainedSamples * 44100d / SampleRate)));
+            Assert.That(
+                composer.GetTotalLatencySamples(96000),
+                Is.EqualTo((int)Math.Ceiling(retainedSamples * 96000d / SampleRate)));
+        });
+    }
+
+    [Test]
+    public void Composer_GetTotalLatencySamples_RejectsNegativeOutputLatency()
+    {
+        var sound = new NegativeLatencySound
+        {
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(1)) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+        var range = new TimeRange(MediaTime.Zero, MediaTime.FromSeconds(1));
+
+        using var composer = new Composer { SampleRate = SampleRate };
+        using var output = ComposeWindow(composer, range, eligibility, resource);
+
+        InvalidOperationException? exception = Assert.Throws<InvalidOperationException>(
+            () => composer.GetTotalLatencySamples(SampleRate));
+        Assert.That(exception!.Message, Does.Contain("NegativeLatencyNode").And.Contain("-1"));
+    }
+
+    [Test]
+    public void Composer_DoesNotResurrectPartiallyDrainedTailAfterEligibilityLoss()
+    {
+        const float lookaheadMs = 20f;
+        const int clipSamples = 48000;
+        int chunkSamples = LookaheadSamples(lookaheadMs) / 4;
+        var clipDuration = ExactDuration(clipSamples, SampleRate);
+        var chunkDuration = ExactDuration(chunkSamples, SampleRate);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, clipDuration);
+        using var first = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        var partialRange = new TimeRange(clipDuration, chunkDuration);
+        using var partial = ComposeWindow(composer, partialRange, eligibility);
+        Assert.That(HasNonZero(partial!.GetChannelData(0)), Is.True,
+            "The setup must retain a partially drained tail before eligibility is lost.");
+
+        var mutedRange = new TimeRange(clipDuration + chunkDuration, chunkDuration);
+        using var muted = ComposeWindow(composer, mutedRange, CompositionEligibility.Empty);
+
+        var reenabledRange = new TimeRange(clipDuration + new MediaTime(chunkDuration.Flicks * 2), chunkDuration);
+        using var reenabled = ComposeWindow(composer, reenabledRange, eligibility);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(muted, Is.Not.Null);
+            Assert.That(reenabled, Is.Not.Null);
+            Assert.That(muted!.GetChannelData(0).ToArray(), Has.All.EqualTo(0f),
+                "An ineligible window must not emit the retained tail.");
+            Assert.That(reenabled!.GetChannelData(0).ToArray(), Has.All.EqualTo(0f),
+                "A tail made ineligible must be discarded instead of resurfacing after re-enablement.");
+        });
+    }
+
+    [Test]
+    public void Composer_Flush_ContinuesPartialDrainAcrossCalls()
+    {
+        const float lookaheadMs = 20f;
+        const int clipSamples = 48000;
+        int chunkSamples = LookaheadSamples(lookaheadMs) / 4;
+        var clipDuration = ExactDuration(clipSamples, SampleRate);
+        var chunkDuration = ExactDuration(chunkSamples, SampleRate);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, clipDuration) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+        var composeRange = new TimeRange(MediaTime.Zero, clipDuration);
+        using var processed = ComposeWindow(composer, composeRange, eligibility, resource);
+
+        var firstRange = new TimeRange(clipDuration, chunkDuration);
+        using var firstTail = composer.Flush(firstRange, eligibility);
+        var secondRange = new TimeRange(clipDuration + chunkDuration, chunkDuration);
+        using var secondTail = composer.Flush(secondRange, eligibility);
+
+        Assert.That(firstTail, Is.Not.Null);
+        Assert.That(secondTail, Is.Not.Null);
+        Assert.That(HasNonZero(firstTail!.GetChannelData(0)), Is.True,
+            "The first partial Composer.Flush must emit the beginning of the retained tail.");
+        Assert.That(HasNonZero(secondTail!.GetChannelData(0)), Is.True,
+            "A subsequent partial Composer.Flush must continue the retained tail instead of returning silence.");
+    }
+
+    [Test]
+    public void Composer_Flush_WithoutEligibility_DoesNotDrainStaleTail()
+    {
+        const float lookaheadMs = 5f;
+        int L = LookaheadSamples(lookaheadMs);
+        var oneSecond = MediaTime.FromSeconds(1);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, oneSecond) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, oneSecond);
+        using var processed = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        using var tail = composer.Flush(new TimeRange(oneSecond, oneSecond));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(tail, Is.Not.Null);
+            Assert.That(tail!.GetChannelData(0)[..L].ToArray(), Has.All.EqualTo(0f),
+                "A flush without a current eligibility snapshot must fail closed instead of reusing stale eligibility.");
+            Assert.That(composer.GetTotalLatencySamples(SampleRate), Is.EqualTo(0));
+        });
+    }
+
+    [TestCase(3 * TimeSpan.TicksPerSecond, TestName = "Composer_Flush_DoesNotDrainAfterNonContiguousRange")]
+    [TestCase(TimeSpan.TicksPerSecond + TimeSpan.TicksPerMillisecond / 2, TestName = "Composer_Flush_DoesNotDrainAfterSubMillisecondSeek")]
+    public void Composer_Flush_DoesNotDrainAfterSeek(long seekStartTicks)
+    {
+        const float lookaheadMs = 5f;
+        int L = LookaheadSamples(lookaheadMs);
+        var oneSecond = MediaTime.FromSeconds(1);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, oneSecond) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, oneSecond);
+        using var processed = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        var seekRange = new TimeRange(MediaTime.FromTimeSpan(TimeSpan.FromTicks(seekStartTicks)), oneSecond);
+        using var tail = composer.Flush(seekRange, eligibility);
+
+        Assert.That(tail, Is.Not.Null);
+        Assert.That(tail!.GetChannelData(0)[..L].ToArray(), Has.All.EqualTo(0f),
+            "A non-contiguous flush must discard the old tail instead of emitting it at the seek destination.");
+        Assert.That(composer.GetTotalLatencySamples(SampleRate), Is.EqualTo(0));
+    }
+
+    [Test]
+    public void Composer_Flush_DoesNotDrainDirtyEntry()
+    {
+        const float lookaheadMs = 5f;
+        int L = LookaheadSamples(lookaheadMs);
+        var oneSecond = MediaTime.FromSeconds(1);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, oneSecond) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, oneSecond);
+        using var processed = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        sound.Gain.Value = 50f;
+
+        using var tail = composer.Flush(new TimeRange(oneSecond, oneSecond), eligibility);
+
+        Assert.That(tail, Is.Not.Null);
+        Assert.That(tail!.GetChannelData(0)[..L].ToArray(), Has.All.EqualTo(0f),
+            "A dirty sound must not emit the tail of its old cached graph through direct Flush.");
+    }
+
+    [Test]
+    public void Composer_Flush_AfterInvalidationDoesNotUseDisposedCurrentEntries()
+    {
+        const float lookaheadMs = 5f;
+        var oneSecond = MediaTime.FromSeconds(1);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, oneSecond) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+        var firstRange = new TimeRange(MediaTime.Zero, oneSecond);
+        using var processed = ComposeWindow(composer, firstRange, eligibility, resource);
+
+        composer.InvalidateCache();
+
+        Assert.That(composer.GetTotalLatencySamples(SampleRate), Is.EqualTo(0));
+        Assert.DoesNotThrow(() =>
+        {
+            using AudioBuffer? tail = composer.Flush(new TimeRange(oneSecond, oneSecond));
+            Assert.That(tail, Is.Not.Null);
+        });
+    }
+
+    [Test]
+    public void Composer_DoesNotFlushSoundThatBecomesIneligibleAtItsNaturalEnd()
+    {
+        const float lookaheadMs = 5f;
+        int L = LookaheadSamples(lookaheadMs);
+        var oneSecond = MediaTime.FromSeconds(1);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, oneSecond) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+
+        var window1 = new TimeRange(MediaTime.Zero, oneSecond);
+        using var buffer1 = ComposeWindow(composer, window1, eligibility, resource);
+
+        var window2 = new TimeRange(oneSecond, oneSecond);
+        using var buffer2 = ComposeWindow(composer, window2, CompositionEligibility.Empty);
+
+        Assert.That(buffer2, Is.Not.Null);
+        Assert.That(buffer2!.GetChannelData(0)[..L].ToArray(), Has.All.EqualTo(0f).Within(1e-5f),
+            "An ineligible sound must not leak a cached tail at its natural end.");
+    }
+
+    [Test]
+    public void Composer_DoesNotFlushCachedTailAfterSoundMoves()
+    {
+        const float lookaheadMs = 5f;
+        int L = LookaheadSamples(lookaheadMs);
+        var oneSecond = MediaTime.FromSeconds(1);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, oneSecond) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+
+        var window1 = new TimeRange(MediaTime.Zero, oneSecond);
+        using var buffer1 = ComposeWindow(composer, window1, eligibility, resource);
+
+        sound.TimeRange.Value = new TimeRange(MediaTime.FromSeconds(10), oneSecond);
+
+        var window2 = new TimeRange(oneSecond, oneSecond);
+        using var buffer2 = ComposeWindow(composer, window2, eligibility);
+
+        Assert.That(buffer2, Is.Not.Null);
+        Assert.That(buffer2!.GetChannelData(0)[..L].ToArray(), Has.All.EqualTo(0f).Within(1e-5f),
+            "A moved sound must not flush a tail cached at its former range.");
+    }
+
+    [Test]
+    public void Composer_DoesNotFlushCachedTailAfterSoundIsEdited()
+    {
+        const float lookaheadMs = 5f;
+        int L = LookaheadSamples(lookaheadMs);
+        var oneSecond = MediaTime.FromSeconds(1);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, oneSecond) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+
+        var window1 = new TimeRange(MediaTime.Zero, oneSecond);
+        using var buffer1 = ComposeWindow(composer, window1, eligibility, resource);
+
+        sound.Gain.Value = 50f;
+
+        var window2 = new TimeRange(oneSecond, oneSecond);
+        using var buffer2 = ComposeWindow(composer, window2, eligibility);
+
+        Assert.That(buffer2, Is.Not.Null);
+        Assert.That(buffer2!.GetChannelData(0)[..L].ToArray(), Has.All.EqualTo(0f).Within(1e-5f),
+            "An edited sound must not flush a tail from its dirty cached graph.");
+    }
+
+    [Test]
+    public void Composer_DoesNotFlushSoundThatDisappearsBeforeItsNaturalEnd()
+    {
+        const float lookaheadMs = 5f;
+        int L = LookaheadSamples(lookaheadMs);
+        var oneSecond = MediaTime.FromSeconds(1);
+        var twoSeconds = MediaTime.FromSeconds(2);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, twoSeconds) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+
+        var window1 = new TimeRange(MediaTime.Zero, oneSecond);
+        using var buffer1 = ComposeWindow(composer, window1, eligibility, resource);
+
+        var window2 = new TimeRange(oneSecond, oneSecond);
+        using var buffer2 = ComposeWindow(composer, window2, CompositionEligibility.Empty);
+
+        Assert.That(buffer2, Is.Not.Null);
+        Assert.That(buffer2!.GetChannelData(0)[..L].ToArray(), Has.All.EqualTo(0f).Within(1e-5f),
+            "A sound removed before its natural end must not leak a cached limiter tail.");
+    }
+
+    [Test]
+    public void Composer_DoesNotFlushEndedSoundTail_AfterNonContiguousSeek()
+    {
+        const float lookaheadMs = 5f;
+        int L = LookaheadSamples(lookaheadMs);
+        var oneSecond = MediaTime.FromSeconds(1);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, oneSecond) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+
+        var window1 = new TimeRange(MediaTime.Zero, oneSecond);
+        using var buffer1 = ComposeWindow(composer, window1, eligibility, resource);
+
+        var window2 = new TimeRange(MediaTime.FromSeconds(3), oneSecond);
+        using var buffer2 = ComposeWindow(composer, window2, eligibility);
+
+        Assert.That(buffer2, Is.Not.Null);
+        Assert.That(buffer2!.GetChannelData(0)[..L].ToArray(), Has.All.EqualTo(0f).Within(1e-5f),
+            "A discontinuous window must not inject the previous clip's stale limiter tail.");
+    }
+
+    [Test]
+    public void Composer_InvalidateCache_SuppressesEndedSoundTailFlush()
+    {
+        const float lookaheadMs = 5f;
+        int L = LookaheadSamples(lookaheadMs);
+        var oneSecond = MediaTime.FromSeconds(1);
+
+        var sound = new LimiterTailSound
+        {
+            LookaheadMs = lookaheadMs,
+            TimeRange = { Value = new TimeRange(MediaTime.Zero, oneSecond) },
+        };
+        using var resource = Setup(sound, out var eligibility);
+
+        using var composer = new Composer { SampleRate = SampleRate };
+
+        var window1 = new TimeRange(MediaTime.Zero, oneSecond);
+        using var buffer1 = ComposeWindow(composer, window1, eligibility, resource);
+
+        composer.InvalidateCache();
+
+        var window2 = new TimeRange(oneSecond, oneSecond);
+        using var buffer2 = ComposeWindow(composer, window2, eligibility);
+
+        Assert.That(buffer2, Is.Not.Null);
+        Assert.That(buffer2!.GetChannelData(0)[..L].ToArray(), Has.All.EqualTo(0f).Within(1e-5f),
+            "InvalidateCache must drop the recorded previous window so no stale tail is flushed.");
+    }
+
+    private static IEnumerable<TestCaseData> ProcessTailNodes()
+    {
+        yield return new TestCaseData(new Func<AudioNode>(() => new DelayNode
+        {
+            DelayTime = Property.CreateExpression(5f),
+            Feedback = Property.CreateExpression(50f),
+            DryMix = Property.CreateExpression(50f),
+            WetMix = Property.CreateExpression(50f),
+        })).SetName("DelayNode_Flush_DrainsThroughProcessTail_NoThrow");
+        yield return new TestCaseData(new Func<AudioNode>(() => new CompressorNode
+        {
+            Threshold = Property.CreateExpression(-20f),
+            Ratio = Property.CreateExpression(4f),
+            Attack = Property.CreateExpression(5f),
+            Release = Property.CreateExpression(50f),
+            Knee = Property.CreateExpression(0f),
+            MakeupGain = Property.CreateExpression(0f),
+        })).SetName("CompressorNode_Flush_DrainsThroughProcessTail_NoThrow");
+        yield return new TestCaseData(new Func<AudioNode>(() => new EqualizerNode { Bands = [new EqualizerBand()] }))
+            .SetName("EqualizerNode_Flush_DrainsThroughProcessTail_NoThrow");
+    }
+
+    [TestCaseSource(nameof(ProcessTailNodes))]
+    public void Flush_DrainsThroughProcessTail_NoThrow(Func<AudioNode> create)
+    {
+        const int sampleCount = 512;
+        using var input = CreateBuffer(2, sampleCount, (_, i) => 0.25f * MathF.Sin(2f * MathF.PI * 220f * i / SampleRate));
+        using var node = create();
+        node.AddInput(new BufferReplayNode(input));
+
+        using var processed = node.Process(Context(MediaTime.Zero, sampleCount));
+        using var tail = node.Flush(Context(MediaTime.FromSeconds((double)sampleCount / SampleRate), sampleCount));
+
+        Assert.That(tail.ChannelCount, Is.EqualTo(processed.ChannelCount));
+        Assert.That(tail.SampleCount, Is.EqualTo(sampleCount));
+    }
+
+    private sealed class IndexedAudioNode(int sampleRate) : AudioNode
+    {
+        private long _nextSample;
+
+        public override AudioBuffer Process(AudioProcessContext context)
+        {
+            int count = context.GetSampleCount();
+            var buffer = new AudioBuffer(sampleRate, 2, count);
+            for (int channel = 0; channel < 2; channel++)
+            {
+                var data = buffer.GetChannelData(channel);
+                for (int i = 0; i < count; i++)
+                {
+                    data[i] = _nextSample + i;
+                }
+            }
+
+            _nextSample += count;
+
+            return buffer;
+        }
+    }
+
+    // The sound's resource and its eligibility snapshot; the caller disposes the resource.
+    private static EngineObject.Resource Setup(Sound sound, out CompositionEligibility eligibility)
+    {
+        eligibility = new CompositionEligibility([sound]);
+        return sound.ToResource(CompositionContext.Default);
+    }
+
+    private static AudioBuffer? ComposeWindow(
+        Composer composer, TimeRange range, CompositionEligibility eligibility, params EngineObject.Resource[] resources)
+        => composer.Compose(range, new CompositionFrame([.. resources], range, default, eligibility));
+
+    private static bool HasNonZero(ReadOnlySpan<float> samples, float threshold = 1e-6f)
+    {
+        foreach (float sample in samples)
+        {
+            if (MathF.Abs(sample) > threshold)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static KeyFrameAnimation<float> ConstantSpeedAnimation(float speed)
+        => new()
+        {
+            KeyFrames =
+            {
+                new KeyFrame<float>
+                {
+                    KeyTime = { Value = MediaTime.Zero },
+                    Value = { Value = speed },
+                    Easing = { Value = new LinearEasing() },
+                },
+                new KeyFrame<float>
+                {
+                    KeyTime = { Value = MediaTime.FromSeconds(10) },
+                    Value = { Value = speed },
+                    Easing = { Value = new LinearEasing() },
+                },
+            },
+        };
+
+    private sealed class RecordingFlushRequestNode : AudioNode
+    {
+        public int TotalFlushedSamples { get; private set; }
+
+        public MediaTime? LastProcessedEnd { get; private set; }
+
+        public MediaTime? FirstFlushStart { get; private set; }
+
+        public override AudioBuffer Process(AudioProcessContext context)
+        {
+            LastProcessedEnd = context.TimeRange.End;
+            return new AudioBuffer(context.SampleRate, 2, context.GetSampleCount());
+        }
+
+        public override AudioBuffer Flush(AudioProcessContext context)
+        {
+            FirstFlushStart ??= context.TimeRange.Start;
+            int sampleCount = context.GetSampleCount();
+            TotalFlushedSamples += sampleCount;
+            var buffer = new AudioBuffer(context.SampleRate, 2, sampleCount);
+            buffer.GetChannelData(0).Fill(0.25f);
+            buffer.GetChannelData(1).Fill(0.25f);
+            return buffer;
+        }
+    }
+
+    private sealed class RecordingLatencyNode(int latencySamples) : AudioNode
+    {
+        public int LastFlushSampleCount { get; private set; } = -1;
+
+        public int FlushCount { get; private set; }
+
+        public override AudioBuffer Process(AudioProcessContext context)
+            => new(context.SampleRate, 2, context.GetSampleCount());
+
+        public override AudioBuffer Flush(AudioProcessContext context)
+        {
+            LastFlushSampleCount = context.GetSampleCount();
+            FlushCount++;
+            return new AudioBuffer(context.SampleRate, 2, LastFlushSampleCount);
+        }
+
+        public override int GetLatencySamples(int sampleRate) => latencySamples;
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(
+        System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static (MixerNode Mixer, WeakReference InputReference) CreateDisposedMixerWithBranchEndMetadata()
+    {
+        var input = new ValueEqualAudioNode();
+        var mixer = new MixerNode();
+        mixer.AddInput(input);
+        mixer.SetBranchEndTime(input, MediaTime.Zero);
+        mixer.Dispose();
+        return (mixer, new WeakReference(input));
+    }
+
+    private sealed class ValueEqualAudioNode : AudioNode
+    {
+        public override AudioBuffer Process(AudioProcessContext context)
+            => new(context.SampleRate, 2, context.GetSampleCount());
+
+        public override bool Equals(object? obj) => obj is ValueEqualAudioNode;
+
+        public override int GetHashCode() => 0;
+    }
+}

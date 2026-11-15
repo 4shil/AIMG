@@ -500,3 +500,505 @@ public class TitleBarBranchViewModelTests
             item => item.StatusChanged -= It.IsAny<EventHandler<WorkspaceStatus>>(),
             Times.Once);
     }
+
+    [Test]
+    public async Task Sequenced_notifications_reuse_status_and_reject_events_older_than_a_read()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(x => x.GetStatusAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new WorkspaceStatus("current", 0, 0, [], false) { NotificationSequence = 5 });
+        using var viewModel = CreateViewModel(service.Object);
+        await viewModel.Initialization;
+        service.Raise(x => x.StatusChanged += null, service.Object,
+            new WorkspaceStatus("stale", 0, 0, [], false) { NotificationSequence = 4 });
+        Assert.That(viewModel.DisplayText.Value, Is.EqualTo("current"));
+        service.Raise(x => x.StatusChanged += null, service.Object,
+            new WorkspaceStatus("latest", 1, 0, [], false) { NotificationSequence = 6 });
+        Assert.That(viewModel.DisplayText.Value, Is.EqualTo("latest ↑1"));
+        service.Verify(x => x.GetStatusAsync(It.IsAny<CancellationToken>()), Times.Once);
+        service.Verify(x => x.GetBranchesAsync(It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Test]
+    public async Task Status_burst_coalesces_reads_and_defers_branch_list_until_flyout_opens()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        using var viewModel = CreateViewModel(service.Object);
+        await viewModel.Initialization;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<WorkspaceStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.SetupSequence(x => x.GetStatusAsync(It.IsAny<CancellationToken>()))
+            .Returns(() => { started.TrySetResult(); return release.Task; })
+            .ReturnsAsync(new WorkspaceStatus("latest", 2, 0, [], false));
+        service.Raise(x => x.StatusChanged += null, service.Object, new WorkspaceStatus("main", 0, 0, [], false));
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        for (int i = 0; i < 20; i++)
+        {
+            service.Raise(x => x.StatusChanged += null, service.Object, new WorkspaceStatus("latest", 2, 0, [], false));
+        }
+
+        release.SetResult(new WorkspaceStatus("stale", 0, 0, [], false));
+        await viewModel.Initialization.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.That(viewModel.DisplayText.Value, Is.EqualTo("latest ↑2"));
+        service.Verify(x => x.GetStatusAsync(It.IsAny<CancellationToken>()), Times.Exactly(3));
+        service.Verify(x => x.GetBranchesAsync(It.IsAny<CancellationToken>()), Times.Once);
+
+        service.Setup(x => x.GetStatusAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new WorkspaceStatus("latest", 2, 0, [], false));
+        await viewModel.PrepareFlyoutAsync();
+        service.Verify(x => x.GetBranchesAsync(It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
+    [Test]
+    public async Task Refresh_replaces_the_branch_list_with_current_repository_data()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.SetupSequence(item => item.GetBranchesAsync(
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(
+            [
+                new BranchInfo("main", true),
+                new BranchInfo("old", false),
+            ])
+            .ReturnsAsync(
+            [
+                new BranchInfo("main", true),
+                new BranchInfo("feature", false),
+            ]);
+        using var viewModel = CreateViewModel(service.Object);
+        await viewModel.Initialization;
+
+        await viewModel.RefreshAsync();
+
+        Assert.That(
+            viewModel.Branches.Select(branch => branch.Name),
+            Is.EqualTo(["main", "feature"]));
+        service.Verify(
+            item => item.GetBranchesAsync(It.IsAny<CancellationToken>()),
+            Times.Exactly(2));
+    }
+
+    [Test]
+    public async Task Branch_items_mark_branches_that_only_origin_has()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(item => item.GetBranchesAsync(
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(
+            [
+                new BranchInfo("main", true),
+                new BranchInfo("feature", false, IsRemote: true),
+            ]);
+        using var viewModel = CreateViewModel(service.Object);
+        await viewModel.Initialization;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                viewModel.Branches.Select(branch => branch.IsRemote),
+                Is.EqualTo(new[] { false, true }));
+            Assert.That(viewModel.Branches.Last().CanSwitch.Value, Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Refresh_does_not_overwrite_a_newer_status_event()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var branchReadStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseBranchRead = new TaskCompletionSource<IReadOnlyList<BranchInfo>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        service.SetupSequence(item => item.GetStatusAsync(
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new WorkspaceStatus("main", 0, 0, [], false))
+            .ReturnsAsync(new WorkspaceStatus("stale", 1, 0, [], false));
+        service.SetupSequence(item => item.GetBranchesAsync(
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new BranchInfo("main", true)])
+            .Returns(() =>
+            {
+                branchReadStarted.TrySetResult();
+                return releaseBranchRead.Task;
+            });
+        using var viewModel = CreateViewModel(service.Object);
+        await viewModel.Initialization;
+
+        Task refresh = viewModel.RefreshAsync();
+        await branchReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        service.Raise(
+            item => item.StatusChanged += null,
+            service.Object,
+            new WorkspaceStatus("fresh", 0, 2, [], false));
+        releaseBranchRead.SetResult([new BranchInfo("stale", true)]);
+        await refresh;
+
+        Assert.That(viewModel.DisplayText.Value, Is.EqualTo("fresh ↓2"));
+    }
+
+    [Test]
+    public async Task Preparing_the_flyout_refreshes_branches()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        using var viewModel = CreateViewModel(service.Object);
+        await viewModel.Initialization;
+
+        await viewModel.PrepareFlyoutAsync();
+
+        Assert.That(viewModel.Branches, Has.Count.EqualTo(2));
+        service.Verify(
+            item => item.GetBranchesAsync(It.IsAny<CancellationToken>()),
+            Times.Exactly(2));
+    }
+
+    [Test]
+    public async Task Replacing_the_service_detaches_status_from_the_previous_project()
+    {
+        Mock<IProjectVersionControlService> serviceA = CreateServiceMock();
+        Mock<IProjectVersionControlService> serviceB = CreateServiceMock();
+        // Sequenced rather than fixed: a raised status is followed by a read, and a service that
+        // answered differently there would not be modelling one repository.
+        serviceB.SetupSequence(item => item.GetStatusAsync(
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new WorkspaceStatus("project-b", 0, 0, [], false))
+            .ReturnsAsync(new WorkspaceStatus("project-b", 2, 1, [], false));
+        using var viewModel = CreateViewModel(serviceA.Object, out var serviceSource);
+        await viewModel.Initialization;
+
+        serviceSource.Value = serviceB.Object;
+        await viewModel.Initialization;
+        serviceA.Raise(
+            item => item.StatusChanged += null,
+            serviceA.Object,
+            new WorkspaceStatus("stale-project-a", 9, 9, [], false));
+
+        Assert.That(viewModel.DisplayText.Value, Is.EqualTo("project-b"));
+
+        serviceB.Raise(
+            item => item.StatusChanged += null,
+            serviceB.Object,
+            new WorkspaceStatus("project-b", 2, 1, [], false));
+
+        Assert.That(viewModel.DisplayText.Value, Is.EqualTo("project-b ↑2 ↓1"));
+        serviceA.VerifyRemove(
+            item => item.StatusChanged -= It.IsAny<EventHandler<WorkspaceStatus>>(),
+            Times.Once);
+    }
+
+    [Test]
+    public async Task Switching_a_branch_routes_through_the_coordinator_and_refreshes_state()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.SetupSequence(item => item.GetStatusAsync(
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new WorkspaceStatus("main", 0, 0, [], false))
+            .ReturnsAsync(new WorkspaceStatus("feature", 1, 0, [], false));
+        service.SetupSequence(item => item.GetBranchesAsync(
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(
+            [
+                new BranchInfo("main", true),
+                new BranchInfo("feature", false),
+            ])
+            .ReturnsAsync(
+            [
+                new BranchInfo("main", false),
+                new BranchInfo("feature", true),
+            ]);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(item => item.SwitchBranchAsync(
+                "feature",
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+        using var viewModel = CreateViewModel(service.Object, coordinator: coordinator.Object);
+        await viewModel.Initialization;
+
+        await viewModel.SwitchBranchAsync("feature");
+
+        coordinator.Verify(
+            item => item.SwitchBranchAsync(
+                "feature",
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.IsBusy.Value, Is.False);
+            Assert.That(viewModel.DisplayText.Value, Is.EqualTo("feature ↑1"));
+            Assert.That(
+                viewModel.Branches.Single(branch => branch.Name == "feature")
+                    .IsCurrent,
+                Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Disposal_cancels_an_in_flight_branch_cycle()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var started = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(item => item.SwitchBranchAsync(
+                "feature",
+                It.IsAny<CancellationToken>()))
+            .Returns(async (string _, CancellationToken cancellationToken) =>
+            {
+                started.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                return false;
+            });
+        var viewModel = CreateViewModel(service.Object, coordinator: coordinator.Object);
+        await viewModel.Initialization;
+
+        Task operation = viewModel.SwitchBranchAsync("feature");
+        await started.Task;
+        viewModel.Dispose();
+        await operation;
+
+        coordinator.Verify(
+            item => item.SwitchBranchAsync(
+                "feature",
+                It.Is<CancellationToken>(token => token.IsCancellationRequested)),
+            Times.Once);
+    }
+
+    [Test]
+    public async Task Disposal_ignores_queued_service_publication_and_refresh()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        Action? pendingUiAction = null;
+        var viewModel = CreateViewModel(
+            null,
+            out var serviceSource,
+            dispatch: action => pendingUiAction = action);
+        await viewModel.Initialization;
+
+        serviceSource.Value = service.Object;
+        Assert.That((object?)pendingUiAction, Is.Not.Null);
+
+        viewModel.Dispose();
+        pendingUiAction!();
+
+        await Assert.DoesNotThrowAsync(async () => await viewModel.RefreshAsync());
+        await Assert.DoesNotThrowAsync(async () => await viewModel.PrepareFlyoutAsync());
+        Assert.That(viewModel.IsVisible.Value, Is.False);
+    }
+
+    [Test]
+    public async Task Creating_a_branch_uses_the_existing_coordinator_flow()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(item => item.CreateBranchAsync(
+                "experiment",
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+        using var viewModel = CreateViewModel(service.Object, coordinator: coordinator.Object);
+        viewModel.RequestNewBranchNameAsync = () => Task.FromResult<string?>(" experiment ");
+        await viewModel.Initialization;
+
+        await viewModel.CreateBranchAsync();
+
+        coordinator.Verify(
+            item => item.CreateBranchAsync(
+                "experiment",
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Test]
+    [NonParallelizable]
+    public async Task Create_branch_command_reports_coordinator_failures_and_clears_busy()
+    {
+        using var notifications = new NotificationCapture();
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var failure = new GitOperationException(
+            128,
+            "fatal: a branch named 'experiment' already exists");
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(item => item.CreateBranchAsync(
+                "experiment",
+                It.IsAny<CancellationToken>()))
+            .ThrowsAsync(failure);
+        using var viewModel = CreateViewModel(service.Object, coordinator: coordinator.Object, notifications: notifications);
+        viewModel.RequestNewBranchNameAsync = () => Task.FromResult<string?>("experiment");
+        await viewModel.Initialization;
+
+        await Assert.DoesNotThrowAsync(() => viewModel.CreateBranchCommand.ExecuteAsync());
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                notifications.HasError(Strings.VersionControl_ErrorTitle, failure.Message),
+                Is.True);
+            Assert.That(viewModel.IsBusy.Value, Is.False);
+            Assert.That(viewModel.CreateBranchCommand.CanExecute(), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Disposal_during_branch_name_prompt_prevents_creation()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var branchName = new TaskCompletionSource<string?>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        var viewModel = CreateViewModel(service.Object, coordinator: coordinator.Object);
+        viewModel.RequestNewBranchNameAsync = () => branchName.Task;
+        await viewModel.Initialization;
+
+        Task operation = viewModel.CreateBranchAsync();
+        viewModel.Dispose();
+        branchName.SetResult("late-branch");
+        await operation;
+
+        coordinator.Verify(
+            item => item.CreateBranchAsync(
+                It.IsAny<string>(),
+                It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Test]
+    public async Task Rebind_during_branch_name_prompt_prevents_creation()
+    {
+        Mock<IProjectVersionControlService> originatingService = CreateServiceMock();
+        Mock<IProjectVersionControlService> replacementService = CreateServiceMock();
+        var branchName = new TaskCompletionSource<string?>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var promptStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        using var viewModel = CreateViewModel(
+            originatingService.Object,
+            out var serviceSource,
+            coordinator: coordinator.Object);
+        viewModel.RequestNewBranchNameAsync = () =>
+        {
+            promptStarted.TrySetResult();
+            return branchName.Task;
+        };
+        await viewModel.Initialization;
+
+        Task operation = viewModel.CreateBranchAsync();
+        await promptStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        serviceSource.Value = replacementService.Object;
+        await viewModel.Initialization;
+        branchName.SetResult("late-branch");
+        await operation;
+
+        coordinator.Verify(
+            item => item.CreateBranchAsync(
+                It.IsAny<string>(),
+                It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [TestCase("main", 0, 0, "main")]
+    [TestCase("main", 2, 0, "main ↑2")]
+    [TestCase("main", 0, 1, "main ↓1")]
+    [TestCase("main", 2, 1, "main ↑2 ↓1")]
+    public void Ahead_and_behind_counts_use_compact_arrow_format(
+        string branchName,
+        int ahead,
+        int behind,
+        string expected)
+    {
+        Assert.That(
+            TitleBarBranchViewModel.FormatDisplayText(
+                branchName,
+                ahead,
+                behind),
+            Is.EqualTo(expected));
+    }
+
+    [Test]
+    public async Task Status_event_that_predates_a_branch_change_does_not_win()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(item => item.GetStatusAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new WorkspaceStatus("feature", 0, 0, [], false));
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        using var viewModel = CreateViewModel(service.Object, coordinator: coordinator.Object);
+        await viewModel.Initialization;
+        Assert.That(viewModel.DisplayText.Value, Is.EqualTo("feature"));
+
+        // A status raised before the branch changed still names the old branch. Nothing orders it
+        // against the read that already saw "feature", so applying it verbatim and stopping there
+        // would leave the widget on a branch the repository has left.
+        service.Raise(
+            item => item.StatusChanged += null,
+            service.Object,
+            new WorkspaceStatus("main", 0, 0, [], false));
+
+        await WaitUntilAsync(() => viewModel.DisplayText.Value == "feature");
+        Assert.That(viewModel.DisplayText.Value, Is.EqualTo("feature"));
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        var timeout = System.Diagnostics.Stopwatch.StartNew();
+        while (!condition() && timeout.Elapsed < TimeSpan.FromSeconds(5))
+        {
+            await Task.Delay(10);
+        }
+    }
+
+    private static Mock<IProjectVersionControlService> CreateServiceMock()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "beutl-title-bar-branch-tests");
+        var service = new Mock<IProjectVersionControlService>();
+        service.SetupGet(item => item.Repository)
+            .Returns(new RepositoryInfo(root, root));
+        service.Setup(item => item.GetAvailabilityAsync(
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new GitAvailability(
+                GitAvailabilityState.Installed,
+                "git",
+                new Version(2, 50, 0),
+                LfsInstalled: false));
+        service.Setup(item => item.GetStatusAsync(
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new WorkspaceStatus("main", 0, 0, [], false));
+        service.Setup(item => item.GetBranchesAsync(
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(
+            [
+                new BranchInfo("main", true),
+                new BranchInfo("feature", false),
+            ]);
+        return service;
+    }
+
+    // A branch read that a test holds back and ends by hand.
+    private static TaskCompletionSource<IReadOnlyList<BranchInfo>> CreateBranchRead()
+        => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static ReactivePropertySlim<bool> CreateGitAvailabilitySource(
+        bool value = true)
+    {
+        return new ReactivePropertySlim<bool>(value);
+    }
+
+    private static TitleBarBranchViewModel CreateViewModel(
+        IProjectVersionControlService? service,
+        IProjectVersionControlCoordinator? coordinator = null,
+        Action<Action>? dispatch = null, Beutl.Services.INotificationService? notifications = null)
+        => CreateViewModel(service, out _, coordinator, dispatch, notifications);
+
+    private static TitleBarBranchViewModel CreateViewModel(
+        IProjectVersionControlService? service,
+        out ReactivePropertySlim<IProjectVersionControlService?> serviceSource,
+        IProjectVersionControlCoordinator? coordinator = null,
+        Action<Action>? dispatch = null, Beutl.Services.INotificationService? notifications = null)
+    {
+        serviceSource = new ReactivePropertySlim<IProjectVersionControlService?>(service);
+        return new TitleBarBranchViewModel(notifications ?? new Beutl.Services.NotificationService(),
+            serviceSource,
+            CreateGitAvailabilitySource(),
+            coordinator ?? Mock.Of<IProjectVersionControlCoordinator>(),
+            dispatch ?? (static action => action()));
+    }
+}

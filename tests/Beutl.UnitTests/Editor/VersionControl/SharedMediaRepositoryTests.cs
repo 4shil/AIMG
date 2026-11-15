@@ -352,3 +352,357 @@ public sealed class SharedMediaRepositoryTests : RealGitTestRepository
                     "status",
                     "--porcelain=v1",
                     "-z");
+                Assert.That(status.Stdout, Is.Empty);
+            });
+        }
+    }
+
+    [TestCase("media")]
+    [TestCase("media.LOCK")]
+    public async Task Pull_fetches_the_configured_origin_branch_when_its_tracking_ref_is_missing(string branchName)
+    {
+        (SharedMediaRepository repository, string folder) = await CreateSharedRepositoryAsync();
+        using (repository)
+        {
+            string bare = await CreateBareRemoteAsync();
+            await PublishAsync(repository, bare);
+            string peer = await ClonePeerAsync(bare);
+
+            await RunGitInAsync(peer, "switch", "-c", branchName);
+            await RunGitInAsync(peer, "push", "--set-upstream", "origin", branchName);
+            await CommitInAsync(peer, $"{branchName} 素材.png", $"from {branchName}\n", $"{branchName} branch update");
+
+            await RunGitInAsync(peer, "switch", "main");
+            await CommitInAsync(peer, "main 素材.png", "from main\n", "main branch update");
+            await RunGitInAsync(peer, "push", "origin", "main");
+
+            await RunGitInAsync(folder, "config", "--local", "--remove-section", "branch.main");
+            await File.WriteAllTextAsync(
+                Path.Combine(folder, ".git", "branch-upstream-config"),
+                $"[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/{branchName}\n\tmerge = refs/heads/not-followed\n");
+            await RunGitInAsync(folder, "config", "--local", "include.path", "branch-upstream-config");
+            await RunGitInAsync(folder, "config", "--local", "--unset-all", "remote.origin.fetch");
+
+            RemoteOpResult result = await repository.PullAsync(progress: null, CancellationToken.None);
+
+            await Assert.MultipleAsync(async () =>
+            {
+                Assert.That(result, Is.TypeOf<RemoteOpResult.Success>());
+                Assert.That(
+                    await File.ReadAllTextAsync(Path.Combine(folder, $"{branchName} 素材.png")),
+                    Is.EqualTo($"from {branchName}\n"));
+                Assert.That(File.Exists(Path.Combine(folder, "main 素材.png")), Is.False);
+            });
+        }
+    }
+
+    [Test]
+    public async Task Pull_returns_diverged_and_keeps_local_files_when_histories_fork()
+    {
+        (SharedMediaRepository repository, string folder) = await CreateSharedRepositoryAsync();
+        using (repository)
+        {
+            string bare = await CreateBareRemoteAsync();
+            await PublishAsync(repository, bare);
+            string peer = await ClonePeerAsync(bare);
+            string localFile = Path.Combine(folder, "local 素材.png");
+            await File.WriteAllTextAsync(localFile, "local change\n");
+            SharedMediaCommit? localCommit = await repository.CommitFilesAsync(
+                [localFile],
+                "local media",
+                CancellationToken.None);
+            Assert.That(localCommit, Is.Not.Null);
+            await CommitInAsync(peer, "peer 素材.png", "remote change\n", "peer media");
+
+            RemoteOpResult result = await repository.PullAsync(progress: null, CancellationToken.None);
+
+            await Assert.MultipleAsync(async () =>
+            {
+                Assert.That(result, Is.TypeOf<RemoteOpResult.Diverged>());
+                Assert.That(await GetHeadAsync(folder), Is.EqualTo(localCommit!.Sha));
+                Assert.That(
+                    await File.ReadAllTextAsync(localFile),
+                    Is.EqualTo("local change\n"));
+                Assert.That(File.Exists(Path.Combine(folder, "peer 素材.png")), Is.False);
+            });
+        }
+    }
+
+    [Test]
+    public async Task Pull_keeps_an_uncommitted_modification_the_incoming_commit_does_not_touch()
+    {
+        (SharedMediaRepository repository, string folder) = await CreateSharedRepositoryAsync();
+        using (repository)
+        {
+            string bare = await CreateBareRemoteAsync();
+            await PublishAsync(repository, bare);
+            string peer = await ClonePeerAsync(bare);
+            string tracked = Path.Combine(folder, MediaName);
+            await File.WriteAllTextAsync(tracked, "local edit\n");
+            await CommitInAsync(peer, "peer 追加.png", "from peer\n", "peer media");
+
+            RemoteOpResult result = await repository.PullAsync(progress: null, CancellationToken.None);
+
+            await Assert.MultipleAsync(async () =>
+            {
+                Assert.That(result, Is.TypeOf<RemoteOpResult.Success>());
+                Assert.That(await File.ReadAllTextAsync(tracked), Is.EqualTo("local edit\n"));
+                Assert.That(
+                    await File.ReadAllTextAsync(Path.Combine(folder, "peer 追加.png")),
+                    Is.EqualTo("from peer\n"));
+            });
+        }
+    }
+
+    [Test]
+    public async Task Pull_without_origin_or_upstream_fails_without_throwing()
+    {
+        (SharedMediaRepository repository, _) = await CreateSharedRepositoryAsync();
+        using (repository)
+        {
+            RemoteOpResult withoutOrigin = await repository.PullAsync(progress: null, CancellationToken.None);
+            Assert.That(
+                ((RemoteOpResult.Failed)withoutOrigin).Stderr,
+                Does.Contain("origin"));
+
+            string bare = await CreateBareRemoteAsync();
+            await repository.SetRemoteAsync(GitRemoteUrl.Parse(bare), CancellationToken.None);
+            RemoteOpResult withoutUpstream = await repository.PullAsync(progress: null, CancellationToken.None);
+            Assert.That(
+                ((RemoteOpResult.Failed)withoutUpstream).Stderr,
+                Does.Contain("upstream"));
+        }
+    }
+
+    [Test]
+    public async Task Initialize_makes_a_media_folder_a_repository_and_commits_its_files()
+    {
+        string folder = Path.Combine(CreateTemporaryDirectory(), FolderName);
+        Directory.CreateDirectory(folder);
+        await File.WriteAllTextAsync(Path.Combine(folder, MediaName), "media\n");
+        await File.WriteAllTextAsync(Path.Combine(folder, "notes.txt"), "notes\n");
+        GitInstallationLocator locator = CreateInstalledLocator();
+
+        using SharedMediaRepository repository = await SharedMediaRepository.InitializeAsync(
+            locator,
+            folder,
+            TestIdentity,
+            _ => CreateRunner(),
+            CancellationToken.None);
+
+        await Assert.MultipleAsync(async () =>
+        {
+            Assert.That(FilePathComparison.AreSameCanonicalPath(repository.Location, folder), Is.True);
+            Assert.That(repository.IsRepositoryTop, Is.True);
+            Assert.That(
+                await GetCommitFileNamesAsync(folder, "HEAD"),
+                Is.EquivalentTo(new[] { MediaName, "notes.txt", ".gitignore", ".gitattributes" }));
+            Assert.That(
+                await File.ReadAllTextAsync(Path.Combine(folder, ".gitignore")),
+                Is.EqualTo("**/.beutl/\n*.[tT][mM][pP]\n"));
+            Assert.That(File.Exists(Path.Combine(folder, ".gitattributes")), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Initialize_without_identity_throws_identity_required()
+    {
+        string folder = Path.Combine(CreateTemporaryDirectory(), FolderName);
+        Directory.CreateDirectory(folder);
+        await File.WriteAllTextAsync(Path.Combine(folder, MediaName), "media\n");
+        GitInstallationLocator locator = CreateInstalledLocator();
+
+        await Assert.ThrowsAsync<GitIdentityRequiredException>(
+            () => SharedMediaRepository.InitializeAsync(
+                locator,
+                folder,
+                null,
+                _ => CreateRunner(),
+                CancellationToken.None));
+        Assert.That(Directory.Exists(Path.Combine(folder, ".git")), Is.False);
+    }
+
+    [Test]
+    public async Task Initialize_with_git_lfs_writes_the_managed_block_and_stores_media_in_lfs()
+    {
+        GitInstallationLocator locator = CreateInstalledLocator(lfsInstalled: true);
+        if (!(await locator.LocateAsync(CancellationToken.None)).LfsInstalled)
+        {
+            Assert.Ignore("Git LFS is not installed.");
+        }
+
+        try
+        {
+            await RunGitAsync("lfs", "version");
+        }
+        catch (GitOperationException)
+        {
+            Assert.Ignore("Git LFS is not installed.");
+        }
+
+        string folder = Path.Combine(CreateTemporaryDirectory(), FolderName);
+        Directory.CreateDirectory(folder);
+        await File.WriteAllTextAsync(Path.Combine(folder, MediaName), "media\n");
+
+        using SharedMediaRepository repository = await SharedMediaRepository.InitializeAsync(
+            locator,
+            folder,
+            TestIdentity,
+            _ => CreateRunner(),
+            CancellationToken.None);
+
+        string attributes = await File.ReadAllTextAsync(Path.Combine(folder, ".gitattributes"));
+        GitCommandResult listed = await RunGitInAsync(folder, "lfs", "ls-files");
+        Assert.Multiple(() =>
+        {
+            Assert.That(attributes, Does.Contain("# BEGIN BEUTL MANAGED LFS"));
+            Assert.That(attributes, Does.Contain("# END BEUTL MANAGED LFS"));
+            Assert.That(listed.Stdout, Does.Contain(MediaName));
+        });
+    }
+
+    [Test]
+    public async Task Initialize_rejects_a_folder_inside_another_work_tree()
+    {
+        string folder = Path.Combine(Root, "inside 素材");
+        Directory.CreateDirectory(folder);
+        await File.WriteAllTextAsync(Path.Combine(folder, MediaName), "media\n");
+        GitInstallationLocator locator = CreateInstalledLocator();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => SharedMediaRepository.InitializeAsync(
+                locator,
+                folder,
+                TestIdentity,
+                _ => CreateRunner(),
+                CancellationToken.None));
+        Assert.That(Directory.Exists(Path.Combine(folder, ".git")), Is.False);
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Cloning_into_a_shared_media_location_opens_it_as_a_repository_top(
+        bool destinationExistsEmpty)
+    {
+        await CommitFileAsync(MediaName, "media\n", "media only");
+        string bare = Path.Combine(CreateTemporaryDirectory(), "remote.git");
+        await RunGitAsync("clone", "--bare", "--no-hardlinks", Root, bare);
+        string sharedParent = CreateTemporaryDirectory();
+        string destination = Path.Combine(sharedParent, FolderName);
+        if (destinationExistsEmpty)
+        {
+            Directory.CreateDirectory(destination);
+        }
+
+        GitInstallationLocator locator = CreateInstalledLocator();
+        var cloner = new GitRepositoryCloner(locator, _ => CreateRunner());
+        await cloner.CloneAsync(bare, destination);
+        using SharedMediaRepository? repository = await SharedMediaRepository.OpenAsync(
+            locator,
+            destination,
+            _ => CreateRunner(),
+            CancellationToken.None);
+
+        await Assert.MultipleAsync(async () =>
+        {
+            Assert.That(repository, Is.Not.Null);
+            Assert.That(repository!.IsRepositoryTop, Is.True);
+            Assert.That(FilePathComparison.AreSameCanonicalPath(repository.Location, destination), Is.True);
+            Assert.That(
+                FilePathComparison.AreSameCanonicalPath(repository.RepositoryRoot, destination),
+                Is.True);
+            Assert.That(
+                await File.ReadAllTextAsync(Path.Combine(destination, MediaName)),
+                Is.EqualTo("media\n"));
+            Assert.That(
+                Directory.EnumerateFiles(destination, "*.bep", SearchOption.AllDirectories),
+                Is.Empty);
+        });
+    }
+
+    private async Task<(SharedMediaRepository Repository, string Folder)> CreateSharedRepositoryAsync()
+    {
+        string folder = Path.Combine(CreateTemporaryDirectory(), FolderName);
+        Directory.CreateDirectory(folder);
+        await File.WriteAllTextAsync(Path.Combine(folder, MediaName), "initial media\n");
+        GitInstallationLocator locator = CreateInstalledLocator();
+        SharedMediaRepository repository = await SharedMediaRepository.InitializeAsync(
+            locator,
+            folder,
+            TestIdentity,
+            _ => CreateRunner(),
+            CancellationToken.None);
+        return (repository, folder);
+    }
+
+    private async Task PublishAsync(SharedMediaRepository repository, string bare)
+    {
+        await repository.SetRemoteAsync(GitRemoteUrl.Parse(bare), CancellationToken.None);
+        Assert.That(
+            await repository.PushAsync(progress: null, CancellationToken.None),
+            Is.TypeOf<RemoteOpResult.Success>());
+    }
+
+    private async Task<string> CreateBareRemoteAsync()
+    {
+        string remoteRoot = Path.Combine(CreateTemporaryDirectory(), "remote.git");
+        Directory.CreateDirectory(remoteRoot);
+        await RunGitInAsync(remoteRoot, "init", "--bare", "-b", "main");
+        return remoteRoot;
+    }
+
+    private async Task<string> ClonePeerAsync(string bare)
+    {
+        string parent = CreateTemporaryDirectory();
+        string peerRoot = Path.Combine(parent, "Peer フォルダ");
+        await RunGitInAsync(parent, "clone", "--branch", "main", bare, peerRoot);
+        await RunGitInAsync(peerRoot, "config", "user.name", "Peer Test");
+        await RunGitInAsync(peerRoot, "config", "user.email", "peer@example.invalid");
+        await RunGitInAsync(peerRoot, "config", "commit.gpgsign", "false");
+        return peerRoot;
+    }
+
+    private async Task CommitInAsync(
+        string repositoryRoot,
+        string relativePath,
+        string contents,
+        string message)
+    {
+        string path = Path.Combine(repositoryRoot, relativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllTextAsync(path, contents);
+        string gitPath = relativePath.Replace('\\', '/');
+        await RunGitInAsync(repositoryRoot, "add", "--", gitPath);
+        await RunGitInAsync(repositoryRoot, "commit", "-m", message);
+        await RunGitInAsync(repositoryRoot, "push");
+    }
+
+    private async Task<string> GetHeadAsync(string repositoryRoot)
+        => (await RunGitInAsync(repositoryRoot, "rev-parse", "HEAD")).Stdout.Trim();
+
+    private async Task<IReadOnlyList<string>> GetCommitFileNamesAsync(
+        string repositoryRoot,
+        string revision)
+    {
+        GitCommandResult result = await RunGitInAsync(
+            repositoryRoot,
+            "show",
+            "--no-show-signature",
+            "--format=",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            revision);
+        return GitCliRunner.SplitNullSeparated(result.Stdout);
+    }
+
+    private Task<GitCommandResult> RunGitInAsync(string repositoryRoot, params string[] arguments)
+    {
+        var repository = new RepositoryInfo(repositoryRoot, repositoryRoot);
+        return CreateRunner().RunAsync(
+            repository,
+            arguments,
+            GitCommandOptions.Local,
+            CancellationToken.None);
+    }
+}

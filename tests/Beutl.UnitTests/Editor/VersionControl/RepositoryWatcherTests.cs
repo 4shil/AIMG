@@ -445,3 +445,450 @@ public class RepositoryWatcherTests
 
         deleteInfoDuringReattach = true;
         Assert.DoesNotThrow(() => metadataWatcher.RaiseChanged("info"));
+        timeProvider.Advance(RepositoryWatcher.DebounceInterval);
+
+        await changed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    [Test]
+    public async Task Git_metadata_path_cycle_is_contained_and_the_subdirectory_watcher_recovers()
+    {
+        string projectRoot = Path.Combine(_tempDirectory, "project");
+        string metadataRoot = Path.Combine(_tempDirectory, ".git");
+        string refsDirectory = Path.Combine(metadataRoot, "refs");
+        Directory.CreateDirectory(projectRoot);
+        Directory.CreateDirectory(refsDirectory);
+        Directory.CreateDirectory(Path.Combine(metadataRoot, "info"));
+        var timeProvider = new FakeTimeProvider();
+        var createdWatchers = new List<TrackingFileSystemWatcher>();
+        using var watcher = new RepositoryWatcher(
+            new RepositoryInfo(_tempDirectory, projectRoot),
+            timeProvider,
+            startWatching: true,
+            watcherFactory: path =>
+            {
+                var created = new TrackingFileSystemWatcher(path);
+                createdWatchers.Add(created);
+                return created;
+            },
+            watcherEnabler: static _ => { });
+        TrackingFileSystemWatcher metadataWatcher = createdWatchers.Single(created =>
+            !created.IncludeSubdirectories
+            && PathsEqual(created.Path, metadataRoot));
+        TrackingFileSystemWatcher originalRefsWatcher = createdWatchers.Single(created =>
+            created.IncludeSubdirectories
+            && PathsEqual(created.Path, refsDirectory));
+        TaskCompletionSource[] changes =
+        [
+            new(TaskCreationOptions.RunContinuationsAsynchronously),
+            new(TaskCreationOptions.RunContinuationsAsynchronously),
+            new(TaskCreationOptions.RunContinuationsAsynchronously),
+        ];
+        int raised = 0;
+        watcher.Changed += (_, _) =>
+        {
+            int index = Interlocked.Increment(ref raised) - 1;
+            if ((uint)index < (uint)changes.Length)
+            {
+                changes[index].TrySetResult();
+            }
+        };
+
+        Directory.Delete(refsDirectory, recursive: true);
+        try
+        {
+            try
+            {
+                Directory.CreateSymbolicLink(refsDirectory, refsDirectory);
+            }
+            catch (Exception ex)
+                when (ex is UnauthorizedAccessException
+                      or IOException
+                      or PlatformNotSupportedException)
+            {
+                Assert.Ignore($"Symbolic links are not creatable in this environment: {ex.Message}");
+            }
+
+            Assert.DoesNotThrow(() => metadataWatcher.RaiseChanged("refs"));
+            timeProvider.Advance(RepositoryWatcher.DebounceInterval);
+            await changes[0].Task.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        finally
+        {
+            var refsInfo = new DirectoryInfo(refsDirectory);
+            refsInfo.Refresh();
+            if (refsInfo.LinkTarget is not null)
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    Directory.Delete(refsDirectory);
+                }
+                else
+                {
+                    File.Delete(refsDirectory);
+                }
+            }
+        }
+
+        Directory.CreateDirectory(refsDirectory);
+        metadataWatcher.RaiseCreated("refs");
+        timeProvider.Advance(RepositoryWatcher.DebounceInterval);
+        await changes[1].Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        TrackingFileSystemWatcher replacementRefsWatcher = createdWatchers
+            .Where(created => !ReferenceEquals(created, originalRefsWatcher))
+            .Single(created =>
+                created.IncludeSubdirectories
+                && PathsEqual(created.Path, refsDirectory));
+        replacementRefsWatcher.RaiseChanged("heads/main");
+        timeProvider.Advance(RepositoryWatcher.DebounceInterval);
+        await changes[2].Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(originalRefsWatcher.IsDisposed, Is.True);
+            Assert.That(replacementRefsWatcher.IsDisposed, Is.False);
+            Assert.That(Volatile.Read(ref raised), Is.EqualTo(3));
+        });
+    }
+
+    [Test]
+    public void Git_metadata_directories_resolve_linked_worktree_admin_and_common_directories()
+    {
+        string commonDirectory = Path.Combine(_tempDirectory, "main", ".git");
+        string gitDirectory = Path.Combine(commonDirectory, "worktrees", "linked");
+        string linkedRoot = Path.Combine(_tempDirectory, "linked");
+        Directory.CreateDirectory(gitDirectory);
+        Directory.CreateDirectory(linkedRoot);
+        File.WriteAllText(
+            Path.Combine(linkedRoot, ".git"),
+            $"gitdir: {gitDirectory}{Environment.NewLine}");
+        File.WriteAllText(
+            Path.Combine(gitDirectory, "commondir"),
+            $"../..{Environment.NewLine}");
+
+        (string GitDirectory, string CommonDirectory)? result
+            = RepositoryWatcher.ResolveGitMetadataDirectories(linkedRoot);
+
+        Assert.That(result, Is.Not.Null);
+        Assert.Multiple(() =>
+        {
+            Assert.That(result!.Value.GitDirectory, Is.EqualTo(Path.GetFullPath(gitDirectory)));
+            Assert.That(result.Value.CommonDirectory, Is.EqualTo(Path.GetFullPath(commonDirectory)));
+        });
+    }
+
+    [TestCase("", ".gitignore", true)]
+    [TestCase("nested", ".gitattributes", false)]
+    public async Task Ancestor_rule_file_changes_schedule_a_change(
+        string ancestorRelativePath,
+        string ruleFileName,
+        bool createBeforeWatching)
+    {
+        string projectRoot = Path.Combine(_tempDirectory, "nested", "project");
+        Directory.CreateDirectory(projectRoot);
+        string ancestorDirectory = Path.Combine(_tempDirectory, ancestorRelativePath);
+        string rulePath = Path.Combine(ancestorDirectory, ruleFileName);
+        if (createBeforeWatching)
+        {
+            await File.WriteAllTextAsync(rulePath, "baseline\n");
+        }
+
+        using var watcher = new RepositoryWatcher(
+            new RepositoryInfo(_tempDirectory, projectRoot));
+        var completion = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.Changed += (_, _) => completion.TrySetResult();
+
+        await File.WriteAllTextAsync(rulePath, "updated\n");
+
+        await completion.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    }
+
+    [TestCase(".gitignore", ".gitignore.backup")]
+    [TestCase(".gitattributes.pending", ".gitattributes")]
+    public async Task Ancestor_rule_file_renames_schedule_a_change(
+        string oldFileName,
+        string newFileName)
+    {
+        string projectRoot = Path.Combine(_tempDirectory, "nested", "project");
+        Directory.CreateDirectory(projectRoot);
+        string oldPath = Path.Combine(_tempDirectory, oldFileName);
+        string newPath = Path.Combine(_tempDirectory, newFileName);
+        await File.WriteAllTextAsync(oldPath, "rule\n");
+        using var watcher = new RepositoryWatcher(
+            new RepositoryInfo(_tempDirectory, projectRoot));
+        var completion = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.Changed += (_, _) => completion.TrySetResult();
+
+        File.Move(oldPath, newPath);
+
+        await completion.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    }
+
+    [Test]
+    public void Start_failure_disposes_timer_and_every_created_watcher()
+    {
+        string projectRoot = Path.Combine(_tempDirectory, "nested", "project");
+        Directory.CreateDirectory(projectRoot);
+        var timeProvider = new TrackingTimeProvider();
+        var createdWatchers = new List<TrackingFileSystemWatcher>();
+        int enableCount = 0;
+
+        Assert.Throws<InvalidOperationException>(() =>
+        {
+            _ = new RepositoryWatcher(
+                new RepositoryInfo(_tempDirectory, projectRoot),
+                timeProvider,
+                startWatching: true,
+                watcherFactory: path =>
+                {
+                    var watcher = new TrackingFileSystemWatcher(path);
+                    createdWatchers.Add(watcher);
+                    return watcher;
+                },
+                watcherEnabler: watcher =>
+                {
+                    if (Interlocked.Increment(ref enableCount) == 3)
+                    {
+                        throw new InvalidOperationException("Injected watcher startup failure.");
+                    }
+
+                    watcher.EnableRaisingEvents = true;
+                });
+        });
+
+        bool timerWasDisposed = timeProvider.Timer?.IsDisposed == true;
+        bool[] watcherDisposal = createdWatchers.Select(watcher => watcher.IsDisposed).ToArray();
+        timeProvider.Timer?.Dispose();
+        foreach (TrackingFileSystemWatcher watcher in createdWatchers)
+        {
+            watcher.Dispose();
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(createdWatchers, Has.Count.EqualTo(3));
+            Assert.That(timerWasDisposed, Is.True);
+            Assert.That(watcherDisposal, Is.All.True);
+        });
+    }
+
+    [Test]
+    public async Task Debounce_coalesces_a_burst_at_exactly_500_milliseconds()
+    {
+        var timeProvider = new FakeTimeProvider();
+        using var watcher = new RepositoryWatcher(
+            new RepositoryInfo(_tempDirectory, _tempDirectory),
+            timeProvider,
+            startWatching: false);
+        int raised = 0;
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.Changed += (_, _) =>
+        {
+            Interlocked.Increment(ref raised);
+            completion.TrySetResult();
+        };
+
+        watcher.NotifyPathChanged(Path.Combine(_tempDirectory, "first.belm"));
+        timeProvider.Advance(TimeSpan.FromMilliseconds(300));
+        watcher.NotifyPathChanged(Path.Combine(_tempDirectory, "second.belm"));
+        timeProvider.Advance(TimeSpan.FromMilliseconds(499));
+        Assert.That(Volatile.Read(ref raised), Is.Zero);
+
+        timeProvider.Advance(TimeSpan.FromMilliseconds(1));
+        await completion.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.That(Volatile.Read(ref raised), Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task Sustained_changes_raise_at_the_maximum_debounce_delay()
+    {
+        var timeProvider = new FakeTimeProvider();
+        using var watcher = new RepositoryWatcher(
+            new RepositoryInfo(_tempDirectory, _tempDirectory),
+            timeProvider,
+            startWatching: false);
+        int raised = 0;
+        var completion = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.Changed += (_, _) =>
+        {
+            Interlocked.Increment(ref raised);
+            completion.TrySetResult();
+        };
+
+        watcher.NotifyPathChanged(Path.Combine(_tempDirectory, "first.belm"));
+        for (int i = 0; i < 4; i++)
+        {
+            timeProvider.Advance(TimeSpan.FromMilliseconds(400));
+            watcher.NotifyPathChanged(Path.Combine(_tempDirectory, $"change-{i}.belm"));
+        }
+
+        timeProvider.Advance(TimeSpan.FromMilliseconds(399));
+        Assert.That(Volatile.Read(ref raised), Is.Zero);
+
+        timeProvider.Advance(TimeSpan.FromMilliseconds(1));
+        await completion.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.That(Volatile.Read(ref raised), Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task Metadata_watcher_enable_does_not_hold_the_callback_lock()
+    {
+        string projectRoot = Path.Combine(_tempDirectory, "project");
+        string metadataRoot = Path.Combine(_tempDirectory, ".git");
+        string infoDirectory = Path.Combine(metadataRoot, "info");
+        Directory.CreateDirectory(projectRoot);
+        Directory.CreateDirectory(Path.Combine(metadataRoot, "refs"));
+        Directory.CreateDirectory(infoDirectory);
+        var createdWatchers = new List<TrackingFileSystemWatcher>();
+        var enableEntered = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseEnable = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        bool blockReplacement = false;
+        var watcher = new RepositoryWatcher(
+            new RepositoryInfo(_tempDirectory, projectRoot),
+            TimeProvider.System,
+            startWatching: true,
+            watcherFactory: path =>
+            {
+                var created = new TrackingFileSystemWatcher(path);
+                createdWatchers.Add(created);
+                return created;
+            },
+            watcherEnabler: _ =>
+            {
+                if (blockReplacement)
+                {
+                    enableEntered.TrySetResult();
+                    releaseEnable.Task.GetAwaiter().GetResult();
+                }
+            });
+        TrackingFileSystemWatcher metadataWatcher = createdWatchers.Single(created =>
+            !created.IncludeSubdirectories
+            && PathsEqual(created.Path, metadataRoot));
+
+        blockReplacement = true;
+        Task refresh = Task.Run(() => metadataWatcher.RaiseChanged("info"));
+        await enableEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Task disposal = Task.Run(watcher.Dispose);
+        await disposal.WaitAsync(TimeSpan.FromSeconds(2));
+        releaseEnable.TrySetResult();
+        await refresh.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.That(createdWatchers.Last().IsDisposed, Is.True);
+    }
+
+    [Test]
+    public async Task Changed_is_raised_on_a_background_thread()
+    {
+        var timeProvider = new FakeTimeProvider();
+        using var watcher = new RepositoryWatcher(
+            new RepositoryInfo(_tempDirectory, _tempDirectory),
+            timeProvider,
+            startWatching: false);
+        int callerThread = Environment.CurrentManagedThreadId;
+        var completion = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.Changed += (_, _) => completion.TrySetResult(Environment.CurrentManagedThreadId);
+
+        watcher.NotifyPathChanged(Path.Combine(_tempDirectory, "project.bep"));
+        timeProvider.Advance(RepositoryWatcher.DebounceInterval);
+        int eventThread = await completion.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.That(eventThread, Is.Not.EqualTo(callerThread));
+    }
+
+    [Test]
+    public async Task Rename_from_tracked_path_to_excluded_path_still_schedules_a_change()
+    {
+        var timeProvider = new FakeTimeProvider();
+        using var watcher = new RepositoryWatcher(
+            new RepositoryInfo(_tempDirectory, _tempDirectory),
+            timeProvider,
+            startWatching: false);
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.Changed += (_, _) => completion.TrySetResult();
+
+        watcher.NotifyPathRenamed(
+            Path.Combine(_tempDirectory, "scene.belm"),
+            Path.Combine(_tempDirectory, "scene.belm.tmp"));
+        timeProvider.Advance(RepositoryWatcher.DebounceInterval);
+
+        await completion.Task.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    private sealed class TrackingFileSystemWatcher(string path) : FileSystemWatcher(path)
+    {
+        public bool IsDisposed { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            IsDisposed = true;
+            base.Dispose(disposing);
+        }
+
+        public void RaiseChanged(string name)
+        {
+            OnChanged(new FileSystemEventArgs(WatcherChangeTypes.Changed, Path, name));
+        }
+
+        public void RaiseCreated(string name)
+        {
+            OnCreated(new FileSystemEventArgs(WatcherChangeTypes.Created, Path, name));
+        }
+
+        public void RaiseDeleted(string name)
+        {
+            OnDeleted(new FileSystemEventArgs(WatcherChangeTypes.Deleted, Path, name));
+        }
+    }
+
+    private static bool PathsEqual(string left, string right)
+    {
+        return string.Equals(
+            Path.GetFullPath(left),
+            Path.GetFullPath(right),
+            OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal);
+    }
+
+    private sealed class TrackingTimeProvider : TimeProvider
+    {
+        public TrackingTimer? Timer { get; private set; }
+
+        public override ITimer CreateTimer(
+            TimerCallback callback,
+            object? state,
+            TimeSpan dueTime,
+            TimeSpan period)
+        {
+            Timer = new TrackingTimer();
+            return Timer;
+        }
+    }
+
+    private sealed class TrackingTimer : ITimer
+    {
+        public bool IsDisposed { get; private set; }
+
+        public bool Change(TimeSpan dueTime, TimeSpan period) => !IsDisposed;
+
+        public void Dispose()
+        {
+            IsDisposed = true;
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Dispose();
+            return ValueTask.CompletedTask;
+        }
+    }
+}

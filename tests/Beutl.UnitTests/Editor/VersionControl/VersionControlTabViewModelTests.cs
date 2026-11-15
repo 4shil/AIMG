@@ -1837,3 +1837,1842 @@ public class VersionControlTabViewModelTests
             Assert.That(item.RestoreCommand.CanExecute(), Is.True);
             Assert.That(item.RestoreToNewBranchCommand.CanExecute(), Is.True);
         });
+
+        // A failed restore releases the restore request, so the next one reaches the coordinator.
+        await item.RestoreCommand.ExecuteAsync();
+        coordinator.Verify(
+            x => x.RestoreAsync(
+                commit.Sha,
+                It.IsAny<CancellationToken>()),
+            Times.Exactly(2));
+    }
+
+    [Test]
+    public async Task Manual_commit_reports_no_changes_and_preserves_the_message()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.CommitManualAsync(
+                "rough cut",
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new CommitResult.NoChanges());
+        using var viewModel = CreateViewModel(service.Object, coordinator.Object);
+        await viewModel.Initialization;
+        viewModel.CommitMessage.Value = " rough cut ";
+
+        await viewModel.CommitManualAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.StatusMessage.Value,
+                Is.EqualTo(Strings.VersionControl_NothingToCommit));
+            Assert.That(viewModel.CommitMessage.Value, Is.EqualTo(" rough cut "));
+        });
+        coordinator.Verify(
+            x => x.CommitManualAsync("rough cut", It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Test]
+    public async Task Manual_commit_preserves_a_new_draft_entered_while_submission_is_running()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        var submissionStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var submissionCompletion = new TaskCompletionSource<CommitResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        coordinator.Setup(x => x.CommitManualAsync(
+                "submitted message",
+                It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                submissionStarted.TrySetResult();
+                return submissionCompletion.Task;
+            });
+        using var viewModel = CreateViewModel(service.Object, coordinator.Object);
+        await viewModel.Initialization;
+        viewModel.CommitMessage.Value = " submitted message ";
+
+        Task submission = viewModel.CommitManualAsync();
+        await submissionStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        viewModel.CommitMessage.Value = "next draft";
+        submissionCompletion.SetResult(
+            new CommitResult.Committed(CreateCommit(1, SnapshotKind.Manual).Sha));
+        await submission;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.CommitMessage.Value, Is.EqualTo("next draft"));
+            Assert.That(
+                viewModel.StatusMessage.Value,
+                Is.EqualTo(Strings.VersionControl_CommitCreated));
+        });
+        coordinator.Verify(
+            x => x.CommitManualAsync(
+                "submitted message",
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Test]
+    public async Task Manual_commit_handles_general_failures_without_faulting_the_command()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.CommitManualAsync(
+                "rough cut",
+                It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("hook rejected the commit"));
+        using var viewModel = CreateViewModel(service.Object, coordinator.Object);
+        await viewModel.Initialization;
+        viewModel.CommitMessage.Value = "rough cut";
+
+        await Assert.DoesNotThrowAsync(async () => await viewModel.CommitManualAsync());
+        Assert.That(viewModel.CommitMessage.Value, Is.EqualTo("rough cut"));
+    }
+
+    [Test]
+    public async Task Manual_commit_clears_the_message_and_manual_history_has_a_distinct_badge_state()
+    {
+        CommitInfo manual = CreateCommit(1, SnapshotKind.Manual);
+        CommitInfo automatic = CreateCommit(2, SnapshotKind.Save);
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(x => x.GetHistoryAsync(
+                It.IsAny<int>(),
+                It.IsAny<int>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync([manual, automatic]);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.CommitManualAsync(
+                "milestone",
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new CommitResult.Committed(manual.Sha));
+        using var viewModel = CreateViewModel(service.Object, coordinator.Object);
+        await viewModel.Initialization;
+        viewModel.CommitMessage.Value = "milestone";
+
+        await viewModel.CommitManualAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.CommitMessage.Value, Is.Empty);
+            Assert.That(viewModel.StatusMessage.Value,
+                Is.EqualTo(Strings.VersionControl_CommitCreated));
+            Assert.That(viewModel.Commits[0].KindText,
+                Is.EqualTo(Strings.VersionControl_SnapshotManual));
+            Assert.That(viewModel.Commits[1].KindText,
+                Is.EqualTo(Strings.VersionControl_SnapshotSave));
+        });
+    }
+
+    [Test]
+    public async Task Only_safety_and_restore_snapshots_expose_a_badge_class_state()
+    {
+        SnapshotKind[] kinds =
+        [
+            SnapshotKind.Manual,
+            SnapshotKind.Save,
+            SnapshotKind.Close,
+            SnapshotKind.Safety,
+            SnapshotKind.Restore,
+            SnapshotKind.Recovery,
+            SnapshotKind.Init,
+        ];
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(x => x.GetHistoryAsync(
+                It.IsAny<int>(),
+                It.IsAny<int>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(kinds.Select((kind, index) => CreateCommit(index, kind)).ToArray());
+        using VersionControlTabViewModel viewModel = CreateViewModel(service.Object);
+
+        await viewModel.Initialization;
+
+        Assert.Multiple(() =>
+        {
+            foreach (VersionControlCommitViewModel commit in viewModel.Commits)
+            {
+                SnapshotKind kind = commit.Commit.Kind;
+                Assert.That(commit.IsSafety, Is.EqualTo(kind == SnapshotKind.Safety), kind.ToString());
+                Assert.That(
+                    commit.IsRestore,
+                    Is.EqualTo(kind is SnapshotKind.Restore or SnapshotKind.Recovery),
+                    kind.ToString());
+            }
+
+            Assert.That(
+                viewModel.Commits.Single(commit => commit.Commit.Kind == SnapshotKind.Recovery)
+                    .KindText,
+                Is.EqualTo(Strings.VersionControl_SnapshotRecovery));
+        });
+    }
+
+    [TestCase("en-US", 0, "Just now")]
+    [TestCase("en-US", 59, "Just now")]
+    [TestCase("en-US", 60, "1 minute ago")]
+    [TestCase("en-US", 120, "2 minutes ago")]
+    [TestCase("en-US", 3600, "1 hour ago")]
+    [TestCase("en-US", 7200, "2 hours ago")]
+    [TestCase("en-US", 86400, "1 day ago")]
+    [TestCase("en-US", 172800, "2 days ago")]
+    [TestCase("ja-JP", 0, "たった今")]
+    [TestCase("ja-JP", 59, "たった今")]
+    [TestCase("ja-JP", 60, "1分前")]
+    [TestCase("ja-JP", 120, "2分前")]
+    [TestCase("ja-JP", 3600, "1時間前")]
+    [TestCase("ja-JP", 7200, "2時間前")]
+    [TestCase("ja-JP", 86400, "1日前")]
+    [TestCase("ja-JP", 172800, "2日前")]
+    public void Relative_time_formatter_uses_localized_thresholds(
+        string cultureName,
+        int elapsedSeconds,
+        string expected)
+    {
+        var now = new DateTimeOffset(2026, 7, 28, 12, 0, 0, TimeSpan.Zero);
+        var timeProvider = new FakeTimeProvider(now);
+        var formatter = new VersionControlRelativeTimeFormatter(timeProvider);
+        CultureInfo previousCulture = CultureInfo.CurrentUICulture;
+        CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo(cultureName);
+        try
+        {
+            string result = formatter.Format(now - TimeSpan.FromSeconds(elapsedSeconds));
+
+            Assert.That(result, Is.EqualTo(expected));
+        }
+        finally
+        {
+            CultureInfo.CurrentUICulture = previousCulture;
+        }
+    }
+
+    [Test]
+    public async Task Remote_push_reports_progress_and_maps_expected_failure_to_notification()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new RemoteInfo("origin", "https://example.invalid/repo.git")]);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.PushAsync(
+                It.IsAny<IProgress<string>>(),
+                It.IsAny<CancellationToken>()))
+            .Returns<IProgress<string>, CancellationToken>((progress, _) =>
+            {
+                progress.Report("Writing objects: 50%");
+                return Task.FromResult<RemoteOpResult>(new RemoteOpResult.Offline(string.Empty));
+            });
+        RemoteOpResult? shownResult = null;
+        using var viewModel = CreateViewModel(service.Object, coordinator.Object);
+        viewModel.ShowRemoteResultAsync = result =>
+        {
+            shownResult = result;
+            return Task.CompletedTask;
+        };
+        await viewModel.Initialization;
+
+        await viewModel.PushAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(shownResult, Is.TypeOf<RemoteOpResult.Offline>());
+            Assert.That(viewModel.RemoteProgress.Value, Is.EqualTo(new VersionControlRemoteProgress("Writing objects", 50)));
+            Assert.That(viewModel.IsRemoteOperationRunning.Value, Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Remote_result_notification_is_suppressed_after_service_rebind()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        Mock<IProjectVersionControlService> replacement = CreateServiceMock();
+        var queuedUiActions = new List<Action>();
+        var pushResult = new TaskCompletionSource<RemoteOpResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.PushAsync(
+                It.IsAny<IProgress<string>>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(pushResult.Task);
+        int notificationCalls = 0;
+        using var source = new ReactivePropertySlim<IProjectVersionControlService?>(service.Object);
+        using var viewModel = new VersionControlTabViewModel(
+            Mock.Of<ToolTabExtension>(),
+            Mock.Of<IEditorContext>(context => context.GetService(typeof(Beutl.Services.INotificationService)) == new Beutl.Services.NotificationService()),
+            source,
+            coordinator.Object,
+            queuedUiActions.Add)
+        {
+            ShowRemoteResultAsync = _ =>
+            {
+                Interlocked.Increment(ref notificationCalls);
+                return Task.CompletedTask;
+            },
+        };
+        await viewModel.Initialization;
+
+        Task push = viewModel.PushAsync();
+        source.Value = replacement.Object;
+        Assert.That(queuedUiActions, Has.Count.EqualTo(1));
+        queuedUiActions[0]();
+        await viewModel.Initialization;
+        pushResult.SetResult(new RemoteOpResult.Offline(string.Empty));
+        await push;
+
+        Assert.That(notificationCalls, Is.Zero);
+    }
+
+    [Test]
+    public async Task Remote_result_notification_is_suppressed_after_dispose()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var pushResult = new TaskCompletionSource<RemoteOpResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.PushAsync(
+                It.IsAny<IProgress<string>>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(pushResult.Task);
+        int notificationCalls = 0;
+        using var viewModel = CreateViewModel(service.Object, coordinator.Object);
+        viewModel.ShowRemoteResultAsync = _ =>
+        {
+            Interlocked.Increment(ref notificationCalls);
+            return Task.CompletedTask;
+        };
+        await viewModel.Initialization;
+
+        Task push = viewModel.PushAsync();
+        viewModel.Dispose();
+        pushResult.SetResult(new RemoteOpResult.Offline(string.Empty));
+        await push.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.That(notificationCalls, Is.Zero);
+    }
+
+    [Test]
+    public async Task Current_remote_result_notification_is_invoked_once()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.PushAsync(
+                It.IsAny<IProgress<string>>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RemoteOpResult.Offline(string.Empty));
+        int notificationCalls = 0;
+        using var viewModel = CreateViewModel(service.Object, coordinator.Object);
+        viewModel.ShowRemoteResultAsync = _ =>
+        {
+            Interlocked.Increment(ref notificationCalls);
+            return Task.CompletedTask;
+        };
+        await viewModel.Initialization;
+
+        await viewModel.PushAsync();
+
+        Assert.That(notificationCalls, Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task Remote_push_ignores_progress_queued_by_a_completed_operation()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var queuedUiActions = new List<Action>();
+        IProgress<string>? firstProgress = null;
+        var secondStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecond = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.PushAsync(
+                It.IsAny<IProgress<string>>(),
+                It.IsAny<CancellationToken>()))
+            .Returns<IProgress<string>, CancellationToken>(async (progress, _) =>
+            {
+                if (firstProgress is null)
+                {
+                    firstProgress = progress;
+                    progress.Report("old");
+                }
+                else
+                {
+                    progress.Report("new");
+                    secondStarted.TrySetResult();
+                    await releaseSecond.Task;
+                }
+
+                return new RemoteOpResult.Offline(string.Empty);
+            });
+        using var viewModel = new VersionControlTabViewModel(
+            Mock.Of<ToolTabExtension>(),
+            Mock.Of<IEditorContext>(context => context.GetService(typeof(Beutl.Services.INotificationService)) == new Beutl.Services.NotificationService()),
+            CreateServiceSource(service.Object),
+            coordinator.Object,
+            queuedUiActions.Add);
+        await viewModel.Initialization;
+
+        await viewModel.PushAsync();
+        Task secondPush = viewModel.PushAsync();
+        await secondStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.That(queuedUiActions, Has.Count.EqualTo(2));
+        queuedUiActions[1]();
+        releaseSecond.TrySetResult();
+        await secondPush;
+        queuedUiActions[0]();
+
+        Assert.That(viewModel.RemoteProgress.Value.Text, Is.EqualTo("new"));
+    }
+
+    [Test]
+    public async Task Pull_command_contains_conflict_fault_and_reenables()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new RemoteInfo("origin", "https://example.invalid/repo.git")]);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.PullAsync(It.IsAny<IProgress<string>>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new VersionControlConflictedException(Strings.VersionControl_ConflictGuidance));
+        using var viewModel = CreateViewModel(service.Object, coordinator.Object);
+        await viewModel.Initialization;
+
+        viewModel.PullCommand.Execute(null);
+        await viewModel.RemoteOperationCompletion.WaitAsync(TimeSpan.FromSeconds(2));
+        await WaitForCommandReadyAsync(viewModel.PullCommand);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.StatusMessage.Value, Is.EqualTo(Strings.VersionControl_ConflictGuidance));
+            Assert.That(viewModel.IsRemoteOperationRunning.Value, Is.False);
+            Assert.That(viewModel.PullCommand.CanExecute(), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Pull_command_contains_unexpected_fault_and_reenables()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new RemoteInfo("origin", "https://example.invalid/repo.git")]);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.PullAsync(It.IsAny<IProgress<string>>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("backend fault"));
+        using var viewModel = CreateViewModel(service.Object, coordinator.Object);
+        await viewModel.Initialization;
+
+        viewModel.PullCommand.Execute(null);
+        await viewModel.RemoteOperationCompletion.WaitAsync(TimeSpan.FromSeconds(2));
+        await WaitForCommandReadyAsync(viewModel.PullCommand);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.IsRemoteOperationRunning.Value, Is.False);
+            Assert.That(viewModel.PullCommand.CanExecute(), Is.True);
+        });
+    }
+
+    [Test]
+    [NonParallelizable]
+    public async Task Remote_operation_fault_tells_the_user_what_Git_reported()
+    {
+        using var notifications = new NotificationCapture();
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new RemoteInfo("origin", "https://example.invalid/repo.git")]);
+        var failure = new GitOperationException(
+            128,
+            "fatal: unable to access 'https://example.invalid/repo.git/': simulated TLS failure");
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.PushAsync(
+                It.IsAny<IProgress<string>>(),
+                It.IsAny<CancellationToken>()))
+            .ThrowsAsync(failure);
+        using var viewModel = CreateViewModel(service.Object, coordinator.Object, notifications: notifications);
+        await viewModel.Initialization;
+
+        await viewModel.PushAsync();
+
+        Beutl.Services.Notification notification = notifications.All.Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(notification.Title, Is.EqualTo(Strings.VersionControl_ErrorTitle));
+            Assert.That(
+                notification.Message,
+                Is.EqualTo(string.Format(
+                    Strings.VersionControl_RemoteOperationFailedFormat,
+                    failure.Message)));
+            Assert.That(notification.Message, Does.Contain("simulated TLS failure"));
+            Assert.That(viewModel.IsRemoteOperationRunning.Value, Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Push_command_contains_post_success_refresh_fault_and_reenables()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.SetupSequence(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new RemoteInfo("origin", "https://example.invalid/repo.git")])
+            .ThrowsAsync(new InvalidOperationException("refresh fault"));
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.PushAsync(
+                It.IsAny<IProgress<string>>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RemoteOpResult.Success());
+        using var viewModel = CreateViewModel(service.Object, coordinator.Object);
+        await viewModel.Initialization;
+
+        viewModel.PushCommand.Execute(null);
+        await viewModel.RemoteOperationCompletion.WaitAsync(TimeSpan.FromSeconds(2));
+        await WaitForCommandReadyAsync(viewModel.PushCommand);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.IsRemoteOperationRunning.Value, Is.False);
+            Assert.That(viewModel.PushCommand.CanExecute(), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Push_cancel_during_success_refresh_does_not_publish_success()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var refreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRefresh = new TaskCompletionSource<IReadOnlyList<RemoteInfo>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        service.SetupSequence(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new RemoteInfo("origin", "https://example.invalid/repo.git")])
+            .Returns(() =>
+            {
+                refreshStarted.TrySetResult();
+                return releaseRefresh.Task;
+            });
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.PushAsync(It.IsAny<IProgress<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RemoteOpResult.Success());
+        using var viewModel = CreateViewModel(service.Object, coordinator.Object);
+        await viewModel.Initialization;
+
+        viewModel.PushCommand.Execute(null);
+        await refreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        viewModel.CancelRemoteOperationCommand.Execute();
+        releaseRefresh.TrySetResult([]);
+        await viewModel.RemoteOperationCompletion.WaitAsync(TimeSpan.FromSeconds(2));
+        await WaitForCommandReadyAsync(viewModel.PushCommand);
+
+        Assert.That(viewModel.StatusMessage.Value,
+            Is.EqualTo(Strings.VersionControl_RemoteOperationCanceled));
+    }
+
+    [Test]
+    public async Task Push_cancel_then_service_rebind_does_not_publish_stale_canceled_status()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        Mock<IProjectVersionControlService> replacement = CreateServiceMock();
+        var refreshStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRefresh = new TaskCompletionSource<IReadOnlyList<RemoteInfo>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        service.SetupSequence(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new RemoteInfo("origin", "https://example.invalid/repo.git")])
+            .Returns(() =>
+            {
+                refreshStarted.TrySetResult();
+                return releaseRefresh.Task;
+            });
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.PushAsync(It.IsAny<IProgress<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RemoteOpResult.Success());
+        using var source = new ReactivePropertySlim<IProjectVersionControlService?>(service.Object);
+        using var viewModel = new VersionControlTabViewModel(
+            Mock.Of<ToolTabExtension>(),
+            Mock.Of<IEditorContext>(context => context.GetService(typeof(Beutl.Services.INotificationService)) == new Beutl.Services.NotificationService()),
+            source,
+            coordinator.Object,
+            action => action());
+        await viewModel.Initialization;
+
+        viewModel.PushCommand.Execute(null);
+        await refreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        viewModel.CancelRemoteOperationCommand.Execute();
+        source.Value = replacement.Object;
+        await viewModel.Initialization;
+        releaseRefresh.TrySetResult([]);
+        await viewModel.RemoteOperationCompletion.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.That(
+            viewModel.StatusMessage.Value,
+            Is.Not.EqualTo(Strings.VersionControl_RemoteOperationCanceled));
+    }
+
+    [Test]
+    public async Task Push_command_ignores_success_from_a_rebound_service()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        Mock<IProjectVersionControlService> replacement = CreateServiceMock();
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new RemoteInfo("origin", "https://example.invalid/repo.git")]);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.PushAsync(It.IsAny<IProgress<string>>(), It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                started.TrySetResult();
+                await release.Task;
+                return new RemoteOpResult.Success();
+            });
+        using var source = new ReactivePropertySlim<IProjectVersionControlService?>(service.Object);
+        using var viewModel = new VersionControlTabViewModel(
+            Mock.Of<ToolTabExtension>(), Mock.Of<IEditorContext>(context => context.GetService(typeof(Beutl.Services.INotificationService)) == new Beutl.Services.NotificationService()), source,
+            coordinator.Object, action => action());
+        await viewModel.Initialization;
+
+        viewModel.PushCommand.Execute(null);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        source.Value = replacement.Object;
+        await viewModel.Initialization;
+        release.TrySetResult();
+        await viewModel.RemoteOperationCompletion.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.That(viewModel.StatusMessage.Value, Is.Not.EqualTo(Strings.VersionControl_RemoteOperationSucceeded));
+    }
+
+    [Test]
+    public async Task Publish_branch_command_contains_push_fault_and_reenables()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        coordinator.Setup(x => x.PushAsync(
+                It.IsAny<IProgress<string>>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("push fault"));
+        using var viewModel = CreateViewModel(service.Object, coordinator.Object);
+        viewModel.RequestRemoteConnectionAsync = ConnectTo("https://example.invalid/repo.git");
+        await viewModel.Initialization;
+
+        viewModel.PublishBranchCommand.Execute(null);
+        await viewModel.RemoteOperationCompletion.WaitAsync(TimeSpan.FromSeconds(2));
+        await WaitForCommandReadyAsync(viewModel.PushCommand);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.IsRemoteOperationRunning.Value, Is.False);
+            Assert.That(viewModel.PushCommand.CanExecute(), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Set_remote_dialog_shows_the_current_url_and_updates_origin()
+    {
+        const string oldUrl = "https://example.invalid/old.git";
+        const string newUrl = "https://example.invalid/new.git";
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new RemoteInfo("origin", oldUrl)]);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Returns<GitRemoteUrl, string?, CancellationToken>((remote, _, _) =>
+            {
+                service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+                    .ReturnsAsync([new RemoteInfo("origin", remote.Url)]);
+                return Task.CompletedTask;
+            });
+        using VersionControlTabViewModel viewModel = CreateViewModel(
+            service.Object,
+            coordinator.Object);
+        ConnectRemoteContext? shown = null;
+        viewModel.RequestRemoteConnectionAsync = async (context, apply, token) =>
+        {
+            shown = context;
+            await apply(GitRemoteUrl.Parse(newUrl), token);
+            return true;
+        };
+        await viewModel.Initialization;
+
+        await viewModel.SetRemoteAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(shown?.HasOrigin, Is.True);
+            Assert.That(shown?.CurrentUrl, Is.EqualTo(oldUrl));
+            Assert.That(viewModel.RemoteUrl.Value, Is.EqualTo(newUrl));
+            Assert.That(viewModel.HasRemote.Value, Is.True);
+        });
+        coordinator.Verify(
+            x => x.SetRemoteAsync(
+                It.Is<GitRemoteUrl>(remote => remote.Url == newUrl),
+                oldUrl,
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Test]
+    public async Task Set_remote_hides_a_connected_http_url_that_carries_a_user_name()
+    {
+        const string remoteUrl = "https://ghp_exampletoken@github.com/owner/repository.git";
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Returns<GitRemoteUrl, string?, CancellationToken>((_, _, _) =>
+            {
+                service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+                    .ReturnsAsync([new RemoteInfo("origin", remoteUrl)]);
+                return Task.CompletedTask;
+            });
+        using VersionControlTabViewModel viewModel = CreateViewModel(
+            service.Object,
+            coordinator.Object);
+        var shown = new List<(bool HasOrigin, string CurrentUrl)>();
+        viewModel.RequestRemoteConnectionAsync = async (context, apply, token) =>
+        {
+            shown.Add((context.HasOrigin, context.CurrentUrl));
+            if (context.HasOrigin)
+                return false;
+
+            await apply(GitRemoteUrl.Parse("https://github.com/owner/repository.git"), token);
+            return true;
+        };
+        await viewModel.Initialization;
+
+        await viewModel.SetRemoteAsync();
+        await viewModel.SetRemoteAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.HasRemote.Value, Is.True);
+            Assert.That(viewModel.RemoteUrl.Value, Is.Empty);
+            // The user name can be an access token, so the next dialog starts empty too.
+            Assert.That(shown, Is.EqualTo(new[] { (false, string.Empty), (true, string.Empty) }));
+        });
+        coordinator.Verify(
+            x => x.SetRemoteAsync(It.IsAny<GitRemoteUrl>(), null, It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Test]
+    public async Task Set_remote_displays_the_url_without_the_supplied_credentials()
+    {
+        const string inputUrl = "https://user:secret@example.invalid/repository.git";
+        const string remoteUrl = "https://example.invalid/repository.git";
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Returns<GitRemoteUrl, string?, CancellationToken>((remote, _, _) =>
+            {
+                service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+                    .ReturnsAsync([new RemoteInfo("origin", remote.Url)]);
+                return Task.CompletedTask;
+            });
+        using VersionControlTabViewModel viewModel = CreateViewModel(service.Object, coordinator.Object);
+        string? shownUrl = null;
+        viewModel.RequestRemoteConnectionAsync = async (context, apply, token) =>
+        {
+            shownUrl = context.CurrentUrl;
+            if (context.HasOrigin)
+                return false;
+
+            await apply(GitRemoteUrl.Parse(inputUrl), token);
+            return true;
+        };
+        await viewModel.Initialization;
+
+        await viewModel.SetRemoteAsync();
+        await viewModel.SetRemoteAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.HasRemote.Value, Is.True);
+            Assert.That(viewModel.RemoteUrl.Value, Is.EqualTo(remoteUrl));
+            Assert.That(shownUrl, Is.EqualTo(remoteUrl));
+        });
+    }
+
+    [Test]
+    public async Task Set_remote_contains_credential_storage_failure_and_reenables_the_command()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new GitCredentialStorageException());
+        using VersionControlTabViewModel viewModel = CreateViewModel(service.Object, coordinator.Object);
+        viewModel.RequestRemoteConnectionAsync = ConnectTo("https://user:secret@example.invalid/repository.git");
+        await viewModel.Initialization;
+
+        await viewModel.SetRemoteAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.HasRemote.Value, Is.False);
+            Assert.That(viewModel.SetRemoteCommand.CanExecute(), Is.True);
+        });
+    }
+
+    [Test]
+    [NonParallelizable]
+    public async Task Set_remote_fault_tells_the_user_what_Git_reported()
+    {
+        using var notifications = new NotificationCapture();
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var failure = new GitOperationException(
+            255,
+            "error: could not lock config file .git/config: Permission denied");
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(failure);
+        using VersionControlTabViewModel viewModel = CreateViewModel(service.Object, coordinator.Object, notifications: notifications);
+        viewModel.RequestRemoteConnectionAsync = ConnectTo("https://example.invalid/repository.git");
+        await viewModel.Initialization;
+
+        await viewModel.SetRemoteAsync();
+
+        Beutl.Services.Notification notification = notifications.All.Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(notification.Title, Is.EqualTo(Strings.VersionControl_ErrorTitle));
+            Assert.That(
+                notification.Message,
+                Is.EqualTo(string.Format(
+                    Strings.VersionControl_RemoteConnectFailedFormat,
+                    failure.Message)));
+            Assert.That(notification.Message, Does.Contain("Permission denied"));
+            Assert.That(viewModel.HasRemote.Value, Is.False);
+            Assert.That(viewModel.SetRemoteCommand.CanExecute(), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Configure_remote_serializes_duplicate_and_remote_operation_requests()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+        var dialogStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDialog = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        int setRemoteCalls = 0;
+        coordinator.Setup(x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Returns<GitRemoteUrl, string?, CancellationToken>((_, _, _) =>
+            {
+                Interlocked.Increment(ref setRemoteCalls);
+                return Task.CompletedTask;
+            });
+        using var viewModel = new VersionControlTabViewModel(
+            Mock.Of<ToolTabExtension>(),
+            Mock.Of<IEditorContext>(context => context.GetService(typeof(Beutl.Services.INotificationService)) == new Beutl.Services.NotificationService()),
+            CreateServiceSource(service.Object),
+            coordinator.Object,
+            action => action());
+        viewModel.RequestRemoteConnectionAsync = async (_, apply, token) =>
+        {
+            dialogStarted.TrySetResult();
+            await releaseDialog.Task;
+            await apply(GitRemoteUrl.Parse("https://example.invalid/new.git"), token);
+            return true;
+        };
+        await viewModel.Initialization;
+
+        Task first = viewModel.SetRemoteAsync();
+        await dialogStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Task duplicate = viewModel.SetRemoteAsync();
+        Task blockedPush = viewModel.PushAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.SetRemoteCommand.CanExecute(), Is.False);
+            Assert.That(viewModel.PushCommand.CanExecute(), Is.False);
+            Assert.That(blockedPush.IsCompleted, Is.True);
+        });
+
+        releaseDialog.TrySetResult();
+        await first.WaitAsync(TimeSpan.FromSeconds(2));
+        await duplicate.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.That(setRemoteCalls, Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task Publish_branch_holds_mutation_lease_through_push()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var refreshStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRefresh = new TaskCompletionSource<IReadOnlyList<RemoteInfo>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        // The first lookup is the initial refresh, the second the origin the dialog starts from.
+        service.SetupSequence(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([])
+            .ReturnsAsync([])
+            .Returns(() =>
+            {
+                refreshStarted.TrySetResult();
+                return releaseRefresh.Task;
+            });
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        coordinator.Setup(x => x.PushAsync(
+                It.IsAny<IProgress<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RemoteOpResult.Success());
+        using var viewModel = CreateViewModel(service.Object, coordinator.Object);
+        viewModel.RequestRemoteConnectionAsync = ConnectTo("https://example.invalid/new.git");
+        await viewModel.Initialization;
+
+        Task publish = viewModel.PublishBranchAsync();
+        await refreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Task duplicateConfigure = viewModel.SetRemoteAsync();
+        Task duplicatePush = viewModel.PushAsync();
+        Assert.Multiple(() =>
+        {
+            Assert.That(duplicateConfigure.IsCompleted, Is.True);
+            Assert.That(duplicatePush.IsCompleted, Is.True);
+        });
+
+        releaseRefresh.TrySetResult([]);
+        await publish.WaitAsync(TimeSpan.FromSeconds(2));
+        await duplicateConfigure;
+        await duplicatePush;
+        coordinator.Verify(
+            x => x.SetRemoteAsync(
+                It.Is<GitRemoteUrl>(remote => remote.Url == "https://example.invalid/new.git"),
+                null,
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+        coordinator.Verify(
+            x => x.PushAsync(
+                It.IsAny<IProgress<string>>(), It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [TestCase("https://user:secret@example.invalid/repository.git")]
+    [TestCase("https://example.invalid/repository.git?access_token=secret")]
+    [TestCase("https://example.invalid/repository.git#access_token=secret")]
+    [TestCase("ssh://git:secret@example.invalid/repository.git")]
+    [TestCase("https://user@example.invalid/repository.git")]
+    [TestCase("http://user@example.invalid/repository.git")]
+    [TestCase("https://ghp_exampletoken@github.com/owner/repository.git")]
+    public async Task Set_remote_dialog_omits_unsafe_existing_url(string remoteUrl)
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new RemoteInfo("origin", remoteUrl)]);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        using VersionControlTabViewModel viewModel = CreateViewModel(
+            service.Object,
+            coordinator.Object);
+        ConnectRemoteContext? shown = null;
+        viewModel.RequestRemoteConnectionAsync = (context, _, _) =>
+        {
+            shown = context;
+            return Task.FromResult(false);
+        };
+        await viewModel.Initialization;
+
+        await viewModel.SetRemoteAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.HasRemote.Value, Is.True);
+            Assert.That(viewModel.RemoteUrl.Value, Is.Empty);
+            Assert.That(shown?.HasOrigin, Is.True);
+            Assert.That(shown?.CurrentUrl, Is.Empty);
+        });
+        coordinator.Verify(
+            x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(),
+                It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [TestCase("ssh://git@example.invalid/repository.git")]
+    [TestCase("git+ssh://git@example.invalid/repository.git")]
+    public async Task Set_remote_dialog_preserves_an_ssh_user_name(string remoteUrl)
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new RemoteInfo("origin", remoteUrl)]);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        using VersionControlTabViewModel viewModel = CreateViewModel(
+            service.Object,
+            coordinator.Object);
+        string? shownUrl = null;
+        viewModel.RequestRemoteConnectionAsync = (context, _, _) =>
+        {
+            shownUrl = context.CurrentUrl;
+            return Task.FromResult(false);
+        };
+        await viewModel.Initialization;
+
+        await viewModel.SetRemoteAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.RemoteUrl.Value, Is.EqualTo(remoteUrl));
+            Assert.That(shownUrl, Is.EqualTo(remoteUrl));
+        });
+    }
+
+    [TestCase(
+        false,
+        TestName = "Set_remote_rejects_dialog_result_after_service_rebind")]
+    [TestCase(
+        true,
+        TestName = "Set_remote_rejects_dialog_result_after_disposal")]
+    public async Task Set_remote_rejects_dialog_result_after_generation_ends(
+        bool disposeViewModel)
+    {
+        Mock<IProjectVersionControlService> originatingService = CreateServiceMock();
+        Mock<IProjectVersionControlService> replacementService = CreateServiceMock();
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        var dialogStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDialog = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        bool applyCanceled = false;
+        using var serviceSource =
+            new ReactivePropertySlim<IProjectVersionControlService?>(originatingService.Object);
+        using var viewModel = new VersionControlTabViewModel(
+            Mock.Of<ToolTabExtension>(),
+            Mock.Of<IEditorContext>(context => context.GetService(typeof(Beutl.Services.INotificationService)) == new Beutl.Services.NotificationService()),
+            serviceSource,
+            coordinator.Object,
+            action => action())
+        {
+            RequestRemoteConnectionAsync = async (_, apply, token) =>
+            {
+                dialogStarted.TrySetResult();
+                await releaseDialog.Task;
+                try
+                {
+                    await apply(GitRemoteUrl.Parse("https://example.invalid/new.git"), token);
+                }
+                catch (OperationCanceledException)
+                {
+                    applyCanceled = true;
+                    return false;
+                }
+
+                return true;
+            },
+        };
+        await viewModel.Initialization;
+
+        Task configure = viewModel.SetRemoteAsync();
+        await dialogStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        if (disposeViewModel)
+        {
+            viewModel.Dispose();
+        }
+        else
+        {
+            serviceSource.Value = replacementService.Object;
+            await viewModel.Initialization;
+        }
+
+        releaseDialog.TrySetResult();
+        await configure.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(applyCanceled, Is.True);
+            Assert.That(viewModel.RemoteUrl.Value, Is.Not.EqualTo("https://example.invalid/new.git"));
+            Assert.That(viewModel.HasRemote.Value, Is.False);
+        });
+        coordinator.Verify(
+            x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(),
+                It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Test]
+    public async Task Set_remote_cancels_dialog_on_dispose_and_completes_operation()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        var dialogStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var dialogCanceled = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var dialog = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        using var viewModel = CreateViewModel(service.Object, coordinator.Object);
+        viewModel.RequestRemoteConnectionAsync = (_, _, cancellationToken) =>
+        {
+            dialogStarted.TrySetResult();
+            cancellationToken.Register(() =>
+            {
+                dialogCanceled.TrySetResult();
+                dialog.TrySetCanceled(cancellationToken);
+            });
+            return dialog.Task;
+        };
+        await viewModel.Initialization;
+
+        Task configure = viewModel.SetRemoteAsync();
+        await dialogStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        viewModel.Dispose();
+
+        await dialogCanceled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await configure.WaitAsync(TimeSpan.FromSeconds(2));
+        await viewModel.RemoteOperationCompletion.WaitAsync(TimeSpan.FromSeconds(2));
+        coordinator.Verify(
+            x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(),
+                It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Test]
+    public async Task Set_remote_cancels_dialog_on_rebind_and_releases_mutation_for_replacement()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        Mock<IProjectVersionControlService> replacement = CreateServiceMock();
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        var dialogStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var dialogCanceled = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var dialog = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        int dialogCount = 0;
+        coordinator.Setup(x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        using var source = new ReactivePropertySlim<IProjectVersionControlService?>(service.Object);
+        using var viewModel = new VersionControlTabViewModel(
+            Mock.Of<ToolTabExtension>(),
+            Mock.Of<IEditorContext>(context => context.GetService(typeof(Beutl.Services.INotificationService)) == new Beutl.Services.NotificationService()),
+            source,
+            coordinator.Object,
+            action => action())
+        {
+            RequestRemoteConnectionAsync = async (_, apply, cancellationToken) =>
+            {
+                if (Interlocked.Increment(ref dialogCount) > 1)
+                {
+                    await apply(GitRemoteUrl.Parse("https://example.invalid/replacement.git"), cancellationToken);
+                    return true;
+                }
+
+                dialogStarted.TrySetResult();
+                cancellationToken.Register(() =>
+                {
+                    dialogCanceled.TrySetResult();
+                    dialog.TrySetCanceled(cancellationToken);
+                });
+                return await dialog.Task;
+            },
+        };
+        await viewModel.Initialization;
+
+        Task configure = viewModel.SetRemoteAsync();
+        await dialogStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        source.Value = replacement.Object;
+        await viewModel.Initialization;
+        await dialogCanceled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await configure.WaitAsync(TimeSpan.FromSeconds(2));
+
+        await viewModel.SetRemoteAsync();
+
+        coordinator.Verify(
+            x => x.SetRemoteAsync(
+                It.Is<GitRemoteUrl>(remote => remote.Url == "https://example.invalid/replacement.git"),
+                null,
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Test]
+    public async Task Set_remote_keeps_replacement_blocked_until_canceled_dialog_unwinds()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        Mock<IProjectVersionControlService> replacement = CreateServiceMock();
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        var dialogStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancellationObserved = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDialog = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        coordinator.Setup(x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        using var source = new ReactivePropertySlim<IProjectVersionControlService?>(service.Object);
+        using var viewModel = new VersionControlTabViewModel(
+            Mock.Of<ToolTabExtension>(),
+            Mock.Of<IEditorContext>(context => context.GetService(typeof(Beutl.Services.INotificationService)) == new Beutl.Services.NotificationService()),
+            source,
+            coordinator.Object,
+            action => action())
+        {
+            RequestRemoteConnectionAsync = (_, _, cancellationToken) =>
+            {
+                dialogStarted.TrySetResult();
+                cancellationToken.Register(() => cancellationObserved.TrySetResult());
+                return releaseDialog.Task;
+            },
+        };
+        await viewModel.Initialization;
+
+        Task configure = viewModel.SetRemoteAsync();
+        await dialogStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        source.Value = replacement.Object;
+        await viewModel.Initialization;
+        await cancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Task blockedReplacement = viewModel.SetRemoteAsync();
+        Assert.That(blockedReplacement.IsCompleted, Is.True);
+        coordinator.Verify(
+            x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(),
+                It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()),
+            Times.Never);
+
+        releaseDialog.TrySetResult(false);
+        await configure.WaitAsync(TimeSpan.FromSeconds(2));
+        await viewModel.SetRemoteAsync();
+        coordinator.Verify(
+            x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(),
+                It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Test]
+    public async Task Set_remote_suppresses_stale_validation_fault_after_service_rebind()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        Mock<IProjectVersionControlService> replacement = CreateServiceMock();
+        var setRemoteStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var setRemoteCompletion = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                setRemoteStarted.TrySetResult();
+                await setRemoteCompletion.Task;
+            });
+        using var source = new ReactivePropertySlim<IProjectVersionControlService?>(service.Object);
+        using var viewModel = new VersionControlTabViewModel(
+            Mock.Of<ToolTabExtension>(),
+            Mock.Of<IEditorContext>(context => context.GetService(typeof(Beutl.Services.INotificationService)) == new Beutl.Services.NotificationService()),
+            source,
+            coordinator.Object,
+            action => action());
+        viewModel.RequestRemoteConnectionAsync = ConnectTo("https://example.invalid/new.git");
+        await viewModel.Initialization;
+
+        Task configure = viewModel.SetRemoteAsync();
+        await setRemoteStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        source.Value = replacement.Object;
+        await viewModel.Initialization;
+        setRemoteCompletion.TrySetException(new ArgumentException("stale validation"));
+        await configure.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.RemoteUrl.Value, Is.Empty);
+            Assert.That(viewModel.HasRemote.Value, Is.False);
+            Assert.That(viewModel.StatusMessage.Value,
+                Is.Not.EqualTo(Strings.VersionControl_RemoteConnected));
+        });
+    }
+
+    [Test]
+    public async Task Publish_branch_sets_the_remote_then_pushes()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.PushAsync(
+                It.IsAny<IProgress<string>>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RemoteOpResult.Success());
+        using VersionControlTabViewModel viewModel = CreateViewModel(
+            service.Object,
+            coordinator.Object);
+        ConnectRemoteContext? shown = null;
+        viewModel.RequestRemoteConnectionAsync = async (context, apply, token) =>
+        {
+            shown = context;
+            await apply(GitRemoteUrl.Parse("https://example.invalid/new.git"), token);
+            return true;
+        };
+        await viewModel.Initialization;
+
+        await viewModel.PublishBranchAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(shown?.Publish, Is.True);
+            Assert.That(shown?.HasOrigin, Is.False);
+            Assert.That(shown?.CurrentUrl, Is.Empty);
+            Assert.That(viewModel.IsRemoteOperationRunning.Value, Is.False);
+        });
+        coordinator.Verify(
+            x => x.SetRemoteAsync(
+                It.Is<GitRemoteUrl>(remote => remote.Url == "https://example.invalid/new.git"),
+                null,
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+        coordinator.Verify(
+            x => x.PushAsync(
+                It.IsAny<IProgress<string>>(),
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Test]
+    public void Remote_results_have_distinct_actionable_messages()
+    {
+        const string authGuidance = "Configure a credential helper or SSH agent.";
+        const string stderr = "fatal: unexpected remote failure";
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                VersionControlTabViewModel.GetRemoteResultMessage(
+                    new RemoteOpResult.AuthFailed(authGuidance, string.Empty)),
+                Is.EqualTo(authGuidance));
+            Assert.That(
+                VersionControlTabViewModel.GetRemoteResultMessage(
+                    new RemoteOpResult.Diverged(string.Empty)),
+                Is.EqualTo(Strings.VersionControl_Diverged));
+            Assert.That(
+                VersionControlTabViewModel.GetRemoteResultMessage(
+                    new RemoteOpResult.Offline(string.Empty)),
+                Is.EqualTo(Strings.VersionControl_Offline));
+            Assert.That(
+                VersionControlTabViewModel.GetRemoteResultMessage(
+                    new RemoteOpResult.RepositoryDirty()),
+                Is.EqualTo(Strings.VersionControl_RepositoryDirty));
+            Assert.That(
+                VersionControlTabViewModel.GetRemoteResultMessage(
+                    new RemoteOpResult.Failed(stderr)),
+                Is.EqualTo(stderr));
+            Assert.That(
+                VersionControlTabViewModel.GetRemoteResultMessage(
+                    new RemoteOpResult.Success()),
+                Is.Empty);
+        });
+    }
+
+    [Test]
+    public void Remote_results_show_Git_stderr_after_the_guidance()
+    {
+        const string guidance = "Configure a credential helper or SSH agent.";
+        const string stderr = "ssh: connect to host example.invalid port 22: Connection refused\n";
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                VersionControlTabViewModel.GetRemoteResultMessage(
+                    new RemoteOpResult.AuthFailed(guidance, stderr)),
+                Is.EqualTo($"{guidance}\n{stderr.Trim()}"));
+            Assert.That(
+                VersionControlTabViewModel.GetRemoteResultMessage(
+                    new RemoteOpResult.Diverged(stderr)),
+                Is.EqualTo($"{Strings.VersionControl_Diverged}\n{stderr.Trim()}"));
+            Assert.That(
+                VersionControlTabViewModel.GetRemoteResultMessage(
+                    new RemoteOpResult.Offline(stderr)),
+                Is.EqualTo($"{Strings.VersionControl_Offline}\n{stderr.Trim()}"));
+        });
+    }
+
+    [Test]
+    public async Task Remote_pull_can_be_canceled()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new RemoteInfo("origin", "https://example.invalid/repo.git")]);
+        var pullStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.PullAsync(It.IsAny<IProgress<string>>(), It.IsAny<CancellationToken>()))
+            .Returns<IProgress<string>, CancellationToken>(async (_, cancellationToken) =>
+            {
+                pullStarted.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                return new RemoteOpResult.Success();
+            });
+        using var viewModel = CreateViewModel(service.Object, coordinator.Object);
+        await viewModel.Initialization;
+
+        Task pull = viewModel.PullAsync();
+        await pullStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        viewModel.CancelRemoteOperationCommand.Execute();
+        await pull;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.IsRemoteOperationRunning.Value, Is.False);
+            Assert.That(viewModel.StatusMessage.Value,
+                Is.EqualTo(Strings.VersionControl_RemoteOperationCanceled));
+        });
+    }
+
+    [TestCase("https://user:secret@example.invalid/repository.git")]
+    [TestCase("https://example.invalid/repository.git?access_token=secret")]
+    public async Task Set_remote_command_handles_invalid_urls_without_faulting(string remoteUrl)
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        var invoked = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        coordinator.Setup(x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(),
+                It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(Task.FromException(new ArgumentException(
+                "Remote URLs must not embed credentials.")));
+        using VersionControlTabViewModel viewModel = CreateViewModel(
+            service.Object,
+            coordinator.Object);
+        // Parsing rejects the query, and the stubbed backend rejects the credentials.
+        viewModel.RequestRemoteConnectionAsync = async (_, apply, token) =>
+        {
+            invoked.TrySetResult();
+            await apply(GitRemoteUrl.Parse(remoteUrl), token);
+            return true;
+        };
+        await viewModel.Initialization;
+
+        viewModel.SetRemoteCommand.Execute();
+        await invoked.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await viewModel.ConfigureRemoteCompletion.WaitAsync(TimeSpan.FromSeconds(2));
+        await WaitForCommandReadyAsync(viewModel.SetRemoteCommand);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.HasRemote.Value, Is.False);
+            Assert.That(viewModel.SetRemoteCommand.CanExecute(), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Set_remote_command_handles_refresh_failure_without_publishing_stale_state()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        // The first lookup is the initial refresh, the second the origin the dialog starts from.
+        service.SetupSequence(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([])
+            .ReturnsAsync([])
+            .ThrowsAsync(new InvalidOperationException("refresh failed"));
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        var setRemoteInvoked = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        coordinator.Setup(x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(),
+                It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .Returns<GitRemoteUrl, string?, CancellationToken>((_, _, _) =>
+            {
+                setRemoteInvoked.TrySetResult();
+                return Task.CompletedTask;
+            });
+        using VersionControlTabViewModel viewModel = CreateViewModel(
+            service.Object,
+            coordinator.Object);
+        viewModel.RequestRemoteConnectionAsync = ConnectTo("https://example.invalid/new.git");
+        await viewModel.Initialization;
+
+        viewModel.SetRemoteCommand.Execute();
+        await setRemoteInvoked.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await viewModel.ConfigureRemoteCompletion.WaitAsync(TimeSpan.FromSeconds(2));
+        await WaitForCommandReadyAsync(viewModel.SetRemoteCommand);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.HasRemote.Value, Is.False);
+            Assert.That(viewModel.RemoteUrl.Value, Is.Empty);
+            Assert.That(viewModel.SetRemoteCommand.CanExecute(), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task Set_remote_command_ignores_refresh_after_service_rebind()
+    {
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        Mock<IProjectVersionControlService> replacement = CreateServiceMock();
+        var refreshStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var refreshCompletion = new TaskCompletionSource<IReadOnlyList<RemoteInfo>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        // The first lookup is the initial refresh, the second the origin the dialog starts from.
+        service.SetupSequence(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([])
+            .ReturnsAsync([])
+            .Returns(() =>
+            {
+                refreshStarted.TrySetResult();
+                return refreshCompletion.Task;
+            });
+        var coordinator = new Mock<IProjectVersionControlCoordinator>();
+        coordinator.Setup(x => x.SetRemoteAsync(
+                It.IsAny<GitRemoteUrl>(),
+                It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        using var serviceSource =
+            new ReactivePropertySlim<IProjectVersionControlService?>(service.Object);
+        using var viewModel = new VersionControlTabViewModel(
+            Mock.Of<ToolTabExtension>(),
+            Mock.Of<IEditorContext>(context => context.GetService(typeof(Beutl.Services.INotificationService)) == new Beutl.Services.NotificationService()),
+            serviceSource,
+            coordinator.Object,
+            action => action());
+        viewModel.RequestRemoteConnectionAsync = ConnectTo("https://example.invalid/new.git");
+        await viewModel.Initialization;
+
+        viewModel.SetRemoteCommand.Execute();
+        await refreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        serviceSource.Value = replacement.Object;
+        await viewModel.Initialization;
+        refreshCompletion.TrySetCanceled();
+        await viewModel.ConfigureRemoteCompletion.WaitAsync(TimeSpan.FromSeconds(2));
+        await WaitForCommandReadyAsync(viewModel.SetRemoteCommand);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.RemoteUrl.Value, Is.Empty);
+            Assert.That(viewModel.HasRemote.Value, Is.False);
+            Assert.That(viewModel.SetRemoteCommand.CanExecute(), Is.True);
+        });
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Hosted_origin_opens_the_branch_and_commit_on_the_web(bool detached)
+    {
+        CommitInfo commit = CreateCommit(1, SnapshotKind.Save);
+        Mock<IProjectVersionControlService> service = CreateServiceMock();
+        service.Setup(x => x.GetHistoryAsync(It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([commit]);
+        const string branch = "feature/fix";
+        string origin = HostedGitRepositoryServiceTests.Repository().Url;
+        string dashboard = $"{BeutlApiApplication.BaseUrl}/dashboard/repositories/{HostedGitRepositoryServiceTests.RepositoryId}";
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>())).ReturnsAsync([new RemoteInfo("origin", origin)]);
+        service.Setup(x => x.GetStatusAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new WorkspaceStatus(detached ? null : branch, 0, 0, [], false, IsDetachedHead: detached));
+        using var vm = CreateViewModel(service.Object);
+        var opened = new List<Uri>();
+        vm.LaunchUriAsync = uri =>
+        {
+            opened.Add(uri);
+            return Task.FromResult(true);
+        };
+        await vm.Initialization;
+        Assert.That(vm.HostedRepositoryId.Value, Is.EqualTo(HostedGitRepositoryServiceTests.RepositoryId));
+        Assert.That(vm.IsHostedGitRemote.Value, Is.True);
+
+        await vm.OpenOnWebCommand.ExecuteAsync();
+        if (!detached)
+            await vm.Commits.Single().OpenOnWebCommand.ExecuteAsync();
+        Assert.That(opened.Select(uri => uri.AbsoluteUri), Is.EqualTo(detached
+            ? new[] { dashboard }
+            : new[] { $"{dashboard}?ref=feature%2Ffix", $"{dashboard}?ref={commit.Sha}" }));
+    }
+
+    [Test]
+    public async Task Publish_connects_the_selected_hosted_remote_then_pushes_once()
+    {
+        var service = CreateServiceMock();
+        var coordinator = new Mock<IProjectVersionControlCoordinator>(MockBehavior.Strict);
+        var repository = HostedGitRepositoryServiceTests.Repository();
+        var configured = GitRemoteUrl.WithHostedCredentials(new Uri(repository.Url), HostedGitRepositoryServiceTests.AccessToken);
+        coordinator.Setup(x => x.SetRemoteAsync(configured, null, It.IsAny<CancellationToken>()))
+            .Callback(() => service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+                .ReturnsAsync([new RemoteInfo("origin", repository.Url)]))
+            .Returns(Task.CompletedTask);
+        coordinator.Setup(x => x.PushAsync(It.IsAny<IProgress<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RemoteOpResult.Success());
+        using var vm = CreateViewModel(service.Object, coordinator.Object);
+        await vm.Initialization;
+        vm.RequestRemoteConnectionAsync = async (context, apply, token) =>
+        {
+            Assert.That(context.Publish, Is.True);
+            Assert.That(context.HasOrigin, Is.False);
+            await apply(configured, token);
+            return true;
+        };
+
+        await vm.PublishBranchAsync();
+
+        coordinator.Verify(x => x.PushAsync(It.IsAny<IProgress<string>>(), It.IsAny<CancellationToken>()), Times.Once);
+        Assert.That(vm.HostedRepositoryId.Value, Is.EqualTo(repository.Id));
+    }
+
+    [Test]
+    public async Task Publish_cannot_replace_an_origin_added_since_the_last_refresh()
+    {
+        var service = CreateServiceMock();
+        var coordinator = new Mock<IProjectVersionControlCoordinator>(MockBehavior.Strict);
+        using var vm = CreateViewModel(service.Object, coordinator.Object);
+        await vm.Initialization;
+        string url = HostedGitRepositoryServiceTests.Repository().Url;
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>())).ReturnsAsync([new RemoteInfo("origin", url)]);
+        vm.RequestRemoteConnectionAsync = (_, _, _) => throw new AssertionException("Unexpected connect prompt");
+
+        await vm.PublishBranchAsync();
+
+        Assert.That(vm.RemoteUrl.Value, Is.EqualTo(url));
+        Assert.That(vm.StatusMessage.Value, Is.EqualTo(Strings.HostedGit_OriginAlreadyConfigured));
+        coordinator.VerifyNoOtherCalls();
+    }
+
+    [Test]
+    public async Task Local_remote_and_history_are_ready_before_an_advertised_origin_lookup_finishes()
+    {
+        var repository = HostedGitRepositoryServiceTests.Repository() with
+        {
+            Url = $"https://git.example.invalid/api/v3/git/{HostedGitRepositoryServiceTests.RepositoryId}.git",
+        };
+        var reply = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var http = new HttpClient(new DelegateHttpHandler(_ => reply.Task));
+        await using BeutlApiApplication api = HostedGitRepositoryServiceTests.CreateApp(http);
+        ApiTestAuthentication.SignIn(api);
+        var context = new Mock<IEditorContext>();
+        context.Setup(x => x.GetService(typeof(BeutlApiApplication))).Returns(api);
+        var service = CreateServiceMock();
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new RemoteInfo("origin", repository.Url)]);
+        using var source = CreateServiceSource(service.Object);
+        using var vm = new VersionControlTabViewModel(Mock.Of<ToolTabExtension>(), context.Object, source, null, action => action());
+        var recognized = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var subscription = vm.HostedRepositoryId.Subscribe(id =>
+        {
+            if (id is not null)
+                recognized.TrySetResult(id);
+        });
+
+        try
+        {
+            await vm.Initialization.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.That(vm.RemoteUrl.Value, Is.EqualTo(repository.Url));
+            Assert.That(vm.HostedRepositoryId.Value, Is.Null);
+            reply.SetResult(HostedGitRepositoryServiceTests.Json(repository));
+            Assert.That(await recognized.Task.WaitAsync(TimeSpan.FromSeconds(5)), Is.EqualTo(repository.Id));
+        }
+        finally
+        {
+            if (!reply.Task.IsCompleted)
+                reply.TrySetResult(HostedGitRepositoryServiceTests.Json(repository));
+        }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Hosted_auth_failure_offers_reconnect_for_both_push_and_pull(bool push)
+    {
+        var repository = HostedGitRepositoryServiceTests.Repository();
+        using var http = new HttpClient(new DelegateHttpHandler(request => request.Method == HttpMethod.Get
+            ? HostedGitRepositoryServiceTests.Json(repository)
+            : HostedGitRepositoryServiceTests.Json(HostedGitRepositoryServiceTests.Token(), System.Net.HttpStatusCode.Created)));
+        await using BeutlApiApplication api = HostedGitRepositoryServiceTests.CreateApp(http);
+        ApiTestAuthentication.SignIn(api);
+        var notification = new Mock<Beutl.Services.INotificationService>();
+        Beutl.Services.Notification? shown = null;
+        notification.Setup(x => x.Show(It.IsAny<Beutl.Services.Notification>())).Callback<Beutl.Services.Notification>(n => shown = n);
+        var context = new Mock<IEditorContext>();
+        context.Setup(x => x.GetService(typeof(BeutlApiApplication))).Returns(api);
+        context.Setup(x => x.GetService(typeof(Beutl.Services.INotificationService))).Returns(notification.Object);
+        var service = CreateServiceMock();
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new RemoteInfo("origin", repository.Url)]);
+        var coordinator = new Mock<IProjectVersionControlCoordinator>(MockBehavior.Strict);
+        var failure = new RemoteOpResult.AuthFailed("Authentication failed", "Sign in");
+        if (push)
+            coordinator.Setup(x => x.PushAsync(It.IsAny<IProgress<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(failure);
+        else
+            coordinator.Setup(x => x.PullAsync(It.IsAny<IProgress<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(failure);
+        coordinator.Setup(x => x.SetRemoteAsync(
+                It.Is<GitRemoteUrl>(remote => remote.Url == repository.Url && remote.HasCredentials
+                    && remote.Username!.StartsWith("beutl-", StringComparison.Ordinal)),
+                repository.Url, It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+
+        using var source = CreateServiceSource(service.Object);
+        using var vm = new VersionControlTabViewModel(Mock.Of<ToolTabExtension>(), context.Object, source, coordinator.Object, action => action());
+        await vm.Initialization;
+        await (push ? vm.PushAsync() : vm.PullAsync());
+        Assert.That(shown?.Message, Does.Contain(failure.Stderr));
+        var action = shown?.Actions?.Single();
+        Assert.That(action?.Text, Is.EqualTo(Strings.HostedGit_Reconnect));
+        action!.Callback();
+        await vm.ConfigureRemoteCompletion;
+        coordinator.Verify(x => x.SetRemoteAsync(It.IsAny<GitRemoteUrl>(), repository.Url, It.IsAny<CancellationToken>()), Times.Once);
+        Assert.That(vm.StatusMessage.Value, Is.EqualTo(Strings.HostedGit_Reconnected));
+    }
+
+    [Test]
+    public async Task Create_retry_reuses_the_creation_identifier_and_revokes_the_first_token()
+    {
+        var created = HostedGitRepositoryServiceTests.Repository();
+        var ids = new List<string?>();
+        int revocations = 0;
+        using var http = new HttpClient(new DelegateHttpHandler(async request =>
+        {
+            if (request.Method == HttpMethod.Delete)
+            {
+                revocations++;
+                return new HttpResponseMessage(System.Net.HttpStatusCode.NoContent);
+            }
+            if (request.RequestUri!.AbsolutePath == "/api/v3/repos")
+            {
+                using var input = System.Text.Json.JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                ids.Add(input.RootElement.GetProperty("creationId").GetString());
+                return HostedGitRepositoryServiceTests.Json(created, System.Net.HttpStatusCode.Created);
+            }
+            return HostedGitRepositoryServiceTests.Json(HostedGitRepositoryServiceTests.Token(), System.Net.HttpStatusCode.Created);
+        }));
+        await using BeutlApiApplication api = HostedGitRepositoryServiceTests.CreateApp(http);
+        ApiTestAuthentication.SignIn(api);
+        int setups = 0;
+        using var vm = new ConnectRemoteDialogViewModel(api, new ConnectRemoteContext("Sample", false, "", true),
+            [], (_, _) => ++setups == 1 ? Task.FromException(new GitCredentialStorageException()) : Task.CompletedTask,
+            CancellationToken.None);
+
+        Assert.That(await vm.RunAsync(), Is.False);
+        Assert.That(await vm.RunAsync(), Is.True);
+        Assert.That(ids, Has.Count.EqualTo(2));
+        Assert.That(Guid.TryParse(ids[0], out _), Is.True);
+        Assert.That(ids[1], Is.EqualTo(ids[0]));
+        Assert.That(revocations, Is.EqualTo(1));
+    }
+
+    private static async Task WaitForCommandReadyAsync(AsyncReactiveCommand command)
+    {
+        DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+        while (!command.CanExecute())
+        {
+            if (DateTime.UtcNow >= deadline)
+            {
+                Assert.Fail("The command did not become executable after the operation completed.");
+            }
+
+            await Task.Delay(10);
+        }
+    }
+
+    // Stands in for the connect dialog: applies url, as its custom URL tab does, and reports the connection.
+    private static Func<ConnectRemoteContext, Func<GitRemoteUrl, CancellationToken, Task>, CancellationToken, Task<bool>>
+        ConnectTo(string url)
+    {
+        return async (_, apply, token) =>
+        {
+            await apply(GitRemoteUrl.Parse(url), token);
+            return true;
+        };
+    }
+
+    private static VersionControlTabViewModel CreateViewModel(
+        IProjectVersionControlService service,
+        IProjectVersionControlCoordinator? coordinator = null, Beutl.Services.INotificationService? notifications = null)
+    {
+        notifications ??= new Beutl.Services.NotificationService();
+        return new VersionControlTabViewModel(
+            Mock.Of<ToolTabExtension>(),
+            Mock.Of<IEditorContext>(context => context.GetService(typeof(Beutl.Services.INotificationService)) == notifications),
+            CreateServiceSource(service),
+            versionControlCoordinator: coordinator,
+            action => action());
+    }
+
+    private static ReactivePropertySlim<IProjectVersionControlService?> CreateServiceSource(
+        IProjectVersionControlService? service)
+    {
+        return new ReactivePropertySlim<IProjectVersionControlService?>(service);
+    }
+
+    // Two projects in one repository: the originating one lists the commit, the replacement does not.
+    private static (Mock<IProjectVersionControlService> Originating, Mock<IProjectVersionControlService> Replacement)
+        CreateSharedRepositoryServices(CommitInfo commit)
+    {
+        string repositoryRoot = Path.Combine(
+            Path.GetTempPath(),
+            "beutl-version-control-tab-shared-repository");
+        Mock<IProjectVersionControlService> originatingService = CreateServiceMock();
+        originatingService.SetupGet(x => x.Repository)
+            .Returns(new RepositoryInfo(
+                repositoryRoot,
+                Path.Combine(repositoryRoot, "project-a")));
+        originatingService.Setup(x => x.GetHistoryAsync(
+                It.IsAny<int>(),
+                It.IsAny<int>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync([commit]);
+        Mock<IProjectVersionControlService> replacementService = CreateServiceMock();
+        replacementService.SetupGet(x => x.Repository)
+            .Returns(new RepositoryInfo(
+                repositoryRoot,
+                Path.Combine(repositoryRoot, "project-b")));
+        return (originatingService, replacementService);
+    }
+
+    private static Mock<IProjectVersionControlService> CreateServiceMock()
+    {
+        var service = new Mock<IProjectVersionControlService>();
+        service.SetupGet(x => x.Repository)
+            .Returns(new RepositoryInfo(
+                Path.Combine(Path.GetTempPath(), "beutl-version-control-tab"),
+                Path.Combine(Path.GetTempPath(), "beutl-version-control-tab")));
+        service.Setup(x => x.GetAvailabilityAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new GitAvailability(
+                GitAvailabilityState.Installed,
+                "git",
+                new Version(2, 50, 0),
+                LfsInstalled: false));
+        service.Setup(x => x.GetStatusAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new WorkspaceStatus("main", 0, 0, [], false));
+        service.Setup(x => x.GetHistoryAsync(
+                It.IsAny<int>(),
+                It.IsAny<int>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+        service.Setup(x => x.GetRemotesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+        return service;
+    }
+
+    private static string GetPlatformInstallGuidance()
+    {
+        return OperatingSystem.IsWindows()
+            ? Strings.VersionControl_InstallGitWindows
+            : OperatingSystem.IsMacOS()
+                ? Strings.VersionControl_InstallGitMacOS
+                : Strings.VersionControl_InstallGitLinux;
+    }
+
+    private static CommitInfo CreateCommit(int index, SnapshotKind kind)
+    {
+        string sha = index.ToString("x40", System.Globalization.CultureInfo.InvariantCulture);
+        return new CommitInfo(
+            sha,
+            sha[..7],
+            $"commit {index}",
+            "Beutl Test",
+            new DateTimeOffset(2026, 1, 2, 3, index % 60, 0, TimeSpan.Zero),
+            kind);
+    }
+}

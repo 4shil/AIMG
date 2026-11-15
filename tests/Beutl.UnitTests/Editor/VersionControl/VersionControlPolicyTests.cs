@@ -584,3 +584,590 @@ public sealed class VersionControlPolicyTests : RealGitTestRepository
         await RunGitAsync("remote", "remove", "origin");
         await service.SetRemoteAsync(
             Path.Combine(Root, "remote-two.git"),
+            CancellationToken.None);
+
+        Assert.That(
+            notices,
+            Is.EqualTo(new[]
+            {
+                new VersionControlPolicyNotice.LfsRemoteQuota(),
+            }));
+    }
+
+    [Test]
+    public async Task Inherited_lfs_attributes_show_the_quota_notice_for_a_nested_project()
+    {
+        string projectRoot = Path.Combine(Root, "nested-project");
+        Directory.CreateDirectory(projectRoot);
+        await File.WriteAllTextAsync(
+            Path.Combine(Root, ".gitattributes"),
+            "nested-project/resources/*.[mM][pP]4 filter=lfs diff=lfs merge=lfs -text\n");
+        await File.WriteAllTextAsync(
+            Path.Combine(projectRoot, ".gitattributes"),
+            "*.bep text eol=lf\n");
+        await File.WriteAllTextAsync(Path.Combine(projectRoot, "project.bep"), "{}\n");
+        await RunGitAsync("add", "--", ".gitattributes", "nested-project");
+        await RunGitAsync("commit", "-m", "nested project");
+        var notices = new List<VersionControlPolicyNotice>();
+        var repository = new RepositoryInfo(Root, projectRoot);
+        using var service = CreateService(
+            new VersionControlConfig { UseLfsWhenAvailable = { Value = false } },
+            lfsInstalled: true,
+            notice =>
+            {
+                notices.Add(notice);
+                return Task.CompletedTask;
+            },
+            repository);
+
+        await service.SetRemoteAsync(
+            Path.Combine(Root, "nested-remote.git"),
+            CancellationToken.None);
+
+        Assert.That(
+            notices,
+            Is.EqualTo(new[] { new VersionControlPolicyNotice.LfsRemoteQuota() }));
+    }
+
+    [Test]
+    public async Task Existing_remote_with_active_lfs_shows_the_quota_notice_when_reconfigured()
+    {
+        await CommitFileAsync("project.bep", "initial\n", "initial");
+        await File.WriteAllTextAsync(
+            Path.Combine(Root, ".gitattributes"),
+            "resources/**/*.[mM][pP]4 filter=lfs diff=lfs merge=lfs -text\n");
+        await RunGitAsync("remote", "add", "origin", Path.Combine(Root, "old.git"));
+        var notices = new List<VersionControlPolicyNotice>();
+        using var service = CreateService(
+            new VersionControlConfig { UseLfsWhenAvailable = { Value = true } },
+            lfsInstalled: true,
+            notice =>
+            {
+                notices.Add(notice);
+                return Task.CompletedTask;
+            });
+
+        await service.SetRemoteAsync(
+            Path.Combine(Root, "replacement.git"),
+            CancellationToken.None);
+
+        Assert.That(
+            notices,
+            Is.EqualTo(new[] { new VersionControlPolicyNotice.LfsRemoteQuota() }));
+    }
+
+    [Test]
+    public async Task Existing_remote_with_active_lfs_shows_the_quota_notice_during_initialization()
+    {
+        await CommitFileAsync("project.bep", "initial\n", "initial");
+        await File.WriteAllTextAsync(
+            Path.Combine(Root, ".gitattributes"),
+            "resources/**/*.[mM][pP]4 filter=lfs diff=lfs merge=lfs -text\n");
+        await RunGitAsync("remote", "add", "origin", Path.Combine(Root, "existing.git"));
+        var notices = new List<VersionControlPolicyNotice>();
+        using var service = CreateService(
+            new VersionControlConfig { UseLfsWhenAvailable = { Value = false } },
+            lfsInstalled: true,
+            notice =>
+            {
+                notices.Add(notice);
+                return Task.CompletedTask;
+            });
+
+        await service.InitializeAsync(
+            new InitOptions(Repository, UseLfsWhenAvailable: false),
+            CancellationToken.None);
+
+        Assert.That(
+            notices,
+            Is.EqualTo(new[] { new VersionControlPolicyNotice.LfsRemoteQuota() }));
+    }
+
+    [Test]
+    public async Task Warning_presentation_failure_never_blocks_the_commit()
+    {
+        await CommitFileAsync("project.bep", "initial\n", "initial");
+        var config = new VersionControlConfig
+        {
+            LargeMediaWarningThresholdMb = { Value = 1 },
+        };
+        using var service = CreateService(
+            config,
+            lfsInstalled: false,
+            _ => throw new InvalidOperationException("Notification surface unavailable."));
+        string mediaPath = Path.Combine(Root, "resources", "large.mp4");
+        Directory.CreateDirectory(Path.GetDirectoryName(mediaPath)!);
+        await File.WriteAllBytesAsync(mediaPath, new byte[(1024 * 1024) + 1]);
+
+        CommitResult result = await service.CommitAllAsync(
+            "large media",
+            SnapshotKind.Manual,
+            CancellationToken.None);
+
+        Assert.That(result, Is.TypeOf<CommitResult.Committed>());
+    }
+
+    [Test]
+    public async Task Missing_identity_notice_is_once_per_repository_and_commit_resumes_after_identity_is_set()
+    {
+        await CommitFileAsync("project.bep", "initial\n", "initial");
+        await RunGitAsync("config", "--local", "user.name", "");
+        await RunGitAsync("config", "--local", "user.email", "");
+        await File.WriteAllTextAsync(Path.Combine(Root, "project.bep"), "changed\n");
+        var notices = new List<VersionControlPolicyNotice>();
+        using var service = CreateService(
+            new VersionControlConfig(),
+            lfsInstalled: false,
+            notice =>
+            {
+                notices.Add(notice);
+                return Task.CompletedTask;
+            });
+
+        foreach (SnapshotKind kind in new[]
+                 {
+                     SnapshotKind.Save,
+                     SnapshotKind.Close,
+                     SnapshotKind.Safety,
+                     SnapshotKind.Restore,
+                     SnapshotKind.Recovery,
+                 })
+        {
+            Assert.That(
+                await service.CommitAllAsync("automatic snapshot", kind, CancellationToken.None),
+                Is.TypeOf<CommitResult.SkippedNoIdentity>());
+        }
+
+        await service.SetLocalIdentityAsync(
+            new GitIdentity("Local User", "local@example.invalid"),
+            CancellationToken.None);
+        CommitResult committed = await service.CommitAllAsync(
+            "automatic snapshot",
+            SnapshotKind.Save,
+            CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(committed, Is.TypeOf<CommitResult.Committed>());
+            Assert.That(notices, Has.Count.EqualTo(1));
+            Assert.That(notices[0], Is.TypeOf<VersionControlPolicyNotice.MissingIdentity>());
+        });
+    }
+
+    [Test]
+    public async Task First_automatic_snapshot_without_identity_asks_once_and_records_the_snapshot()
+    {
+        await CommitFileAsync("project.bep", "initial\n", "initial");
+        await RunGitAsync("config", "--local", "user.name", "");
+        await RunGitAsync("config", "--local", "user.email", "");
+        await File.WriteAllTextAsync(Path.Combine(Root, "project.bep"), "changed\n");
+        var notices = new List<VersionControlPolicyNotice>();
+        int requests = 0;
+        using var service = CreateService(
+            new VersionControlConfig(),
+            lfsInstalled: false,
+            notice =>
+            {
+                notices.Add(notice);
+                return Task.CompletedTask;
+            },
+            requestIdentity: () =>
+            {
+                requests++;
+                return Task.FromResult<GitIdentity?>(
+                    new GitIdentity("Prompted User", "prompted@example.invalid"));
+            });
+
+        CommitResult result = await service.CommitAllAsync(
+            "beutl: snapshot on save",
+            SnapshotKind.Save,
+            CancellationToken.None);
+        GitCommandResult author = await RunGitAsync("log", "-1", "--format=%an <%ae>");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result, Is.TypeOf<CommitResult.Committed>());
+            Assert.That(
+                author.Stdout.Trim(),
+                Is.EqualTo("Prompted User <prompted@example.invalid>"));
+            Assert.That(requests, Is.EqualTo(1));
+            Assert.That(notices, Is.Empty);
+        });
+    }
+
+    [Test]
+    public async Task Dismissed_identity_request_is_not_repeated_for_later_automatic_snapshots()
+    {
+        await CommitFileAsync("project.bep", "initial\n", "initial");
+        await RunGitAsync("config", "--local", "user.name", "");
+        await RunGitAsync("config", "--local", "user.email", "");
+        await File.WriteAllTextAsync(Path.Combine(Root, "project.bep"), "changed\n");
+        var notices = new List<VersionControlPolicyNotice>();
+        int requests = 0;
+        using var service = CreateService(
+            new VersionControlConfig(),
+            lfsInstalled: false,
+            notice =>
+            {
+                notices.Add(notice);
+                return Task.CompletedTask;
+            },
+            requestIdentity: () =>
+            {
+                requests++;
+                return Task.FromResult<GitIdentity?>(null);
+            });
+
+        foreach (SnapshotKind kind in new[] { SnapshotKind.Save, SnapshotKind.Safety })
+        {
+            Assert.That(
+                await service.CommitAllAsync("automatic snapshot", kind, CancellationToken.None),
+                Is.TypeOf<CommitResult.SkippedNoIdentity>());
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(requests, Is.EqualTo(1));
+            Assert.That(notices, Has.Count.EqualTo(1));
+            Assert.That(notices[0], Is.TypeOf<VersionControlPolicyNotice.MissingIdentity>());
+        });
+    }
+
+    [Test]
+    public async Task Missing_identity_notice_is_repository_local()
+    {
+        await CommitFileAsync("project.bep", "initial\n", "initial");
+        await RunGitAsync("config", "--local", "user.name", "");
+        await RunGitAsync("config", "--local", "user.email", "");
+        await File.WriteAllTextAsync(Path.Combine(Root, "project.bep"), "changed\n");
+
+        string secondRoot = CreateTemporaryDirectory();
+        var secondRepository = new RepositoryInfo(secondRoot, secondRoot);
+        GitCliRunner secondRunner = CreateRunner();
+        await secondRunner.RunAsync(
+            secondRepository,
+            ["init", "-b", "main"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await secondRunner.RunAsync(
+            secondRepository,
+            ["config", "--local", "user.name", "Second User"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await secondRunner.RunAsync(
+            secondRepository,
+            ["config", "--local", "user.email", "second@example.invalid"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await File.WriteAllTextAsync(Path.Combine(secondRoot, "project.bep"), "initial\n");
+        await secondRunner.RunAsync(
+            secondRepository,
+            ["add", "--", "project.bep"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await secondRunner.RunAsync(
+            secondRepository,
+            ["commit", "-m", "initial"],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await secondRunner.RunAsync(
+            secondRepository,
+            ["config", "--local", "user.name", ""],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await secondRunner.RunAsync(
+            secondRepository,
+            ["config", "--local", "user.email", ""],
+            GitCommandOptions.Local,
+            CancellationToken.None);
+        await File.WriteAllTextAsync(Path.Combine(secondRoot, "project.bep"), "changed\n");
+
+        var notices = new List<VersionControlPolicyNotice>();
+        Task PresentNotice(VersionControlPolicyNotice notice)
+        {
+            notices.Add(notice);
+            return Task.CompletedTask;
+        }
+
+        using var first = CreateService(
+            new VersionControlConfig(),
+            lfsInstalled: false,
+            PresentNotice);
+        using var second = CreateService(
+            new VersionControlConfig(),
+            lfsInstalled: false,
+            PresentNotice,
+            secondRepository);
+
+        await first.CommitAllAsync("automatic snapshot", SnapshotKind.Save, CancellationToken.None);
+        await second.CommitAllAsync("automatic snapshot", SnapshotKind.Save, CancellationToken.None);
+
+        Assert.That(
+            notices.Select(static notice => notice.GetType()),
+            Is.EqualTo(new[]
+            {
+                typeof(VersionControlPolicyNotice.MissingIdentity),
+                typeof(VersionControlPolicyNotice.MissingIdentity),
+            }));
+    }
+
+    [Test]
+    public async Task Restore_reports_missing_identity_before_changing_files()
+    {
+        await CommitFileAsync("project.bep", "original\n", "original");
+        string original = (await RunGitAsync("rev-parse", "HEAD")).Stdout.Trim();
+        await CommitFileAsync("project.bep", "current\n", "current");
+        var notices = new List<VersionControlPolicyNotice>();
+        using var service = CreateService(
+            new VersionControlConfig(),
+            lfsInstalled: false,
+            notice =>
+            {
+                notices.Add(notice);
+                return Task.CompletedTask;
+            });
+        await RunGitAsync("config", "--local", "user.name", "");
+        await RunGitAsync("config", "--local", "user.email", "");
+
+        CommitResult result = await service.ExecuteExclusiveAsync(
+            transaction => transaction.RestoreProjectTreeAsync(
+                original,
+                "restore snapshot",
+                SnapshotKind.Restore,
+                CancellationToken.None),
+            CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result, Is.TypeOf<CommitResult.SkippedNoIdentity>());
+            Assert.That(File.ReadAllText(Path.Combine(Root, "project.bep")), Is.EqualTo("current\n"));
+            Assert.That(notices.Single(), Is.TypeOf<VersionControlPolicyNotice.MissingIdentity>());
+        });
+    }
+
+    private GitCliVersionControlService CreateService(
+        VersionControlConfig config,
+        bool lfsInstalled,
+        Func<VersionControlPolicyNotice, Task> presentNotice,
+        RepositoryInfo? repository = null,
+        IGitCliRunner? runner = null,
+        Func<Task<GitIdentity?>>? requestIdentity = null)
+    {
+        return new GitCliVersionControlService(
+            CreateInstalledLocator(lfsInstalled, config),
+            repository ?? Repository,
+            watcher: null,
+            _ => runner ?? CreateRunner(),
+            policyNoticeSink: (notice, _) => presentNotice(notice),
+            identityRequest: requestIdentity is null ? null : _ => requestIdentity());
+    }
+
+    private async Task WriteProjectFileAsync(string relativePath, string contents)
+    {
+        string path = Path.Combine(Root, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllTextAsync(path, contents);
+    }
+
+    private static VersionControlConfig CreateLargeMediaConfig()
+        => new() { LargeMediaWarningThresholdMb = { Value = 1 } };
+
+    private static async Task WriteLargeMediaAsync(string root, string relativePath)
+    {
+        string path = Path.Combine(root, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllBytesAsync(path, new byte[(1024 * 1024) + 1]);
+    }
+
+    private sealed class LargeMediaAcknowledgementFailingRunner(IGitCliRunner inner)
+        : DelegatingGitCliRunner(inner)
+    {
+        public int AcknowledgementWriteAttempts { get; private set; }
+
+        public override Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            if (arguments.Count >= 4
+                && arguments[0] == "config"
+                && arguments[1] == "--local"
+                && arguments[2].StartsWith(
+                    "beutl.largeMediaNoticeShown-",
+                    StringComparison.Ordinal)
+                && arguments[3] == "true")
+            {
+                AcknowledgementWriteAttempts++;
+                return Task.FromException<GitCommandResult>(
+                    new IOException("simulated acknowledgement write failure"));
+            }
+
+            return base.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+        }
+    }
+
+    private sealed class LfsAttributeEchoRunner : IGitCliRunner
+    {
+        public List<RecordedCommand> Commands { get; } = [];
+
+        public Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Commands.Add(new RecordedCommand(repository, [.. arguments], options));
+            string[] paths = options.StandardInput!
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries);
+            string stdout = string.Concat(
+                paths.Select(static path => $"{path}\0filter\0lfs\0"));
+            return Task.FromResult(new GitCommandResult(0, stdout, string.Empty));
+        }
+
+        public RepositoryLockInfo? GetRecoverableRepositoryLock(RepositoryInfo repository)
+            => null;
+    }
+
+    private sealed class TruncatingCustomAttributeRunner : IGitCliRunner
+    {
+        public List<RecordedCommand> Commands { get; } = [];
+
+        public Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Commands.Add(new RecordedCommand(repository, [.. arguments], options));
+            string[] paths = options.StandardInput!
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries);
+            string stdout = string.Concat(paths.Select((path, index) =>
+                $"{path}\0filter\0{(index == paths.Length - 1 ? new string('x', 20_000) : "lfs")}\0"));
+            int captureLimit = options.MaxStdoutBytes!.Value;
+            Assert.That(stdout.Length, Is.GreaterThan(captureLimit));
+            return Task.FromResult(new GitCommandResult(
+                0,
+                stdout[..captureLimit],
+                string.Empty,
+                StdoutTruncated: true));
+        }
+
+        public RepositoryLockInfo? GetRecoverableRepositoryLock(RepositoryInfo repository)
+            => null;
+    }
+
+    public enum CheckAttributeFault
+    {
+        Malformed,
+        Truncated,
+        StandardError,
+        Unset,
+        Unspecified,
+        PathMismatch,
+        CommandFailure,
+        Timeout,
+        IoFailure,
+    }
+
+    private sealed class DeleteDuringAttributeQueryRunner(
+        IGitCliRunner inner,
+        string path) : DelegatingGitCliRunner(inner)
+    {
+        public override Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            if (arguments.FirstOrDefault() == "check-attr")
+            {
+                File.Delete(path);
+            }
+
+            return base.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+        }
+    }
+
+    private sealed class CheckAttributeFaultRunner(
+        IGitCliRunner inner,
+        CheckAttributeFault fault) : DelegatingGitCliRunner(inner)
+    {
+        public override async Task<GitCommandResult> RunAsync(
+            RepositoryInfo repository,
+            IReadOnlyList<string> arguments,
+            GitCommandOptions options,
+            CancellationToken cancellationToken,
+            IProgress<string>? stderrProgress = null)
+        {
+            if (arguments.FirstOrDefault() == "check-attr"
+                && fault == CheckAttributeFault.CommandFailure)
+            {
+                throw new GitOperationException(128, "attribute query failed");
+            }
+
+            if (arguments.FirstOrDefault() == "check-attr"
+                && fault == CheckAttributeFault.Timeout)
+            {
+                throw new TimeoutException("attribute query timed out");
+            }
+
+            if (arguments.FirstOrDefault() == "check-attr"
+                && fault == CheckAttributeFault.IoFailure)
+            {
+                throw new IOException("attribute query failed during I/O");
+            }
+
+            GitCommandResult result = await base.RunAsync(
+                repository,
+                arguments,
+                options,
+                cancellationToken,
+                stderrProgress);
+            if (arguments.FirstOrDefault() != "check-attr")
+            {
+                return result;
+            }
+
+            string path = options.StandardInput![..^1];
+            return fault switch
+            {
+                CheckAttributeFault.Malformed => result with
+                {
+                    Stdout = $"{path}\0filter\0lfs",
+                },
+                CheckAttributeFault.Truncated => result with { StdoutTruncated = true },
+                CheckAttributeFault.StandardError => result with { Stderr = "attribute warning\n" },
+                CheckAttributeFault.Unset => result with
+                {
+                    Stdout = $"{path}\0filter\0unset\0",
+                },
+                CheckAttributeFault.Unspecified => result with
+                {
+                    Stdout = $"{path}\0filter\0unspecified\0",
+                },
+                CheckAttributeFault.PathMismatch => result with
+                {
+                    Stdout = $"other/{path}\0filter\0lfs\0",
+                },
+                _ => throw new ArgumentOutOfRangeException(nameof(fault)),
+            };
+        }
+    }
+}

@@ -373,3 +373,379 @@ public class GateNodeTests
         node.AddInput(new BufferReplayNode(input));
 
         using var output = node.Process(CreateContext(MediaTime.Zero, MediaTime.FromSeconds(0.25)));
+
+        for (int ch = 0; ch < output.ChannelCount; ch++)
+        {
+            var data = output.GetChannelData(ch);
+            for (int i = 0; i < output.SampleCount; i++)
+            {
+                Assert.That(float.IsFinite(data[i]), Is.True,
+                    $"Output sample [{ch}][{i}] = {data[i]} is not finite");
+            }
+        }
+
+        float steadyPeakDb = PeakDb(output, sampleCount / 2);
+        Assert.That(steadyPeakDb, Is.GreaterThan(-6f),
+            $"Fallback failed for {param}: above-threshold output appears to have been muted");
+    }
+
+    [Test]
+    public void Process_MonoBuffer_GatesCorrectly()
+    {
+        const int sampleCount = SampleRate / 2;
+        using var loud = CreateConstantBuffer(0.9f, sampleCount, channels: 1);
+        using var loudNode = CreateNode();
+        loudNode.AddInput(new BufferReplayNode(loud));
+        using var loudOut = loudNode.Process(CreateContext(MediaTime.Zero, MediaTime.FromSeconds(0.5)));
+
+        using var quiet = CreateConstantBuffer(0.003f, sampleCount, channels: 1);
+        using var quietNode = CreateNode();
+        quietNode.AddInput(new BufferReplayNode(quiet));
+        using var quietOut = quietNode.Process(CreateContext(MediaTime.Zero, MediaTime.FromSeconds(0.5)));
+
+        Assert.That(loudOut.ChannelCount, Is.EqualTo(1));
+        Assert.That(PeakDb(loudOut, sampleCount / 2), Is.EqualTo(PeakDb(loud, 0)).Within(1f));
+        Assert.That(PeakDb(quietOut, sampleCount / 2), Is.LessThan(PeakDb(quiet, 0) - 40f));
+    }
+
+    [Test]
+    public void Process_AnimatedPath_SmoothAcrossChunkBoundary()
+    {
+        const int chunkSize = 1024;
+        const int sampleCount = chunkSize * 3 + 137;
+        using var input = CreateConstantBuffer(0.9f, sampleCount);
+
+        using var node = CreateNode(attack: 5f);
+        node.Threshold.SetKeyFrameAnimation(Ramp(-40f, -40f, MediaTime.FromSeconds(sampleCount / (double)SampleRate)));
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(MediaTime.Zero, MediaTime.FromSeconds(sampleCount / (double)SampleRate)));
+
+        var data = output.GetChannelData(0);
+        for (int boundary = chunkSize; boundary < sampleCount; boundary += chunkSize)
+        {
+            float prevDelta = MathF.Abs(data[boundary - 1] - data[boundary - 2]);
+            float boundaryDelta = MathF.Abs(data[boundary] - data[boundary - 1]);
+            Assert.That(boundaryDelta, Is.LessThanOrEqualTo(prevDelta + 0.01f),
+                $"Discontinuity at chunk boundary {boundary}: prevDelta={prevDelta:F6}, boundaryDelta={boundaryDelta:F6}");
+        }
+    }
+
+    [Test]
+    public void Process_RangeZero_IsExactIdentity()
+    {
+        const int loudSamples = SampleRate / 4;
+        const int sampleCount = SampleRate / 2;
+        using var input = MakeTwoPhaseBuffer(0.9f, 0.003f, loudSamples, sampleCount);
+        using var node = CreateNode(range: 0f);
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(MediaTime.Zero, MediaTime.FromSeconds(sampleCount / (double)SampleRate)));
+
+        for (int ch = 0; ch < input.ChannelCount; ch++)
+        {
+            var inData = input.GetChannelData(ch);
+            var outData = output.GetChannelData(ch);
+            for (int i = 0; i < sampleCount; i++)
+            {
+                Assert.That(outData[i], Is.EqualTo(inData[i]),
+                    $"Range=0 must be exact identity, but [{ch}][{i}] output={outData[i]} != input={inData[i]}");
+            }
+        }
+    }
+
+    [Test]
+    public void Process_OneChannelNaN_GatesFromValidChannel()
+    {
+        const int sampleCount = SampleRate / 2;
+        using var input = CreateBuffer(2, sampleCount, (ch, _) => ch == 0 ? float.NaN : 0.9f);
+        using var node = CreateNode();
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(MediaTime.Zero, MediaTime.FromSeconds(sampleCount / (double)SampleRate)));
+
+        for (int ch = 0; ch < output.ChannelCount; ch++)
+        {
+            var data = output.GetChannelData(ch);
+            for (int i = 0; i < output.SampleCount; i++)
+            {
+                Assert.That(float.IsFinite(data[i]), Is.True,
+                    $"Output sample [{ch}][{i}] = {data[i]} is not finite");
+            }
+        }
+
+        float validPeakDb = PeakDb(output, sampleCount / 2, channel: 1);
+        Assert.That(validPeakDb, Is.EqualTo(20f * MathF.Log10(0.9f)).Within(1f),
+            $"Valid channel should open the gate and pass at unity despite NaN in the other channel; got {validPeakDb:F2} dB");
+    }
+
+    // Covers linked-peak guards in the stereo/surround and static/animated paths.
+    [TestCase(2, 1, false)]
+    [TestCase(2, 4, false)]
+    [TestCase(2, 4, true)]
+    [TestCase(4, 4, false)]
+    [TestCase(4, 4, true)]
+    public void Process_OneChannelInfinity_DoesNotOpenGateForValidChannels(int channels, int corruptSamples, bool animated)
+    {
+        // Without the guard, Infinity opens the linked gate for the hold and release window.
+        const int sampleCount = SampleRate / 2;
+        const float quiet = 0.003f; // ≈-50 dB, below the -40 dB threshold
+        const int holdSamples = (int)(10f * 0.001f * SampleRate);
+        var duration = MediaTime.FromSeconds(sampleCount / (double)SampleRate);
+        using var input = CreateBuffer(channels, sampleCount, (_, _) => quiet);
+        for (int i = 0; i < corruptSamples; i++)
+        {
+            input.GetChannelData(0)[i] = float.PositiveInfinity;
+        }
+
+        using var node = CreateNode();
+        if (animated)
+        {
+            node.Threshold.SetKeyFrameAnimation(Ramp(-40f, -40f, duration));
+        }
+        node.AddInput(new BufferReplayNode(input));
+        using var output = node.Process(CreateContext(MediaTime.Zero, duration));
+
+        for (int ch = 0; ch < output.ChannelCount; ch++)
+        {
+            var data = output.GetChannelData(ch);
+            for (int i = 0; i < output.SampleCount; i++)
+            {
+                Assert.That(float.IsFinite(data[i]), Is.True,
+                    $"Output sample [{ch}][{i}] = {data[i]} is not finite");
+            }
+        }
+
+        float quietDb = 20f * MathF.Log10(quiet);
+        float peakDb = PeakDb(output, corruptSamples, holdSamples);
+        Assert.That(peakDb, Is.LessThan(quietDb - 40f),
+            $"Every finite channel is below the threshold, so the gate must stay shut after the corrupt " +
+            $"sample; the hold window peaked at {peakDb:F2} dB against a {quietDb:F2} dB input.");
+    }
+
+    [Test]
+    public void Process_MinThreshold_DigitalSilenceDoesNotOpenGate()
+    {
+        const int silenceSamples = SampleRate / 5;
+        const int sampleCount = SampleRate / 2;
+        using var input = CreateBuffer(1, sampleCount, (_, i) => i < silenceSamples ? 0f : 0.9f);
+        using var node = CreateNode(threshold: -100f, attack: 50f, hold: 0f, release: 100f, range: -60f);
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(MediaTime.Zero, MediaTime.FromSeconds(sampleCount / (double)SampleRate)));
+
+        int probeWidth = SampleRate / 1000;
+        float onsetPeakDb = PeakDb(output, silenceSamples, probeWidth);
+        Assert.That(onsetPeakDb, Is.LessThan(-20f),
+            $"Digital silence at min threshold must keep the gate closed; loud onset should ramp from closed but measured {onsetPeakDb:F2} dB");
+    }
+
+    [Test]
+    public void Process_BelowThresholdLeadIn_StartsAtRangeFloorNotFullMute()
+    {
+        const int sampleCount = SampleRate / 10;
+        const float rangeDb = -20f;
+        const float amplitude = 0.01f; // ≈-40 dB, below the -30 dB threshold
+        using var input = CreateConstantBuffer(amplitude, sampleCount);
+        using var node = CreateNode(threshold: -30f, attack: 100f, hold: 0f, release: 100f, range: rangeDb);
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(MediaTime.Zero, MediaTime.FromSeconds(sampleCount / (double)SampleRate)));
+
+        float firstGainDb = 20f * MathF.Log10(MathF.Abs(output.GetChannelData(0)[0]) / amplitude);
+        Assert.That(firstGainDb, Is.EqualTo(rangeDb).Within(2f),
+            $"Below-threshold lead-in should start at the Range floor ({rangeDb} dB), but first-sample gain was " +
+            $"{firstGainDb:F2} dB (a value near -100 dB indicates a fade-in from the reset sentinel).");
+    }
+
+    [TestCase(-1L)]
+    [TestCase(0L)]
+    [TestCase(1L)]
+    public void Process_OneTickBoundaryRounding_DoesNotResetGate(long tickOffset)
+    {
+        const int chunkSamples = SampleRate / 10;
+        var chunkDuration = MediaTime.FromSeconds(chunkSamples / (double)SampleRate);
+        var ctx1 = CreateContext(MediaTime.Zero, chunkDuration);
+        var ctx2 = CreateContext(chunkDuration + MediaTime.FromTimeSpan(TimeSpan.FromTicks(tickOffset)), chunkDuration);
+
+        using var node = CreateNode();
+        using var warmupInput = CreateConstantBuffer(0.9f, chunkSamples);
+        node.AddInput(new BufferReplayNode(warmupInput));
+        using var warmup = node.Process(ctx1);
+        node.ClearInputs();
+        using var followInput = CreateConstantBuffer(0.9f, chunkSamples);
+        node.AddInput(new BufferReplayNode(followInput));
+        using var followOutput = node.Process(ctx2);
+
+        using var nodeFresh = CreateNode();
+        using var freshInput = CreateConstantBuffer(0.9f, chunkSamples);
+        nodeFresh.AddInput(new BufferReplayNode(freshInput));
+        using var freshOutput = nodeFresh.Process(ctx1);
+
+        float continuingFirst = MathF.Abs(followOutput.GetChannelData(0)[0]);
+        float freshFirst = MathF.Abs(freshOutput.GetChannelData(0)[0]);
+        Assert.That(continuingFirst, Is.GreaterThan(freshFirst),
+            $"A one-tick boundary rounding must not reset the gate (continuing≈{continuingFirst:F4}, fresh≈{freshFirst:F4}).");
+    }
+
+    [Test]
+    public void Process_Hold_KeepsGateOpenForEveryConfiguredSample()
+    {
+        const int holdSamples = 1;
+        const float holdMs = holdSamples * 1000f / SampleRate;
+        const int loudSamples = SampleRate / 100;
+        const int sampleCount = loudSamples + 8;
+        using var input = CreateBuffer(1, sampleCount, (_, i) => i < loudSamples ? 0.9f : 0.003f);
+        using var node = CreateNode(threshold: -40f, attack: 0.1f, hold: holdMs, release: 1f, range: -60f);
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(MediaTime.Zero, MediaTime.FromSeconds(sampleCount / (double)SampleRate)));
+
+        var data = output.GetChannelData(0);
+        float heldGain = MathF.Abs(data[loudSamples]) / 0.003f;
+        float releasedGain = MathF.Abs(data[loudSamples + 1]) / 0.003f;
+
+        Assert.That(heldGain, Is.EqualTo(1f).Within(0.01f),
+            $"A {holdSamples}-sample hold must keep the first below-threshold sample fully open, but its gain was {heldGain:F4}.");
+        Assert.That(releasedGain, Is.LessThan(heldGain),
+            $"The sample after the hold window must have started releasing (held≈{heldGain:F4}, released≈{releasedGain:F4}).");
+    }
+
+    [TestCase(float.NaN)]
+    [TestCase(0f)]
+    public void Process_NonFiniteValue_FallsBackToDeclaredConstant(float thresholdDefault)
+    {
+        const int sampleCount = SampleRate / 4;
+        using var input = CreateConstantBuffer(0.9f, sampleCount);
+
+        using var node = CreateNode(threshold: thresholdDefault, attack: float.NaN, hold: float.NaN, release: float.NaN, range: float.NaN);
+        node.Threshold.Value = float.NaN;
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(MediaTime.Zero, MediaTime.FromSeconds(0.25)));
+
+        for (int ch = 0; ch < output.ChannelCount; ch++)
+        {
+            var data = output.GetChannelData(ch);
+            for (int i = 0; i < output.SampleCount; i++)
+            {
+                Assert.That(float.IsFinite(data[i]), Is.True,
+                    $"Output sample [{ch}][{i}] = {data[i]} is not finite");
+            }
+        }
+
+        float steadyPeakDb = PeakDb(output, sampleCount / 2);
+        Assert.That(steadyPeakDb, Is.EqualTo(PeakDb(input, 0)).Within(1f),
+            $"With a non-finite value the declared constants must apply, but the tail measured {steadyPeakDb:F2} dB.");
+    }
+
+    [Test]
+    public void Process_LinkedSurround_OpensEveryChannelFromLoudestChannel()
+    {
+        const int sampleCount = SampleRate / 2;
+        const int channels = 4;
+        const float loud = 0.9f;
+        const float quiet = 0.0005f; // ≈-66 dB, below the -40 dB threshold
+        float[] amps = [quiet, quiet, loud, quiet];
+        using var input = CreateBuffer(channels, sampleCount, (ch, _) => amps[ch]);
+
+        using var node = CreateNode();
+        node.AddInput(new BufferReplayNode(input));
+        using var output = node.Process(CreateContext(MediaTime.Zero, MediaTime.FromSeconds(0.5)));
+
+        Assert.That(output.ChannelCount, Is.EqualTo(channels));
+
+        int steadyStart = sampleCount / 2;
+        Assert.That(PeakDb(output, steadyStart, channel: 2), Is.EqualTo(20f * MathF.Log10(loud)).Within(1f),
+            "The loudest channel must open the gate and pass at unity.");
+
+        float expectedQuietDb = 20f * MathF.Log10(quiet);
+        foreach (int ch in new[] { 0, 1, 3 })
+        {
+            Assert.That(PeakDb(output, steadyStart, channel: ch), Is.EqualTo(expectedQuietDb).Within(1f),
+                $"Channel {ch} must pass at unity because channel 2 holds the linked gate open.");
+        }
+    }
+
+    [Test]
+    public void Process_StaticAndAnimatedPaths_MatchForSurroundBuffer()
+    {
+        // Distinct channel levels expose detector or channel mix-ups in either surround path.
+        const int loudSamples = SampleRate / 4;
+        const int sampleCount = SampleRate / 2;
+        const int channels = 4;
+        var duration = MediaTime.FromSeconds(sampleCount / (double)SampleRate);
+        using var input = CreateBuffer(
+            channels, sampleCount,
+            (ch, i) => ch == 2 ? (i < loudSamples ? 0.9f : 0.003f) : 0.0002f * (ch + 1));
+
+        using var staticNode = CreateNode(threshold: -40f, attack: 2f, hold: 5f, release: 30f, range: -50f);
+        staticNode.AddInput(new BufferReplayNode(input));
+        using var staticOut = staticNode.Process(CreateContext(MediaTime.Zero, duration));
+
+        using var animatedNode = CreateNode(attack: 2f, hold: 5f, release: 30f, range: -50f);
+        animatedNode.Threshold.SetKeyFrameAnimation(Ramp(-40f, -40f, duration));
+        animatedNode.AddInput(new BufferReplayNode(input));
+        using var animatedOut = animatedNode.Process(CreateContext(MediaTime.Zero, duration));
+
+        Assert.That(animatedOut.ChannelCount, Is.EqualTo(channels));
+        for (int ch = 0; ch < channels; ch++)
+        {
+            var s = staticOut.GetChannelData(ch);
+            var a = animatedOut.GetChannelData(ch);
+            for (int i = 0; i < sampleCount; i++)
+            {
+                Assert.That(a[i], Is.EqualTo(s[i]).Within(1e-4f),
+                    $"Static and animated surround paths diverged at [{ch}][{i}]: static={s[i]}, animated={a[i]}");
+            }
+        }
+    }
+
+    [Test]
+    public void Process_AnimatedOutOfRangeParameter_LogsClampWarningOncePerParameter()
+    {
+        const int sampleCount = SampleRate / 4;
+        using var input = CreateConstantBuffer(0.9f, sampleCount);
+
+        using var node = CreateNode();
+        node.Attack.SetKeyFrameAnimation(Ramp(1e9f, 1e9f, MediaTime.FromSeconds(0.25)));
+        node.AddInput(new BufferReplayNode(input));
+
+        using var output = node.Process(CreateContext(MediaTime.Zero, MediaTime.FromSeconds(0.25)));
+
+        Assert.That(node.ClampWarnings, Is.EqualTo(1),
+            "An out-of-range animated Attack must warn exactly once for the whole chunk.");
+    }
+
+    [Test]
+    public void Process_ZeroHold_ModulatesLowFrequencyGainAcrossZeroCrossings()
+    {
+        // With an unsmoothed detector, zero Hold and fast Release pump near zero crossings.
+        const int sampleCount = SampleRate / 4;
+        const float amplitude = 0.1f; // ≈-20 dB, well above the -40 dB threshold
+        const float thresholdLinear = 0.01f; // the -40 dB threshold in linear terms
+        var duration = MediaTime.FromSeconds(sampleCount / (double)SampleRate);
+        using var input = CreateSineBuffer(amplitude, 50f, sampleCount, channels: 1);
+
+        using var fastNode = CreateNode(threshold: -40f, attack: 0.1f, hold: MinHoldMs, release: MinReleaseMs, range: -60f);
+        fastNode.AddInput(new BufferReplayNode(input));
+        using var fastOut = fastNode.Process(CreateContext(MediaTime.Zero, duration));
+
+        using var defaultNode = CreateNode(
+            threshold: DefaultThresholdDb, attack: DefaultAttackMs, hold: DefaultHoldMs,
+            release: DefaultReleaseMs, range: DefaultRangeDb);
+        defaultNode.AddInput(new BufferReplayNode(input));
+        using var defaultOut = defaultNode.Process(CreateContext(MediaTime.Zero, duration));
+
+        int steadyStart = sampleCount / 2;
+        float fastMinGain = MinGainWhereInputIsAudible(input, fastOut, steadyStart, thresholdLinear);
+        float defaultMinGain = MinGainWhereInputIsAudible(input, defaultOut, steadyStart, thresholdLinear);
+
+        Assert.That(fastMinGain, Is.LessThan(0.2f),
+            $"Hold=0 with the fastest Release is expected to pump the gain near zero crossings, but the " +
+            $"minimum gain was {fastMinGain:F4} — if this rose, detector smoothing changed.");
+        Assert.That(defaultMinGain, Is.GreaterThan(0.99f),
+            $"The default Hold/Release must hold the gate fully open across zero crossings, but the " +
+            $"minimum gain was {defaultMinGain:F4}.");
+    }
+}
