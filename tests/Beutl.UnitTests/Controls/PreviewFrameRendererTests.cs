@@ -300,3 +300,305 @@ public sealed class PreviewFrameRendererTests
             skia.PurgeUnlockedResources(scratchResourcesOnly: false);
             using BtlBitmap frame = CreatePatternFrame(1280, 720);
             using SKSurface surface = CreateGpuSurface(skia, 320, 180);
+            long limit = skia.GetResourceCacheLimit();
+            // Enough frames that their textures would fill the budget one and a half times.
+            long count = limit * 3 / 2 / (1280 * 720 * 8) + 1;
+            long before = TextureBytes(skia);
+            for (int i = 0; i < count; i++)
+            {
+                frame.GetPixelSpan<Half>()[i * 4] = (Half)0.5f;
+                Draw(surface.Canvas, frame, SKRect.Create(1280, 720), SKRect.Create(320, 180),
+                    UIToneMappingOperator.Reinhard);
+                skia.Flush(submit: true, synchronous: true);
+            }
+
+            long grown = TextureBytes(skia) - before;
+            skia.PurgeUnlockedResources(scratchResourcesOnly: false);
+            Assert.That(grown, Is.LessThanOrEqualTo(limit), $"{count} frames");
+        });
+    }
+
+    // The preview shares its context with the rest of the window, whose pictures Skia keeps as textures within a budget.
+    [Test]
+    public void New_frames_leave_the_textures_of_other_pictures_in_the_gpu_cache()
+    {
+        IGraphicsContext context = VulkanTestEnvironment.EnsureAvailable();
+
+        VulkanTestEnvironment.InvokeOnRenderThread(() =>
+        {
+            GRContext skia = context.SkiaContext;
+            long limit = skia.GetResourceCacheLimit();
+            using BtlBitmap frame = CreatePatternFrame(1920, 1080);
+            SKImage[] pictures = [.. Enumerable.Range(1, 8).Select(i => CreatePicture(333, 77, (byte)(i * 30)))];
+            try
+            {
+                skia.PurgeUnlockedResources(scratchResourcesOnly: false);
+                skia.GetResourceCacheUsage(out _, out long held);
+                // Avalonia's default budget, under which the app draws its preview, beyond what is still held.
+                skia.SetResourceCacheLimit(held + 1024 * 600 * 4 * 12);
+                using SKSurface surface = CreateGpuSurface(skia, 320, 180);
+                foreach (SKImage picture in pictures)
+                    surface.Canvas.DrawImage(picture, 0, 0, SKSamplingOptions.Default, null);
+                skia.Flush(submit: true, synchronous: true);
+                Assert.That(CountTextures(skia, 333 * 77 * 4), Is.EqualTo(pictures.Length), "Nothing to lose.");
+
+                for (int i = 0; i < 4; i++)
+                {
+                    Draw(surface.Canvas, frame, SKRect.Create(1920, 1080), SKRect.Create(320, 180),
+                        UIToneMappingOperator.Reinhard);
+                    skia.Flush(submit: true, synchronous: true);
+                }
+
+                Assert.That(CountTextures(skia, 333 * 77 * 4), Is.EqualTo(pictures.Length));
+            }
+            finally
+            {
+                skia.SetResourceCacheLimit(limit);
+                foreach (SKImage picture in pictures)
+                    picture.Dispose();
+            }
+        });
+    }
+
+    private static SKImage CreatePicture(int width, int height, byte red)
+    {
+        using var bitmap = new SKBitmap(new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul));
+        bitmap.Erase(new SKColor(red, 100, 200));
+        return SKImage.FromBitmap(bitmap);
+    }
+
+    private static int CountTextures(GRContext skia, int bytes)
+    {
+        using var textures = new TextureSizes();
+        skia.DumpMemoryStatistics(textures);
+        return textures.Bytes.Count(size => size == (ulong)bytes);
+    }
+
+    private static long TextureBytes(GRContext skia)
+    {
+        using var textures = new TextureSizes();
+        skia.DumpMemoryStatistics(textures);
+        return textures.Bytes.Sum(size => (long)size);
+    }
+
+    private static SKImage CreateLinearWhite()
+    {
+        var info = new SKImageInfo(4, 4, SKColorType.RgbaF16, SKAlphaType.Premul, SKColorSpace.CreateSrgbLinear());
+        using SKSurface surface = SKSurface.Create(info);
+        surface.Canvas.Clear(SKColors.White);
+        return surface.Snapshot();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static SKColor DrawToneMapped(SKImage image, int count)
+    {
+        var info = new SKImageInfo(4, 4, SKColorType.Rgba8888, SKAlphaType.Premul);
+        using SKSurface surface = SKSurface.Create(info);
+        SKRect rect = SKRect.Create(4, 4);
+        for (int i = 0; i < count; i++)
+        {
+            PreviewFrameRenderer.Draw(surface.Canvas, image, rect, rect, BitmapInterpolationMode.LowQuality,
+                UIToneMappingOperator.Reinhard, 0f);
+        }
+
+        using var bitmap = new SKBitmap(info);
+        Assert.That(surface.ReadPixels(info, bitmap.GetPixels(), info.RowBytes, 0, 0), Is.True);
+        return bitmap.GetPixel(2, 2);
+    }
+
+    // By default as the player draws: its cubic sampling gives way to linear sampling with mipmaps under a tone
+    // mapper.
+    private static void Draw(SKCanvas canvas, BtlBitmap frame, SKRect source, SKRect dest, UIToneMappingOperator tone,
+        float exposure = 0f, BitmapInterpolationMode interpolation = BitmapInterpolationMode.HighQuality)
+        => PreviewFrameRenderer.Draw(canvas, frame, source, dest, interpolation, tone, exposure);
+
+    // A recording canvas has no GPU context, so it keeps the frame in main memory, and playing it back draws the frame
+    // as the preview drew every frame before: with mipmaps that Skia builds on the CPU.
+    private static void DrawFromMainMemory(SKCanvas canvas, BtlBitmap frame, SKRect source, SKRect dest,
+        UIToneMappingOperator tone, float exposure = 0f,
+        BitmapInterpolationMode interpolation = BitmapInterpolationMode.HighQuality)
+    {
+        using var recorder = new SKPictureRecorder();
+        SKCanvas recording = recorder.BeginRecording(SKRect.Create(-4096, -4096, 16384, 16384));
+        Draw(recording, frame, source, dest, tone, exposure, interpolation);
+        using SKPicture picture = recorder.EndRecording();
+        canvas.DrawPicture(picture);
+    }
+
+    // The largest and the mean difference of the channels between the frame drawn from main memory and on the GPU.
+    private static (int Largest, double Mean) Difference(GRContext skia, BtlBitmap frame, SKRect source, SKRect dest,
+        int width, int height, UIToneMappingOperator tone, float exposure,
+        BitmapInterpolationMode interpolation = BitmapInterpolationMode.HighQuality)
+    {
+        byte[] before = Render(skia, width, height,
+            canvas => DrawFromMainMemory(canvas, frame, source, dest, tone, exposure, interpolation));
+        byte[] after = Render(skia, width, height,
+            canvas => Draw(canvas, frame, source, dest, tone, exposure, interpolation));
+        int largest = 0;
+        long sum = 0;
+        for (int i = 0; i < before.Length; i++)
+        {
+            int delta = Math.Abs(before[i] - after[i]);
+            largest = Math.Max(largest, delta);
+            sum += delta;
+        }
+
+        return (largest, (double)sum / before.Length);
+    }
+
+    private static byte[] Render(GRContext skia, int width, int height, Action<SKCanvas> draw)
+    {
+        using SKSurface surface = CreateGpuSurface(skia, width, height);
+        surface.Canvas.Clear(SKColors.Black);
+        draw(surface.Canvas);
+        skia.Flush(submit: true, synchronous: true);
+        return ReadPixels(surface, width, height);
+    }
+
+    // The preview's surface: 8 bits a channel and untagged.
+    private static SKSurface CreateGpuSurface(GRContext skia, int width, int height)
+        => SKSurface.Create(skia, budgeted: false,
+               new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul))
+           ?? throw new InvalidOperationException("No GPU surface.");
+
+    private static byte[] ReadPixels(SKSurface surface, int width, int height)
+    {
+        var info = new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul);
+        using var bitmap = new SKBitmap(info);
+        Assert.That(surface.ReadPixels(info, bitmap.GetPixels(), info.RowBytes, 0, 0), Is.True);
+        return bitmap.GetPixelSpan().ToArray();
+    }
+
+    private static SKColor PixelAt(byte[] pixels, int width, int x, int y)
+    {
+        int i = (y * width + x) * 4;
+        return new SKColor(pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]);
+    }
+
+    // Where the left, right, top and bottom edges of a white block on black lie, in pixels, through its middle row and
+    // column: from how much of each pixel across an edge the block covers. Reinhard is undone first, so that the
+    // coverage is read in the linear light that the mipmaps filter.
+    private static double[] Edges(byte[] pixels, int width, SKRect block)
+    {
+        static double Linear(byte value)
+        {
+            double s = value / 255.0;
+            double t = s <= 0.04045 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+            return t / (1 - t);
+        }
+
+        int cx = (int)block.MidX;
+        int cy = (int)block.MidY;
+        double inside = Linear(PixelAt(pixels, width, cx, cy).Red);
+
+        double Edge(float at, bool rising, Func<int, byte> read)
+        {
+            int start = (int)at - 4;
+            double covered = 0;
+            for (int i = start; i < start + 9; i++)
+                covered += Math.Min(Linear(read(i)) / inside, 1);
+            return rising ? start + 9 - covered : start + covered;
+        }
+
+        byte Row(int x) => PixelAt(pixels, width, x, cy).Red;
+        byte Column(int y) => PixelAt(pixels, width, cx, y).Red;
+        return
+        [
+            Edge(block.Left, rising: true, Row),
+            Edge(block.Right, rising: false, Row),
+            Edge(block.Top, rising: true, Column),
+            Edge(block.Bottom, rising: false, Column),
+        ];
+    }
+
+    // Premultiplied linear light, as the renderer's frames.
+    private static BtlBitmap CreateFrame(int width, int height,
+        Func<int, int, (float R, float G, float B, float A)> color)
+    {
+        var frame = new BtlBitmap(width, height, BitmapColorType.RgbaF16, BitmapAlphaType.Premul,
+            BitmapColorSpace.LinearSrgb);
+        Fill(frame, color);
+        return frame;
+    }
+
+    private static void Fill(BtlBitmap frame, Func<int, int, (float R, float G, float B, float A)> color)
+    {
+        Span<Half> pixels = frame.GetPixelSpan<Half>();
+        for (int y = 0; y < frame.Height; y++)
+        {
+            for (int x = 0; x < frame.Width; x++)
+            {
+                (float r, float g, float b, float a) = color(x, y);
+                int i = (y * frame.Width + x) * 4;
+                pixels[i] = (Half)(r * a);
+                pixels[i + 1] = (Half)(g * a);
+                pixels[i + 2] = (Half)(b * a);
+                pixels[i + 3] = (Half)a;
+            }
+        }
+    }
+
+    // Values up to 8, half-transparent and transparent bands, and one and two pixel wide lines over gradients.
+    private static BtlBitmap CreatePatternFrame(int width, int height)
+        => CreateFrame(width, height, (x, y) =>
+        {
+            float u = (float)x / (width - 1);
+            float v = (float)y / (height - 1);
+            (float r, float g, float b) = (8 * u, 4 * v, 1 - u);
+            if (x % 7 == 0 || y % 11 == 0)
+                (r, g, b) = (6, 6, 6);
+            else if (x % 13 < 2)
+                (r, g, b) = (0, 0, 0);
+
+            float a = v is > 0.55f and < 0.75f ? 0.4f : v is >= 0.75f and < 0.85f && u is > 0.2f and < 0.8f ? 0f : 1f;
+            return (r, g, b, a);
+        });
+
+    // Like a video frame: a soft gradient, two round shapes with one far above 1, a rule and blocks like words.
+    private static BtlBitmap CreateSceneFrame(int width, int height)
+    {
+        float size = Math.Min(width, height);
+        return CreateFrame(width, height, (x, y) =>
+        {
+            float u = (float)x / width;
+            float v = (float)y / height;
+            (float r, float g, float b) = (0.05f + 0.35f * u, 0.08f + 0.25f * v, 0.2f + 0.3f * (1 - u) * (1 - v));
+
+            float first = Math.Clamp(
+                0.18f * size - float.Hypot(x - 0.3f * width, y - 0.4f * height) + 0.5f, 0f, 1f);
+            (r, g, b) = (float.Lerp(r, 5f, first), float.Lerp(g, 3f, first), float.Lerp(b, 1f, first));
+            float second = Math.Clamp(
+                0.22f * size - float.Hypot(x - 0.72f * width, y - 0.55f * height) + 0.5f, 0f, 1f);
+            (r, g, b) = (float.Lerp(r, 0.6f, second), float.Lerp(g, 0.6f, second), float.Lerp(b, 0.6f, second));
+
+            int rule = (int)(0.82f * height);
+            if (y == rule || y == rule + 1)
+                (r, g, b) = (1, 1, 1);
+            if (v is > 0.86f and < 0.93f && u is > 0.1f and < 0.9f && x / 9 % 3 != 0 && (x % 4 < 2 || y % 6 < 2))
+                (r, g, b) = (0.9f, 0.9f, 0.9f);
+
+            return (r, g, b, 1f);
+        });
+    }
+
+    // The sizes of the textures in Skia's resource cache, which its memory dump calls surfaces.
+    private sealed class TextureSizes() : SKTraceMemoryDump(detailedDump: true, dumpWrappedObjects: false)
+    {
+        private readonly Dictionary<string, ulong> _sizes = [];
+        private readonly HashSet<string> _textures = [];
+
+        public IEnumerable<ulong> Bytes => _textures.Select(name => _sizes[name]);
+
+        protected override void OnDumpNumericValue(string dumpName, string valueName, string units, ulong value)
+        {
+            if (valueName == "size")
+                _sizes[dumpName] = value;
+        }
+
+        protected override void OnDumpStringValue(string dumpName, string valueName, string value)
+        {
+            if (valueName == "type" && value == "Surface")
+                _textures.Add(dumpName);
+        }
+    }
+}

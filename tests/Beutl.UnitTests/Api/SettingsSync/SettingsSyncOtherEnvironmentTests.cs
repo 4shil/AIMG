@@ -296,3 +296,301 @@ public sealed class SettingsSyncOtherEnvironmentTests
 
         await here.SyncAsync();
         Assert.That(CloudOwnValue(CacheSizeKey, there.EnvironmentId)!.GetValue<double>(), Is.EqualTo(321));
+    }
+
+    // The keys an apply leaves alone here are those with a pending edit that changes this environment. An edit for
+    // another environment does not: the setting's default still applies here.
+    [Test]
+    public async Task An_entry_for_another_environment_does_not_keep_its_setting_from_applying_here()
+    {
+        (SettingsSyncTestProcess here, SettingsSyncTestProcess there) = await LaunchTwoAsync();
+        using SettingsSyncEnvironmentEditSession session = here.Service.EditEnvironment(there.EnvironmentId)!;
+        int before = here.Configuration.TerminalConfig.FontSize.Value;
+        // Another environment changed the default.
+        _server.Update(Account, Settings, content => content["values"]![FontSizeKey]!["default"] = before + 4);
+
+        // Recorded after the cycle read the outbox, so the entry is still there when the cycle applies.
+        ArmBeforeTheApply(here, () => session.Configuration.TerminalConfig.FontSize.Value = before + 2);
+        await here.SyncAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(here.Outbox.Select(entry => (entry.Key, entry.EnvironmentId)),
+                Is.EqualTo(new[] { (FontSizeKey, (string?)there.EnvironmentId) }));
+            Assert.That(here.Configuration.TerminalConfig.FontSize.Value, Is.EqualTo(before + 4), "The new default applies here.");
+            Assert.That(session.Configuration.TerminalConfig.FontSize.Value, Is.EqualTo(before + 2));
+        });
+    }
+
+    [Test]
+    public async Task What_changes_the_session_s_configuration_while_recording_is_suspended_is_not_recorded()
+    {
+        (SettingsSyncTestProcess here, SettingsSyncTestProcess there) = await LaunchTwoAsync();
+        using SettingsSyncEnvironmentEditSession session = here.Service.EditEnvironment(there.EnvironmentId)!;
+
+        // What a settings page writes while it is created: a number put back into its range.
+        using (session.SuspendRecording())
+        {
+            using (session.SuspendRecording())
+                session.Configuration.EditorConfig.FrameCacheMaxSize.Value = 4096;
+
+            session.Configuration.EditorConfig.IdleUnloadTimeoutMinutes.Value = 7;
+        }
+
+        Assert.That(here.Outbox, Is.Empty);
+
+        // The result is how the configuration is from here on: an edit of another setting of the section records that
+        // setting alone.
+        session.Configuration.EditorConfig.SeekOnTimelineClick.Value = false;
+
+        Assert.That(here.Outbox.Select(entry => entry.Key), Is.EqualTo(new[] { SeekKey }));
+    }
+
+    [Test]
+    public async Task A_setting_the_other_environment_has_no_value_of_is_not_written()
+    {
+        (SettingsSyncTestProcess here, SettingsSyncTestProcess there) = await LaunchTwoAsync();
+        // As an environment whose build does not know the setting, and so never uploaded its own value.
+        _server.Update(Account, Settings, content =>
+            ((JsonObject)content["values"]![CacheSizeKey]!["environments"]!).Remove(there.EnvironmentId));
+        await here.SyncAsync();
+        using SettingsSyncEnvironmentEditSession session = here.Service.EditEnvironment(there.EnvironmentId)!;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(session.HasValue(CacheSizeKey), Is.False);
+            Assert.That(session.HasValue(SeekKey), Is.True, "A Shared setting has the default.");
+            // The dialog hides its row; the configuration keeps this PC's value for it.
+            Assert.That(session.Configuration.EditorConfig.FrameCacheMaxSize.Value, Is.EqualTo(1234));
+        });
+
+        session.Configuration.EditorConfig.FrameCacheMaxSize.Value = 321;
+
+        Assert.That(here.Outbox, Is.Empty);
+    }
+
+    [Test]
+    public async Task Using_the_default_removes_the_other_environment_s_own_value()
+    {
+        (SettingsSyncTestProcess here, SettingsSyncTestProcess there) = await LaunchTwoAsync();
+        await SplitThereAsync(there, () => there.Configuration.EditorConfig.SeekOnTimelineClick.Value = false);
+        await here.SyncAsync();
+        using SettingsSyncEnvironmentEditSession session = here.Service.EditEnvironment(there.EnvironmentId)!;
+        Assert.That(session.Configuration.EditorConfig.SeekOnTimelineClick.Value, Is.False);
+
+        await session.UseDefaultAsync(SeekKey);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(CloudOwnValue(SeekKey, there.EnvironmentId), Is.Null);
+            Assert.That(CloudDefault(SeekKey)!.GetValue<bool>(), Is.True);
+            Assert.That(session.Configuration.EditorConfig.SeekOnTimelineClick.Value, Is.True);
+            Assert.That(here.Configuration.EditorConfig.SeekOnTimelineClick.Value, Is.True);
+            Assert.That(here.Outbox, Is.Empty);
+        });
+
+        await there.SyncAsync();
+        Assert.That(there.Configuration.EditorConfig.SeekOnTimelineClick.Value, Is.True);
+
+        Assert.That(
+            async () => await session.UseDefaultAsync(CacheSizeKey), Throws.ArgumentException,
+            "A per-environment setting has no default to go back to.");
+    }
+
+    // "Set every environment to this value" removes every environment's own value, also one written here a moment ago.
+    [Test]
+    public async Task Setting_every_environment_replaces_a_pending_write_for_another_environment()
+    {
+        (SettingsSyncTestProcess here, SettingsSyncTestProcess there) = await LaunchTwoAsync();
+        using SettingsSyncEnvironmentEditSession session = here.Service.EditEnvironment(there.EnvironmentId)!;
+        session.Configuration.EditorConfig.SeekOnTimelineClick.Value = false;
+
+        await here.Service.SetEveryEnvironmentAsync(SeekKey, JsonValue.Create(true));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(CloudSlots(SeekKey).ContainsKey("environments"), Is.False);
+            Assert.That(CloudDefault(SeekKey)!.GetValue<bool>(), Is.True);
+            Assert.That(session.Configuration.EditorConfig.SeekOnTimelineClick.Value, Is.True);
+            Assert.That(here.Outbox, Is.Empty);
+        });
+    }
+
+    [Test]
+    public async Task A_session_starts_only_for_a_listed_environment_while_sync_is_on_for_settings()
+    {
+        (SettingsSyncTestProcess here, SettingsSyncTestProcess there) = await LaunchTwoAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(() => here.Service.EditEnvironment(here.EnvironmentId), Throws.ArgumentException);
+            Assert.That(here.Service.EditEnvironment("no-such-environment"), Is.Null);
+        });
+
+        using SettingsSyncEnvironmentEditSession session = here.Service.EditEnvironment(there.EnvironmentId)!;
+        await here.Service.DisableAsync([Settings]);
+
+        Assert.That(here.Service.EditEnvironment(there.EnvironmentId), Is.Null);
+        session.Configuration.EditorConfig.SeekOnTimelineClick.Value = false;
+        Assert.Multiple(() =>
+        {
+            Assert.That(session.IsEnded, Is.True);
+            Assert.That(here.Outbox, Is.Empty);
+        });
+    }
+
+    // Several Beutl builds can run on one home, and an outbox outlives the build that wrote it. A build from before
+    // #5192 reads every entry of "entries" as one for its own environment, so the entries for other environments are a
+    // list of their own, which that build does not read.
+    [Test]
+    public async Task A_build_from_before_this_does_not_take_an_entry_for_another_environment_for_its_own()
+    {
+        (SettingsSyncTestProcess here, SettingsSyncTestProcess there) = await LaunchTwoAsync();
+        using SettingsSyncEnvironmentEditSession session = here.Service.EditEnvironment(there.EnvironmentId)!;
+        here.Configuration.EditorConfig.ClampResizeToOriginalLength.Value = false;
+        session.Configuration.EditorConfig.SeekOnTimelineClick.Value = false;
+        string file = Path.Combine(here.Store.FolderPath, "outbox.json");
+
+        OlderOutboxFile older = JsonSerializer.Deserialize<OlderOutboxFile>(File.ReadAllBytes(file), s_storeOptions)!;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(older.Entries.Select(entry => entry.Key), Is.EqualTo(new[] { "Editor.ClampResizeToOriginalLength" }));
+            Assert.That(older.AccountId, Is.EqualTo(Account));
+            Assert.That(here.Outbox.Select(entry => (entry.Key, entry.EnvironmentId)), Is.EquivalentTo(new[]
+            {
+                ("Editor.ClampResizeToOriginalLength", (string?)null),
+                (SeekKey, (string?)there.EnvironmentId),
+            }));
+        });
+
+        // That build writes the file back without the list it does not know: the entry is dropped, never pushed as
+        // this environment's own value.
+        File.WriteAllBytes(file, JsonSerializer.SerializeToUtf8Bytes(older, s_storeOptions));
+        await here.SyncAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(CloudOwnValue(SeekKey, here.EnvironmentId), Is.Null);
+            Assert.That(CloudOwnValue(SeekKey, there.EnvironmentId), Is.Null);
+            Assert.That(CloudDefault("Editor.ClampResizeToOriginalLength")!.GetValue<bool>(), Is.False);
+            Assert.That(here.Configuration.EditorConfig.SeekOnTimelineClick.Value, Is.True);
+        });
+    }
+
+    [Test]
+    public void An_entry_for_another_environment_writes_only_that_environment_s_own_value()
+    {
+        const string Here = "environment-here";
+        const string There = "environment-there";
+        var values = new JsonObject
+        {
+            [SeekKey] = new JsonObject { ["default"] = true, ["environments"] = new JsonObject { [Here] = true } },
+        };
+
+        SettingsSyncSettingsDocument.Overlay(
+            values,
+            [
+                new SettingsSyncOutboxEntry(Settings, SeekKey, SettingsSyncSlot.Environment, JsonValue.Create(false), false, 1, There),
+                // Not what a session records: only an environment's own value is written for it.
+                new SettingsSyncOutboxEntry(Settings, SeekKey, SettingsSyncSlot.Default, JsonValue.Create(false), false, 2, There),
+                new SettingsSyncOutboxEntry(Settings, SeekKey, SettingsSyncSlot.Every, JsonValue.Create(false), false, 3, There),
+                new SettingsSyncOutboxEntry(Settings, SeekKey, SettingsSyncSlot.Environment, JsonValue.Create(false), false, 4, "environment-gone"),
+            ],
+            Here,
+            new HashSet<string> { Here, There });
+
+        Assert.That(values.ToJsonString(), Is.EqualTo(new JsonObject
+        {
+            [SeekKey] = new JsonObject
+            {
+                ["default"] = true,
+                ["environments"] = new JsonObject { [Here] = true, [There] = false },
+            },
+        }.ToJsonString()));
+    }
+
+    // PC-1 with the cloud's defaults from it, and PC-2 with its own values of the per-environment settings. Each knows
+    // the other.
+    private async Task<(SettingsSyncTestProcess Here, SettingsSyncTestProcess There)> LaunchTwoAsync()
+    {
+        SettingsSyncTestProcess here = Launch("PC-1");
+        here.Configuration.EditorConfig.FrameCacheMaxSize.Value = 1234;
+        await here.Service.EnableAsync(SettingsSyncEnableChoice.ReplaceCloud);
+
+        SettingsSyncTestProcess there = Launch("PC-2");
+        there.Configuration.EditorConfig.FrameCacheMaxSize.Value = 999;
+        there.Configuration.AiAgentConfig.DefaultPermissionMode.Value = "Supervised";
+        await there.Service.EnableAsync(SettingsSyncEnableChoice.UseCloud);
+        await here.SyncAsync();
+        return (here, there);
+    }
+
+    // Runs the action right before the next cycle here applies what it wrote: an edit of this PC's goes up with that
+    // cycle, so that it writes, and the action is armed while the write is on its way.
+    private void ArmBeforeTheApply(SettingsSyncTestProcess here, Action action)
+    {
+        here.Configuration.EditorConfig.ClampResizeToOriginalLength.Value
+            = !here.Configuration.EditorConfig.ClampResizeToOriginalLength.Value;
+        bool armed = false;
+        _server.BeforePut = (_, name) =>
+        {
+            if (name == Settings && !armed)
+            {
+                armed = true;
+                here.BeforeNextUiAction = action;
+            }
+
+            return Task.CompletedTask;
+        };
+    }
+
+    // An edit there of a Shared setting as its own value, pushed.
+    private static async Task SplitThereAsync(SettingsSyncTestProcess there, Action edit)
+    {
+        there.Service.EditScope = SettingsSyncEditScope.ThisEnvironment;
+        edit();
+        there.Service.EditScope = SettingsSyncEditScope.Auto;
+        await there.SyncAsync();
+    }
+
+    private SettingsSyncTestProcess Launch(string machineName)
+    {
+        string home = Path.Combine(Path.GetTempPath(), "beutl-settings-sync-" + Guid.NewGuid().ToString("N"));
+        _homes.Add(home);
+        var process = new SettingsSyncTestProcess(_server, home, machineName);
+        _processes.Add(process);
+        process.SignIn(Account);
+        return process;
+    }
+
+    private static SettingsSyncStateFile ReadState(SettingsSyncTestProcess process)
+        => process.Store.Locked(process.Store.ReadState);
+
+    private JsonObject CloudSlots(string key) => _server.Read(Account, Settings)!["values"]![key]!.AsObject();
+
+    private JsonNode? CloudDefault(string key) => CloudSlots(key)["default"];
+
+    private JsonNode? CloudOwnValue(string key, string environmentId)
+        => _server.Read(Account, Settings)!["values"]![key]?["environments"]?[environmentId];
+
+    // outbox.json as the builds before #5192 read it: the classes of SettingsSyncModels.cs as they were.
+    private enum OlderSlot
+    {
+        Default,
+        Environment,
+        Every,
+    }
+
+    private sealed record OlderOutboxEntry(
+        string Document, string Key, OlderSlot Slot, JsonNode? Value, bool Removed, long Sequence);
+
+    private sealed class OlderOutboxFile
+    {
+        public string? AccountId { get; set; }
+
+        public long NextSequence { get; set; } = 1;
+
+        public List<OlderOutboxEntry> Entries { get; set; } = [];
+    }
+}

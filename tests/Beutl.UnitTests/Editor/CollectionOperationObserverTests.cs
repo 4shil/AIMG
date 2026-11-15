@@ -539,3 +539,544 @@ public class CollectionOperationObserverTests
             list.AddRange(addedItems);
         }
 
+        receivedOperations.Clear();
+        stale.Title.Value = "stale";
+        existing.Title.Value = "existing";
+        added.Title.Value = "added";
+
+        // Each item in the list is tracked once, and the stale item is not tracked
+        Assert.That(
+            receivedOperations.Cast<UpdatePropertyValueOperation<string>>().Select(op => op.Object),
+            Is.EqualTo(new[] { existing, added }));
+    }
+
+    [Test]
+    public void AddRangeOfSpan_UndoRedo_RestoresTheList()
+    {
+        var owner = new TestOwnerCoreObject();
+        var existing = new TestItemCoreObject { Title = { Value = "existing" } };
+        var added = new TestItemCoreObject { Title = { Value = "added" } };
+        owner.Items.Value.Add(existing);
+
+        using var harness = new HistoryHarness(owner);
+
+        // The notification lists more items than were added, so the change is recorded
+        // from the list instead
+        ReadOnlySpan<TestItemCoreObject> addedItems = [added];
+        owner.Items.Value.AddRange(addedItems);
+        harness.History.Commit("add range");
+        Assert.That(owner.Items.Value, Is.EqualTo(new[] { existing, added }));
+
+        Assert.That(harness.History.Undo(), Is.True);
+        Assert.That(owner.Items.Value, Is.EqualTo(new[] { existing }));
+
+        Assert.That(harness.History.Redo(), Is.True);
+        Assert.That(owner.Items.Value, Is.EqualTo(new[] { existing, added }));
+    }
+
+    [Test]
+    public void DuplicateItem_ShouldBeTrackedWhileTheListHoldsIt()
+    {
+        var owner = new TestOwnerCoreObject();
+        var item = new TestItemCoreObject();
+        var list = new CoreList<TestItemCoreObject> { item };
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CollectionOperationObserver<TestItemCoreObject>(
+            testObserver, list, owner, "Items", _sequenceGenerator);
+
+        // The same item twice in the list is tracked once
+        list.Add(item);
+        receivedOperations.Clear();
+        item.Title.Value = "in the list twice";
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+
+        // One occurrence removed: the item is still in the list
+        list.RemoveAt(1);
+        receivedOperations.Clear();
+        item.Title.Value = "in the list once";
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+
+        // The last occurrence removed
+        list.RemoveAt(0);
+        receivedOperations.Clear();
+        item.Title.Value = "not in the list";
+        Assert.That(receivedOperations, Is.Empty);
+    }
+
+    [Test]
+    public void Reset_WithDuplicateItem_ShouldTrackItOnce()
+    {
+        var owner = new TestOwnerCoreObject();
+        var item = new TestItemCoreObject();
+        var list = new ManuallyNotifyingCollection<TestItemCoreObject>([]);
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CollectionOperationObserver<TestItemCoreObject>(
+            testObserver, list, owner, "Items", _sequenceGenerator);
+
+        list.ResetTo([item, item]);
+        receivedOperations.Clear();
+        item.Title.Value = "in the list twice";
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+    }
+
+    [Test]
+    public void AddWithoutIndex_ShouldBeRecordedFromTheList()
+    {
+        var owner = new TestOwnerCoreObject();
+        var existing = new TestItemCoreObject { Title = { Value = "existing" } };
+        var added = new TestItemCoreObject { Title = { Value = "added" } };
+        var list = new ManuallyNotifyingCollection<TestItemCoreObject>([existing]);
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CollectionOperationObserver<TestItemCoreObject>(
+            testObserver, list, owner, "Items", _sequenceGenerator);
+
+        // The notification does not say where the item went
+        list.AddWithoutIndex(added);
+
+        // Recorded as the change of the whole list
+        Assert.That(receivedOperations, Has.Count.EqualTo(2));
+        var remove = (RemoveCollectionRangeOperation<TestItemCoreObject>)receivedOperations[0];
+        var insert = (InsertCollectionRangeOperation<TestItemCoreObject>)receivedOperations[1];
+        Assert.Multiple(() =>
+        {
+            Assert.That(remove.Index, Is.Zero);
+            Assert.That(remove.Items, Is.EqualTo(new[] { existing }));
+            Assert.That(insert.Index, Is.Zero);
+            Assert.That(insert.Items, Is.EqualTo(new[] { added, existing }));
+        });
+    }
+
+    [Test]
+    public void ItemsChangedWhilePublishingSuppressed_ShouldBeTrackedAsTheListHoldsThem()
+    {
+        var owner = new TestOwnerCoreObject();
+        var removed = new TestItemCoreObject();
+        var added = new TestItemCoreObject();
+        var list = new CoreList<TestItemCoreObject> { removed };
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CollectionOperationObserver<TestItemCoreObject>(
+            testObserver, list, owner, "Items", _sequenceGenerator);
+        using (PublishingSuppression.Enter())
+        {
+            list.Remove(removed);
+            list.Add(added);
+        }
+
+        removed.Title.Value = "untracked";
+        added.Title.Value = "tracked";
+        list.Add(removed);
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(2));
+        Assert.Multiple(() =>
+        {
+            Assert.That(receivedOperations[0], Is.TypeOf<UpdatePropertyValueOperation<string>>());
+            Assert.That(((UpdatePropertyValueOperation<string>)receivedOperations[0]).Object, Is.SameAs(added));
+            Assert.That(receivedOperations[1], Is.TypeOf<InsertCollectionRangeOperation<TestItemCoreObject>>());
+        });
+    }
+
+    #endregion
+
+    #region Move Operation Tests (EnqueueMove)
+
+    [Test]
+    public void Move_ShouldPublishMoveCollectionRangeOperation()
+    {
+        var owner = new TestOwnerCoreObject();
+        var list = new CoreList<TestItemCoreObject>
+        {
+            new() { Title = { Value = "item1" } },
+            new() { Title = { Value = "item2" } },
+            new() { Title = { Value = "item3" } }
+        };
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CollectionOperationObserver<TestItemCoreObject>(
+            testObserver, list, owner, "Items", _sequenceGenerator);
+        receivedOperations.Clear();
+
+        list.Move(0, 2);
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+        var operation = (MoveCollectionRangeOperation<TestItemCoreObject>)receivedOperations[0];
+        Assert.Multiple(() =>
+        {
+            Assert.That(operation.Object, Is.SameAs(owner));
+            Assert.That(operation.PropertyPath, Is.EqualTo("Items"));
+            Assert.That(operation.OldIndex, Is.EqualTo(0));
+            Assert.That(operation.NewIndex, Is.EqualTo(2));
+            Assert.That(operation.Count, Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public void MoveRange_ShouldPublishWithCorrectCount()
+    {
+        var owner = new TestOwnerCoreObject();
+        var list = new CoreList<TestItemCoreObject>
+        {
+            new() { Title = { Value = "item1" } },
+            new() { Title = { Value = "item2" } },
+            new() { Title = { Value = "item3" } },
+            new() { Title = { Value = "item4" } },
+            new() { Title = { Value = "item5" } }
+        };
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CollectionOperationObserver<TestItemCoreObject>(
+            testObserver, list, owner, "Items", _sequenceGenerator);
+        receivedOperations.Clear();
+
+        list.MoveRange(0, 2, 4);
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+        var operation = (MoveCollectionRangeOperation<TestItemCoreObject>)receivedOperations[0];
+        // Note: CoreList adjusts newIndex when it's after oldIndex, so the event reports newIndex=2
+        Assert.Multiple(() =>
+        {
+            Assert.That(operation.OldIndex, Is.EqualTo(0));
+            Assert.That(operation.NewIndex, Is.EqualTo(2));
+            Assert.That(operation.Count, Is.EqualTo(2));
+        });
+    }
+
+    #endregion
+
+    #region Replace Operation Tests (EnqueueReplace)
+
+    [Test]
+    public void Replace_ShouldPublishRemoveAndInsertOperations()
+    {
+        var owner = new TestOwnerCoreObject();
+        var oldItem = new TestItemCoreObject { Title = { Value = "old" } };
+        var list = new CoreList<TestItemCoreObject> { oldItem };
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CollectionOperationObserver<TestItemCoreObject>(
+            testObserver, list, owner, "Items", _sequenceGenerator);
+        receivedOperations.Clear();
+
+        var newItem = new TestItemCoreObject { Title = { Value = "new" } };
+        list[0] = newItem;
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(2));
+        Assert.That(receivedOperations[0], Is.TypeOf<RemoveCollectionRangeOperation<TestItemCoreObject>>());
+        Assert.That(receivedOperations[1], Is.TypeOf<InsertCollectionRangeOperation<TestItemCoreObject>>());
+    }
+
+    [Test]
+    public void Replace_ShouldDisposeOldChildPublisherAndCreateNew()
+    {
+        var owner = new TestOwnerCoreObject();
+        var oldItem = new TestItemCoreObject();
+        var list = new CoreList<TestItemCoreObject> { oldItem };
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CollectionOperationObserver<TestItemCoreObject>(
+            testObserver, list, owner, "Items", _sequenceGenerator);
+
+        var newItem = new TestItemCoreObject();
+        list[0] = newItem;
+        receivedOperations.Clear();
+
+        oldItem.Title.Value = "old - not tracked";
+        newItem.Title.Value = "new - tracked";
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+        var operation = (UpdatePropertyValueOperation<string>)receivedOperations[0];
+        Assert.That(operation.NewValue, Is.EqualTo("new - tracked"));
+    }
+
+    [Test]
+    public void ReplaceAll_ShouldPublishRemoveAndInsertOperations([Values] ResetBehavior resetBehavior)
+    {
+        var owner = new TestOwnerCoreObject();
+        var oldItem1 = new TestItemCoreObject { Title = { Value = "old1" } };
+        var oldItem2 = new TestItemCoreObject { Title = { Value = "old2" } };
+        // A list with ResetBehavior.Remove notifies a Remove and an Add, and one with ResetBehavior.Reset
+        // notifies a single Reset. Both are recorded the same way.
+        var list = new CoreList<TestItemCoreObject>(oldItem1, oldItem2) { ResetBehavior = resetBehavior };
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CollectionOperationObserver<TestItemCoreObject>(
+            testObserver, list, owner, "Items", _sequenceGenerator);
+        receivedOperations.Clear();
+
+        var newItems = new List<TestItemCoreObject>
+        {
+            new() { Title = { Value = "new1" } },
+            new() { Title = { Value = "new2" } },
+            new() { Title = { Value = "new3" } }
+        };
+        list.Replace(newItems);
+
+        // Recorded as Remove + Insert of the whole list
+        Assert.That(receivedOperations, Has.Count.EqualTo(2));
+        var remove = (RemoveCollectionRangeOperation<TestItemCoreObject>)receivedOperations[0];
+        var insert = (InsertCollectionRangeOperation<TestItemCoreObject>)receivedOperations[1];
+        Assert.Multiple(() =>
+        {
+            Assert.That(remove.Index, Is.Zero);
+            Assert.That(remove.Items, Is.EqualTo(new[] { oldItem1, oldItem2 }));
+            Assert.That(insert.Index, Is.Zero);
+            Assert.That(insert.Items, Is.EqualTo(newItems));
+        });
+    }
+
+    [Test]
+    public void ReplaceWithEmptyList_ShouldPublishOnlyRemoveOperation([Values] ResetBehavior resetBehavior)
+    {
+        var owner = new TestOwnerCoreObject();
+        var oldItem1 = new TestItemCoreObject();
+        var oldItem2 = new TestItemCoreObject();
+        var list = new CoreList<TestItemCoreObject>(oldItem1, oldItem2) { ResetBehavior = resetBehavior };
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CollectionOperationObserver<TestItemCoreObject>(
+            testObserver, list, owner, "Items", _sequenceGenerator);
+
+        list.Replace([]);
+        oldItem1.Title.Value = "not tracked";
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+        var remove = (RemoveCollectionRangeOperation<TestItemCoreObject>)receivedOperations[0];
+        Assert.Multiple(() =>
+        {
+            Assert.That(remove.Index, Is.Zero);
+            Assert.That(remove.Items, Is.EqualTo(new[] { oldItem1, oldItem2 }));
+        });
+    }
+
+    [Test]
+    public void ReplaceOnEmptyList_ShouldPublishOnlyInsertOperation([Values] ResetBehavior resetBehavior)
+    {
+        var owner = new TestOwnerCoreObject();
+        var list = new CoreList<TestItemCoreObject> { ResetBehavior = resetBehavior };
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CollectionOperationObserver<TestItemCoreObject>(
+            testObserver, list, owner, "Items", _sequenceGenerator);
+        var newItem = new TestItemCoreObject();
+
+        list.Replace([newItem]);
+        newItem.Title.Value = "tracked";
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(2));
+        var insert = (InsertCollectionRangeOperation<TestItemCoreObject>)receivedOperations[0];
+        Assert.Multiple(() =>
+        {
+            Assert.That(insert.Index, Is.Zero);
+            Assert.That(insert.Items, Is.EqualTo(new[] { newItem }));
+            Assert.That(receivedOperations[1], Is.TypeOf<UpdatePropertyValueOperation<string>>());
+        });
+    }
+
+    [TestCase(ResetBehavior.Remove, 2, 0)]
+    [TestCase(ResetBehavior.Remove, 3, 1)]
+    [TestCase(ResetBehavior.Remove, 1, 3)]
+    [TestCase(ResetBehavior.Remove, 0, 2)]
+    [TestCase(ResetBehavior.Reset, 2, 0)]
+    [TestCase(ResetBehavior.Reset, 3, 1)]
+    [TestCase(ResetBehavior.Reset, 1, 3)]
+    [TestCase(ResetBehavior.Reset, 0, 2)]
+    public void Replace_UndoRedo_RestoresBothLists(ResetBehavior resetBehavior, int oldCount, int newCount)
+    {
+        var owner = new TestOwnerCoreObject();
+        TestItemCoreObject[] oldItems = CreateItems("old", oldCount);
+        // When both lists have items, the first old item stays, so it is removed and inserted again.
+        int kept = Math.Min(1, Math.Min(oldCount, newCount));
+        TestItemCoreObject[] newItems = [.. oldItems.Take(kept), .. CreateItems("new", newCount - kept)];
+        owner.Items.Value = new CoreList<TestItemCoreObject>(oldItems) { ResetBehavior = resetBehavior };
+
+        using var harness = new HistoryHarness(owner);
+
+        owner.Items.Value.Replace(newItems);
+        harness.History.Commit("replace");
+        Assert.That(owner.Items.Value, Is.EqualTo(newItems));
+
+        Assert.That(harness.History.Undo(), Is.True);
+        Assert.That(owner.Items.Value, Is.EqualTo(oldItems));
+
+        Assert.That(harness.History.Redo(), Is.True);
+        Assert.That(owner.Items.Value, Is.EqualTo(newItems));
+
+        static TestItemCoreObject[] CreateItems(string prefix, int count)
+            => [.. Enumerable.Range(0, count).Select(i => new TestItemCoreObject { Title = { Value = $"{prefix}{i}" } })];
+    }
+
+    #endregion
+
+    #region Dispose Tests
+
+    [Test]
+    public void Dispose_ShouldDisposeAllChildPublishers()
+    {
+        var owner = new TestOwnerCoreObject();
+        var item1 = new TestItemCoreObject();
+        var item2 = new TestItemCoreObject();
+        var list = new CoreList<TestItemCoreObject> { item1, item2 };
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        var operationObserver = new CollectionOperationObserver<TestItemCoreObject>(
+            testObserver, list, owner, "Items", _sequenceGenerator);
+
+        operationObserver.Dispose();
+        item1.Title.Value = "should not be tracked";
+        item2.Title.Value = "should not be tracked";
+
+        Assert.That(receivedOperations, Is.Empty);
+    }
+
+    [Test]
+    public void Dispose_ShouldUnsubscribeFromCollectionChanges()
+    {
+        var owner = new TestOwnerCoreObject();
+        var list = new CoreList<TestItemCoreObject>();
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        var operationObserver = new CollectionOperationObserver<TestItemCoreObject>(
+            testObserver, list, owner, "Items", _sequenceGenerator);
+
+        operationObserver.Dispose();
+        list.Add(new TestItemCoreObject());
+
+        Assert.That(receivedOperations, Is.Empty);
+    }
+
+    [Test]
+    public void Dispose_ShouldCompleteOperationsObservable()
+    {
+        var owner = new TestOwnerCoreObject();
+        var list = new CoreList<TestItemCoreObject>();
+        var completed = false;
+        var testObserver = Observer.Create<ChangeOperation>(_ => { });
+
+        var operationObserver = new CollectionOperationObserver<TestItemCoreObject>(
+            testObserver, list, owner, "Items", _sequenceGenerator);
+
+        operationObserver.Operations.Subscribe(_ => { }, () => completed = true);
+
+        operationObserver.Dispose();
+
+        Assert.That(completed, Is.True);
+    }
+
+    #endregion
+
+    #region PropertyPathsToTrack Tests
+
+    [Test]
+    public void Constructor_WithPropertyPathsToTrack_ShouldFilterChildPublisherPaths()
+    {
+        var owner = new TestOwnerCoreObject();
+        var item = new TestItemCoreObject();
+        var list = new CoreList<TestItemCoreObject> { item };
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+        // A value-only property's value is its CurrentValue slot.
+        var propertyPathsToTrack = new HashSet<string> { "Items.Title.CurrentValue" };
+
+        using var operationObserver = new CollectionOperationObserver<TestItemCoreObject>(
+            testObserver, list, owner, "Items", _sequenceGenerator, propertyPathsToTrack);
+
+        item.Title.Value = "tracked";
+        item.Value.Value = 100; // Not in paths to track
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+        var operation = (UpdatePropertyValueOperation<string>)receivedOperations[0];
+        Assert.That(operation.PropertyPath, Is.EqualTo("Items.Title"));
+    }
+
+    [Test]
+    public void AddedItem_WithPropertyPathsToTrack_ShouldUseFilteredChildPublisher()
+    {
+        var owner = new TestOwnerCoreObject();
+        var list = new CoreList<TestItemCoreObject>();
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+        var propertyPathsToTrack = new HashSet<string> { "Items.Title.CurrentValue" };
+
+        using var operationObserver = new CollectionOperationObserver<TestItemCoreObject>(
+            testObserver, list, owner, "Items", _sequenceGenerator, propertyPathsToTrack);
+
+        var item = new TestItemCoreObject();
+        list.Add(item);
+        receivedOperations.Clear();
+
+        item.Title.Value = "tracked";
+        item.Value.Value = 100;
+
+        // Only the Title change should be tracked
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+        Assert.That(receivedOperations[0], Is.TypeOf<UpdatePropertyValueOperation<string>>());
+    }
+
+    #endregion
+
+    #region Test Helper Classes
+
+    private class TestOwnerCoreObject : CoreObject
+    {
+        public TestOwnerCoreObject()
+        {
+            ScanProperties<TestOwnerCoreObject>();
+        }
+
+        public IProperty<CoreList<TestItemCoreObject>> Items { get; } = new ValueOnlyProperty<CoreList<TestItemCoreObject>>([]);
+    }
+
+    private class TestItemCoreObject : CoreObject
+    {
+        public TestItemCoreObject()
+        {
+            ScanProperties<TestItemCoreObject>();
+        }
+
+        public IProperty<string?> Title { get; } = new ValueOnlyProperty<string?>(null);
+
+        public IProperty<int> Value { get; } = new ValueOnlyProperty<int>(default);
+    }
+
+    private sealed class ManuallyNotifyingCollection<T>(IEnumerable<T> initialItems)
+        : ObservableCollection<T>(initialItems)
+    {
+        // Swaps the items and raises a single Reset, as a CoreList with ResetBehavior.Reset does.
+        public void ResetTo(IEnumerable<T> items)
+        {
+            Items.Clear();
+            foreach (T item in items)
+            {
+                Items.Add(item);
+            }
+
+            OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+        }
+
+        // Raises an Add without the index of the item (-1), which a notification is allowed to omit.
+        public void AddWithoutIndex(T item)
+        {
+            Items.Insert(0, item);
+            OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Add, item));
+        }
+    }
+
+    #endregion
+}

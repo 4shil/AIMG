@@ -598,3 +598,604 @@ public sealed class SettingsSyncTemplatesTests
         await second.SyncAsync();
 
         Assert.Multiple(() =>
+        {
+            Assert.That(_world.CloudEntries(), Has.Count.EqualTo(4));
+            Assert.That(first.Status.PartsLeftLocal, Is.Null);
+            Assert.That(second.ObjectNames(), Is.EqualTo(new[] { "Other", "Third", "Title" }));
+        });
+    }
+
+    // Until b-editor/beutl-web#360 is deployed the server has no delete of one document and counts the parts with every
+    // other document.
+    [Test]
+    public async Task A_server_from_before_the_delete_and_the_separate_cap_still_syncs()
+    {
+        _world.Server.SupportsDelete = false;
+        _world.Server.MaxPartDocuments = null;
+        // The environments, the settings, the shortcuts and the index, and room for one part.
+        _world.Server.MaxDocuments = 5;
+        (SettingsSyncTemplatesTestProcess first, SettingsSyncTemplatesTestProcess second) = await TwoEnvironmentsAsync();
+        first.WriteNode("Glow", Node("first"));
+        first.WriteObject("Title", Object(s_title));
+        await first.NoticeAsync();
+        await second.SyncAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_world.CloudEntries().Select(pair => pair.Key), Is.EqualTo(new[] { s_glowKey }));
+            Assert.That(first.Status.Kind, Is.EqualTo(SettingsSyncStatusKind.Idle));
+            Assert.That(first.Status.EnabledDocuments, Does.Contain(Templates));
+            Assert.That(first.Status.PartsLeftLocal, Is.EqualTo(new SettingsSyncPartsLeftLocal(Templates, 0, 1)));
+            Assert.That(second.NodeNames(), Is.EqualTo(new[] { "Glow" }));
+        });
+
+        // A removal: the index drops the template, the delete is taken for done, and the part stays behind.
+        first.DeleteNode("Glow");
+        await first.NoticeAsync();
+        await second.SyncAsync();
+        Assert.Multiple(() =>
+        {
+            Assert.That(_world.CloudEntries().ContainsKey(s_glowKey), Is.False);
+            Assert.That(_world.Parts(), Does.Contain(SettingsSyncTemplatesDocument.PartName(s_glowKey)));
+            Assert.That(second.NodeNames(), Is.Empty);
+        });
+
+        // A template of that name again: it goes up over the part that was left.
+        string again = Node("again");
+        first.WriteNode("Glow", again);
+        int mark = _world.Server.Requests.Count;
+        await first.NoticeAsync();
+        await second.SyncAsync();
+        string glow = SettingsSyncTemplatesDocument.PartName(s_glowKey);
+        Assert.Multiple(() =>
+        {
+            Assert.That(_world.RequestsSince(mark).Where(IsAboutAPart).Take(3), Is.EqualTo(new[] { $"PUT {glow}", $"GET {glow}", $"PUT {glow}" }));
+            Assert.That(_world.CloudText(s_glowKey), Is.EqualTo(again));
+            Assert.That(second.ReadNode("Glow"), Is.EqualTo(again));
+        });
+    }
+
+    [TestCase(nameof(SettingsSyncEnableChoice.UseCloud))]
+    [TestCase(nameof(SettingsSyncEnableChoice.ReplaceCloud))]
+    public async Task Turning_it_on_unions_the_templates_and_the_choice_decides_one_both_sides_have(string choiceName)
+    {
+        SettingsSyncEnableChoice choice = Enum.Parse<SettingsSyncEnableChoice>(choiceName);
+        SettingsSyncTemplatesTestProcess first = await _world.LaunchAsync("PC-1");
+        SettingsSyncTemplatesTestProcess second = await _world.LaunchAsync("PC-2");
+        first.WriteObject("Title", Object(s_title, "the cloud's"));
+        first.WriteObject("Only first", Object(s_other));
+        first.WriteNode("Glow", Node("the cloud's"));
+        first.WriteNode("Only first", Node());
+        await first.Service.EnableAsync(SettingsSyncEnableChoice.ReplaceCloud);
+        second.WriteObject("Title", Object(s_title, "this environment's"));
+        second.WriteObject("Only second", Object(s_third));
+        second.WriteNode("Glow", Node("this environment's"));
+        second.WriteNode("Only second", Node());
+
+        await second.Service.EnableAsync(choice);
+        await first.SyncAsync();
+
+        string winner = choice == SettingsSyncEnableChoice.UseCloud ? "the cloud's" : "this environment's";
+        Assert.Multiple(() =>
+        {
+            foreach (SettingsSyncTemplatesTestProcess process in (SettingsSyncTemplatesTestProcess[])[first, second])
+            {
+                Assert.That(process.ObjectNames(), Is.EqualTo(new[] { "Only first", "Only second", "Title" }));
+                Assert.That(process.NodeNames(), Is.EqualTo(new[] { "Glow", "Only first", "Only second" }));
+                Assert.That(process.ReadObject("Title"), Is.EqualTo(Object(s_title, winner)));
+                Assert.That(process.ReadNode("Glow"), Is.EqualTo(Node(winner)));
+            }
+
+            Assert.That(_world.CloudEntries(), Has.Count.EqualTo(6));
+            Assert.That(_world.CloudText(s_titleKey), Is.EqualTo(Object(s_title, winner)));
+        });
+    }
+
+    // Turning it on with "use the cloud's" while the cloud's text cannot be had, here during an upload elsewhere that has
+    // written the part and not yet the index. The choice outlasts that: the next sync does not send the file here over
+    // the cloud's, and the file follows the cloud once it can. An edit made here since the choice still goes up.
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task The_clouds_text_that_could_not_be_had_when_turning_it_on_is_not_replaced_by_the_one_here(bool editedSince)
+    {
+        SettingsSyncTemplatesTestProcess first = await _world.LaunchAsync("PC-1");
+        SettingsSyncTemplatesTestProcess second = await _world.LaunchAsync("PC-2");
+        first.WriteObject("Title", Object(s_title, "the cloud's"));
+        await first.Service.EnableAsync(SettingsSyncEnableChoice.ReplaceCloud);
+        string here = Object(s_title, "this environment's");
+        second.WriteObject("Title", here);
+        string newer = Object(s_title, "the cloud's, newer");
+        _world.Server.Write(Account, SettingsSyncTemplatesDocument.PartName(s_titleKey), SettingsSyncTemplatesDocument.PartContent(newer));
+
+        await second.Service.EnableAsync(SettingsSyncEnableChoice.UseCloud);
+        Assert.That(second.ReadObject("Title"), Is.EqualTo(here));
+
+        // The upload elsewhere ends: the index names the part's text.
+        _world.Server.Update(Account, Templates, content =>
+            content["entries"]![s_titleKey]!["hash"] = SettingsSyncTemplatesDocument.HashOf(newer));
+        string edited = Object(s_title, "edited since");
+        if (editedSince)
+            second.WriteObject("Title", edited);
+
+        await second.SyncAsync();
+
+        string expected = editedSince ? edited : newer;
+        Assert.Multiple(() =>
+        {
+            Assert.That(_world.CloudText(s_titleKey), Is.EqualTo(expected));
+            Assert.That(second.ReadObject("Title"), Is.EqualTo(expected));
+        });
+    }
+
+    // Turning it on again does not read what the home synced before it was turned off: a template removed while it was
+    // off is no removal, and comes back from the cloud.
+    [Test]
+    public async Task Turning_it_on_again_unions_too()
+    {
+        (_, SettingsSyncTemplatesTestProcess second) = await TwoWithTitleAndGlowAsync();
+        await second.Service.DisableAsync([Templates]);
+        second.DeleteObject("Title");
+        second.WriteObject("Other", Object(s_other));
+        await second.SyncAsync();
+        Assert.That(_world.CloudEntries(), Has.Count.EqualTo(2));
+
+        await second.Service.EnableAsync(SettingsSyncEnableChoice.UseCloud, [Templates]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(second.ObjectNames(), Is.EqualTo(new[] { "Other", "Title" }));
+            Assert.That(_world.CloudEntries(), Has.Count.EqualTo(3));
+        });
+    }
+
+    [Test]
+    public async Task A_name_already_taken_here_gets_a_number_and_the_cloud_keeps_the_name()
+    {
+        (SettingsSyncTemplatesTestProcess first, SettingsSyncTemplatesTestProcess second) = await TwoEnvironmentsAsync();
+        // Each environment saves a template of its own under the same name before either syncs.
+        first.WriteObject("Title", Object(s_title, "first's"));
+        second.WriteObject("Title", Object(s_other, "second's"));
+        await first.NoticeAsync();
+        await second.NoticeAsync();
+        await first.SyncAsync();
+        // Another turn of both: the numbered names are no renames.
+        await second.SyncAsync();
+        await first.SyncAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(first.ObjectNames(), Is.EqualTo(new[] { "Title", "Title (2)" }));
+            Assert.That(second.ObjectNames(), Is.EqualTo(new[] { "Title", "Title (2)" }));
+            Assert.That(first.ReadObject("Title (2)"), Is.EqualTo(Object(s_other, "second's")));
+            Assert.That(second.ReadObject("Title (2)"), Is.EqualTo(Object(s_title, "first's")));
+            Assert.That(_world.CloudEntry(s_titleKey)!["name"]!.GetValue<string>(), Is.EqualTo("Title"));
+            Assert.That(_world.CloudEntry(s_otherKey)!["name"]!.GetValue<string>(), Is.EqualTo("Title"));
+            // The file's name here is this home's own, and is not in the index.
+            Assert.That(second.HomeEntries()[s_titleKey]!["file"]!.GetValue<string>(), Is.EqualTo("Title (2)"));
+            Assert.That(_world.CloudEntry(s_titleKey)!.ContainsKey("file"), Is.False);
+        });
+
+        // Renaming the numbered file is a rename as any other.
+        second.RenameObject("Title (2)", "First's title");
+        await second.NoticeAsync();
+        await first.SyncAsync();
+        Assert.Multiple(() =>
+        {
+            Assert.That(_world.CloudEntry(s_titleKey)!["name"]!.GetValue<string>(), Is.EqualTo("First's title"));
+            Assert.That(first.ObjectNames(), Is.EqualTo(new[] { "First's title", "Title (2)" }));
+        });
+    }
+
+    [Test]
+    public async Task A_node_template_whose_name_another_file_has_here_is_not_written_under_another_name()
+    {
+        (SettingsSyncTemplatesTestProcess first, SettingsSyncTemplatesTestProcess second) = await TwoEnvironmentsAsync();
+        // Not text, so it is no template this build syncs, but it has the name.
+        File.WriteAllBytes(Path.Combine(Directory.CreateDirectory(second.Nodes).FullName, "Glow.json"), [0xFF, 0xFE, 0x00]);
+        await second.SyncAsync();
+
+        first.WriteNode("Glow", Node());
+        await first.NoticeAsync();
+        await second.SyncAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(second.NodeNames(), Is.EqualTo(new[] { "Glow" }));
+            Assert.That(File.ReadAllBytes(Path.Combine(second.Nodes, "Glow.json")), Is.EqualTo(new byte[] { 0xFF, 0xFE, 0x00 }));
+            Assert.That(_world.CloudEntries().ContainsKey(s_glowKey), Is.True);
+            Assert.That(second.Status.Kind, Is.EqualTo(SettingsSyncStatusKind.Idle));
+        });
+    }
+
+    // Two files that carry one id: the one this home synced stays the template, and the copy is left alone.
+    [Test]
+    public async Task Of_two_files_with_one_id_the_synced_one_stays_the_template()
+    {
+        (SettingsSyncTemplatesTestProcess first, SettingsSyncTemplatesTestProcess second) = await TwoWithTitleAndGlowAsync();
+        string copy = Object(s_title, "a copy made in the file manager");
+        // Sorts before the template's own file.
+        first.WriteObject("A copy", copy);
+
+        await first.NoticeAsync();
+        await second.SyncAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_world.CloudEntry(s_titleKey)!["name"]!.GetValue<string>(), Is.EqualTo("Title"));
+            Assert.That(_world.CloudText(s_titleKey), Is.EqualTo(Object(s_title)));
+            Assert.That(first.ReadObject("A copy"), Is.EqualTo(copy));
+            Assert.That(second.ObjectNames(), Is.EqualTo(new[] { "Title" }));
+        });
+    }
+
+    [Test]
+    public async Task A_file_that_cannot_be_read_now_is_not_taken_for_removed()
+    {
+        (SettingsSyncTemplatesTestProcess first, SettingsSyncTemplatesTestProcess second) = await TwoWithTitleAndGlowAsync();
+        int mark = _world.Server.Requests.Count;
+
+        using (new FileStream(Path.Combine(first.Objects, "Title.json"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        using (new FileStream(Path.Combine(first.Nodes, "Glow.json"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await first.SyncAsync();
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_world.RequestsSince(mark).Where(request => !request.StartsWith("GET ", StringComparison.Ordinal)), Is.Empty);
+            Assert.That(_world.CloudEntries(), Has.Count.EqualTo(2));
+            Assert.That(first.Status.Kind, Is.EqualTo(SettingsSyncStatusKind.Idle));
+        });
+
+        // The next cycle looks again, though no revision changed, and finds everything in place.
+        mark = _world.Server.Requests.Count;
+        await first.ActivateAsync();
+        await first.ActivateAsync();
+        await second.SyncAsync();
+        Assert.Multiple(() =>
+        {
+            Assert.That(_world.RequestsSince(mark).Take(3), Is.EqualTo(new[] { List, $"GET {Templates}", List }));
+            Assert.That(_world.CloudEntries(), Has.Count.EqualTo(2));
+            Assert.That(second.ObjectNames(), Is.EqualTo(new[] { "Title" }));
+        });
+    }
+
+    [Test]
+    public async Task A_file_that_is_no_template_any_more_is_neither_removed_from_the_cloud_nor_written_over()
+    {
+        (SettingsSyncTemplatesTestProcess first, SettingsSyncTemplatesTestProcess second) = await TwoWithTitleAndGlowAsync();
+
+        first.WriteObject("Title", "{ half a file");
+        await first.NoticeAsync();
+        second.WriteObject("Title", Object(s_title, "changed elsewhere"));
+        await second.NoticeAsync();
+        await first.SyncAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_world.CloudText(s_titleKey), Is.EqualTo(Object(s_title, "changed elsewhere")));
+            Assert.That(first.ObjectNames(), Is.EqualTo(new[] { "Title" }));
+            Assert.That(first.ReadObject("Title"), Is.EqualTo("{ half a file"));
+        });
+    }
+
+    [Test]
+    public async Task With_nothing_changed_a_light_cycle_asks_only_for_the_list_and_a_notice_starts_none()
+    {
+        (SettingsSyncTemplatesTestProcess first, SettingsSyncTemplatesTestProcess second) = await TwoWithTitleAndGlowAsync();
+        int mark = _world.Server.Requests.Count;
+
+        await first.ActivateAsync();
+        await second.ActivateAsync();
+        await first.NoticeAsync();
+        await second.NoticeAsync();
+
+        Assert.That(_world.RequestsSince(mark), Is.EqualTo(new[] { List, List }));
+    }
+
+    // Nothing records an edit of a file, so the light cycle asks the document, which compares names, sizes and times.
+    [Test]
+    public async Task A_file_changed_here_makes_the_next_light_cycle_upload_it_though_nobody_noticed()
+    {
+        (SettingsSyncTemplatesTestProcess first, _) = await TwoWithTitleAndGlowAsync();
+        string title = SettingsSyncTemplatesDocument.PartName(s_titleKey);
+        string other = SettingsSyncTemplatesDocument.PartName(s_otherKey);
+        int mark = _world.Server.Requests.Count;
+
+        first.WriteObject("Title", Object(s_title, "changed"));
+        first.WriteObject("Other", Object(s_other));
+        await first.ActivateAsync();
+
+        Assert.Multiple(() =>
+        {
+            // The changed part is read for its revision; the untouched node template's part is not.
+            Assert.That(_world.RequestsSince(mark), Is.EqualTo(new[]
+            {
+                List, $"GET {Templates}", $"GET {title}", $"PUT {title}", $"PUT {other}", $"PUT {Templates}",
+            }));
+            Assert.That(_world.CloudText(s_titleKey), Is.EqualTo(Object(s_title, "changed")));
+        });
+
+        mark = _world.Server.Requests.Count;
+        await first.ActivateAsync();
+        Assert.That(_world.RequestsSince(mark), Is.EqualTo(new[] { List }));
+    }
+
+    [Test]
+    public async Task A_light_cycle_reads_only_the_part_whose_hash_differs_from_the_file_here()
+    {
+        (SettingsSyncTemplatesTestProcess first, SettingsSyncTemplatesTestProcess second) = await TwoWithTitleAndGlowAsync();
+        first.WriteObject("Title", Object(s_title, "changed"));
+        await first.NoticeAsync();
+        int mark = _world.Server.Requests.Count;
+
+        await second.ActivateAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_world.RequestsSince(mark), Is.EqualTo(new[]
+            {
+                List, $"GET {Templates}", $"GET {SettingsSyncTemplatesDocument.PartName(s_titleKey)}",
+            }));
+            Assert.That(second.ReadObject("Title"), Is.EqualTo(Object(s_title, "changed")));
+        });
+
+        // What the cycle wrote here is no change of the user's.
+        mark = _world.Server.Requests.Count;
+        await second.ActivateAsync();
+        await second.NoticeAsync();
+        Assert.That(_world.RequestsSince(mark), Is.EqualTo(new[] { List }));
+    }
+
+    [Test]
+    public async Task A_noticed_change_starts_a_light_cycle_that_reads_only_the_templates()
+    {
+        (SettingsSyncTemplatesTestProcess first, _) = await TwoWithTitleAndGlowAsync();
+        int mark = _world.Server.Requests.Count;
+
+        first.DeleteNode("Glow");
+        await first.NoticeAsync();
+
+        Assert.That(_world.RequestsSince(mark), Is.EqualTo(new[]
+        {
+            List, $"GET {Templates}", $"PUT {Templates}", $"DELETE {SettingsSyncTemplatesDocument.PartName(s_glowKey)}",
+        }));
+    }
+
+    // A home where sync was on before this build: nothing was chosen for the templates, so they stay off until the user
+    // turns them on.
+    [Test]
+    public async Task On_a_home_where_sync_is_already_on_the_templates_start_off()
+    {
+        string home = _world.NewHome();
+        SettingsSyncTemplatesTestProcess before = await _world.LaunchAsync(home, "PC-1", withDocument: false);
+        await before.Service.EnableAsync(SettingsSyncEnableChoice.ReplaceCloud);
+        // There before this build starts, so that the cycle its sign-in starts is looked at too.
+        before.WriteObject("Title", Object(s_title));
+        int mark = _world.Server.Requests.Count;
+        SettingsSyncTemplatesTestProcess now = await _world.LaunchAsync(home, "PC-1");
+
+        await now.SyncAsync();
+        await now.NoticeAsync();
+        await now.ActivateAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(now.Status.Kind, Is.EqualTo(SettingsSyncStatusKind.Idle));
+            Assert.That(now.Status.EnabledDocuments, Is.EqualTo(new[] { Settings, Keymap }));
+            Assert.That(_world.RequestsSince(mark).Where(IsAboutTemplates), Is.Empty);
+            Assert.That(_world.Server.Read(Account, Templates), Is.Null);
+            Assert.That(now.Service.Documents, Does.Contain(Templates));
+        });
+
+        await now.Service.EnableAsync(SettingsSyncEnableChoice.UseCloud, [Templates]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(now.Status.EnabledDocuments, Is.EqualTo(new[] { Settings, Keymap, Templates }));
+            Assert.That(_world.CloudEntries().Select(pair => pair.Key), Is.EqualTo(new[] { s_titleKey }));
+        });
+    }
+
+    [Test]
+    public async Task While_the_templates_are_off_a_change_of_the_files_starts_no_cycle()
+    {
+        (SettingsSyncTemplatesTestProcess first, _) = await TwoWithTitleAndGlowAsync();
+        await first.Service.DisableAsync([Templates]);
+        int mark = _world.Server.Requests.Count;
+
+        first.WriteObject("Other", Object(s_other));
+        await first.NoticeAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_world.RequestsSince(mark), Is.Empty);
+            Assert.That(_world.CloudEntries(), Has.Count.EqualTo(2));
+        });
+    }
+
+    // An entry a newer build wrote in a way this one cannot read stays in the index, and the file here stays too.
+    [Test]
+    public async Task An_entry_this_build_cannot_read_is_kept_and_its_file_is_left_alone()
+    {
+        const string TitleEntry = """{"name":"Title","chunks":["tpl-a","tpl-b"]}""";
+        const string LutEntry = """{"name":"A kind this build does not know"}""";
+        (SettingsSyncTemplatesTestProcess first, SettingsSyncTemplatesTestProcess second) = await TwoWithTitleAndGlowAsync();
+        _world.Server.Update(Account, Templates, content =>
+        {
+            JsonObject entries = content["entries"]!.AsObject();
+            entries[s_titleKey] = JsonNode.Parse(TitleEntry);
+            entries["lut/abc"] = JsonNode.Parse(LutEntry);
+            content["future"] = true;
+        });
+
+        first.WriteObject("Other", Object(s_other));
+        first.DeleteObject("Title");
+        await first.SyncAsync();
+        await second.SyncAsync();
+
+        JsonObject cloud = _world.Server.Read(Account, Templates)!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(cloud["future"]!.GetValue<bool>(), Is.True);
+            Assert.That(cloud["entries"]!["lut/abc"]?.ToJsonString(), Is.EqualTo(LutEntry));
+            Assert.That(cloud["entries"]![s_titleKey]?.ToJsonString(), Is.EqualTo(TitleEntry));
+            Assert.That(cloud["entries"]![s_otherKey], Is.Not.Null);
+            Assert.That(second.ObjectNames(), Is.EqualTo(new[] { "Other", "Title" }));
+        });
+    }
+
+    [Test]
+    public async Task A_part_that_does_not_hold_the_text_the_index_names_is_not_written_here()
+    {
+        (SettingsSyncTemplatesTestProcess first, SettingsSyncTemplatesTestProcess second) = await TwoWithTitleAndGlowAsync();
+        string before = second.ReadObject("Title")!;
+        // An upload elsewhere that has written the part and not yet the index.
+        first.WriteObject("Title", Object(s_title, "changed"));
+        await first.NoticeAsync();
+        string halfWay = Object(s_title, "half way");
+        _world.Server.Write(Account, SettingsSyncTemplatesDocument.PartName(s_titleKey),
+            SettingsSyncTemplatesDocument.PartContent(halfWay));
+
+        await second.SyncAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(second.ReadObject("Title"), Is.EqualTo(before));
+            Assert.That(second.Status.Kind, Is.EqualTo(SettingsSyncStatusKind.Idle));
+        });
+
+        // Another try would read the same part, so a light cycle does not ask for it while the index stays.
+        int mark = _world.Server.Requests.Count;
+        await second.ActivateAsync();
+        Assert.That(_world.RequestsSince(mark), Is.EqualTo(new[] { List }));
+
+        // The upload elsewhere ends. The index's change is what a light cycle sees, and it reads the part then.
+        _world.Server.Update(Account, Templates, content =>
+            content["entries"]![s_titleKey]!["hash"] = SettingsSyncTemplatesDocument.HashOf(halfWay));
+        await second.ActivateAsync();
+        Assert.That(second.ReadObject("Title"), Is.EqualTo(halfWay));
+    }
+
+    // A part is read for the account the cycle began with. An answer that comes after another account signed in is not
+    // written into the folders, which are the home's whoever is signed in.
+    [Test]
+    public async Task A_part_that_arrives_after_another_account_signed_in_is_not_written_here()
+    {
+        (SettingsSyncTemplatesTestProcess first, SettingsSyncTemplatesTestProcess second) = await TwoEnvironmentsAsync();
+        first.WriteObject("Title", Object(s_title));
+        await first.NoticeAsync();
+        string part = SettingsSyncTemplatesDocument.PartName(s_titleKey);
+        _world.Server.AfterGet = (_, name) =>
+        {
+            if (name == part)
+            {
+                _world.Server.AfterGet = null;
+                second.Process.SignIn("user-2");
+            }
+        };
+
+        await second.SyncAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(_world.Server.Requests, Does.Contain($"GET {part}"));
+            Assert.That(second.ObjectNames(), Is.Empty);
+            Assert.That(second.Status.Kind, Is.EqualTo(SettingsSyncStatusKind.Off));
+        });
+    }
+
+    // An index that is gone is the cloud's data deleted, as for every other document: sync stops. It is not an index
+    // without entries, which would remove every template here.
+    [Test]
+    public async Task An_index_gone_from_the_cloud_stops_sync_and_removes_no_file()
+    {
+        (SettingsSyncTemplatesTestProcess first, _) = await TwoWithTitleAndGlowAsync();
+        _world.Server.Delete(Account, Templates);
+        int mark = _world.Server.Requests.Count;
+
+        await first.SyncAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(first.Status.StopReason, Is.EqualTo(SettingsSyncStopReason.CloudDataDeleted));
+            Assert.That(first.ObjectNames().Concat(first.NodeNames()), Is.EqualTo(new[] { "Title", "Glow" }));
+            Assert.That(_world.RequestsSince(mark).Where(IsAWrite), Is.Empty);
+            Assert.That(_world.Parts(), Has.Length.EqualTo(2));
+        });
+    }
+
+    // A newer build's index is not read at all: neither the files here nor the cloud change.
+    [Test]
+    public async Task An_index_of_a_newer_format_is_left_alone_and_removes_no_file()
+    {
+        (SettingsSyncTemplatesTestProcess first, _) = await TwoWithTitleAndGlowAsync();
+        _world.Server.Update(Account, Templates, content =>
+        {
+            content["schema"] = 2;
+            content["entries"] = new JsonArray();
+        });
+        int mark = _world.Server.Requests.Count;
+
+        await first.SyncAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(first.Status.Error, Is.EqualTo(SettingsSyncErrorKind.UnsupportedSchema));
+            Assert.That(first.Status.ErrorDocument, Is.EqualTo(Templates));
+            Assert.That(first.ObjectNames().Concat(first.NodeNames()), Is.EqualTo(new[] { "Title", "Glow" }));
+            Assert.That(_world.RequestsSince(mark).Where(IsAWrite), Is.Empty);
+            Assert.That(_world.Server.Read(Account, Templates)!["entries"], Is.InstanceOf<JsonArray>());
+            Assert.That(_world.Parts(), Has.Length.EqualTo(2));
+        });
+    }
+
+    private static bool IsAWrite(string request)
+        => request.StartsWith("PUT ", StringComparison.Ordinal) || request.StartsWith("DELETE ", StringComparison.Ordinal);
+
+    private static string Object(Guid id, string note = "a", string? preview = null)
+        => SettingsSyncTemplatesTestProcess.ObjectText(id, note, preview);
+
+    private static string Node(string note = "a") => SettingsSyncTemplatesTestProcess.NodeText(note);
+
+    private static JsonObject Entry(string name, string text, string key)
+        => new()
+        {
+            ["name"] = name,
+            ["hash"] = SettingsSyncTemplatesDocument.HashOf(text),
+            ["document"] = SettingsSyncTemplatesDocument.PartName(key),
+        };
+
+    private static bool IsAboutAPart(string request)
+        => request.Contains($" {SettingsSyncTemplatesDocument.PartNamePrefix}", StringComparison.Ordinal);
+
+    private static bool IsAboutTemplates(string request)
+        => IsAboutAPart(request) || request.EndsWith($" {Templates}", StringComparison.Ordinal);
+
+    // Two environments with the templates on and none yet.
+    private async Task<(SettingsSyncTemplatesTestProcess First, SettingsSyncTemplatesTestProcess Second)> TwoEnvironmentsAsync()
+    {
+        SettingsSyncTemplatesTestProcess first = await _world.LaunchAsync("PC-1");
+        SettingsSyncTemplatesTestProcess second = await _world.LaunchAsync("PC-2");
+        await first.Service.EnableAsync(SettingsSyncEnableChoice.ReplaceCloud);
+        await second.Service.EnableAsync(SettingsSyncEnableChoice.UseCloud);
+        // The first applies the revision the second's registration made, so that its light cycles start from the list.
+        await first.SyncAsync();
+        return (first, second);
+    }
+
+    // Two environments that both have the object template "Title" and the node template "Glow".
+    private async Task<(SettingsSyncTemplatesTestProcess First, SettingsSyncTemplatesTestProcess Second)> TwoWithTitleAndGlowAsync()
+    {
+        SettingsSyncTemplatesTestProcess first = await _world.LaunchAsync("PC-1");
+        SettingsSyncTemplatesTestProcess second = await _world.LaunchAsync("PC-2");
+        first.WriteObject("Title", Object(s_title));
+        first.WriteNode("Glow", Node());
+        await first.Service.EnableAsync(SettingsSyncEnableChoice.ReplaceCloud);
+        await second.Service.EnableAsync(SettingsSyncEnableChoice.UseCloud);
+        await first.SyncAsync();
+        Assert.That(second.ReadObject("Title"), Is.EqualTo(Object(s_title)));
+        Assert.That(second.ReadNode("Glow"), Is.EqualTo(Node()));
+        return (first, second);
+    }
+}

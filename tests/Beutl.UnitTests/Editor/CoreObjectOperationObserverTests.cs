@@ -382,3 +382,388 @@ public class CoreObjectOperationObserverTests
 
         using var operationObserver = new CoreObjectOperationObserver(testObserver, parentObj, _sequenceGenerator);
         innerChild.StringValue.Value = "modified";
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+        var operation = (UpdatePropertyValueOperation<string>)receivedOperations[0];
+        Assert.That(operation.PropertyPath, Is.EqualTo("MiddleChild.Child.StringValue"));
+    }
+
+    [Test]
+    public void Dispose_WithDeepNestedObjects_ShouldStopAllTracking()
+    {
+        var innerChild = new TestCoreObject { StringValue = { Value = "inner" } };
+        var middleChild = new TestParentCoreObject { Child = { Value = innerChild } };
+        var parentObj = new TestGrandParentCoreObject { MiddleChild = { Value = middleChild } };
+
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        var operationObserver = new CoreObjectOperationObserver(testObserver, parentObj, _sequenceGenerator);
+
+        operationObserver.Dispose();
+        innerChild.StringValue.Value = "should not track";
+
+        Assert.That(receivedOperations, Is.Empty);
+    }
+
+    #endregion
+
+    #region PropertyPathsToTrack Advanced Tests
+
+    [Test]
+    public void Constructor_WithNestedPropertyPathsToTrack_ShouldOnlyTrackSpecified()
+    {
+        var child = new TestCoreObject();
+        var parent = new TestParentCoreObject { Child = { Value = child } };
+
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+        // Child's own value is tracked too, so that its object is observed.
+        var propertyPathsToTrack = new HashSet<string> { "Child.CurrentValue", "Child.StringValue.CurrentValue" };
+
+        using var operationObserver = new CoreObjectOperationObserver(
+            testObserver, parent, _sequenceGenerator, "", propertyPathsToTrack);
+
+        child.StringValue.Value = "tracked";
+        child.IntValue.Value = 100;
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+        var operation = (UpdatePropertyValueOperation<string>)receivedOperations[0];
+        Assert.That(operation.PropertyPath, Is.EqualTo("Child.StringValue"));
+    }
+
+    #endregion
+
+    #region Hierarchical Tests
+
+    [Test]
+    public void OnPropertyChanged_WithHierarchicalObject_ShouldNotTrackHierarchicalParent()
+    {
+        var parent = new TestHierarchicalObject();
+        var child = new TestHierarchicalObject();
+
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CoreObjectOperationObserver(testObserver, child, _sequenceGenerator);
+
+        // Simulate hierarchy attachment (internally sets HierarchicalParent)
+        parent.AddTestChild(child);
+
+        // HierarchicalParent changes should not be published
+        var hierarchicalParentOps = receivedOperations
+            .Where(op => op is UpdatePropertyValueOperation<IHierarchical> update && update.PropertyPath == "HierarchicalParent")
+            .ToList();
+        Assert.That(hierarchicalParentOps, Is.Empty);
+    }
+
+    [Test]
+    public void OnPropertyChanged_WithHierarchicalObject_ShouldTrackOtherProperties()
+    {
+        var obj = new TestHierarchicalObject();
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CoreObjectOperationObserver(testObserver, obj, _sequenceGenerator);
+
+        obj.Title.Value = "changed";
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+        var operation = (UpdatePropertyValueOperation<string>)receivedOperations[0];
+        Assert.That(operation.PropertyPath, Is.EqualTo("Title"));
+    }
+
+    #endregion
+
+    #region EngineObject Tests
+
+    [Test]
+    public void Dispose_WithEngineObject_ShouldDisposeEnginePropertyPublishers()
+    {
+        var engineObj = new TestEngineObject();
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        var operationObserver = new CoreObjectOperationObserver(testObserver, engineObj, _sequenceGenerator);
+
+        operationObserver.Dispose();
+        engineObj.FloatValue.Value = 50f;
+
+        Assert.That(receivedOperations, Is.Empty);
+    }
+
+    [Test]
+    public void OnPropertyChanged_WithEngineObject_ShouldPublishEnginePropertyChanges()
+    {
+        var engineObj = new TestEngineObject();
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CoreObjectOperationObserver(testObserver, engineObj, _sequenceGenerator);
+
+        engineObj.FloatValue.Value = 25f;
+        engineObj.FloatValue.Value = 75f;
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(2));
+    }
+
+    [Test]
+    public void OnPropertyChanged_WithEngineObjectAndPublishingSuppressed_ShouldNotPublish()
+    {
+        var engineObj = new TestEngineObject();
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CoreObjectOperationObserver(testObserver, engineObj, _sequenceGenerator);
+
+        using (PublishingSuppression.Enter())
+        {
+            engineObj.FloatValue.Value = 50f;
+        }
+
+        Assert.That(receivedOperations, Is.Empty);
+    }
+
+    [Test]
+    public void Constructor_WithEngineObjectAndPropertyPathsToTrack_ShouldOnlyTrackSpecified()
+    {
+        var engineObj = new TestEngineObject();
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+        // Note: For EngineObject properties, the path must include sub-properties like "FloatValue.CurrentValue"
+        // because the filter logic checks for sub-path containment
+        var propertyPathsToTrack = new HashSet<string> { "FloatValue.CurrentValue" };
+
+        using var operationObserver = new CoreObjectOperationObserver(
+            testObserver, engineObj, _sequenceGenerator, "", propertyPathsToTrack);
+
+        engineObj.FloatValue.Value = 50f;
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+    }
+
+    #endregion
+
+    #region NodeMember Tests
+
+    [Test]
+    public void Dispose_WithNodeMember_ShouldDisposeNodeMemberPublisher()
+    {
+        var nodeMember = new DefaultNodeMember<float>();
+        var adapter = new NodePropertyAdapter<float>("TestProperty", 0f, null);
+        nodeMember.SetProperty(adapter);
+
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        var operationObserver = new CoreObjectOperationObserver(testObserver, nodeMember, _sequenceGenerator);
+
+        operationObserver.Dispose();
+        adapter.SetValue(50f);
+
+        Assert.That(receivedOperations, Is.Empty);
+    }
+
+    [Test]
+    public void OnPropertyChanged_WithNodeMember_ShouldPublishPropertyValueChanges()
+    {
+        var nodeMember = new DefaultNodeMember<float>();
+        var adapter = new NodePropertyAdapter<float>("TestProperty", 0f, null);
+        nodeMember.SetProperty(adapter);
+
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CoreObjectOperationObserver(testObserver, nodeMember, _sequenceGenerator);
+
+        adapter.SetValue(25f);
+        adapter.SetValue(75f);
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(2));
+    }
+
+    [Test]
+    public void OnPropertyChanged_WithNodeMemberAfterSuppressionEnds_ShouldPublish()
+    {
+        var nodeMember = new DefaultNodeMember<float>();
+        var adapter = new NodePropertyAdapter<float>("TestProperty", 0f, null);
+        nodeMember.SetProperty(adapter);
+
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CoreObjectOperationObserver(testObserver, nodeMember, _sequenceGenerator);
+
+        using (PublishingSuppression.Enter())
+        {
+            adapter.SetValue(25f);
+        }
+        adapter.SetValue(75f);
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+    }
+
+    [Test]
+    public void Constructor_WithNodeMemberAndAnimation_ShouldTrackAnimationChanges()
+    {
+        var animation = new KeyFrameAnimation<float>();
+        var nodeMember = new DefaultNodeMember<float>();
+        var adapter = new NodePropertyAdapter<float>("TestProperty", 0f, animation);
+        nodeMember.SetProperty(adapter);
+
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CoreObjectOperationObserver(testObserver, nodeMember, _sequenceGenerator);
+
+        var newAnimation = new KeyFrameAnimation<float>();
+        adapter.Animation = newAnimation;
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+    }
+
+    [Test]
+    public void OnPropertyChanged_WithNodeMemberAnimationChange_ShouldPublishAnimationChange()
+    {
+        var nodeMember = new DefaultNodeMember<float>();
+        var adapter = new NodePropertyAdapter<float>("TestProperty", 0f, null);
+        nodeMember.SetProperty(adapter);
+
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var operationObserver = new CoreObjectOperationObserver(testObserver, nodeMember, _sequenceGenerator);
+
+        adapter.Animation = new KeyFrameAnimation<float>();
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+    }
+
+    [Test]
+    public void Constructor_WithNodeMemberAndPropertyPathsToTrack_ShouldOnlyTrackSpecified()
+    {
+        var nodeMember = new DefaultNodeMember<float>();
+        var adapter = new NodePropertyAdapter<float>("TestProperty", 0f, null);
+        nodeMember.SetProperty(adapter);
+
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+        var propertyPathsToTrack = new HashSet<string> { "Property" };
+
+        using var operationObserver = new CoreObjectOperationObserver(
+            testObserver, nodeMember, _sequenceGenerator, "", propertyPathsToTrack);
+
+        adapter.SetValue(50f);
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+    }
+
+    [Test]
+    public void Constructor_WithNodeMemberAndPropertyPathsToTrackExcludingProperty_ShouldNotTrack()
+    {
+        var nodeMember = new DefaultNodeMember<float>();
+        var adapter = new NodePropertyAdapter<float>("TestProperty", 0f, null);
+        nodeMember.SetProperty(adapter);
+
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+        var propertyPathsToTrack = new HashSet<string> { "Animation" };
+
+        using var operationObserver = new CoreObjectOperationObserver(
+            testObserver, nodeMember, _sequenceGenerator, "", propertyPathsToTrack);
+
+        adapter.SetValue(50f);
+
+        var propertyOps = receivedOperations.Where(op =>
+            op is UpdateNodeMemberOperation update && update.PropertyPath == "Property").ToList();
+        Assert.That(propertyOps, Is.Empty);
+    }
+
+    #endregion
+
+    #region Test Helper Classes
+
+    private class TestCoreObject : CoreObject
+    {
+        public TestCoreObject()
+        {
+            ScanProperties<TestCoreObject>();
+        }
+
+        public IProperty<string?> StringValue { get; } = new ValueOnlyProperty<string?>(null);
+
+        public IProperty<int> IntValue { get; } = new ValueOnlyProperty<int>(default);
+    }
+
+    private class TestParentCoreObject : CoreObject
+    {
+        public TestParentCoreObject()
+        {
+            ScanProperties<TestParentCoreObject>();
+        }
+
+        public IProperty<TestCoreObject?> Child { get; } = new ValueOnlyProperty<TestCoreObject?>(null);
+    }
+
+    private class TestCollectionCoreObject : CoreObject
+    {
+        public TestCollectionCoreObject()
+        {
+            ScanProperties<TestCollectionCoreObject>();
+        }
+
+        public IProperty<CoreList<TestCoreObject>> Items { get; } = new ValueOnlyProperty<CoreList<TestCoreObject>>([]);
+    }
+
+    private class TestCoreObjectWithNotTrackedProperty : CoreObject
+    {
+        public TestCoreObjectWithNotTrackedProperty()
+        {
+            ScanProperties<TestCoreObjectWithNotTrackedProperty>();
+        }
+
+        [NotTracked]
+        public IProperty<string?> NotTrackedValue { get; } = new ValueOnlyProperty<string?>(null);
+
+        public IProperty<string?> TrackedValue { get; } = new ValueOnlyProperty<string?>(null);
+    }
+
+    private class TestGrandParentCoreObject : CoreObject
+    {
+        public TestGrandParentCoreObject()
+        {
+            ScanProperties<TestGrandParentCoreObject>();
+        }
+
+        public IProperty<TestParentCoreObject?> MiddleChild { get; } = new ValueOnlyProperty<TestParentCoreObject?>(null);
+    }
+
+    private class TestHierarchicalObject : Hierarchical
+    {
+        public TestHierarchicalObject()
+        {
+            ScanProperties<TestHierarchicalObject>();
+        }
+
+        public IProperty<string?> Title { get; } = new ValueOnlyProperty<string?>(null);
+
+        public void AddTestChild(TestHierarchicalObject child)
+        {
+            HierarchicalChildren.Add(child);
+        }
+    }
+
+    [SuppressResourceClassGeneration]
+    private class TestEngineObject : EngineObject
+    {
+        public TestEngineObject()
+        {
+            ScanProperties<TestEngineObject>();
+        }
+
+        [System.ComponentModel.DataAnnotations.Range(0f, 100f)]
+        public IExpressionProperty<float> FloatValue { get; } = Property.CreateAnimatable(0f);
+    }
+
+    #endregion
+}

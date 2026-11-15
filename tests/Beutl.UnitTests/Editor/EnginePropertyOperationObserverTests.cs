@@ -367,3 +367,372 @@ public class EnginePropertyOperationObserverTests
         {
             property.Expression = new TestExpression<float>(50f);
         }
+
+        Assert.That(receivedOperations, Is.Empty);
+    }
+
+    [Test]
+    public void OnExpressionChanged_ToNull_ShouldPublish()
+    {
+        var engineObj = new TestEngineObjectWithAnimatableFloat();
+        var property = (AnimatableProperty<float>)engineObj.FloatValue;
+        property.Expression = new TestExpression<float>(50f);
+
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var observer = new EnginePropertyOperationObserver<float>(
+            testObserver, engineObj, property, _sequenceGenerator, "FloatValue");
+        receivedOperations.Clear();
+
+        property.Expression = null;
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+        var operation = receivedOperations[0] as UpdatePropertyValueOperation<IExpression<float>>;
+        Assert.That(operation, Is.Not.Null);
+        Assert.That(operation!.NewValue, Is.Null);
+    }
+
+    [Test]
+    public void OnExpressionChanged_Replacement_ShouldPublishWithOldAndNewValues()
+    {
+        var engineObj = new TestEngineObjectWithAnimatableFloat();
+        var property = (AnimatableProperty<float>)engineObj.FloatValue;
+        var oldExpression = new TestExpression<float>(25f);
+        property.Expression = oldExpression;
+
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var observer = new EnginePropertyOperationObserver<float>(
+            testObserver, engineObj, property, _sequenceGenerator, "FloatValue");
+        receivedOperations.Clear();
+
+        var newExpression = new TestExpression<float>(75f);
+        property.Expression = newExpression;
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(1));
+        var operation = receivedOperations[0] as UpdatePropertyValueOperation<IExpression<float>>;
+        Assert.That(operation, Is.Not.Null);
+        Assert.Multiple(() =>
+        {
+            Assert.That(operation!.NewValue, Is.SameAs(newExpression));
+            Assert.That(operation.OldValue, Is.SameAs(oldExpression));
+        });
+    }
+
+    #endregion
+
+    #region Dispose Tests
+
+    [Test]
+    public void Dispose_ShouldUnsubscribeFromValueChanged()
+    {
+        var engineObj = new TestEngineObjectWithFloat();
+        var property = engineObj.FloatValue;
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        var observer = new EnginePropertyOperationObserver<float>(
+            testObserver, engineObj, property, _sequenceGenerator, "FloatValue");
+
+        observer.Dispose();
+        property.Value = 50f;
+
+        Assert.That(receivedOperations, Is.Empty);
+    }
+
+    [Test]
+    public void Dispose_WithAnimatableProperty_ShouldUnsubscribeFromAnimationChanged()
+    {
+        var engineObj = new TestEngineObjectWithAnimatableFloat();
+        var property = (AnimatableProperty<float>)engineObj.FloatValue;
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        var observer = new EnginePropertyOperationObserver<float>(
+            testObserver, engineObj, property, _sequenceGenerator, "FloatValue");
+
+        observer.Dispose();
+        property.SetKeyFrameAnimation(new KeyFrameAnimation<float>());
+
+        Assert.That(receivedOperations, Is.Empty);
+    }
+
+    [Test]
+    public void Dispose_WithAnimatableProperty_ShouldUnsubscribeFromExpressionChanged()
+    {
+        var engineObj = new TestEngineObjectWithAnimatableFloat();
+        var property = (AnimatableProperty<float>)engineObj.FloatValue;
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        var observer = new EnginePropertyOperationObserver<float>(
+            testObserver, engineObj, property, _sequenceGenerator, "FloatValue");
+
+        observer.Dispose();
+        property.Expression = new TestExpression<float>(50f);
+
+        Assert.That(receivedOperations, Is.Empty);
+    }
+
+    [Test]
+    public void Dispose_ShouldCompleteOperationsObservable()
+    {
+        var engineObj = new TestEngineObjectWithFloat();
+        var property = engineObj.FloatValue;
+        bool completed = false;
+
+        var observer = new EnginePropertyOperationObserver<float>(
+            null, engineObj, property, _sequenceGenerator, "FloatValue");
+        using var subscription = observer.Operations.Subscribe(_ => { }, () => completed = true);
+
+        observer.Dispose();
+
+        Assert.That(completed, Is.True);
+    }
+
+    [Test]
+    public void Dispose_ShouldDisposeValuePublisher()
+    {
+        var childObj = new TestChildCoreObject { Title = { Value = "child" } };
+        var engineObj = new TestEngineObjectWithCoreObject(childObj);
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        var observer = new EnginePropertyOperationObserver<TestChildCoreObject>(
+            testObserver, engineObj, engineObj.Child, _sequenceGenerator, "Child");
+
+        observer.Dispose();
+        childObj.Title.Value = "modified";
+
+        Assert.That(receivedOperations, Is.Empty);
+    }
+
+    [Test]
+    public void Dispose_ShouldDisposeAnimationPublisher()
+    {
+        var engineObj = new TestEngineObjectWithAnimatableFloat();
+        var property = (AnimatableProperty<float>)engineObj.FloatValue;
+        var animation = new KeyFrameAnimation<float>();
+        property.SetKeyFrameAnimation(animation);
+
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        var observer = new EnginePropertyOperationObserver<float>(
+            testObserver, engineObj, property, _sequenceGenerator, "FloatValue");
+        receivedOperations.Clear();
+
+        observer.Dispose();
+        animation.KeyFrames.Add(new KeyFrame<float> { Value = { Value = 1.0f }, KeyTime = { Value = MediaTime.FromSeconds(1) } });
+
+        Assert.That(receivedOperations, Is.Empty);
+    }
+
+    #endregion
+
+    #region PropertyPathsToTrack Tests
+
+    [Test]
+    public void Constructor_WithPropertyPathsToTrack_FilteringCurrentValue_ShouldNotTrackValue()
+    {
+        var engineObj = new TestEngineObjectWithFloat();
+        var property = engineObj.FloatValue;
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+        var propertyPathsToTrack = new HashSet<string> { "FloatValue.Animation" };
+
+        using var observer = new EnginePropertyOperationObserver<float>(
+            testObserver, engineObj, property, _sequenceGenerator, "FloatValue", propertyPathsToTrack);
+
+        property.Value = 50f;
+
+        Assert.That(receivedOperations, Is.Empty);
+    }
+
+    [Test]
+    public void Constructor_WithPropertyPathsToTrack_FilteringAnimation_ShouldNotTrackAnimation()
+    {
+        var engineObj = new TestEngineObjectWithAnimatableFloat();
+        var property = (AnimatableProperty<float>)engineObj.FloatValue;
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+        var propertyPathsToTrack = new HashSet<string> { "FloatValue.CurrentValue" };
+
+        using var observer = new EnginePropertyOperationObserver<float>(
+            testObserver, engineObj, property, _sequenceGenerator, "FloatValue", propertyPathsToTrack);
+
+        property.SetKeyFrameAnimation(new KeyFrameAnimation<float>());
+
+        var animationOps = receivedOperations.Where(op =>
+            op is UpdatePropertyValueOperation<KeyFrameAnimation<float>> update && update.PropertyPath.Contains("Animation")).ToList();
+        Assert.That(animationOps, Is.Empty);
+    }
+
+    [Test]
+    public void Constructor_WithPropertyPathsToTrack_FilteringExpression_ShouldNotTrackExpression()
+    {
+        var engineObj = new TestEngineObjectWithAnimatableFloat();
+        var property = (AnimatableProperty<float>)engineObj.FloatValue;
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+        var propertyPathsToTrack = new HashSet<string> { "FloatValue.CurrentValue" };
+
+        using var observer = new EnginePropertyOperationObserver<float>(
+            testObserver, engineObj, property, _sequenceGenerator, "FloatValue", propertyPathsToTrack);
+
+        property.Expression = new TestExpression<float>(50f);
+
+        var expressionOps = receivedOperations.Where(op =>
+            op is UpdatePropertyValueOperation<IExpression<float>> update && update.PropertyPath.Contains("Expression")).ToList();
+        Assert.That(expressionOps, Is.Empty);
+    }
+
+    [Test]
+    public void Constructor_WithNullPropertyPathsToTrack_ShouldTrackEverything()
+    {
+        var engineObj = new TestEngineObjectWithAnimatableFloat();
+        var property = (AnimatableProperty<float>)engineObj.FloatValue;
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var observer = new EnginePropertyOperationObserver<float>(
+            testObserver, engineObj, property, _sequenceGenerator, "FloatValue", null);
+
+        property.Value = 50f;
+        property.SetKeyFrameAnimation(new KeyFrameAnimation<float>());
+        property.Expression = new TestExpression<float>(75f);
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(3));
+    }
+
+    #endregion
+
+    #region Sequence Number Tests
+
+    [Test]
+    public void OnAnimationChanged_ShouldIncrementSequenceNumber()
+    {
+        var engineObj = new TestEngineObjectWithAnimatableFloat();
+        var property = (AnimatableProperty<float>)engineObj.FloatValue;
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var observer = new EnginePropertyOperationObserver<float>(
+            testObserver, engineObj, property, _sequenceGenerator, "FloatValue");
+
+        property.SetKeyFrameAnimation(new KeyFrameAnimation<float>());
+        property.SetKeyFrameAnimation(new KeyFrameAnimation<float>());
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(2));
+        Assert.That(receivedOperations[1].SequenceNumber, Is.GreaterThan(receivedOperations[0].SequenceNumber));
+    }
+
+    [Test]
+    public void OnExpressionChanged_ShouldIncrementSequenceNumber()
+    {
+        var engineObj = new TestEngineObjectWithAnimatableFloat();
+        var property = (AnimatableProperty<float>)engineObj.FloatValue;
+        var receivedOperations = new List<ChangeOperation>();
+        var testObserver = Observer.Create<ChangeOperation>(op => receivedOperations.Add(op));
+
+        using var observer = new EnginePropertyOperationObserver<float>(
+            testObserver, engineObj, property, _sequenceGenerator, "FloatValue");
+
+        property.Expression = new TestExpression<float>(25f);
+        property.Expression = new TestExpression<float>(50f);
+
+        Assert.That(receivedOperations, Has.Count.EqualTo(2));
+        Assert.That(receivedOperations[1].SequenceNumber, Is.GreaterThan(receivedOperations[0].SequenceNumber));
+    }
+
+    #endregion
+
+    #region Test Helper Classes
+
+    private class TestChildCoreObject : CoreObject
+    {
+        public TestChildCoreObject()
+        {
+            ScanProperties<TestChildCoreObject>();
+        }
+
+        public IProperty<string?> Title { get; } = new ValueOnlyProperty<string?>(null);
+    }
+
+    [SuppressResourceClassGeneration]
+    private class TestEngineObjectWithFloat : EngineObject
+    {
+        public TestEngineObjectWithFloat()
+        {
+            FloatValue = Property.CreateExpression(0f);
+            ScanProperties<TestEngineObjectWithFloat>();
+        }
+
+        public IProperty<float> FloatValue { get; }
+    }
+
+    [SuppressResourceClassGeneration]
+    private class TestEngineObjectWithAnimatableFloat : EngineObject
+    {
+        public TestEngineObjectWithAnimatableFloat()
+        {
+            FloatValue = Property.CreateAnimatable(0f);
+            ScanProperties<TestEngineObjectWithAnimatableFloat>();
+        }
+
+        public IProperty<float> FloatValue { get; }
+    }
+
+    [SuppressResourceClassGeneration]
+    private class TestEngineObjectWithCoreObject : EngineObject
+    {
+        public TestEngineObjectWithCoreObject(TestChildCoreObject? initialValue)
+        {
+            Child = Property.CreateExpression(initialValue)!;
+            ScanProperties<TestEngineObjectWithCoreObject>();
+        }
+
+        public IProperty<TestChildCoreObject> Child { get; }
+    }
+
+    [SuppressResourceClassGeneration]
+    private class TestEngineObjectWithList : EngineObject
+    {
+        public TestEngineObjectWithList(CoreList<TestChildCoreObject>? initialValue)
+        {
+            Items = Property.CreateExpression(initialValue)!;
+            ScanProperties<TestEngineObjectWithList>();
+        }
+
+        public IProperty<CoreList<TestChildCoreObject>> Items { get; }
+    }
+
+    private class TestExpression<T> : IExpression<T>
+    {
+        private readonly T _value;
+
+        public TestExpression(T value)
+        {
+            _value = value;
+        }
+
+        public Type ResultType => typeof(T);
+
+        public string ExpressionString => _value?.ToString() ?? "";
+
+        public T Evaluate(ExpressionContext context)
+        {
+            return _value;
+        }
+
+        public bool Validate(out string? error)
+        {
+            error = null;
+            return true;
+        }
+    }
+
+    #endregion
+}
