@@ -4,8 +4,6 @@
 
 AIMG is an AI-powered motion graphics and visual compositing studio. AIMG is based on the open-source Beutl project.
 
-This repository is a rebrand of [Beutl](https://github.com/b-editor/beutl) at commit `41000f95f7def0546d0f97601056e10d81c5ffdb`. The editor, project format, extensions, AI agent, and MCP tools come from that upstream project. Internal namespaces, package identifiers, `.bep` project files, and the project-local `.beutl` folder stay as they are so existing Beutl projects and extensions continue to open.
-
 ## What you get
 
 - Timeline compositing, keyframes, node graphs, effects, shaders, audio, text, and GPU preview
